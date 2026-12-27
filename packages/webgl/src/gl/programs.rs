@@ -488,6 +488,18 @@ impl GlContext {
         self.programs.get(&prog).is_some_and(|p| p.linked)
     }
 
+    /// Every program id whose program is currently linked, in ascending order.
+    pub fn linked_program_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .programs
+            .iter()
+            .filter(|(_, program)| program.linked)
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Deterministic digest of the linked fragment program, for WASM cache keys.
     pub fn program_digest(&self, prog: u32) -> Option<[u8; 32]> {
         let compiled = self.programs.get(&prog)?.compiled.as_ref()?;
@@ -496,7 +508,11 @@ impl GlContext {
 
     /// Emits the linked fragment program as a standalone WASM module.
     pub fn emit_program_wasm(&self, prog: u32) -> Option<crate::shader::gale::EmittedShaderModule> {
-        let compiled = self.programs.get(&prog)?.compiled.as_ref()?;
+        let program = self.programs.get(&prog)?;
+        let compiled = program.compiled.as_ref()?;
+        if let Some(tape) = program.fast_kernel.as_deref().and_then(|k| k.micro_tape()) {
+            return crate::shader::wasm_emit::emit_tape_wasm(compiled, tape);
+        }
         crate::shader::gale::emit_frag_wasm(compiled)
     }
 
@@ -513,6 +529,8 @@ impl GlContext {
             return false;
         }
         program.fast_kernel = Some(Box::new(NativeFragKernel::CompiledWasm(shader)));
+        program.fs_branch_slots = Box::new([]);
+        program.fs_spec_cache.clear();
         true
     }
 

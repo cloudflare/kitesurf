@@ -159,7 +159,7 @@ pub(super) fn cube_implicit_lod_quad(
 
 /// Remaps one texel coordinate of `face` onto the adjacent cube face per GLES 3.0 seamless
 /// filtering, or `None` when both coordinates are out of bounds (corner tap).
-fn remap_cube_tap(face: usize, x: i32, y: i32, size: i32) -> Option<(usize, i32, i32)> {
+pub(super) fn remap_cube_tap(face: usize, x: i32, y: i32, size: i32) -> Option<(usize, i32, i32)> {
     let u_in = (0..size).contains(&x);
     let v_in = (0..size).contains(&y);
     if u_in && v_in {
@@ -391,6 +391,92 @@ fn blend_cube_interior(
     }
 }
 
+/// Blends one seamless linear pixel from a cube level's padded `(size + 2)` border grid;
+/// `None` when `(x0, y0)` falls outside the padded grid.
+#[inline(always)]
+pub(super) fn blend_cube_bordered(
+    border: &CubeBorder,
+    size: usize,
+    x0: i32,
+    y0: i32,
+    a: f32,
+    b: f32,
+) -> Option<[f32; 4]> {
+    let limit = size as i32;
+    if !(-1..limit).contains(&x0) || !(-1..limit).contains(&y0) {
+        return None;
+    }
+    let stride = size + 2;
+    let i00 = (y0 + 1) as usize * stride + (x0 + 1) as usize;
+    let i10 = i00 + 1;
+    let i01 = i00 + stride;
+    let i11 = i01 + 1;
+    let a4 = Lane4::splat_f32(a);
+    let b4 = Lane4::splat_f32(b);
+    let blend = |c00: Lane4, c10: Lane4, c01: Lane4, c11: Lane4| {
+        let top = c00.add(c10.sub(c00).mul(a4));
+        let bot = c01.add(c11.sub(c01).mul(a4));
+        top.add(bot.sub(top).mul(b4))
+    };
+    match border {
+        CubeBorder::U8(texels) => {
+            let slice = texels.get(..=i11)?;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (c00, c10, c01, c11) = {
+                let pair = |lo: usize| -> v128 {
+                    let p0 = slice[lo];
+                    let p1 = slice[lo + 1];
+                    let w = u64::from(u32::from_le_bytes(p0))
+                        | (u64::from(u32::from_le_bytes(p1)) << 32);
+                    u16x8_extend_low_u8x16(u64x2(w, 0))
+                };
+                let (top, bot) = (pair(i00), pair(i01));
+                let to_f32 = |u32s: v128| Lane4(f32x4_convert_u32x4(u32s));
+                (
+                    to_f32(u32x4_extend_low_u16x8(top)),
+                    to_f32(u32x4_extend_high_u16x8(top)),
+                    to_f32(u32x4_extend_low_u16x8(bot)),
+                    to_f32(u32x4_extend_high_u16x8(bot)),
+                )
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (c00, c10, c01, c11) = (
+                Lane4::from_u8x4(slice[i00]),
+                Lane4::from_u8x4(slice[i10]),
+                Lane4::from_u8x4(slice[i01]),
+                Lane4::from_u8x4(slice[i11]),
+            );
+            Some(
+                blend(c00, c10, c01, c11)
+                    .mul(Lane4::splat_f32(INV_255))
+                    .to_f32s(),
+            )
+        }
+        CubeBorder::Rgb565(words) => {
+            let slice = words.get(..=i11)?;
+            let load = |index: usize| unpack_rgb565_lane4(slice[index]);
+            Some(blend(load(i00), load(i10), load(i01), load(i11)).to_f32s())
+        }
+    }
+}
+
+/// Seamless linear blend against a level's padded grid; `None` for y-flipped levels.
+#[inline(always)]
+fn blend_cube_bordered_level(
+    border: Option<&CubeBorder>,
+    y_flipped: bool,
+    size: i32,
+    x0: i32,
+    y0: i32,
+    a: f32,
+    b: f32,
+) -> Option<[f32; 4]> {
+    if y_flipped {
+        return None;
+    }
+    blend_cube_bordered(border?, size as usize, x0, y0, a, b)
+}
+
 /// Converts one RGBA tap into a 4-channel `Lane4` for blending.
 #[inline(always)]
 fn tap_lane4(c: [f32; 4]) -> Lane4 {
@@ -530,6 +616,11 @@ pub(super) fn sample_cube_level_lod(
             let b = yf - y0f;
             let x0 = x0f as i32;
             let y0 = y0f as i32;
+            if let Some(out) =
+                blend_cube_bordered_level(tex.cube_border(face, level), flipped, size, x0, y0, a, b)
+            {
+                return out;
+            }
             let colors = if x0 >= 0 && x0 < size - 1 && y0 >= 0 && y0 < height - 1 {
                 let (x0u, x1u) = (x0 as usize, x0 as usize + 1);
                 let (y0u, y1u) = (y0 as usize, y0 as usize + 1);
@@ -663,10 +754,45 @@ fn sample_cube_lane_interior(level_ref: &MipLevel, s: f32, t: f32) -> Option<[f3
     blend_cube_interior(level_ref, row0, row1, x0u, size as usize, a, b)
 }
 
-/// Samples one linear lane at `lvl`, taking the direct interior blend when available.
+/// Samples one linear cube lane from the cached padded border grid when available.
+#[inline(always)]
+fn sample_cube_lane_bordered(
+    tex: &Texture,
+    lvl: usize,
+    face: usize,
+    level_ref: &MipLevel,
+    s: f32,
+    t: f32,
+) -> Option<[f32; 4]> {
+    let border = tex.cube_border(face, lvl)?;
+    if level_ref.y_flipped() {
+        return None;
+    }
+    let size = level_ref.width as i32;
+    let height = level_ref.height as i32;
+    if size <= 0 || height <= 0 {
+        return None;
+    }
+    let xf = s * size as f32 - 0.5;
+    let yf = t * height as f32 - 0.5;
+    let (x0f, y0f) = (xf.floor(), yf.floor());
+    blend_cube_bordered(
+        border,
+        size as usize,
+        x0f as i32,
+        y0f as i32,
+        xf - x0f,
+        yf - y0f,
+    )
+}
+
+/// Samples one linear lane at `lvl`, taking the direct bordered blend when available.
 #[inline(always)]
 fn sample_cube_lane_linear(tex: &Texture, lvl: usize, face: usize, s: f32, t: f32) -> [f32; 4] {
     if let Some(level_ref) = tex.faces.get(face).and_then(|f| f.get(lvl)) {
+        if let Some(c) = sample_cube_lane_bordered(tex, lvl, face, level_ref, s, t) {
+            return c;
+        }
         if let Some(c) = sample_cube_lane_interior(level_ref, s, t) {
             return c;
         }
@@ -1173,11 +1299,11 @@ mod tests {
     fn reference_cube_seam_taps(tex: &Texture, face: usize, x0: i32, y0: i32) -> [[f32; 4]; 4] {
         let mut colors = [[0.0f32; 4]; 4];
         let mut missing = None;
-        for i in 0..4usize {
+        for (i, color) in colors.iter_mut().enumerate() {
             let x = x0 + (i & 1) as i32;
             let y = y0 + (i >> 1) as i32;
             match remap_cube_tap(face, x, y, 1) {
-                Some((f, sx, sy)) => colors[i] = fetch_face_texel(tex, 0, f, sx, sy),
+                Some((f, sx, sy)) => *color = fetch_face_texel(tex, 0, f, sx, sy),
                 None => missing = Some(i),
             }
         }
@@ -1251,7 +1377,173 @@ mod tests {
                 size = (size / 2).max(1);
             }
         }
+        tex.rebuild_cube_borders();
         tex
+    }
+
+    fn border_test_face(face: usize, size: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let r = (x * 23 + y * 11 + face as u32 * 41 + 7) as u8;
+                let g = (x * 13 + y * 29 + face as u32 * 17 + 53) as u8;
+                let b = (x * 31 + y * 19 + face as u32 * 37 + 101) as u8;
+                let a = (128 + (x * 3 + y * 5 + face as u32 * 9) % 127) as u8;
+                bytes.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        bytes
+    }
+
+    fn border_test_cube(rgb565: bool) -> Texture {
+        let size = 8u32;
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        for face in 0..6usize {
+            let bytes = border_test_face(face, size);
+            tex.upload_2d(
+                face,
+                0,
+                size,
+                size,
+                TexFormat::Rgba8,
+                TexDataType::UnsignedByte,
+                Some(&bytes),
+                UnpackParams::default(),
+            )
+            .expect("border cube upload");
+        }
+        tex.generate_mipmaps();
+        if rgb565 {
+            for levels in &mut tex.faces {
+                for level in levels {
+                    let TexelData::U8(u8s) = &level.data else {
+                        continue;
+                    };
+                    let words: Vec<u16> = u8s
+                        .chunks_exact(4)
+                        .map(|px| pack565(px[0], px[1], px[2]))
+                        .collect();
+                    level.data = TexelData::Rgb565(words);
+                }
+            }
+            tex.rebuild_cube_borders();
+        }
+        tex
+    }
+
+    fn reference_cube_bilinear(
+        tex: &Texture,
+        level: usize,
+        face: usize,
+        s: f32,
+        t: f32,
+        size: i32,
+    ) -> [f32; 4] {
+        let xf = s * size as f32 - 0.5;
+        let yf = t * size as f32 - 0.5;
+        let (x0f, y0f) = (xf.floor(), yf.floor());
+        let (a, b) = (xf - x0f, yf - y0f);
+        let (x0, y0) = (x0f as i32, y0f as i32);
+        let mut colors = [[0.0f32; 4]; 4];
+        let mut missing = None;
+        for (i, color) in colors.iter_mut().enumerate() {
+            let x = x0 + (i & 1) as i32;
+            let y = y0 + (i >> 1) as i32;
+            match remap_cube_tap(face, x, y, size) {
+                Some((f, sx, sy)) => *color = fetch_face_texel(tex, level, f, sx, sy),
+                None => missing = Some(i),
+            }
+        }
+        if let Some(missing) = missing {
+            average_cube_corner(&mut colors, missing);
+        }
+        let c00 = tap_lane4(colors[0]);
+        let c10 = tap_lane4(colors[1]);
+        let c01 = tap_lane4(colors[2]);
+        let c11 = tap_lane4(colors[3]);
+        let a4 = Lane4::splat_f32(a);
+        let b4 = Lane4::splat_f32(b);
+        let top = c00.add(c10.sub(c00).mul(a4));
+        let bot = c01.add(c11.sub(c01).mul(a4));
+        top.add(bot.sub(top).mul(b4)).to_f32s()
+    }
+
+    #[test]
+    fn bordered_cube_blend_matches_remap_reference_across_sizes_and_formats() {
+        let coords = [
+            (0.37f32, 0.61f32),
+            (0.5, 0.5),
+            (0.0, 0.4),
+            (1.0, 0.6),
+            (0.3, 0.0),
+            (0.7, 1.0),
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.25 / 8.0, 0.25 / 8.0),
+            (1.0 - 0.25 / 8.0, 1.0 - 0.25 / 8.0),
+        ];
+        for rgb565 in [false, true] {
+            let tex = border_test_cube(rgb565);
+            let base = tex.cube_border(0, 0).expect("level 0 border");
+            assert!(blend_cube_bordered(base, 8, -2, 0, 0.5, 0.5).is_none());
+            assert!(blend_cube_bordered(base, 8, 8, 0, 0.5, 0.5).is_none());
+            assert!(blend_cube_bordered(base, 8, 0, 8, 0.5, 0.5).is_none());
+            for level in 0..4usize {
+                let size = 8u32 >> level;
+                for face in 0..6usize {
+                    let Some(border) = tex.cube_border(face, level) else {
+                        panic!("missing border rgb565={rgb565} face={face} level={level}");
+                    };
+                    for &(s, t) in &coords {
+                        let xf = s * size as f32 - 0.5;
+                        let yf = t * size as f32 - 0.5;
+                        let (x0f, y0f) = (xf.floor(), yf.floor());
+                        let got = blend_cube_bordered(
+                            border,
+                            size as usize,
+                            x0f as i32,
+                            y0f as i32,
+                            xf - x0f,
+                            yf - y0f,
+                        )
+                        .expect("sample stays inside the padded grid");
+                        let want = reference_cube_bilinear(&tex, level, face, s, t, size as i32);
+                        let (x0, y0) = (x0f as i32, y0f as i32);
+                        let last = size as i32 - 1;
+                        let corner = (x0 == -1 || x0 == last) && (y0 == -1 || y0 == last);
+                        let tol = match (rgb565, corner) {
+                            (false, false) => 1e-5,
+                            (false, true) => 1.0 / 255.0,
+                            (true, false) => 1e-6,
+                            (true, true) => 0.03,
+                        };
+                        for ch in 0..4 {
+                            let ok = (got[ch] - want[ch]).abs() <= tol
+                                || (got[ch].is_nan() && want[ch].is_nan());
+                            assert!(
+                                ok,
+                                "rgb565={rgb565} size={size} face={face} s={s} t={t} ch{ch}: \
+                                 {} vs {} (tol {tol})",
+                                got[ch], want[ch]
+                            );
+                        }
+                        let sampled =
+                            sample_cube_level_lod(&tex, level, face, s, t, FilterMode::Linear);
+                        for ch in 0..4 {
+                            assert!(
+                                (sampled[ch] - got[ch]).abs() <= 1e-6,
+                                "sampler rgb565={rgb565} size={size} face={face} s={s} t={t} \
+                                 ch{ch}: {} vs {}",
+                                sampled[ch],
+                                got[ch]
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

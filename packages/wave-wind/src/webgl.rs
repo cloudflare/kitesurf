@@ -16,7 +16,7 @@ use kitesurf_webgl::gl::{ContextConfig, GlContext, GlQuality, ParameterValue};
 use kitesurf_webgl::shader::ir::GlApi;
 use kitesurf_webgl::target::MAX_TARGET_DIM;
 use markup5ever::LocalName;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
 use wind::builtins::typed_array::view::{buffer_byte_len, buffer_slice, view_parts, write_view_bytes};
@@ -119,6 +119,181 @@ impl WebGlRegistry {
 
 thread_local! {
     static WEBGL_REGISTRY: RefCell<WebGlRegistry> = RefCell::new(WebGlRegistry::default());
+}
+
+#[derive(Default)]
+struct GaleRegistry {
+    slots: FxHashMap<String, (u32, u8, u8, bool)>,
+    emitted_seen: FxHashSet<String>,
+    pending_emits: Vec<(String, u8, u8, bool, Vec<u8>)>,
+    attached_count: u32,
+}
+
+thread_local! {
+    static GALE_REGISTRY: RefCell<GaleRegistry> = RefCell::new(GaleRegistry::default());
+}
+
+const GALE_BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Registers a Gale `__indirect_function_table` slot for a 32-byte program digest.
+pub fn register_gale_slot(
+    digest_hex: String,
+    slot: u32,
+    inputs: u8,
+    uniforms: u8,
+    has_discard: bool,
+) -> bool {
+    if slot == 0 || digest_hex.is_empty() {
+        return false;
+    }
+    GALE_REGISTRY.with(|cell| {
+        cell.borrow_mut()
+            .slots
+            .insert(digest_hex, (slot, inputs, uniforms, has_discard));
+        true
+    })
+}
+
+/// Drains the emitted Gale shader modules as a JSON array with base64 Wasm bytes.
+pub fn take_gale_emitted_json() -> String {
+    let entries = GALE_REGISTRY.with(|cell| std::mem::take(&mut cell.borrow_mut().pending_emits));
+    let mut out = String::from("[");
+    for (index, (digest, inputs, uniforms, has_discard, wasm)) in entries.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"digest\":");
+        push_json_text(&mut out, digest);
+        // Bit 8 of `inputs` carries `has_discard` so worker.js forwards it untouched.
+        let encoded_inputs = u32::from(*inputs) | (u32::from(*has_discard) << 8);
+        out.push_str(&format!(
+            ",\"inputs\":{},\"uniforms\":{},\"hasDiscard\":{},\"wasmBase64\":\"{}\"}}",
+            encoded_inputs,
+            uniforms,
+            has_discard,
+            gale_base64_encode(wasm)
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// Returns `{"slots":S,"attached":A,"emitted":E}` counters for diagnostics.
+pub fn gale_stats_json() -> String {
+    GALE_REGISTRY.with(|cell| {
+        let registry = cell.borrow();
+        format!(
+            "{{\"slots\":{},\"attached\":{},\"emitted\":{}}}",
+            registry.slots.len(),
+            registry.attached_count,
+            registry.emitted_seen.len()
+        )
+    })
+}
+
+/// Attaches a registered Gale kernel or queues a newly emitted module after a link.
+pub(super) fn on_program_linked(ctx: &mut GlContext, prog: u32) {
+    let Some(digest) = ctx.program_digest(prog) else {
+        return;
+    };
+    let key = digest_hex(&digest);
+    let registered = GALE_REGISTRY.with(|cell| cell.borrow().slots.get(&key).copied());
+    if let Some((slot, inputs, uniforms, has_discard)) = registered {
+        let compiled = unsafe {
+            crate::webgl_gale::compiled_frag_shader_from_table_index(
+                slot,
+                inputs,
+                uniforms,
+                has_discard,
+                false,
+            )
+        };
+        let attached = compiled.is_some_and(|shader| ctx.attach_compiled_fs(prog, shader));
+        if attached {
+            GALE_REGISTRY.with(|cell| cell.borrow_mut().attached_count += 1);
+        }
+        return;
+    }
+    let seen = GALE_REGISTRY.with(|cell| cell.borrow().emitted_seen.contains(&key));
+    if seen {
+        return;
+    }
+    let Some(emitted) = ctx.emit_program_wasm(prog) else {
+        return;
+    };
+    GALE_REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        registry.emitted_seen.insert(key.clone());
+        registry.pending_emits.push((
+            key,
+            emitted.inputs,
+            emitted.uniforms,
+            emitted.has_discard,
+            emitted.wasm_bytes,
+        ));
+    });
+}
+
+/// Reattaches registered Gale kernels to every linked program in every live GL context.
+pub fn reattach_all_gale_shaders() -> u32 {
+    let before = GALE_REGISTRY.with(|cell| cell.borrow().attached_count);
+    WEBGL_REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        for entry in registry.contexts.values_mut() {
+            for prog in entry.ctx.linked_program_ids() {
+                on_program_linked(&mut entry.ctx, prog);
+            }
+        }
+    });
+    let after = GALE_REGISTRY.with(|cell| cell.borrow().attached_count);
+    after.saturating_sub(before)
+}
+
+fn push_json_text(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn gale_base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(GALE_BASE64_ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(GALE_BASE64_ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(GALE_BASE64_ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(GALE_BASE64_ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn digest_hex(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0F)] as char);
+    }
+    out
 }
 
 struct ContextAttrs {
@@ -311,6 +486,10 @@ fn create_gl_context(
     };
     let mut quality = GlQuality::balanced();
     quality.bilinear_mipmaps = true;
+    // Cap secondary 1024+ textures at 512 once past 16 MiB so Workers stays well under 128 MiB.
+    quality.pressure_downscale_bytes = 16 * 1024 * 1024;
+    // Pack 256x256+ opaque diffuse levels as RGB565 (2 B/px), halving their Wasm RAM.
+    quality.pack_min_texels = 65_536;
     ctx.set_quality(quality);
     ctx.set_antialias(parsed.antialias);
     let node_raw = node.raw();
@@ -700,8 +879,11 @@ fn ksq2_row_all_equal_px(row: &[u8], px: u32) -> bool {
                 return false;
             }
         }
+        let Some(tail) = row.get(chunks * 16..) else {
+            return false;
+        };
         let px_bytes = px.to_ne_bytes();
-        for c in row[chunks * 16..].chunks_exact(4) {
+        for c in tail.chunks_exact(4) {
             if c != px_bytes {
                 return false;
             }
@@ -712,6 +894,31 @@ fn ksq2_row_all_equal_px(row: &[u8], px: u32) -> bool {
     {
         let px_bytes = px.to_ne_bytes();
         row.chunks_exact(4).all(|c| c == px_bytes)
+    }
+}
+
+/// Restores `out` to `start` and reports the encode as failed.
+#[inline]
+fn ksq2_abort(out: &mut Vec<u8>, start: usize) -> bool {
+    out.truncate(start);
+    false
+}
+
+/// Appends one 8-byte quad pair, deduped to its top half when all four pixels match;
+/// returns `None` when the rows do not hold a full quad at `x`.
+#[inline]
+fn ksq2_append_quad(row0: &[u8], row1: &[u8], x: usize, out: &mut Vec<u8>) -> Option<bool> {
+    let top = row0.get(x..x + 8)?;
+    let bot = row1.get(x..x + 8)?;
+    let (tl, tr) = top.split_at_checked(4)?;
+    let (bl, br) = bot.split_at_checked(4)?;
+    if tl == tr && tl == bl && tl == br {
+        out.extend_from_slice(tl);
+        Some(true)
+    } else {
+        out.extend_from_slice(top);
+        out.extend_from_slice(bot);
+        Some(false)
     }
 }
 
@@ -753,12 +960,19 @@ fn encode_ksq2_rgba_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>
                 return false;
             }
         }
-        let row0 = &rgba[(qy * 2) * row_stride..(qy * 2 + 1) * row_stride];
-        let row1 = &rgba[(qy * 2 + 1) * row_stride..(qy * 2 + 2) * row_stride];
-        let first_px = u32::from_ne_bytes([row0[0], row0[1], row0[2], row0[3]]);
+        let Some(row0) = rgba.get((qy * 2) * row_stride..(qy * 2 + 1) * row_stride) else {
+            return ksq2_abort(out, start);
+        };
+        let Some(row1) = rgba.get((qy * 2 + 1) * row_stride..(qy * 2 + 2) * row_stride) else {
+            return ksq2_abort(out, start);
+        };
+        let Some(first) = row0.first_chunk::<4>() else {
+            return ksq2_abort(out, start);
+        };
+        let first_px = u32::from_ne_bytes(*first);
         if ksq2_row_all_equal_px(row0, first_px) && ksq2_row_all_equal_px(row1, first_px) {
             out.push(0x00);
-            out.extend_from_slice(&row0[0..4]);
+            out.extend_from_slice(first);
             if out.len() - start > max_encoded {
                 out.truncate(start);
                 return false;
@@ -803,7 +1017,9 @@ fn encode_ksq2_rgba_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>
                     | (pair_mask(t1, b1) << 2)
                     | (pair_mask(t2, b2) << 4)
                     | (pair_mask(t3, b3) << 6);
-                out[mask_pos + mb] = mask;
+                if let Some(slot) = out.get_mut(mask_pos + mb) {
+                    *slot = mask;
+                }
                 if mask == 0xFF {
                     let p0 = i32x4_shuffle::<0, 2, 4, 6>(t0, t1);
                     let p1 = i32x4_shuffle::<0, 2, 4, 6>(t2, t3);
@@ -839,10 +1055,19 @@ fn encode_ksq2_rgba_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>
                 for k in 0..8 {
                     let x = x_base + k * 8;
                     if (mask >> k) & 1 != 0 {
-                        out.extend_from_slice(&row0[x..x + 4]);
+                        let Some(src) = row0.get(x..x + 4) else {
+                            return ksq2_abort(out, start);
+                        };
+                        out.extend_from_slice(src);
                     } else {
-                        out.extend_from_slice(&row0[x..x + 8]);
-                        out.extend_from_slice(&row1[x..x + 8]);
+                        let Some(top) = row0.get(x..x + 8) else {
+                            return ksq2_abort(out, start);
+                        };
+                        let Some(bot) = row1.get(x..x + 8) else {
+                            return ksq2_abort(out, start);
+                        };
+                        out.extend_from_slice(top);
+                        out.extend_from_slice(bot);
                     }
                 }
             }
@@ -851,19 +1076,16 @@ fn encode_ksq2_rgba_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>
                 let mut mask = 0u8;
                 for k in 0..8 {
                     let x = x_base + k * 8;
-                    let tl = &row0[x..x + 4];
-                    if tl == &row0[x + 4..x + 8]
-                        && tl == &row1[x..x + 4]
-                        && tl == &row1[x + 4..x + 8]
-                    {
+                    let Some(dedup) = ksq2_append_quad(row0, row1, x, out) else {
+                        return ksq2_abort(out, start);
+                    };
+                    if dedup {
                         mask |= 1u8 << k;
-                        out.extend_from_slice(tl);
-                    } else {
-                        out.extend_from_slice(&row0[x..x + 8]);
-                        out.extend_from_slice(&row1[x..x + 8]);
                     }
                 }
-                out[mask_pos + mb] = mask;
+                if let Some(slot) = out.get_mut(mask_pos + mb) {
+                    *slot = mask;
+                }
             }
         }
         if tail_quads > 0 {
@@ -871,20 +1093,26 @@ fn encode_ksq2_rgba_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>
             let mut mask = 0u8;
             for k in 0..tail_quads {
                 let x = x_base + k * 8;
-                let tl = &row0[x..x + 4];
-                if tl == &row0[x + 4..x + 8] && tl == &row1[x..x + 4] && tl == &row1[x + 4..x + 8] {
+                let Some(dedup) = ksq2_append_quad(row0, row1, x, out) else {
+                    return ksq2_abort(out, start);
+                };
+                if dedup {
                     mask |= 1u8 << k;
-                    out.extend_from_slice(tl);
-                } else {
-                    out.extend_from_slice(&row0[x..x + 8]);
-                    out.extend_from_slice(&row1[x..x + 8]);
                 }
             }
-            out[mask_pos + full_mask_bytes] = mask;
+            if let Some(slot) = out.get_mut(mask_pos + full_mask_bytes) {
+                *slot = mask;
+            }
         }
         if odd_w {
-            out.extend_from_slice(&row0[row_stride - 4..row_stride]);
-            out.extend_from_slice(&row1[row_stride - 4..row_stride]);
+            let Some(tail0) = row0.get(row_stride - 4..row_stride) else {
+                return ksq2_abort(out, start);
+            };
+            let Some(tail1) = row1.get(row_stride - 4..row_stride) else {
+                return ksq2_abort(out, start);
+            };
+            out.extend_from_slice(tail0);
+            out.extend_from_slice(tail1);
         }
         if out.len() - start > max_encoded {
             out.truncate(start);
@@ -892,10 +1120,12 @@ fn encode_ksq2_rgba_into(rgba: &[u8], width: u32, height: u32, out: &mut Vec<u8>
         }
     }
     if (h & 1) != 0 {
-        out.extend_from_slice(&rgba[(h - 1) * row_stride..]);
+        let Some(last) = rgba.get((h - 1) * row_stride..) else {
+            return ksq2_abort(out, start);
+        };
+        out.extend_from_slice(last);
         if out.len() - start > max_encoded {
-            out.truncate(start);
-            return false;
+            return ksq2_abort(out, start);
         }
     }
     true

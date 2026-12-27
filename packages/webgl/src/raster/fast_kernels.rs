@@ -201,7 +201,7 @@ impl NativeFragKernel {
                 )
             }
             Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
-                *shader, inputs, uniforms, samplers, active, outs, None, None,
+                *shader, inputs, uniforms, samplers, fast_2d, active, outs, None, None,
             ),
         }
     }
@@ -246,7 +246,7 @@ impl NativeFragKernel {
                 )
             }
             Self::CompiledWasm(shader) => crate::shader::gale::eval_compiled_frag(
-                *shader, inputs, uniforms, samplers, active, outs, None, aux,
+                *shader, inputs, uniforms, samplers, fast_2d, active, outs, None, aux,
             ),
             _ => self.eval_color_fast(inputs, uniforms, samplers, fast_2d, active, outs, tape_regs),
         }
@@ -352,6 +352,7 @@ impl NativeFragKernel {
                 inputs,
                 uniforms,
                 samplers,
+                fast_2d,
                 active,
                 outs,
                 Some(discard_mask),
@@ -365,11 +366,17 @@ impl NativeFragKernel {
 /// Pre-resolved 2D sampler units for one kernel, so a batch samples through a direct
 /// call instead of the `TextureSampler` vtable and a per-batch resolve.
 #[derive(Clone, Copy)]
-pub(crate) struct Fast2DTable<'a> {
+pub struct Fast2DTable<'a> {
     units: [Option<Fast2DUnit<'a>>; 8],
     /// Bit `s` set when slot `s` was pre-resolved; a set bit with a `None` slot is a
     /// bound unit that is not a single-level fast 2D texture.
     mask: u8,
+    /// Host pointer to the draw's Gale 2D descriptors, or zero for the host sampler fallback.
+    pub gale_descs_ptr: usize,
+    /// Host pointer to the draw's Gale cube descriptors, or zero for the host sampler fallback.
+    pub gale_cube_descs_ptr: usize,
+    /// Derivative scale for compiled shader inline sampling; `0.5` on coarse VRS quads.
+    pub gale_deriv_scale: f32,
 }
 
 impl<'a> Fast2DTable<'a> {
@@ -377,6 +384,9 @@ impl<'a> Fast2DTable<'a> {
         Self {
             units: [None; 8],
             mask: 0,
+            gale_descs_ptr: 0,
+            gale_cube_descs_ptr: 0,
+            gale_deriv_scale: 1.0,
         }
     }
 
@@ -398,13 +408,19 @@ impl<'a> Fast2DTable<'a> {
                     table.resolve(sampler, samplers);
                 }
             }
+            // The emitted module keeps no tape ops, so resolve every unit once per draw.
+            NativeFragKernel::CompiledWasm(_) => {
+                for sampler in 0..8u8 {
+                    table.resolve(sampler, samplers);
+                }
+            }
             _ => {}
         }
         table
     }
 
     #[inline(always)]
-    pub(crate) fn get(&self, sampler: u8) -> Option<&Fast2DUnit<'a>> {
+    pub fn get(&self, sampler: u8) -> Option<&Fast2DUnit<'a>> {
         if sampler < 8 && (self.mask & (1u8 << sampler)) != 0 {
             return self.units[usize::from(sampler)].as_ref();
         }

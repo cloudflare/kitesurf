@@ -3,6 +3,12 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::shader::gale::{
+    GALE_CUBE_FLAG_MIPMAPPED, GALE_CUBE_FLAG_VALID, GALE_CUBE_LEVEL_RGB565, GALE_LEVEL_RGB565_BIT,
+    GALE_MAX_CUBE_LEVELS, GALE_MAX_MIP_LEVELS, GALE_TEX2D_FLAG_MIPMAPPED, GALE_TEX2D_FLAG_MIXED,
+    GALE_TEX2D_FLAG_RGB565, GALE_TEX2D_FLAG_U8, GALE_TEX2D_FLAG_X_REPEAT, GALE_TEX2D_FLAG_Y_REPEAT,
+    GaleCubeDesc, GaleCubeLevelDesc, GaleMipLevelDesc, GaleTex2DDesc,
+};
 use crate::shader::ir::FastShadowUnit;
 
 /// Samples one level for every active quad with `filter`, mirroring `sample_2d_16_bound`'s
@@ -438,6 +444,167 @@ impl TextureSampler for BoundSamplers<'_> {
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
         let (tex, state) = self.get(sampler)?;
         resolve_fast_2d(tex, state)
+    }
+
+    fn gale_tex2d_desc(&self, sampler: u8) -> Option<GaleTex2DDesc> {
+        let (tex, state) = self.get(sampler)?;
+        let supported = tex.target == TextureTarget::Tex2D
+            && state.min_filter == FilterMode::Linear
+            && state.mag_filter == FilterMode::Linear
+            && matches!(
+                state.mip_filter,
+                MipFilterMode::None | MipFilterMode::Nearest
+            )
+            && state.lod_bias == 0.0
+            && state.min_lod <= 0.0
+            && state.max_lod >= 11.0
+            && matches!(state.wrap_s, WrapMode::Repeat | WrapMode::ClampToEdge)
+            && matches!(state.wrap_t, WrapMode::Repeat | WrapMode::ClampToEdge);
+        if !supported {
+            return None;
+        }
+        let (levels, (base_w, base_h)) = tex.level_window(0, state)?;
+        if base_w == 0 || base_h == 0 || !base_w.is_power_of_two() || !base_h.is_power_of_two() {
+            return None;
+        }
+        let mipmapped = state.mip_filter == MipFilterMode::Nearest && levels.len() > 1;
+        let count = if mipmapped {
+            levels.len().min(GALE_MAX_MIP_LEVELS)
+        } else {
+            1
+        };
+        let mut flags = 0u32;
+        if state.wrap_s == WrapMode::Repeat {
+            flags |= GALE_TEX2D_FLAG_X_REPEAT;
+        }
+        if state.wrap_t == WrapMode::Repeat {
+            flags |= GALE_TEX2D_FLAG_Y_REPEAT;
+        }
+        if mipmapped {
+            flags |= GALE_TEX2D_FLAG_MIPMAPPED;
+        }
+        let mut desc = GaleTex2DDesc {
+            base_w: base_w as f32,
+            base_h: base_h as f32,
+            max_level: (count - 1) as u32,
+            flags,
+            ..GaleTex2DDesc::default()
+        };
+        let mut fmt_flag: Option<u32> = None;
+        for (level, slot) in levels.iter().take(count).zip(desc.levels.iter_mut()) {
+            if level.is_srgb()
+                || level.y_flipped()
+                || level.format.is_u8_integer()
+                || !level.width.is_power_of_two()
+                || !level.height.is_power_of_two()
+            {
+                return None;
+            }
+            let texels = (level.width as usize).checked_mul(level.height as usize)?;
+            let (pixels_ptr, flag, type_bit) = match &level.data {
+                TexelData::U8(bytes) => {
+                    if bytes.len() < texels.checked_mul(4)? {
+                        return None;
+                    }
+                    (bytes.as_ptr() as usize as u32, GALE_TEX2D_FLAG_U8, 0)
+                }
+                TexelData::Rgb565(words) => {
+                    if words.len() < texels {
+                        return None;
+                    }
+                    (
+                        words.as_ptr() as usize as u32,
+                        GALE_TEX2D_FLAG_RGB565,
+                        GALE_LEVEL_RGB565_BIT,
+                    )
+                }
+                _ => return None,
+            };
+            // A chain mixing U8 and RGB565 levels stays inline and selects per level via
+            // its high `w_shift` bit; only the homogeneous flags describe the whole chain.
+            fmt_flag = Some(match fmt_flag {
+                None => flag,
+                Some(prev) if prev == flag => prev,
+                Some(_) => GALE_TEX2D_FLAG_MIXED,
+            });
+            *slot = GaleMipLevelDesc {
+                pixels_ptr,
+                w_mask: (level.width - 1) as i32,
+                h_mask: (level.height - 1) as i32,
+                w_shift: level.width.trailing_zeros() | type_bit,
+            };
+        }
+        desc.flags |= fmt_flag.unwrap_or(GALE_TEX2D_FLAG_U8);
+        Some(desc)
+    }
+
+    fn gale_cube_desc(&self, sampler: u8) -> Option<GaleCubeDesc> {
+        let (tex, state) = self.get(sampler)?;
+        let supported = tex.target == TextureTarget::CubeMap
+            && state.min_filter == FilterMode::Linear
+            && state.mag_filter == FilterMode::Linear
+            && matches!(
+                state.mip_filter,
+                MipFilterMode::None | MipFilterMode::Nearest
+            )
+            && state.lod_bias == 0.0
+            && state.min_lod <= 0.0;
+        if !supported || tex.faces.len() < 6 {
+            return None;
+        }
+        let n_levels = tex.faces[0].len();
+        if n_levels == 0 || tex.faces.iter().take(6).any(|f| f.len() != n_levels) {
+            return None;
+        }
+        let (base, max) = state.level_range(n_levels);
+        let mipmapped = state.mip_filter == MipFilterMode::Nearest && max > base;
+        let count = if mipmapped {
+            (max - base + 1).min(GALE_MAX_CUBE_LEVELS)
+        } else {
+            1
+        };
+        let base_size = tex.faces.first()?.get(base)?.width;
+        if base_size == 0 {
+            return None;
+        }
+        let mut desc = GaleCubeDesc {
+            base_size: base_size as f32,
+            max_level: (count - 1) as u32,
+            flags: GALE_CUBE_FLAG_VALID
+                | if mipmapped {
+                    GALE_CUBE_FLAG_MIPMAPPED
+                } else {
+                    0
+                },
+            ..GaleCubeDesc::default()
+        };
+        for (face, slots) in desc.faces.iter_mut().enumerate() {
+            for (lvl, slot) in slots.iter_mut().take(count).enumerate() {
+                let level = tex.faces.get(face)?.get(base + lvl)?;
+                let size = level.width as usize;
+                if level.y_flipped() || level.width != level.height {
+                    return None;
+                }
+                let stride = size.checked_add(2)?;
+                let padded = stride.checked_mul(stride)?;
+                let (ptr, flags) = match tex.cube_border(face, base + lvl)? {
+                    CubeBorder::U8(bytes) if bytes.len() >= padded => {
+                        (bytes.as_ptr() as usize as u32, 0)
+                    }
+                    CubeBorder::Rgb565(words) if words.len() >= padded => {
+                        (words.as_ptr() as usize as u32, GALE_CUBE_LEVEL_RGB565)
+                    }
+                    _ => return None,
+                };
+                *slot = GaleCubeLevelDesc {
+                    ptr,
+                    size: size as i32,
+                    stride: stride as i32,
+                    flags,
+                };
+            }
+        }
+        Some(desc)
     }
 
     fn fast_shadow_unit(&self, sampler: u8) -> Option<FastShadowUnit<'_>> {

@@ -20,6 +20,7 @@ pub mod strings;
 pub mod traits;
 pub mod web_apis;
 pub mod webgl;
+pub mod webgl_gale;
 
 #[cfg(target_arch = "wasm32")]
 mod small_alloc;
@@ -1734,6 +1735,68 @@ pub unsafe extern "C" fn ww_cdp(
         store_last_result(bytes);
         len
     })
+}
+
+/// # Safety
+/// `digest_ptr` must point to `digest_len` bytes of valid UTF-8 for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_gale_register_slot(
+    digest_ptr: *const u8,
+    digest_len: usize,
+    slot: u32,
+    inputs: u32,
+    uniforms: u32,
+) -> i32 {
+    if digest_ptr.is_null() || digest_len == 0 {
+        return -1;
+    }
+    let digest_bytes = unsafe { std::slice::from_raw_parts(digest_ptr, digest_len) };
+    let Ok(digest) = std::str::from_utf8(digest_bytes) else {
+        return -1;
+    };
+    // Bit 8 of `inputs` carries `has_discard` from `ww_gale_take_emitted` without an ABI change.
+    let has_discard = inputs & 0x100 != 0;
+    let slot_inputs = (inputs & 0xff) as u8;
+    let Ok(slot_uniforms) = u8::try_from(uniforms) else {
+        return -1;
+    };
+    if webgl::register_gale_slot(
+        digest.to_owned(),
+        slot,
+        slot_inputs,
+        slot_uniforms,
+        has_discard,
+    ) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Drains emitted Gale shader modules into `WASM_LAST_RESULT` and returns the byte length.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_gale_take_emitted() -> u32 {
+    drop_large_last_result();
+    let bytes = webgl::take_gale_emitted_json().into_bytes();
+    let len = bytes.len();
+    store_last_result(bytes);
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// Writes Gale registry counters into `WASM_LAST_RESULT` and returns the byte length.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_gale_stats() -> u32 {
+    drop_large_last_result();
+    let bytes = webgl::gale_stats_json().into_bytes();
+    let len = bytes.len();
+    store_last_result(bytes);
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// Reattaches registered Gale kernels to all live linked programs without relinking.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_gale_reattach_all() -> u32 {
+    webgl::reattach_all_gale_shaders()
 }
 
 #[cfg(test)]

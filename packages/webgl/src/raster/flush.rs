@@ -448,7 +448,8 @@ impl<'a> Raster<'a> {
         if let Some(kernel) = self.native_kernel {
             if !matches!(kernel, NativeFragKernel::DepthOnly) && !kernel.uses_discard() {
                 let ctx = self.ctx;
-                let use_grad = self.vrs && self.vrs_uv_slots.is_some();
+                let use_grad =
+                    self.vrs && self.vrs_uv_slots.is_some() && self.fast_2d.gale_descs_ptr == 0;
                 let use_coarse = self.vrs && self.vrs_coarse;
                 let Batch {
                     fs_in,
@@ -477,11 +478,19 @@ impl<'a> Raster<'a> {
                     (None, Some(coarse)) => coarse,
                     (None, None) => ctx.samplers,
                 };
+                // Grad LOD and coarse quads both halve the lane derivative scale.
+                let mut fast_2d = self.fast_2d;
+                fast_2d.gale_deriv_scale =
+                    if use_coarse || (self.vrs && self.vrs_uv_slots.is_some()) {
+                        0.5
+                    } else {
+                        1.0
+                    };
                 if kernel.eval_color_fast(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
                     samplers,
-                    &self.fast_2d,
+                    &fast_2d,
                     mask16(cov),
                     &mut outs[..],
                     tape_regs,

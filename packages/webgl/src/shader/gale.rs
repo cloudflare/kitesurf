@@ -8,6 +8,7 @@
 //! indirect-table FFI trampoline lives in `packages/core::webgl_gale`.
 
 use crate::math::{Lane4, Lane16};
+use crate::raster::Fast2DTable;
 use crate::shader::ir::TextureSampler;
 use crate::shader::CompiledProgram;
 
@@ -36,6 +37,112 @@ pub const CTX_OFF_DISCARD_MASK_PTR: u32 = 24;
 pub const CTX_OFF_FRAG_X_PTR: u32 = 28;
 pub const CTX_OFF_FRAG_Y_PTR: u32 = 32;
 pub const CTX_OFF_DERIV_SCALE: u32 = 36;
+pub const CTX_OFF_FAST_2D_PTR: u32 = 40;
+pub const CTX_OFF_TEX2D_DESCS_PTR: u32 = 44;
+pub const CTX_OFF_CUBE_DESCS_PTR: u32 = 48;
+
+/// Maximum 2D texture units described in one `ShaderExecCtx` descriptor table.
+pub const GALE_MAX_TEX2D_UNITS: usize = 8;
+
+/// Maximum mip levels in one inline [`GaleTex2DDesc`].
+pub const GALE_MAX_MIP_LEVELS: usize = 12;
+
+/// Fixed byte size of [`GaleTex2DDesc`]: 12 level entries plus base dimensions and flags.
+pub const GALE_TEX2D_DESC_BYTES: u32 = 208;
+
+/// [`GaleTex2DDesc::flags`] bit: each level stores linear four-byte `TexelData::U8` texels.
+pub const GALE_TEX2D_FLAG_U8: u32 = 1;
+
+/// [`GaleTex2DDesc::flags`] bit: `wrap_s` repeats (otherwise clamp to edge).
+pub const GALE_TEX2D_FLAG_X_REPEAT: u32 = 2;
+
+/// [`GaleTex2DDesc::flags`] bit: `wrap_t` repeats (otherwise clamp to edge).
+pub const GALE_TEX2D_FLAG_Y_REPEAT: u32 = 4;
+
+/// [`GaleTex2DDesc::flags`] bit: nearest mip filtering over more than one level.
+pub const GALE_TEX2D_FLAG_MIPMAPPED: u32 = 8;
+
+/// [`GaleTex2DDesc::flags`] bit: each level stores two-byte linear `TexelData::Rgb565` words.
+pub const GALE_TEX2D_FLAG_RGB565: u32 = 16;
+
+/// [`GaleTex2DDesc::flags`] bit: mixed U8/RGB565 levels, typed per level by
+/// [`GALE_LEVEL_RGB565_BIT`].
+pub const GALE_TEX2D_FLAG_MIXED: u32 = 32;
+
+/// [`GaleMipLevelDesc::w_shift`] bit: the level stores two-byte `TexelData::Rgb565` words;
+/// clear means four-byte `TexelData::U8` texels. The shift is `w_shift & 31`.
+pub const GALE_LEVEL_RGB565_BIT: u32 = 0x8000_0000;
+
+/// One inline 2D texture mip level: a raw U8 or RGB565 pointer plus POT masks for shift lookups.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GaleMipLevelDesc {
+    pub pixels_ptr: u32,
+    pub w_mask: i32,
+    pub h_mask: i32,
+    pub w_shift: u32,
+}
+
+/// Inline 2D texture descriptor read through `CTX_OFF_TEX2D_DESCS_PTR`, carrying only
+/// linear POT U8 or RGB565 levels; any other sampler keeps the cross-module host call.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GaleTex2DDesc {
+    pub levels: [GaleMipLevelDesc; GALE_MAX_MIP_LEVELS],
+    pub base_w: f32,
+    pub base_h: f32,
+    pub max_level: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<GaleMipLevelDesc>() == 16);
+const _: () = assert!(core::mem::size_of::<GaleTex2DDesc>() == GALE_TEX2D_DESC_BYTES as usize);
+
+/// Maximum cube texture units described in one `ShaderExecCtx` descriptor table.
+pub const GALE_MAX_CUBE_UNITS: usize = 8;
+
+/// Maximum mip levels per cube face in one inline [`GaleCubeDesc`].
+pub const GALE_MAX_CUBE_LEVELS: usize = 10;
+
+/// Fixed byte size of one [`GaleCubeLevelDesc`].
+pub const GALE_CUBE_LEVEL_BYTES: u32 = 16;
+
+/// Fixed byte size of [`GaleCubeDesc`]: six faces of ten level entries plus header fields.
+pub const GALE_CUBE_DESC_BYTES: u32 = 976;
+
+/// [`GaleCubeDesc::flags`] bit: the descriptor holds six valid bordered faces.
+pub const GALE_CUBE_FLAG_VALID: u32 = 1;
+
+/// [`GaleCubeDesc::flags`] bit: more than one reachable level, nearest-mip sampling.
+pub const GALE_CUBE_FLAG_MIPMAPPED: u32 = 2;
+
+/// [`GaleCubeLevelDesc::flags`] bit: the seamless grid stores two-byte RGB565 words.
+pub const GALE_CUBE_LEVEL_RGB565: u32 = 1;
+
+/// One cube face mip level: a `(size + 2) x (size + 2)` padded U8 or RGB565 seamless grid.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GaleCubeLevelDesc {
+    pub ptr: u32,
+    pub size: i32,
+    pub stride: i32,
+    pub flags: u32,
+}
+
+/// Inline cube texture descriptor read through `CTX_OFF_CUBE_DESCS_PTR`, carrying six
+/// seamless-bordered faces from the cached `CubeBorder` grids.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GaleCubeDesc {
+    pub faces: [[GaleCubeLevelDesc; GALE_MAX_CUBE_LEVELS]; 6],
+    pub base_size: f32,
+    pub max_level: u32,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<GaleCubeLevelDesc>() == GALE_CUBE_LEVEL_BYTES as usize);
+const _: () = assert!(core::mem::size_of::<GaleCubeDesc>() == GALE_CUBE_DESC_BYTES as usize);
 
 /// Build id of the running worker, parsed from the 64-hex-char `WEBGL_BUILD_ID` env var.
 pub fn build_id() -> [u8; 32] {
@@ -126,6 +233,7 @@ pub type CompiledFragInvoker = fn(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     active: Lane16,
     outs: &mut [[Lane16; 4]],
     discard_mask: Option<&mut u16>,
@@ -178,12 +286,16 @@ pub(crate) fn eval_compiled_frag(
     inputs: &[Lane16],
     uniforms: &[f32],
     samplers: &dyn TextureSampler,
+    fast_2d: &Fast2DTable<'_>,
     active: Lane16,
     outs: &mut [[Lane16; 4]],
     discard_mask: Option<&mut u16>,
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
-    if inputs.len() < usize::from(shader.inputs)
+    if (shader.has_discard && discard_mask.is_none())
+        || (shader.uses_aux && aux.is_none())
+        || shader.slot == 0
+        || inputs.len() < usize::from(shader.inputs)
         || uniforms.len() < usize::from(shader.uniforms)
         || outs.is_empty()
     {
@@ -194,6 +306,7 @@ pub(crate) fn eval_compiled_frag(
         inputs,
         uniforms,
         samplers,
+        fast_2d,
         active,
         outs,
         discard_mask,
@@ -232,11 +345,13 @@ mod tests {
         assert_ne!(program_digest(&a), program_digest(&b));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mock_uniform_kernel(
         slot: u32,
         _inputs: &[Lane16],
         uniforms: &[f32],
         _samplers: &dyn TextureSampler,
+        _fast_2d: &Fast2DTable<'_>,
         _active: Lane16,
         outs: &mut [[Lane16; 4]],
         _discard_mask: Option<&mut u16>,
@@ -268,6 +383,7 @@ mod tests {
             &[],
             &[0.25, 0.5, 0.75, 1.0],
             &NullSampler,
+            &Fast2DTable::empty(),
             Lane16::splat_f32(1.0),
             &mut outs,
             None,
@@ -296,6 +412,7 @@ mod tests {
             &[],
             &[1.0; 4],
             &NullSampler,
+            &Fast2DTable::empty(),
             Lane16::splat_f32(1.0),
             &mut outs,
             None,
@@ -314,6 +431,7 @@ mod tests {
             &[],
             &[1.0; 4],
             &NullSampler,
+            &Fast2DTable::empty(),
             Lane16::splat_f32(1.0),
             &mut outs,
             None,

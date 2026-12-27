@@ -1431,6 +1431,18 @@ pub trait TextureSampler {
         None
     }
 
+    /// Inline 2D texture descriptor for an emitted Gale shader module, or `None` when the
+    /// sampler needs the host call instead.
+    fn gale_tex2d_desc(&self, _sampler: u8) -> Option<crate::shader::gale::GaleTex2DDesc> {
+        None
+    }
+
+    /// Inline cube texture descriptor for an emitted Gale shader module, or `None` when the
+    /// sampler needs the host call instead.
+    fn gale_cube_desc(&self, _sampler: u8) -> Option<crate::shader::gale::GaleCubeDesc> {
+        None
+    }
+
     /// Resolves one bound shadow unit to the tight clamp depth kernel a tap run can reuse,
     /// so a multi-tap shadow loop resolves the level and compare once instead of per tap.
     fn fast_shadow_unit(&self, _sampler: u8) -> Option<FastShadowUnit<'_>> {

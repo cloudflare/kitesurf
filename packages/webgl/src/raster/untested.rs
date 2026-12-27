@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::vrs_walk::write_vrs_uv_grad_slot;
+use super::vrs_walk::{interp_varying_lane, write_vrs_uv_grad_slot};
 use super::*;
 
 /// Fills `base + dx*x + dy*y` for an affine triangle's varyings. Near-zero gradients
@@ -1152,7 +1152,7 @@ impl<'a> Raster<'a> {
         ];
         let x_origin = u64::from(x_start as u32);
         let tile_y = tile.y;
-        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+        if let Some((u_slot, v_slot)) = self.vrs_uv_grad_slots() {
             let (u, v) = (u_slot as usize, v_slot as usize);
             let (ux, uy, vx, vy) = (
                 self.batch.affine_dx[u],
@@ -1347,9 +1347,7 @@ impl<'a> Raster<'a> {
                     if flat_mask == 0 {
                         for (v, out) in src.chunks_exact(3).zip(fs_in.iter_mut()) {
                             let [a, d1, d2] = v else { continue };
-                            out.0[slot] = Lane4::splat_f32(*a)
-                                .add(Lane4::splat_f32(*d1).mul(pw1))
-                                .add(Lane4::splat_f32(*d2).mul(pw2));
+                            out.0[slot] = interp_varying_lane(*a, *d1, *d2, pw1, pw2);
                         }
                     } else {
                         for (i, (v, out)) in src.chunks_exact(3).zip(fs_in.iter_mut()).enumerate() {
@@ -1357,14 +1355,12 @@ impl<'a> Raster<'a> {
                             out.0[slot] = if (flat_mask >> i) & 1 != 0 {
                                 Lane4::splat_bits(a.to_bits())
                             } else {
-                                Lane4::splat_f32(*a)
-                                    .add(Lane4::splat_f32(*d1).mul(pw1))
-                                    .add(Lane4::splat_f32(*d2).mul(pw2))
+                                interp_varying_lane(*a, *d1, *d2, pw1, pw2)
                             };
                         }
                     }
                 }
-                if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+                if let Some((u_slot, v_slot)) = self.vrs_uv_grad_slots() {
                     write_vrs_uv_grad_slot(
                         self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
                     );
@@ -1470,6 +1466,7 @@ impl<'a> Raster<'a> {
         let xs = Lane4::from_f32s(sx[0], sx[1], sx[2], sx[3]);
         let ys = Lane4::from_f32s(sy[0], sy[1], sy[2], sy[3]);
         self.batch.vrs_stage_len = 0;
+        let grad_slots = self.vrs_uv_grad_slots();
         let Batch {
             fs_in,
             affine_base,
@@ -1482,7 +1479,7 @@ impl<'a> Raster<'a> {
             ..
         } = &mut *self.batch;
         if lo == 0 && len == 4 {
-            if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+            if let Some((u_slot, v_slot)) = grad_slots {
                 let (u, v) = (u_slot as usize, v_slot as usize);
                 vrs_du_dx.0[slot] = Lane4::splat_f32(affine_dx[u]);
                 vrs_du_dy.0[slot] = Lane4::splat_f32(affine_dy[u]);
@@ -1505,7 +1502,7 @@ impl<'a> Raster<'a> {
             lo <= 2 && hi > 2,
             lo <= 3 && hi > 3,
         ]);
-        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+        if let Some((u_slot, v_slot)) = grad_slots {
             let (u, v) = (u_slot as usize, v_slot as usize);
             let ux = Lane4::splat_f32(affine_dx[u]);
             let uy = Lane4::splat_f32(affine_dy[u]);

@@ -141,10 +141,13 @@ import {
 import { emitChildFrameAttachAndStart } from "./iframe-events.ts";
 import {
   consoleEntryToCdpEvent,
+  createWaveWindHotSwapStub,
   exceptionEntryToCdpEvent,
   getOrCreatePageScript,
+  hasCachedGaleShaders,
   pageIsolateCaps,
   pageScriptCacheKey,
+  recordGaleShaders,
   originOf as pageScriptOriginOf,
   type PageScriptInitTimings,
   type PageScriptStub,
@@ -182,7 +185,7 @@ import {
   readLocalStorageOps,
   type LocalStorage,
 } from "../state/local-storage.ts";
-import { changeLocalStorage, StorageCopy } from "./storage-copies.ts";
+import { changeLocalStorage, liveCopies, StorageCopy } from "./storage-copies.ts";
 import { dropTargetImages } from "../eval/resource-store.ts";
 import {
   documentKind,
@@ -3379,12 +3382,16 @@ async function pushNavigateToPageScriptInner(
     ) {
       return { console: consoleAcc };
     }
+    try {
+      await drainGaleEmitted(ctx, target, pendingPageScript, pageScriptOriginOf(url));
+    } catch {}
+    const livePageScript = target.pageScript ?? pendingPageScript;
     ctx.browser.screencasts.get(target.targetId)?.wake?.();
     // Wake an RBI stream waiting on this target's new generation as well.
     wakeSceneStream(ctx.browser, target.targetId);
     if (target.scriptExecutionDisabled !== scriptExecutionDisabled) {
       try {
-        await stubQueryDom(pendingPageScript, "setScriptExecutionDisabled", {
+        await stubQueryDom(livePageScript, "setScriptExecutionDisabled", {
           disabled: target.scriptExecutionDisabled,
         });
       } catch {}
@@ -3392,21 +3399,21 @@ async function pushNavigateToPageScriptInner(
     // New isolates default to screen; restore print mode before the new cascade.
     if (target.emulatedMedia === "print") {
       try {
-        await stubQueryDom(pendingPageScript, "setMediaType", {
+        await stubQueryDom(livePageScript, "setMediaType", {
           media: "print",
         });
       } catch {}
     }
     if (target.domEnabledSessions.size > 0) {
       try {
-        await stubQueryDom(pendingPageScript, "setCdpDomActive", {
+        await stubQueryDom(livePageScript, "setCdpDomActive", {
           active: true,
         });
       } catch {}
     }
     if (target.cssEnabledSessions.size > 0 || ctx.client.connectionMode === "page") {
       try {
-        await syncStyleSheetsFromEnumeration(ctx, target, pendingPageScript);
+        await syncStyleSheetsFromEnumeration(ctx, target, livePageScript);
       } catch {}
     }
     return {
@@ -3972,7 +3979,14 @@ function scheduleLoadCompleteEmit(
     drivePageTasks(ctx, target, summaryWait);
     await Promise.all([summaryWait, ...iframeWaits]);
     if (browser.wsClosing) return;
-    if (target.navigateGeneration !== generationAtSchedule || target.pageScript !== pageScript) {
+    const sameHotSwappedDocument =
+      typeof pageScript.isolateStamp === "string" &&
+      pageScript.isolateStamp.length > 0 &&
+      target.pageScript?.isolateStamp === pageScript.isolateStamp;
+    if (
+      target.navigateGeneration !== generationAtSchedule ||
+      (target.pageScript !== pageScript && !sameHotSwappedDocument)
+    ) {
       return;
     }
     if (target.diagSpans) {
@@ -4126,8 +4140,353 @@ async function drainBeforeNavigate(ctx: DispatchCtx, target: TargetState): Promi
 }
 
 const PUMP_TASKS_TIMEOUT_MS = 5_000;
+const GALE_HARVEST_TICKS = 120;
+const GALE_SETTLE_QUIET_TICKS = 5;
+const GALE_HOT_SWAP_CHUNK_BYTES = 1024 * 1024;
+const GALE_HOT_SWAP_MAX_MEM_BYTES = 92 * 1024 * 1024;
+const GALE_HOT_SWAP_RPC_TIMEOUT_MS = 15_000;
+const galeHarvestTicks = new WeakMap<TargetState, { generation: number; remaining: number }>();
+const galeHotSwappedGen = new WeakMap<TargetState, number>();
+
+interface GaleSettleState {
+  generation: number;
+  seenEmitted: boolean;
+  quietTicks: number;
+  loggedAttached: boolean;
+}
+
+const galeSettleStates = new WeakMap<TargetState, GaleSettleState>();
+
+// Waits for shader emits to go quiet across ticks before hot-swapping, so late XHR shaders
+// reach the cache instead of triggering an early swap with a partial shader set.
+function galeSettleStateFor(target: TargetState, generation: number): GaleSettleState {
+  let state = galeSettleStates.get(target);
+  if (!state || state.generation !== generation) {
+    state = { generation, seenEmitted: false, quietTicks: 0, loggedAttached: false };
+    galeSettleStates.set(target, state);
+  }
+  return state;
+}
+
+// Re-binds the document's Web Storage copies to the hot-swapped isolate; their old stub dies.
+function retargetStorageCopiesForHotSwap(
+  ctx: DispatchCtx,
+  target: TargetState,
+  newPs: PageScriptStub,
+  generation: number,
+  url: string,
+): { local?: StorageCopy; session?: StorageCopy } {
+  const lsOrigin = localStorageOrigin(url);
+  if (!lsOrigin) return {};
+  const bind = (storage: LocalStorage): StorageCopy => {
+    let found: StorageCopy | undefined;
+    for (const copy of liveCopies(storage, lsOrigin)) {
+      if (copy.target !== target || copy.generation !== generation) continue;
+      found ??= copy;
+      (copy as unknown as { stub: PageScriptStub }).stub = newPs;
+    }
+    if (found) return found;
+    return new StorageCopy(
+      ctx.browser.targets,
+      target,
+      generation,
+      newPs,
+      storage,
+      lsOrigin,
+      url,
+    );
+  };
+  return {
+    local: bind(localStorageForTarget(ctx, target)),
+    session: bind(sessionStorageForTarget(ctx, target)),
+  };
+}
+
+// Moves a live page's Wasm linear memory into a fresh isolate pre-loaded with its Gale AOT
+// shaders, reattaches them to the restored WebGL programs, and swaps the target's stub. Runs
+// at most once per navigation and never fails the old isolate if anything goes wrong.
+async function hotSwapGalePageScript(
+  ctx: DispatchCtx,
+  target: TargetState,
+  oldPs: PageScriptStub,
+  origin: string,
+): Promise<void> {
+  if (ctx.env.KITESURF_DROP_V8 !== "1") return;
+  if (!origin) return;
+  const generation = target.navigateGeneration;
+  if (target.pageScript !== oldPs) return;
+  if (galeHotSwappedGen.get(target) === generation) return;
+  if (!hasCachedGaleShaders(origin)) return;
+  galeHotSwappedGen.set(target, generation);
+  const started = Date.now();
+  let newPs: PageScriptStub | null = null;
+  let swapped = false;
+  try {
+    if (ctx.browser.wsClosing) return;
+    const meta = await withTimeout(
+      stubQueryDom(oldPs, "snapshotMemoryMeta", {}),
+      GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+      "gale hot-swap snapshotMemoryMeta",
+    );
+    const metaInFlight =
+      (typeof meta.inFlightLoads === "number" ? meta.inFlightLoads : 0) +
+      ctx.browser.networkEvents.getInFlight();
+    if (metaInFlight > 0 || meta.pageLoaded === false) {
+      galeHotSwappedGen.delete(target);
+      return;
+    }
+    const memBytes =
+      typeof meta.memBytes === "number" && Number.isFinite(meta.memBytes)
+        ? Math.max(0, Math.floor(meta.memBytes))
+        : 0;
+    if (memBytes <= 0 || memBytes > GALE_HOT_SWAP_MAX_MEM_BYTES) return;
+    if (
+      ctx.browser.wsClosing ||
+      target.navigateGeneration !== generation ||
+      target.pageScript !== oldPs
+    ) {
+      return;
+    }
+    const url =
+      typeof meta.url === "string" && meta.url ? meta.url : (target.pageScriptUrl ?? target.url);
+    newPs = createWaveWindHotSwapStub({
+      env: ctx.env,
+      ctx: ctx.ctx,
+      key: {
+        connectionId: ctx.connectionId,
+        targetId: target.targetId,
+        navigateGeneration: generation,
+        cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+      },
+      pageOrigin: origin,
+      url,
+      attributionHeaders: ctx.browser.attributionHeaders,
+      mainLoaderId: target.pageScriptLoaderId ?? target.loaderId,
+      extraHeaders: effectiveExtraHeaders(target),
+      capOverrides: ctx.browser.isolateCapOverrides,
+      sandboxOutbound: ctx.browser.sandboxOutbound,
+      isolateStamp: oldPs.isolateStamp,
+    });
+    await withTimeout(
+      stubQueryDom(newPs, "beginMemoryRestore", {
+        memBytes,
+        url,
+        seq: typeof meta.seq === "number" ? meta.seq : 0,
+        timerClockAt: typeof meta.timerClockAt === "number" ? meta.timerClockAt : Date.now(),
+        smoothFrameMs: typeof meta.smoothFrameMs === "number" ? meta.smoothFrameMs : 33,
+        ticksSinceClockMove:
+          typeof meta.ticksSinceClockMove === "number" ? meta.ticksSinceClockMove : 0,
+        width: typeof meta.width === "number" ? meta.width : 1280,
+        height: typeof meta.height === "number" ? meta.height : 720,
+      }),
+      GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+      "gale hot-swap beginMemoryRestore",
+    );
+    let offset = 0;
+    let copiedBytes = 0;
+    while (offset < memBytes) {
+      const length = Math.min(GALE_HOT_SWAP_CHUNK_BYTES, memBytes - offset);
+      const chunk = await withTimeout(
+        stubQueryDom(oldPs, "readMemoryChunk", { offset, length }),
+        GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+        "gale hot-swap readMemoryChunk",
+      );
+      if (chunk?.zero === true) {
+        const skip = typeof chunk.length === "number" && chunk.length > 0 ? chunk.length : length;
+        offset += skip;
+        continue;
+      }
+      const bytes = chunk?.bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+        throw new Error(`readMemoryChunk returned no bytes at offset ${offset}`);
+      }
+      if (
+        ctx.browser.wsClosing ||
+        target.navigateGeneration !== generation ||
+        target.pageScript !== oldPs
+      ) {
+        throw new Error("superseded during memory copy");
+      }
+      const written = await withTimeout(
+        stubQueryDom(newPs, "writeMemoryChunk", { offset, bytes }),
+        GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+        "gale hot-swap writeMemoryChunk",
+      );
+      if (written && written.ok === false) {
+        throw new Error(written.error || `writeMemoryChunk failed at offset ${offset}`);
+      }
+      copiedBytes += bytes.byteLength;
+      offset += bytes.byteLength;
+    }
+    const restored = await withTimeout(
+      stubQueryDom(newPs, "finishMemoryRestore", {}),
+      GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+      "gale hot-swap finishMemoryRestore",
+    );
+    const reattached = typeof restored?.reattached === "number" ? restored.reattached : 0;
+    if ((restored && restored.ok === false) || reattached <= 0) {
+      throw new Error(
+        restored?.error || `finishMemoryRestore attached ${reattached} shaders; keeping old isolate`,
+      );
+    }
+    // Run one canary frame on the restored isolate before retiring the live one so an Edge OOM
+    // or Gale shader trap falls back cleanly instead of leaving a black viewport.
+    await withTimeout(
+      stubQueryDom(newPs, "pumpTasks", { nowMs: Date.now() } as QueryDomArgs<"pumpTasks">),
+      GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+      "gale hot-swap canary pumpTasks",
+    );
+    if (
+      ctx.browser.wsClosing ||
+      target.navigateGeneration !== generation ||
+      target.pageScript !== oldPs
+    ) {
+      throw new Error("superseded after memory restore");
+    }
+    if (target.scriptExecutionDisabled) {
+      try {
+        await stubQueryDom(newPs, "setScriptExecutionDisabled", { disabled: true });
+      } catch {}
+    }
+    if (target.layoutMode && target.layoutMode !== "full") {
+      try {
+        await stubQueryDom(newPs, "setLayoutMode", { mode: target.layoutMode });
+      } catch {}
+    }
+    if (target.domEnabledSessions.size > 0) {
+      try {
+        await stubQueryDom(newPs, "setCdpDomActive", { active: true });
+      } catch {}
+    }
+    const previousLease = target.pageScriptLease;
+    target.pageScript = newPs;
+    target.pageScriptLease = null;
+    previousLease?.release();
+    target.pageScriptLease = ctx.browser.workerBudget.acquire("pageScript");
+    target.blankReady = null;
+    swapped = true;
+    void retireStub(
+      { pageScript: oldPs },
+      "closeTarget",
+      "gale-aot: live hot-swap",
+      { budget: ctx.browser.workerBudget },
+    );
+    const shared = retargetStorageCopiesForHotSwap(ctx, target, newPs, generation, url);
+    installUpstreamEventHandler(ctx, target, newPs, generation, url, shared);
+    const screencast = ctx.browser.screencasts.get(target.targetId);
+    if (screencast) {
+      screencast.lastRenderedMutationSeq = -1;
+      screencast.paintDirty = true;
+      screencast.wake?.();
+    }
+    wakeSceneStream(ctx.browser, target.targetId);
+    const memMiB = (memBytes / (1024 * 1024)).toFixed(2);
+    const copiedMiB = (copiedBytes / (1024 * 1024)).toFixed(2);
+    console.log(
+      `[gale-aot] live hot-swap complete origin=${origin} memMiB=${memMiB} ` +
+        `copiedMiB=${copiedMiB} ms=${Date.now() - started} reattached=${reattached}`,
+    );
+  } catch (err) {
+    if (newPs && !swapped) {
+      try {
+        await disposeStub(
+          newPs,
+          { unload: "background", reason: "gale-aot: live hot-swap failed" },
+          { budget: ctx.browser.workerBudget },
+        );
+      } catch {}
+    }
+    console.warn(
+      `[gale-aot] live hot-swap failed origin=${origin}: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+async function drainGaleEmitted(
+  ctx: DispatchCtx,
+  target: TargetState,
+  ps: PageScriptStub,
+  origin: string,
+  remaining: number = GALE_HARVEST_TICKS,
+): Promise<void> {
+  if (ctx.env.KITESURF_DROP_V8 !== "1") return;
+  const generation = target.navigateGeneration;
+  let result: QueryDomResult<"takeGaleEmitted"> | null = null;
+  try {
+    result = await withTimeout(
+      stubQueryDom(ps, "takeGaleEmitted", {}),
+      PUMP_TASKS_TIMEOUT_MS,
+      "takeGaleEmitted",
+    );
+  } catch {
+    return;
+  }
+  if (!result) return;
+  const done = result;
+  const emitted = Array.isArray(done.emitted) ? done.emitted : [];
+  const stats = done.stats && typeof done.stats === "object" ? done.stats : { attached: 0 };
+  const added = recordGaleShaders(origin, emitted);
+  const attached = typeof stats.attached === "number" ? stats.attached : 0;
+  if (target.navigateGeneration !== generation) return;
+  const settle = galeSettleStateFor(target, generation);
+  if (added > 0) {
+    settle.seenEmitted = true;
+    settle.quietTicks = 0;
+    console.log(`[gale-aot] origin=${origin} newlyCached=${added} stats=${JSON.stringify(stats)}`);
+  } else if (attached > 0 && !settle.loggedAttached) {
+    settle.loggedAttached = true;
+    console.log(`[gale-aot] origin=${origin} newlyCached=0 stats=${JSON.stringify(stats)}`);
+  }
+  const inFlightLoads =
+    (typeof done.inFlightLoads === "number" ? done.inFlightLoads : 0) +
+    ctx.browser.networkEvents.getInFlight();
+  const pageLoaded = done.pageLoaded === true;
+  if (added === 0 && settle.seenEmitted && attached === 0 && pageLoaded && inFlightLoads === 0) {
+    settle.quietTicks += 1;
+  } else if (inFlightLoads > 0) {
+    settle.quietTicks = 0;
+  }
+  if (
+    settle.seenEmitted &&
+    attached === 0 &&
+    pageLoaded &&
+    inFlightLoads === 0 &&
+    target.pageScript === ps &&
+    galeHotSwappedGen.get(target) !== generation &&
+    (settle.quietTicks >= GALE_SETTLE_QUIET_TICKS || remaining <= 1)
+  ) {
+    await hotSwapGalePageScript(ctx, target, ps, origin);
+  }
+}
+
+// Drains shaders the drop-v8 wasm bridge emitted so the next isolate reuses them from cache.
+async function harvestGaleEmitted(
+  ctx: DispatchCtx,
+  target: TargetState,
+  ps: PageScriptStub,
+): Promise<void> {
+  if (ctx.env.KITESURF_DROP_V8 !== "1") return;
+  if (target.pageScript !== ps) return;
+  const generation = target.navigateGeneration;
+  let state = galeHarvestTicks.get(target);
+  if (!state || state.generation !== generation) {
+    state = { generation, remaining: GALE_HARVEST_TICKS };
+    galeHarvestTicks.set(target, state);
+  }
+  if (state.remaining <= 0) return;
+  state.remaining -= 1;
+  await drainGaleEmitted(
+    ctx,
+    target,
+    ps,
+    pageScriptOriginOf(target.pageScriptUrl ?? target.url),
+    state.remaining,
+  );
+}
 
 async function pumpPageTasks(
+  ctx: DispatchCtx,
   target: TargetState,
   timeoutMs: number = PUMP_TASKS_TIMEOUT_MS,
   armWakeAfterSeq?: number,
@@ -4146,9 +4505,12 @@ async function pumpPageTasks(
     const args: QueryDomArgs<"pumpTasks"> & { nowMs: number } = {
       armWakeAfterSeq,
       frameIntervalMs,
-      nowMs: Date.now(),
+      nowMs: makeWallClock(ctx.env)(),
     };
     const r = await withTimeout(stubQueryDom(ps, "pumpTasks", args), timeoutMs, "pumpTasks");
+    try {
+      await harvestGaleEmitted(ctx, target, ps);
+    } catch {}
     return {
       seq: typeof r?.seq === "number" ? r.seq : 0,
       animating: r?.animating === true,
@@ -4183,7 +4545,7 @@ function drivePageTasks(ctx: DispatchCtx, target: TargetState, loaded: Promise<u
       ) {
         return;
       }
-      const r = await pumpPageTasks(target);
+      const r = await pumpPageTasks(ctx, target);
       if (!r || r.pumped < 0) return;
       if (r.pumped > 0) {
         idleSince = null;
@@ -4222,7 +4584,7 @@ function scheduleNetworkIdleEmit(
       const leftMs = NETWORK_IDLE_MAX_WAIT_MS - (Date.now() - start);
       if (leftMs <= 0) break;
       if (!browser.screencasts.has(target.targetId)) {
-        await pumpPageTasks(target, Math.min(leftMs, PUMP_TASKS_TIMEOUT_MS));
+        await pumpPageTasks(ctx, target, Math.min(leftMs, PUMP_TASKS_TIMEOUT_MS));
       }
       if (browser.wsClosing) return;
       tracker.drain();
@@ -7090,6 +7452,7 @@ async function screencastLoop(
         ![...target.frames.values()].some((f) => f.pageScript);
       state.paintDirty = false;
       const pump = await pumpPageTasks(
+        ctx,
         target,
         PUMP_TASKS_TIMEOUT_MS,
         canIdle ? state.lastRenderedMutationSeq : undefined,

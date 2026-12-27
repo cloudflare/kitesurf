@@ -19,12 +19,12 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_element, get_property, plain_array_items, set_property};
 
 use crate::state::make_js_array;
-use crate::strings::intern_js_str;
+use crate::strings::{intern_js_str, with_js_str};
 
 use super::{
     arg_bool, arg_f32, arg_i32, arg_str, arg_u32, ctx_node, install_fn, make_active_info,
-    param_to_js, read_buffer_bytes, read_f32_list, read_i32_list, read_u32_list, unwrap_handle,
-    unwrap_uniform_loc, with_gl, with_gl_by_node, wrap_handle, wrap_uniform_loc,
+    on_program_linked, param_to_js, read_buffer_bytes, read_f32_list, read_i32_list, read_u32_list,
+    unwrap_handle, unwrap_uniform_loc, with_gl, with_gl_by_node, wrap_handle, wrap_uniform_loc,
     write_buffer_bytes,
 };
 
@@ -394,6 +394,7 @@ trait UniformElem: Copy {
     const KIND: TypedArrayKind;
     const ZERO: Self;
     fn decode_le(chunk: [u8; 4]) -> Self;
+    fn from_f64(number: f64) -> Self;
     fn read_list(
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
@@ -408,6 +409,9 @@ impl UniformElem for f32 {
     const ZERO: Self = 0.0;
     fn decode_le(chunk: [u8; 4]) -> Self {
         Self::from_le_bytes(chunk)
+    }
+    fn from_f64(number: f64) -> Self {
+        number as f32
     }
     fn read_list(
         vm: &mut Vm,
@@ -426,6 +430,14 @@ impl UniformElem for i32 {
     fn decode_le(chunk: [u8; 4]) -> Self {
         Self::from_le_bytes(chunk)
     }
+    fn from_f64(number: f64) -> Self {
+        if number.is_nan() || number.is_infinite() {
+            return 0;
+        }
+        number
+            .trunc()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    }
     fn read_list(
         vm: &mut Vm,
         host: &mut dyn HostHooks<Vm>,
@@ -442,6 +454,15 @@ impl UniformElem for u32 {
     const ZERO: Self = 0;
     fn decode_le(chunk: [u8; 4]) -> Self {
         Self::from_le_bytes(chunk)
+    }
+    fn from_f64(number: f64) -> Self {
+        if number.is_nan() || number <= 0.0 {
+            return 0;
+        }
+        if number >= f64::from(u32::MAX) {
+            return u32::MAX;
+        }
+        number.trunc() as u32
     }
     fn read_list(
         vm: &mut Vm,
@@ -478,7 +499,123 @@ fn read_typed_stack<T: UniformElem>(
     Some(elements)
 }
 
-/// Calls `f` with a typed array's values, using a stack buffer for small views.
+/// Reads a small JS array into `out`; `None` defers to the generic reader.
+fn read_array_stack<T: UniformElem>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    src_offset: usize,
+    src_length: usize,
+    out: &mut [T],
+) -> Option<usize> {
+    let id = value.as_object()?;
+    if vm.heap.kind_of(id) != ObjectKind::Array {
+        return None;
+    }
+    let available = array_like_len(vm, host, value);
+    if src_offset >= available {
+        return Some(0);
+    }
+    let count = if src_length > 0 {
+        src_length.min(available - src_offset)
+    } else {
+        available - src_offset
+    };
+    if count > out.len() {
+        return None;
+    }
+    for (slot, index) in out.iter_mut().zip(src_offset..src_offset + count) {
+        let key = element_key(index);
+        let item = get_element(vm, host, value, key).unwrap_or(Value::UNDEFINED);
+        *slot = T::from_f64(array_number(vm, host, item));
+    }
+    Some(count)
+}
+
+/// Reads an array-like `length` the way `webgl::array_like_len` does.
+fn array_like_len(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, val: Value) -> usize {
+    if let Some(id) = val.as_object()
+        && let Some(parts) = view_parts(vm, id)
+    {
+        return parts.length as usize;
+    }
+    let atom = vm.intern("length");
+    let Ok(length) = get_property(vm, host, val, atom) else {
+        return 0;
+    };
+    let number = array_number(vm, host, length);
+    if number.is_finite() && number > 0.0 {
+        number.min(f64::from(u32::MAX)) as usize
+    } else {
+        0
+    }
+}
+
+/// Builds an element key matching `webgl::element_key`.
+fn element_key(index: usize) -> Value {
+    match u32::try_from(index) {
+        Ok(key) => Value::from_u32(key),
+        Err(_) => Value::from_number(index as f64),
+    }
+}
+
+/// Converts an element to `f64` with `webgl::f64_of` semantics.
+fn array_number(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> f64 {
+    if let Some(number) = value.as_f64() {
+        return number;
+    }
+    if let Some(boolean) = value.as_bool() {
+        return if boolean { 1.0 } else { 0.0 };
+    }
+    if value.is_null() {
+        return 0.0;
+    }
+    if value.is_undefined() {
+        return f64::NAN;
+    }
+    if value.is_string() {
+        let text = with_js_str(vm, value, |s| s.to_owned());
+        return parse_numeric_string(&text);
+    }
+    if value.is_object() {
+        let primitive = primitive_number(vm, host, value);
+        return array_number(vm, host, primitive);
+    }
+    f64::NAN
+}
+
+/// Coerces an object to its first callable `valueOf`/`toString` primitive.
+fn primitive_number(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Value {
+    if !value.is_object() {
+        return value;
+    }
+    for method in ["valueOf", "toString"] {
+        let atom = vm.intern(method);
+        if let Ok(function) = get_property(vm, host, value, atom)
+            && wind::vm::is_callable(vm, function)
+            && let Ok(result) = vm.call_value(function, value, &[], host)
+            && !result.is_object()
+        {
+            return result;
+        }
+    }
+    Value::UNDEFINED
+}
+
+/// Parses a numeric string the way `webgl::parse_numeric_string` does.
+fn parse_numeric_string(text: &str) -> f64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if let Ok(number) = trimmed.parse::<f64>() {
+        return number;
+    }
+    let stripped = trimmed.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    stripped.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Calls `f` with array-like values, using a stack buffer for small inputs.
 fn with_uniform_values<T: UniformElem, R>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -489,6 +626,9 @@ fn with_uniform_values<T: UniformElem, R>(
 ) -> R {
     let mut stack = [T::ZERO; STACK_VALUES];
     if let Some(elements) = read_typed_stack(vm, value, src_offset, src_length, &mut stack) {
+        return f(vm, host, &stack[..elements]);
+    }
+    if let Some(elements) = read_array_stack(vm, host, value, src_offset, src_length, &mut stack) {
         return f(vm, host, &stack[..elements]);
     }
     let values = T::read_list(vm, host, value, src_offset, src_length);
@@ -1253,6 +1393,7 @@ fn link_program(
     if let Some((_, id)) = handle_id(vm, host, this, args, 0, "WebGLProgram") {
         let _ = with_gl(vm, host, this, true, |ctx, _| {
             let _ = ctx.link_program(id);
+            on_program_linked(ctx, id);
         });
     }
     Ok(Value::UNDEFINED)

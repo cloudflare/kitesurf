@@ -375,6 +375,8 @@ interface GetOrCreatePageScriptOptions {
   prefetchedStylesheets?: PrefetchedStylesheets | null;
   /** Extra modules and the host class name for this isolate (EngineHost.pageIsolate). */
   pageIsolate?: { modules?: Record<string, string>; hostClassName?: string };
+  /** Reuses an isolate stamp across a live hot-swap so Runtime/compiled-script handles survive. */
+  isolateStamp?: string;
 }
 
 // Conservative per-isolate module-map cap under outbound's 8 MiB asset cache budget.
@@ -396,6 +398,7 @@ export function getOrCreatePageScript({
   sandboxOutbound,
   prefetchedStylesheets,
   pageIsolate,
+  isolateStamp: reuseIsolateStamp,
 }: GetOrCreatePageScriptOptions): PageScriptStub {
   const cx = ctx as CtxWithExports;
   const wall = makeWallClock(env);
@@ -405,7 +408,10 @@ export function getOrCreatePageScript({
   // parseKsErrLine): page JS can spoof console prefixes, not this.
   const tailToken = crypto.randomUUID();
   // Routes Runtime handles and compiled-script ids back to the isolate that minted them.
-  const isolateStamp = crypto.randomUUID();
+  const isolateStamp =
+    typeof reuseIsolateStamp === "string" && reuseIsolateStamp
+      ? reuseIsolateStamp
+      : crypto.randomUUID();
 
   if (env.KITESURF_DROP_V8 === "1") {
     return getOrCreateWaveWindPageScript({
@@ -709,8 +715,102 @@ export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};
   return session;
 }
 
-// Loads the opt-in wave-wind page isolate (KITESURF_DROP_V8=1) directly, with only its own two
-// modules so no dom-shim, page-script or core wasm enters the isolate.
+export interface CachedGaleShader {
+  digest: string;
+  inputs: number;
+  uniforms: number;
+  wasm: Uint8Array;
+}
+
+const MAX_GALE_ORIGINS = 16;
+const MAX_GALE_SHADERS_PER_ORIGIN = 32;
+const MAX_GALE_SHADER_BYTES = 64 * 1024;
+const galeShaderCache = new Map<string, Map<string, CachedGaleShader>>();
+
+// Caches a page's newly emitted Gale shader modules by origin for the next isolate load.
+export function recordGaleShaders(
+  origin: string,
+  entries: ReadonlyArray<{
+    digest: string;
+    inputs: number;
+    uniforms: number;
+    wasmBase64: string;
+  }>,
+): number {
+  if (entries.length === 0) return 0;
+  let shaders = galeShaderCache.get(origin);
+  let added = 0;
+  for (const entry of entries) {
+    if (!entry || typeof entry.digest !== "string" || !entry.digest) continue;
+    if (typeof entry.wasmBase64 !== "string" || !entry.wasmBase64) continue;
+    if (typeof entry.inputs !== "number" || !Number.isFinite(entry.inputs)) continue;
+    if (typeof entry.uniforms !== "number" || !Number.isFinite(entry.uniforms)) continue;
+    if (shaders?.has(entry.digest)) continue;
+    if (shaders && shaders.size >= MAX_GALE_SHADERS_PER_ORIGIN) break;
+    let wasm: Uint8Array;
+    try {
+      const bin = atob(entry.wasmBase64);
+      if (bin.length === 0 || bin.length > MAX_GALE_SHADER_BYTES) continue;
+      wasm = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    } catch {
+      continue;
+    }
+    if (!shaders) {
+      if (galeShaderCache.size >= MAX_GALE_ORIGINS) {
+        const oldest = galeShaderCache.keys().next();
+        if (!oldest.done) galeShaderCache.delete(oldest.value);
+      }
+      shaders = new Map();
+      galeShaderCache.set(origin, shaders);
+    }
+    shaders.set(entry.digest, {
+      digest: entry.digest,
+      inputs: Math.max(0, Math.trunc(entry.inputs)),
+      uniforms: Math.max(0, Math.trunc(entry.uniforms)),
+      wasm,
+    });
+    added += 1;
+  }
+  return added;
+}
+
+export function hasCachedGaleShaders(origin: string): boolean {
+  const shaders = galeShaderCache.get(origin);
+  return !!shaders && shaders.size > 0;
+}
+
+// Spawns a fresh wave-wind isolate for a live hot-swap, carrying the origin's cached Gale shaders.
+export function createWaveWindHotSwapStub(args: {
+  env: GetOrCreatePageScriptOptions["env"];
+  ctx: SessionContext;
+  key: PageScriptKey;
+  pageOrigin: string;
+  url: string;
+  attributionHeaders: Record<string, string>;
+  mainLoaderId: string;
+  extraHeaders: Record<string, string>;
+  capOverrides: PageIsolateCapOverrides | undefined;
+  sandboxOutbound: SandboxOutboundOverride;
+  isolateStamp?: string;
+}): PageScriptStub {
+  return getOrCreatePageScript({
+    env: args.env,
+    ctx: args.ctx,
+    key: args.key,
+    pageOrigin: args.pageOrigin,
+    startupInput: { url: args.url },
+    attributionHeaders: args.attributionHeaders,
+    mainLoaderId: args.mainLoaderId,
+    extraHeaders: args.extraHeaders,
+    initTimings: undefined,
+    capOverrides: args.capOverrides,
+    sandboxOutbound: args.sandboxOutbound,
+    isolateStamp: args.isolateStamp,
+  });
+}
+
+// Loads the opt-in wave-wind page isolate (KITESURF_DROP_V8=1) directly with its own modules, so
+// no dom-shim, page-script or core wasm enters the isolate.
 function getOrCreateWaveWindPageScript(args: {
   env: GetOrCreatePageScriptOptions["env"];
   ctx: SessionContext;
@@ -754,6 +854,30 @@ function getOrCreateWaveWindPageScript(args: {
     cookieKey: args.key.cookieKey ?? "",
     pixelFree,
   };
+  const cachedGale = galeShaderCache.get(args.pageOrigin);
+  const galeModules: PageScriptModules = {};
+  if (cachedGale && cachedGale.size > 0) {
+    const galeImportLines: string[] = [];
+    const galeEntryLines: string[] = [];
+    let gi = 0;
+    for (const entry of cachedGale.values()) {
+      const modName = `gale_${gi}.wasm`;
+      galeModules[modName] = { wasm: entry.wasm };
+      galeImportLines.push(`import m${gi} from "./${modName}";`);
+      galeEntryLines.push(
+        `  { digest: ${JSON.stringify(entry.digest)}, inputs: ${entry.inputs}, ` +
+          `uniforms: ${entry.uniforms}, mod: m${gi} },`,
+      );
+      gi++;
+    }
+    galeModules["gale_manifest.js"] =
+      `${galeImportLines.join("\n")}\nexport default [\n${galeEntryLines.join("\n")}\n];\n`;
+    console.log(
+      `[gale-aot] injecting ${cachedGale.size} pre-compiled shader(s) for ${args.pageOrigin}`,
+    );
+  } else {
+    galeModules["gale_manifest.js"] = "export default [];";
+  }
   const code: WorkerLoaderWorkerCode = {
     compatibilityDate: PAGE_SCRIPT_COMPAT_DATE,
     ...pageScriptCompatOptions(args.env),
@@ -761,6 +885,7 @@ function getOrCreateWaveWindPageScript(args: {
     modules: {
       "worker.js": waveWindWorkerSource,
       "wave_wind.wasm": { wasm: waveWindWasmModule },
+      ...galeModules,
     },
     env: {
       KS_ISOLATE_STAMP: args.isolateStamp,

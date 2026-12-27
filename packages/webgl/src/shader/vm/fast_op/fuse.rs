@@ -1165,7 +1165,7 @@ fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
 
 /// Fuses an integer-counter `for (int i = 0; i < N; i++)` Mandelbrot escape loop whose header is
 /// `IntBin(LtS)` + `And` + `LoopPush` and whose tail is `MaskPop` + `IntBin(Add)` + `MaskedMov`
-/// + `LoopEnd`. Encodes `d = 1` on `Tag::LoopEscapeChain` and leaves the ten trailing words in
+/// and `LoopEnd`. Encodes `d = 1` on `Tag::LoopEscapeChain` and leaves the ten trailing words in
 /// place for `exec_loop_escape_chain::<true>` and any jump into the tail.
 fn fuse_loop_escape_int(raw: &[FastOp], i: usize) -> Option<FastOp> {
     let hdr_cmp = raw[i];

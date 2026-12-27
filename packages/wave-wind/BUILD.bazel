@@ -46,7 +46,9 @@ rust_shared_library(
     platform = "//bazel/rust:wasm32_scene_host",
     rustc_flags = [
         "-Copt-level=s",
-        "-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+        "-Ctarget-feature=+simd128,+relaxed-simd,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+        "-Clink-arg=--export-table",
+        "-Clink-arg=--growable-table",
         "-Zlocation-detail=none",
     ],
     tags = ["manual"],
@@ -112,7 +114,7 @@ while i < len(data):
             kind = payload[j]
             j += 1
             index, j = uleb(payload, j)
-            if name == "memory" or name.startswith("ww_"):
+            if name in ("memory", "__indirect_function_table") or name.startswith(("ww_", "webgl_gale_")):
                 entries += encode_uleb(name_len) + name.encode()
                 entries += bytes([kind]) + encode_uleb(index)
                 kept += 1
@@ -123,7 +125,10 @@ while i < len(data):
 open(dst, "wb").write(out)
 PY
         $(execpath //bazel:wasm_opt) -O3 \\
+            --memory-packing \\
+            --one-caller-inline-max-function-size=150 \\
             --enable-simd \\
+            --enable-relaxed-simd \\
             --enable-bulk-memory \\
             --enable-nontrapping-float-to-int \\
             --enable-sign-ext \\

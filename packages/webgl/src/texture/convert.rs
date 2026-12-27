@@ -313,10 +313,6 @@ pub(super) fn zeroed_texels(width: u32, height: u32, is_float: bool) -> TexelDat
     zeroed_texels_depth(width, height, 1, is_float)
 }
 
-/// Levels with fewer texels stay in expanded `U8`/`F32` storage so the hot, L2-resident
-/// samplers keep their zero-trap kernels and never pay a per-texel unpack branch.
-pub(super) const PACK_MIN_TEXELS: usize = 262_144;
-
 /// Zeroed U8 storage for an 8-bit integer format; alpha is integer `1` when absent.
 pub(super) fn zeroed_u8_integer(
     width: u32,
@@ -345,6 +341,17 @@ pub(super) fn zeroed_for_format(
     height: u32,
     depth: u32,
     format: TexFormat,
+) -> TexelData {
+    zeroed_for_format_with_min(width, height, depth, format, PACK_MIN_TEXELS)
+}
+
+/// `zeroed_for_format` with the packing threshold `min_texels` (`PACK_MIN_TEXELS` default).
+pub(super) fn zeroed_for_format_with_min(
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: TexFormat,
+    min_texels: usize,
 ) -> TexelData {
     let texels = (width as usize)
         .saturating_mul(height as usize)
@@ -394,7 +401,7 @@ pub(super) fn zeroed_for_format(
         }
         return TexelData::F32(Rc::new(data));
     }
-    if texels >= PACK_MIN_TEXELS {
+    if texels >= min_texels {
         match format {
             TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => {
                 return TexelData::R8(vec![0; texels]);
@@ -454,6 +461,15 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
 
 /// Stored bytes one level of `format` holds, matching `zeroed_for_format` and `pack_decoded`.
 pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
+    stored_level_bytes_with_min(format, texels, PACK_MIN_TEXELS)
+}
+
+/// `stored_level_bytes` with the packing threshold `min_texels` (`PACK_MIN_TEXELS` default).
+pub(super) fn stored_level_bytes_with_min(
+    format: TexFormat,
+    texels: usize,
+    min_texels: usize,
+) -> usize {
     if format.is_depth() {
         return texels.saturating_mul(4);
     }
@@ -472,7 +488,7 @@ pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
     if format.is_float() || format.is_integer() {
         return texels.saturating_mul(16);
     }
-    if texels >= PACK_MIN_TEXELS {
+    if texels >= min_texels {
         match format {
             TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => return texels,
             TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => return texels.saturating_mul(2),
@@ -524,6 +540,18 @@ pub(super) fn pack_decoded(
     height: u32,
     depth: u32,
 ) -> TexelData {
+    pack_decoded_with_min(data, format, width, height, depth, PACK_MIN_TEXELS)
+}
+
+/// `pack_decoded` with the packing threshold `min_texels` (`PACK_MIN_TEXELS` default).
+pub(super) fn pack_decoded_with_min(
+    data: TexelData,
+    format: TexFormat,
+    width: u32,
+    height: u32,
+    depth: u32,
+    min_texels: usize,
+) -> TexelData {
     let texels = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(depth.max(1) as usize);
@@ -543,7 +571,7 @@ pub(super) fn pack_decoded(
         }
         return TexelData::Depth(d.chunks_exact(4).map(|px| px[0]).collect());
     }
-    if texels < PACK_MIN_TEXELS {
+    if texels < min_texels {
         return data;
     }
     let TexelData::U8(d) = &data else { return data };

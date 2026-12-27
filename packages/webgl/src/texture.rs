@@ -43,6 +43,10 @@ pub const MAX_TEXTURE_DIM: u32 = 4096;
 /// Highest mip level index accepted by `upload_2d` and `sub_image_2d`.
 const MAX_MIP_LEVELS: usize = 32;
 
+/// Levels with fewer texels stay in expanded `U8`/`F32` storage so the hot, L2-resident
+/// samplers keep their zero-trap kernels and never pay a per-texel unpack branch.
+pub(crate) const PACK_MIN_TEXELS: usize = 262_144;
+
 /// Address mode for one texture axis (`GL_TEXTURE_WRAP_S` / `GL_TEXTURE_WRAP_T`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WrapMode {
@@ -818,6 +822,25 @@ impl MipLevel {
     }
 }
 
+/// Padded seamless-sampling grid of one cube face level: `(size + 2)` texels per edge.
+#[derive(Clone, Debug)]
+pub(crate) enum CubeBorder {
+    /// Expanded RGBA8 texels, four bytes each.
+    U8(Box<[[u8; 4]]>),
+    /// Packed RGB565 texels, two bytes each.
+    Rgb565(Box<[u16]>),
+}
+
+impl CubeBorder {
+    /// Bytes held by the padded texel grid.
+    pub(crate) fn byte_size(&self) -> usize {
+        match self {
+            Self::U8(texels) => texels.len() * 4,
+            Self::Rgb565(texels) => texels.len() * 2,
+        }
+    }
+}
+
 /// Zeroes the green and blue channels of a sampled depth texture for the WebGL 2
 /// `(D, 0, 0, 1)` swizzle; leaves alpha untouched so out-of-range fetches stay `(0, 0, 0, 0)`.
 #[inline(always)]
@@ -866,11 +889,19 @@ pub struct Texture {
     /// True once `bindTexture` has assigned this texture to a target.
     pub ever_bound: bool,
     faces: Vec<Vec<MipLevel>>,
+    /// Padded seamless border grid per face and mip level; empty until rebuilt.
+    pub(crate) cube_borders: [Vec<Option<CubeBorder>>; 6],
     /// Level count fixed by `allocate_storage` (`texStorage2D`), or `None` when mutable.
     immutable_levels: Option<usize>,
 }
 
 impl Texture {
+    /// Padded seamless grid of one cube face level when built and valid.
+    #[inline(always)]
+    pub(crate) fn cube_border(&self, face: usize, level: usize) -> Option<&CubeBorder> {
+        self.cube_borders.get(face)?.get(level)?.as_ref()
+    }
+
     /// True when this texture's levels hold a depth format, including levels promoted to
     /// `F32` storage that keep their depth format tag.
     #[inline(always)]

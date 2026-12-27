@@ -972,12 +972,21 @@ impl GlContext {
         // decoder packs narrow formats, so the budget charges the real packed size.
         let old = tex.level_bytes(face, level as usize);
         let old_total = tex.byte_size();
+        let pack_min_texels = self.quality.pack_min_texels;
         let new = if compact_u8_float || (data.is_none() && fmt == TexFormat::Rgba32F) {
             (upload_w as usize)
                 .saturating_mul(upload_h as usize)
                 .saturating_mul(4)
         } else {
-            Texture::estimate_stored_bytes(upload_w, upload_h, 1, fmt, format, dtype)
+            Texture::estimate_stored_bytes_with_min(
+                upload_w,
+                upload_h,
+                1,
+                fmt,
+                format,
+                dtype,
+                pack_min_texels,
+            )
         };
         if !self.fits_after_eviction(old, new, None) {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -989,7 +998,7 @@ impl GlContext {
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
             };
-            tex.upload_2d_src(
+            tex.upload_2d_src_with_min(
                 face,
                 level as usize,
                 upload_w,
@@ -999,6 +1008,7 @@ impl GlContext {
                 dtype,
                 data,
                 unpack,
+                pack_min_texels,
             )
         };
         if let Err(code) = uploaded {
@@ -1017,7 +1027,7 @@ impl GlContext {
         // charges the 2 B/texel copy, not the pre-pack estimate.
         if self.quality.rgb565_diffuse {
             if let Some(tex) = self.textures.get_mut(&id) {
-                tex.pack_rgb565_diffuse();
+                tex.pack_rgb565_diffuse_with_min(pack_min_texels);
             }
         }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
@@ -1047,6 +1057,7 @@ impl GlContext {
         data: Option<&[u8]>,
     ) -> Option<(u32, u32, Vec<u8>)> {
         let limit = self.quality.pressure_downscale_bytes;
+        let pack_min_texels = self.quality.pack_min_texels;
         if limit == 0 || level != 0 || (width <= 512 && height <= 512) {
             return None;
         }
@@ -1064,7 +1075,15 @@ impl GlContext {
         if width == 0 || height == 0 || src.len() < needed {
             return None;
         }
-        let est = Texture::estimate_stored_bytes(width, height, 1, fmt, format, dtype);
+        let est = Texture::estimate_stored_bytes_with_min(
+            width,
+            height,
+            1,
+            fmt,
+            format,
+            dtype,
+            pack_min_texels,
+        );
         if self.memory_used_bytes().saturating_add(est) <= limit {
             return None;
         }
@@ -1386,10 +1405,17 @@ impl GlContext {
             TextureTarget::Tex2D | TextureTarget::Tex2DArray | TextureTarget::Tex3D => 1usize,
         };
         // Sum the exact packed per-level allocation for every face before touching the texture.
+        let pack_min_texels = self.quality.pack_min_texels;
         let mut new = 0usize;
         let (mut w, mut h) = (width, height);
         for _ in 0..levels {
-            new = new.saturating_add(Texture::estimate_storage_level_bytes(w, h, 1, fmt));
+            new = new.saturating_add(Texture::estimate_storage_level_bytes_with_min(
+                w,
+                h,
+                1,
+                fmt,
+                pack_min_texels,
+            ));
             w = (w / 2).max(1);
             h = (h / 2).max(1);
         }
@@ -1403,7 +1429,7 @@ impl GlContext {
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
             };
-            tex.allocate_storage_fmt(levels as u32, width, height, fmt)
+            tex.allocate_storage_fmt_with_min(levels as u32, width, height, fmt, pack_min_texels)
         };
         if let Err(code) = allocated {
             self.set_error(code);
@@ -1613,11 +1639,12 @@ impl GlContext {
         };
         let old = tex.level_bytes(0, level as usize);
         let old_total = tex.byte_size();
+        let pack_min_texels = self.quality.pack_min_texels;
         // Charge the packed stored size, which is 4 B/texel for depth and narrow formats.
         let new = if compact_u8_float || (data.is_none() && fmt == TexFormat::Rgba32F) {
             Self::volume_bytes(w, h, d, 4)
         } else {
-            Texture::estimate_stored_bytes(w, h, d, fmt, format, dtype)
+            Texture::estimate_stored_bytes_with_min(w, h, d, fmt, format, dtype, pack_min_texels)
         };
         if !self.fits_after_eviction(old, new, None) {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -1631,7 +1658,18 @@ impl GlContext {
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
             };
-            tex.upload_3d(level as usize, w, h, d, fmt, format, dtype, data, unpack)
+            tex.upload_3d_with_min(
+                level as usize,
+                w,
+                h,
+                d,
+                fmt,
+                format,
+                dtype,
+                data,
+                unpack,
+                pack_min_texels,
+            )
         };
         if let Err(code) = uploaded {
             self.set_error(code);
@@ -1898,10 +1936,17 @@ impl GlContext {
         let Some(tex) = self.textures.get(&id) else {
             return;
         };
+        let pack_min_texels = self.quality.pack_min_texels;
         let mut new = 0usize;
         let (mut lw, mut lh, mut ld) = (w, h, d);
         for _ in 0..levels {
-            new = new.saturating_add(Texture::estimate_storage_level_bytes(lw, lh, ld, fmt));
+            new = new.saturating_add(Texture::estimate_storage_level_bytes_with_min(
+                lw,
+                lh,
+                ld,
+                fmt,
+                pack_min_texels,
+            ));
             lw = (lw / 2).max(1);
             lh = (lh / 2).max(1);
             // Only a 3D texture halves depth; an array keeps every layer at every level.
@@ -1922,7 +1967,7 @@ impl GlContext {
             let Some(tex) = self.textures.get_mut(&id) else {
                 return;
             };
-            tex.storage_3d(levels as u32, fmt, w, h, d)
+            tex.storage_3d_with_min(levels as u32, fmt, w, h, d, pack_min_texels)
         };
         if let Err(code) = allocated {
             self.set_error(code);
@@ -2237,12 +2282,13 @@ impl GlContext {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
+        let pack_min_texels = self.quality.pack_min_texels;
         let Some(tex) = self.textures.get_mut(&id) else {
             return;
         };
         tex.generate_mipmaps();
         if self.quality.rgb565_diffuse {
-            tex.pack_rgb565_diffuse();
+            tex.pack_rgb565_diffuse_with_min(pack_min_texels);
         }
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old_total, new_total);
@@ -2677,9 +2723,10 @@ impl GlContext {
         } else {
             let mut bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
             mask_copied_rgba8(&mut bytes, fmt);
+            let pack_min_texels = self.quality.pack_min_texels;
             if let Some(tex) = self.textures.get_mut(&id) {
                 if tex
-                    .upload_2d_src(
+                    .upload_2d_src_with_min(
                         face,
                         level as usize,
                         width as u32,
@@ -2689,6 +2736,7 @@ impl GlContext {
                         TexDataType::UnsignedByte,
                         Some(&bytes),
                         UnpackParams::default(),
+                        pack_min_texels,
                     )
                     .is_err()
                 {

@@ -110,6 +110,8 @@ impl Rasterizer {
                     point_coord_x: Lane16::zero(),
                     point_coord_y: Lane16::zero(),
                 }),
+                gale_descs: Box::new([GaleTex2DDesc::default(); GALE_MAX_TEX2D_UNITS]),
+                gale_cube_descs: Box::new([GaleCubeDesc::default(); GALE_MAX_CUBE_UNITS]),
                 line_a: [0.0; MAX_VERTEX_FLOATS],
                 line_b: [0.0; MAX_VERTEX_FLOATS],
                 line_vary: [0.0; MAX_VARYING_SLOTS],

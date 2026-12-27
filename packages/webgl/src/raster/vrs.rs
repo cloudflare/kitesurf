@@ -5,9 +5,7 @@
 use super::*;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{
-    i32x4_shuffle, i64x2_extract_lane, u32x4_all_true, u32x4_ge, v128_and, v128_any_true,
-};
+use core::arch::wasm32::{i32x4_shuffle, i64x2_extract_lane};
 
 /// Intersects the covered and early-Z bytes of one packed VRS quad mask.
 #[inline(always)]
@@ -109,6 +107,8 @@ impl Default for Batch {
             tape_regs: [Lane16::zero(); 32],
             builtins: Box::new(zero_builtins()),
             zero_builtins: Box::new(zero_builtins()),
+            gale_descs: Box::new([GaleTex2DDesc::default(); GALE_MAX_TEX2D_UNITS]),
+            gale_cube_descs: Box::new([GaleCubeDesc::default(); GALE_MAX_CUBE_UNITS]),
             line_a: [0.0; MAX_VERTEX_FLOATS],
             line_b: [0.0; MAX_VERTEX_FLOATS],
             line_vary: [0.0; MAX_VARYING_SLOTS],
@@ -322,11 +322,44 @@ pub(super) fn blend_fast_vrs_coeffs(
     }
 }
 
+/// Updates one sanitized depth quad's Hi-Z block, outlined so the flush loop keeps no vectors.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn vrs_depth_hiz(
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    z3: f32,
+    non_finite: u32,
+    m: u32,
+    px0: i32,
+    py0: i32,
+    tile_x: i32,
+    tile_y: i32,
+    hiz_written: &mut [u64; 16],
+    hiz_written_z: &mut [f32; 16],
+) -> bool {
+    note_block_quad(
+        hiz_written,
+        hiz_written_z,
+        px0,
+        py0,
+        tile_x,
+        tile_y,
+        z0,
+        z1,
+        z2,
+        z3,
+        non_finite,
+        m,
+    )
+}
+
 /// Commits one quad's full-resolution depth into the tile cache and updates Hi-Z tracking.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn vrs_depth_quad(
-    cache: &mut TileCache,
+    depth: &mut [f32; TILE_PIXELS],
     z: Lane4,
     m: u32,
     at0: usize,
@@ -341,42 +374,46 @@ fn vrs_depth_quad(
     hiz_written: &mut [u64; 16],
     hiz_written_z: &mut [f32; 16],
 ) -> bool {
+    let at0 = at0 & TILE_MASK;
+    let at1 = at1 & TILE_MASK;
+    let at2 = at2 & TILE_MASK;
+    let at3 = at3 & TILE_MASK;
     let (zl, non_finite) = sanitize_depth_lane_masked(z);
     let zs = zl.to_f32s();
     let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
     if m == 0xF {
-        cache.depth[at0] = z0;
-        cache.depth[at1] = z1;
-        cache.depth[at2] = z2;
-        cache.depth[at3] = z3;
+        depth[at0] = z0;
+        depth[at1] = z1;
+        depth[at2] = z2;
+        depth[at3] = z3;
     } else {
         if m & 1 != 0 {
-            cache.depth[at0] = z0;
+            depth[at0] = z0;
         }
         if m & 2 != 0 {
-            cache.depth[at1] = z1;
+            depth[at1] = z1;
         }
         if m & 4 != 0 {
-            cache.depth[at2] = z2;
+            depth[at2] = z2;
         }
         if m & 8 != 0 {
-            cache.depth[at3] = z3;
+            depth[at3] = z3;
         }
     }
     track
-        && note_block_quad(
-            hiz_written,
-            hiz_written_z,
-            px0,
-            py0,
-            tile_x,
-            tile_y,
+        && vrs_depth_hiz(
             z0,
             z1,
             z2,
             z3,
             non_finite,
             m,
+            px0,
+            py0,
+            tile_x,
+            tile_y,
+            hiz_written,
+            hiz_written_z,
         )
 }
 
@@ -402,42 +439,114 @@ fn pack_rgba8_slot_v128(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u32) -
     v128_or(px, i32x4_splat(alpha_or as i32))
 }
 
-/// Borrows two distinct rows of a 32-row table, wrapping the second row after row 31.
+/// Borrows two distinct rows of a 32-row table, wrapping the second row after row 31;
+/// returns `None` when the rows alias or fall outside the table.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn split_row_pair<T>(rows: &mut [T], r0: usize, r1: usize) -> (&mut T, &mut T) {
-    if r0 < r1 {
-        let (head, tail) = rows.split_at_mut(r1);
-        (&mut head[r0], &mut tail[0])
-    } else {
-        let (head, tail) = rows.split_at_mut(r0);
-        (&mut tail[0], &mut head[r1])
+fn split_row_pair<T>(rows: &mut [T], r0: usize, r1: usize) -> Option<(&mut T, &mut T)> {
+    if r0 == r1 {
+        return None;
     }
+    let (lo, hi) = if r0 < r1 { (r0, r1) } else { (r1, r0) };
+    let (head, tail) = rows.split_at_mut_checked(hi)?;
+    let low = head.get_mut(lo)?;
+    let high = tail.first_mut()?;
+    Some(if r0 < r1 { (low, high) } else { (high, low) })
 }
 
-/// Loads one 16-byte color chunk at `off` in a tile row.
+/// Loads four contiguous RGBA8 pixels at `at`; callers keep it inside the tile row.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn load_color_chunk(row: &[u8; 128], off: usize) -> v128 {
-    let lo = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
-    let hi = u64::from_le_bytes(row[off + 8..off + 16].try_into().unwrap());
-    u64x2(lo, hi)
+fn load_color_pixels(color: &[[u8; 4]; TILE_PIXELS], at: usize) -> v128 {
+    let at = at.min(TILE_PIXELS - 4);
+    let flat = color.as_flattened();
+    let off = at * 4;
+    let Some(lo_raw) = flat.get(off..off + 8) else {
+        return u64x2(0, 0);
+    };
+    let Some(hi_raw) = flat.get(off + 8..off + 16) else {
+        return u64x2(0, 0);
+    };
+    let Ok(lo) = <&[u8; 8]>::try_from(lo_raw) else {
+        return u64x2(0, 0);
+    };
+    let Ok(hi) = <&[u8; 8]>::try_from(hi_raw) else {
+        return u64x2(0, 0);
+    };
+    u64x2(u64::from_le_bytes(*lo), u64::from_le_bytes(*hi))
 }
 
-/// Blends four contiguous RGBA8 pixels (`src4`) onto two tile rows at byte offset `off`.
+/// Stores four contiguous RGBA8 pixels at `at`; callers keep it inside the tile row.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn store_color_pixels(color: &mut [[u8; 4]; TILE_PIXELS], at: usize, v: v128) {
+    let at = at.min(TILE_PIXELS - 4);
+    let flat = color.as_flattened_mut();
+    let off = at * 4;
+    let lo = i64x2_extract_lane::<0>(v) as u64;
+    let hi = i64x2_extract_lane::<1>(v) as u64;
+    let Some(raw) = flat.get_mut(off..off + 8) else {
+        return;
+    };
+    let Ok(dst) = <&mut [u8; 8]>::try_from(raw) else {
+        return;
+    };
+    *dst = lo.to_le_bytes();
+    let Some(raw) = flat.get_mut(off + 8..off + 16) else {
+        return;
+    };
+    let Ok(dst) = <&mut [u8; 8]>::try_from(raw) else {
+        return;
+    };
+    *dst = hi.to_le_bytes();
+}
+
+/// Loads two adjacent RGBA8 pixels at `at` as one little-endian word.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn load_pixel_pair(color: &[[u8; 4]; TILE_PIXELS], at: usize) -> u64 {
+    let at = at.min(TILE_PIXELS - 2);
+    let flat = color.as_flattened();
+    let off = at * 4;
+    let Some(raw) = flat.get(off..off + 8) else {
+        return 0;
+    };
+    let Ok(pair) = <&[u8; 8]>::try_from(raw) else {
+        return 0;
+    };
+    u64::from_le_bytes(*pair)
+}
+
+/// Stores two adjacent RGBA8 pixels at `at` from one little-endian word.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn store_pixel_pair(color: &mut [[u8; 4]; TILE_PIXELS], at: usize, word: u64) {
+    let at = at.min(TILE_PIXELS - 2);
+    let flat = color.as_flattened_mut();
+    let off = at * 4;
+    let Some(raw) = flat.get_mut(off..off + 8) else {
+        return;
+    };
+    let Ok(dst) = <&mut [u8; 8]>::try_from(raw) else {
+        return;
+    };
+    *dst = word.to_le_bytes();
+}
+
+/// Blends four contiguous RGBA8 pixels (`src4`) onto two tile rows at pixel offset `at`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn blend_fixed_vrs_chunk_rows<const KIND: u8>(
-    row0: &mut [u8; 128],
-    row1: &mut [u8; 128],
-    off: usize,
+    color: &mut [[u8; 4]; TILE_PIXELS],
+    top_at: usize,
+    bot_at: usize,
     src4: v128,
     alpha_or_v: v128,
 ) {
     let s_lo = u16x8_extend_low_u8x16(src4);
     let s_hi = u16x8_extend_high_u8x16(src4);
-    let d0 = load_color_chunk(row0, off);
-    let d1 = load_color_chunk(row1, off);
+    let d0 = load_color_pixels(color, top_at);
+    let d1 = load_color_pixels(color, bot_at);
     let (r0_lo, r1_lo) = blend_fixed_pair_u16_both::<KIND>(
         s_lo,
         u16x8_extend_low_u8x16(d0),
@@ -450,14 +559,15 @@ fn blend_fixed_vrs_chunk_rows<const KIND: u8>(
     );
     let out0 = v128_or(u8x16_narrow_i16x8(r0_lo, r0_hi), alpha_or_v);
     let out1 = v128_or(u8x16_narrow_i16x8(r1_lo, r1_hi), alpha_or_v);
-    store_color_chunk(row0, off, out0);
-    store_color_chunk(row1, off, out1);
+    store_color_pixels(color, top_at, out0);
+    store_color_pixels(color, bot_at, out1);
 }
 
-/// Stores one 16-byte color chunk at `off` in a tile row.
+/// Stores one 16-byte color chunk at `off` in a tile row; the clamp folds the slice bounds.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn store_color_chunk(row: &mut [u8; 128], off: usize, v: v128) {
+    let off = off.min(TILE_STRIDE * 4 - 16);
     let lo = i64x2_extract_lane::<0>(v) as u64;
     let hi = i64x2_extract_lane::<1>(v) as u64;
     row[off..off + 8].copy_from_slice(&lo.to_le_bytes());
@@ -584,12 +694,19 @@ fn note_block_quad_sanitized(
     )
 }
 
-/// Stores four depth lanes at `off` in a tile depth row.
+/// Stores four depth lanes at `off` in a tile depth row; callers keep them in bounds.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn store_depth_chunk(row: &mut [f32; 32], off: usize, v: v128) {
+    let off = off.min(TILE_STRIDE - 4);
     let px = Lane4(v).to_f32s();
-    row[off..off + 4].copy_from_slice(&px);
+    let Some(raw) = row.get_mut(off..off + 4) else {
+        return;
+    };
+    let Ok(dst) = <&mut [f32; 4]>::try_from(raw) else {
+        return;
+    };
+    *dst = px;
 }
 
 /// Splits two adjacent quads' top and bottom depth pairs into four-float row chunks.
@@ -719,9 +836,9 @@ fn flush_vrs_opaque_fine(
     let TileCache { color, depth, .. } = cache;
     let (color_rows, _) = color.as_flattened_mut().as_chunks_mut::<128>();
     let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
-    let (crow0, crow1) = split_row_pair(color_rows, ly, r1);
+    let (crow0, crow1) = split_row_pair(color_rows, ly, r1)?;
     let (depth_rows, _) = depth.as_chunks_mut::<32>();
-    let (drow0, drow1) = split_row_pair(depth_rows, ly, r1);
+    let (drow0, drow1) = split_row_pair(depth_rows, ly, r1)?;
     let mut tainted = false;
     for s in 0..QUADS_PER_BATCH {
         let q = s * 4;
@@ -964,9 +1081,19 @@ fn pack_slot_words(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> v128 {
     )
 }
 
+/// True when one packed quad word is a blend no-op for `KIND` at alpha 0.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fixed_word_transparent<const KIND: u8>(word: u32) -> bool {
+    if KIND == FIXED_PREMULT {
+        word == 0
+    } else {
+        word < 0x0100_0000
+    }
+}
+
 /// Fixed-point VRS quad commit from a pre-packed source word, two pixels per `u16x8`.
-/// Rows that do not wrap load and store as `u64` pairs; wrapped or partial quads
-/// commit only the masked pixels directly.
+/// Rows that do not wrap commit pixel pairs; wrapped or partial quads commit masked pixels.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn blend_fixed_vrs_quad_word<const KIND: u8>(
@@ -978,53 +1105,48 @@ fn blend_fixed_vrs_quad_word<const KIND: u8>(
     qm: u32,
 ) {
     // Alpha-zero sources blend to exactly dst (PREMULT needs all-zero RGB) when not forcing alpha.
-    let transparent = if KIND == FIXED_PREMULT {
-        word == 0
-    } else {
-        word < 0x0100_0000
-    };
-    if alpha_or == 0 && transparent {
+    if alpha_or == 0 && fixed_word_transparent::<KIND>(word) {
         return;
     }
+    let at0 = at0 & TILE_MASK;
+    let at2 = at2 & TILE_MASK;
     // Opaque overwrite families blend to exactly src at alpha 255; additive families keep dst.
     if fixed_overwrites_opaque(KIND) && word >= 0xFF00_0000 {
         let out_word = word | alpha_or;
         if qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
-            let pair = (u64::from(out_word) | (u64::from(out_word) << 32)).to_le_bytes();
-            let color = cache.color.as_flattened_mut();
-            let b0 = at0 * 4;
-            let b2 = at2 * 4;
-            color[b0..b0 + 8].copy_from_slice(&pair);
-            color[b2..b2 + 8].copy_from_slice(&pair);
+            let dup = u64::from(out_word) | (u64::from(out_word) << 32);
+            store_pixel_pair(&mut cache.color, at0, dup);
+            store_pixel_pair(&mut cache.color, at2, dup);
             return;
         }
+        let px = out_word.to_le_bytes();
         let mut bits = qm;
         while bits != 0 {
             let li = (bits.trailing_zeros() as usize) & 3;
             bits &= bits - 1;
             let at = ((if li & 2 == 0 { at0 } else { at2 }) + (li & 1)) & TILE_MASK;
-            cache.color[at] = out_word.to_le_bytes();
+            cache.color[at] = px;
         }
         return;
     }
     let src = u16x8_extend_low_u8x16(u64x2(u64::from(word) | (u64::from(word) << 32), 0));
     if qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
-        let color = cache.color.as_flattened_mut();
-        let b0 = at0 * 4;
-        let b2 = at2 * 4;
-        let top = u64::from_le_bytes(color[b0..b0 + 8].try_into().unwrap());
-        let bot = u64::from_le_bytes(color[b2..b2 + 8].try_into().unwrap());
+        let top = load_pixel_pair(&cache.color, at0);
+        let bot = load_pixel_pair(&cache.color, at2);
         let dst = u64x2(top, bot);
-        let out01 = blend_fixed_pair_u16_const::<KIND>(src, u16x8_extend_low_u8x16(dst));
-        let out23 = blend_fixed_pair_u16_const::<KIND>(src, u16x8_extend_high_u8x16(dst));
+        let (out01, out23) = blend_fixed_pair_u16_both::<KIND>(
+            src,
+            u16x8_extend_low_u8x16(dst),
+            u16x8_extend_high_u8x16(dst),
+        );
         let bytes = v128_or(
             u8x16_narrow_i16x8(out01, out23),
             i32x4_splat(alpha_or as i32),
         );
         let top_out = i64x2_extract_lane::<0>(bytes) as u64;
         let bot_out = i64x2_extract_lane::<1>(bytes) as u64;
-        color[b0..b0 + 8].copy_from_slice(&top_out.to_le_bytes());
-        color[b2..b2 + 8].copy_from_slice(&bot_out.to_le_bytes());
+        store_pixel_pair(&mut cache.color, at0, top_out);
+        store_pixel_pair(&mut cache.color, at2, bot_out);
         return;
     }
     let at1 = (at0 + 1) & TILE_MASK;
@@ -1033,22 +1155,7 @@ fn blend_fixed_vrs_quad_word<const KIND: u8>(
         .unwrap_or_else(|| fixed_dst_pair(cache.color[at0], cache.color[at1]));
     let dst23 = fixed_dst_pair_at(cache, at2)
         .unwrap_or_else(|| fixed_dst_pair(cache.color[at2], cache.color[at3]));
-    let fixed = match KIND {
-        FIXED_SRC_ALPHA => BlendFixedKind::SrcAlpha { alpha_one: false },
-        FIXED_SRC_ALPHA_ONE_ALPHA => BlendFixedKind::SrcAlpha { alpha_one: true },
-        FIXED_PREMULT => BlendFixedKind::Premult,
-        FIXED_SRC_ALPHA_ONE => BlendFixedKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::SrcAlpha,
-        },
-        FIXED_SRC_ALPHA_ONE_ALPHA_ONE => BlendFixedKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::One,
-        },
-        _ => BlendFixedKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::Keep,
-        },
-    };
-    let out01 = blend_fixed_pair_u16(fixed, src, dst01);
-    let out23 = blend_fixed_pair_u16(fixed, src, dst23);
+    let (out01, out23) = blend_fixed_pair_u16_both::<KIND>(src, dst01, dst23);
     let (p0, p1) = narrow_fixed_pair(out01);
     let (p2, p3) = narrow_fixed_pair(out23);
     let top_out = u64::from(u32::from_le_bytes(p0) | alpha_or)
@@ -1162,6 +1269,7 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
     let mut hi = 0u64;
     let outs = &batch.outs[0];
     for q in 0..n {
+        let q = q & (VRS_QUADS - 1);
         let lane = q & 3;
         if lane == 0 {
             let slot = (q >> 2) & QUAD_MASK;
@@ -1202,17 +1310,24 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             let dup = u64::from(word) | (u64::from(word) << 32);
             let bytes = dup.to_le_bytes();
             let (color_pairs, _) = color.as_flattened_mut().as_chunks_mut::<8>();
-            // `at0`/`at2` are already masked to `TILE_MASK`, so halving them stays in
-            // `0..512` and the extra mask only added a foldable bounds-check branch.
-            let p0 = at0 >> 1;
-            let p2 = at2 >> 1;
-            color_pairs[p0] = bytes;
-            color_pairs[p2] = bytes;
+            // `at0`/`at2` are masked to `TILE_MASK`; `get_mut` keeps both pair stores panic-free.
+            let p0 = (at0 >> 1) & (TILE_PIXELS / 2 - 1);
+            let p2 = (at2 >> 1) & (TILE_PIXELS / 2 - 1);
+            if let Some(pair) = color_pairs.get_mut(p0) {
+                *pair = bytes;
+            }
+            if let Some(pair) = color_pairs.get_mut(p2) {
+                *pair = bytes;
+            }
             if WRITE_DEPTH {
                 let zs = zl.to_f32s();
                 let (depth_pairs, _) = depth.as_chunks_mut::<2>();
-                depth_pairs[p0] = [zs[0], zs[1]];
-                depth_pairs[p2] = [zs[2], zs[3]];
+                if let Some(pair) = depth_pairs.get_mut(p0) {
+                    *pair = [zs[0], zs[1]];
+                }
+                if let Some(pair) = depth_pairs.get_mut(p2) {
+                    *pair = [zs[2], zs[3]];
+                }
                 if TRACK {
                     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                     {
@@ -1241,23 +1356,8 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
             }
             continue;
         }
-        if m == 0xF && at0 != TILE_MASK && at2 != TILE_MASK {
-            let dup = u64::from(word) | (u64::from(word) << 32);
-            let bytes = dup.to_le_bytes();
-            let flat = color.as_flattened_mut();
-            let b0 = at0 * 4;
-            flat[b0..b0 + 8].copy_from_slice(&bytes);
-            let b2 = at2 * 4;
-            flat[b2..b2 + 8].copy_from_slice(&bytes);
-            if WRITE_DEPTH {
-                let zs = zl.to_f32s();
-                depth[at0] = zs[0];
-                depth[at0 + 1] = zs[1];
-                depth[at2] = zs[2];
-                depth[at2 + 1] = zs[3];
-            }
-        } else if m == 0xF {
-            let px = word.to_le_bytes();
+        let px = word.to_le_bytes();
+        if m == 0xF {
             let at1 = (at0 + 1) & TILE_MASK;
             let at3 = (at2 + 1) & TILE_MASK;
             color[at0] = px;
@@ -1272,7 +1372,6 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
                 depth[at3] = zs[3];
             }
         } else if WRITE_DEPTH {
-            let px = word.to_le_bytes();
             let zs = zl.to_f32s();
             let mut bits = m;
             while bits != 0 {
@@ -1288,7 +1387,6 @@ fn flush_vrs_opaque_general_impl<const WRITE_DEPTH: bool, const TRACK: bool>(
                 color[at] = px;
             }
         } else {
-            let px = word.to_le_bytes();
             let mut bits = m;
             while bits != 0 {
                 let li = bits.trailing_zeros() as usize;
@@ -1341,6 +1439,30 @@ fn flush_vrs_opaque_general(
         hiz_written,
         hiz_written_z,
     )
+}
+
+/// Reads one lane's four RGBA channels from a slot's fragment outputs.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn lane_channels(batch: &Batch, slot: usize, lane: usize) -> (f32, f32, f32, f32) {
+    (
+        lane_of(batch.outs[0][0].0[slot], lane),
+        lane_of(batch.outs[0][1].0[slot], lane),
+        lane_of(batch.outs[0][2].0[slot], lane),
+        lane_of(batch.outs[0][3].0[slot], lane),
+    )
+}
+
+/// Packs one lane's channels into its RGBA8 word when every channel is in `0..=1`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn lane_unit_word(r: f32, g: f32, b: f32, a: f32) -> Option<u32> {
+    let src = Lane4::from_f32s(r, g, b, a);
+    if channels_in_unit(src) {
+        Some(blend_lane_word_unit(src))
+    } else {
+        None
+    }
 }
 
 /// Packs one in-unit quad source into its RGBA8 word.
@@ -1403,6 +1525,9 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
     let has_fixed = FIXED != 0xFF;
     let base = ly * TILE_STRIDE + lx;
     let mut tainted = false;
+    // Runtime-derived bounds keep the slot and lane loops rolled in the Wasm output.
+    let slots = QUADS_PER_BATCH.min(batch.vrs_quads.wrapping_add(QUADS_PER_BATCH));
+    let lanes = 4usize.min(batch.vrs_quads.wrapping_add(4));
     if write_depth {
         let TileCache { depth, .. } = cache;
         let (depth_rows, _) = depth.as_chunks_mut::<32>();
@@ -1413,7 +1538,8 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             let [drow0, drow1, drow2, drow3] = drows else {
                 return None;
             };
-            for s in 0..QUADS_PER_BATCH {
+            for s in 0..slots {
+                let s = s & QUAD_MASK;
                 let q = s * 4;
                 let (z0, nf0) = sanitize_depth_lane_checked(batch.vrs_depth[q]);
                 let (z1, nf1) = sanitize_depth_lane_checked(batch.vrs_depth[q + 1]);
@@ -1436,8 +1562,9 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             }
         } else {
             let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
-            let (drow0, drow1) = split_row_pair(depth_rows, ly, r1);
-            for s in 0..QUADS_PER_BATCH {
+            let (drow0, drow1) = split_row_pair(depth_rows, ly, r1)?;
+            for s in 0..slots {
+                let s = s & QUAD_MASK;
                 let q = s * 4;
                 let (z0, f0) = sanitize_depth_lane_finite(batch.vrs_depth[q]);
                 let (z1, f1) = sanitize_depth_lane_finite(batch.vrs_depth[q + 1]);
@@ -1467,78 +1594,74 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             }
         }
     }
-    for s in 0..QUADS_PER_BATCH {
-        let (slot_fixed, words_v, lo, hi) = if has_fixed {
+    for s in 0..slots {
+        let s = s & QUAD_MASK;
+        if has_fixed {
             let r4 = batch.outs[0][0].0[s];
             let g4 = batch.outs[0][1].0[s];
             let b4 = batch.outs[0][2].0[s];
             let a4 = batch.outs[0][3].0[s];
             if slot_lanes_in_unit(r4, g4, b4, a4) {
-                let words = pack_slot_words(r4, g4, b4, a4);
-                (
-                    true,
-                    words,
-                    i64x2_extract_lane::<0>(words) as u64,
-                    i64x2_extract_lane::<1>(words) as u64,
-                )
-            } else {
-                (false, i32x4_splat(0), 0u64, 0u64)
-            }
-        } else {
-            (false, i32x4_splat(0), 0u64, 0u64)
-        };
-        if has_fixed && slot_fixed {
-            let alpha_mask = i32x4_splat(0xFF00_0000u32 as i32);
-            if alpha_or == 0 {
-                let any_visible = if FIXED == FIXED_PREMULT {
-                    v128_any_true(words_v)
-                } else {
-                    v128_any_true(v128_and(words_v, alpha_mask))
-                };
-                if !any_visible {
+                let words_v = pack_slot_words(r4, g4, b4, a4);
+                if alpha_or == 0 && fixed_pixels_transparent::<FIXED>(words_v) {
                     continue;
                 }
-            }
-            let src01 = i32x4_shuffle::<0, 0, 1, 1>(words_v, words_v);
-            let src23 = i32x4_shuffle::<2, 2, 3, 3>(words_v, words_v);
-            let alpha_or_v = i32x4_splat(alpha_or as i32);
-            let overwrite = fixed_overwrites_opaque(FIXED);
-            let (color_rows, _) = cache.color.as_flattened_mut().as_chunks_mut::<128>();
-            if COARSE {
-                if let Some([crow0, crow1, crow2, crow3]) = color_rows.get_mut(ly..ly + 4) {
-                    let off = (lx + s * 4) * 4;
-                    if overwrite && u32x4_all_true(u32x4_ge(words_v, alpha_mask)) {
+                let src01 = i32x4_shuffle::<0, 0, 1, 1>(words_v, words_v);
+                let src23 = i32x4_shuffle::<2, 2, 3, 3>(words_v, words_v);
+                let alpha_or_v = i32x4_splat(alpha_or as i32);
+                let overwrite = fixed_pixels_overwrite::<FIXED>(words_v);
+                let color = &mut cache.color;
+                if COARSE {
+                    let top = ly * TILE_STRIDE + lx + s * 4;
+                    if overwrite {
                         let o01 = v128_or(src01, alpha_or_v);
                         let o23 = v128_or(src23, alpha_or_v);
-                        store_color_chunk(crow0, off, o01);
-                        store_color_chunk(crow1, off, o01);
-                        store_color_chunk(crow2, off, o23);
-                        store_color_chunk(crow3, off, o23);
+                        store_color_pixels(color, top, o01);
+                        store_color_pixels(color, top + TILE_STRIDE, o01);
+                        store_color_pixels(color, top + 2 * TILE_STRIDE, o23);
+                        store_color_pixels(color, top + 3 * TILE_STRIDE, o23);
                     } else {
-                        blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off, src01, alpha_or_v);
-                        blend_fixed_vrs_chunk_rows::<FIXED>(crow2, crow3, off, src23, alpha_or_v);
+                        blend_fixed_vrs_chunk_rows::<FIXED>(
+                            color,
+                            top,
+                            top + TILE_STRIDE,
+                            src01,
+                            alpha_or_v,
+                        );
+                        blend_fixed_vrs_chunk_rows::<FIXED>(
+                            color,
+                            top + 2 * TILE_STRIDE,
+                            top + 3 * TILE_STRIDE,
+                            src23,
+                            alpha_or_v,
+                        );
                     }
-                    continue;
-                }
-            } else {
-                let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
-                let (crow0, crow1) = split_row_pair(color_rows, ly, r1);
-                let off = s * 32;
-                if overwrite && u32x4_all_true(u32x4_ge(words_v, alpha_mask)) {
-                    let o01 = v128_or(src01, alpha_or_v);
-                    let o23 = v128_or(src23, alpha_or_v);
-                    store_color_chunk(crow0, off, o01);
-                    store_color_chunk(crow0, off + 16, o23);
-                    store_color_chunk(crow1, off, o01);
-                    store_color_chunk(crow1, off + 16, o23);
                 } else {
-                    blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off, src01, alpha_or_v);
-                    blend_fixed_vrs_chunk_rows::<FIXED>(crow0, crow1, off + 16, src23, alpha_or_v);
+                    let r1 = (ly + 1) & (TILE_SIZE as usize - 1);
+                    let top = ly * TILE_STRIDE + s * 8;
+                    let bot = r1 * TILE_STRIDE + s * 8;
+                    if overwrite {
+                        let o01 = v128_or(src01, alpha_or_v);
+                        let o23 = v128_or(src23, alpha_or_v);
+                        store_color_pixels(color, top, o01);
+                        store_color_pixels(color, top + 4, o23);
+                        store_color_pixels(color, bot, o01);
+                        store_color_pixels(color, bot + 4, o23);
+                    } else {
+                        blend_fixed_vrs_chunk_rows::<FIXED>(color, top, bot, src01, alpha_or_v);
+                        blend_fixed_vrs_chunk_rows::<FIXED>(
+                            color,
+                            top + 4,
+                            bot + 4,
+                            src23,
+                            alpha_or_v,
+                        );
+                    }
                 }
                 continue;
             }
         }
-        for lane in 0..4usize {
+        for lane in 0..lanes {
             let (ox, oy) = if COARSE {
                 (s * 4 + (lane & 1) * 2, (lane >> 1) * 2)
             } else {
@@ -1553,38 +1676,40 @@ fn flush_vrs_blend_row<const FIXED: u8, const COARSE: bool>(
             };
             let at3 = at2 + 1;
             if has_fixed {
-                let mut use_word = slot_fixed;
-                let mut word = 0u32;
-                let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0, 0.0, 0.0);
-                if slot_fixed {
-                    let pick = 0u64.wrapping_sub(u64::from((lane >> 1) as u32));
-                    let pair = lo ^ ((lo ^ hi) & pick);
-                    word = (pair >> ((lane & 1) << 5)) as u32;
-                } else {
-                    r = lane_of(batch.outs[0][0].0[s], lane);
-                    g = lane_of(batch.outs[0][1].0[s], lane);
-                    b = lane_of(batch.outs[0][2].0[s], lane);
-                    a = lane_of(batch.outs[0][3].0[s], lane);
-                    let src = Lane4::from_f32s(r, g, b, a);
-                    if channels_in_unit(src) {
-                        word = blend_lane_word_unit(src);
-                        use_word = true;
-                    }
-                }
-                if use_word {
+                let (r, g, b, a) = lane_channels(batch, s, lane);
+                if let Some(word) = lane_unit_word(r, g, b, a) {
                     blend_fixed_vrs_quad_word::<FIXED>(cache, at0, at2, alpha_or, word, 0xF);
                     continue;
                 }
                 blend_fast_vrs_quad_float(
-                    cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, 0xF,
+                    &mut cache.color,
+                    kind,
+                    at0,
+                    at1,
+                    at2,
+                    at3,
+                    alpha_or,
+                    r,
+                    g,
+                    b,
+                    a,
+                    0xF,
                 );
             } else {
-                let r = lane_of(batch.outs[0][0].0[s], lane);
-                let g = lane_of(batch.outs[0][1].0[s], lane);
-                let b = lane_of(batch.outs[0][2].0[s], lane);
-                let a = lane_of(batch.outs[0][3].0[s], lane);
+                let (r, g, b, a) = lane_channels(batch, s, lane);
                 blend_fast_vrs_quad_float(
-                    cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, 0xF,
+                    &mut cache.color,
+                    kind,
+                    at0,
+                    at1,
+                    at2,
+                    at3,
+                    alpha_or,
+                    r,
+                    g,
+                    b,
+                    a,
+                    0xF,
                 );
             }
         }
@@ -1650,6 +1775,7 @@ fn flush_vrs_blend_impl<const FIXED: u8>(
     let mut slot_fixed = false;
     let (mut lo, mut hi) = (0u64, 0u64);
     for q in 0..n {
+        let q = q & (VRS_QUADS - 1);
         let slot = (q >> 2) & QUAD_MASK;
         let lane = q & 3;
         if lane == 0 {
@@ -1681,7 +1807,7 @@ fn flush_vrs_blend_impl<const FIXED: u8>(
         let at3 = (at2 + 1) & TILE_MASK;
         if write_depth {
             tainted |= vrs_depth_quad(
-                cache,
+                &mut cache.depth,
                 batch.vrs_depth[q],
                 m,
                 at0,
@@ -1706,17 +1832,13 @@ fn flush_vrs_blend_impl<const FIXED: u8>(
                 let pair = lo ^ ((lo ^ hi) & pick);
                 word = (pair >> ((lane & 1) << 5)) as u32;
             } else {
-                r = lane_of(batch.outs[0][0].0[slot], lane);
-                g = lane_of(batch.outs[0][1].0[slot], lane);
-                b = lane_of(batch.outs[0][2].0[slot], lane);
-                a = lane_of(batch.outs[0][3].0[slot], lane);
-                let src = Lane4::from_f32s(r, g, b, a);
-                if channels_in_unit(src) {
-                    let packed = pack_u8_lanes_unit(src);
-                    let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0>(
-                        packed, packed,
-                    );
-                    word = i32x4_extract_lane::<0>(bytes) as u32;
+                let (cr, cg, cb, ca) = lane_channels(batch, slot, lane);
+                r = cr;
+                g = cg;
+                b = cb;
+                a = ca;
+                if let Some(w) = lane_unit_word(r, g, b, a) {
+                    word = w;
                     use_word = true;
                 }
             }
@@ -1724,13 +1846,36 @@ fn flush_vrs_blend_impl<const FIXED: u8>(
                 blend_fixed_vrs_quad_word::<FIXED>(cache, at0, at2, alpha_or, word, m);
                 continue;
             }
-            blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
+            blend_fast_vrs_quad_float(
+                &mut cache.color,
+                kind,
+                at0,
+                at1,
+                at2,
+                at3,
+                alpha_or,
+                r,
+                g,
+                b,
+                a,
+                m,
+            );
         } else {
-            let r = lane_of(batch.outs[0][0].0[slot], lane);
-            let g = lane_of(batch.outs[0][1].0[slot], lane);
-            let b = lane_of(batch.outs[0][2].0[slot], lane);
-            let a = lane_of(batch.outs[0][3].0[slot], lane);
-            blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
+            let (r, g, b, a) = lane_channels(batch, slot, lane);
+            blend_fast_vrs_quad_float(
+                &mut cache.color,
+                kind,
+                at0,
+                at1,
+                at2,
+                at3,
+                alpha_or,
+                r,
+                g,
+                b,
+                a,
+                m,
+            );
         }
     }
     tainted
@@ -1828,6 +1973,7 @@ fn flush_vrs_blend_general(
 ) -> bool {
     let n = n.min(VRS_QUADS);
     let mut tainted = false;
+    let TileCache { color, depth, .. } = cache;
     for q in 0..n {
         let slot = (q >> 2) & QUAD_MASK;
         let lane = q & 3;
@@ -1842,7 +1988,7 @@ fn flush_vrs_blend_general(
         let at3 = (at2 + 1) & TILE_MASK;
         if write_depth {
             tainted |= vrs_depth_quad(
-                cache,
+                depth,
                 batch.vrs_depth[q],
                 m,
                 at0,
@@ -1862,7 +2008,7 @@ fn flush_vrs_blend_general(
         let g = lane_of(batch.outs[0][1].0[slot], lane);
         let b = lane_of(batch.outs[0][2].0[slot], lane);
         let a = lane_of(batch.outs[0][3].0[slot], lane);
-        blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
+        blend_fast_vrs_quad_float(color, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
     }
     tainted
 }
@@ -1995,7 +2141,7 @@ pub(super) fn blend_fast_vrs_quad_fixed(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn blend_fast_vrs_quad_float(
-    cache: &mut TileCache,
+    color: &mut [[u8; 4]; TILE_PIXELS],
     kind: BlendFastKind,
     at0: usize,
     at1: usize,
@@ -2008,6 +2154,10 @@ pub(super) fn blend_fast_vrs_quad_float(
     a: f32,
     qm: u32,
 ) {
+    let at0 = at0 & TILE_MASK;
+    let at1 = at1 & TILE_MASK;
+    let at2 = at2 & TILE_MASK;
+    let at3 = at3 & TILE_MASK;
     let (src, mul, factor, mode) = blend_fast_vrs_coeffs(kind, r, g, b, a);
     let blend = |dst: [u8; 4]| -> [u8; 4] {
         let d = div_255(Lane4::from_u8x4(dst));
@@ -2020,27 +2170,27 @@ pub(super) fn blend_fast_vrs_quad_float(
         or_packed_px(out.to_u8x4(), alpha_or)
     };
     if qm == 0xF {
-        let p0 = blend(cache.color[at0]);
-        let p1 = blend(cache.color[at1]);
-        let p2 = blend(cache.color[at2]);
-        let p3 = blend(cache.color[at3]);
-        cache.color[at0] = p0;
-        cache.color[at1] = p1;
-        cache.color[at2] = p2;
-        cache.color[at3] = p3;
+        let p0 = blend(color[at0]);
+        let p1 = blend(color[at1]);
+        let p2 = blend(color[at2]);
+        let p3 = blend(color[at3]);
+        color[at0] = p0;
+        color[at1] = p1;
+        color[at2] = p2;
+        color[at3] = p3;
         return;
     }
     if qm & 1 != 0 {
-        cache.color[at0] = blend(cache.color[at0]);
+        color[at0] = blend(color[at0]);
     }
     if qm & 2 != 0 {
-        cache.color[at1] = blend(cache.color[at1]);
+        color[at1] = blend(color[at1]);
     }
     if qm & 4 != 0 {
-        cache.color[at2] = blend(cache.color[at2]);
+        color[at2] = blend(color[at2]);
     }
     if qm & 8 != 0 {
-        cache.color[at3] = blend(cache.color[at3]);
+        color[at3] = blend(color[at3]);
     }
 }
 
@@ -2074,7 +2224,20 @@ pub(super) fn blend_fast_vrs_quad(
             return;
         }
     }
-    blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, qm);
+    blend_fast_vrs_quad_float(
+        &mut cache.color,
+        kind,
+        at0,
+        at1,
+        at2,
+        at3,
+        alpha_or,
+        r,
+        g,
+        b,
+        a,
+        qm,
+    );
 }
 
 #[cfg(test)]
@@ -2771,7 +2934,20 @@ mod tests {
             let g = lane_of(batch.outs[0][1].0[slot], lane);
             let b = lane_of(batch.outs[0][2].0[slot], lane);
             let a = lane_of(batch.outs[0][3].0[slot], lane);
-            blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
+            blend_fast_vrs_quad_float(
+                &mut cache.color,
+                kind,
+                at0,
+                at1,
+                at2,
+                at3,
+                alpha_or,
+                r,
+                g,
+                b,
+                a,
+                m,
+            );
         }
         tainted
     }
@@ -3252,6 +3428,100 @@ mod tests {
                         want_tainted,
                         &label,
                     );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn blend_fixed_general_skips_transparent_slots_like_reference() {
+        let n = 8usize;
+        let kinds = [
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            BlendFastKind::SrcAlpha { alpha_one: true },
+            BlendFastKind::Premult,
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::SrcAlpha,
+            },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::One,
+            },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::Keep,
+            },
+        ];
+        for zero_rgb in [false, true] {
+            let mut batch = test_batch();
+            for q in 0..n {
+                let px = 4 + (q as i32 % 4) * 5;
+                let py = 4 + (q as i32 / 4) * 12;
+                let rgba = if q < 4 {
+                    if zero_rgb {
+                        [0.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [q as f32 * 0.2, 0.3, 0.4, 0.0]
+                    }
+                } else if q & 1 == 0 {
+                    [0.5, 0.25, 0.75, 0.4]
+                } else {
+                    [0.5, 0.25, 0.75, 1.0]
+                };
+                set_quad(&mut batch, q, px, py, 0xF, 0xF, [0.5; 4], rgba);
+            }
+            batch.vrs_quads = n;
+            assert_eq!(vrs_opaque_layout_code(&batch, n), 0);
+            for kind in kinds {
+                for alpha_or in [0u32, 0xFF00_0000] {
+                    for (write_depth, track) in [(false, false), (true, false), (true, true)] {
+                        let mut got = init_cache();
+                        let mut want = init_cache();
+                        let mut got_hw = [0x5555_5555_5555_5555u64; 16];
+                        let mut want_hw = got_hw;
+                        let mut got_hz = core::array::from_fn(|i| 0.5 + i as f32 * 0.01);
+                        let mut want_hz = got_hz;
+                        let got_tainted = flush_vrs_blend(
+                            &mut got,
+                            &batch,
+                            0,
+                            0,
+                            n,
+                            write_depth,
+                            track,
+                            alpha_or,
+                            kind,
+                            &mut got_hw,
+                            &mut got_hz,
+                        );
+                        let want_tainted = reference_fixed_blend_flush(
+                            &mut want,
+                            &batch,
+                            0,
+                            0,
+                            n,
+                            write_depth,
+                            track,
+                            alpha_or,
+                            kind,
+                            &mut want_hw,
+                            &mut want_hz,
+                        );
+                        let label = format!(
+                            "zero_rgb={zero_rgb} kind={kind:?} alpha={alpha_or:#x} \
+                             depth={write_depth} track={track}"
+                        );
+                        assert_same_state(
+                            &got,
+                            &want,
+                            &got_hw,
+                            &want_hw,
+                            &got_hz,
+                            &want_hz,
+                            got_tainted,
+                            want_tainted,
+                            &label,
+                        );
+                    }
                 }
             }
         }

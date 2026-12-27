@@ -441,6 +441,19 @@ impl TileMode {
     }
 }
 
+/// True when a triangle's clipped tile box fills a whole 4x4 super-quad on both axes, so one
+/// coarse VRS group replaces four fine 2x2 quads.
+#[inline(always)]
+fn vrs_coarse_wide(min: [i32; 2], max: [i32; 2], tile: Rect) -> bool {
+    let x0 = min[0].max(tile.x);
+    let x1 = max[0].min(tile.x + tile.w);
+    let y0 = min[1].max(tile.y);
+    let y1 = max[1].min(tile.y + tile.h);
+    x1 - x0 >= VRS_COARSE_MIN
+        && y1 - y0 >= VRS_COARSE_MIN
+        && (x1 - x0 >= VRS_COARSE_SPAN || y1 - y0 >= VRS_COARSE_SPAN)
+}
+
 impl<'a> Raster<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -636,9 +649,28 @@ impl<'a> Raster<'a> {
             ctx.cache.depth_store = false;
         }
         let ctx: &'a DrawCtx<'a> = ctx;
-        let fast_2d = native_kernel.map_or(Fast2DTable::empty(), |k| {
+        let mut fast_2d = native_kernel.map_or(Fast2DTable::empty(), |k| {
             Fast2DTable::for_kernel(k, ctx.samplers)
         });
+        if matches!(native_kernel, Some(NativeFragKernel::CompiledWasm(_))) {
+            for (unit, slot) in batch.gale_descs.iter_mut().enumerate() {
+                *slot = ctx.samplers.gale_tex2d_desc(unit as u8).unwrap_or_default();
+            }
+            fast_2d.gale_descs_ptr = batch.gale_descs.as_ptr() as usize;
+            fast_2d.gale_deriv_scale = 1.0;
+            let mut has_cube = false;
+            for (unit, slot) in batch.gale_cube_descs.iter_mut().enumerate() {
+                if let Some(desc) = ctx.samplers.gale_cube_desc(unit as u8) {
+                    *slot = desc;
+                    has_cube = true;
+                } else {
+                    slot.flags = 0;
+                }
+            }
+            if has_cube {
+                fast_2d.gale_cube_descs_ptr = batch.gale_cube_descs.as_ptr() as usize;
+            }
+        }
         hiz.written = [0; 16];
         hiz.written_z = [0.0; 16];
         hiz.tri_blocks = 0;
@@ -684,6 +716,8 @@ impl<'a> Raster<'a> {
             vrs,
             vrs_coarse,
             vrs_uv_slots,
+            tile_col_lo: 0,
+            tile_col_hi: TILE_SIZE,
             #[cfg(test)]
             store_rows_written: 0,
             #[cfg(test)]
@@ -704,6 +738,8 @@ impl<'a> Raster<'a> {
             force_scalar_frag_depth: false,
             #[cfg(test)]
             force_vrs_generic: false,
+            #[cfg(test)]
+            disable_col_clip: false,
             #[cfg(test)]
             direct_affine_quads: 0,
             #[cfg(test)]
@@ -780,13 +816,19 @@ impl<'a> Raster<'a> {
         self.hiz_track = false;
         self.hiz.tri_blocks = 0;
         self.hiz.tainted = false;
-        // Only the rows any binned triangle touches need loading and storing.
+        // Only the rows and columns any binned triangle touches need loading and storing.
         let th = (height - tile.y).clamp(0, TILE_SIZE);
+        let tw = (width - tile.x).clamp(0, TILE_SIZE);
         let y0 = tile.y;
         let y1 = y0 + th;
         let ylim = y0 + TILE_SIZE;
+        let x0 = tile.x;
+        let x1 = x0 + tw;
+        let xlim = x0 + TILE_SIZE;
         let mut row_min = TILE_SIZE;
         let mut row_max = 0;
+        let mut col_min = TILE_SIZE;
+        let mut col_max = 0;
         for &t in bin {
             let Some(tri) = tris.get(t as usize) else {
                 continue;
@@ -798,6 +840,14 @@ impl<'a> Raster<'a> {
             }
             if hi > row_max {
                 row_max = hi;
+            }
+            let clo = tri.min[0].max(x0).min(xlim) - x0;
+            let chi = tri.max[0].min(x1).max(x0) - x0;
+            if clo < col_min {
+                col_min = clo;
+            }
+            if chi > col_max {
+                col_max = chi;
             }
         }
         if row_min >= row_max {
@@ -847,8 +897,26 @@ impl<'a> Raster<'a> {
                 && bin.len() == 1
                 && bin.first().is_some_and(|&t| covers_tile(t)))
                 || (mode.has(TileMode::SAMPLED_OPAQUE) && bin.iter().any(|&t| covers_tile(t))));
+        // Clip plane traffic to the triangle span, aligned outward to quad or VRS blocks.
+        #[cfg(test)]
+        let force_full_cols = self.disable_col_clip;
+        #[cfg(not(test))]
+        let force_full_cols = false;
+        let align = if self.vrs || mode.has(TileMode::VRS_COARSE) {
+            4
+        } else {
+            2
+        };
+        let mut col_lo = col_min.max(0) & !(align - 1);
+        let mut col_hi = ((col_max.max(0) + align - 1) & !(align - 1)).min(tw);
+        if sample_shifted || force_full_cols || skip_load || col_lo >= col_hi {
+            col_lo = 0;
+            col_hi = tw;
+        }
+        self.tile_col_lo = col_lo;
+        self.tile_col_hi = col_hi;
         if !skip_load {
-            self.load_tile_rows(row_min, row_max, bin.len(), flags);
+            self.load_tile_rows(row_min, row_max, col_lo, col_hi, bin.len(), flags);
         } else if let Some(cache) = self.cache.as_mut() {
             // The full-tile overwrite writes every row, so no color load is needed.
             cache.loaded_color = u32::MAX;
@@ -914,7 +982,8 @@ impl<'a> Raster<'a> {
         } else if mode
             .any(TileMode::OPAQUE_UNTESTED | TileMode::BLEND_UNTESTED | TileMode::F32_UNTESTED)
             || (mode.has(TileMode::FRAG_DEPTH_UNTESTED) && !self.vrs)
-            || (mode.has(TileMode::STENCIL_ON) && self.stencil_tile_untested(row_min, row_max))
+            || (mode.has(TileMode::STENCIL_ON)
+                && self.stencil_tile_untested(row_min, row_max, col_lo, col_hi))
         {
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
@@ -956,14 +1025,20 @@ impl<'a> Raster<'a> {
             }
             self.flush();
         }
-        self.store_tile_rows(row_min, row_max);
+        self.store_tile_rows(row_min, row_max, col_lo, col_hi);
         self.persist_tile_hiz(tile, flags);
     }
 
-    /// True when every loaded stencil pixel of this tile passes the test, so the untested
-    /// walker's coverage-only lanes can stand in for the generic per-pixel stencil test.
+    /// True when every loaded stencil pixel of the touched span passes the test, so the
+    /// untested walker's coverage-only lanes can stand in for the per-pixel stencil test.
     #[inline(never)]
-    pub(super) fn stencil_tile_untested(&self, row_min: i32, row_max: i32) -> bool {
+    pub(super) fn stencil_tile_untested(
+        &self,
+        row_min: i32,
+        row_max: i32,
+        col_min: i32,
+        col_max: i32,
+    ) -> bool {
         let ctx = self.ctx;
         if !ctx.state.stencil.enabled
             || !ctx.has_stencil
@@ -985,12 +1060,11 @@ impl<'a> Raster<'a> {
         };
         let tile = *self.tile;
         let tw = (self.target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
-        if tw == 0 {
-            return false;
-        }
         let lo = row_min.clamp(0, TILE_SIZE) as usize;
         let hi = row_max.clamp(0, TILE_SIZE) as usize;
-        if lo >= hi {
+        let col_lo = col_min.clamp(0, tw as i32) as usize;
+        let col_hi = col_max.clamp(col_lo as i32, tw as i32) as usize;
+        if lo >= hi || col_lo >= col_hi {
             return false;
         }
         let Some(rows) = cache.stencil.get(lo * TILE_STRIDE..hi * TILE_STRIDE) else {
@@ -998,8 +1072,8 @@ impl<'a> Raster<'a> {
         };
         let front = &ctx.state.stencil.front;
         let back = &ctx.state.stencil.back;
-        stencil_face_passes_rows(front, rows, tw)
-            && (front == back || stencil_face_passes_rows(back, rows, tw))
+        stencil_face_passes_rows(front, rows, col_lo, col_hi)
+            && (front == back || stencil_face_passes_rows(back, rows, col_lo, col_hi))
     }
 
     /// True when the depth test can reject every fragment of this draw, so a whole tile can
@@ -1157,7 +1231,14 @@ impl<'a> Raster<'a> {
             let Some(cache) = self.cache.as_mut() else {
                 return;
             };
-            load_color_rows(cache, self.target, *self.tile, missing)
+            load_color_rows_cols(
+                cache,
+                self.target,
+                *self.tile,
+                missing,
+                self.tile_col_lo,
+                self.tile_col_hi,
+            )
         };
         #[cfg(test)]
         {
@@ -1169,11 +1250,13 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// Loads this tile's touched rows into the L1 cache, when the cache is in use.
+    /// Loads this tile's touched rows and columns into the L1 cache, when the cache is in use.
     pub(super) fn load_tile_rows(
         &mut self,
         row_min: i32,
         row_max: i32,
+        col_min: i32,
+        col_max: i32,
         bin_len: usize,
         flags: u32,
     ) {
@@ -1188,6 +1271,8 @@ impl<'a> Raster<'a> {
                 ctx,
                 row_min,
                 row_max,
+                col_min,
+                col_max,
                 bin_len,
                 mode.has(TileMode::PERSISTENT),
             );
@@ -1199,12 +1284,27 @@ impl<'a> Raster<'a> {
         self.hiz_track = mode.has(TileMode::HIZ_TRACK);
     }
 
-    /// Writes back only the touched rows of the planes this draw could have modified.
-    pub(super) fn store_tile_rows(&mut self, row_min: i32, row_max: i32) {
+    /// Writes back only the touched rows and columns of the planes this draw could modify.
+    pub(super) fn store_tile_rows(
+        &mut self,
+        row_min: i32,
+        row_max: i32,
+        col_min: i32,
+        col_max: i32,
+    ) {
         let ctx = self.ctx;
         let tile = *self.tile;
         let written = match self.cache.as_mut() {
-            Some(cache) => store_tile(cache, self.target, tile, ctx, row_min, row_max),
+            Some(cache) => store_tile(
+                cache,
+                self.target,
+                tile,
+                ctx,
+                row_min,
+                row_max,
+                col_min,
+                col_max,
+            ),
             None => 0,
         };
         #[cfg(test)]
@@ -1399,6 +1499,7 @@ impl<'a> Raster<'a> {
     /// Walks one tile's bin, keeping coarse VRS for triangles that span most of a tile and
     /// the per-quad fast paths for the rest. A narrow triangle costs three helper lanes per
     /// super-quad, so shading it at full resolution is cheaper.
+    #[inline(never)]
     pub(super) fn run_vrs_tile(&mut self, bin: &[u32], tris: &[PreparedTri], tile: Rect) {
         for &t in bin {
             let Some(tri) = tris.get(t as usize) else {
@@ -1412,16 +1513,9 @@ impl<'a> Raster<'a> {
                 self.tile_tri_opaque_untested_rect(tri, tile);
                 continue;
             }
-            let x0 = tri.min[0].max(tile.x);
-            let x1 = tri.max[0].min(tile.x + tile.w);
-            let y0 = tri.min[1].max(tile.y);
-            let y1 = tri.max[1].min(tile.y + tile.h);
-            // One axis must span most of a tile: a small triangle fills few super-quads, so
-            // its four helper lanes cost more than the per-quad walk it replaces.
-            let wide = x1 - x0 >= VRS_COARSE_MIN
-                && y1 - y0 >= VRS_COARSE_MIN
-                && (x1 - x0 >= VRS_COARSE_SPAN || y1 - y0 >= VRS_COARSE_SPAN);
-            if wide {
+            // A box smaller than one super-quad on either axis fills few lanes, so its four
+            // helper lanes cost more than the per-quad walk it replaces.
+            if vrs_coarse_wide(tri.min, tri.max, tile) {
                 if !self.vrs {
                     self.flush();
                     self.vrs = true;
@@ -1468,9 +1562,9 @@ impl<'a> Raster<'a> {
     }
 }
 
-/// True when every byte of `rows` in the first `cols` columns passes `face`'s stencil test.
-fn stencil_face_passes_rows(face: &StencilFace, rows: &[u8], cols: usize) -> bool {
-    if cols == 0 {
+/// True when every byte of `rows` in columns `[col_lo, col_hi)` passes `face`'s stencil test.
+fn stencil_face_passes_rows(face: &StencilFace, rows: &[u8], col_lo: usize, col_hi: usize) -> bool {
+    if col_lo >= col_hi {
         return true;
     }
     let ref_masked = face.ref_val & face.read_mask;
@@ -1487,7 +1581,7 @@ fn stencil_face_passes_rows(face: &StencilFace, rows: &[u8], cols: usize) -> boo
         let want = face.ref_val;
         let want_word = u64::from_ne_bytes([want; 8]);
         for row in rows.chunks_exact(TILE_STRIDE) {
-            let Some(slice) = row.get(..cols) else {
+            let Some(slice) = row.get(col_lo..col_hi) else {
                 return false;
             };
             let chunks = slice.chunks_exact(8);
@@ -1507,7 +1601,7 @@ fn stencil_face_passes_rows(face: &StencilFace, rows: &[u8], cols: usize) -> boo
         return true;
     }
     for row in rows.chunks_exact(TILE_STRIDE) {
-        let Some(slice) = row.get(..cols) else {
+        let Some(slice) = row.get(col_lo..col_hi) else {
             return false;
         };
         for &b in slice {
@@ -2465,6 +2559,179 @@ void main() { gl_FragColor = vec4(v_color, 1.0); }
             pixel(&tiled, 32, 32),
             [255, 0, 0, 255],
             "the nearer front draw must survive"
+        );
+    }
+
+    #[test]
+    pub(super) fn column_clipped_tile_io_matches_full_tile_and_keeps_neighbors() {
+        let prog = program(VS_POS, FS_CONST);
+        let (w, h) = (64u32, 32u32);
+        let mut st = state(w, h);
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        let tris = [PreparedTri {
+            pos: [[11.0, 7.0], [19.0, 7.0], [11.0, 15.0]],
+            z: [0.5; 3],
+            inv_w: [1.0; 3],
+            inv_area: 1.0 / 64.0,
+            depth_bias: 0.0,
+            min: [11, 7],
+            max: [19, 15],
+            front_facing: true,
+            inv_inv_w: 1.0,
+            vary_base: 0,
+        }];
+        let run = |full: bool| -> (RenderTarget, TileCache) {
+            let mut target = RenderTarget::new(w, h, true, true).expect("target");
+            default_init(&mut target);
+            let mut cache = TileCache::default();
+            {
+                let mut batch = Box::new(Batch::default());
+                batch.reset(0);
+                let mut vm = ShaderVm::new();
+                let mut hiz = HizState::default();
+                let mut consts = VrsConsts::default();
+                let mut tile = Rect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                };
+                let samplers = NullSampler;
+                let mut ctx = Box::new(DrawCtx {
+                    program: &prog,
+                    fs_uniforms: &[],
+                    samplers: &samplers,
+                    state: &st,
+                    clip: Rect {
+                        x: 0,
+                        y: 0,
+                        w: w as i32,
+                        h: h as i32,
+                    },
+                    height: h as f32,
+                    vary_stride: 0,
+                    flat_mask: 0,
+                    uses_discard: false,
+                    fast_color: Some(TrivialFragment::ConstantColor([
+                        0,
+                        0x3f80_0000,
+                        0,
+                        0x3f80_0000,
+                    ])),
+                    fast_rgba: None,
+                    fast_packed: Some([0, 255, 0, 255]),
+                    color_outputs: 1,
+                    writes_color: true,
+                    has_depth: true,
+                    has_stencil: false,
+                    cache: CachePlan {
+                        color: true,
+                        depth_load: true,
+                        depth_store: true,
+                        stencil_load: false,
+                        stencil_store: false,
+                    },
+                    builtin_mask: 0,
+                    needs_depth: true,
+                    has_pixel_test: true,
+                    opaque_direct_color: false,
+                    color_is_rgba8: true,
+                    force_opaque_alpha: false,
+                    line_batching: false,
+                    frag_depth: false,
+                    vrs_2x2: false,
+                });
+                let mut raster = Raster::new(
+                    &mut ctx,
+                    &tris,
+                    &[],
+                    &mut batch,
+                    &mut target,
+                    Some(&mut cache),
+                    &mut vm,
+                    None,
+                    &mut hiz,
+                    &mut consts,
+                    &mut tile,
+                );
+                raster.disable_col_clip = full;
+                let mode = TileMode::new(&raster);
+                raster.run_tile(&[0], 0, 0, mode.flags);
+            }
+            target.materialize_all();
+            (target, cache)
+        };
+        let (mut clipped, clipped_cache) = run(false);
+        let (mut full, _) = run(true);
+        assert_same(&mut clipped, &mut full, "column-clipped tile load/store");
+        assert_eq!(
+            pixel(&clipped, 12, 8),
+            [0, 255, 0, 255],
+            "triangle must draw"
+        );
+        let depth = clipped.depth.as_ref().expect("depth");
+        let at = |x: usize, y: usize| depth[y * w as usize + x];
+        assert_eq!(at(12, 8).to_bits(), 0.5f32.to_bits());
+        for (x, y) in [(8, 10), (22, 10), (13, 4), (13, 16)] {
+            assert_eq!(
+                pixel(&clipped, x, y),
+                [64, 128, 191, 255],
+                "pixel ({x},{y})"
+            );
+            assert_eq!(at(x, y).to_bits(), 0.75f32.to_bits(), "depth ({x},{y})");
+        }
+        let sentinel = 1.0f32.to_bits();
+        let row = 10 * TILE_STRIDE;
+        assert!(clipped_cache.depth[row..row + 10]
+            .iter()
+            .all(|z| z.to_bits() == sentinel));
+        assert!(clipped_cache.depth[row + 20..row + TILE_STRIDE]
+            .iter()
+            .all(|z| z.to_bits() == sentinel));
+    }
+
+    #[test]
+    pub(super) fn vrs_coarse_wide_accepts_4x4_and_rejects_thin_boxes() {
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: TILE_SIZE,
+            h: TILE_SIZE,
+        };
+        assert!(
+            vrs_coarse_wide([0, 0], [6, 4], tile),
+            "6x4 enters coarse VRS"
+        );
+        assert!(
+            !vrs_coarse_wide([0, 0], [4, 4], tile),
+            "4x4 stays crisp on 2x2 fine VRS"
+        );
+        assert!(
+            !vrs_coarse_wide([0, 0], [3, 8], tile),
+            "3px wide stays fine"
+        );
+        assert!(
+            !vrs_coarse_wide([0, 0], [8, 3], tile),
+            "3px tall stays fine"
+        );
+        let clipped = Rect {
+            x: 10,
+            y: 10,
+            w: TILE_SIZE,
+            h: TILE_SIZE,
+        };
+        assert!(
+            vrs_coarse_wide([-5, -5], [16, 14], clipped),
+            "clipped box keeps only its 6x4 tile overlap"
+        );
+        assert!(
+            !vrs_coarse_wide([-5, -5], [13, 16], clipped),
+            "clipped 3x6 overlap stays fine"
         );
     }
 }

@@ -440,6 +440,68 @@ export interface QueryDomMethods {
       nextRafDelayMs?: number;
     };
   };
+  // Newly emitted Gale AOT shader modules drained from the wave-wind wasm bridge.
+  takeGaleEmitted: {
+    args: EmptyArgs;
+    result: {
+      emitted?: Array<{
+        digest: string;
+        inputs: number;
+        uniforms: number;
+        wasmBase64: string;
+      }>;
+      stats?: Record<string, unknown> & { attached?: number };
+      inFlightLoads?: number;
+      pageLoaded?: boolean;
+    };
+  };
+  // Live zero-downtime Wasm linear-memory hot-swap onto a fresh isolate carrying Gale AOT shaders.
+  // The engine copies memory in chunks so its peak RAM stays bounded.
+  snapshotMemoryMeta: {
+    args: EmptyArgs;
+    result: {
+      memBytes: number;
+      url: string;
+      seq: number;
+      timerClockAt: number;
+      smoothFrameMs: number;
+      ticksSinceClockMove: number;
+      width: number;
+      height: number;
+      inFlightLoads?: number;
+      pageLoaded?: boolean;
+    };
+  };
+  readMemoryChunk: {
+    args: { offset: number; length: number };
+    result: { bytes?: Uint8Array; zero?: boolean; length?: number };
+  };
+  beginMemoryRestore: {
+    args: {
+      memBytes: number;
+      url: string;
+      seq: number;
+      timerClockAt: number;
+      smoothFrameMs: number;
+      ticksSinceClockMove: number;
+      width: number;
+      height: number;
+    };
+    result: { ok?: boolean; memBytes?: number; error?: string };
+  };
+  writeMemoryChunk: {
+    args: { offset: number; bytes: Uint8Array };
+    result: { ok?: boolean; error?: string };
+  };
+  finishMemoryRestore: {
+    args: EmptyArgs;
+    result: {
+      ok?: boolean;
+      reattached?: number;
+      stats?: Record<string, unknown> & { attached?: number };
+      error?: string;
+    };
+  };
   recordScene: {
     // CDP params pass through unknown; narrow each field in PageScript before use.
     args: {

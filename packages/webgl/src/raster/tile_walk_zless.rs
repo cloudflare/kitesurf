@@ -49,57 +49,7 @@ fn load_depth_pair_tile(cache: &TileCache, idx: usize) -> (Lane4, Lane4) {
     let Some(&[e, f, g, h]) = cache.depth.get(bot_idx..bot_idx + 4) else {
         return (Lane4::splat_f32(1.0), Lane4::splat_f32(1.0));
     };
-    let top = Lane4::from_f32s(a, b, c, d);
-    let bot = Lane4::from_f32s(e, f, g, h);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let left = Lane4(i8x16_shuffle::<
-            0,
-            1,
-            2,
-            3,
-            4,
-            5,
-            6,
-            7,
-            16,
-            17,
-            18,
-            19,
-            20,
-            21,
-            22,
-            23,
-        >(top.0, bot.0));
-        let right = Lane4(i8x16_shuffle::<
-            8,
-            9,
-            10,
-            11,
-            12,
-            13,
-            14,
-            15,
-            24,
-            25,
-            26,
-            27,
-            28,
-            29,
-            30,
-            31,
-        >(top.0, bot.0));
-        (left, right)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let t = top.to_f32s();
-        let d = bot.to_f32s();
-        (
-            Lane4::from_f32s(t[0], t[1], d[0], d[1]),
-            Lane4::from_f32s(t[2], t[3], d[2], d[3]),
-        )
-    }
+    split_depth_pair(Lane4::from_f32s(a, b, c, d), Lane4::from_f32s(e, f, g, h))
 }
 
 /// Splits two contiguous depth rows into the left and right 2x2 quads.
@@ -259,18 +209,21 @@ fn edge_inv_dx(a: f32) -> f64 {
 /// One edge's precomputed analytic span constants in f64.
 #[derive(Clone, Copy, Default)]
 struct TriEdgeSpan {
-    a: f64,
     b: f64,
     c: f64,
-    inv_a: f64,
-    err: f64,
-    th: f64,
+    /// `1 / a` for an x-direction edge, or `|a| * x_abs` for a near-vertical one.
+    aux: f64,
+    /// Acceptance threshold minus the f32 error bound.
+    k0: f64,
+    /// Acceptance threshold plus the f32 error bound.
+    k1: f64,
+    /// True for a near-vertical edge that bounds `x` only through `aux`.
+    vertical: bool,
 }
 
 /// Per-tile analytic span constants, built once before the row loop.
 pub(super) struct TriRowCtx {
     edges: [TriEdgeSpan; 3],
-    x_abs: f64,
     x_end: i32,
     usable: bool,
 }
@@ -280,14 +233,13 @@ impl TriRowCtx {
     pub(super) const fn disabled() -> Self {
         Self {
             edges: [TriEdgeSpan {
-                a: 0.0,
                 b: 0.0,
                 c: 0.0,
-                inv_a: 0.0,
-                err: 0.0,
-                th: 0.0,
+                aux: 0.0,
+                k0: 0.0,
+                k1: 0.0,
+                vertical: false,
             }; 3],
-            x_abs: 0.0,
             x_end: 0,
             usable: false,
         }
@@ -336,21 +288,24 @@ pub(super) fn tri_row_ctx(tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32)
         if !mag.is_finite() || mag > 1.0e30 {
             return ctx;
         }
+        let inv_a = edge_inv_dx(edge.a);
+        // Upper bound on the f32 evaluation error of `x*a + (y*b + c)`.
+        let err = mag * 1.0e-5 + 1.0e-20;
+        let th = if edge.top_left {
+            0.0
+        } else {
+            f32::from_bits(1) as f64
+        };
+        let vertical = inv_a == 0.0;
         *slot = TriEdgeSpan {
-            a,
             b,
             c,
-            inv_a: edge_inv_dx(edge.a),
-            // Upper bound on the f32 evaluation error of `x*a + (y*b + c)`.
-            err: mag * 1.0e-5 + 1.0e-20,
-            th: if edge.top_left {
-                0.0
-            } else {
-                f32::from_bits(1) as f64
-            },
+            aux: if vertical { a.abs() * x_abs } else { inv_a },
+            k0: th - err,
+            k1: th + err,
+            vertical,
         };
     }
-    ctx.x_abs = x_abs;
     ctx.usable = true;
     ctx
 }
@@ -379,47 +334,39 @@ pub(super) fn tri_row_span(ctx: &TriRowCtx, y: i32, dy: i32, x_start: i32, step:
     let y_lo = y as f64 + 0.5;
     let y_hi = (y + dy) as f64 + 0.5;
     let right = step as f64 - 0.5;
-    let x_abs = ctx.x_abs;
     let mut lo = f64::NEG_INFINITY;
     let mut hi = f64::INFINITY;
     let mut flo = f64::NEG_INFINITY;
     let mut fhi = f64::INFINITY;
     let mut full = true;
     for edge in &ctx.edges {
-        let a = edge.a;
-        let b = edge.b;
-        let c = edge.c;
-        let inv_a = edge.inv_a;
-        let err = edge.err;
-        let th = edge.th;
-        let yb0 = b * y_lo + c;
-        let yb1 = b * y_hi + c;
+        let yb0 = edge.b * y_lo + edge.c;
+        let yb1 = edge.b * y_hi + edge.c;
         let (my_lo, my_hi) = if yb0 <= yb1 { (yb0, yb1) } else { (yb1, yb0) };
-        if inv_a == 0.0 {
-            let ax = a.abs() * x_abs;
-            if my_hi + ax < th - err {
+        if edge.vertical {
+            if my_hi + edge.aux < edge.k0 {
                 return 0;
             }
-            if my_lo - ax < th + err {
+            if my_lo - edge.aux < edge.k1 {
                 full = false;
             }
             continue;
         }
-        if a > 0.0 {
-            let q = (th - err - my_hi) * inv_a - right;
+        if edge.aux > 0.0 {
+            let q = (edge.k0 - my_hi) * edge.aux - right;
             if q > lo {
                 lo = q;
             }
-            let fq = (th + err - my_lo) * inv_a - 0.5;
+            let fq = (edge.k1 - my_lo) * edge.aux - 0.5;
             if fq > flo {
                 flo = fq;
             }
         } else {
-            let q = (th - err - my_hi) * inv_a - 0.5;
+            let q = (edge.k0 - my_hi) * edge.aux - 0.5;
             if q < hi {
                 hi = q;
             }
-            let fq = (th + err - my_lo) * inv_a - right;
+            let fq = (edge.k1 - my_lo) * edge.aux - right;
             if fq < fhi {
                 fhi = fq;
             }
@@ -605,6 +552,45 @@ const ZLESS_NOCACHE: [ZlessNoCacheFn; 8] = [
     zless_nocache_lequal_fine_covered,
     zless_nocache_lequal_vrs_covered,
 ];
+
+/// `a * b + c`, fused on `+relaxed-simd`; other targets keep the mul-then-add order
+/// so the host parity tests stay bit-exact.
+#[inline(always)]
+fn lane_mul_add(a: Lane4, b: Lane4, c: Lane4) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+    {
+        a.mul(b).add(c)
+    }
+}
+
+/// Window depth from the barycentric weights, fused on `+relaxed-simd`; other targets
+/// keep the add order so the host parity tests stay bit-exact.
+#[inline(always)]
+fn zless_depth_lane(zc: &Triple, w1: Lane4, w2: Lane4) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        w2.mul_add(zc[2], w1.mul_add(zc[1], zc[0]))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+    {
+        zc[0].add(w1.mul(zc[1])).add(w2.mul(zc[2]))
+    }
+}
+
+/// Window depth plus bias from the barycentric weights; see `zless_depth_lane`.
+#[inline(always)]
+fn zless_depth_biased(zc: &Triple, w1: Lane4, w2: Lane4, bias: f32) -> Lane4 {
+    let z = zless_depth_lane(zc, w1, w2);
+    if bias != 0.0 {
+        z.add(Lane4::splat_f32(bias))
+    } else {
+        z
+    }
+}
 
 impl<'a> Raster<'a> {
     /// VRS-packed early-Z quad walk: each covered quad stages a 2x2 centre sample.
@@ -826,11 +812,14 @@ impl<'a> Raster<'a> {
                 qy += 2;
                 continue;
             }
+            let full_x0 = x_start + ((packed >> 32) as u16 as i32);
+            let full_x1 = x_start + ((packed >> 48) as u16 as i32);
+            let has_full = full_x0 < full_x1;
             let ys = quad_ys(qy, &self.zless);
             self.zless.ey = [
-                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
-                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
-                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+                lane_mul_add(self.zless.eb[0], ys, self.zless.ec[0]),
+                lane_mul_add(self.zless.eb[1], ys, self.zless.ec[1]),
+                lane_mul_add(self.zless.eb[2], ys, self.zless.ec[2]),
             ];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
             let row_y_mask = 0xFu32
@@ -843,6 +832,7 @@ impl<'a> Raster<'a> {
             } else {
                 0
             };
+            let depth_row = ((ly as u32) & (TILE_SIZE as u32 - 1)) << 5;
             let mut qx = span_x0;
             while qx < span_x1 {
                 let lx = qx - tile.x;
@@ -862,32 +852,62 @@ impl<'a> Raster<'a> {
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
                         let bounds = row_y_mask | (u32::from(interior) << 4);
-                        let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
-                            | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                        self.zless_quad_pair::<LEQUAL, false, VRS, CACHED, true>(
+                        let depth_idx = depth_row | ((lx as u32) & (TILE_SIZE as u32 - 1));
+                        self.zless_span_wide_pair::<LEQUAL, VRS, CACHED>(
                             tri,
                             qx,
                             qy,
                             depth_idx as usize,
                             bounds,
                             src,
+                            has_full && qx >= full_x0 && qx + 2 < full_x1,
                         );
                         qx += 4;
                         continue;
                     }
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
-                    | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                self.zless_quad::<LEQUAL, false, VRS, CACHED>(
-                    tri, qx, qy, depth_idx, interior, src,
-                );
+                let depth_idx = depth_row | ((lx as u32) & (TILE_SIZE as u32 - 1));
+                if has_full && qx >= full_x0 && qx < full_x1 {
+                    self.zless_quad::<LEQUAL, true, VRS, CACHED>(
+                        tri, qx, qy, depth_idx, interior, src,
+                    );
+                } else {
+                    self.zless_quad::<LEQUAL, false, VRS, CACHED>(
+                        tri, qx, qy, depth_idx, interior, src,
+                    );
+                }
                 qx += 2;
             }
             qy += 2;
         }
         self.finish_staged_vrs(tri);
         self.tighten_hiz(tri);
+    }
+
+    /// Commits one wide-box quad pair, taking the edge-free covered variant when the
+    /// analytic full span proved every sample inside.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn zless_span_wide_pair<const LEQUAL: bool, const VRS: bool, const CACHED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        depth_idx: usize,
+        bounds: u32,
+        src: &[f32],
+        full: bool,
+    ) {
+        if full {
+            self.zless_quad_pair::<LEQUAL, true, VRS, CACHED, true>(
+                tri, qx, qy, depth_idx, bounds, src,
+            );
+        } else {
+            self.zless_quad_pair::<LEQUAL, false, VRS, CACHED, true>(
+                tri, qx, qy, depth_idx, bounds, src,
+            );
+        }
     }
 
     /// The early-Z quad walk over one clipped tile box. `COVERED` skips the fill-rule compare
@@ -957,9 +977,9 @@ impl<'a> Raster<'a> {
                 }
             }
             let ys = quad_ys(qy, &self.zless);
-            let ey0 = self.zless.eb[0].mul(ys).add(self.zless.ec[0]);
-            let ey1 = self.zless.eb[1].mul(ys).add(self.zless.ec[1]);
-            let ey2 = self.zless.eb[2].mul(ys).add(self.zless.ec[2]);
+            let ey0 = lane_mul_add(self.zless.eb[0], ys, self.zless.ec[0]);
+            let ey1 = lane_mul_add(self.zless.eb[1], ys, self.zless.ec[1]);
+            let ey2 = lane_mul_add(self.zless.eb[2], ys, self.zless.ec[2]);
             self.zless.ey = [ey0, ey1, ey2];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
             let row_y_mask = 0xFu32
@@ -979,6 +999,7 @@ impl<'a> Raster<'a> {
             let eth1 = self.zless.eth[1];
             let eth2 = self.zless.eth[2];
             let two = Lane4::splat_f32(2.0);
+            let depth_row = ((ly as u32) & (TILE_SIZE as u32 - 1)) << 5;
             let mut qx = x_start;
             while qx < x1 {
                 let lx = qx - tile.x;
@@ -998,14 +1019,13 @@ impl<'a> Raster<'a> {
                         row_skip != 0 && (lxb & 7) != 7 && row_skip & (1 << ((lxb >> 3) & 3)) != 0;
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
-                        let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
-                            | ((lx as u32) & (TILE_SIZE as u32 - 1));
+                        let depth_idx = depth_row | ((lx as u32) & (TILE_SIZE as u32 - 1));
                         if !COVERED && CACHED {
                             let xs_a = quad_xs(qx, &self.zless);
                             let xs_b = xs_a.add(two);
-                            let e0a = xs_a.mul(ea0).add(ey0);
-                            let e1a = xs_a.mul(ea1).add(ey1);
-                            let e2a = xs_a.mul(ea2).add(ey2);
+                            let e0a = lane_mul_add(xs_a, ea0, ey0);
+                            let e1a = lane_mul_add(xs_a, ea1, ey1);
+                            let e2a = lane_mul_add(xs_a, ea2, ey2);
                             let mut cov_a =
                                 e0a.ge(eth0).and(e1a.ge(eth1)).and(e2a.ge(eth2)).bitmask();
                             if !interior && cov_a != 0 {
@@ -1017,9 +1037,9 @@ impl<'a> Raster<'a> {
                                 }
                                 cov_a &= row_y_mask;
                             }
-                            let e0b = xs_b.mul(ea0).add(ey0);
-                            let e1b = xs_b.mul(ea1).add(ey1);
-                            let e2b = xs_b.mul(ea2).add(ey2);
+                            let e0b = lane_mul_add(xs_b, ea0, ey0);
+                            let e1b = lane_mul_add(xs_b, ea1, ey1);
+                            let e2b = lane_mul_add(xs_b, ea2, ey2);
                             let mut cov_b =
                                 e0b.ge(eth0).and(e1b.ge(eth1)).and(e2b.ge(eth2)).bitmask();
                             if !interior && cov_b != 0 {
@@ -1063,8 +1083,7 @@ impl<'a> Raster<'a> {
                     }
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
-                    | ((lx as u32) & (TILE_SIZE as u32 - 1));
+                let depth_idx = depth_row | ((lx as u32) & (TILE_SIZE as u32 - 1));
                 self.zless_quad::<LEQUAL, COVERED, VRS, CACHED>(
                     tri, qx, qy, depth_idx, interior, src,
                 );
@@ -1196,8 +1215,8 @@ impl<'a> Raster<'a> {
             }
             let xs = quad_xs(qx, &self.zless);
             let inv_area = self.zless.inv_area;
-            let w2 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-            let w1 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
+            let w2 = lane_mul_add(xs, self.zless.ea[0], self.zless.ey[0]).mul(inv_area);
+            let w1 = lane_mul_add(xs, self.zless.ea[2], self.zless.ey[2]).mul(inv_area);
             let cur = if CACHED {
                 let Some(cache) = self.cache.as_ref() else {
                     return;
@@ -1214,9 +1233,9 @@ impl<'a> Raster<'a> {
             return;
         }
         let xs = quad_xs(qx, &self.zless);
-        let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-        let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
-        let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+        let e0 = lane_mul_add(xs, self.zless.ea[0], self.zless.ey[0]);
+        let e1 = lane_mul_add(xs, self.zless.ea[1], self.zless.ey[1]);
+        let e2 = lane_mul_add(xs, self.zless.ea[2], self.zless.ey[2]);
         let mut cov_bits = e0
             .ge(self.zless.eth[0])
             .and(e1.ge(self.zless.eth[1]))
@@ -1281,7 +1300,7 @@ impl<'a> Raster<'a> {
         cur: Lane4,
         src: &[f32],
     ) {
-        let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
+        let z = zless_depth_biased(&self.zless.zc, w1, w2, self.zless.bias);
         let zl = z.max(Lane4::zero()).min(Lane4::splat_f32(1.0));
         let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
         let ok_bits = cov_bits & pass.bitmask();
@@ -1315,8 +1334,8 @@ impl<'a> Raster<'a> {
     ) {
         let zc = self.zless.zc;
         let bias = self.zless.bias;
-        let za = zc[0].add(w1a.mul(zc[1])).add(w2a.mul(zc[2]));
-        let zb = zc[0].add(w1b.mul(zc[1])).add(w2b.mul(zc[2]));
+        let za = zless_depth_lane(&zc, w1a, w2a);
+        let zb = zless_depth_lane(&zc, w1b, w2b);
         let (za, zb) = if bias != 0.0 {
             let b = Lane4::splat_f32(bias);
             (za.add(b), zb.add(b))
@@ -1412,10 +1431,10 @@ impl<'a> Raster<'a> {
             let ey0 = self.zless.ey[0];
             let ea2 = self.zless.ea[2];
             let ey2 = self.zless.ey[2];
-            let w2a = xs_a.mul(ea0).add(ey0).mul(inv_area);
-            let w1a = xs_a.mul(ea2).add(ey2).mul(inv_area);
-            let w2b = xs_b.mul(ea0).add(ey0).mul(inv_area);
-            let w1b = xs_b.mul(ea2).add(ey2).mul(inv_area);
+            let w2a = lane_mul_add(xs_a, ea0, ey0).mul(inv_area);
+            let w1a = lane_mul_add(xs_a, ea2, ey2).mul(inv_area);
+            let w2b = lane_mul_add(xs_b, ea0, ey0).mul(inv_area);
+            let w1b = lane_mul_add(xs_b, ea2, ey2).mul(inv_area);
             self.zless_queue_pair::<LEQUAL, VRS>(
                 tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
             );
@@ -1428,9 +1447,9 @@ impl<'a> Raster<'a> {
         };
         let xs_a = quad_xs(qx, &self.zless);
         let xs_b = xs_a.add(Lane4::splat_f32(2.0));
-        let e0a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-        let e1a = xs_a.mul(self.zless.ea[1]).add(self.zless.ey[1]);
-        let e2a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+        let e0a = lane_mul_add(xs_a, self.zless.ea[0], self.zless.ey[0]);
+        let e1a = lane_mul_add(xs_a, self.zless.ea[1], self.zless.ey[1]);
+        let e2a = lane_mul_add(xs_a, self.zless.ea[2], self.zless.ey[2]);
         let mut cov_a = e0a
             .ge(self.zless.eth[0])
             .and(e1a.ge(self.zless.eth[1]))
@@ -1457,9 +1476,9 @@ impl<'a> Raster<'a> {
                 cov_a &= row_y_mask;
             }
         }
-        let e0b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-        let e1b = xs_b.mul(self.zless.ea[1]).add(self.zless.ey[1]);
-        let e2b = xs_b.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+        let e0b = lane_mul_add(xs_b, self.zless.ea[0], self.zless.ey[0]);
+        let e1b = lane_mul_add(xs_b, self.zless.ea[1], self.zless.ey[1]);
+        let e2b = lane_mul_add(xs_b, self.zless.ea[2], self.zless.ey[2]);
         let mut cov_b = e0b
             .ge(self.zless.eth[0])
             .and(e1b.ge(self.zless.eth[1]))

@@ -228,6 +228,10 @@ pub(super) fn append_clip_vertices_stride(
     outcodes: Option<&mut [u8]>,
 ) {
     let stride = out.stride();
+    // Zero stride no-ops below; guard so LLVM drops the `chunks_exact_mut` assert.
+    if stride == 0 {
+        return;
+    }
     let written = batch_len.min(16);
     let out_vec = out.flat_mut();
     let start = out_vec.len();

@@ -5,7 +5,7 @@
 use super::*;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{i64x2_extract_lane, u8x16_add_sat};
+use core::arch::wasm32::{i64x2_extract_lane, u32x4_ge, u8x16_add_sat, v128_any_true};
 
 /// Component-wise min or max of two packed RGBA8 pixels.
 #[inline(always)]
@@ -172,6 +172,25 @@ pub(super) fn fixed_overwrites_opaque(kind: u8) -> bool {
     )
 }
 
+/// True when all four packed RGBA8 source pixels are blend no-ops for `KIND` at alpha 0.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn fixed_pixels_transparent<const KIND: u8>(packed: v128) -> bool {
+    if KIND == FIXED_PREMULT {
+        !v128_any_true(packed)
+    } else {
+        !v128_any_true(v128_and(packed, i32x4_splat(0xFF00_0000u32 as i32)))
+    }
+}
+
+/// True when all four packed RGBA8 sources have alpha 255 and `KIND` overwrites them.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn fixed_pixels_overwrite<const KIND: u8>(packed: v128) -> bool {
+    fixed_overwrites_opaque(KIND)
+        && Lane4(u32x4_ge(packed, i32x4_splat(0xFF00_0000u32 as i32))).mask_all()
+}
+
 /// Blends two RGBA8 pixels in `src` against two row destinations, sharing the source-side
 /// blend factors across both destinations. The const-generic wrapper below handles one.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -228,7 +247,7 @@ pub(super) fn blend_fixed_pair_u16_const<const KIND: u8>(src: v128, dst: v128) -
 }
 
 /// Blends two RGBA8 pixels at once in one `u16x8` vector for the fixed-point families.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn blend_fixed_pair_u16(kind: BlendFixedKind, src: v128, dst: v128) -> v128 {
     match kind {
@@ -434,8 +453,13 @@ pub(super) fn blend_cached_fixed_quad_const<const KIND: u8>(
 #[inline(always)]
 fn read_color_row_pair(cache: &TileCache, b: usize) -> u64 {
     let bytes = cache.color.as_flattened();
-    let pair: &[u8; 8] = bytes[b..b + 8].try_into().unwrap();
-    u64::from_le_bytes(*pair)
+    if let Some(chunk) = bytes
+        .get(b..b + 8)
+        .and_then(|s| <&[u8; 8]>::try_from(s).ok())
+    {
+        return u64::from_le_bytes(*chunk);
+    }
+    0
 }
 
 /// Writes two adjacent RGBA8 pixels to the tile cache starting at byte offset `b`.
@@ -443,7 +467,12 @@ fn read_color_row_pair(cache: &TileCache, b: usize) -> u64 {
 #[inline(always)]
 fn write_color_row_pair(cache: &mut TileCache, b: usize, word: u64) {
     let bytes = cache.color.as_flattened_mut();
-    bytes[b..b + 8].copy_from_slice(&word.to_le_bytes());
+    if let Some(dst) = bytes
+        .get_mut(b..b + 8)
+        .and_then(|s| <&mut [u8; 8]>::try_from(s).ok())
+    {
+        *dst = word.to_le_bytes();
+    }
 }
 
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
@@ -626,6 +655,28 @@ pub(super) fn blend_cached_float_quad(
     pack_rgba8_quad(or_, og, ob, oa)
 }
 
+/// Dirty-row mask for the quad lanes enabled in `qm`.
+#[inline(always)]
+fn cached_rows_mask(at0: usize, at1: usize, at2: usize, at3: usize, qm: u32) -> u32 {
+    if qm == 0xF {
+        return row_mask(at0) | row_mask(at2);
+    }
+    let mut dirty = 0u32;
+    if qm & 1 != 0 {
+        dirty |= row_mask(at0);
+    }
+    if qm & 2 != 0 {
+        dirty |= row_mask(at1);
+    }
+    if qm & 4 != 0 {
+        dirty |= row_mask(at2);
+    }
+    if qm & 8 != 0 {
+        dirty |= row_mask(at3);
+    }
+    dirty
+}
+
 /// Blends one cached quad from the source lanes, stores its live pixels, and returns dirty rows.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -641,10 +692,10 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
     alpha_or: u32,
     alpha_pair: u64,
 ) -> u32 {
-    let at0 = idx;
-    let at1 = (idx + 1) & TILE_MASK;
-    let at2 = (idx + TILE_STRIDE) & TILE_MASK;
-    let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
+    let at0 = idx & TILE_MASK;
+    let at1 = (at0 + 1) & TILE_MASK;
+    let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+    let at3 = (at2 + 1) & TILE_MASK;
     let [p0, p1, p2, p3] = {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
@@ -652,7 +703,7 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
                 let packed = pack_fixed_src_v128(sr, sg, sb, sa);
                 let b0 = at0 * 4;
                 let b2 = at2 * 4;
-                let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
+                let full = qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK;
                 let dst = if full {
                     u64x2(
                         read_color_row_pair(cache, b0),
@@ -684,7 +735,7 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
                 let packed = pack_fixed_src_v128(sr, sg, sb, sa);
                 let b0 = at0 * 4;
                 let b2 = at2 * 4;
-                let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
+                let full = qm == 0xF && at0 != TILE_MASK && at2 != TILE_MASK;
                 let dst = if full {
                     u64x2(
                         read_color_row_pair(cache, b0),
@@ -746,32 +797,26 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
     let p1 = or_packed_px(p1, alpha_or);
     let p2 = or_packed_px(p2, alpha_or);
     let p3 = or_packed_px(p3, alpha_or);
-    let mut dirty = 0u32;
     if qm == 0xF {
         cache.color[at0] = p0;
         cache.color[at1] = p1;
         cache.color[at2] = p2;
         cache.color[at3] = p3;
-        dirty |= row_mask(at0) | row_mask(at2);
     } else {
         if qm & 1 != 0 {
             cache.color[at0] = p0;
-            dirty |= row_mask(at0);
         }
         if qm & 2 != 0 {
             cache.color[at1] = p1;
-            dirty |= row_mask(at1);
         }
         if qm & 4 != 0 {
             cache.color[at2] = p2;
-            dirty |= row_mask(at2);
         }
         if qm & 8 != 0 {
             cache.color[at3] = p3;
-            dirty |= row_mask(at3);
         }
     }
-    dirty
+    cached_rows_mask(at0, at1, at2, at3, qm)
 }
 
 /// Runtime-indexed depth-free blend loop for the tile cache.

@@ -5,6 +5,7 @@
 //! Shared constants, resource records, byte accounting, and clip-cache types.
 
 use super::prelude::*;
+use crate::texture::PACK_MIN_TEXELS;
 use std::rc::Rc;
 
 pub(super) struct IdHasher(u64);
@@ -42,6 +43,7 @@ impl BuildHasher for IdBuildHasher {
 pub(super) struct IdMap<V> {
     slots: Vec<Option<(u32, V)>>,
     len: usize,
+    #[allow(clippy::box_collection)]
     overflow: Option<Box<HashMap<u32, V, IdBuildHasher>>>,
 }
 
@@ -164,10 +166,8 @@ impl<'a, V> Iterator for IdMapIter<'a, V> {
     type Item = (&'a u32, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
-        for slot in self.flat.by_ref() {
-            if let Some((id, value)) = slot {
-                return Some((id, value));
-            }
+        if let Some((id, value)) = self.flat.by_ref().flatten().next() {
+            return Some((id, value));
         }
         self.overflow.as_mut().and_then(Iterator::next)
     }
@@ -426,8 +426,12 @@ pub struct GlQuality {
     /// 2x2 variable-rate shading on safe draws only: no discard, derivatives, `gl_FragCoord`,
     /// `gl_FragDepth`, texture sampling, or non-RGBA8 target. Coverage and depth stay native.
     pub vrs_2x2: bool,
-    /// Pack large (>= 512x512) opaque diffuse (non-normal-map) textures as RGB565 (2 B/px).
+    /// Pack opaque diffuse (non-normal-map) levels with at least `pack_min_texels` texels
+    /// as RGB565 (2 B/px).
     pub rgb565_diffuse: bool,
+    /// Levels with at least this many texels pack into compact storage (RGB565/narrow);
+    /// smaller levels stay expanded `U8` for the L2-resident samplers.
+    pub pack_min_texels: usize,
     /// Downscale > 512x512 uploads to 512x512 when texture memory exceeds this many bytes
     /// instead of failing with `OUT_OF_MEMORY` (`0` disables the downscale).
     pub pressure_downscale_bytes: usize,
@@ -443,6 +447,7 @@ impl GlQuality {
             bilinear_mipmaps: false,
             vrs_2x2: false,
             rgb565_diffuse: false,
+            pack_min_texels: PACK_MIN_TEXELS,
             pressure_downscale_bytes: 0,
             clamp_to_display_box: false,
         }
@@ -454,9 +459,16 @@ impl GlQuality {
             bilinear_mipmaps: false,
             vrs_2x2: true,
             rgb565_diffuse: true,
+            pack_min_texels: PACK_MIN_TEXELS,
             pressure_downscale_bytes: 48 * 1024 * 1024,
             clamp_to_display_box: true,
         }
+    }
+}
+
+impl Default for GlQuality {
+    fn default() -> Self {
+        Self::exact()
     }
 }
 

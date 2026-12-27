@@ -6,6 +6,9 @@
 
 use super::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{u32x4_extend_high_u16x8, u64x2};
+
 /// `cube_project_uniform` maps finite major axes to face-local `s`/`t` near `[0, 1]`;
 /// lanes outside this bound are non-finite and keep the per-quad fallback.
 const CUBE_FAST_COORD_LIMIT: f32 = 4.0;
@@ -210,6 +213,188 @@ fn sample_cube_fast_level(
     }
 }
 
+/// A resolved cube level kernel: the existing fast paths or the seamless padded border grid.
+enum CubeLevelPlan<'a> {
+    Fast(CubeFastLevel<'a>),
+    Border { border: &'a CubeBorder, size: u32 },
+}
+
+/// Resolves a cube level to its fast kernel, or its seamless border grid under LINEAR.
+#[allow(clippy::too_many_arguments)]
+fn cube_level_plan<'a>(
+    tex: &'a Texture,
+    face: usize,
+    level_idx: usize,
+    level: &'a MipLevel,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+) -> Option<CubeLevelPlan<'a>> {
+    if let Some(fast) = cube_fast_level(level, filter, s, t, qm) {
+        return Some(CubeLevelPlan::Fast(fast));
+    }
+    if filter != FilterMode::Linear || level.y_flipped() {
+        return None;
+    }
+    let border = tex.cube_border(face, level_idx)?;
+    Some(CubeLevelPlan::Border {
+        border,
+        size: level.width,
+    })
+}
+
+/// Safe mirror of `blend_cube_bordered` for the 4-quad path: `get` keeps every padded-grid read
+/// panic-free so the bordered arm inlines into `sample_cube_plan` without panic stubs.
+#[inline(always)]
+fn blend_cube_bordered_safe(
+    border: &CubeBorder,
+    size: usize,
+    x0: i32,
+    y0: i32,
+    a: f32,
+    b: f32,
+) -> Option<[f32; 4]> {
+    let limit = size as i32;
+    if !(-1..limit).contains(&x0) || !(-1..limit).contains(&y0) {
+        return None;
+    }
+    let stride = size + 2;
+    let i00 = (y0 + 1) as usize * stride + (x0 + 1) as usize;
+    let i10 = i00 + 1;
+    let i01 = i00 + stride;
+    let i11 = i01 + 1;
+    let a4 = Lane4::splat_f32(a);
+    let b4 = Lane4::splat_f32(b);
+    let blend = |c00: Lane4, c10: Lane4, c01: Lane4, c11: Lane4| {
+        let top = c00.add(c10.sub(c00).mul(a4));
+        let bot = c01.add(c11.sub(c01).mul(a4));
+        top.add(bot.sub(top).mul(b4))
+    };
+    match border {
+        CubeBorder::U8(texels) => {
+            let slice = texels.get(..=i11)?;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let (c00, c10, c01, c11) = {
+                let pair = |lo: usize| -> Option<v128> {
+                    let p0 = *slice.get(lo)?;
+                    let p1 = *slice.get(lo + 1)?;
+                    let w = u64::from(u32::from_le_bytes(p0))
+                        | (u64::from(u32::from_le_bytes(p1)) << 32);
+                    Some(u16x8_extend_low_u8x16(u64x2(w, 0)))
+                };
+                let (top, bot) = (pair(i00)?, pair(i01)?);
+                let to_f32 = |u32s: v128| Lane4(f32x4_convert_u32x4(u32s));
+                (
+                    to_f32(u32x4_extend_low_u16x8(top)),
+                    to_f32(u32x4_extend_high_u16x8(top)),
+                    to_f32(u32x4_extend_low_u16x8(bot)),
+                    to_f32(u32x4_extend_high_u16x8(bot)),
+                )
+            };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let (c00, c10, c01, c11) = (
+                Lane4::from_u8x4(*slice.get(i00)?),
+                Lane4::from_u8x4(*slice.get(i10)?),
+                Lane4::from_u8x4(*slice.get(i01)?),
+                Lane4::from_u8x4(*slice.get(i11)?),
+            );
+            Some(
+                blend(c00, c10, c01, c11)
+                    .mul(Lane4::splat_f32(INV_255))
+                    .to_f32s(),
+            )
+        }
+        CubeBorder::Rgb565(words) => {
+            let slice = words.get(..=i11)?;
+            let load = |index: usize| -> Option<Lane4> {
+                let word = *slice.get(index)?;
+                Some(Lane4::from_f32s(
+                    from_u8(expand565_r(word)),
+                    from_u8(expand565_g(word)),
+                    from_u8(expand565_b(word)),
+                    1.0,
+                ))
+            };
+            Some(blend(load(i00)?, load(i10)?, load(i01)?, load(i11)?).to_f32s())
+        }
+    }
+}
+
+/// Samples every active quad from the seamless padded border grid; leaves `out` clean on failure.
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_bordered_level_4quads(
+    border: &CubeBorder,
+    size: u32,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let mut sampled = [Lane16::zero(); 4];
+    let scale = size as f32;
+    for (q, (&s_quad, &t_quad)) in s.0.iter().zip(t.0.iter()).enumerate() {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let ss = s_quad.to_f32s();
+        let ts = t_quad.to_f32s();
+        let mut colors = [[0.0f32; 4]; 4];
+        for (slot, (&s_lane, &t_lane)) in colors.iter_mut().zip(ss.iter().zip(ts.iter())) {
+            let xf = s_lane * scale - 0.5;
+            let yf = t_lane * scale - 0.5;
+            let (x0f, y0f) = (xf.floor(), yf.floor());
+            let Some(c) = blend_cube_bordered_safe(
+                border,
+                size as usize,
+                x0f as i32,
+                y0f as i32,
+                xf - x0f,
+                yf - y0f,
+            ) else {
+                return false;
+            };
+            *slot = c;
+        }
+        let [r0, r1, r2, r3] = colors;
+        let mut channel_lanes = [Lane4::zero(); 4];
+        for (slot, ((&c0, &c1), (&c2, &c3))) in channel_lanes
+            .iter_mut()
+            .zip(r0.iter().zip(r1.iter()).zip(r2.iter().zip(r3.iter())))
+        {
+            *slot = Lane4::from_f32s(c0, c1, c2, c3);
+        }
+        write_quad_into(&mut sampled, q, channel_lanes);
+    }
+    for (out_chan, sampled_chan) in out.iter_mut().zip(sampled.iter()) {
+        for (q, (dst, src)) in out_chan.0.iter_mut().zip(sampled_chan.0.iter()).enumerate() {
+            if qm & (1 << q) != 0 {
+                *dst = *src;
+            }
+        }
+    }
+    true
+}
+
+/// Samples all active quads for a resolved cube level plan.
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_plan(
+    plan: CubeLevelPlan<'_>,
+    state: &SamplerState,
+    filter: FilterMode,
+    s: &Lane16,
+    t: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    match plan {
+        CubeLevelPlan::Fast(fast) => sample_cube_fast_level(fast, state, filter, s, t, qm, out),
+        CubeLevelPlan::Border { border, size } => {
+            sample_cube_bordered_level_4quads(border, size, s, t, qm, out)
+        }
+    }
+}
+
 /// Runs the POT RGBA8 4-quad kernel on an already-validated level, clamping at face edges.
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_pot_level_pixels(
@@ -280,10 +465,13 @@ fn cube_clamped_state(state: &SamplerState) -> SamplerState {
     }
 }
 
-/// Samples one POT RGBA8, packed Rgb8/Rgb565, or F32 cube face level for every active quad.
+/// Samples one cube face level for every active quad, falling back to its padded border grid.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_single_level_4quads(
+    tex: &Texture,
+    face: usize,
+    level_idx: usize,
     level: &MipLevel,
     state: &SamplerState,
     filter: FilterMode,
@@ -293,10 +481,10 @@ fn sample_cube_single_level_4quads(
     _allow_flipped_f32: bool,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let Some(fast) = cube_fast_level(level, filter, s, t, qm) else {
+    let Some(plan) = cube_level_plan(tex, face, level_idx, level, filter, s, t, qm) else {
         return false;
     };
-    sample_cube_fast_level(fast, state, filter, s, t, qm, out)
+    sample_cube_plan(plan, state, filter, s, t, qm, out)
 }
 
 /// Blends `high` over the low sample already in `out` with each quad's `a + (b - a) * f`,
@@ -341,6 +529,9 @@ fn sample_cube_two_levels_4quads(
     frac: &[Lane4; 4],
     qm: u8,
     _allow_flipped_f32: bool,
+    tex: &Texture,
+    face: usize,
+    base: usize,
     out: &mut [Lane16; 4],
 ) -> bool {
     let Some(low) = window.get(lo) else {
@@ -348,6 +539,9 @@ fn sample_cube_two_levels_4quads(
     };
     if frac_zero_for_active(frac, qm) {
         return sample_cube_single_level_4quads(
+            tex,
+            face,
+            base + lo,
             low,
             state,
             filter,
@@ -361,16 +555,17 @@ fn sample_cube_two_levels_4quads(
     let Some(high) = window.get(hi) else {
         return false;
     };
-    let Some(low_fast) = cube_fast_level(low, filter, s, t, qm) else {
+    let Some(low_plan) = cube_level_plan(tex, face, base + lo, low, filter, s, t, qm) else {
         return false;
     };
-    let Some(high_fast) = cube_fast_level(high, filter, s, t, qm) else {
+    let Some(high_plan) = cube_level_plan(tex, face, base + hi, high, filter, s, t, qm) else {
         return false;
     };
     let mut high_out = [Lane16::zero(); 4];
-    if !sample_cube_fast_level(low_fast, state, filter, s, t, qm, out)
-        || !sample_cube_fast_level(high_fast, state, filter, s, t, qm, &mut high_out)
-    {
+    if !sample_cube_plan(high_plan, state, filter, s, t, qm, &mut high_out) {
+        return false;
+    }
+    if !sample_cube_plan(low_plan, state, filter, s, t, qm, out) {
         return false;
     }
     blend_cube_quads(out, &high_out, qm, frac);
@@ -396,6 +591,7 @@ fn cube_face16_implicit_single_face(
     let Some((window, dims)) = tex.level_window(face, state) else {
         return false;
     };
+    let base = tex.window_base_level(face, state);
     let (w, h) = dims;
     if w == 0 || h == 0 {
         return false;
@@ -405,7 +601,9 @@ fn cube_face16_implicit_single_face(
     };
     if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
         let filter = state.min_filter;
-        return sample_cube_single_level_4quads(first, state, filter, s16, t16, qm, false, out);
+        return sample_cube_single_level_4quads(
+            tex, face, base, first, state, filter, s16, t16, qm, false, out,
+        );
     }
     let mag_rho_sq = state.mag_rho_sq();
     // Nearest mips with matching filters also route sub-half-level lanes to level 0.
@@ -426,16 +624,23 @@ fn cube_face16_implicit_single_face(
     let level0_rho_sq = Lane4::splat_f32(level0_rho_sq_f);
     let mut magnified = state.min_lod <= 0.0;
     let mut rho_sq = [Lane4::zero(); 4];
-    for (q, slot) in rho_sq.iter_mut().enumerate() {
+    for (q, (slot, ((&xq, &yq), &zq))) in rho_sq
+        .iter_mut()
+        .zip(x.0.iter().zip(y.0.iter()).zip(z.0.iter()))
+        .enumerate()
+    {
         if qm & (1 << q) == 0 {
             continue;
         }
-        let r = cube_face_analytic_rho_sq_quad(face, w, h, x.0[q], y.0[q], z.0[q]);
+        let r = cube_face_analytic_rho_sq_quad(face, w, h, xq, yq, zq);
         magnified &= r.le(level0_rho_sq).mask_all();
         *slot = r;
     }
     if magnified {
         return sample_cube_single_level_4quads(
+            tex,
+            face,
+            base,
             first,
             state,
             state.mag_filter,
@@ -449,17 +654,27 @@ fn cube_face16_implicit_single_face(
     let max = window.len().saturating_sub(1);
     if let Some(exp_offset) = nearest_mip_exp_offset(state, max) {
         let mut lvls = [[0u8; 4]; 4];
-        for q in 0..4 {
+        for (q, (slot, &rho)) in lvls.iter_mut().zip(rho_sq.iter()).enumerate() {
             if qm & (1 << q) != 0 {
-                lvls[q] = nearest_mip_levels_lane4(rho_sq[q], exp_offset, max);
+                *slot = nearest_mip_levels_lane4(rho, exp_offset, max);
             }
         }
         let first = (qm.trailing_zeros() as usize) & 3;
-        let lvl0 = lvls[first][0];
-        let uniform = (0..4).all(|q| qm & (1 << q) == 0 || lvls[q].iter().all(|&l| l == lvl0));
+        let lvl0 = lvls
+            .get(first)
+            .and_then(|row| row.first())
+            .copied()
+            .unwrap_or(0);
+        let uniform = lvls
+            .iter()
+            .enumerate()
+            .all(|(q, l)| qm & (1 << q) == 0 || l.iter().all(|&v| v == lvl0));
         if uniform {
             if let Some(level) = window.get(lvl0 as usize) {
                 return sample_cube_single_level_4quads(
+                    tex,
+                    face,
+                    base + lvl0 as usize,
                     level,
                     state,
                     state.min_filter,
@@ -478,13 +693,17 @@ fn cube_face16_implicit_single_face(
             if qm & bit == 0 {
                 continue;
             }
-            if l[0] != l[1] || l[0] != l[2] || l[0] != l[3] {
+            let [l0, l1, l2, l3] = l;
+            if l0 != l1 || l0 != l2 || l0 != l3 {
                 continue;
             }
-            let Some(level) = window.get(l[0] as usize) else {
+            let Some(level) = window.get(l0 as usize) else {
                 continue;
             };
             if sample_cube_single_level_4quads(
+                tex,
+                face,
+                base + l0 as usize,
                 level,
                 state,
                 state.min_filter,
@@ -509,8 +728,10 @@ fn cube_face16_implicit_single_face(
             if fallback_qm & (1 << q) == 0 {
                 return Lane4::zero();
             }
-            rho_sq[q]
-                .max(min_pos)
+            let Some(&rho) = rho_sq.get(q) else {
+                return Lane4::zero();
+            };
+            rho.max(min_pos)
                 .log2()
                 .mul(half)
                 .add(bias)
@@ -521,6 +742,8 @@ fn cube_face16_implicit_single_face(
             tex,
             window,
             state,
+            face,
+            base,
             x,
             y,
             z,
@@ -541,8 +764,10 @@ fn cube_face16_implicit_single_face(
         if qm & (1 << q) == 0 {
             return Lane4::zero();
         }
-        rho_sq[q]
-            .max(min_pos)
+        let Some(&rho) = rho_sq.get(q) else {
+            return Lane4::zero();
+        };
+        rho.max(min_pos)
             .log2()
             .mul(half)
             .add(bias)
@@ -552,7 +777,9 @@ fn cube_face16_implicit_single_face(
     let mut frac = [Lane4::zero(); 4];
     let Some((filter, lo, hi)) = plan_cube_quads(&lods, state, max, qm, &mut frac) else {
         if (qm & (qm - 1)) != 0 {
-            sample_cube_divergent_quads(tex, window, state, x, y, z, s16, t16, &lods, qm, out);
+            sample_cube_divergent_quads(
+                tex, window, state, face, base, x, y, z, s16, t16, &lods, qm, out,
+            );
             return true;
         }
         return false;
@@ -561,10 +788,22 @@ fn cube_face16_implicit_single_face(
         let Some(level) = window.get(lo) else {
             return false;
         };
-        return sample_cube_single_level_4quads(level, state, filter, s16, t16, qm, false, out);
+        return sample_cube_single_level_4quads(
+            tex,
+            face,
+            base + lo,
+            level,
+            state,
+            filter,
+            s16,
+            t16,
+            qm,
+            false,
+            out,
+        );
     }
     sample_cube_two_levels_4quads(
-        window, state, filter, lo, hi, s16, t16, &frac, qm, false, out,
+        window, state, filter, lo, hi, s16, t16, &frac, qm, false, tex, face, base, out,
     )
 }
 
@@ -628,6 +867,8 @@ fn sample_cube_divergent_quads(
     tex: &Texture,
     window: &[MipLevel],
     state: &SamplerState,
+    face: usize,
+    base: usize,
     x: &Lane16,
     y: &Lane16,
     z: &Lane16,
@@ -655,11 +896,24 @@ fn sample_cube_divergent_quads(
             let hi = ((plan >> 8) & 0xff) as usize;
             let ok = if lo == hi {
                 window.get(lo).is_some_and(|level| {
-                    sample_cube_single_level_4quads(level, state, filter, s16, t16, bit, false, out)
+                    sample_cube_single_level_4quads(
+                        tex,
+                        face,
+                        base + lo,
+                        level,
+                        state,
+                        filter,
+                        s16,
+                        t16,
+                        bit,
+                        false,
+                        out,
+                    )
                 })
             } else {
                 sample_cube_two_levels_4quads(
-                    window, state, filter, lo, hi, s16, t16, &frac, bit, false, out,
+                    window, state, filter, lo, hi, s16, t16, &frac, bit, false, tex, face, base,
+                    out,
                 )
             };
             if ok {
@@ -804,6 +1058,7 @@ fn cube_face16_lod(
     let Some((window, _)) = tex.level_window(face, state) else {
         return false;
     };
+    let base = tex.window_base_level(face, state);
     let max = window.len().saturating_sub(1);
     let mut frac = [Lane4::zero(); 4];
     let Some((filter, lo, hi)) = plan_cube_quads(lod, state, max, qm, &mut frac) else {
@@ -813,10 +1068,22 @@ fn cube_face16_lod(
         let Some(level) = window.get(lo) else {
             return false;
         };
-        return sample_cube_single_level_4quads(level, state, filter, &s16, &t16, qm, true, out);
+        return sample_cube_single_level_4quads(
+            tex,
+            face,
+            base + lo,
+            level,
+            state,
+            filter,
+            &s16,
+            &t16,
+            qm,
+            true,
+            out,
+        );
     }
     sample_cube_two_levels_4quads(
-        window, state, filter, lo, hi, &s16, &t16, &frac, qm, true, out,
+        window, state, filter, lo, hi, &s16, &t16, &frac, qm, true, tex, face, base, out,
     )
 }
 
@@ -963,6 +1230,7 @@ mod tests {
                 h = (h / 2).max(1);
             }
         }
+        tex.rebuild_cube_borders();
         tex
     }
 
@@ -1391,21 +1659,29 @@ mod tests {
                 }
             }
         }
-        // Negative control: a face edge needs seamless taps, so the batch falls back.
+        // Seamless borders keep a face edge inside the 4-quad batch.
         let edge = ([1.0f32; 4], [1.0f32; 4], [1.0f32; 4]);
         let (ex, ey, ez) = batch_lanes(&[edge; 4]);
         let tex = &textures[0].1;
         let mut out = [Lane16::zero(); 4];
         assert!(
-            !cube_face16_lod(tex, &state, &ex, &ey, &ez, Some(&lod), 0xF, &mut out),
-            "edge integer LOD 4.0 batch must fall back"
+            cube_face16_lod(tex, &state, &ex, &ey, &ez, Some(&lod), 0xF, &mut out),
+            "bordered edge integer LOD 4.0 batch takes the fast path"
         );
-        assert_zero_out(&out, "rejected edge LOD leaves out clean");
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, tex, state));
         bound.sample_cube_lod_16(0, &ex, &ey, &ez, &lod, &active, &mut out);
         let want = per_quad_lod(tex, &state, &ex, &ey, &ez, &lod, 0xF);
         assert_batch_close(&out, &want, 0.0, "edge integer LOD 4.0 matches scalar");
+        // Negative control: without cached borders the edge still falls back cleanly.
+        let mut plain = textures[0].1.clone();
+        plain.clear_cube_borders();
+        let mut out = [Lane16::zero(); 4];
+        assert!(
+            !cube_face16_lod(&plain, &state, &ex, &ey, &ez, Some(&lod), 0xF, &mut out),
+            "unbordered edge integer LOD 4.0 batch must fall back"
+        );
+        assert_zero_out(&out, "rejected edge LOD leaves out clean");
     }
 
     #[test]
@@ -1694,7 +1970,7 @@ mod tests {
     }
 
     #[test]
-    fn cube_linear_seam_taps_fall_back_to_seamless_scalar() {
+    fn cube_linear_seam_taps_take_bordered_fast_path() {
         let tex = colored_cube_levels(8, 4);
         let linear = SamplerState {
             min_filter: FilterMode::Linear,
@@ -1707,6 +1983,8 @@ mod tests {
         let active = Lane16::all_ones();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, linear));
+        let mut plain = tex.clone();
+        plain.clear_cube_borders();
         let y = [-0.25, 0.25, -0.25, 0.25];
         let quads = [
             // +X face: s = (1 - z) / 2 is 0 at z = 1 and 1 at z = -1, both seams.
@@ -1723,10 +2001,10 @@ mod tests {
         for (quad, want_color) in quads.into_iter().zip(expected) {
             let (x16, y16, z16) = batch_lanes(&[quad; 4]);
             let mut out = [Lane16::zero(); 4];
-            assert!(!cube_face16_implicit(
-                &tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out
-            ));
-            assert_zero_out(&out, "failed implicit leaves out clean");
+            assert!(
+                cube_face16_implicit(&tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out),
+                "bordered seam implicit takes the fast path"
+            );
             bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
             let want = per_quad_implicit(&tex, &linear, &x16, &y16, &z16, 0xF);
             assert_batch_close(&out, &want, 0.0, "seam implicit matches scalar");
@@ -1739,17 +2017,10 @@ mod tests {
             }
             let lod = Lane16::splat_f32(0.0);
             let mut out = [Lane16::zero(); 4];
-            assert!(!cube_face16_lod(
-                &tex,
-                &linear,
-                &x16,
-                &y16,
-                &z16,
-                Some(&lod),
-                0xF,
-                &mut out
-            ));
-            assert_zero_out(&out, "failed lod leaves out clean");
+            assert!(
+                cube_face16_lod(&tex, &linear, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+                "bordered seam explicit lod takes the fast path"
+            );
             bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
             let want = per_quad_lod(&tex, &linear, &x16, &y16, &z16, &lod, 0xF);
             assert_batch_close(&out, &want, 0.0, "seam lod matches scalar");
@@ -1760,12 +2031,35 @@ mod tests {
                     out[ch].0[0].to_f32s()
                 );
             }
+            // Negative control: without cached borders the seam still falls back cleanly.
+            let mut plain_out = [Lane16::zero(); 4];
+            assert!(
+                !cube_face16_implicit(&plain, &linear, &x16, &y16, &z16, None, 0xF, &mut plain_out),
+                "unbordered seam implicit must fall back"
+            );
+            assert_zero_out(&plain_out, "unbordered seam implicit leaves out clean");
+            let mut plain_lod = [Lane16::zero(); 4];
+            assert!(
+                !cube_face16_lod(
+                    &plain,
+                    &linear,
+                    &x16,
+                    &y16,
+                    &z16,
+                    Some(&lod),
+                    0xF,
+                    &mut plain_lod
+                ),
+                "unbordered seam explicit lod must fall back"
+            );
+            assert_zero_out(&plain_lod, "unbordered seam lod leaves out clean");
         }
     }
 
     #[test]
-    fn cube_linear_one_by_one_mips_fall_back_to_seamless_scalar() {
+    fn cube_linear_one_by_one_mips_take_bordered_fast_path() {
         let tex = colored_cube_levels(8, 4);
+        let tol = 1.0 / 255.0;
         let active = Lane16::all_ones();
         let (x16, y16, z16) = batch_lanes(&interior_quads(0));
         let base3 = SamplerState {
@@ -1780,34 +2074,28 @@ mod tests {
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, base3));
         let mut out = [Lane16::zero(); 4];
-        assert!(!cube_face16_implicit(
-            &tex, &base3, &x16, &y16, &z16, None, 0xF, &mut out
-        ));
+        assert!(
+            cube_face16_implicit(&tex, &base3, &x16, &y16, &z16, None, 0xF, &mut out),
+            "bordered 1x1 implicit batch takes the fast path"
+        );
         bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
         let want = per_quad_implicit(&tex, &base3, &x16, &y16, &z16, 0xF);
-        assert_batch_close(&out, &want, 0.0, "1x1 implicit matches scalar");
+        assert_batch_close(&out, &want, tol, "1x1 implicit matches scalar");
         assert!(
             out[2].0[0].to_f32s()[0] > 0.0,
             "1x1 seam tap blends a neighbor face"
         );
         let lod = Lane16::splat_f32(0.0);
         let mut out = [Lane16::zero(); 4];
-        assert!(!cube_face16_lod(
-            &tex,
-            &base3,
-            &x16,
-            &y16,
-            &z16,
-            Some(&lod),
-            0xF,
-            &mut out
-        ));
+        assert!(
+            cube_face16_lod(&tex, &base3, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+            "bordered 1x1 explicit lod takes the fast path"
+        );
         bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
         let want = per_quad_lod(&tex, &base3, &x16, &y16, &z16, &lod, 0xF);
-        assert_batch_close(&out, &want, 0.0, "1x1 lod matches scalar");
+        assert_batch_close(&out, &want, tol, "1x1 lod matches scalar");
 
-        // Mip LOD 2.5 selects 2x2 low and 1x1 high under LINEAR; high fails before any
-        // write, so `out` stays zeroed and the fallback matches the scalar reference.
+        // Mip LOD 2.5 selects 2x2 low and 1x1 high; both take the fast/border kernels.
         let linear_mip = SamplerState {
             min_filter: FilterMode::Linear,
             mag_filter: FilterMode::Linear,
@@ -1818,22 +2106,48 @@ mod tests {
         };
         let lod = Lane16::splat_f32(2.5);
         let mut out = [Lane16::zero(); 4];
-        assert!(!cube_face16_lod(
-            &tex,
-            &linear_mip,
-            &x16,
-            &y16,
-            &z16,
-            Some(&lod),
-            0xF,
-            &mut out
-        ));
-        assert_zero_out(&out, "ineligible high leaves out clean");
+        assert!(
+            cube_face16_lod(
+                &tex,
+                &linear_mip,
+                &x16,
+                &y16,
+                &z16,
+                Some(&lod),
+                0xF,
+                &mut out
+            ),
+            "bordered 1x1 mip lod takes the fast path"
+        );
         let mut bound_mip = BoundSamplers::new();
         assert!(bound_mip.bind(0, &tex, linear_mip));
         bound_mip.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
         let want = per_quad_lod(&tex, &linear_mip, &x16, &y16, &z16, &lod, 0xF);
-        assert_batch_close(&out, &want, 0.0, "1x1 mip lod matches scalar");
+        assert_batch_close(&out, &want, tol, "1x1 mip lod matches scalar");
+        // Negative control: without cached borders the 1x1 level still falls back cleanly.
+        let mut plain = tex.clone();
+        plain.clear_cube_borders();
+        let mut out = [Lane16::zero(); 4];
+        assert!(
+            !cube_face16_implicit(&plain, &base3, &x16, &y16, &z16, None, 0xF, &mut out),
+            "unbordered 1x1 implicit must fall back"
+        );
+        assert_zero_out(&out, "unbordered 1x1 implicit leaves out clean");
+        let mut out = [Lane16::zero(); 4];
+        assert!(
+            !cube_face16_lod(
+                &plain,
+                &linear_mip,
+                &x16,
+                &y16,
+                &z16,
+                Some(&lod),
+                0xF,
+                &mut out
+            ),
+            "unbordered 1x1 mip lod must fall back"
+        );
+        assert_zero_out(&out, "unbordered 1x1 mip lod leaves out clean");
     }
 
     #[test]
@@ -1915,6 +2229,7 @@ mod tests {
                 level.data = data;
             }
         }
+        tex.rebuild_cube_borders();
     }
 
     fn packed_trilinear_cube() -> Texture {
@@ -2114,7 +2429,7 @@ mod tests {
     }
 
     #[test]
-    fn rgb565_face_seam_linear_taps_fall_back_to_seamless_scalar() {
+    fn rgb565_face_seam_linear_taps_take_bordered_fast_path() {
         let mut tex = colored_cube_levels(8, 4);
         pack_rgb565_levels(&mut tex);
         let linear = SamplerState {
@@ -2128,25 +2443,29 @@ mod tests {
         let active = Lane16::all_ones();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, linear));
+        let mut plain = tex.clone();
+        plain.clear_cube_borders();
         let y = [-0.25, 0.25, -0.25, 0.25];
         let quads = [
             ([1.0; 4], y, [1.0; 4]),
             ([1.0; 4], y, [-1.0; 4]),
             ([1.0; 4], [1.0; 4], [1.0; 4]),
         ];
+        // Corner averages expand, average, re-pack to 565 (shifting 170 to 173), and bilinear
+        // blend that corner with the three exact face taps.
+        let corner = 0.25 * from_u8(173) + 0.5;
         let expected = [
             [1.0f32, 0.0, 0.5, 1.0],
             [0.5, 0.5, 0.5, 1.0],
-            [2.0 / 3.0, 0.0, 2.0 / 3.0, 1.0],
+            [corner, 0.0, corner, 1.0],
         ];
         for (quad, want_color) in quads.into_iter().zip(expected) {
             let (x16, y16, z16) = batch_lanes(&[quad; 4]);
             let mut out = [Lane16::zero(); 4];
             assert!(
-                !cube_face16_implicit(&tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out),
-                "Rgb565 seam implicit must fall back"
+                cube_face16_implicit(&tex, &linear, &x16, &y16, &z16, None, 0xF, &mut out),
+                "bordered Rgb565 seam implicit takes the fast path"
             );
-            assert_zero_out(&out, "rejected Rgb565 seam implicit leaves out clean");
             bound.sample_cube_16(0, &x16, &y16, &z16, &active, &mut out);
             let want = per_quad_implicit(&tex, &linear, &x16, &y16, &z16, 0xF);
             assert_batch_close(&out, &want, 0.0, "Rgb565 seam implicit matches scalar");
@@ -2160,10 +2479,9 @@ mod tests {
             let lod = Lane16::splat_f32(0.0);
             let mut out = [Lane16::zero(); 4];
             assert!(
-                !cube_face16_lod(&tex, &linear, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
-                "Rgb565 seam explicit lod must fall back"
+                cube_face16_lod(&tex, &linear, &x16, &y16, &z16, Some(&lod), 0xF, &mut out),
+                "bordered Rgb565 seam explicit lod takes the fast path"
             );
-            assert_zero_out(&out, "rejected Rgb565 seam lod leaves out clean");
             bound.sample_cube_lod_16(0, &x16, &y16, &z16, &lod, &active, &mut out);
             let want = per_quad_lod(&tex, &linear, &x16, &y16, &z16, &lod, 0xF);
             assert_batch_close(&out, &want, 0.0, "Rgb565 seam explicit lod matches scalar");
@@ -2174,6 +2492,31 @@ mod tests {
                     out[ch].0[0].to_f32s()
                 );
             }
+            // Negative control: without cached borders the Rgb565 seam still falls back.
+            let mut plain_out = [Lane16::zero(); 4];
+            assert!(
+                !cube_face16_implicit(&plain, &linear, &x16, &y16, &z16, None, 0xF, &mut plain_out),
+                "unbordered Rgb565 seam implicit must fall back"
+            );
+            assert_zero_out(
+                &plain_out,
+                "unbordered Rgb565 seam implicit leaves out clean",
+            );
+            let mut plain_lod = [Lane16::zero(); 4];
+            assert!(
+                !cube_face16_lod(
+                    &plain,
+                    &linear,
+                    &x16,
+                    &y16,
+                    &z16,
+                    Some(&lod),
+                    0xF,
+                    &mut plain_lod
+                ),
+                "unbordered Rgb565 seam explicit lod must fall back"
+            );
+            assert_zero_out(&plain_lod, "unbordered Rgb565 seam lod leaves out clean");
         }
     }
 }

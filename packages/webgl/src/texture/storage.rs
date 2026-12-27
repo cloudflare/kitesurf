@@ -18,17 +18,64 @@ impl Texture {
             is_float: false,
             ever_bound: false,
             faces: vec![Vec::new(); faces],
+            cube_borders: [const { Vec::new() }; 6],
             immutable_levels: None,
         }
     }
 
-    /// Total bytes held by all faces and levels.
+    /// Total bytes held by all faces, levels, and cached cube borders.
     pub fn byte_size(&self) -> usize {
-        self.faces
+        let levels: usize = self
+            .faces
             .iter()
             .flatten()
             .map(|l| l.data.byte_size())
-            .sum()
+            .sum();
+        let borders: usize = self
+            .cube_borders
+            .iter()
+            .flatten()
+            .flatten()
+            .map(CubeBorder::byte_size)
+            .sum();
+        levels + borders
+    }
+
+    /// Drops every cached seamless cube border grid.
+    pub(crate) fn clear_cube_borders(&mut self) {
+        for face in &mut self.cube_borders {
+            face.clear();
+        }
+    }
+
+    /// Rebuilds the padded seamless grids when all six faces share square bordered levels.
+    pub(crate) fn rebuild_cube_borders(&mut self) {
+        self.clear_cube_borders();
+        if self.target != TextureTarget::CubeMap || self.faces.len() != 6 {
+            return;
+        }
+        let n_levels = self.faces[0].len();
+        if n_levels == 0 || self.faces.iter().any(|f| f.len() != n_levels) {
+            return;
+        }
+        let Self {
+            faces,
+            cube_borders,
+            ..
+        } = self;
+        let faces: &[Vec<MipLevel>] = &*faces;
+        for level in 0..n_levels {
+            let Some((size, kind)) = cube_border_level_shape(faces, level) else {
+                continue;
+            };
+            for (face, borders) in cube_borders.iter_mut().enumerate().take(6) {
+                let grid = build_cube_border_face(faces, level, kind, face, size);
+                if borders.len() < n_levels {
+                    borders.resize(n_levels, None);
+                }
+                borders[level] = Some(grid);
+            }
+        }
     }
 
     /// Borrows one stored mip level without copying its texels.
@@ -62,6 +109,7 @@ impl Texture {
             let is_integer = l.format.is_integer();
             set_opaque_alpha(&mut l.data, is_integer);
         }
+        self.clear_cube_borders();
     }
 
     /// Installs an integer level from raw f32 channel values without 0..255 clamping.
@@ -77,6 +125,7 @@ impl Texture {
         if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
             return;
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let texels = (width as usize)
@@ -142,6 +191,7 @@ impl Texture {
             }
             TexelData::F32(Rc::new(flipped))
         };
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -227,6 +277,7 @@ impl Texture {
         if values.len() < needed {
             return Err(GL_INVALID_VALUE);
         }
+        self.clear_cube_borders();
         let Some(dest) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_OPERATION);
         };
@@ -282,6 +333,7 @@ impl Texture {
         if values.len() < needed {
             return Err(GL_INVALID_VALUE);
         }
+        self.clear_cube_borders();
         let Some(dest) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_OPERATION);
         };
@@ -314,6 +366,11 @@ impl Texture {
     /// Repacks every large opaque diffuse level as RGB565 (2 B/texel). Skips sRGB levels,
     /// normal maps and translucent levels, whose lossless storage sampling depends on.
     pub fn pack_rgb565_diffuse(&mut self) {
+        self.pack_rgb565_diffuse_with_min(PACK_MIN_TEXELS);
+    }
+
+    /// `pack_rgb565_diffuse` for levels with at least `min_texels` texels.
+    pub fn pack_rgb565_diffuse_with_min(&mut self, min_texels: usize) {
         for level in self.faces.iter_mut().flatten() {
             if level.is_srgb() || level.format.is_u8_integer() {
                 continue;
@@ -321,13 +378,14 @@ impl Texture {
             let texels = (level.width as usize)
                 .saturating_mul(level.height as usize)
                 .saturating_mul(level.depth.max(1) as usize);
-            if texels < PACK_MIN_TEXELS {
+            if texels < min_texels {
                 continue;
             }
             if let Some(packed) = pack_rgb565_level(level) {
                 level.data = TexelData::Rgb565(packed);
             }
         }
+        self.rebuild_cube_borders();
     }
 
     /// Dimensions of face 0, level 0, or `(0, 0)` when nothing is allocated.
@@ -413,6 +471,18 @@ impl Texture {
         height: u32,
         internal: TexFormat,
     ) -> Result<(), u32> {
+        self.allocate_storage_fmt_with_min(levels, width, height, internal, PACK_MIN_TEXELS)
+    }
+
+    /// `allocate_storage_fmt` packing zeroed levels from `min_texels` texels up.
+    pub fn allocate_storage_fmt_with_min(
+        &mut self,
+        levels: u32,
+        width: u32,
+        height: u32,
+        internal: TexFormat,
+        min_texels: usize,
+    ) -> Result<(), u32> {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
             return Err(GL_INVALID_VALUE);
         }
@@ -422,6 +492,7 @@ impl Texture {
         }
         let is_float = internal.is_float() || internal.is_integer();
         self.is_float = is_float;
+        self.clear_cube_borders();
         self.ensure_faces();
         self.immutable_levels = Some(count as usize);
         for face in &mut self.faces {
@@ -429,8 +500,13 @@ impl Texture {
             for level in 0..count {
                 let w = mip_dim(width, level);
                 let h = mip_dim(height, level);
-                let mut allocated =
-                    MipLevel::new(w, h, 1, internal, zeroed_for_format(w, h, 1, internal));
+                let mut allocated = MipLevel::new(
+                    w,
+                    h,
+                    1,
+                    internal,
+                    zeroed_for_format_with_min(w, h, 1, internal, min_texels),
+                );
                 if let TexFormat::Compressed(cf) = internal {
                     allocated.gl_internal_format = cf.gl_enum();
                     allocated.gl_type = 0;
@@ -471,6 +547,7 @@ impl Texture {
         if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
             return;
         }
+        self.clear_cube_borders();
         self.is_float = false;
         self.ensure_faces();
         let Some(levels) = self.faces.get_mut(face) else {
@@ -510,6 +587,7 @@ impl Texture {
         };
         if let TexelData::Compressed(blocks) = &mut level_ref.data {
             blocks.sub_update(x, y, 0, width, height, 1, data);
+            self.clear_cube_borders();
         }
     }
 
@@ -528,6 +606,7 @@ impl Texture {
             return;
         }
         let depth = depth.max(1);
+        self.clear_cube_borders();
         self.is_float = false;
         self.ensure_faces();
         let Some(levels) = self.faces.first_mut() else {
@@ -574,6 +653,7 @@ impl Texture {
         };
         if let TexelData::Compressed(blocks) = &mut level_ref.data {
             blocks.sub_update(x, y, z, width, height, depth, data);
+            self.clear_cube_borders();
         }
     }
 
@@ -631,6 +711,7 @@ impl Texture {
         } else {
             levels.push(uploaded);
         }
+        self.rebuild_cube_borders();
         Ok(())
     }
 
@@ -666,6 +747,7 @@ impl Texture {
             return Err("sub_image_2d out of bounds");
         }
         let src = decode_texels(width, height, format, ty, Some(bytes), unpack);
+        self.clear_cube_borders();
         let dest = match self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             Some(l) => l,
             None => return Err("mip level not allocated"),
@@ -746,6 +828,7 @@ impl Texture {
                 level += 1;
             }
         }
+        self.rebuild_cube_borders();
     }
 
     /// Installs a single RGBA8 level 0, used by FBO color-attachment readback.
@@ -766,6 +849,7 @@ impl Texture {
             level.gl_type = prev_gl.1;
             *face = vec![level];
         }
+        self.clear_cube_borders();
     }
 
     /// Returns `(width, height, rgba8)` of one level, converting float storage to bytes.
@@ -855,6 +939,7 @@ impl Texture {
         if level >= MAX_MIP_LEVELS {
             return Err("mip level out of range");
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -882,6 +967,7 @@ impl Texture {
         if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
             return;
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -913,6 +999,7 @@ impl Texture {
         if level >= MAX_MIP_LEVELS {
             return Err("mip level out of range");
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -952,6 +1039,7 @@ impl Texture {
         if level >= MAX_MIP_LEVELS {
             return Err("mip level out of range");
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -1221,6 +1309,7 @@ impl Texture {
             let row_bytes = w * 4;
             let count = row_bytes * h;
             if rgba.len() >= count {
+                self.clear_cube_borders();
                 let mut reused = false;
                 if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
                     let format_ok = l.format == TexFormat::Rgba8 || l.format.is_srgb();
@@ -1271,6 +1360,7 @@ impl Texture {
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             l.ensure_writable();
         }
+        self.clear_cube_borders();
     }
 
     /// Uploads a top-down RGBA32F plane, storing plane row `r` as level row `h - 1 - r`.
@@ -1287,6 +1377,7 @@ impl Texture {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
             return;
         }
+        self.clear_cube_borders();
         let mut reused = false;
         let mut preserved_format = None;
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
@@ -1435,6 +1526,7 @@ impl Texture {
         h: usize,
         rgba: &[f32],
     ) {
+        self.clear_cube_borders();
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             if let TexelData::F16(dst) = &mut l.data {
                 if dst.len() == w * h * 4 {
@@ -1516,6 +1608,7 @@ impl Texture {
         rgba: &[f32],
         channels: u8,
     ) {
+        self.clear_cube_borders();
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             if let TexelData::F16(dst) = &mut l.data {
                 if dst.len() == w * h * 4 {
@@ -1562,6 +1655,7 @@ impl Texture {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || depth.len() < texels {
             return;
         }
+        self.clear_cube_borders();
         let mut reused = false;
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
@@ -1616,6 +1710,7 @@ impl Texture {
         {
             return;
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -1680,6 +1775,7 @@ impl Texture {
         {
             return;
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -1749,6 +1845,7 @@ impl Texture {
             return false;
         }
         *tex_rc = Rc::new(Vec::new());
+        self.clear_cube_borders();
         true
     }
 
@@ -1771,6 +1868,7 @@ impl Texture {
         {
             return;
         }
+        self.clear_cube_borders();
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -1829,6 +1927,7 @@ impl Texture {
         let count = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
+        self.clear_cube_borders();
         self.is_float = false;
         self.immutable_levels = None;
         self.ensure_faces();
@@ -1883,9 +1982,38 @@ impl Texture {
         data: Option<&[u8]>,
         unpack: UnpackParams,
     ) -> Result<(), u32> {
+        self.upload_2d_src_with_min(
+            face,
+            level,
+            width,
+            height,
+            internal,
+            src_format,
+            ty,
+            data,
+            unpack,
+            PACK_MIN_TEXELS,
+        )
+    }
+
+    /// `upload_2d_src` packing levels with at least `min_texels` texels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_2d_src_with_min(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        internal: TexFormat,
+        src_format: u32,
+        ty: TexDataType,
+        data: Option<&[u8]>,
+        unpack: UnpackParams,
+        min_texels: usize,
+    ) -> Result<(), u32> {
         let src = SrcFormat::from_gl(src_format).ok_or(GL_INVALID_ENUM)?;
         self.upload_src(
-            face, level, width, height, 1, internal, src, ty, data, unpack, false,
+            face, level, width, height, 1, internal, src, ty, data, unpack, false, min_texels,
         )
     }
 
@@ -1956,6 +2084,7 @@ impl Texture {
                 unpack,
                 data.len(),
             )?;
+            self.clear_cube_borders();
             let dest = match self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
                 Some(l) => l,
                 None => return Err(GL_INVALID_VALUE),
@@ -2007,6 +2136,7 @@ impl Texture {
         }
         let decoded =
             decode_src_texels(w, h, 1, src, ty, internal, Some(data), unpack, true, false)?;
+        self.clear_cube_borders();
         let dest = match self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             Some(l) => l,
             None => return Err(GL_INVALID_VALUE),
@@ -2045,6 +2175,35 @@ impl Texture {
         data: Option<&[u8]>,
         unpack: UnpackParams,
     ) -> Result<(), u32> {
+        self.upload_3d_with_min(
+            level,
+            width,
+            height,
+            depth,
+            internal,
+            src_format,
+            ty,
+            data,
+            unpack,
+            PACK_MIN_TEXELS,
+        )
+    }
+
+    /// `upload_3d` packing levels with at least `min_texels` texels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_3d_with_min(
+        &mut self,
+        level: usize,
+        width: u32,
+        height: u32,
+        depth: u32,
+        internal: TexFormat,
+        src_format: u32,
+        ty: TexDataType,
+        data: Option<&[u8]>,
+        unpack: UnpackParams,
+        min_texels: usize,
+    ) -> Result<(), u32> {
         let src = SrcFormat::from_gl(src_format).ok_or(GL_INVALID_ENUM)?;
         self.upload_src(
             0,
@@ -2058,6 +2217,7 @@ impl Texture {
             data,
             unpack,
             true,
+            min_texels,
         )
     }
 
@@ -2097,6 +2257,7 @@ impl Texture {
         }
         let decoded =
             decode_src_texels(w, h, d, src, ty, internal, Some(data), unpack, true, true)?;
+        self.clear_cube_borders();
         let Some(l) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_VALUE);
         };
@@ -2136,6 +2297,19 @@ impl Texture {
         height: u32,
         depth: u32,
     ) -> Result<(), u32> {
+        self.storage_3d_with_min(levels, internal, width, height, depth, PACK_MIN_TEXELS)
+    }
+
+    /// `storage_3d` packing zeroed levels from `min_texels` texels up.
+    pub fn storage_3d_with_min(
+        &mut self,
+        levels: u32,
+        internal: TexFormat,
+        width: u32,
+        height: u32,
+        depth: u32,
+        min_texels: usize,
+    ) -> Result<(), u32> {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || depth > MAX_TEXTURE_DIM {
             return Err(GL_INVALID_VALUE);
         }
@@ -2152,6 +2326,7 @@ impl Texture {
         let is_float = internal.is_float() || internal.is_integer();
         let is_3d = self.target == TextureTarget::Tex3D;
         self.is_float = is_float;
+        self.clear_cube_borders();
         self.ensure_faces();
         self.immutable_levels = Some(count as usize);
         let Some(face) = self.faces.first_mut() else {
@@ -2163,8 +2338,13 @@ impl Texture {
             let h = mip_dim(height, level);
             // Only a 3D texture halves z; a 2D array keeps every layer at every level.
             let d = if is_3d { mip_dim(depth, level) } else { depth };
-            let mut allocated =
-                MipLevel::new(w, h, d, internal, zeroed_for_format(w, h, d, internal));
+            let mut allocated = MipLevel::new(
+                w,
+                h,
+                d,
+                internal,
+                zeroed_for_format_with_min(w, h, d, internal, min_texels),
+            );
             if let TexFormat::Compressed(cf) = internal {
                 allocated.gl_internal_format = cf.gl_enum();
                 allocated.gl_type = 0;
@@ -2190,6 +2370,7 @@ impl Texture {
         data: Option<&[u8]>,
         unpack: UnpackParams,
         is_3d: bool,
+        min_texels: usize,
     ) -> Result<(), u32> {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || depth > MAX_TEXTURE_DIM {
             return Err(GL_INVALID_VALUE);
@@ -2202,13 +2383,17 @@ impl Texture {
             if let Some(decoded) =
                 direct_upload(width, height, internal, src, ty, data, unpack, is_3d)
             {
-                return self.store_level(face, level, width, height, depth, internal, ty, decoded);
+                return self.store_level(
+                    face, level, width, height, depth, internal, ty, decoded, min_texels,
+                );
             }
         }
         let decoded = decode_src_texels(
             width, height, depth, src, ty, internal, data, unpack, true, is_3d,
         )?;
-        self.store_level(face, level, width, height, depth, internal, ty, decoded)
+        self.store_level(
+            face, level, width, height, depth, internal, ty, decoded, min_texels,
+        )
     }
 
     /// Installs one decoded level and the storage flags every upload entry point sets.
@@ -2223,6 +2408,7 @@ impl Texture {
         internal: TexFormat,
         ty: TexDataType,
         decoded: TexelData,
+        min_texels: usize,
     ) -> Result<(), u32> {
         self.is_float = internal.is_float()
             || internal.is_integer()
@@ -2234,6 +2420,7 @@ impl Texture {
                     | TexDataType::UnsignedInt5999Rev
                     | TexDataType::Float32UnsignedInt248Rev
             );
+        self.clear_cube_borders();
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
         let Some(levels) = self.faces.get_mut(face) else {
@@ -2245,7 +2432,7 @@ impl Texture {
             height,
             depth.max(1),
             internal,
-            pack_decoded(decoded, internal, width, height, depth),
+            pack_decoded_with_min(decoded, internal, width, height, depth, min_texels),
         );
         uploaded.gl_internal_format = prev_gl.0;
         uploaded.gl_type = prev_gl.1;
@@ -2316,6 +2503,7 @@ impl Texture {
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             l.format = tag;
         }
+        self.clear_cube_borders();
     }
 
     /// Copies one array layer as raw RGBA f32 in top-down plane order.
@@ -2517,6 +2705,7 @@ impl Texture {
         if level >= MAX_MIP_LEVELS {
             return;
         }
+        self.clear_cube_borders();
         self.ensure_faces();
         let Some(levels) = self.faces.first_mut() else {
             return;
@@ -2618,6 +2807,27 @@ impl Texture {
         src_format: u32,
         ty: TexDataType,
     ) -> usize {
+        Self::estimate_stored_bytes_with_min(
+            width,
+            height,
+            depth,
+            internal,
+            src_format,
+            ty,
+            PACK_MIN_TEXELS,
+        )
+    }
+
+    /// `estimate_stored_bytes` packing levels from `min_texels` texels up.
+    pub fn estimate_stored_bytes_with_min(
+        width: u32,
+        height: u32,
+        depth: u32,
+        internal: TexFormat,
+        src_format: u32,
+        ty: TexDataType,
+        min_texels: usize,
+    ) -> usize {
         let texels = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(depth.max(1) as usize);
@@ -2639,7 +2849,7 @@ impl Texture {
         if decode_stores_f32(internal, is_integer_client_format(src_format), ty) {
             return texels.saturating_mul(16);
         }
-        stored_level_bytes(internal, texels)
+        stored_level_bytes_with_min(internal, texels, min_texels)
     }
 
     /// Stored bytes a zeroed level of `internal` holds, matching `allocate_storage_fmt`.
@@ -2648,6 +2858,17 @@ impl Texture {
         height: u32,
         depth: u32,
         internal: TexFormat,
+    ) -> usize {
+        Self::estimate_storage_level_bytes_with_min(width, height, depth, internal, PACK_MIN_TEXELS)
+    }
+
+    /// `estimate_storage_level_bytes` packing zeroed levels from `min_texels` texels up.
+    pub fn estimate_storage_level_bytes_with_min(
+        width: u32,
+        height: u32,
+        depth: u32,
+        internal: TexFormat,
+        min_texels: usize,
     ) -> usize {
         if let TexFormat::Compressed(cf) = internal {
             return cf
@@ -2660,7 +2881,7 @@ impl Texture {
         if internal == TexFormat::Rgba32F {
             return texels.saturating_mul(4);
         }
-        stored_level_bytes(internal, texels)
+        stored_level_bytes_with_min(internal, texels, min_texels)
     }
 
     /// Visits every `(face, level, w, h, d, format)` `generate_mipmaps` regenerates.
@@ -2992,6 +3213,13 @@ impl Texture {
         let window = self.level_window_slice(face, state)?;
         let l = window.first()?;
         Some((window, (l.width, l.height)))
+    }
+
+    /// Absolute level index of `level_window(face, state)`'s first entry.
+    pub(super) fn window_base_level(&self, face: usize, state: &SamplerState) -> usize {
+        self.faces
+            .get(face)
+            .map_or(0, |levels| state.level_range(levels.len()).0)
     }
 
     /// Samples face 0 with one uniform 2x2 quad LOD derived from `u`/`v` derivatives.
@@ -3463,6 +3691,249 @@ impl Texture {
         }
         let (faces, ss, ts) = cube_face_lanes(x, y, z);
         sample_cube_lod_from_lanes(self, state, faces, ss, ts, lod.to_f32s())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CubeBorderKind {
+    U8,
+    Rgb565,
+}
+
+/// Shared square shape and storage kind of all six cube faces at `level`.
+fn cube_border_level_shape(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+) -> Option<(usize, CubeBorderKind)> {
+    if faces.len() < 6 {
+        return None;
+    }
+    let first = faces.first()?.get(level)?;
+    if first.is_srgb() || first.format.is_u8_integer() || first.y_flipped() {
+        return None;
+    }
+    let size = first.width as usize;
+    if size == 0 || size > MAX_TEXTURE_DIM as usize || first.height as usize != size {
+        return None;
+    }
+    if first.depth.max(1) != 1 {
+        return None;
+    }
+    let texels = size.checked_mul(size)?;
+    let kind = match &first.data {
+        TexelData::U8(d) if d.len() >= texels * 4 => CubeBorderKind::U8,
+        TexelData::Rgb565(d) if d.len() >= texels => CubeBorderKind::Rgb565,
+        _ => return None,
+    };
+    for face in faces.iter().take(6).skip(1) {
+        let l = face.get(level)?;
+        if l.is_srgb()
+            || l.format.is_u8_integer()
+            || l.y_flipped()
+            || l.width as usize != size
+            || l.height as usize != size
+            || l.depth.max(1) != 1
+        {
+            return None;
+        }
+        let ok = match (&l.data, kind) {
+            (TexelData::U8(d), CubeBorderKind::U8) => d.len() >= texels * 4,
+            (TexelData::Rgb565(d), CubeBorderKind::Rgb565) => d.len() >= texels,
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some((size, kind))
+}
+
+/// Reads one in-face RGBA8 texel for border construction; short levels read zero.
+fn cube_border_u8_texel(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    face: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+) -> [u8; 4] {
+    let Some(l) = faces.get(face).and_then(|f| f.get(level)) else {
+        return [0; 4];
+    };
+    let TexelData::U8(bytes) = &l.data else {
+        return [0; 4];
+    };
+    let base = (y * size + x) * 4;
+    match bytes.get(base..base + 4) {
+        Some(&[r, g, b, a]) => [r, g, b, a],
+        _ => [0; 4],
+    }
+}
+
+/// Reads one in-face RGB565 texel for border construction; short levels read zero.
+fn cube_border_rgb565_texel(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    face: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+) -> u16 {
+    let Some(l) = faces.get(face).and_then(|f| f.get(level)) else {
+        return 0;
+    };
+    let TexelData::Rgb565(words) = &l.data else {
+        return 0;
+    };
+    words.get(y * size + x).copied().unwrap_or(0)
+}
+
+/// Padded-grid corner tap: average of the in-face corner and its two edge neighbours.
+#[allow(clippy::too_many_arguments)]
+fn cube_border_u8_corner(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    face: usize,
+    x: i32,
+    y: i32,
+    size: usize,
+) -> [u8; 4] {
+    let limit = size as i32;
+    let x_in = if x < 0 { 0 } else { size - 1 };
+    let y_in = if y < 0 { 0 } else { size - 1 };
+    let read = |f: usize, sx: i32, sy: i32| {
+        cube_border_u8_texel(faces, level, f, sx as usize, sy as usize, size)
+    };
+    let center = read(face, x_in as i32, y_in as i32);
+    let edge_h = super::cube_sample::remap_cube_tap(face, x_in as i32, y, limit)
+        .map_or([0; 4], |(f, sx, sy)| read(f, sx, sy));
+    let edge_v = super::cube_sample::remap_cube_tap(face, x, y_in as i32, limit)
+        .map_or([0; 4], |(f, sx, sy)| read(f, sx, sy));
+    core::array::from_fn(|ch| {
+        let sum = u32::from(center[ch]) + u32::from(edge_h[ch]) + u32::from(edge_v[ch]);
+        ((sum + 1) / 3) as u8
+    })
+}
+
+/// Padded-grid RGB565 corner tap: expanded 3-neighbour average re-packed to 565.
+#[allow(clippy::too_many_arguments)]
+fn cube_border_rgb565_corner(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    face: usize,
+    x: i32,
+    y: i32,
+    size: usize,
+) -> u16 {
+    let limit = size as i32;
+    let x_in = if x < 0 { 0 } else { size - 1 };
+    let y_in = if y < 0 { 0 } else { size - 1 };
+    let read = |f: usize, sx: i32, sy: i32| {
+        cube_border_rgb565_texel(faces, level, f, sx as usize, sy as usize, size)
+    };
+    let center = read(face, x_in as i32, y_in as i32);
+    let edge_h = super::cube_sample::remap_cube_tap(face, x_in as i32, y, limit)
+        .map_or(0, |(f, sx, sy)| read(f, sx, sy));
+    let edge_v = super::cube_sample::remap_cube_tap(face, x, y_in as i32, limit)
+        .map_or(0, |(f, sx, sy)| read(f, sx, sy));
+    let avg = |a: u8, b: u8, c: u8| ((u32::from(a) + u32::from(b) + u32::from(c) + 1) / 3) as u8;
+    let r = avg(
+        expand565_r(center),
+        expand565_r(edge_h),
+        expand565_r(edge_v),
+    );
+    let g = avg(
+        expand565_g(center),
+        expand565_g(edge_h),
+        expand565_g(edge_v),
+    );
+    let b = avg(
+        expand565_b(center),
+        expand565_b(edge_h),
+        expand565_b(edge_v),
+    );
+    pack565(r, g, b)
+}
+
+/// Resolves one padded-grid RGBA8 texel at GL-oriented grid coordinate `(gx, gy)`.
+#[allow(clippy::too_many_arguments)]
+fn cube_border_u8_grid_texel(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    face: usize,
+    gx: i32,
+    gy: i32,
+    size: usize,
+) -> [u8; 4] {
+    let limit = size as i32;
+    let x_in = (0..limit).contains(&gx);
+    let y_in = (0..limit).contains(&gy);
+    if x_in && y_in {
+        return cube_border_u8_texel(faces, level, face, gx as usize, gy as usize, size);
+    }
+    if !x_in && !y_in {
+        return cube_border_u8_corner(faces, level, face, gx, gy, size);
+    }
+    super::cube_sample::remap_cube_tap(face, gx, gy, limit).map_or([0; 4], |(f, sx, sy)| {
+        cube_border_u8_texel(faces, level, f, sx as usize, sy as usize, size)
+    })
+}
+
+/// Resolves one padded-grid RGB565 texel at GL-oriented grid coordinate `(gx, gy)`.
+#[allow(clippy::too_many_arguments)]
+fn cube_border_rgb565_grid_texel(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    face: usize,
+    gx: i32,
+    gy: i32,
+    size: usize,
+) -> u16 {
+    let limit = size as i32;
+    let x_in = (0..limit).contains(&gx);
+    let y_in = (0..limit).contains(&gy);
+    if x_in && y_in {
+        return cube_border_rgb565_texel(faces, level, face, gx as usize, gy as usize, size);
+    }
+    if !x_in && !y_in {
+        return cube_border_rgb565_corner(faces, level, face, gx, gy, size);
+    }
+    super::cube_sample::remap_cube_tap(face, gx, gy, limit).map_or(0, |(f, sx, sy)| {
+        cube_border_rgb565_texel(faces, level, f, sx as usize, sy as usize, size)
+    })
+}
+
+/// Builds the `(size + 2) x (size + 2)` padded seamless grid of one cube face level.
+fn build_cube_border_face(
+    faces: &[Vec<MipLevel>],
+    level: usize,
+    kind: CubeBorderKind,
+    face: usize,
+    size: usize,
+) -> CubeBorder {
+    let limit = size as i32;
+    let total = (size + 2) * (size + 2);
+    match kind {
+        CubeBorderKind::U8 => {
+            let mut out = Vec::with_capacity(total);
+            for gy in -1..=limit {
+                for gx in -1..=limit {
+                    out.push(cube_border_u8_grid_texel(faces, level, face, gx, gy, size));
+                }
+            }
+            CubeBorder::U8(out.into_boxed_slice())
+        }
+        CubeBorderKind::Rgb565 => {
+            let mut out = Vec::with_capacity(total);
+            for gy in -1..=limit {
+                for gx in -1..=limit {
+                    out.push(cube_border_rgb565_grid_texel(
+                        faces, level, face, gx, gy, size,
+                    ));
+                }
+            }
+            CubeBorder::Rgb565(out.into_boxed_slice())
+        }
     }
 }
 

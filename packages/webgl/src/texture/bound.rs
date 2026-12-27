@@ -843,6 +843,19 @@ impl TextureSampler for CoarseLodSampler<'_> {
         self.inner.fast_2d_unit(sampler)
     }
 
+    fn gale_tex2d_desc(&self, sampler: u8) -> Option<crate::shader::gale::GaleTex2DDesc> {
+        let mut desc = self.inner.gale_tex2d_desc(sampler)?;
+        desc.base_w *= 0.5;
+        desc.base_h *= 0.5;
+        Some(desc)
+    }
+
+    fn gale_cube_desc(&self, sampler: u8) -> Option<crate::shader::gale::GaleCubeDesc> {
+        let mut desc = self.inner.gale_cube_desc(sampler)?;
+        desc.base_size *= 0.5;
+        Some(desc)
+    }
+
     fn fast_shadow_unit(&self, sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>> {
         self.inner.fast_shadow_unit(sampler)
     }

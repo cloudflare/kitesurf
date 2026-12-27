@@ -14,6 +14,7 @@ use crate::draw_state::{
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::math::trunc_i32_bounded_v128;
 use crate::math::{Lane16, Lane4};
+use crate::shader::gale::{GaleCubeDesc, GaleTex2DDesc, GALE_MAX_CUBE_UNITS, GALE_MAX_TEX2D_UNITS};
 use crate::shader::ir::{
     builtin_id, frag_out, TextureSampler, TrivialFragment, MAX_MRT_OUTPUTS, MAX_OUTS,
     MAX_VARYING_SLOTS,
@@ -43,8 +44,15 @@ use core::arch::wasm32::i16x8_narrow_i32x4;
 
 pub(crate) mod fast_kernels;
 
+pub use self::fast_kernels::Fast2DTable;
 pub use crate::shader::gale::TapeAux;
-pub(crate) use self::fast_kernels::{Fast2DTable, NativeFragKernel};
+pub(crate) use self::fast_kernels::NativeFragKernel;
+
+/// Gale 2D descriptors stored on the heap so `Fast2DTable` keeps a stable pointer.
+pub(super) type GaleDescs = [GaleTex2DDesc; GALE_MAX_TEX2D_UNITS];
+
+/// Gale cube descriptors stored on the heap so `Fast2DTable` keeps a stable pointer.
+pub(super) type GaleCubeDescs = [GaleCubeDesc; GALE_MAX_CUBE_UNITS];
 
 /// Recognizes the fragment kernel, optionally allowing a tape carrying `discard`.
 #[inline(never)]
@@ -94,10 +102,9 @@ const VRS_QUADS: usize = LANES_PER_BATCH;
 /// Maximum quad columns one tile can touch for the affine strip column scratch: 32 pixels
 /// on a quad grid starting one pixel before an odd tile origin.
 const AFFINE_COLS: usize = 18;
-/// Clipped box span one axis needs before 4x4 super-quad packing beats the per-quad walk.
-/// Tight 2x2 VRS handles varying-UV mipmapped draws; coarse VRS serves computed-UV and cubemap
-/// draws, where an 8x4 tile clip (including 4..7px tile-edge overhangs) beats per-quad fallback.
-const VRS_COARSE_SPAN: i32 = 8;
+/// Clipped box spans where 4x4 super-quads beat per-quad shading: one super-quad per axis
+/// and six pixels on at least one axis, so tiny 4..5px triangles stay crisp on 2x2 VRS.
+const VRS_COARSE_SPAN: i32 = 6;
 /// Clipped box span both axes need before the coarse walk is considered at all: one super-quad.
 const VRS_COARSE_MIN: i32 = 4;
 /// `builtin_id::*` bits that read `gl_FragCoord`, which a quad-centre sample cannot reproduce.
@@ -341,6 +348,10 @@ struct Batch {
     builtins: Box<FragmentBuiltins>,
     /// All-zero builtins reused by shaders that load no builtin, so no stack copy.
     zero_builtins: Box<FragmentBuiltins>,
+    /// Reusable Gale 2D descriptors that `fast_2d.gale_descs_ptr` points into.
+    pub(super) gale_descs: Box<GaleDescs>,
+    /// Reusable Gale cube descriptors that `fast_2d.gale_cube_descs_ptr` points into.
+    pub(super) gale_cube_descs: Box<GaleCubeDescs>,
     /// Clipped line endpoint rows and per-step varying scratch, kept off the shadow stack.
     line_a: [f32; MAX_VERTEX_FLOATS],
     line_b: [f32; MAX_VERTEX_FLOATS],
@@ -596,6 +607,9 @@ struct Raster<'a> {
     vrs_coarse: bool,
     /// Varying UV slot pair for analytic gradient LOD under tight 2x2 VRS, when eligible.
     vrs_uv_slots: Option<(u16, u16)>,
+    /// Active tile's clipped column span `[tile_col_lo, tile_col_hi)` for lazy color loads.
+    tile_col_lo: i32,
+    tile_col_hi: i32,
     /// Test-only: plane rows this draw stored, proving the dirty-row elision.
     #[cfg(test)]
     store_rows_written: usize,
@@ -641,6 +655,9 @@ struct Raster<'a> {
     /// Test-only: quads that passed the read-only depth early-Z walk.
     #[cfg(test)]
     read_only_zless_quads: usize,
+    /// Test-only: forces full-width tile load/store as the column-clipped reference.
+    #[cfg(test)]
+    disable_col_clip: bool,
 }
 
 mod bin;

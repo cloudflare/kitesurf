@@ -77,14 +77,39 @@ pub(super) fn tri_lane(v: [f32; 3]) -> Triple {
     ]
 }
 
-/// Perspective-correct reciprocal `1/w`, clamped away from zero.
+/// One fine-quad varying from its arena triple and the per-quad weights `pw1`/`pw2`.
+/// `+relaxed-simd` fuses both products into `vfmadd`, four FP ops down to two.
+#[inline(always)]
+fn interp_varying_quad(a: f32, d1: f32, d2: f32, pw1: Lane4, pw2: Lane4) -> Lane4 {
+    let (s0, s1) = splat_pair(a, d1);
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        Lane4::splat_f32(d2).mul_add(pw2, s1.mul_add(pw1, s0))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+    {
+        s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2))
+    }
+}
+
+/// Perspective-correct reciprocal `1/w` before the caller clamps non-positive and subnormal
+/// lanes away from zero; `+relaxed-simd` fuses both products into `vfmadd`.
+#[inline(always)]
+fn interp_inv_w(c: &Triple, w1: Lane4, w2: Lane4) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        w2.mul_add(c[2], w1.mul_add(c[1], c[0]))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+    {
+        c[0].add(w1.mul(c[1])).add(w2.mul(c[2]))
+    }
+}
+
+/// Perspective-correct reciprocal `1/w`, clamped away from zero; NaN lanes keep their NaN.
 #[inline(always)]
 pub(super) fn inv_w_of(c: &Triple, w1: Lane4, w2: Lane4) -> Lane4 {
-    let mut inv_w = c[0].add(w1.mul(c[1])).add(w2.mul(c[2]));
-    if inv_w.le(Lane4::zero()).mask_any() {
-        inv_w = inv_w.max(Lane4::splat_f32(f32::MIN_POSITIVE));
-    }
-    inv_w
+    interp_inv_w(c, w1, w2).max(Lane4::splat_f32(f32::MIN_POSITIVE))
 }
 
 /// Window `z` from pre-splatted per-triangle lane constants.
@@ -1470,11 +1495,8 @@ impl<'a> Raster<'a> {
                     }
                 }
                 None => {
-                    let iwc = &self.zless.iwc;
-                    let mut inv_w = iwc[0].add(w1.mul(iwc[1])).add(w2.mul(iwc[2]));
-                    if inv_w.le(Lane4::zero()).mask_any() {
-                        inv_w = inv_w.max(self.zless.min_pos);
-                    }
+                    // `max` clamps every lane below `min_pos` and keeps NaN, with no branch.
+                    let inv_w = interp_inv_w(&self.zless.iwc, w1, w2).max(self.zless.min_pos);
                     // One reciprocal replaces `stride` divides; `mul` beats `div` on x86 and ARM64.
                     let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
                     (inv_w, w1.mul(inv_inv_w), w2.mul(inv_inv_w))
@@ -1508,16 +1530,14 @@ impl<'a> Raster<'a> {
         let (triples, _) = src.as_chunks::<3>();
         if flat_mask == 0 {
             for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
-                let (s0, s1) = splat_pair(a, d1);
-                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2));
+                out.0[ql] = interp_varying_quad(a, d1, d2, pw1, pw2);
             }
         } else {
             for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
                 out.0[ql] = if (flat_mask >> i) & 1 != 0 {
                     Lane4::splat_bits(a.to_bits())
                 } else {
-                    let (s0, s1) = splat_pair(a, d1);
-                    s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2))
+                    interp_varying_quad(a, d1, d2, pw1, pw2)
                 };
             }
         }
@@ -1555,12 +1575,8 @@ impl<'a> Raster<'a> {
             match self.zless.const_inv_inv_w {
                 Some(inv_inv_w) => (self.zless.inv_w, inv_inv_w),
                 None => {
-                    let mut inv_w = self.zless.iwc[0]
-                        .add(w1.mul(self.zless.iwc[1]))
-                        .add(w2.mul(self.zless.iwc[2]));
-                    if inv_w.le(Lane4::zero()).mask_any() {
-                        inv_w = inv_w.max(self.zless.min_pos);
-                    }
+                    // `max` clamps every lane below `min_pos` and keeps NaN, with no branch.
+                    let inv_w = interp_inv_w(&self.zless.iwc, w1, w2).max(self.zless.min_pos);
                     (inv_w, Lane4::splat_f32(1.0).div(inv_w))
                 }
             }
@@ -1581,16 +1597,14 @@ impl<'a> Raster<'a> {
         let (triples, _) = src.as_chunks::<3>();
         if flat_mask == 0 {
             for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
-                let (s0, s1) = splat_pair(a, d1);
-                out.0[ql] = s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2));
+                out.0[ql] = interp_varying_quad(a, d1, d2, pw1, pw2);
             }
         } else {
             for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
                 out.0[ql] = if (flat_mask >> i) & 1 != 0 {
                     Lane4::splat_bits(a.to_bits())
                 } else {
-                    let (s0, s1) = splat_pair(a, d1);
-                    s0.add(s1.mul(pw1)).add(Lane4::splat_f32(d2).mul(pw2))
+                    interp_varying_quad(a, d1, d2, pw1, pw2)
                 };
             }
         }

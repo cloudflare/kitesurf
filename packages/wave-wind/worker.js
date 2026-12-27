@@ -6,6 +6,7 @@
 
 import { RpcTarget, WorkerEntrypoint, abortIsolate } from "cloudflare:workers";
 import wasmModule from "./wave_wind.wasm";
+import galeManifest from "./gale_manifest.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -2427,6 +2428,79 @@ function createWasm() {
     if (!len) return new Uint8Array(0);
     return new Uint8Array(mem.buffer, ex.ww_result_ptr(), len).slice();
   };
+  const readJsonResult = (len, fallback) => {
+    if (!len) return fallback;
+    try {
+      return JSON.parse(dec.decode(readResult(len)));
+    } catch {
+      return fallback;
+    }
+  };
+  // Shader instances and their indirect-table slots outlive linear memory: a live hot-swap
+  // restores memory bytes and only re-registers these slots against the restored Gale registry.
+  const installedGaleSlots = [];
+  const registerGaleSlot = (digest, slot, inputs, uniforms) => {
+    const db = enc.encode(String(digest ?? ""));
+    const dp = writeBytes(db);
+    ex.ww_gale_register_slot(dp, db.length, slot, inputs, uniforms);
+    ex.ww_dealloc(dp, db.length);
+  };
+  const installGaleShaders = () => {
+    if (typeof ex.ww_gale_register_slot !== "function") return 0;
+    if (installedGaleSlots.length > 0) {
+      let reRegistered = 0;
+      for (const entry of installedGaleSlots) {
+        try {
+          registerGaleSlot(entry.digest, entry.slot, entry.inputs, entry.uniforms);
+          reRegistered += 1;
+        } catch (err) {
+          console.warn(
+            "[gale-aot] re-register failed:",
+            String(entry.digest ?? "").slice(0, 12),
+            err,
+          );
+        }
+      }
+      return reRegistered;
+    }
+    if (
+      !Array.isArray(galeManifest) ||
+      galeManifest.length === 0 ||
+      !ex.__indirect_function_table
+    ) {
+      return 0;
+    }
+    const galeImports = {
+      env: {
+        memory: ex.memory,
+        ...(ex.webgl_gale_sample_2d_16
+          ? { webgl_gale_sample_2d_16: ex.webgl_gale_sample_2d_16 }
+          : {}),
+        ...(ex.webgl_gale_sample_cube_16
+          ? { webgl_gale_sample_cube_16: ex.webgl_gale_sample_cube_16 }
+          : {}),
+        ...(ex.webgl_gale_pow_16 ? { webgl_gale_pow_16: ex.webgl_gale_pow_16 } : {}),
+      },
+    };
+    let slotsRegistered = 0;
+    for (const { digest, inputs, uniforms, mod } of galeManifest) {
+      try {
+        const sInst = new WebAssembly.Instance(mod, galeImports);
+        const shade = sInst.exports?.shade_batch;
+        if (typeof shade !== "function") continue;
+        const slot = ex.__indirect_function_table.grow(1);
+        ex.__indirect_function_table.set(slot, shade);
+        const digestText = String(digest ?? "");
+        registerGaleSlot(digestText, slot, inputs, uniforms);
+        installedGaleSlots.push({ digest: digestText, slot, inputs, uniforms });
+        slotsRegistered += 1;
+      } catch (err) {
+        console.warn("[gale-aot] instantiate failed:", String(digest ?? "").slice(0, 12), err);
+      }
+    }
+    return slotsRegistered;
+  };
+  installGaleShaders();
   const cdp = (method, params = {}) => {
     const m = enc.encode(method);
     const p = enc.encode(JSON.stringify(params ?? {}));
@@ -2542,6 +2616,78 @@ function createWasm() {
         typeof ex.ww_alloc_peak_bytes === "function" ? ex.ww_alloc_peak_bytes() : 0;
       return { liveBytes, peakBytes };
     },
+    takeGaleEmitted() {
+      if (typeof ex.ww_gale_take_emitted !== "function") return [];
+      const parsed = readJsonResult(ex.ww_gale_take_emitted(), []);
+      return Array.isArray(parsed) ? parsed : [];
+    },
+    galeStats() {
+      if (typeof ex.ww_gale_stats !== "function") return { attached: 0 };
+      const parsed = readJsonResult(ex.ww_gale_stats(), {});
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : { attached: 0 };
+    },
+    growMemoryTo(bytes) {
+      const targetBytes = Math.max(0, Math.floor(Number(bytes) || 0));
+      const currentBytes = ex.memory.buffer.byteLength;
+      if (targetBytes > currentBytes) {
+        ex.memory.grow(Math.ceil((targetBytes - currentBytes) / 65536));
+      }
+      return ex.memory.buffer.byteLength;
+    },
+    readMemoryChunk(offset, length) {
+      const buffer = ex.memory.buffer;
+      const start = Math.max(0, Math.floor(Number(offset) || 0));
+      if (start >= buffer.byteLength) return { zero: true, length: 0 };
+      const size = Math.max(
+        0,
+        Math.min(Math.floor(Number(length) || 0), buffer.byteLength - start),
+      );
+      if (size === 0) return { zero: true, length: 0 };
+      if ((start & 3) === 0 && (size & 3) === 0) {
+        const words = new Uint32Array(buffer, start, size >>> 2);
+        let allZero = true;
+        for (let i = 0; i < words.length; i++) {
+          if (words[i] !== 0) {
+            allZero = false;
+            break;
+          }
+        }
+        if (allZero) return { zero: true, length: size };
+      }
+      return { bytes: new Uint8Array(buffer, start, size).slice(), length: size };
+    },
+    writeMemoryChunk(offset, bytes) {
+      const data =
+        bytes instanceof Uint8Array
+          ? bytes
+          : ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : bytes instanceof ArrayBuffer
+              ? new Uint8Array(bytes)
+              : Array.isArray(bytes)
+                ? Uint8Array.from(bytes)
+                : new Uint8Array(0);
+      const start = Math.floor(Number(offset) || 0);
+      const buffer = ex.memory.buffer;
+      if (!Number.isFinite(start) || start < 0 || start + data.byteLength > buffer.byteLength) {
+        return false;
+      }
+      new Uint8Array(buffer, start, data.byteLength).set(data);
+      return true;
+    },
+    finishMemoryRestore() {
+      const hasReattach = typeof ex.ww_gale_reattach_all === "function";
+      let reattached = 0;
+      try {
+        installGaleShaders();
+        if (hasReattach) reattached = Number(ex.ww_gale_reattach_all()) || 0;
+      } catch (err) {
+        console.warn("[gale-aot] reattach failed:", err);
+      }
+      return { ok: hasReattach, reattached };
+    },
   };
 }
 
@@ -2614,7 +2760,8 @@ class RetainedPageScriptSession extends RpcTarget {
     this.awaitSeq = 0;
     this.settleWaiters = 0;
     this.timerClockAt = Date.now();
-    this.smoothFrameMs = 33;
+    this.smoothFrameMs = 50;
+    this.frameSamples = [];
     this.ticksSinceClockMove = 0;
     this.cdpDomActive = false;
     this.bufferedSameDocNavs = [];
@@ -2633,6 +2780,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.layoutMode = "full";
     this.preloaded = new Set();
     this.preloadTasks = new Map();
+    this.activeAsyncDeliveries = 0;
     this.uaFontsLoaded = false;
     this.detachedFrames = new Set();
     this.scripts = new Map();
@@ -3719,11 +3867,17 @@ class RetainedPageScriptSession extends RpcTarget {
       ) {
         busy = true;
         didAsync = true;
-        const [fetchedScripts] = await Promise.all([
-          Promise.all(pendingScriptLoads.map((item) => this.fetchPendingScriptLoad(item))),
-          ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
-          ...pendingImageLoads.map((item) => this.deliverPendingImageLoad(item)),
-        ]);
+        this.activeAsyncDeliveries += 1;
+        let fetchedScripts = [];
+        try {
+          [fetchedScripts] = await Promise.all([
+            Promise.all(pendingScriptLoads.map((item) => this.fetchPendingScriptLoad(item))),
+            ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
+            ...pendingImageLoads.map((item) => this.deliverPendingImageLoad(item)),
+          ]);
+        } finally {
+          this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+        }
         for (const payload of fetchedScripts) {
           if (this.closed || !payload) break;
           this.ksCall("__ks.deliverScriptLoad", payload);
@@ -3734,7 +3888,14 @@ class RetainedPageScriptSession extends RpcTarget {
         busy = true;
         didAsync = true;
         const capMs = this.initialNavigateFlush || pumpAsync ? 8000 : 1500;
-        const tasks = pending.map((item) => this.deliverPendingFetch(item).catch(() => {}));
+        const tasks = pending.map((item) => {
+          this.activeAsyncDeliveries += 1;
+          return this.deliverPendingFetch(item)
+            .catch(() => {})
+            .finally(() => {
+              this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+            });
+        });
         await Promise.race([
           Promise.allSettled(tasks),
           new Promise((resolve) => setTimeout(resolve, capMs)),
@@ -3745,11 +3906,18 @@ class RetainedPageScriptSession extends RpcTarget {
         busy = true;
         didAsync = true;
         const capMs = this.initialNavigateFlush || pumpAsync ? 10000 : 2000;
+        this.activeAsyncDeliveries += 1;
         const batchRun = (async () => {
-          for (let i = 0; i < pendingXhrs.length; i += IMAGE_FETCH_CONCURRENCY) {
-            if (this.closed) break;
-            const slice = pendingXhrs.slice(i, i + IMAGE_FETCH_CONCURRENCY);
-            await Promise.allSettled(slice.map((item) => this.deliverPendingXhr(item).catch(() => {})));
+          try {
+            for (let i = 0; i < pendingXhrs.length; i += IMAGE_FETCH_CONCURRENCY) {
+              if (this.closed) break;
+              const slice = pendingXhrs.slice(i, i + IMAGE_FETCH_CONCURRENCY);
+              await Promise.allSettled(
+                slice.map((item) => this.deliverPendingXhr(item).catch(() => {})),
+              );
+            }
+          } finally {
+            this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
           }
         })();
         await Promise.race([
@@ -5590,14 +5758,20 @@ class RetainedPageScriptSession extends RpcTarget {
         const rawElapsed = Math.max(0, hostNow - this.timerClockAt);
         if (rawElapsed > 0) {
           this.timerClockAt = hostNow;
-          const sample = rawElapsed / Math.max(1, this.ticksSinceClockMove);
+          const ticks = Math.max(1, this.ticksSinceClockMove);
           this.ticksSinceClockMove = 0;
-          if (rawElapsed <= 800) {
-            const clamped = Math.max(16, Math.min(250, sample));
-            this.smoothFrameMs = this.smoothFrameMs * 0.7 + clamped * 0.3;
+          if (rawElapsed <= 3000) {
+            const sample = Math.max(16, Math.min(120, rawElapsed / ticks));
+            this.frameSamples.push(sample);
+            if (this.frameSamples.length > 9) this.frameSamples.shift();
+            const sorted = this.frameSamples.slice().sort((x, y) => x - y);
+            const med = sorted[sorted.length >> 1];
+            const target = this.smoothFrameMs * 0.9 + med * 0.1;
+            const delta = Math.max(-1.5, Math.min(1.5, target - this.smoothFrameMs));
+            this.smoothFrameMs += delta;
           }
         }
-        const elapsed = Math.round(Math.max(16, Math.min(250, this.smoothFrameMs)));
+        const elapsed = Math.round(Math.max(16, Math.min(120, this.smoothFrameMs)));
         let fired = 0;
         const advanced = this.ksCall("__ks.pumpTimers", { advanceMs: elapsed }) || {};
         if (typeof advanced.fired === "number") fired += advanced.fired;
@@ -5786,6 +5960,73 @@ class RetainedPageScriptSession extends RpcTarget {
         });
         return { ok: true };
       }
+      case "snapshotMemoryMeta":
+        return {
+          memBytes: this.wasm.memoryBytes(),
+          url: this.url,
+          seq: this.seq,
+          timerClockAt: this.timerClockAt,
+          smoothFrameMs: this.smoothFrameMs,
+          ticksSinceClockMove: this.ticksSinceClockMove,
+          width: this.viewportWidth,
+          height: this.viewportHeight,
+          inFlightLoads:
+            this.activeAsyncDeliveries + this.preloadTasks.size + this.pendingPreloads.length,
+          pageLoaded: this.pageLoaded === true,
+        };
+      case "readMemoryChunk":
+        return this.wasm.readMemoryChunk(a.offset, a.length);
+      case "beginMemoryRestore": {
+        const memBytes =
+          typeof a.memBytes === "number" && Number.isFinite(a.memBytes)
+            ? Math.max(0, Math.floor(a.memBytes))
+            : 0;
+        const grown = this.wasm.growMemoryTo(memBytes);
+        if (typeof a.url === "string") this.url = a.url;
+        if (typeof a.seq === "number" && Number.isFinite(a.seq)) this.seq = a.seq;
+        if (typeof a.timerClockAt === "number" && Number.isFinite(a.timerClockAt)) {
+          this.timerClockAt = a.timerClockAt;
+        }
+        if (typeof a.smoothFrameMs === "number" && Number.isFinite(a.smoothFrameMs)) {
+          this.smoothFrameMs = a.smoothFrameMs;
+        }
+        if (
+          typeof a.ticksSinceClockMove === "number" &&
+          Number.isFinite(a.ticksSinceClockMove)
+        ) {
+          this.ticksSinceClockMove = a.ticksSinceClockMove;
+        }
+        if (typeof a.width === "number" && Number.isFinite(a.width)) {
+          this.viewportWidth = a.width;
+        }
+        if (typeof a.height === "number" && Number.isFinite(a.height)) {
+          this.viewportHeight = a.height;
+        }
+        return { ok: true, memBytes: grown };
+      }
+      case "writeMemoryChunk": {
+        const ok = this.wasm.writeMemoryChunk(a.offset, a.bytes);
+        return ok ? { ok: true } : { ok: false, error: "drop-v8: writeMemoryChunk out of bounds" };
+      }
+      case "finishMemoryRestore": {
+        const restored = this.wasm.finishMemoryRestore() || {};
+        const ok = restored.ok !== false;
+        const reattached = typeof restored.reattached === "number" ? restored.reattached : 0;
+        if (ok) {
+          this.inited = true;
+          this.pageLoaded = true;
+          this.uaFontsLoaded = true;
+        }
+        return { ok, reattached, stats: this.wasm.galeStats() };
+      }
+      case "takeGaleEmitted":
+        return {
+          emitted: this.wasm.takeGaleEmitted(),
+          stats: this.wasm.galeStats(),
+          inFlightLoads:
+            this.activeAsyncDeliveries + this.preloadTasks.size + this.pendingPreloads.length,
+          pageLoaded: this.pageLoaded === true,
+        };
       default:
         return {};
     }

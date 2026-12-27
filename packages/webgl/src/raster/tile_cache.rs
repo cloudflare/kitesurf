@@ -599,13 +599,34 @@ pub(super) fn write_pixel_cache_fast(
 }
 
 /// Loads the requested tile-local color rows from the clean clear value or color plane.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn load_color_rows(
     cache: &mut TileCache,
     target: &RenderTarget,
     tile: Rect,
+    missing: u32,
+) -> usize {
+    load_color_rows_cols(cache, target, tile, missing, 0, TILE_SIZE)
+}
+
+/// Loads the requested tile-local color rows clipped to columns `[col_min, col_max)`.
+pub(super) fn load_color_rows_cols(
+    cache: &mut TileCache,
+    target: &RenderTarget,
+    tile: Rect,
     mut missing: u32,
+    col_min: i32,
+    col_max: i32,
 ) -> usize {
     let tw = (target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
+    let col_lo = col_min.clamp(0, tw as i32) as usize;
+    let col_hi = col_max.clamp(col_lo as i32, tw as i32) as usize;
+    let cols = col_hi - col_lo;
+    if cols == 0 {
+        cache.loaded_color |= missing;
+        return 0;
+    }
+    let full_cols = col_lo == 0 && col_hi == tw;
     let width = target.width as usize;
     // Only a tile aligned to the 32x32 grid maps to one clean bit; any offset stays a load.
     let grid_aligned = (tile.x & (TILE_SIZE - 1)) == 0 && (tile.y & (TILE_SIZE - 1)) == 0;
@@ -626,15 +647,15 @@ pub(super) fn load_color_rows(
         while missing != 0 {
             let r = missing.trailing_zeros() as usize;
             missing &= missing - 1;
-            let dst = r * TILE_STRIDE;
-            if let Some(row) = cache.color.get_mut(dst..dst + tw) {
+            let dst = r * TILE_STRIDE + col_lo;
+            if let Some(row) = cache.color.get_mut(dst..dst + cols) {
                 row.fill(clear);
             }
             cache.loaded_color |= 1u32 << r;
             loaded += 1;
         }
     } else if let Some(plane) = plane {
-        if tile.x >= 0 && tw == TILE_STRIDE {
+        if tile.x >= 0 && full_cols && tw == TILE_STRIDE {
             let row_bytes = width * 4;
             let x_byte = tile.x as usize * 4;
             while missing != 0 {
@@ -655,14 +676,15 @@ pub(super) fn load_color_rows(
                 loaded += 1;
             }
         } else {
+            let copy_bytes = cols * 4;
             while missing != 0 {
                 let r = missing.trailing_zeros() as usize;
                 missing &= missing - 1;
-                let dst = r * TILE_STRIDE;
-                let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
+                let dst = r * TILE_STRIDE + col_lo;
+                let src = ((tile.y as usize + r) * width + tile.x as usize + col_lo) * 4;
                 if let (Some(row), Some(src_row)) = (
-                    cache.color.get_mut(dst..dst + tw),
-                    plane.get(src..src + tw * 4),
+                    cache.color.get_mut(dst..dst + cols),
+                    plane.get(src..src + copy_bytes),
                 ) {
                     row.as_flattened_mut().copy_from_slice(src_row);
                 }
@@ -681,7 +703,38 @@ pub(super) fn load_color_rows(
     loaded
 }
 
+/// Copies `rows` full tile rows from a strided plane into contiguous tile rows,
+/// returning early when the source rows do not fit the plane.
+#[inline]
+fn copy_full_tile_rows<const ROW: usize, T: Copy>(
+    dst_rows: &mut [T],
+    src: &[T],
+    src_base: usize,
+    src_stride: usize,
+    rows: usize,
+) {
+    if rows == 0 || src_stride < ROW {
+        return;
+    }
+    let end = (rows - 1)
+        .checked_mul(src_stride)
+        .and_then(|off| off.checked_add(ROW))
+        .and_then(|off| src_base.checked_add(off));
+    let Some(src_span) = end.and_then(|end| src.get(src_base..end)) else {
+        return;
+    };
+    for (dst_row, src_chunk) in dst_rows
+        .chunks_exact_mut(ROW)
+        .zip(src_span.chunks(src_stride))
+    {
+        if let Some(src_row) = src_chunk.first_chunk::<ROW>() {
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+}
+
 /// Loads the active planes of one tile into the L1 cache, row by row.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_tile(
     cache: &mut TileCache,
@@ -690,6 +743,8 @@ pub(super) fn load_tile(
     ctx: &DrawCtx,
     row_min: i32,
     row_max: i32,
+    col_min: i32,
+    col_max: i32,
     bin_len: usize,
     persistent: bool,
 ) {
@@ -697,58 +752,71 @@ pub(super) fn load_tile(
     let width = target.width as usize;
     let plan = ctx.cache;
     // Clamp the touched rows to the tile; `get` below then skips a row instead of trapping.
-    let rows = row_min.clamp(0, TILE_SIZE) as usize..row_max.clamp(0, TILE_SIZE) as usize;
-    let (row_lo, row_hi) = (rows.start, rows.end);
+    let row_lo = row_min.clamp(0, TILE_SIZE) as usize;
+    let row_hi = row_max.clamp(0, TILE_SIZE) as usize;
+    let rows_touched = row_hi.saturating_sub(row_lo);
+    // Clamp the touched columns to the valid tile width and track full-width coverage.
+    let col_lo = col_min.clamp(0, tw as i32) as usize;
+    let col_hi = col_max.clamp(col_lo as i32, tw as i32) as usize;
+    let full_cols = col_lo == 0 && col_hi == tw;
+    cache.loaded_color = 0;
+    // An empty row or column span touches no pixels, so skip every plane load.
+    if rows_touched == 0 || col_lo >= col_hi {
+        return;
+    }
     // Only a tile aligned to the 32x32 grid maps to one clean bit; any offset stays a load.
     let grid_aligned = (tile.x & (TILE_SIZE - 1)) == 0 && (tile.y & (TILE_SIZE - 1)) == 0;
     let gx = (tile.x / TILE_SIZE) as usize;
     let gy = (tile.y / TILE_SIZE) as usize;
-    cache.loaded_color = 0;
     if plan.color && !plan.depth_load {
         if grid_aligned && target.is_color0_tile_clean(gx, gy) {
             let value = target.clear_color0_val();
-            if tw == TILE_STRIDE {
+            if full_cols && tw == TILE_STRIDE {
                 let start = row_lo * TILE_STRIDE;
                 let end = row_hi * TILE_STRIDE;
                 if let Some(span) = cache.color.get_mut(start..end) {
                     span.fill(value);
                 }
             } else {
-                for r in rows.clone() {
+                for r in row_lo..row_hi {
                     let dst = r * TILE_STRIDE;
-                    if let Some(row) = cache.color.get_mut(dst..dst + tw) {
+                    if let Some(row) = cache.color.get_mut(dst + col_lo..dst + col_hi) {
                         row.fill(value);
                     }
                 }
             }
         } else if let Some(ColorPlane::Rgba8(plane)) = target.colors[0].as_ref() {
-            if tile.x >= 0 && tw == TILE_STRIDE {
+            if tile.x >= 0 && full_cols && tw == TILE_STRIDE {
                 let row_bytes = width * 4;
                 let x_byte = tile.x as usize * 4;
                 let start = row_lo * TILE_COLOR_ROW_BYTES;
                 let end = row_hi * TILE_COLOR_ROW_BYTES;
+                let src = (tile.y as usize + row_lo) * row_bytes + x_byte;
                 if let Some(dst_rows) = cache.color.as_flattened_mut().get_mut(start..end) {
-                    for (i, dst_row) in dst_rows.chunks_exact_mut(TILE_COLOR_ROW_BYTES).enumerate()
-                    {
-                        let r = row_lo + i;
-                        let src = (tile.y as usize + r) * row_bytes + x_byte;
-                        if let Some(src_row) = plane.get(src..src + TILE_COLOR_ROW_BYTES) {
-                            dst_row.copy_from_slice(src_row);
-                        }
-                    }
+                    copy_full_tile_rows::<TILE_COLOR_ROW_BYTES, u8>(
+                        dst_rows,
+                        plane.as_bytes(),
+                        src,
+                        row_bytes,
+                        rows_touched,
+                    );
                 }
             } else {
-                for r in rows.clone() {
-                    let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
-                    let dst = r * TILE_STRIDE;
+                let cols = col_hi - col_lo;
+                let copy_bytes = cols * 4;
+                let mut src =
+                    ((tile.y as usize + row_lo) * width + tile.x as usize) * 4 + col_lo * 4;
+                let mut dst = row_lo * TILE_STRIDE + col_lo;
+                for _ in row_lo..row_hi {
                     // A valid tile always fits, so the row copy is unchanged; `get` avoids a trap.
-                    let (Some(row), Some(src_row)) = (
-                        cache.color.get_mut(dst..dst + tw),
-                        plane.get(src..src + tw * 4),
-                    ) else {
-                        continue;
-                    };
-                    row.as_flattened_mut().copy_from_slice(src_row);
+                    if let (Some(row), Some(src_row)) = (
+                        cache.color.get_mut(dst..dst + cols),
+                        plane.get(src..src + copy_bytes),
+                    ) {
+                        row.as_flattened_mut().copy_from_slice(src_row);
+                    }
+                    dst += TILE_STRIDE;
+                    src += width * 4;
                 }
             }
         }
@@ -768,16 +836,16 @@ pub(super) fn load_tile(
         }
         if clean_aligned {
             let value = target.clear_depth_val();
-            if tw == TILE_STRIDE {
+            if full_cols && tw == TILE_STRIDE {
                 let start = row_lo * TILE_STRIDE;
                 let end = row_hi * TILE_STRIDE;
                 if let Some(span) = cache.depth.get_mut(start..end) {
                     span.fill(value);
                 }
             } else {
-                for r in rows.clone() {
+                for r in row_lo..row_hi {
                     let dst = r * TILE_STRIDE;
-                    if let Some(row) = cache.depth.get_mut(dst..dst + tw) {
+                    if let Some(row) = cache.depth.get_mut(dst + col_lo..dst + col_hi) {
                         row.fill(value);
                     }
                 }
@@ -789,28 +857,32 @@ pub(super) fn load_tile(
             cache.depth_clean = true;
         } else if let Some(plane) = target.depth.as_ref() {
             cache.depth_clean = false;
-            if tile.x >= 0 && tw == TILE_STRIDE {
+            if tile.x >= 0 && full_cols && tw == TILE_STRIDE {
                 let start = row_lo * TILE_STRIDE;
                 let end = row_hi * TILE_STRIDE;
+                let src = (tile.y as usize + row_lo) * width + tile.x as usize;
                 if let Some(dst_rows) = cache.depth.get_mut(start..end) {
-                    for (i, dst_row) in dst_rows.chunks_exact_mut(TILE_STRIDE).enumerate() {
-                        let r = row_lo + i;
-                        let src = (tile.y as usize + r) * width + tile.x as usize;
-                        if let Some(src_row) = plane.get(src..src + TILE_STRIDE) {
-                            dst_row.copy_from_slice(src_row);
-                        }
-                    }
+                    copy_full_tile_rows::<TILE_STRIDE, f32>(
+                        dst_rows,
+                        plane.as_slice(),
+                        src,
+                        width,
+                        rows_touched,
+                    );
                 }
             } else {
-                for r in rows.clone() {
-                    let src = (tile.y as usize + r) * width + tile.x as usize;
-                    let dst = r * TILE_STRIDE;
-                    let (Some(row), Some(src_row)) =
-                        (cache.depth.get_mut(dst..dst + tw), plane.get(src..src + tw))
-                    else {
-                        continue;
-                    };
-                    row.copy_from_slice(src_row);
+                let copy_cols = col_hi - col_lo;
+                let mut src = (tile.y as usize + row_lo) * width + tile.x as usize + col_lo;
+                let mut dst = row_lo * TILE_STRIDE + col_lo;
+                for _ in row_lo..row_hi {
+                    if let (Some(row), Some(src_row)) = (
+                        cache.depth.get_mut(dst..dst + copy_cols),
+                        plane.get(src..src + copy_cols),
+                    ) {
+                        row.copy_from_slice(src_row);
+                    }
+                    dst += TILE_STRIDE;
+                    src += width;
                 }
             }
             // A persisted whole-tile bound replaces the 1 KB scan; otherwise only a busy bin
@@ -824,8 +896,8 @@ pub(super) fn load_tile(
                 cache.hiz_max = hiz;
                 cache.hiz_valid = depth_func_ok;
                 cache.hiz_full = depth_func_ok;
-            } else if depth_func_ok && bin_len >= 4 {
-                cache.hiz_full = row_lo % 8 == 0 && row_hi % 8 == 0;
+            } else if depth_func_ok && full_cols && bin_len >= 4 {
+                cache.hiz_full = row_lo.is_multiple_of(8) && row_hi.is_multiple_of(8);
                 cache.hiz_valid = compute_hiz(cache, row_lo, row_hi);
                 cache.hiz_full &= cache.hiz_valid;
             } else {
@@ -845,44 +917,47 @@ pub(super) fn load_tile(
         }
         if clean_aligned {
             let value = target.clear_stencil_val();
-            if tw == TILE_STRIDE {
+            if full_cols && tw == TILE_STRIDE {
                 let start = row_lo * TILE_STRIDE;
                 let end = row_hi * TILE_STRIDE;
                 if let Some(span) = cache.stencil.get_mut(start..end) {
                     span.fill(value);
                 }
             } else {
-                for r in rows {
+                for r in row_lo..row_hi {
                     let dst = r * TILE_STRIDE;
-                    if let Some(row) = cache.stencil.get_mut(dst..dst + tw) {
+                    if let Some(row) = cache.stencil.get_mut(dst + col_lo..dst + col_hi) {
                         row.fill(value);
                     }
                 }
             }
         } else if let Some(plane) = target.stencil.as_ref() {
-            if tile.x >= 0 && tw == TILE_STRIDE {
+            if tile.x >= 0 && full_cols && tw == TILE_STRIDE {
                 let start = row_lo * TILE_STRIDE;
                 let end = row_hi * TILE_STRIDE;
+                let src = (tile.y as usize + row_lo) * width + tile.x as usize;
                 if let Some(dst_rows) = cache.stencil.get_mut(start..end) {
-                    for (i, dst_row) in dst_rows.chunks_exact_mut(TILE_STRIDE).enumerate() {
-                        let r = row_lo + i;
-                        let src = (tile.y as usize + r) * width + tile.x as usize;
-                        if let Some(src_row) = plane.get(src..src + TILE_STRIDE) {
-                            dst_row.copy_from_slice(src_row);
-                        }
-                    }
+                    copy_full_tile_rows::<TILE_STRIDE, u8>(
+                        dst_rows,
+                        plane.as_slice(),
+                        src,
+                        width,
+                        rows_touched,
+                    );
                 }
             } else {
-                for r in rows {
-                    let src = (tile.y as usize + r) * width + tile.x as usize;
-                    let dst = r * TILE_STRIDE;
-                    let (Some(row), Some(src_row)) = (
-                        cache.stencil.get_mut(dst..dst + tw),
-                        plane.get(src..src + tw),
-                    ) else {
-                        continue;
-                    };
-                    row.copy_from_slice(src_row);
+                let copy_cols = col_hi - col_lo;
+                let mut src = (tile.y as usize + row_lo) * width + tile.x as usize + col_lo;
+                let mut dst = row_lo * TILE_STRIDE + col_lo;
+                for _ in row_lo..row_hi {
+                    if let (Some(row), Some(src_row)) = (
+                        cache.stencil.get_mut(dst..dst + copy_cols),
+                        plane.get(src..src + copy_cols),
+                    ) {
+                        row.copy_from_slice(src_row);
+                    }
+                    dst += TILE_STRIDE;
+                    src += width;
                 }
             }
         }
@@ -1237,6 +1312,8 @@ mod tests {
                         &ctx,
                         row_min,
                         row_max,
+                        0,
+                        TILE_SIZE,
                         4,
                         false,
                     );
@@ -1278,7 +1355,7 @@ mod tests {
             for (row_min, row_max) in [(0i32, 32i32), (3, 20)] {
                 let mut cache = sentinel_cache();
                 load_tile(
-                    &mut cache, &mut clean, tile, &ctx, row_min, row_max, 4, false,
+                    &mut cache, &mut clean, tile, &ctx, row_min, row_max, 0, TILE_SIZE, 4, false,
                 );
                 assert_eq!(cache.loaded_color, u32::MAX);
                 for r in 0..TILE_STRIDE {
@@ -1368,6 +1445,8 @@ mod tests {
                         &ctx,
                         row_min,
                         row_max,
+                        0,
+                        TILE_SIZE,
                         4,
                         false,
                     );
@@ -1434,7 +1513,7 @@ mod tests {
             for (row_min, row_max) in [(0i32, 32i32), (3, 20)] {
                 let mut cache = sentinel_cache();
                 load_tile(
-                    &mut cache, &mut clean, tile, &ctx, row_min, row_max, 4, false,
+                    &mut cache, &mut clean, tile, &ctx, row_min, row_max, 0, TILE_SIZE, 4, false,
                 );
                 assert!(cache.depth_clean);
                 assert!(cache.hiz_valid);
@@ -1495,11 +1574,56 @@ mod tests {
             &ctx,
             0,
             32,
+            0,
+            TILE_SIZE,
             4,
             false,
         );
         assert_eq!(cache.loaded_color, 0);
         assert!(cache.color.iter().all(|px| *px == [0xEE; 4]));
         assert!(!cache.depth_clean);
+    }
+
+    #[test]
+    fn load_tile_skips_plane_io_when_no_pixels_are_touched() {
+        let program = test_program();
+        let samplers = NullSampler;
+        let plan = CachePlan {
+            color: true,
+            depth_load: true,
+            depth_store: false,
+            stencil_load: true,
+            stencil_store: false,
+        };
+        let mut target = dirty_target(64, 64);
+        let state = test_state(64, 64);
+        let ctx = make_ctx(&program, &state, &samplers, 64, 64, plan);
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let spans = [(8i32, 8i32, 0, TILE_SIZE), (0, 32, 5, 5)];
+        for (row_min, row_max, col_min, col_max) in spans {
+            let mut cache = sentinel_cache();
+            cache.loaded_color = u32::MAX;
+            load_tile(
+                &mut cache,
+                &mut target,
+                tile,
+                &ctx,
+                row_min,
+                row_max,
+                col_min,
+                col_max,
+                4,
+                false,
+            );
+            assert_eq!(cache.loaded_color, 0);
+            assert!(cache.color.iter().all(|px| *px == [0xEE; 4]));
+            assert!(cache.depth.iter().all(|d| *d == -7.0));
+            assert!(cache.stencil.iter().all(|s| *s == 0xCC));
+        }
     }
 }
