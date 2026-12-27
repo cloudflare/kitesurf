@@ -15,6 +15,7 @@ pub mod cssom;
 pub mod dom;
 pub mod fuzz;
 pub mod hints;
+pub mod ingest;
 pub mod limits;
 pub mod properties;
 pub mod selectors;

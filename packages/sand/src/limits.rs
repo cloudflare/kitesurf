@@ -37,6 +37,40 @@ impl Default for StyleLimits {
     }
 }
 
+/// Maximum stylesheet source bytes accepted by the ingest gate.
+pub(crate) const MAX_STYLESHEET_BYTES: usize = 8 * 1024 * 1024;
+
+impl StyleLimits {
+    /// Maximum stylesheet source bytes accepted by the ingest gate.
+    #[inline]
+    pub const fn max_stylesheet_bytes(&self) -> usize {
+        let cap = self.max_tokens.saturating_mul(4);
+        if cap > MAX_STYLESHEET_BYTES {
+            MAX_STYLESHEET_BYTES
+        } else {
+            cap
+        }
+    }
+
+    /// Maximum rules accepted per stylesheet.
+    #[inline]
+    pub const fn max_rules(&self) -> usize {
+        self.max_tokens
+    }
+
+    /// Maximum declarations accepted per stylesheet.
+    #[inline]
+    pub const fn max_decls(&self) -> usize {
+        self.max_tokens.saturating_mul(4)
+    }
+
+    /// Maximum selector source bytes accepted per selector.
+    #[inline]
+    pub const fn max_selector_bytes(&self) -> usize {
+        self.max_selector_ops.saturating_mul(4)
+    }
+}
+
 /// Maximum total grid tracks expanded from one grid-template list.
 pub(crate) const MAX_GRID_TRACKS: usize = 1024;
 /// Maximum bytes produced by var() across all custom properties of one element.

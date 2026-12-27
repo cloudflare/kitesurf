@@ -17,6 +17,7 @@ use crate::conditional::{eval_media_query_list, eval_supports_condition};
 use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
 use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
+use crate::ingest::IngestGate;
 use crate::limits::StyleLimits;
 use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
 use crate::properties::{
@@ -34,9 +35,9 @@ use crate::selectors::{
     SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
-    parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
+    parse_declaration_list, parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
     scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
-    Token,
+    Stylesheet, Token,
 };
 use crate::values::color::serialize::push_i32;
 
@@ -1123,10 +1124,21 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
 ) -> RuleIndex {
+    build_rule_index_dyn(ua_css, author_sheets, media, limits, presence)
+}
+
+fn build_rule_index_dyn(
+    ua_css: &str,
+    author_sheets: &[&str],
+    media: &dyn MediaEnv,
+    limits: &StyleLimits,
+    presence: Option<&DocPresence>,
+) -> RuleIndex {
     let mut index = RuleIndex::default();
     let mut builder = Builder {
         media,
         limits,
+        gate: IngestGate::new(limits),
         presence,
         index: &mut index,
         atoms: AtomTable::default(),
@@ -1141,7 +1153,6 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         sel_flat: String::new(),
         selector_scratch: Vec::new(),
         decl_tokens: Vec::new(),
-        at_scratch: String::new(),
         namespaces: NamespaceMap::default(),
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
@@ -1427,6 +1438,7 @@ impl MediaEnv for &dyn MediaEnv {
 struct Builder<'a> {
     media: &'a dyn MediaEnv,
     limits: &'a StyleLimits,
+    gate: IngestGate<'a>,
     presence: Option<&'a DocPresence>,
     index: &'a mut RuleIndex,
     atoms: AtomTable,
@@ -1441,7 +1453,6 @@ struct Builder<'a> {
     sel_flat: String,
     selector_scratch: Vec<CompiledSelector>,
     decl_tokens: Vec<Token>,
-    at_scratch: String,
     namespaces: NamespaceMap,
 }
 
@@ -1577,6 +1588,8 @@ impl Builder<'_> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let media = self.media;
         let limits = self.limits;
+        self.gate = IngestGate::new(limits);
+        let src = self.gate.bound_sheet(src);
         let mut media_cache: FxHashMap<String, bool> = FxHashMap::default();
         let mut keep_at = |name: &str, prelude: &str| {
             if !trim_css(name)
@@ -1608,12 +1621,12 @@ impl Builder<'_> {
         };
         if let Some(rules) = cached {
             for rule in rules {
-                self.add_fast_rule_checked(rule, src, &ctx);
+                self.add_fast_rule_checked(rule, src, &ctx, 0);
             }
             return;
         }
         scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
-            self.add_fast_rule_checked(&rule, src, &ctx);
+            self.add_fast_rule_checked(&rule, src, &ctx, 0);
         });
     }
 
@@ -1638,9 +1651,18 @@ impl Builder<'_> {
         }
     }
 
-    fn add_fast_rule_checked(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {
+    fn add_fast_rule_checked(
+        &mut self,
+        rule: &FastRule,
+        src: &str,
+        ctx: &RuleCtx<'_>,
+        depth: usize,
+    ) {
+        if !self.gate.try_rule() {
+            return;
+        }
         if !self.try_add_property_rule(rule, src) {
-            self.add_fast_rule(rule, src, ctx);
+            self.add_fast_rule(rule, src, ctx, depth);
         }
     }
 
@@ -1659,46 +1681,60 @@ impl Builder<'_> {
         if !at_name.eq_ignore_ascii_case("property") {
             return false;
         }
-        let at_prelude = trim_css(prelude.slice(src));
-        self.at_scratch.clear();
-        self.at_scratch.push_str("@property ");
-        self.at_scratch.push_str(at_prelude);
-        self.at_scratch.push_str(" {");
-        self.at_scratch.push_str(block.slice(src));
-        self.at_scratch.push('}');
-        let sheet = parse_stylesheet(&self.at_scratch, self.limits);
-        self.index
-            .properties
-            .register_from_stylesheet(&self.at_scratch, &sheet);
+        let mut decls = parse_declaration_list(block.slice(src), self.limits);
+        let base = block.start;
+        for decl in &mut decls {
+            decl.name_span.start += base;
+            decl.name_span.end += base;
+            decl.value_span.start += base;
+            decl.value_span.end += base;
+        }
+        let sheet = Stylesheet {
+            rules: vec![Rule::At(AtRule {
+                name_span: *name,
+                prelude_span: *prelude,
+                block_span: Some(*block),
+                nested_rules: Vec::new(),
+                decl_start: 0,
+                decl_len: decls.len() as u32,
+            })],
+            decls,
+            truncated: false,
+        };
+        self.index.properties.register_from_stylesheet(src, &sheet);
         true
     }
 
-    fn add_fast_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {
+    fn add_fast_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>, depth: usize) {
         match rule {
             FastRule::LeafStyle { selector, decls } => {
                 self.add_leaf_style(*selector, *decls, src, ctx);
             }
             FastRule::NestedStyle { rule_span } => {
-                self.add_nested_style(*rule_span, src, ctx);
+                self.add_nested_style(*rule_span, src, ctx, depth);
             }
             FastRule::At {
                 name,
                 prelude,
                 block,
                 nested,
-            } => self.add_fast_at(*name, *prelude, *block, nested, src, ctx),
+            } => self.add_fast_at(*name, *prelude, *block, nested, src, ctx, depth),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn add_nested_style(&mut self, rule_span: Span, src: &str, ctx: &RuleCtx<'_>) {
+    fn add_nested_style(&mut self, rule_span: Span, src: &str, ctx: &RuleCtx<'_>, depth: usize) {
+        if !self.gate.try_nesting(depth + 1) {
+            return;
+        }
         let text = rule_span.slice(src);
         let sheet = parse_stylesheet(text, self.limits);
         self.add_rules(&sheet.rules, text, &sheet.decls, ctx);
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn add_fast_at(
         &mut self,
         name: Span,
@@ -1707,11 +1743,12 @@ impl Builder<'_> {
         nested: &[FastRule],
         src: &str,
         ctx: &RuleCtx<'_>,
+        depth: usize,
     ) {
         let name = trim_css(name.slice(src)).trim_start_matches('@');
         let prelude = trim_css(prelude.slice(src));
         if name.eq_ignore_ascii_case("media") || name.eq_ignore_ascii_case("supports") {
-            return self.add_fast_children(nested, src, ctx);
+            return self.add_fast_children(nested, src, ctx, depth);
         }
         let child = if name.eq_ignore_ascii_case("layer") {
             self.enter_layer(prelude, block.is_some(), ctx)
@@ -1729,18 +1766,30 @@ impl Builder<'_> {
             return;
         };
         let ctx = child.as_ref().unwrap_or(ctx);
-        self.add_fast_children(nested, src, ctx);
+        self.add_fast_children(nested, src, ctx, depth);
     }
 
-    fn add_fast_children(&mut self, nested: &[FastRule], src: &str, ctx: &RuleCtx<'_>) {
+    fn add_fast_children(
+        &mut self,
+        nested: &[FastRule],
+        src: &str,
+        ctx: &RuleCtx<'_>,
+        depth: usize,
+    ) {
+        if !self.gate.try_nesting(depth + 1) {
+            return;
+        }
         for rule in nested {
-            self.add_fast_rule(rule, src, ctx);
+            self.add_fast_rule(rule, src, ctx, depth + 1);
         }
     }
 
     #[inline(never)]
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
         let raw_sel = trim_css(selector.slice(src));
+        if !self.gate.try_selector_bytes(raw_sel.len()) {
+            return;
+        }
         if let Some(presence) = self.presence {
             if let Some(name) = simple_class_or_id(raw_sel) {
                 if presence
@@ -1783,6 +1832,9 @@ impl Builder<'_> {
             Cow::Borrowed(raw_sel)
         };
         let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
+        if !self.gate.try_selector_bytes(selector_text.len()) {
+            return;
+        }
         if !parse_selectors_into(
             &selector_text,
             self.limits,
@@ -1829,6 +1881,9 @@ impl Builder<'_> {
             return;
         };
         let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
+        if !self.gate.try_selector_bytes(selector_text.len()) {
+            return;
+        }
         if !parse_selectors_into(
             &selector_text,
             self.limits,
@@ -1848,6 +1903,9 @@ impl Builder<'_> {
                 CustomNameSink::new(&mut self.index.custom_names, 0, &mut self.index.decl_arena);
             let out = &mut self.index.decls;
             for raw in decls.get(lo..hi).unwrap_or(&[]) {
+                if !self.gate.try_decl() {
+                    break;
+                }
                 let name = raw.name_span.slice(src);
                 let value = raw.value_span.slice(src);
                 expand_raw_decl_into(name, value, raw.important, limits, scratch, out, &mut sink);
@@ -1967,7 +2025,22 @@ impl Builder<'_> {
                 tokens.shrink_to(MAX_LAZY_TOKENS);
             }
         }
-        let len = (self.index.decls.len() as u32).saturating_sub(start);
+        let added = (self.index.decls.len() as u32).saturating_sub(start);
+        let mut len = 0u32;
+        while len < added && self.gate.try_decl() {
+            len += 1;
+        }
+        if len < added {
+            self.index.decls.truncate(start as usize + len as usize);
+        }
+        let has_content = has_content
+            && self
+                .index
+                .decls
+                .get(start as usize..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|d| d.property == PropertyId::Content);
         if len > 0 {
             self.push_rules(ctx, (start, len), has_content, None);
         }
