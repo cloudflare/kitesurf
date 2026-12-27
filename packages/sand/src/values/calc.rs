@@ -888,36 +888,44 @@ const POW10: [u64; 16] = [
 ];
 
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
+    let mut rest = s.as_bytes();
+    let mut consumed = 0usize;
     let mut neg = false;
-    if i < len {
-        if bytes[i] == b'-' {
-            neg = true;
-            i += 1;
-        } else if bytes[i] == b'+' {
-            i += 1;
-        }
+    if rest.first() == Some(&b'-') {
+        neg = true;
+        rest = rest.get(1..).unwrap_or(&[]);
+        consumed += 1;
+    } else if rest.first() == Some(&b'+') {
+        rest = rest.get(1..).unwrap_or(&[]);
+        consumed += 1;
     }
     let mut digits = 0usize;
     let mut frac_digits = 0usize;
     let mut val = 0u64;
-    while i < len && bytes[i].is_ascii_digit() {
-        val = val.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u64);
+    while let Some((&b, tail)) = rest.split_first() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        val = val.wrapping_mul(10).wrapping_add((b - b'0') as u64);
         digits += 1;
-        i += 1;
+        rest = tail;
+        consumed += 1;
     }
-    if i < len && bytes[i] == b'.' {
-        i += 1;
-        let frac_start = i;
-        while i < len && bytes[i].is_ascii_digit() {
-            val = val.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u64);
+    if rest.first() == Some(&b'.') {
+        rest = rest.get(1..).unwrap_or(&[]);
+        consumed += 1;
+        let frac_start = digits;
+        while let Some((&b, tail)) = rest.split_first() {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            val = val.wrapping_mul(10).wrapping_add((b - b'0') as u64);
             digits += 1;
             frac_digits += 1;
-            i += 1;
+            rest = tail;
+            consumed += 1;
         }
-        if i == frac_start {
+        if digits == frac_start {
             return None;
         }
     }
@@ -925,19 +933,23 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
         return None;
     }
     let mut has_exp = false;
-    if i < len && matches!(bytes[i], b'e' | b'E') {
-        let save = i;
-        i += 1;
-        if i < len && matches!(bytes[i], b'+' | b'-') {
-            i += 1;
+    if rest.first().is_some_and(|&b| matches!(b, b'e' | b'E')) {
+        let mut exp_rest = rest.get(1..).unwrap_or(&[]);
+        let mut exp_consumed = consumed + 1;
+        if exp_rest.first().is_some_and(|&b| matches!(b, b'+' | b'-')) {
+            exp_rest = exp_rest.get(1..).unwrap_or(&[]);
+            exp_consumed += 1;
         }
-        let exp_start = i;
-        while i < len && bytes[i].is_ascii_digit() {
-            i += 1;
+        let exp_start = exp_consumed;
+        while let Some((&db, exp_tail)) = exp_rest.split_first() {
+            if !db.is_ascii_digit() {
+                break;
+            }
+            exp_rest = exp_tail;
+            exp_consumed += 1;
         }
-        if i == exp_start {
-            i = save;
-        } else {
+        if exp_consumed > exp_start {
+            consumed = exp_consumed;
             has_exp = true;
         }
     }
@@ -953,27 +965,23 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
             mag
         }
     } else {
-        s.get(..i)?.parse::<f64>().ok()?
+        s.get(..consumed)?.parse::<f64>().ok()?
     };
-    num.is_finite().then_some((num, s.get(i..)?))
+    num.is_finite().then_some((num, s.get(consumed..)?))
 }
 
 #[inline(never)]
-fn lex_dashed(bytes: &[u8], start: usize) -> Option<(Tok, usize)> {
-    let len = bytes.len();
-    let mut i = start + 2;
-    let name_start = i;
-    while i < len {
-        let b = bytes[i];
-        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
-            break;
-        }
-        i += 1;
-    }
-    if i == name_start {
+fn lex_dashed(rest: &[u8], start: usize) -> Option<(Tok, usize)> {
+    let name = rest.get(2..)?;
+    let count = name
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .count();
+    if count == 0 {
         return None;
     }
-    Some((Tok::Dashed(start as u32, i as u32), i))
+    let end = start + 2 + count;
+    Some((Tok::Dashed(start as u32, end as u32), end))
 }
 
 #[inline(never)]
@@ -1002,34 +1010,30 @@ fn lex_number(input: &str, start: usize) -> Option<(Tok, usize)> {
 
 #[inline(never)]
 fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = start;
-    while i < len {
-        let b = bytes[i];
-        if !(b.is_ascii_alphanumeric() || b == b'-') {
-            break;
-        }
-        i += 1;
-    }
+    let rest = input.as_bytes().get(start..)?;
+    let name_len = rest
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-')
+        .count();
+    let i = start + name_len;
     let name = input.get(start..i)?;
-    if i >= len || bytes[i] != b'(' {
+    if rest.get(name_len) != Some(&b'(') {
         return Some((parse_keyword_tok(name)?, i));
     }
     Some((Tok::Func(parse_func_name(name)?), i + 1))
 }
 
-fn lex_at(input: &str, bytes: &[u8], i: usize) -> Option<(Tok, usize)> {
-    let c = bytes[i];
-    if c == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-        return lex_dashed(bytes, i);
+fn lex_at(input: &str, rest: &[u8], start: usize) -> Option<(Tok, usize)> {
+    let (&c, tail) = rest.split_first()?;
+    if c == b'-' && tail.first() == Some(&b'-') {
+        return lex_dashed(rest, start);
     }
     if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
-        return Some((Tok::Sym(c), i + 1));
+        return Some((Tok::Sym(c), start + 1));
     }
     match c {
-        b'0'..=b'9' | b'.' => lex_number(input, i),
-        b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, i),
+        b'0'..=b'9' | b'.' => lex_number(input, start),
+        b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, start),
         _ => None,
     }
 }
@@ -1080,40 +1084,44 @@ impl<'a> LexerCursor<'a> {
 
     fn pull(&mut self) -> Option<Tok> {
         let bytes = self.bytes;
-        let len = bytes.len();
-        let mut i = self.pos;
-        while i < len {
-            let c = bytes[i];
+        let mut rest = bytes.get(self.pos..)?;
+        while let Some((&c, tail)) = rest.split_first() {
             if c.is_ascii_whitespace() {
-                i += 1;
+                rest = tail;
                 continue;
             }
-            if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let i = bytes.len() - rest.len();
+            if c == b'/' && tail.first() == Some(&b'*') {
                 let Some(next) = skip_comment(self.input, bytes, i) else {
-                    self.failed = true;
-                    return None;
+                    return self.fail();
                 };
-                i = next;
+                rest = bytes.get(next..).unwrap_or(&[]);
                 continue;
             }
             if self.tok_count > self.max_tokens {
-                self.failed = true;
-                return None;
+                return self.fail();
             }
-            let Some((tok, next)) = lex_at(self.input, bytes, i) else {
-                self.failed = true;
-                return None;
+            let Some((tok, next)) = lex_at(self.input, rest, i) else {
+                return self.fail();
             };
             self.pos = next;
             self.tok_count += 1;
             return Some(tok);
         }
-        self.pos = i;
+        self.pos = bytes.len() - rest.len();
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail(&mut self) -> Option<Tok> {
+        self.failed = true;
         None
     }
 
     /// True when the already-peeked calc-size( closes on the last token.
     #[cold]
+    #[inline(never)]
     fn calc_size_is_whole(&self) -> bool {
         let mut cursor = LexerCursor::new(self.input, self.pos, usize::MAX);
         let mut depth = 0usize;
