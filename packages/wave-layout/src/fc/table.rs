@@ -452,6 +452,44 @@ pub(crate) struct Run<'a, 'b, 'c> {
     pub(crate) exclusions: ExclusionSpace,
 }
 
+/// Row-sized buffers of one table layout, kept across tables and passes.
+#[derive(Default)]
+pub(crate) struct TableScratch {
+    probe_heights: Vec<f32>,
+    definite: Vec<bool>,
+    rows: Vec<f32>,
+    row_definite: Vec<bool>,
+    row_percent: Vec<f32>,
+}
+
+impl TableScratch {
+    pub(super) fn clear(&mut self) {
+        self.probe_heights.clear();
+        self.definite.clear();
+        self.rows.clear();
+        self.row_definite.clear();
+        self.row_percent.clear();
+    }
+}
+
+/// Buffers of a normalized anonymous cell copy, kept across cells.
+#[derive(Default)]
+pub(crate) struct CellScratch {
+    map: Vec<(BoxId, BoxId)>,
+    sources: FxHashMap<BoxId, BoxId>,
+    stack: Vec<FragmentId>,
+    children: Vec<FragmentId>,
+}
+
+impl CellScratch {
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.sources.clear();
+        self.stack.clear();
+        self.children.clear();
+    }
+}
+
 fn logical_slot_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
     let probe = PhysicalEdges {
         top: 0.0,
@@ -774,8 +812,13 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let mut child = child.clone();
         child.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
         let orig_mode = style_of(self.boxes, cell_id).map_or(self.table_mode, |s| s.writing_mode);
+        let CellScratch {
+            mut map,
+            mut sources,
+            mut stack,
+            mut children,
+        } = self.ctx.take_cell_scratch();
         let mut temp_boxes = BoxTree::new();
-        let mut map = Vec::new();
         let temp_cell = copy_cell_subtree(self.boxes, cell_id, &mut temp_boxes, self.table_mode, orig_mode, &mut map, true);
         let mut cache = LayoutCache::new();
         let mut exclusions = ExclusionSpace::new();
@@ -786,16 +829,17 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let frag = temp_ctx.layout_child(temp_cell, &child, &mut exclusions);
         let temp_oofs = std::mem::take(&mut temp_ctx.oof_candidates);
         drop(temp_ctx);
-        let sources: FxHashMap<BoxId, BoxId> = map.into_iter().map(|(src, temp)| (temp, src)).collect();
-        let mut stack = vec![frag];
+        sources.extend(map.drain(..).map(|(src, temp)| (temp, src)));
+        stack.push(frag);
         while let Some(id) = stack.pop() {
-            let children: Vec<FragmentId> = self.ctx.fragments.children(id).collect();
+            children.clear();
+            children.extend(self.ctx.fragments.children(id));
             if let Some(fragment) = self.ctx.fragments.get_mut(id) {
                 if let Some(src) = sources.get(&fragment.box_id) {
                     fragment.box_id = *src;
                 }
             }
-            stack.extend(children);
+            stack.extend(children.iter().copied());
         }
         for mut candidate in temp_oofs {
             if let Some(src) = sources.get(&candidate.box_id) {
@@ -803,6 +847,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             }
             self.ctx.oof_candidates.push(candidate);
         }
+        self.ctx.return_cell_scratch(CellScratch {
+            map,
+            sources,
+            stack,
+            children,
+        });
         frag
     }
 
@@ -1373,6 +1423,13 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let collapse = style.border_collapse() == BorderCollapse::Collapse;
     let collapsed = collapse.then(|| Collapsed::build(boxes, doc, table_id, &st));
     let mut run = Run { ctx, boxes, space, table_mode, table_dir, percent_basis: 0.0, exclusions: ExclusionSpace::new() };
+    let TableScratch {
+        mut probe_heights,
+        mut definite,
+        mut rows,
+        mut row_definite,
+        mut row_percent,
+    } = run.ctx.take_table_scratch();
     let basis = run.basis();
     let (border, padding, sx, sy) = table_edges(style, collapsed.as_ref(), basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
@@ -1501,12 +1558,13 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     for (idx, lc) in laid.iter().enumerate() {
         if lc.cell.row < row_cells.len() { row_cells[lc.cell.row].push(idx); }
     }
-    let mut probe_heights = vec![0.0f32; st.rows.len()];
+    probe_heights.resize(st.rows.len(), 0.0);
     for (i, &(rid, _)) in st.rows.iter().enumerate() {
         let h = rid.and_then(|id| style_of(boxes, id)).and_then(|s| specified_px(s.height));
         probe_heights[i] = h.unwrap_or(0.0).max(0.0);
     }
-    run.apply_group_heights(&st, &mut probe_heights, &mut vec![false; st.rows.len()], sy, block_basis);
+    definite.resize(st.rows.len(), false);
+    run.apply_group_heights(&st, &mut probe_heights, &mut definite, sy, block_basis);
     let mut probe_y = grid_top + sy;
     for row_idx in 0..st.rows.len() {
         let (_, oy) = offsets.get(row_idx).copied().unwrap_or((0.0, 0.0));
@@ -1537,10 +1595,10 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         }
         probe_y += probe_heights[row_idx] + sy;
     }
-    let mut rows = vec![0.0f32; st.rows.len()];
-    let mut row_definite = vec![false; st.rows.len()];
+    rows.resize(st.rows.len(), 0.0);
+    row_definite.resize(st.rows.len(), false);
     // The shares of the table that rows ask for, which are given out once all rows have a height.
-    let mut row_percent = vec![0.0f32; st.rows.len()];
+    row_percent.resize(st.rows.len(), 0.0);
     for (i, &(rid, _)) in st.rows.iter().enumerate() {
         if st.collapsed_rows.get(i).copied().unwrap_or(false) { continue; }
         let height = rid.and_then(|id| style_of(boxes, id)).map_or(LengthPctAuto::Auto, |s| s.height);
@@ -1914,6 +1972,13 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         let scroll = run.ctx.scroll_container_fragment(table_id);
         crate::fc::replaced_oof::record_sticky_constraint_in(run.ctx, table_frag, style, cb_rect, cb_frag, scroll);
     }
+    run.ctx.return_table_scratch(TableScratch {
+        probe_heights,
+        definite,
+        rows,
+        row_definite,
+        row_percent,
+    });
     table_frag
 }
 /// How many columns a `<col>` or a `<colgroup>` without any stands for, from column `at` on.

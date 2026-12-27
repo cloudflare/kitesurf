@@ -1790,9 +1790,11 @@ impl BoxStyle {
     /// Concatenated string content of a `content` property.
     #[inline]
     pub fn content_text(&self) -> Option<&str> {
-        self.rare
-            .as_ref()
-            .and_then(|rare| rare.content_text.as_deref())
+        let rare = self.rare.as_ref()?;
+        match rare.content_pieces.as_ref() {
+            [ContentPiece::String(text)] => Some(text.as_str()),
+            _ => rare.content_text.as_deref(),
+        }
     }
 
     /// Structured `content` pieces in declaration order.
@@ -3066,10 +3068,11 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let content = cv.get_content();
     let content_none = matches!(content, Content::None);
     let (content_image, content_text, content_pieces) = if matches!(content, Content::Items(_)) {
+        let pieces = content_pieces(content);
         (
             content_has_image(content),
-            content_text(content),
-            content_pieces(content),
+            content_join_text(&pieces),
+            pieces,
         )
     } else {
         (false, None, Box::new([]) as Box<[ContentPiece]>)
@@ -3469,20 +3472,23 @@ fn content_has_image(value: &Content) -> bool {
     )
 }
 
+/// The concatenated string content, stored only when one string piece does not already hold it.
 #[cold]
 #[inline(never)]
-fn content_text(value: &Content) -> Option<String> {
-    let Content::Items(items) = value else {
-        return None;
-    };
-    let end = items.alt_start.min(items.items.len());
-    let mut text = String::new();
-    for item in &items.items[..end] {
-        if let ContentItem::String(value) = item {
-            text.push_str(value);
+fn content_join_text(pieces: &[ContentPiece]) -> Option<String> {
+    match pieces {
+        [ContentPiece::String(_)] => None,
+        [] => Some(String::new()),
+        _ => {
+            let mut text = String::new();
+            for piece in pieces {
+                if let ContentPiece::String(value) = piece {
+                    text.push_str(value);
+                }
+            }
+            Some(text)
         }
     }
-    Some(text)
 }
 
 #[cold]

@@ -585,15 +585,9 @@ pub struct ConstraintSpaceRare {
     pub span_inline: Option<f32>,
     /// Collapsed-border cell border edges `[top, right, bottom, left]`, already halved.
     pub border_override: Option<[f32; 4]>,
-    pub keep_inline_extent: Option<(f32, f32)>,
-    /// The box that `used_block` makes this high without giving percentages in it a height to
-    /// refer to.
-    pub grown_box: Option<BoxId>,
     /// What percentage heights of images and other replaced children of a table cell refer to: the
     /// height that is set on the cell, even when the row makes it taller.
     pub replaced_block: Option<f32>,
-    /// The box that is laid out as if its preferred block size were `auto`, to measure its content.
-    pub content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
     /// Whether the first line is trimmed for `text-box-trim`.
@@ -623,10 +617,7 @@ impl ConstraintSpaceRare {
         fragmentainer_offset: 0.0,
         span_inline: None,
         border_override: None,
-        keep_inline_extent: None,
-        grown_box: None,
         replaced_block: None,
-        content_sized: None,
         annotation_space: 0.0,
         trim_start: false,
         trim_end: false,
@@ -690,6 +681,14 @@ pub struct ConstraintSpace {
     pub orthogonal: bool,
     /// Measure the content size without the root box's preferred inline size.
     pub ignore_preferred_inline: bool,
+    /// The band of absolute block offsets of inline blocks that keep their shaped lines.
+    pub keep_inline_extent: Option<(f32, f32)>,
+    /// The box that `used_block` makes this high without giving percentages in it a height to
+    /// refer to. Flex, table and root spaces set it per box, so it stays inline.
+    pub(crate) grown_box: Option<BoxId>,
+    /// The box that is laid out as if its preferred block size were `auto`. Inline for the same
+    /// reason as `grown_box`.
+    pub(crate) content_sized: Option<BoxId>,
     /// Rare constraints, allocated only when one of them leaves its default value.
     pub(crate) rare: Option<Rc<ConstraintSpaceRare>>,
 }
@@ -745,6 +744,9 @@ impl PartialEq for ConstraintSpace {
             && self.empties_scrollers == other.empties_scrollers
             && self.orthogonal == other.orthogonal
             && self.ignore_preferred_inline == other.ignore_preferred_inline
+            && self.keep_inline_extent == other.keep_inline_extent
+            && self.grown_box == other.grown_box
+            && self.content_sized == other.content_sized
             && self.rare_eq(other)
     }
 }
@@ -775,15 +777,30 @@ macro_rules! rare_setters {
     };
 }
 
+impl ConstraintSpace {
+    /// Set the kept inline extent. It stays inline, because a root space sets it for each island.
+    #[inline]
+    pub(crate) fn set_keep_inline_extent(&mut self, value: Option<(f32, f32)>) {
+        self.keep_inline_extent = value;
+    }
+    /// Set the box that `used_block` makes high. It stays inline, set per flex item.
+    #[inline]
+    pub(crate) fn set_grown_box(&mut self, value: Option<BoxId>) {
+        self.grown_box = value;
+    }
+    /// Set the content-sized box. It stays inline, set per flex and table space.
+    #[inline]
+    pub(crate) fn set_content_sized(&mut self, value: Option<BoxId>) {
+        self.content_sized = value;
+    }
+}
+
 rare_setters! {
     set_fragmentainer_block_size => fragmentainer_block_size: Option<f32>, None;
     set_fragmentainer_offset => fragmentainer_offset: f32, 0.0;
     set_span_inline => span_inline: Option<f32>, None;
     set_border_override => border_override: Option<[f32; 4]>, None;
-    set_keep_inline_extent => keep_inline_extent: Option<(f32, f32)>, None;
-    set_grown_box => grown_box: Option<BoxId>, None;
     set_replaced_block => replaced_block: Option<f32>, None;
-    set_content_sized => content_sized: Option<BoxId>, None;
     set_annotation_space => annotation_space: f32, 0.0;
     set_trim_start => trim_start: bool, false;
     set_trim_end => trim_end: bool, false;
@@ -955,7 +972,10 @@ impl ConstraintSpace {
             && known.pct_block_from_cell == self.pct_block_from_cell
             && known.empties_scrollers == self.empties_scrollers
             && known.orthogonal == self.orthogonal
-            && known.ignore_preferred_inline == self.ignore_preferred_inline;
+            && known.ignore_preferred_inline == self.ignore_preferred_inline
+            && known.keep_inline_extent == self.normalized_extent(place)
+            && known.grown_box == self.grown_box
+            && known.content_sized == self.content_sized;
         if !hot {
             return false;
         }
@@ -966,10 +986,7 @@ impl ConstraintSpace {
             && known.fragmentainer_offset == self.normalized_offset()
             && known.span_inline == self.span_inline
             && known.border_override == self.border_override
-            && known.keep_inline_extent == self.normalized_extent(place)
-            && known.grown_box == self.grown_box
             && known.replaced_block == self.replaced_block
-            && known.content_sized == self.content_sized
             && known.annotation_space == self.annotation_space
             && known.trim_start == self.trim_start
             && known.trim_end == self.trim_end
@@ -1300,15 +1317,6 @@ pub(crate) struct SharedSpaces {
 }
 
 impl SharedSpaces {
-    /// Share `space` among the boxes with the same constraints.
-    pub(crate) fn share(&mut self, space: ConstraintSpace) -> Rc<ConstraintSpace> {
-        let hash = space.shared_hash(false);
-        if let Some(known) = self.find(hash, |known| known == &space) {
-            return known;
-        }
-        self.insert(hash, Rc::new(space))
-    }
-
     /// Share `space` without the fields that only say where its box is, without copying it first.
     pub(crate) fn share_without_position(
         &mut self,
@@ -1968,7 +1976,8 @@ mod tests {
 
     #[test]
     fn constraint_space_fits_the_hot_size_bound_without_rare_storage() {
-        assert!(std::mem::size_of::<ConstraintSpace>() <= 128);
+        // 20 bytes of the bound are the inline fields that flex, table and root spaces set.
+        assert!(std::mem::size_of::<ConstraintSpace>() <= 144);
         let space = ConstraintSpace::default();
         assert!(space.rare.is_none());
         assert!(space.rare_fields().is_default());

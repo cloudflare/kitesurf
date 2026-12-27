@@ -1137,7 +1137,6 @@ mod inner {
         /// room they take from the lines stays where it was.
         #[inline(never)]
         fn raise_leading_floats(&mut self, holder: BoxId) {
-            let mut floats = Vec::new();
             let mut trim = None;
             for id in self.ctx.fragments.children(self.container_frag) {
                 let Some(fragment) = self.ctx.fragments.get(id) else { continue };
@@ -1145,9 +1144,14 @@ mod inner {
                     trim = crate::fc::text_box::start_trim_of(self.ctx, id, self.mode);
                     break;
                 }
-                if fragment.is_float() { floats.push(id); }
             }
             let Some(trim) = trim.filter(|trim| *trim != 0.0) else { return };
+            let mut floats = Vec::new();
+            for id in self.ctx.fragments.children(self.container_frag) {
+                let Some(fragment) = self.ctx.fragments.get(id) else { continue };
+                if fragment.box_id == holder { break; }
+                if fragment.is_float() { floats.push(id); }
+            }
             let (dx, dy) = physical_shift(-trim, self.mode);
             for id in floats {
                 let Some(margin) = self.ctx.fragments.get(id).map(|f| f.margin(self.ctx.fragments)) else { continue };

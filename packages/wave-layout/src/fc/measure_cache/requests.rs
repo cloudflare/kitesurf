@@ -122,12 +122,12 @@ impl Requests {
         self.by_box.is_empty() && self.lost.is_empty()
     }
 
-    pub(super) fn note(&mut self, id: BoxId, question: Question, space: ConstraintSpace) {
+    pub(super) fn note(&mut self, id: BoxId, question: Question, space: &ConstraintSpace) {
         if self.by_box.len() >= MAX_BOXES && !self.by_box.contains_key(&id) {
             self.lose(id);
             return;
         }
-        let space = self.spaces.share(space);
+        let space = self.spaces.share_without_place(space);
         let asked = self.by_box.entry(id).or_default();
         asked.retain(|old| !old.is_repeated_by(&question, &space));
         if asked.len() >= MAX_QUESTIONS {

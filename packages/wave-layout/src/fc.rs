@@ -45,7 +45,7 @@ use crate::{BoxId, FragmentId, LayoutCacheEntry};
 use measure_cache::Question;
 use multicol::ColumnTrial;
 
-const MAX_FLEX_SCRATCH_DEPTH: usize = 16;
+const MAX_SCRATCH_DEPTH: usize = 16;
 
 /// Tells the key of what a table measures in a cell apart from the one of the intrinsic sizes of
 /// the cell. The two have the same constraints.
@@ -100,6 +100,8 @@ pub struct LayoutCtx<'a> {
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
     flag_scratch: Vec<FragmentId>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
+    table_scratch_pool: Vec<table::TableScratch>,
+    cell_scratch_pool: Vec<table::CellScratch>,
     /// Anchor names of the box tree, built on the first anchor query of a pass.
     pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
     pub(crate) column_trial: Option<ColumnTrial>,
@@ -184,6 +186,8 @@ impl<'a> LayoutCtx<'a> {
             inline_scratch: None,
             flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
+            table_scratch_pool: Vec::new(),
+            cell_scratch_pool: Vec::new(),
             anchors: std::cell::OnceCell::new(),
             column_trial: None,
             ignored_column_fill: false,
@@ -241,8 +245,36 @@ impl<'a> LayoutCtx<'a> {
 
     /// Return a flex scratch set to the pool up to the depth cap.
     pub(crate) fn return_flex_scratch(&mut self, scratch: flex::FlexScratch) {
-        if self.flex_scratch_pool.len() < MAX_FLEX_SCRATCH_DEPTH {
+        if self.flex_scratch_pool.len() < MAX_SCRATCH_DEPTH {
             self.flex_scratch_pool.push(scratch);
+        }
+    }
+
+    /// Borrow a cleared table scratch set from the pool, or allocate a fresh one.
+    pub(crate) fn take_table_scratch(&mut self) -> table::TableScratch {
+        let mut scratch = self.table_scratch_pool.pop().unwrap_or_default();
+        scratch.clear();
+        scratch
+    }
+
+    /// Return a table scratch set to the pool up to the depth cap.
+    pub(crate) fn return_table_scratch(&mut self, scratch: table::TableScratch) {
+        if self.table_scratch_pool.len() < MAX_SCRATCH_DEPTH {
+            self.table_scratch_pool.push(scratch);
+        }
+    }
+
+    /// Borrow a cleared cell scratch set from the pool, or allocate a fresh one.
+    pub(crate) fn take_cell_scratch(&mut self) -> table::CellScratch {
+        let mut scratch = self.cell_scratch_pool.pop().unwrap_or_default();
+        scratch.clear();
+        scratch
+    }
+
+    /// Return a cell scratch set to the pool up to the depth cap.
+    pub(crate) fn return_cell_scratch(&mut self, scratch: table::CellScratch) {
+        if self.cell_scratch_pool.len() < MAX_SCRATCH_DEPTH {
+            self.cell_scratch_pool.push(scratch);
         }
     }
 
@@ -419,9 +451,7 @@ impl<'a> LayoutCtx<'a> {
         if let Question::Sizes(hash) | Question::CellSizes(hash) = question {
             self.cache.measures.insert_intrinsic(id, hash, sizes);
         }
-        self.cache
-            .measures
-            .note(id, question, space.without_place());
+        self.cache.measures.note(id, question, space);
     }
 
     /// Note what a text looked like in a layout that is not going to be on the page. What is around
@@ -436,10 +466,9 @@ impl<'a> LayoutCtx<'a> {
             self.cache.measures.lose_requests(box_id);
             return;
         };
-        let space = ConstraintSpace::clone(&layout.space);
         self.cache
             .measures
-            .note(box_id, Question::Layout(Box::new(look)), space);
+            .note(box_id, Question::Layout(Box::new(look)), &layout.space);
     }
 
     /// Measure `box_id` without consulting the cross-pass measurement cache.

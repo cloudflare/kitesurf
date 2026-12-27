@@ -21,6 +21,7 @@ use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::box_tree::splice::Counters;
 use crate::box_tree::{
@@ -1220,13 +1221,63 @@ impl Builder<'_> {
 
     #[inline(never)]
     fn normalize_children(&mut self, kind: BoxKind, mark: usize, style: StyleId) {
-        if self.child_stack.len() == mark {
+        if self.child_stack.len() == mark || self.children_need_no_fixup(kind, mark, style) {
             return;
         }
         let children: Vec<BoxId> = self.child_stack[mark..].to_vec();
         let out = self.normalize_vec(kind, children, style);
         self.child_stack.truncate(mark);
         self.child_stack.extend(out);
+    }
+
+    /// Whether `normalize_vec` would leave the children from `mark` as they are. It reads the
+    /// child kinds and styles without copying the list, which is the common case.
+    fn children_need_no_fixup(&self, kind: BoxKind, mark: usize, style: StyleId) -> bool {
+        if matches!(
+            kind,
+            BoxKind::Table | BoxKind::TableRow | BoxKind::TableColumn | BoxKind::TableColumnGroup
+        ) || is_table_section(kind)
+        {
+            return false;
+        }
+        let ruby = self.is_ruby_container(style);
+        if (matches!(kind, BoxKind::Inline | BoxKind::Block) && ruby)
+            || (self.saw_ruby_text && !ruby)
+        {
+            return false;
+        }
+        let children = &self.child_stack[mark..];
+        if children.iter().any(|&id| self.is_orphan_table_internal(id)) {
+            return false;
+        }
+        if is_block_container(kind) {
+            let mut has_block = self.tree.style_by_id(style).is_multicol();
+            let mut has_inline = false;
+            for &id in children {
+                if self.box_is_oof(id) {
+                    continue;
+                }
+                if self.is_float(id) || !self.is_inline_level_box(id) {
+                    has_block = true;
+                } else {
+                    has_inline = true;
+                }
+            }
+            if has_block && has_inline {
+                return false;
+            }
+        }
+        if matches!(kind, BoxKind::Flex | BoxKind::Grid) {
+            let mut prev_text = false;
+            for &id in children {
+                let is_text = self.box_kind(id) == Some(BoxKind::Text);
+                if is_text && prev_text {
+                    return false;
+                }
+                prev_text = is_text;
+            }
+        }
+        true
     }
 
     fn normalize_vec(&mut self, kind: BoxKind, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
@@ -1833,6 +1884,13 @@ impl Builder<'_> {
     /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
     /// looked up from `scope`, the tree that declares the value.
     fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes, scope: NodeId) -> Option<String> {
+        let pieces = style.content_pieces();
+        if pieces.is_empty() {
+            return style.content_text().map(str::to_string);
+        }
+        if let [ContentPiece::String(text)] = pieces {
+            return Some(text.clone());
+        }
         let runs = self.eval_content_runs(style, quotes, scope)?;
         let mut out = String::new();
         for run in runs {
@@ -1848,14 +1906,20 @@ impl Builder<'_> {
         style: &BoxStyle,
         quotes: &Quotes,
         scope: NodeId,
-    ) -> Option<Vec<GeneratedContent>> {
+    ) -> Option<SmallVec<[GeneratedContent; 1]>> {
         let pieces = style.content_pieces();
-        if pieces.is_empty() {
-            return style
-                .content_text()
-                .map(|text| vec![GeneratedContent::Text(text.to_string())]);
+        if let [ContentPiece::String(value)] = pieces {
+            let mut runs = SmallVec::new();
+            runs.push(GeneratedContent::Text(value.clone()));
+            return Some(runs);
         }
-        let mut runs = Vec::new();
+        if pieces.is_empty() {
+            let text = style.content_text()?.to_string();
+            let mut runs = SmallVec::new();
+            runs.push(GeneratedContent::Text(text));
+            return Some(runs);
+        }
+        let mut runs = SmallVec::new();
         let mut text = String::new();
         for piece in pieces {
             self.note_read(piece);
@@ -1896,7 +1960,7 @@ impl Builder<'_> {
     fn append_generated_runs(
         &mut self,
         pseudo_box: BoxId,
-        runs: Vec<GeneratedContent>,
+        runs: SmallVec<[GeneratedContent; 1]>,
         text_style: StyleId,
         base_style: StyleId,
         source: (NodeId, PseudoElement),

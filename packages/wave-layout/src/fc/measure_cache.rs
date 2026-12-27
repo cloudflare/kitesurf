@@ -235,7 +235,7 @@ impl MeasureCache {
         self.intrinsic.take(box_id, hash, &self.valid_from)
     }
 
-    pub(crate) fn note(&mut self, box_id: BoxId, question: Question, space: ConstraintSpace) {
+    pub(crate) fn note(&mut self, box_id: BoxId, question: Question, space: &ConstraintSpace) {
         if valid_from_at(&self.valid_from, box_id) > self.pass {
             return;
         }
