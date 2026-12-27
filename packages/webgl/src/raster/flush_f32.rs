@@ -6,63 +6,54 @@ use super::*;
 use crate::texture::{f16_to_f32_x4, f16x8_to_f32x4_pair, f32x4_pair_to_f16x8, f32x4_to_f16x4};
 use std::rc::Rc;
 
-/// Partial-mask or out-of-bounds VRS `Rgba32F` quad, outlined so the full-quad fast path
-/// keeps a small frame and no spills.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn flush_vrs_f32_partial(
-    batch: &Batch,
-    q: usize,
-    floats: &mut [f32],
-    mut depth: Option<&mut [f32]>,
+/// Visits every live lane of a 2x2 quad mask with an in-bounds origin, with its linear index.
+#[inline(always)]
+fn each_plane_lane(
+    mut m: u32,
+    px0: i32,
+    py0: i32,
     width: usize,
     height: usize,
-    additive: bool,
-    force: bool,
+    mut f: impl FnMut(usize, usize),
 ) {
-    let m = vrs_mask_ok(batch.vrs_mask[q]);
-    if m == 0 {
-        return;
-    }
-    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-    let slot = (q >> 2) & QUAD_MASK;
-    let lane = q & 3;
-    let color = [
-        lane_of(batch.outs[0][0].0[slot], lane),
-        lane_of(batch.outs[0][1].0[slot], lane),
-        lane_of(batch.outs[0][2].0[slot], lane),
-        lane_of(batch.outs[0][3].0[slot], lane),
-    ];
-    let zs = sanitize_depth_lane(batch.vrs_depth[q]).to_f32s();
-    let in_bounds =
-        px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
-    let base = if in_bounds {
-        py0 as usize * width + px0 as usize
-    } else {
-        0
-    };
-    let mut bits = m;
-    while bits != 0 {
-        let li = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        let at = if in_bounds {
-            base + (li >> 1) * width + (li & 1)
-        } else {
-            let px = px0 + (li as i32 & 1);
-            let py = py0 + (li as i32 >> 1);
-            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
-                continue;
-            }
-            py as usize * width + px as usize
-        };
-        if let Some(buf) = depth.as_deref_mut() {
-            if let Some(slot) = buf.get_mut(at) {
-                *slot = zs[li & 3];
-            }
+    while m != 0 {
+        let li = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let px = px0 + (li as i32 & 1);
+        let py = py0 + (li as i32 >> 1);
+        if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+            continue;
         }
-        store_f32_pixel(floats, at * 4, color, additive, force);
+        f(li, py as usize * width + px as usize);
     }
+}
+
+/// Visits every live lane of a 2x2 quad whose origin is not negative, with its linear
+/// index. The caller bounds-checks the index against its plane.
+#[inline(always)]
+fn each_lane_from_origin(
+    mut m: u32,
+    px0: i32,
+    py0: i32,
+    width: usize,
+    mut f: impl FnMut(usize, usize),
+) {
+    while m != 0 {
+        let li = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let px = px0 + (li as i32 & 1);
+        let py = py0 + (li as i32 >> 1);
+        if px >= 0 && py >= 0 {
+            f(li, py as usize * width + px as usize);
+        }
+    }
+}
+
+/// Live lane mask of one quad for an MRT pass: alive lanes that also pass early-Z.
+#[inline(always)]
+fn mrt_quad_mask(ql: usize, alive_bits: u32, early: u32) -> u32 {
+    let lane0 = ql * 4;
+    ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF)
 }
 
 /// Full-quad MRT depth loop, kept out of line so the flush dispatcher keeps one frame.
@@ -76,8 +67,7 @@ pub(super) fn flush_mrt_depth_loop(
 ) {
     for q in 0..batch.quads {
         let ql = q & QUAD_MASK;
-        let lane0 = ql * 4;
-        let m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+        let m = mrt_quad_mask(ql, alive_bits, early);
         if m == 0 {
             continue;
         }
@@ -92,24 +82,17 @@ pub(super) fn flush_mrt_depth_loop(
             store_depth_row2(buf, base + width, zs[2], zs[3]);
             continue;
         }
-        flush_mrt_depth_partial(batch, q, alive_bits, early, buf, width);
+        let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
+        each_lane_from_origin(m, px0, py0, width, |li, idx| {
+            if let Some(slot) = buf.get_mut(idx) {
+                *slot = zs[li];
+            }
+        });
     }
 }
 
-pub(super) fn flush_mrt_depth_loop_entry(
-    batch: &Batch,
-    alive_bits: u32,
-    early: u32,
-    buf: &mut [f32],
-    width: usize,
-    height: usize,
-) {
-    flush_mrt_depth_loop(batch, alive_bits, early, buf, width, height);
-}
-
 pub(super) type MrtDepthLoopFn = for<'a, 'b> fn(&'a Batch, u32, u32, &'b mut [f32], usize, usize);
-pub(super) const MRT_DEPTH_LOOP: [MrtDepthLoopFn; 2] =
-    [flush_mrt_depth_loop, flush_mrt_depth_loop_entry];
+pub(super) const MRT_DEPTH_LOOP: [MrtDepthLoopFn; 2] = [flush_mrt_depth_loop, flush_mrt_depth_loop];
 
 /// Full-quad `Rgba32F` MRT loop, kept out of line so the flush dispatcher keeps one frame.
 pub(super) fn flush_mrt_rgba32f_loop(
@@ -123,8 +106,7 @@ pub(super) fn flush_mrt_rgba32f_loop(
 ) {
     for q in 0..batch.quads {
         let ql = q & QUAD_MASK;
-        let lane0 = ql * 4;
-        let m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+        let m = mrt_quad_mask(ql, alive_bits, early);
         if m == 0 {
             continue;
         }
@@ -144,26 +126,26 @@ pub(super) fn flush_mrt_rgba32f_loop(
             store_f32_row_pair2(floats, (base + width) * 4, c2.to_f32s(), c3.to_f32s());
             continue;
         }
-        flush_mrt_rgba32f_partial(batch, i, q, alive_bits, early, floats, width);
+        let rs = batch.outs[i][0].0[ql].to_f32s();
+        let gs = batch.outs[i][1].0[ql].to_f32s();
+        let bs = batch.outs[i][2].0[ql].to_f32s();
+        let as_ = batch.outs[i][3].0[ql].to_f32s();
+        each_lane_from_origin(m, px0, py0, width, |li, idx| {
+            let base = idx * 4;
+            if let Some(dst) = floats.get_mut(base..base + 4) {
+                dst[0] = rs[li];
+                dst[1] = gs[li];
+                dst[2] = bs[li];
+                dst[3] = as_[li];
+            }
+        });
     }
-}
-
-pub(super) fn flush_mrt_rgba32f_loop_entry(
-    batch: &Batch,
-    i: usize,
-    alive_bits: u32,
-    early: u32,
-    floats: &mut [f32],
-    width: usize,
-    height: usize,
-) {
-    flush_mrt_rgba32f_loop(batch, i, alive_bits, early, floats, width, height);
 }
 
 pub(super) type MrtRgba32fLoopFn =
     for<'a, 'b> fn(&'a Batch, usize, u32, u32, &'b mut [f32], usize, usize);
 pub(super) const MRT_RGBA32F_LOOP: [MrtRgba32fLoopFn; 2] =
-    [flush_mrt_rgba32f_loop, flush_mrt_rgba32f_loop_entry];
+    [flush_mrt_rgba32f_loop, flush_mrt_rgba32f_loop];
 
 /// Full-quad `Rgba8` MRT loop, kept out of line so the flush dispatcher keeps one frame.
 pub(super) fn flush_mrt_rgba8_loop(
@@ -177,8 +159,7 @@ pub(super) fn flush_mrt_rgba8_loop(
 ) {
     for q in 0..batch.quads {
         let ql = q & QUAD_MASK;
-        let lane0 = ql * 4;
-        let m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+        let m = mrt_quad_mask(ql, alive_bits, early);
         if m == 0 {
             continue;
         }
@@ -186,14 +167,14 @@ pub(super) fn flush_mrt_rgba8_loop(
         let py0 = batch.qy[ql];
         let in_bounds =
             px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+        let w = pack_rgba8_quad_or_words(
+            batch.outs[i][0].0[ql],
+            batch.outs[i][1].0[ql],
+            batch.outs[i][2].0[ql],
+            batch.outs[i][3].0[ql],
+            0,
+        );
         if m == 0xF && in_bounds {
-            let w = pack_rgba8_quad_or_words(
-                batch.outs[i][0].0[ql],
-                batch.outs[i][1].0[ql],
-                batch.outs[i][2].0[ql],
-                batch.outs[i][3].0[ql],
-                0,
-            );
             let base = py0 as usize * width + px0 as usize;
             let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
             let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
@@ -207,147 +188,18 @@ pub(super) fn flush_mrt_rgba8_loop(
             }
             continue;
         }
-        flush_mrt_rgba8_partial(batch, i, q, alive_bits, early, bytes, width);
+        each_lane_from_origin(m, px0, py0, width, |li, idx| {
+            let base = idx * 4;
+            if let Some(dst) = bytes.get_mut(base..base + 4) {
+                dst.copy_from_slice(&w[li].to_le_bytes());
+            }
+        });
     }
-}
-
-pub(super) fn flush_mrt_rgba8_loop_entry(
-    batch: &Batch,
-    i: usize,
-    alive_bits: u32,
-    early: u32,
-    bytes: &mut [u8],
-    width: usize,
-    height: usize,
-) {
-    flush_mrt_rgba8_loop(batch, i, alive_bits, early, bytes, width, height);
 }
 
 pub(super) type MrtRgba8LoopFn =
     for<'a, 'b> fn(&'a Batch, usize, u32, u32, &'b mut [u8], usize, usize);
-pub(super) const MRT_RGBA8_LOOP: [MrtRgba8LoopFn; 2] =
-    [flush_mrt_rgba8_loop, flush_mrt_rgba8_loop_entry];
-
-/// Partial-mask or out-of-bounds MRT depth quad, outlined from the full-quad flush.
-#[cold]
-#[inline(never)]
-pub(super) fn flush_mrt_depth_partial(
-    batch: &Batch,
-    q: usize,
-    alive_bits: u32,
-    early: u32,
-    buf: &mut [f32],
-    width: usize,
-) {
-    let ql = q & QUAD_MASK;
-    let lane0 = ql * 4;
-    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
-    if m == 0 {
-        return;
-    }
-    let px0 = batch.qx[ql];
-    let py0 = batch.qy[ql];
-    let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
-    while m != 0 {
-        let li = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let px = px0 + (li as i32 & 1);
-        let py = py0 + (li as i32 >> 1);
-        if px < 0 || py < 0 {
-            continue;
-        }
-        let idx = py as usize * width + px as usize;
-        if let Some(slot) = buf.get_mut(idx) {
-            *slot = zs[li];
-        }
-    }
-}
-
-/// Partial-mask or out-of-bounds `Rgba32F` MRT quad, outlined from the full-quad flush.
-#[cold]
-#[inline(never)]
-pub(super) fn flush_mrt_rgba32f_partial(
-    batch: &Batch,
-    i: usize,
-    q: usize,
-    alive_bits: u32,
-    early: u32,
-    floats: &mut [f32],
-    width: usize,
-) {
-    let ql = q & QUAD_MASK;
-    let lane0 = ql * 4;
-    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
-    if m == 0 {
-        return;
-    }
-    let px0 = batch.qx[ql];
-    let py0 = batch.qy[ql];
-    let rs = batch.outs[i][0].0[ql].to_f32s();
-    let gs = batch.outs[i][1].0[ql].to_f32s();
-    let bs = batch.outs[i][2].0[ql].to_f32s();
-    let as_ = batch.outs[i][3].0[ql].to_f32s();
-    while m != 0 {
-        let li = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let px = px0 + (li as i32 & 1);
-        let py = py0 + (li as i32 >> 1);
-        if px < 0 || py < 0 {
-            continue;
-        }
-        let idx = py as usize * width + px as usize;
-        let base = idx * 4;
-        if let Some(dst) = floats.get_mut(base..base + 4) {
-            dst[0] = rs[li];
-            dst[1] = gs[li];
-            dst[2] = bs[li];
-            dst[3] = as_[li];
-        }
-    }
-}
-
-/// Partial-mask or out-of-bounds `Rgba8` MRT quad, outlined from the full-quad flush.
-#[cold]
-#[inline(never)]
-pub(super) fn flush_mrt_rgba8_partial(
-    batch: &Batch,
-    i: usize,
-    q: usize,
-    alive_bits: u32,
-    early: u32,
-    bytes: &mut [u8],
-    width: usize,
-) {
-    let ql = q & QUAD_MASK;
-    let lane0 = ql * 4;
-    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
-    if m == 0 {
-        return;
-    }
-    let px0 = batch.qx[ql];
-    let py0 = batch.qy[ql];
-    let w = pack_rgba8_quad_or_words(
-        batch.outs[i][0].0[ql],
-        batch.outs[i][1].0[ql],
-        batch.outs[i][2].0[ql],
-        batch.outs[i][3].0[ql],
-        0,
-    );
-    while m != 0 {
-        let li = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let px = px0 + (li as i32 & 1);
-        let py = py0 + (li as i32 >> 1);
-        if px < 0 || py < 0 {
-            continue;
-        }
-        let idx = py as usize * width + px as usize;
-        let base = idx * 4;
-        if let Some(dst) = bytes.get_mut(base..base + 4) {
-            dst.copy_from_slice(&w[li].to_le_bytes());
-        }
-    }
-}
+pub(super) const MRT_RGBA8_LOOP: [MrtRgba8LoopFn; 2] = [flush_mrt_rgba8_loop, flush_mrt_rgba8_loop];
 
 /// Writes one already-bounds-checked `Rgba32F` pixel chunk, adding the destination for
 /// additive blends. The `[f32; 4]` assignment lowers to one `v128.load`/`v128.store` pair.
@@ -368,40 +220,6 @@ fn store_f32_chunk(dst: &mut [f32; 4], src: [f32; 4], additive: bool, force: boo
         out[3] = 1.0;
     }
     *dst = out;
-}
-
-/// Stores two adjacent `Rgba32F` pixels from two per-pixel `Lane4` colours into an
-/// already-bounds-checked 8-float row chunk, adding the destination for additive blends.
-/// Writes land directly in the destination, so no temporary `[f32; 8]` is built on the
-/// stack.
-#[inline(always)]
-fn store_f32_row8<const ADDITIVE: bool>(dst: &mut [f32], p0: Lane4, p1: Lane4, force: bool) {
-    let (lo, hi) = dst.split_at_mut(4);
-    let p0 = p0.to_f32s();
-    let p1 = p1.to_f32s();
-    if ADDITIVE {
-        lo[0] = p0[0] + lo[0];
-        lo[1] = p0[1] + lo[1];
-        lo[2] = p0[2] + lo[2];
-        lo[3] = p0[3] + lo[3];
-        hi[0] = p1[0] + hi[0];
-        hi[1] = p1[1] + hi[1];
-        hi[2] = p1[2] + hi[2];
-        hi[3] = p1[3] + hi[3];
-    } else {
-        lo[0] = p0[0];
-        lo[1] = p0[1];
-        lo[2] = p0[2];
-        lo[3] = p0[3];
-        hi[0] = p1[0];
-        hi[1] = p1[1];
-        hi[2] = p1[2];
-        hi[3] = p1[3];
-    }
-    if force {
-        lo[3] = 1.0;
-        hi[3] = 1.0;
-    }
 }
 
 /// Stores one `Rgba16F` pixel into a 4-half slice, using SIMD `f16_to_f32_x4` when adding.
@@ -430,6 +248,25 @@ fn store_f16_row8<const ADDITIVE: bool>(dst: &mut [u16; 8], p0: Lane4, p1: Lane4
     }
 }
 
+/// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
+#[inline(always)]
+pub(super) fn store_f32_pixel(
+    floats: &mut [f32],
+    base: usize,
+    src: [f32; 4],
+    additive: bool,
+    force: bool,
+) {
+    let Some(dst) = floats.get_mut(base..base + 4) else {
+        return;
+    };
+    let Ok(dst) = <&mut [f32; 4]>::try_from(dst) else {
+        return;
+    };
+    store_f32_chunk(dst, src, additive, force);
+}
+
+/// Masked or clipped `Rgba16F` quad, outlined so the full-quad fast path stays small.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -443,20 +280,12 @@ fn write_f16_partial_quad<const ADDITIVE: bool>(
     pixels: [Lane4; 4],
     force: bool,
 ) {
-    for (li, px) in pixels.iter().enumerate() {
-        if qm & (1 << li) == 0 {
-            continue;
-        }
-        let x = px0 + (li as i32 & 1);
-        let y = py0 + (li as i32 >> 1);
-        if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
-            continue;
-        }
-        let base = (y as usize * width + x as usize) * 4;
+    each_plane_lane(qm, px0, py0, width, height, |li, idx| {
+        let base = idx * 4;
         if let Some(dst) = halves.get_mut(base..base + 4) {
-            store_f16_chunk::<ADDITIVE>(dst, *px, force);
+            store_f16_chunk::<ADDITIVE>(dst, pixels[li], force);
         }
-    }
+    });
 }
 
 /// Writes one 2x2 `Rgba16F` quad. `BROADCAST` marks a VRS quad whose four pixels share one
@@ -500,12 +329,12 @@ fn write_f16_quad<const ADDITIVE: bool, const BROADCAST: bool>(
     write_f16_partial_quad::<ADDITIVE>(halves, width, height, px0, py0, qm, pixels, force);
 }
 
-/// Partial-mask or out-of-bounds `Rgba32F` quad, outlined so the full-quad fast path
-/// stays a tight loop with no per-pixel bounds checks in its body.
+/// Writes one masked 2x2 `Rgba32F` quad with its depth lanes. Full, partial, and clipped
+/// quads share this path, so the store stays a single per-pixel loop.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn flush_f32_partial_quad<const ADDITIVE: bool>(
+fn write_f32_quad<const ADDITIVE: bool>(
     floats: &mut [f32],
     mut depth: Option<&mut [f32]>,
     width: usize,
@@ -513,53 +342,18 @@ fn flush_f32_partial_quad<const ADDITIVE: bool>(
     px0: i32,
     py0: i32,
     qm: u32,
-    color: [Lane4; 4],
+    pixels: [Lane4; 4],
     zs: [f32; 4],
     force: bool,
 ) {
-    let (pixels, _) = floats.as_chunks_mut::<4>();
-    for (li, z) in zs.iter().enumerate() {
-        if qm & (1 << li) == 0 {
-            continue;
-        }
-        let px = px0 + (li as i32 & 1);
-        let py = py0 + (li as i32 >> 1);
-        if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
-            continue;
-        }
-        let idx = py as usize * width + px as usize;
-        let src = [
-            lane_of(color[0], li),
-            lane_of(color[1], li),
-            lane_of(color[2], li),
-            lane_of(color[3], li),
-        ];
-        if let Some(dst) = pixels.get_mut(idx) {
-            store_f32_chunk(dst, src, ADDITIVE, force);
-        }
+    each_plane_lane(qm, px0, py0, width, height, |li, idx| {
         if let Some(buf) = depth.as_deref_mut() {
             if let Some(slot) = buf.get_mut(idx) {
-                *slot = *z;
+                *slot = zs[li];
             }
         }
-    }
-}
-/// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
-#[inline(always)]
-pub(super) fn store_f32_pixel(
-    floats: &mut [f32],
-    base: usize,
-    src: [f32; 4],
-    additive: bool,
-    force: bool,
-) {
-    let Some(dst) = floats.get_mut(base..base + 4) else {
-        return;
-    };
-    let Ok(dst) = <&mut [f32; 4]>::try_from(dst) else {
-        return;
-    };
-    store_f32_chunk(dst, src, additive, force);
+        store_f32_pixel(floats, idx * 4, pixels[li].to_f32s(), ADDITIVE, force);
+    });
 }
 
 /// MRT untiled commit: reads the lane's outputs from the batch, outlined for clean codegen.
@@ -576,324 +370,9 @@ pub(super) fn write_pixel_mrt(
     color_count: usize,
 ) {
     write_pixel_planes(state, target, idx, depth, front);
-    if color_count > 0 {
-        let (r, g, b, a) = batch_out_rgba(batch, 0, lane);
-        write_pixel_att(state, target, idx, 0, r, g, b, a);
-    }
-    if color_count > 1 {
-        let (r, g, b, a) = batch_out_rgba(batch, 1, lane);
-        write_pixel_att(state, target, idx, 1, r, g, b, a);
-    }
-    if color_count > 2 {
-        let (r, g, b, a) = batch_out_rgba(batch, 2, lane);
-        write_pixel_att(state, target, idx, 2, r, g, b, a);
-    }
-    if color_count > 3 {
-        let (r, g, b, a) = batch_out_rgba(batch, 3, lane);
-        write_pixel_att(state, target, idx, 3, r, g, b, a);
-    }
-}
-
-impl<'a> Raster<'a> {
-    /// Batched single-attachment `Rgba32F` flush: writes four pixels per quad straight
-    /// into the float plane, adding the destination for additive blends. Opaque and
-    /// additive blends are separate monomorphizations so the fast path stays branch-free.
-    #[inline(never)]
-    pub(super) fn flush_f32_target_quads<const ADDITIVE: bool>(&mut self, write_mask: u32) {
-        if matches!(
-            self.target.colors.first(),
-            Some(Some(ColorPlane::Rgba16F(_)))
-        ) {
-            return self.flush_f16_target_quads::<ADDITIVE>(write_mask);
-        }
-        if write_mask != 0 {
-            self.target.samples_passed = true;
-        }
-        let RenderTarget {
-            width: target_w,
-            height: target_h,
-            colors,
-            depth,
-            ..
-        } = &mut *self.target;
-        let width = *target_w as usize;
-        let height = *target_h as usize;
-        let Some(Some(ColorPlane::Rgba32F(rc))) = colors.get_mut(0) else {
-            return;
-        };
-        let Some(floats) = Rc::get_mut(rc).map(Vec::as_mut_slice) else {
-            debug_assert!(false, "rasterizer float plane must be uniquely owned");
-            return;
-        };
-        let ctx = self.ctx;
-        let force = ctx.force_opaque_alpha;
-        let write_depth = self.flush_write_depth;
-        #[cfg(test)]
-        {
-            self.f32_fast_flushes += 1;
-        }
-        let cap = width * height;
-        let row_floats = width * 4;
-        debug_assert_eq!(
-            floats.len(),
-            height * row_floats,
-            "float plane must match target size"
-        );
-        if floats.len() < height * row_floats {
-            return;
-        }
-        let mut depth_px: Option<&mut [f32]> = if write_depth {
-            let d = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
-            debug_assert!(d.is_some(), "depth plane must match target size");
-            d
-        } else {
-            None
-        };
-        // Largest quad origin whose 2x2 block stays inside the target; a negative origin
-        // casts to a huge `usize`, so one compare rejects it with no sign test.
-        let xmax = width.saturating_sub(2);
-        let ymax = height.saturating_sub(2);
-        let batch = &*self.batch;
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let qm = (write_mask >> (ql * 4)) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let color = [
-                batch.outs[0][0].0[ql],
-                batch.outs[0][1].0[ql],
-                batch.outs[0][2].0[ql],
-                batch.outs[0][3].0[ql],
-            ];
-            let zs = if write_depth {
-                sanitize_depth_lane(batch.depth[ql]).to_f32s()
-            } else {
-                [0.0; 4]
-            };
-            if qm == 0xF
-                && width >= 2
-                && height >= 2
-                && (px0 as usize) <= xmax
-                && (py0 as usize) <= ymax
-            {
-                let top = py0 as usize * width + px0 as usize;
-                let row0_off = top * 4;
-                let row1_off = row0_off + row_floats;
-                if row1_off + 8 <= floats.len() {
-                    let [c0, c1, c2, c3] = Lane4::transpose4(color);
-                    store_f32_row8::<ADDITIVE>(&mut floats[row0_off..row0_off + 8], c0, c1, force);
-                    store_f32_row8::<ADDITIVE>(&mut floats[row1_off..row1_off + 8], c2, c3, force);
-                    if let Some(buf) = depth_px.as_deref_mut() {
-                        let bot = top + width;
-                        if bot + 2 <= buf.len() {
-                            buf[top] = zs[0];
-                            buf[top + 1] = zs[1];
-                            buf[bot] = zs[2];
-                            buf[bot + 1] = zs[3];
-                        }
-                    }
-                    continue;
-                }
-            }
-            flush_f32_partial_quad::<ADDITIVE>(
-                floats,
-                depth_px.as_deref_mut(),
-                width,
-                height,
-                px0,
-                py0,
-                qm,
-                color,
-                zs,
-                force,
-            );
-        }
-    }
-
-    /// Batched single-attachment `Rgba16F` flush mirroring `flush_f32_target_quads`: pixels
-    /// encode through `f32x4_to_f16x4` and both rows land behind one length check.
-    #[inline(never)]
-    pub(super) fn flush_f16_target_quads<const ADDITIVE: bool>(&mut self, write_mask: u32) {
-        if write_mask != 0 {
-            self.target.samples_passed = true;
-        }
-        let RenderTarget {
-            width: target_w,
-            height: target_h,
-            colors,
-            depth,
-            ..
-        } = &mut *self.target;
-        let width = *target_w as usize;
-        let height = *target_h as usize;
-        let Some(Some(ColorPlane::Rgba16F(rc))) = colors.get_mut(0) else {
-            return;
-        };
-        let halves = Rc::make_mut(rc).as_mut_slice();
-        let force = self.ctx.force_opaque_alpha;
-        debug_assert_eq!(halves.len(), height * width * 4, "f16 plane mismatch");
-        if halves.len() < height * width * 4 {
-            return;
-        }
-        let batch = &*self.batch;
-        if self.flush_write_depth {
-            let cap = width * height;
-            let buf = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
-            if let Some(buf) = buf {
-                flush_mrt_depth_loop(batch, write_mask, write_mask, buf, width, height);
-            }
-        }
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let qm = (write_mask >> (ql * 4)) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let color = [
-                batch.outs[0][0].0[ql],
-                batch.outs[0][1].0[ql],
-                batch.outs[0][2].0[ql],
-                batch.outs[0][3].0[ql],
-            ];
-            let [c0, c1, c2, c3] = Lane4::transpose4(color);
-            write_f16_quad::<ADDITIVE, false>(
-                halves,
-                width,
-                height,
-                px0,
-                py0,
-                qm,
-                [c0, c1, c2, c3],
-                force,
-            );
-        }
-    }
-
-    /// `Rgba32F` VRS flush: broadcasts each quad centre to its covered pixels and writes
-    /// full-resolution depth, adding the destination for additive blends. The opaque and
-    /// additive loops are separate monomorphizations so the inner row stores stay branch-free.
-    #[inline(never)]
-    pub(super) fn flush_vrs_f32<const ADDITIVE: bool>(&mut self) {
-        if matches!(
-            self.target.colors.first(),
-            Some(Some(ColorPlane::Rgba16F(_)))
-        ) {
-            return self.flush_vrs_f16::<ADDITIVE>();
-        }
-        let RenderTarget {
-            width: target_w,
-            height: target_h,
-            colors,
-            depth,
-            ..
-        } = &mut *self.target;
-        let width = *target_w as usize;
-        let height = *target_h as usize;
-        let Some(Some(ColorPlane::Rgba32F(rc))) = colors.get_mut(0) else {
-            return;
-        };
-        let Some(floats) = Rc::get_mut(rc).map(Vec::as_mut_slice) else {
-            debug_assert!(false, "rasterizer float plane must be uniquely owned");
-            return;
-        };
-        let ctx = self.ctx;
-        let force = ctx.force_opaque_alpha;
-        let write_depth = self.flush_write_depth;
-        #[cfg(test)]
-        {
-            self.f32_fast_flushes += 1;
-        }
-        let batch = &*self.batch;
-        let n = batch.vrs_quads.min(VRS_QUADS);
-        if n == 0 {
-            return;
-        }
-        let mut depth_slice: Option<&mut [f32]> = if write_depth {
-            crate::target::depth_plane_mut(depth)
-        } else {
-            None
-        };
-        let alpha_mask = if ADDITIVE && force {
-            Lane4::from_bits([0, 0, 0, u32::MAX])
-        } else {
-            Lane4::zero()
-        };
-        let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
-        // Full coverage and early-Z masks pack as 0x0F0F; reject other first quads early.
-        if n == VRS_QUADS
-            && batch.vrs_mask[0] == 0x0F0F
-            && vrs_f32_full_row(batch, width, height)
-            && flush_vrs_f32_row::<ADDITIVE>(
-                batch,
-                floats,
-                reborrow_depth(&mut depth_slice),
-                width,
-                force,
-                alpha_mask,
-                alpha_one,
-            )
-        {
-            return;
-        }
-        flush_vrs_f32_generic_dispatch(
-            batch,
-            floats,
-            reborrow_depth(&mut depth_slice),
-            width,
-            height,
-            force,
-            ADDITIVE,
-        );
-    }
-
-    /// `Rgba16F` VRS flush: writes full-resolution depth and encodes each 2x2 block once.
-    #[inline(never)]
-    pub(super) fn flush_vrs_f16<const ADDITIVE: bool>(&mut self) {
-        let RenderTarget {
-            width: target_w,
-            height: target_h,
-            colors,
-            depth,
-            ..
-        } = &mut *self.target;
-        let width = *target_w as usize;
-        let height = *target_h as usize;
-        let Some(Some(ColorPlane::Rgba16F(rc))) = colors.get_mut(0) else {
-            return;
-        };
-        let halves = Rc::make_mut(rc).as_mut_slice();
-        let force = self.ctx.force_opaque_alpha;
-        let batch = &*self.batch;
-        let n = batch.vrs_quads.min(VRS_QUADS);
-        if n == 0 {
-            return;
-        }
-        if self.flush_write_depth {
-            if let Some(buf) = crate::target::depth_plane_mut(depth) {
-                flush_vrs_f32_generic_depth(batch, buf, width, height);
-            }
-        }
-        for q in 0..n {
-            let m = vrs_mask_ok(batch.vrs_mask[q]);
-            if m == 0 {
-                continue;
-            }
-            let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-            let slot = (q >> 2) & QUAD_MASK;
-            let lane = q & 3;
-            let color = Lane4::from_f32s(
-                lane_of(batch.outs[0][0].0[slot], lane),
-                lane_of(batch.outs[0][1].0[slot], lane),
-                lane_of(batch.outs[0][2].0[slot], lane),
-                lane_of(batch.outs[0][3].0[slot], lane),
-            );
-            write_f16_quad::<ADDITIVE, true>(halves, width, height, px0, py0, m, [color; 4], force);
-        }
+    for i in 0..color_count.min(MAX_MRT_OUTPUTS) {
+        let (r, g, b, a) = batch_out_rgba(batch, i, lane);
+        write_pixel_att(state, target, idx, i, r, g, b, a);
     }
 }
 
@@ -906,124 +385,7 @@ fn reborrow_depth<'a, 'b: 'a>(depth: &'a mut Option<&'b mut [f32]>) -> Option<&'
     }
 }
 
-type VrsF32GenericFn =
-    for<'a, 'b, 'c> fn(&'a Batch, &'b mut [f32], Option<&'c mut [f32]>, usize, usize, bool);
-
-/// Runtime-indexed table keeps `wasm-opt` from inlining both generic VRS F32
-/// monomorphizations into the row fast path.
-const VRS_F32_GENERIC: [VrsF32GenericFn; 2] = [
-    flush_vrs_f32_generic::<false>,
-    flush_vrs_f32_generic::<true>,
-];
-
-/// Dispatches to the generic VRS F32 loop through a runtime-indexed table.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_generic_dispatch(
-    batch: &Batch,
-    floats: &mut [f32],
-    depth: Option<&mut [f32]>,
-    width: usize,
-    height: usize,
-    force: bool,
-    additive: bool,
-) {
-    VRS_F32_GENERIC[usize::from(additive)](batch, floats, depth, width, height, force);
-}
-
-/// Non-contiguous, partial, or clipped VRS batches; outlined so the full-row fast path
-/// stays compact. Full quads run inline per lane; masked or clipped quads take the cold path.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_generic<const ADDITIVE: bool>(
-    batch: &Batch,
-    floats: &mut [f32],
-    depth: Option<&mut [f32]>,
-    width: usize,
-    height: usize,
-    force: bool,
-) {
-    if let Some(buf) = depth {
-        flush_vrs_f32_generic_depth(batch, buf, width, height);
-    }
-    let n = batch.vrs_quads.min(VRS_QUADS);
-    let alpha_mask = if ADDITIVE && force {
-        Lane4::from_bits([0, 0, 0, u32::MAX])
-    } else {
-        Lane4::zero()
-    };
-    let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
-    'slot: for slot in 0..QUADS_PER_BATCH {
-        let q0 = slot * 4;
-        if q0 >= n {
-            break;
-        }
-        let alpha = if force {
-            Lane4::splat_f32(1.0)
-        } else {
-            batch.outs[0][3].0[slot]
-        };
-        let [c0, c1, c2, c3] = Lane4::transpose4([
-            batch.outs[0][0].0[slot],
-            batch.outs[0][1].0[slot],
-            batch.outs[0][2].0[slot],
-            alpha,
-        ]);
-        if !flush_vrs_f32_lane_inline::<ADDITIVE>(
-            batch, q0, c0, floats, width, height, alpha_mask, alpha_one,
-        ) {
-            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0, floats, width, height, force);
-            continue 'slot;
-        }
-        if q0 + 1 < n
-            && !flush_vrs_f32_lane_inline::<ADDITIVE>(
-                batch,
-                q0 + 1,
-                c1,
-                floats,
-                width,
-                height,
-                alpha_mask,
-                alpha_one,
-            )
-        {
-            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0 + 1, floats, width, height, force);
-            continue 'slot;
-        }
-        if q0 + 2 < n
-            && !flush_vrs_f32_lane_inline::<ADDITIVE>(
-                batch,
-                q0 + 2,
-                c2,
-                floats,
-                width,
-                height,
-                alpha_mask,
-                alpha_one,
-            )
-        {
-            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0 + 2, floats, width, height, force);
-            continue 'slot;
-        }
-        if q0 + 3 < n
-            && !flush_vrs_f32_lane_inline::<ADDITIVE>(
-                batch,
-                q0 + 3,
-                c3,
-                floats,
-                width,
-                height,
-                alpha_mask,
-                alpha_one,
-            )
-        {
-            flush_vrs_f32_slot_tail::<ADDITIVE>(batch, q0 + 3, floats, width, height, force);
-            continue 'slot;
-        }
-    }
-}
-
-/// Writes full-resolution depth for a generic VRS batch in quad order.
+/// Writes full-resolution depth for a VRS batch in quad order.
 #[inline(never)]
 fn flush_vrs_f32_generic_depth(batch: &Batch, buf: &mut [f32], width: usize, height: usize) {
     let n = batch.vrs_quads.min(VRS_QUADS);
@@ -1042,19 +404,11 @@ fn flush_vrs_f32_generic_depth(batch: &Batch, buf: &mut [f32], width: usize, hei
             store_depth_row2(buf, base + width, zs[2], zs[3]);
             continue;
         }
-        let mut bits = m;
-        while bits != 0 {
-            let li = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let px = px0 + (li as i32 & 1);
-            let py = py0 + (li as i32 >> 1);
-            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
-                continue;
+        each_plane_lane(m, px0, py0, width, height, |li, idx| {
+            if let Some(slot) = buf.get_mut(idx) {
+                *slot = zs[li];
             }
-            if let Some(slot) = buf.get_mut(py as usize * width + px as usize) {
-                *slot = zs[li & 3];
-            }
-        }
+        });
     }
 }
 
@@ -1079,85 +433,8 @@ fn write_vrs_f32_quad_rows<const ADDITIVE: bool>(
     }
 }
 
-/// Writes one full-quad VRS quad inline; returns false when the quad needs the cold tail.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_lane_inline<const ADDITIVE: bool>(
-    batch: &Batch,
-    q: usize,
-    color: Lane4,
-    floats: &mut [f32],
-    width: usize,
-    height: usize,
-    alpha_mask: Lane4,
-    alpha_one: Lane4,
-) -> bool {
-    let m = vrs_mask_ok(batch.vrs_mask[q]);
-    if m == 0 {
-        return true;
-    }
-    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-    let in_bounds =
-        px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
-    if m != 0xF || !in_bounds {
-        return false;
-    }
-    let base = py0 as usize * width + px0 as usize;
-    write_vrs_f32_quad_rows::<ADDITIVE>(floats, base, width, color, alpha_mask, alpha_one);
-    true
-}
-
-/// Cold remainder of a VRS slot after a masked or clipped quad; preserves quad order.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_slot_tail<const ADDITIVE: bool>(
-    batch: &Batch,
-    q_start: usize,
-    floats: &mut [f32],
-    width: usize,
-    height: usize,
-    force: bool,
-) {
-    let n = batch.vrs_quads.min(VRS_QUADS);
-    let end = (((q_start >> 2) + 1) * 4).min(n);
-    let alpha_mask = if ADDITIVE && force {
-        Lane4::from_bits([0, 0, 0, u32::MAX])
-    } else {
-        Lane4::zero()
-    };
-    let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
-    for q in q_start..end {
-        let m = vrs_mask_ok(batch.vrs_mask[q]);
-        if m == 0 {
-            continue;
-        }
-        let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-        let in_bounds =
-            px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
-        if m == 0xF && in_bounds {
-            let slot = (q >> 2) & QUAD_MASK;
-            let lane = q & 3;
-            let a = if force {
-                1.0
-            } else {
-                lane_of(batch.outs[0][3].0[slot], lane)
-            };
-            let color = Lane4::from_f32s(
-                lane_of(batch.outs[0][0].0[slot], lane),
-                lane_of(batch.outs[0][1].0[slot], lane),
-                lane_of(batch.outs[0][2].0[slot], lane),
-                a,
-            );
-            let base = py0 as usize * width + px0 as usize;
-            write_vrs_f32_quad_rows::<ADDITIVE>(floats, base, width, color, alpha_mask, alpha_one);
-            continue;
-        }
-        flush_vrs_f32_partial(batch, q, floats, None, width, height, ADDITIVE, force);
-    }
-}
-
 /// True when a full 16-quad VRS batch tiles one in-bounds row contiguously.
+#[cfg(test)]
 #[inline(never)]
 fn vrs_f32_full_row(batch: &Batch, width: usize, height: usize) -> bool {
     let count = batch.vrs_quads.min(VRS_QUADS);
@@ -1181,141 +458,230 @@ fn vrs_f32_full_row(batch: &Batch, width: usize, height: usize) -> bool {
     true
 }
 
-/// Writes a 16-quad VRS batch that tiles one row contiguously, with one row-slice bounds
-/// check per plane; returns false before writing if a target slice is too short.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn flush_vrs_f32_row<const ADDITIVE: bool>(
-    batch: &Batch,
-    floats: &mut [f32],
-    depth: Option<&mut [f32]>,
-    width: usize,
-    force: bool,
-    alpha_mask: Lane4,
-    alpha_one: Lane4,
-) -> bool {
-    const PIXELS: usize = 2 * VRS_QUADS;
-    const FLOATS: usize = PIXELS * 4;
-    let [x0, y0] = unpack_vrs_origin(batch.vrs_pos[0]);
-    let x0 = x0 as usize;
-    let y0 = y0 as usize;
-    let base = y0 * width + x0;
-    let top_start = base * 4;
-    let bot_start = (base + width) * 4;
-    let end = bot_start + FLOATS;
-    if end > floats.len() {
-        return false;
-    }
-    let (top_region, bot_region) = floats.split_at_mut(bot_start);
-    let Some(top_slice) = top_region.get_mut(top_start..top_start + FLOATS) else {
-        return false;
-    };
-    let Some(bot_slice) = bot_region.get_mut(..FLOATS) else {
-        return false;
-    };
-    let Ok(top_arr) = <&mut [f32; FLOATS]>::try_from(top_slice) else {
-        return false;
-    };
-    let Ok(bot_arr) = <&mut [f32; FLOATS]>::try_from(bot_slice) else {
-        return false;
-    };
-    let count = batch.vrs_quads.min(VRS_QUADS);
-    let slots = count >> 2;
-    let pairs = slots * 2;
-    let mut top_depth: &mut [[f32; 4]] = &mut [];
-    let mut bot_depth: &mut [[f32; 4]] = &mut [];
-    let mut has_depth = false;
-    if let Some(buf) = depth {
-        let d_top = base;
-        let d_bot = base + width;
-        let d_end = d_bot + PIXELS;
-        if d_end > buf.len() {
-            return false;
+impl<'a> Raster<'a> {
+    /// Batched single-attachment `Rgba32F`/`Rgba16F` flush: writes each live quad straight
+    /// into the color plane, adding the destination for additive blends. Opaque and
+    /// additive blends are separate monomorphizations so the store stays branch-free.
+    #[inline(never)]
+    pub(super) fn flush_f32_target_quads<const ADDITIVE: bool>(&mut self, write_mask: u32) {
+        if write_mask != 0 {
+            self.target.samples_passed = true;
         }
-        let (d_top_region, d_bot_region) = buf.split_at_mut(d_bot);
-        let Some(d_top_slice) = d_top_region.get_mut(d_top..d_top + PIXELS) else {
-            return false;
-        };
-        let Some(d_bot_slice) = d_bot_region.get_mut(..PIXELS) else {
-            return false;
-        };
-        let Ok(d_top_arr) = <&mut [f32; PIXELS]>::try_from(d_top_slice) else {
-            return false;
-        };
-        let Ok(d_bot_arr) = <&mut [f32; PIXELS]>::try_from(d_bot_slice) else {
-            return false;
-        };
-        let Some(td) = d_top_arr.as_chunks_mut::<4>().0.get_mut(..pairs) else {
-            return false;
-        };
-        let Some(bd) = d_bot_arr.as_chunks_mut::<4>().0.get_mut(..pairs) else {
-            return false;
-        };
-        top_depth = td;
-        bot_depth = bd;
-        has_depth = true;
+        let ctx = self.ctx;
+        let force = ctx.force_opaque_alpha;
+        let write_depth = self.flush_write_depth;
+        let batch = &*self.batch;
+        let RenderTarget {
+            width: target_w,
+            height: target_h,
+            colors,
+            depth,
+            ..
+        } = &mut *self.target;
+        let width = *target_w as usize;
+        let height = *target_h as usize;
+        let cap = width * height;
+        match colors.get_mut(0) {
+            Some(Some(ColorPlane::Rgba32F(rc))) => {
+                let Some(floats) = Rc::get_mut(rc).map(Vec::as_mut_slice) else {
+                    debug_assert!(false, "rasterizer float plane must be uniquely owned");
+                    return;
+                };
+                #[cfg(test)]
+                {
+                    self.f32_fast_flushes += 1;
+                }
+                debug_assert_eq!(floats.len(), height * width * 4, "float plane mismatch");
+                if floats.len() < height * width * 4 {
+                    return;
+                }
+                let mut depth_px: Option<&mut [f32]> = if write_depth {
+                    let d = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
+                    debug_assert!(d.is_some(), "depth plane must match target size");
+                    d
+                } else {
+                    None
+                };
+                for q in 0..batch.quads {
+                    let ql = q & QUAD_MASK;
+                    let qm = (write_mask >> (ql * 4)) & 0xF;
+                    if qm == 0 {
+                        continue;
+                    }
+                    let color = Lane4::transpose4([
+                        batch.outs[0][0].0[ql],
+                        batch.outs[0][1].0[ql],
+                        batch.outs[0][2].0[ql],
+                        batch.outs[0][3].0[ql],
+                    ]);
+                    let zs = if write_depth {
+                        sanitize_depth_lane(batch.depth[ql]).to_f32s()
+                    } else {
+                        [0.0; 4]
+                    };
+                    write_f32_quad::<ADDITIVE>(
+                        floats,
+                        depth_px.as_deref_mut(),
+                        width,
+                        height,
+                        batch.qx[ql],
+                        batch.qy[ql],
+                        qm,
+                        color,
+                        zs,
+                        force,
+                    );
+                }
+            }
+            Some(Some(ColorPlane::Rgba16F(rc))) => {
+                let halves = Rc::make_mut(rc).as_mut_slice();
+                debug_assert_eq!(halves.len(), cap * 4, "f16 plane mismatch");
+                if halves.len() < cap * 4 {
+                    return;
+                }
+                if write_depth {
+                    let buf = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
+                    if let Some(buf) = buf {
+                        flush_mrt_depth_loop(batch, write_mask, write_mask, buf, width, height);
+                    }
+                }
+                for q in 0..batch.quads {
+                    let ql = q & QUAD_MASK;
+                    let qm = (write_mask >> (ql * 4)) & 0xF;
+                    if qm == 0 {
+                        continue;
+                    }
+                    let [c0, c1, c2, c3] = Lane4::transpose4([
+                        batch.outs[0][0].0[ql],
+                        batch.outs[0][1].0[ql],
+                        batch.outs[0][2].0[ql],
+                        batch.outs[0][3].0[ql],
+                    ]);
+                    write_f16_quad::<ADDITIVE, false>(
+                        halves,
+                        width,
+                        height,
+                        batch.qx[ql],
+                        batch.qy[ql],
+                        qm,
+                        [c0, c1, c2, c3],
+                        force,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
-    let Some(top_pairs) = top_arr.as_chunks_mut::<8>().0.get_mut(..slots * 4) else {
-        return false;
-    };
-    let Some(bot_pairs) = bot_arr.as_chunks_mut::<8>().0.get_mut(..slots * 4) else {
-        return false;
-    };
-    let force_mask = Lane4::from_bits([0u32.wrapping_sub(u32::from(force)); 4]);
-    let one_lane = Lane4::splat_f32(1.0);
-    for (slot, (top_slot, bot_slot)) in top_pairs
-        .chunks_exact_mut(4)
-        .zip(bot_pairs.chunks_exact_mut(4))
-        .enumerate()
-    {
-        let [t0, t1, t2, t3] = top_slot else { continue };
-        let [b0, b1, b2, b3] = bot_slot else { continue };
-        let slot = slot & QUAD_MASK;
-        let alpha = Lane4::select(force_mask, one_lane, batch.outs[0][3].0[slot]);
-        let [c0, c1, c2, c3] = Lane4::transpose4([
-            batch.outs[0][0].0[slot],
-            batch.outs[0][1].0[slot],
-            batch.outs[0][2].0[slot],
-            alpha,
-        ]);
-        write_vrs_f32_row_quad::<ADDITIVE>(t0, b0, c0, alpha_mask, alpha_one);
-        write_vrs_f32_row_quad::<ADDITIVE>(t1, b1, c1, alpha_mask, alpha_one);
-        write_vrs_f32_row_quad::<ADDITIVE>(t2, b2, c2, alpha_mask, alpha_one);
-        write_vrs_f32_row_quad::<ADDITIVE>(t3, b3, c3, alpha_mask, alpha_one);
-    }
-    if has_depth {
-        flush_vrs_f32_row_depth(batch, top_depth, bot_depth);
-    }
-    true
-}
 
-/// Sanitizes and writes a contiguous full-row VRS depth batch as vector row pairs.
-#[inline(never)]
-fn flush_vrs_f32_row_depth(batch: &Batch, top_depth: &mut [[f32; 4]], bot_depth: &mut [[f32; 4]]) {
-    for (pair, (top4, bot4)) in top_depth.iter_mut().zip(bot_depth.iter_mut()).enumerate() {
-        let q = (pair * 2) & (VRS_QUADS - 1);
-        let z0 = sanitize_depth_lane(batch.vrs_depth[q]).to_f32s();
-        let z1 = sanitize_depth_lane(batch.vrs_depth[(q + 1) & (VRS_QUADS - 1)]).to_f32s();
-        *top4 = [z0[0], z0[1], z1[0], z1[1]];
-        *bot4 = [z0[2], z0[3], z1[2], z1[3]];
-    }
-}
-
-/// Writes one quad's two colour row pairs from its shared `Lane4` colour.
-#[inline(always)]
-fn write_vrs_f32_row_quad<const ADDITIVE: bool>(
-    top: &mut [f32; 8],
-    bot: &mut [f32; 8],
-    color: Lane4,
-    mask: Lane4,
-    one: Lane4,
-) {
-    if ADDITIVE {
-        add_f32_pair8(top, color, mask, one);
-        add_f32_pair8(bot, color, mask, one);
-    } else {
-        store_f32_pair8(top, color);
-        store_f32_pair8(bot, color);
+    /// `Rgba32F`/`Rgba16F` VRS flush: broadcasts each quad centre to its covered pixels and
+    /// writes full-resolution depth, adding the destination for additive blends.
+    #[inline(never)]
+    pub(super) fn flush_vrs_f32<const ADDITIVE: bool>(&mut self) {
+        let ctx = self.ctx;
+        let force = ctx.force_opaque_alpha;
+        let write_depth = self.flush_write_depth;
+        let batch = &*self.batch;
+        let n = batch.vrs_quads.min(VRS_QUADS);
+        let RenderTarget {
+            width: target_w,
+            height: target_h,
+            colors,
+            depth,
+            ..
+        } = &mut *self.target;
+        let width = *target_w as usize;
+        let height = *target_h as usize;
+        let mut depth_slice: Option<&mut [f32]> = if write_depth {
+            crate::target::depth_plane_mut(depth)
+        } else {
+            None
+        };
+        match colors.get_mut(0) {
+            Some(Some(ColorPlane::Rgba32F(rc))) => {
+                let Some(floats) = Rc::get_mut(rc).map(Vec::as_mut_slice) else {
+                    debug_assert!(false, "rasterizer float plane must be uniquely owned");
+                    return;
+                };
+                #[cfg(test)]
+                {
+                    self.f32_fast_flushes += 1;
+                }
+                if n == 0 {
+                    return;
+                }
+                if let Some(buf) = reborrow_depth(&mut depth_slice) {
+                    flush_vrs_f32_generic_depth(batch, buf, width, height);
+                }
+                let alpha_mask = if ADDITIVE && force {
+                    Lane4::from_bits([0, 0, 0, u32::MAX])
+                } else {
+                    Lane4::zero()
+                };
+                let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
+                for q in 0..n {
+                    let m = vrs_mask_ok(batch.vrs_mask[q]);
+                    if m == 0 {
+                        continue;
+                    }
+                    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+                    let slot = (q >> 2) & QUAD_MASK;
+                    let lane = q & 3;
+                    let a = if force {
+                        1.0
+                    } else {
+                        lane_of(batch.outs[0][3].0[slot], lane)
+                    };
+                    let color = Lane4::from_f32s(
+                        lane_of(batch.outs[0][0].0[slot], lane),
+                        lane_of(batch.outs[0][1].0[slot], lane),
+                        lane_of(batch.outs[0][2].0[slot], lane),
+                        a,
+                    );
+                    let in_bounds = px0 >= 0
+                        && py0 >= 0
+                        && (px0 as usize) + 1 < width
+                        && (py0 as usize) + 1 < height;
+                    if m == 0xF && in_bounds {
+                        let base = py0 as usize * width + px0 as usize;
+                        write_vrs_f32_quad_rows::<ADDITIVE>(
+                            floats, base, width, color, alpha_mask, alpha_one,
+                        );
+                        continue;
+                    }
+                    write_f32_quad::<ADDITIVE>(
+                        floats, None, width, height, px0, py0, m, [color; 4], [0.0; 4], force,
+                    );
+                }
+            }
+            Some(Some(ColorPlane::Rgba16F(rc))) => {
+                let halves = Rc::make_mut(rc).as_mut_slice();
+                if n == 0 {
+                    return;
+                }
+                if let Some(buf) = reborrow_depth(&mut depth_slice) {
+                    flush_vrs_f32_generic_depth(batch, buf, width, height);
+                }
+                for q in 0..n {
+                    let m = vrs_mask_ok(batch.vrs_mask[q]);
+                    if m == 0 {
+                        continue;
+                    }
+                    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+                    let slot = (q >> 2) & QUAD_MASK;
+                    let lane = q & 3;
+                    let color = Lane4::from_f32s(
+                        lane_of(batch.outs[0][0].0[slot], lane),
+                        lane_of(batch.outs[0][1].0[slot], lane),
+                        lane_of(batch.outs[0][2].0[slot], lane),
+                        lane_of(batch.outs[0][3].0[slot], lane),
+                    );
+                    write_f16_quad::<ADDITIVE, true>(
+                        halves, width, height, px0, py0, m, [color; 4], force,
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 }
 
