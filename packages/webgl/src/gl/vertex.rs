@@ -219,6 +219,15 @@ pub(super) fn write_clip_outcodes_fallback(
     }
 }
 
+/// Reserves space for `batch_len` clip vertices and returns the stride and their slice.
+fn begin_clip_vertices(out: &mut ClipVerts, batch_len: usize) -> Option<(usize, &mut [f32])> {
+    let stride = out.stride();
+    let out_vec = out.flat_mut();
+    let start = out_vec.len();
+    out_vec.resize(start + batch_len * stride, 0.0);
+    Some((stride, out_vec.get_mut(start..)?))
+}
+
 /// Appends `batch_len` clip vertices with a runtime stride, transposing each quad.
 #[inline(never)]
 pub(super) fn append_clip_vertices_stride(
@@ -227,12 +236,8 @@ pub(super) fn append_clip_vertices_stride(
     out: &mut ClipVerts,
     outcodes: Option<&mut [u8]>,
 ) {
-    let stride = out.stride();
     let written = batch_len.min(16);
-    let out_vec = out.flat_mut();
-    let start = out_vec.len();
-    out_vec.resize(start + batch_len * stride, 0.0);
-    let Some(vertices) = out_vec.get_mut(start..) else {
+    let Some((stride, vertices)) = begin_clip_vertices(out, batch_len) else {
         return;
     };
     let Some(slots) = outputs.get(..stride) else {
@@ -324,15 +329,7 @@ pub(super) fn append_clip_vertices_stride(
     for lane in 0..written - full_quads * 4 {
         let Some(row) = rows.next() else { return };
         for (cell, slot) in row.iter_mut().zip(slots.iter()) {
-            if let Some(&lane4) = slot.0.get(full_quads) {
-                let values = lane4.to_f32s();
-                *cell = match lane {
-                    0 => values[0],
-                    1 => values[1],
-                    2 => values[2],
-                    _ => values[3],
-                };
-            }
+            *cell = lane_value(Some(slot), full_quads, lane, 0.0);
         }
         if let Some(code) = code_tail.get_mut(lane) {
             let Some(&[x, y, z, w]) = row.get(..4) else {
@@ -355,12 +352,8 @@ pub(super) fn append_clip_vertices_runtime(
     out: &mut ClipVerts,
     mut outcodes: Option<&mut [u8]>,
 ) {
-    let stride = out.stride();
     let written = batch_len.min(16);
-    let out_vec = out.flat_mut();
-    let start = out_vec.len();
-    out_vec.resize(start + batch_len * stride, 0.0);
-    let Some(vertices) = out_vec.get_mut(start..) else {
+    let Some((stride, vertices)) = begin_clip_vertices(out, batch_len) else {
         return;
     };
     let vary_limit = count.min(stride.saturating_sub(CLIP_HEADER_FLOATS));
@@ -376,17 +369,8 @@ pub(super) fn append_clip_vertices_runtime(
         };
         let quad = row_index >> 2;
         let lane = row_index & 3;
-        if let Some(cell) = row.get_mut(0) {
-            *cell = lane_value(clip_x, quad, lane, 0.0);
-        }
-        if let Some(cell) = row.get_mut(1) {
-            *cell = lane_value(clip_y, quad, lane, 0.0);
-        }
-        if let Some(cell) = row.get_mut(2) {
-            *cell = lane_value(clip_z, quad, lane, 0.0);
-        }
-        if let Some(cell) = row.get_mut(3) {
-            *cell = lane_value(clip_w, quad, lane, 0.0);
+        for (cell, slot) in row.iter_mut().take(4).zip([clip_x, clip_y, clip_z, clip_w]) {
+            *cell = lane_value(slot, quad, lane, 0.0);
         }
         if let Some(cell) = row.get_mut(4) {
             *cell = lane_value(point_slot, quad, lane, 1.0);
@@ -1169,6 +1153,33 @@ pub(super) fn shade_packed_instances(
     let mut batches = 0u32;
     let mut finalized = 0usize;
     let mut pattern = LanePattern::new(vertices.len(), group);
+    macro_rules! emit_batch {
+        ($runs:expr, $len:expr) => {{
+            let len = $len;
+            shade_batch(
+                vm,
+                per_vertex,
+                per_instance,
+                data_slices,
+                shader,
+                uniforms,
+                samplers,
+                &lane_indices,
+                &lane_instances,
+                $runs,
+                len,
+                inputs,
+                outputs,
+                varying_slots,
+                out,
+                take_outcode_slice(&mut outcodes, len),
+            );
+            if matches!(cull, TriangleCull::Test { .. }) {
+                cull_triangle_batch(out, cull, &mut finalized);
+            }
+            batches = batches.wrapping_add(1);
+        }};
+    }
     for k in 0..group {
         let instance_id = first_instance.wrapping_add(k);
         let mut offset = 0;
@@ -1193,29 +1204,7 @@ pub(super) fn shade_packed_instances(
             filled = end;
             offset += take;
             if filled == 16 {
-                let runs = pattern.classify(&lane_indices);
-                shade_batch(
-                    vm,
-                    per_vertex,
-                    per_instance,
-                    data_slices,
-                    shader,
-                    uniforms,
-                    samplers,
-                    &lane_indices,
-                    &lane_instances,
-                    runs,
-                    16,
-                    inputs,
-                    outputs,
-                    varying_slots,
-                    out,
-                    take_outcode_slice(&mut outcodes, 16),
-                );
-                if matches!(cull, TriangleCull::Test { .. }) {
-                    cull_triangle_batch(out, cull, &mut finalized);
-                }
-                batches = batches.wrapping_add(1);
+                emit_batch!(pattern.classify(&lane_indices), 16);
                 filled = 0;
             }
         }
@@ -1230,29 +1219,8 @@ pub(super) fn shade_packed_instances(
         if let Some(tail) = lane_instances.get_mut(filled..) {
             tail.fill(last_instance);
         }
-        shade_batch(
-            vm,
-            per_vertex,
-            per_instance,
-            data_slices,
-            shader,
-            uniforms,
-            samplers,
-            &lane_indices,
-            &lane_instances,
-            // The padded tail is not part of the periodic stream, so classify it directly.
-            LaneRuns::classify(&lane_indices),
-            filled,
-            inputs,
-            outputs,
-            varying_slots,
-            out,
-            take_outcode_slice(&mut outcodes, filled),
-        );
-        if matches!(cull, TriangleCull::Test { .. }) {
-            cull_triangle_batch(out, cull, &mut finalized);
-        }
-        batches = batches.wrapping_add(1);
+        // The padded tail is not part of the periodic stream, so classify it directly.
+        emit_batch!(LaneRuns::classify(&lane_indices), filled);
     }
     if matches!(cull, TriangleCull::Test { .. }) {
         out.flat_mut().truncate(finalized);

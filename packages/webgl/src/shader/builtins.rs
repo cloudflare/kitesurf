@@ -10,6 +10,27 @@
 use super::codegen::{int_bin_bits, int_un_bits, Arith, Builder, Cmp, Kind, Origin, Ty, Val};
 use super::ir::{BitCast, BitOp, BitUnOp, IntBinOp, IntUnOp, Op};
 
+/// Emits one texture `Op` from a coordinate argument list: each argument is coerced to its
+/// declared type, the result is a fresh register of the declared type, and `sampler` binds the
+/// lookup. `contiguous $c` marks the coordinate argument that must occupy consecutive registers.
+macro_rules! sample_op {
+    (
+        $(#[$meta:meta])*
+        $name:ident($($arg:ident: $ty:expr),* $(,)?)
+        $(contiguous $contig:ident)?
+        -> $ret:expr, $op:ident { $($field:ident: $value:expr),* $(,)? }
+    ) => {
+        $(#[$meta])*
+        pub fn $name(&mut self, sampler: u8, $($arg: &Val),*) -> Result<Val, String> {
+            $(let $arg = self.coerce($arg, &$ty)?;)*
+            $(let $contig = self.contiguous(&$contig);)?
+            let dst = self.alloc(&$ret);
+            self.emit(Op::$op { dst: dst.lane(0), sampler $(, $field: $value)* });
+            Ok(dst)
+        }
+    };
+}
+
 /// The sampler kind a texture builtin was called with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplerKind {
@@ -173,6 +194,19 @@ fn emit_bin_src(
         };
         emit_bin(b, op, dst + l as u16, a, c);
     }
+}
+
+/// `emit_bin_src` with each operand written as a `(value, base, lanes)` triple.
+#[inline(never)]
+fn emit_bin2(
+    b: &mut Builder,
+    op: LowBin,
+    dst: u16,
+    a: (Option<&Val>, u16, u8),
+    c: (Option<&Val>, u16, u8),
+    n: u8,
+) {
+    emit_bin_src(b, op, dst, a.0, a.1, a.2, c.0, c.1, c.2, n);
 }
 
 #[inline(never)]
@@ -378,18 +412,6 @@ fn inverse4_finish(b: &mut Builder, sm: u16, det: u16) -> Result<Val, String> {
     }
     out.origin = Origin::Fixed;
     Ok(out)
-}
-
-#[cold]
-#[inline(never)]
-fn err_inverse_result(ty: &Ty) -> Result<Val, String> {
-    Err(err_inverse_ty(ty))
-}
-
-#[cold]
-#[inline(never)]
-fn err_determinant_result(ty: &Ty) -> Result<Val, String> {
-    Err(err_determinant_ty(ty))
 }
 
 #[cold]
@@ -1080,10 +1102,10 @@ impl Builder {
         signed: bool,
     ) -> Result<Val, String> {
         if val.ty.kind() != Kind::Int {
-            return Err(err_bitfield_extract_int(&val.ty));
+            return Err(err_bit_un_int("bitfieldExtract", &val.ty));
         }
         if !offset.ty.is_scalar() || !bits.ty.is_scalar() {
-            return Err(err_bitfield_extract_scalars());
+            return Err(err_field_scalars("bitfieldExtract"));
         }
         let ty = Ty::Vec(Kind::Int, val.ty.lanes() as u8);
         let dst = self.alloc(&ty);
@@ -1114,7 +1136,7 @@ impl Builder {
             return Err(err_bitfield_insert_mismatch(&base.ty, &insert.ty));
         }
         if !offset.ty.is_scalar() || !bits.ty.is_scalar() {
-            return Err(err_bitfield_insert_scalars());
+            return Err(err_field_scalars("bitfieldInsert"));
         }
         let ty = Ty::Vec(Kind::Int, base.ty.lanes() as u8);
         let dst = self.alloc(&ty);
@@ -1718,36 +1740,30 @@ impl Builder {
         }
     }
 
-    fn projective_uv(&mut self, v: &Val) -> Result<Val, String> {
+    /// Divides the `sel` components of a projective coordinate by its last one, `z` for a
+    /// vec3 and `w` for a vec4; `kind` names the lookup in the error message.
+    fn projective(&mut self, v: &Val, sel: &str, kind: &str) -> Result<Val, String> {
         let n = v.ty.lanes();
         if !(3..=4).contains(&n) {
-            return Err(err_projective_coords("texture", &v.ty));
+            return Err(err_projective_coords(kind, &v.ty));
         }
-        let xy = self.swizzle(v, "xy")?;
+        let num = self.swizzle(v, sel)?;
         let q = self.swizzle(v, if n == 4 { "w" } else { "z" })?;
-        self.arith(Arith::Div, &xy, &q)
+        self.arith(Arith::Div, &num, &q)
+    }
+
+    fn projective_uv(&mut self, v: &Val) -> Result<Val, String> {
+        self.projective(v, "xy", "texture")
     }
 
     /// `(x, y, z) / w` for a projectively sampled 3D coordinate.
     fn projective_uv3(&mut self, v: &Val) -> Result<Val, String> {
-        let n = v.ty.lanes();
-        if !(3..=4).contains(&n) {
-            return Err(err_projective_coords("texture", &v.ty));
-        }
-        let xyz = self.swizzle(v, "xyz")?;
-        let q = self.swizzle(v, if n == 4 { "w" } else { "z" })?;
-        self.arith(Arith::Div, &xyz, &q)
+        self.projective(v, "xyz", "texture")
     }
 
     /// `(x, y, z) / w` for a shadow comparison, which keeps the reference depth.
     fn projective_p3(&mut self, v: &Val) -> Result<Val, String> {
-        let n = v.ty.lanes();
-        if !(3..=4).contains(&n) {
-            return Err(err_projective_coords("shadow", &v.ty));
-        }
-        let xyz = self.swizzle(v, "xyz")?;
-        let q = self.swizzle(v, if n == 4 { "w" } else { "z" })?;
-        self.arith(Arith::Div, &xyz, &q)
+        self.projective(v, "xyz", "shadow")
     }
 
     /// The mip level whose texel dimensions scale a `*Offset` lookup, rounded from `lod`.
@@ -1766,33 +1782,28 @@ impl Builder {
         Ok(self.convert(&level, Kind::Int))
     }
 
-    fn positive_dims2(&mut self, w: u16, h: u16) -> Result<Val, String> {
+    /// `max(dims, 1)` of the texture dimensions held in `dims`.
+    fn positive_dims(&mut self, dims: &[u16]) -> Result<Val, String> {
         let one = self.constant(Kind::Float, 1.0);
-        let w = self.zip(&self.scalar_at(w), &one, |dst, a, b| Op::Max { dst, a, b })?;
-        let h = self.zip(&self.scalar_at(h), &one, |dst, a, b| Op::Max { dst, a, b })?;
-        self.join(&Ty::vec(2), &[w, h])
-    }
-
-    fn positive_dims3(&mut self, w: u16, h: u16, d: u16) -> Result<Val, String> {
-        let one = self.constant(Kind::Float, 1.0);
-        let w = self.zip(&self.scalar_at(w), &one, |dst, a, b| Op::Max { dst, a, b })?;
-        let h = self.zip(&self.scalar_at(h), &one, |dst, a, b| Op::Max { dst, a, b })?;
-        let d = self.zip(&self.scalar_at(d), &one, |dst, a, b| Op::Max { dst, a, b })?;
-        self.join(&Ty::vec(3), &[w, h, d])
+        let mut parts = Vec::with_capacity(dims.len());
+        for &d in dims {
+            parts.push(self.zip(&self.scalar_at(d), &one, |dst, a, b| Op::Max { dst, a, b })?);
+        }
+        self.join(&Ty::vec(dims.len() as u8), &parts)
     }
 
     fn offset_dims2(&mut self, sampler: u8, lod: Option<&Val>) -> Result<Val, String> {
         let level = self.offset_mip_level(lod)?;
         let size = self.texture_size_2d(sampler, &level)?;
         let dims = self.convert(&size, Kind::Float);
-        self.positive_dims2(dims.lane(0), dims.lane(1))
+        self.positive_dims(&[dims.lane(0), dims.lane(1)])
     }
 
     fn offset_dims3(&mut self, sampler: u8, lod: Option<&Val>) -> Result<Val, String> {
         let level = self.offset_mip_level(lod)?;
         let size = self.texture_size_3d(sampler, &level)?;
         let dims = self.convert(&size, Kind::Float);
-        self.positive_dims3(dims.lane(0), dims.lane(1), dims.lane(2))
+        self.positive_dims(&[dims.lane(0), dims.lane(1), dims.lane(2)])
     }
 
     /// `uv + vec2(offset) / dims`: shifts a normalized coordinate by whole texels at the
@@ -1870,78 +1881,34 @@ impl Builder {
         self.join(&Ty::Vec(Kind::Int, 3), &parts)
     }
 
-    /// Samples `sampler` at `uv`, writing RGBA into a fresh vec4.
-    pub fn sample_2d(&mut self, sampler: u8, uv: &Val) -> Result<Val, String> {
-        let uv = self.coerce(uv, &Ty::vec(2))?;
-        let (u, v) = (uv.lane(0), uv.lane(1));
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2D {
-            dst: dst.lane(0),
-            sampler,
-            u,
-            v,
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples `sampler` at `uv`, writing RGBA into a fresh vec4.
+        sample_2d(uv: Ty::vec(2)) -> Ty::vec(4), Sample2D { u: uv.lane(0), v: uv.lane(1) }
+    );
 
-    /// Samples `sampler` at `uv` with explicit mip level `lod`.
-    pub fn sample_2d_lod(&mut self, sampler: u8, uv: &Val, lod: &Val) -> Result<Val, String> {
-        let uv = self.coerce(uv, &Ty::vec(2))?;
-        let lod = self.coerce(lod, &Ty::FLOAT)?;
-        let (u, v) = (uv.lane(0), uv.lane(1));
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2DLod {
-            dst: dst.lane(0),
-            sampler,
-            u,
-            v,
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples `sampler` at `uv` with explicit mip level `lod`.
+        sample_2d_lod(uv: Ty::vec(2), lod: Ty::FLOAT) -> Ty::vec(4),
+        Sample2DLod { u: uv.lane(0), v: uv.lane(1), lod: lod.lane(0) }
+    );
 
-    /// Samples the cube map `sampler` along `dir`.
-    pub fn sample_cube(&mut self, sampler: u8, dir: &Val) -> Result<Val, String> {
-        let dir = self.coerce(dir, &Ty::vec(3))?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::SampleCube {
-            dst: dst.lane(0),
-            sampler,
-            x: dir.lane(0),
-            y: dir.lane(1),
-            z: dir.lane(2),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples the cube map `sampler` along `dir`.
+        sample_cube(dir: Ty::vec(3)) -> Ty::vec(4),
+        SampleCube { x: dir.lane(0), y: dir.lane(1), z: dir.lane(2) }
+    );
 
-    /// Samples the cube map `sampler` along `dir` at explicit mip level `lod`.
-    pub fn sample_cube_lod(&mut self, sampler: u8, dir: &Val, lod: &Val) -> Result<Val, String> {
-        let dir = self.coerce(dir, &Ty::vec(3))?;
-        let dir = self.contiguous(&dir);
-        let lod = self.coerce(lod, &Ty::FLOAT)?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::SampleCubeLod {
-            dst: dst.lane(0),
-            sampler,
-            dir: dir.lane(0),
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples the cube map `sampler` along `dir` at explicit mip level `lod`.
+        sample_cube_lod(dir: Ty::vec(3), lod: Ty::FLOAT) contiguous dir -> Ty::vec(4),
+        SampleCubeLod { dir: dir.lane(0), lod: lod.lane(0) }
+    );
 
-    /// Compares `p = (u, v, ref_z)` against the 2D shadow map at `sampler`.
-    pub fn sample_2d_shadow(&mut self, sampler: u8, p: &Val) -> Result<Val, String> {
-        let p = self.coerce(p, &Ty::vec(3))?;
-        let dst = self.alloc(&Ty::FLOAT);
-        self.emit(Op::Sample2DShadow {
-            dst: dst.lane(0),
-            sampler,
-            u: p.lane(0),
-            v: p.lane(1),
-            ref_z: p.lane(2),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Compares `p = (u, v, ref_z)` against the 2D shadow map at `sampler`.
+        sample_2d_shadow(p: Ty::vec(3)) -> Ty::FLOAT,
+        Sample2DShadow { u: p.lane(0), v: p.lane(1), ref_z: p.lane(2) }
+    );
 
     /// Compares `p = (dx, dy, dz, ref_z)` against the cube shadow map at `sampler`.
     pub fn sample_cube_shadow(&mut self, sampler: u8, p: &Val) -> Result<Val, String> {
@@ -1973,68 +1940,29 @@ impl Builder {
         Ok(dst)
     }
 
-    /// Samples layer `layer` of the 2D array `sampler` at `(u, v)`.
-    pub fn sample_2d_array(&mut self, sampler: u8, uvl: &Val) -> Result<Val, String> {
-        let uvl = self.coerce(uvl, &Ty::vec(3))?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2DArray {
-            dst: dst.lane(0),
-            sampler,
-            u: uvl.lane(0),
-            v: uvl.lane(1),
-            layer: uvl.lane(2),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples layer `layer` of the 2D array `sampler` at `(u, v)`.
+        sample_2d_array(uvl: Ty::vec(3)) -> Ty::vec(4),
+        Sample2DArray { u: uvl.lane(0), v: uvl.lane(1), layer: uvl.lane(2) }
+    );
 
-    /// Samples layer `layer` of the 2D array `sampler` at `(u, v)` and mip `lod`.
-    pub fn sample_2d_array_lod(
-        &mut self,
-        sampler: u8,
-        uvl: &Val,
-        lod: &Val,
-    ) -> Result<Val, String> {
-        let uvl = self.coerce(uvl, &Ty::vec(3))?;
-        let uvl = self.contiguous(&uvl);
-        let lod = self.coerce(lod, &Ty::FLOAT)?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2DArrayLod {
-            dst: dst.lane(0),
-            sampler,
-            uvl: uvl.lane(0),
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples layer `layer` of the 2D array `sampler` at `(u, v)` and mip `lod`.
+        sample_2d_array_lod(uvl: Ty::vec(3), lod: Ty::FLOAT) contiguous uvl -> Ty::vec(4),
+        Sample2DArrayLod { uvl: uvl.lane(0), lod: lod.lane(0) }
+    );
 
-    /// Samples the volume `sampler` at `(u, v, w)`.
-    pub fn sample_3d(&mut self, sampler: u8, uvw: &Val) -> Result<Val, String> {
-        let uvw = self.coerce(uvw, &Ty::vec(3))?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample3D {
-            dst: dst.lane(0),
-            sampler,
-            u: uvw.lane(0),
-            v: uvw.lane(1),
-            w: uvw.lane(2),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples the volume `sampler` at `(u, v, w)`.
+        sample_3d(uvw: Ty::vec(3)) -> Ty::vec(4),
+        Sample3D { u: uvw.lane(0), v: uvw.lane(1), w: uvw.lane(2) }
+    );
 
-    /// Samples the volume `sampler` at `(u, v, w)` and mip `lod`.
-    pub fn sample_3d_lod(&mut self, sampler: u8, uvw: &Val, lod: &Val) -> Result<Val, String> {
-        let uvw = self.coerce(uvw, &Ty::vec(3))?;
-        let uvw = self.contiguous(&uvw);
-        let lod = self.coerce(lod, &Ty::FLOAT)?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample3DLod {
-            dst: dst.lane(0),
-            sampler,
-            uvw: uvw.lane(0),
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Samples the volume `sampler` at `(u, v, w)` and mip `lod`.
+        sample_3d_lod(uvw: Ty::vec(3), lod: Ty::FLOAT) contiguous uvw -> Ty::vec(4),
+        Sample3DLod { uvw: uvw.lane(0), lod: lod.lane(0) }
+    );
 
     /// Clamps a texture LOD bias to the `MAX_TEXTURE_LOD_BIAS` limit (`16.0`).
     fn clamp_lod_bias(&mut self, bias: &Val) -> Result<Val, String> {
@@ -2241,81 +2169,33 @@ impl Builder {
         self.sample_3d_lod(sampler, &uvw, &lod)
     }
 
-    /// Unfiltered integer texel fetch at `xy` and mip `lod`.
-    pub fn texel_fetch_2d(&mut self, sampler: u8, xy: &Val, lod: &Val) -> Result<Val, String> {
-        let xy = self.coerce(xy, &Ty::Vec(Kind::Int, 2))?;
-        let lod = self.coerce(lod, &Ty::INT)?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::TexelFetch2D {
-            dst: dst.lane(0),
-            sampler,
-            x: xy.lane(0),
-            y: xy.lane(1),
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Unfiltered integer texel fetch at `xy` and mip `lod`.
+        texel_fetch_2d(xy: Ty::Vec(Kind::Int, 2), lod: Ty::INT) -> Ty::vec(4),
+        TexelFetch2D { x: xy.lane(0), y: xy.lane(1), lod: lod.lane(0) }
+    );
 
-    /// `(width, height)` of `sampler` at mip `lod` as an `ivec2`.
-    pub fn texture_size_2d(&mut self, sampler: u8, lod: &Val) -> Result<Val, String> {
-        let lod = self.coerce(lod, &Ty::INT)?;
-        let ty = Ty::Vec(Kind::Int, 2);
-        let dst = self.alloc(&ty);
-        self.emit(Op::TextureSize2D {
-            dst: dst.lane(0),
-            sampler,
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// `(width, height)` of `sampler` at mip `lod` as an `ivec2`.
+        texture_size_2d(lod: Ty::INT) -> Ty::Vec(Kind::Int, 2), TextureSize2D { lod: lod.lane(0) }
+    );
 
-    /// `(width, height, depth)` of `sampler` at mip `lod` as an `ivec3`.
-    pub fn texture_size_3d(&mut self, sampler: u8, lod: &Val) -> Result<Val, String> {
-        let lod = self.coerce(lod, &Ty::INT)?;
-        let ty = Ty::Vec(Kind::Int, 3);
-        let dst = self.alloc(&ty);
-        self.emit(Op::TextureSize3D {
-            dst: dst.lane(0),
-            sampler,
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// `(width, height, depth)` of `sampler` at mip `lod` as an `ivec3`.
+        texture_size_3d(lod: Ty::INT) -> Ty::Vec(Kind::Int, 3), TextureSize3D { lod: lod.lane(0) }
+    );
 
-    /// Unfiltered texel fetch from layer `layer` of the 2D array `sampler`.
-    pub fn texel_fetch_2d_array(
-        &mut self,
-        sampler: u8,
-        xyl: &Val,
-        lod: &Val,
-    ) -> Result<Val, String> {
-        let xyl = self.coerce(xyl, &Ty::Vec(Kind::Int, 3))?;
-        let xyl = self.contiguous(&xyl);
-        let lod = self.coerce(lod, &Ty::INT)?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::TexelFetch2DArray {
-            dst: dst.lane(0),
-            sampler,
-            xyl: xyl.lane(0),
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Unfiltered texel fetch from layer `layer` of the 2D array `sampler`.
+        texel_fetch_2d_array(xyl: Ty::Vec(Kind::Int, 3), lod: Ty::INT) contiguous xyl
+        -> Ty::vec(4), TexelFetch2DArray { xyl: xyl.lane(0), lod: lod.lane(0) }
+    );
 
-    /// Unfiltered texel fetch from the volume `sampler`.
-    pub fn texel_fetch_3d(&mut self, sampler: u8, xyz: &Val, lod: &Val) -> Result<Val, String> {
-        let xyz = self.coerce(xyz, &Ty::Vec(Kind::Int, 3))?;
-        let xyz = self.contiguous(&xyz);
-        let lod = self.coerce(lod, &Ty::INT)?;
-        let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::TexelFetch3D {
-            dst: dst.lane(0),
-            sampler,
-            xyz: xyz.lane(0),
-            lod: lod.lane(0),
-        });
-        Ok(dst)
-    }
+    sample_op!(
+        /// Unfiltered texel fetch from the volume `sampler`.
+        texel_fetch_3d(xyz: Ty::Vec(Kind::Int, 3), lod: Ty::INT) contiguous xyz -> Ty::vec(4),
+        TexelFetch3D { xyz: xyz.lane(0), lod: lod.lane(0) }
+    );
 
     // -- Helpers ----------------------------------------------------------------------------
 
@@ -2416,49 +2296,38 @@ impl Builder {
         emit_bin(self, LowBin::Mul, d2, d, d);
         let s = alloc_lanes(self, 1);
         emit_bin(self, LowBin::Sub, s, one, d2);
+        let eta_src = (Some(eta), 0, eta_n);
         let eta2 = alloc_lanes(self, eta_n);
-        emit_bin_src(
+        emit_bin2(self, LowBin::Mul, eta2, eta_src, eta_src, eta_n);
+        let e = alloc_lanes(self, eta_n);
+        emit_bin2(
             self,
             LowBin::Mul,
-            eta2,
-            Some(eta),
-            0,
-            eta_n,
-            Some(eta),
-            0,
-            eta_n,
+            e,
+            (None, eta2, eta_n),
+            (None, s, 1),
             eta_n,
         );
-        let e = alloc_lanes(self, eta_n);
-        emit_bin_src(self, LowBin::Mul, e, None, eta2, eta_n, None, s, 1, eta_n);
         let k = alloc_lanes(self, eta_n);
-        emit_bin_src(self, LowBin::Sub, k, None, one, 1, None, e, eta_n, eta_n);
+        emit_bin2(
+            self,
+            LowBin::Sub,
+            k,
+            (None, one, 1),
+            (None, e, eta_n),
+            eta_n,
+        );
         let sk = alloc_lanes(self, eta_n);
         emit_un_lanes(self, LowUn::Sqrt, sk, k, eta_n);
         let ed = alloc_lanes(self, eta_n);
-        emit_bin_src(
-            self,
-            LowBin::Mul,
-            ed,
-            Some(eta),
-            0,
-            eta_n,
-            None,
-            d,
-            1,
-            eta_n,
-        );
+        emit_bin2(self, LowBin::Mul, ed, eta_src, (None, d, 1), eta_n);
         let f = alloc_lanes(self, eta_n);
-        emit_bin_src(
+        emit_bin2(
             self,
             LowBin::Add,
             f,
-            None,
-            ed,
-            eta_n,
-            None,
-            sk,
-            eta_n,
+            (None, ed, eta_n),
+            (None, sk, eta_n),
             eta_n,
         );
         let ei_n = unified_lanes(eta_n, i_n);
@@ -2466,33 +2335,18 @@ impl Builder {
             return err_mismatch_float_lanes(eta_n, i_n);
         }
         let ei = alloc_lanes(self, ei_n);
-        emit_bin_src(
-            self,
-            LowBin::Mul,
-            ei,
-            Some(eta),
-            0,
-            eta_n,
-            Some(i),
-            0,
-            i_n,
-            ei_n,
-        );
+        emit_bin2(self, LowBin::Mul, ei, eta_src, (Some(i), 0, i_n), ei_n);
         let fnv_n = unified_lanes(eta_n, n_n);
         if fnv_n == 0 {
             return err_mismatch_float_lanes(eta_n, n_n);
         }
         let fnv = alloc_lanes(self, fnv_n);
-        emit_bin_src(
+        emit_bin2(
             self,
             LowBin::Mul,
             fnv,
-            None,
-            f,
-            eta_n,
-            Some(n),
-            0,
-            n_n,
+            (None, f, eta_n),
+            (Some(n), 0, n_n),
             fnv_n,
         );
         let r_n = unified_lanes(ei_n, fnv_n);
@@ -2500,9 +2354,23 @@ impl Builder {
             return err_mismatch_float_lanes(ei_n, fnv_n);
         }
         let r = alloc_lanes(self, r_n);
-        emit_bin_src(self, LowBin::Sub, r, None, ei, ei_n, None, fnv, fnv_n, r_n);
+        emit_bin2(
+            self,
+            LowBin::Sub,
+            r,
+            (None, ei, ei_n),
+            (None, fnv, fnv_n),
+            r_n,
+        );
         let tir = alloc_lanes(self, eta_n);
-        emit_bin_src(self, LowBin::Lt, tir, None, k, eta_n, None, zero, 1, eta_n);
+        emit_bin2(
+            self,
+            LowBin::Lt,
+            tir,
+            (None, k, eta_n),
+            (None, zero, 1),
+            eta_n,
+        );
         let out = alloc_lanes(self, r_n);
         emit_select_lanes(self, out, tir, eta_n, zero, 1, r, r_n, r_n);
         if r_n == 1 {
@@ -2597,7 +2465,7 @@ impl Builder {
                 emit_bin(self, LowBin::Add, regs + 46, a2345, t + 5);
                 Ok(fresh_scalar(self, regs + 46))
             }
-            ty => err_determinant_result(ty),
+            ty => Err(err_determinant_ty(ty)),
         }
     }
 
@@ -2666,7 +2534,7 @@ impl Builder {
                 mat3_result(self, out)
             }
             Ty::Mat { cols: 4, rows: 4 } => self.inverse4(m),
-            ty => err_inverse_result(ty),
+            ty => Err(err_inverse_ty(ty)),
         }
     }
 
@@ -3354,14 +3222,8 @@ fn err_bit_un_int(name: &str, ty: &Ty) -> String {
 
 #[cold]
 #[inline(never)]
-fn err_bitfield_extract_int(ty: &Ty) -> String {
-    format!("bitfieldExtract() needs an integer, found {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_bitfield_extract_scalars() -> String {
-    "bitfieldExtract() needs scalar offset and bits arguments".into()
+fn err_field_scalars(name: &str) -> String {
+    format!("{name}() needs scalar offset and bits arguments")
 }
 
 #[cold]
@@ -3374,12 +3236,6 @@ fn err_bitfield_insert_ints(base: &Ty, insert: &Ty) -> String {
 #[inline(never)]
 fn err_bitfield_insert_mismatch(base: &Ty, insert: &Ty) -> String {
     format!("bitfieldInsert() needs matching types, found {base} and {insert}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_bitfield_insert_scalars() -> String {
-    "bitfieldInsert() needs scalar offset and bits arguments".into()
 }
 
 #[cold]
@@ -3452,35 +3308,36 @@ fn builtin_arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     })
 }
 
+/// Texture builtin names whose arity depends on the sampler, plus `modf` and `frexp`.
+static TEXTURE_BUILTIN_NAMES: &[&str] = &[
+    "texture",
+    "textureLod",
+    "textureGrad",
+    "textureProj",
+    "textureProjLod",
+    "textureProjGrad",
+    "textureOffset",
+    "textureLodOffset",
+    "textureGradOffset",
+    "textureProjOffset",
+    "textureProjLodOffset",
+    "textureProjGradOffset",
+    "textureSize",
+    "texelFetch",
+    "texelFetchOffset",
+    "texture2D",
+    "texture2DProj",
+    "texture2DLod",
+    "texture2DProjLod",
+    "textureCube",
+    "textureCubeLod",
+    "modf",
+    "frexp",
+];
+
 /// True for builtin function names a shader may not redeclare.
 pub(crate) fn is_builtin_function(name: &str) -> bool {
-    builtin_arity(name).is_some()
-        || matches!(
-            name,
-            "texture"
-                | "textureLod"
-                | "textureGrad"
-                | "textureProj"
-                | "textureProjLod"
-                | "textureProjGrad"
-                | "textureOffset"
-                | "textureLodOffset"
-                | "textureGradOffset"
-                | "textureProjOffset"
-                | "textureProjLodOffset"
-                | "textureProjGradOffset"
-                | "textureSize"
-                | "texelFetch"
-                | "texelFetchOffset"
-                | "texture2D"
-                | "texture2DProj"
-                | "texture2DLod"
-                | "texture2DProjLod"
-                | "textureCube"
-                | "textureCubeLod"
-                | "modf"
-                | "frexp"
-        )
+    builtin_arity(name).is_some() || TEXTURE_BUILTIN_NAMES.contains(&name)
 }
 
 fn fmt_arity(r: &std::ops::RangeInclusive<usize>) -> String {

@@ -58,8 +58,8 @@ function ensureInit(): void {
     const inst = new OrigInstance(module, imports);
     if (inst.exports && inst.exports.memory instanceof WebAssembly.Memory) {
       coreWasmMemory = inst.exports.memory;
+      (globalThis as Record<string, unknown>).__ksGaleHost = inst.exports;
     }
-    return inst;
   };
   Object.defineProperty(instrumentedInstance, "prototype", { value: OrigInstance.prototype });
   // SAFETY: The wrapper returns a native instance and preserves its prototype.
