@@ -19,7 +19,7 @@ pub(crate) struct Sampler2DPlan<'a> {
     /// True when the POT kernel must mirror `v` for a y-flipped level.
     pub(super) flip_v: bool,
     /// Single-level batch kernel chosen here, so a batch never re-reads the sampler state.
-    pub(super) sample_fn: Sample2D16Fn,
+    pub(super) sample_fn: Option<Sample2D16Fn>,
 }
 
 impl<'a> Sampler2DPlan<'a> {
@@ -46,7 +46,7 @@ impl<'a> Sampler2DPlan<'a> {
             sample_fn: if single && min_mag_equal {
                 hot_sample_fn(state, first, fast)
             } else {
-                sample_fallback_16
+                None
             },
         })
     }
@@ -142,7 +142,11 @@ pub(super) fn sample_2d_16_bound_plan(
     out: &mut [Lane16; 4],
 ) {
     let qm = quad_mask(active, out);
-    if qm != 0 && !(plan.sample_fn)(state, plan, u, v, qm, out) {
+    if qm != 0
+        && !plan
+            .sample_fn
+            .is_some_and(|f| f(state, plan, u, v, qm, out))
+    {
         sample_2d_16_general(state, plan, u, v, active, qm, out);
     }
 }
@@ -222,22 +226,23 @@ fn hot_sample_fn(
     state: &SamplerState,
     level: &MipLevel,
     fast: Option<FastLevel<'_>>,
-) -> Sample2D16Fn {
+) -> Option<Sample2D16Fn> {
     let linear = state.min_filter == FilterMode::Linear;
-    match fast {
+    let kernel = match fast {
         Some(FastLevel::Pot(_)) if linear => sample_pot_linear_16,
         Some(FastLevel::Pot(_)) => sample_pot_nearest_16,
         Some(FastLevel::Npot(_)) if linear => sample_npot_linear_16,
         Some(FastLevel::Npot(_)) => sample_npot_nearest_16,
-        Some(FastLevel::Packed(_)) => sample_fallback_16,
-        None if level.is_srgb() => sample_fallback_16,
+        Some(FastLevel::Packed(_)) => return None,
+        None if level.is_srgb() => return None,
         None => match &level.data {
             TexelData::F32(_) => sample_f32_16,
             TexelData::Depth(_) => sample_depth_16,
             TexelData::F16(_) => sample_f16_16,
-            _ => sample_fallback_16,
+            _ => return None,
         },
-    }
+    };
+    Some(kernel)
 }
 
 /// Defines one single-level batch kernel; the body returns whether it wrote the batch.
@@ -303,10 +308,6 @@ macro_rules! npot_batch_16 {
 
 npot_batch_16!(sample_npot_linear_16, sample_u8_linear_npot_4quads);
 npot_batch_16!(sample_npot_nearest_16, sample_u8_nearest_npot_4quads);
-
-batch_2d_16!(sample_fallback_16, |_state, _plan, _u, _v, _qm, _out| {
-    false
-});
 
 batch_2d_16!(sample_f32_16, |state, plan, u, v, qm, out| {
     plan.levels
@@ -466,7 +467,11 @@ impl<'a> BoundSamplers<'a> {
         };
         if bias == 0.0 {
             let qm = quad_mask(active, out);
-            if qm != 0 && !(plan.sample_fn)(state, plan, u, v, qm, out) {
+            if qm != 0
+                && !plan
+                    .sample_fn
+                    .is_some_and(|f| f(state, plan, u, v, qm, out))
+            {
                 sample_2d_16_general(state, plan, u, v, active, qm, out);
             }
             swizzle_depth_16(out, tex.depth_red_only(state));
