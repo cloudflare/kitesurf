@@ -22,6 +22,7 @@ use crate::values::calc::{
 };
 
 use super::value::{ExtValue, Sep};
+use super::CENTER;
 
 /// Row table macro: one row per line, shared by every family.
 macro_rules! rows {
@@ -1270,7 +1271,6 @@ pub(super) enum PosPart {
     Side(Side, Option<LengthPct>),
 }
 
-static POS_CENTER: Syntax = Syntax::Keywords(&["center"]);
 static POS_X_SIDE: Syntax = Syntax::Keywords(&["left", "right"]);
 static POS_Y_SIDE: Syntax = Syntax::Keywords(&["top", "bottom"]);
 
@@ -1317,7 +1317,7 @@ pub(super) fn parse_pos_part(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<PosPart> {
-    if keyword_part(&POS_CENTER, input, pool, ctx).is_some() {
+    if keyword_part(&CENTER, input, pool, ctx).is_some() {
         return Some(PosPart::Center);
     }
     if let Some(value) = length_pct_part(input, pool, ctx) {
@@ -1347,7 +1347,7 @@ fn side_first(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> (PosPart, PosPart) {
-    if keyword_part(&POS_CENTER, input, pool, ctx).is_some() {
+    if keyword_part(&CENTER, input, pool, ctx).is_some() {
         return (PosPart::Side(side, offset), PosPart::Center);
     }
     if let Some(y_word) = keyword_part(&POS_Y_SIDE, input, pool, ctx) {
@@ -1373,7 +1373,7 @@ fn length_first(
     if let Some(y_value) = length_pct_part(input, pool, ctx) {
         return (PosPart::Length(value), PosPart::Length(y_value));
     }
-    let _ = keyword_part(&POS_CENTER, input, pool, ctx);
+    let _ = keyword_part(&CENTER, input, pool, ctx);
     (PosPart::Length(value), PosPart::Center)
 }
 
@@ -1404,7 +1404,7 @@ fn x_after_y_keyword(
         let x = PosPart::Side(side_of(x_word), x_offset);
         return Some((y_offset, x));
     }
-    keyword_part(&POS_CENTER, input, pool, ctx)?;
+    keyword_part(&CENTER, input, pool, ctx)?;
     Some((y_offset, PosPart::Center))
 }
 

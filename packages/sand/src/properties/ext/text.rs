@@ -5,11 +5,14 @@
 //! Text family: text decoration, emphasis, box edge, ruby and bidi longhands.
 
 use super::syntax::{keyword_part, pair_dedup, parse_part, rows, FlagOutput, FlagSpec, Input};
-use super::{space_list, ExtCtx, ExtRow, ExtValue, Syntax};
+use super::{
+    space_list, ExtCtx, ExtRow, ExtValue, Syntax, AUTO, COLOR, INTEGER_ANY, LENGTH_ANY, LENGTH_PCT,
+    NONE, NONE_ALL, STR,
+};
 use crate::computed::StylePool;
 
-static AUTO: Syntax = Syntax::Keywords(&["auto"]);
 static ALTERNATE: Syntax = Syntax::Keywords(&["alternate"]);
+static OVERSCROLL_BEHAVIOR: Syntax = Syntax::Keywords(&["auto", "contain", "none"]);
 static OVER_UNDER: Syntax = Syntax::Keywords(&["over", "under"]);
 // Stylo TextAutospace bitflags: mixed keywords in any order, serialized in
 // flag order, with insert and replace mutually exclusive.
@@ -39,19 +42,8 @@ static TEXT_UNDERLINE_POSITION: FlagSpec = FlagSpec::new(
 )
 .groups(&[0b0011, 0b1100]);
 // Stylo NumberOrAuto<Integer>: integer first, then the auto keyword.
-static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
-    Syntax::Integer {
-        min: i32::MIN,
-        max: i32::MAX,
-    },
-]);
-// The percentage pref is off in the servo build, so endpoints are lengths only.
-static INSET_LENGTH: Syntax = Syntax::Length {
-    min: f32::NEG_INFINITY,
-};
-static OVERFLOW_SIDE: Syntax =
-    Syntax::OneOf(&[Syntax::Str, Syntax::Keywords(&["clip", "ellipsis"])]);
+static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[AUTO, INTEGER_ANY]);
+static OVERFLOW_SIDE: Syntax = Syntax::OneOf(&[STR, Syntax::Keywords(&["clip", "ellipsis"])]);
 // Stylo ToCss for GenericHyphenateLimitChars: drop pre and post when they
 // are auto, and drop post when it equals pre.
 fn parse_hyphenate_limit_chars(
@@ -98,10 +90,8 @@ fn parse_ruby_position(
 }
 
 // Stylo GenericTextDecorationInset ToCss: one endpoint when both are equal.
-static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
-    Syntax::PairDedup(&INSET_LENGTH),
-]);
+// The percentage pref is off in the servo build, so endpoints are lengths only.
+static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[AUTO, Syntax::PairDedup(&LENGTH_ANY)]);
 
 // Stylo TextOverflow ToCss: one side is logical and prints as one keyword.
 static TEXT_OVERFLOW: Syntax = Syntax::Pair(&OVERFLOW_SIDE);
@@ -161,11 +151,8 @@ static EMPHASIS_STYLE: FlagSpec =
     FlagSpec::new(EMPHASIS_STYLE_NAMES, FlagOutput::Bits(emphasis_style_value))
         .groups(&[0b0000011, 0b1111100])
         .keep(0b1111100);
-static EMPHASIS_STYLE_SYNTAX: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["none"]),
-    Syntax::Str,
-    Syntax::FlagSet(&EMPHASIS_STYLE),
-]);
+static EMPHASIS_STYLE_SYNTAX: Syntax =
+    Syntax::OneOf(&[NONE, STR, Syntax::FlagSet(&EMPHASIS_STYLE)]);
 
 fn emphasis_style_value(bits: u32) -> ExtValue {
     let shape = EMPHASIS_STYLE_NAMES
@@ -182,7 +169,7 @@ fn emphasis_style_value(bits: u32) -> ExtValue {
 pub static ROWS: &[ExtRow] = rows! {
     BaselineShift => "0px", Syntax::OneOf(&[
         Syntax::Keywords(&["sub", "super", "top", "center", "bottom"]),
-        Syntax::LengthPct { min: f32::NEG_INFINITY },
+        LENGTH_PCT,
     ]);
     TextEmphasisStyle => "none", EMPHASIS_STYLE_SYNTAX;
     TextBoxEdge => "auto", Syntax::Custom(parse_text_box_edge);
@@ -191,17 +178,17 @@ pub static ROWS: &[ExtRow] = rows! {
     TextSpacingTrim => "normal", Syntax::Keywords(&["normal", "space-all", "trim-start", "space-first"]);
     ContentVisibility => "visible", Syntax::Keywords(&["visible", "auto", "hidden"]);
     RubyOverhang => "auto", Syntax::Keywords(&["auto", "spaces", "none"]);
-    OverscrollBehaviorBlock => "auto", Syntax::Keywords(&["auto", "contain", "none"]);
-    OverscrollBehaviorInline => "auto", Syntax::Keywords(&["auto", "contain", "none"]);
+    OverscrollBehaviorBlock => "auto", OVERSCROLL_BEHAVIOR;
+    OverscrollBehaviorInline => "auto", OVERSCROLL_BEHAVIOR;
     ListStylePosition => "outside", Syntax::Keywords(&["outside", "inside"]);
     TextDecorationThickness => "auto", Syntax::OneOf(&[
         Syntax::Keywords(&["auto", "from-font"]),
-        Syntax::LengthPct { min: f32::NEG_INFINITY },
+        LENGTH_PCT,
     ]);
     TextTransform => "none", TEXT_TRANSFORM_SYNTAX;
-    WebkitTextFillColor => "currentcolor", Syntax::Color;
+    WebkitTextFillColor => "currentcolor", COLOR;
     WebkitTextSecurity => "none", Syntax::Keywords(&["none", "circle", "disc", "square"]);
-    HyphenateCharacter => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Str]);
+    HyphenateCharacter => "auto", Syntax::OneOf(&[AUTO, STR]);
     HyphenateLimitChars => "auto", Syntax::Custom(parse_hyphenate_limit_chars);
     RubyAlign => "space-around", Syntax::Keywords(&["space-around", "start", "center", "space-between"]);
     RubyPosition => "alternate", Syntax::Custom(parse_ruby_position);
@@ -212,12 +199,12 @@ pub static ROWS: &[ExtRow] = rows! {
         Syntax::Keywords(&["normal", "auto", "no-autospace"]),
         Syntax::FlagSet(&TEXT_AUTOSPACE),
     ]);
-    TextCombineUpright => "none", Syntax::Keywords(&["none", "all"]);
+    TextCombineUpright => "none", NONE_ALL;
     TextDecorationInset => "0px", TEXT_DECORATION_INSET;
     TextDecorationSkipInk => "auto", Syntax::Keywords(&["auto", "none", "all"]);
-    TextEmphasisColor => "currentcolor", Syntax::Color;
+    TextEmphasisColor => "currentcolor", COLOR;
     TextEmphasisPosition => "auto", Syntax::OneOf(&[
-        Syntax::Keywords(&["auto"]),
+        AUTO,
         Syntax::FlagSet(&TEXT_EMPHASIS_POSITION),
     ]);
     TextGroupAlign => "none", Syntax::Keywords(&["none", "start", "end", "left", "right", "center"]);
@@ -229,12 +216,9 @@ pub static ROWS: &[ExtRow] = rows! {
     TextRendering => "auto", Syntax::Keywords(&[
         "auto", "optimizespeed", "optimizelegibility", "geometricprecision",
     ]);
-    TextUnderlineOffset => "auto", Syntax::OneOf(&[
-        Syntax::Keywords(&["auto"]),
-        Syntax::LengthPct { min: f32::NEG_INFINITY },
-    ]);
+    TextUnderlineOffset => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT]);
     TextUnderlinePosition => "auto", Syntax::OneOf(&[
-        Syntax::Keywords(&["auto"]),
+        AUTO,
         Syntax::FlagSet(&TEXT_UNDERLINE_POSITION),
     ]);
     UnicodeBidi => "normal", Syntax::Keywords(&[

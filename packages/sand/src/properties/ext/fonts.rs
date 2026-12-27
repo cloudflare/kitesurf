@@ -9,23 +9,16 @@ use super::syntax::{
     Syntax,
 };
 use super::value::{ExtValue, Sep};
-use super::{parse_part, ExtRow};
+use super::{
+    parse_part, ExtRow, AUTO_NONE, IDENT_ANY, NORMAL, NUMBER_NON_NEGATIVE, NUMBER_UNBOUNDED,
+    PERCENT_NON_NEGATIVE, STR,
+};
 use crate::computed::StylePool;
 use crate::syntax::tokenizer::unescape_css;
 
 /// Entry cap for settings lists; Stylo has none, this bounds hostile input.
 const MAX_SETTINGS: usize = 1024;
 
-const CUSTOM_IDENT: Syntax = Syntax::Ident { not: &[] };
-const ANY_NUMBER: Syntax = Syntax::Number {
-    min: f32::NEG_INFINITY,
-    max: f32::INFINITY,
-};
-const NON_NEGATIVE_NUMBER: Syntax = Syntax::Number {
-    min: 0.0,
-    max: f32::MAX,
-};
-static AUTO_NONE: Syntax = Syntax::Keywords(&["auto", "none"]);
 static KERNING: Syntax = Syntax::Keywords(&["auto", "none", "normal"]);
 static SYNTHESIS_STYLE: Syntax = Syntax::Keywords(&["auto", "none", "oblique-only"]);
 static VARIANT_CAPS: Syntax = Syntax::Keywords(&[
@@ -40,7 +33,7 @@ static VARIANT_CAPS: Syntax = Syntax::Keywords(&[
 static VARIANT_EMOJI: Syntax = Syntax::Keywords(&["normal", "text", "emoji", "unicode"]);
 static VARIANT_POSITION: Syntax = Syntax::Keywords(&["normal", "sub", "super"]);
 static MATH_STYLE: Syntax = Syntax::Keywords(&["normal", "compact"]);
-const TAG: Syntax = Syntax::Map(&Syntax::Str, font_tag);
+const TAG: Syntax = Syntax::Map(&STR, font_tag);
 const FEATURE_VALUE: Syntax = Syntax::OneOf(&[
     Syntax::Integer {
         min: 0,
@@ -51,22 +44,15 @@ const FEATURE_VALUE: Syntax = Syntax::OneOf(&[
 
 static FEATURE_ENTRY: Syntax = Syntax::Seq(Sep::Space, &[TAG, Syntax::Opt(&FEATURE_VALUE)]);
 static FEATURE_LIST: Syntax = comma_repeat(&FEATURE_ENTRY, MAX_SETTINGS);
-static FEATURE_SETTINGS: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["normal"]),
-    Syntax::Map(&FEATURE_LIST, feature_settings),
-]);
+static FEATURE_SETTINGS: Syntax =
+    Syntax::OneOf(&[NORMAL, Syntax::Map(&FEATURE_LIST, feature_settings)]);
 
-static VARIATION_ENTRY: Syntax = Syntax::Seq(Sep::Space, &[TAG, ANY_NUMBER]);
+static VARIATION_ENTRY: Syntax = Syntax::Seq(Sep::Space, &[TAG, NUMBER_UNBOUNDED]);
 static VARIATION_LIST: Syntax = comma_repeat(&VARIATION_ENTRY, MAX_SETTINGS);
-static VARIATION_SETTINGS: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["normal"]),
-    Syntax::Map(&VARIATION_LIST, variation_settings),
-]);
+static VARIATION_SETTINGS: Syntax =
+    Syntax::OneOf(&[NORMAL, Syntax::Map(&VARIATION_LIST, variation_settings)]);
 
-static LANGUAGE_OVERRIDE: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["normal"]),
-    Syntax::Map(&Syntax::Str, language_tag),
-]);
+static LANGUAGE_OVERRIDE: Syntax = Syntax::OneOf(&[NORMAL, Syntax::Map(&STR, language_tag)]);
 
 static FONT_PALETTE: Syntax = Syntax::Custom(font_palette);
 static FONT_SIZE_ADJUST: Syntax = Syntax::Custom(font_size_adjust);
@@ -84,13 +70,13 @@ static FONT_WIDTH: Syntax = Syntax::Map(
             "extra-expanded",
             "ultra-expanded",
         ]),
-        Syntax::Percent { min: 0.0 },
+        PERCENT_NON_NEGATIVE,
     ]),
     font_width,
 );
 
 static VARIANT_ALTERNATES: Syntax = Syntax::Custom(variant_alternates);
-static ALTERNATE_IDENTS: Syntax = comma_repeat(&CUSTOM_IDENT, MAX_SETTINGS);
+static ALTERNATE_IDENTS: Syntax = comma_repeat(&IDENT_ANY, MAX_SETTINGS);
 
 static EAST_ASIAN: Syntax = Syntax::FlagSet(&EAST_ASIAN_SPEC);
 static LIGATURES: Syntax = Syntax::FlagSet(&LIGATURE_SPEC);
@@ -327,7 +313,7 @@ fn font_size_adjust(
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let mark = input.save();
-    if let Some(ExtValue::Number(value)) = parse_part(&NON_NEGATIVE_NUMBER, input, pool, ctx) {
+    if let Some(ExtValue::Number(value)) = parse_part(&NUMBER_NON_NEGATIVE, input, pool, ctx) {
         return Some(ExtValue::Number(value));
     }
     input.restore(mark);
@@ -354,7 +340,7 @@ fn font_size_adjust(
     };
     input.next_component()?;
     let mark = input.save();
-    if let Some(ExtValue::Number(value)) = parse_part(&NON_NEGATIVE_NUMBER, input, pool, ctx) {
+    if let Some(ExtValue::Number(value)) = parse_part(&NUMBER_NON_NEGATIVE, input, pool, ctx) {
         return Some(basis_value(prefix, value));
     }
     input.restore(mark);
@@ -455,7 +441,7 @@ fn parse_alternates(
             return None;
         }
         let syntax = if single {
-            &CUSTOM_IDENT
+            &IDENT_ANY
         } else {
             &ALTERNATE_IDENTS
         };

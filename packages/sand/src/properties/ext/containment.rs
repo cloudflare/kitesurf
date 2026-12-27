@@ -7,7 +7,10 @@
 //! values/specified, values/computed and values/generics.
 
 use super::syntax::{rows, space_repeat, Input};
-use super::{parse_part, ExtCtx, ExtRow, ExtValue, Sep, Syntax};
+use super::{
+    parse_part, ExtCtx, ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, IDENT_ANY,
+    INTEGER_ANY, LENGTH_ANY, LENGTH_NON_NEGATIVE, NONE, STR,
+};
 use crate::computed::StylePool;
 
 /// Maximum items in one space-separated list value.
@@ -38,14 +41,9 @@ static BREAK_WITHIN: Syntax = Syntax::Keywords(&[
 ]);
 
 /// rect(<length>|auto, ...) arguments, also space separated (ClipRect::parse_quirky).
-const CLIP_ARG: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
-    Syntax::Length {
-        min: f32::NEG_INFINITY,
-    },
-]);
+const CLIP_ARG: Syntax = Syntax::OneOf(&[AUTO, LENGTH_ANY]);
 static CLIP: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
+    AUTO,
     Syntax::Func(
         "rect",
         &Syntax::Map(
@@ -62,7 +60,7 @@ static CLIP: Syntax = Syntax::OneOf(&[
 static COLUMN_RULE_WIDTH: Syntax = Syntax::Map(
     &Syntax::OneOf(&[
         Syntax::Keywords(&["thin", "medium", "thick"]),
-        Syntax::Length { min: 0.0 },
+        LENGTH_NON_NEGATIVE,
     ]),
     border_width,
 );
@@ -85,44 +83,33 @@ static CONTAIN: Syntax = Syntax::OneOf(&[
 static CONTAIN_INTRINSIC: Syntax = Syntax::OneOf(&[
     Syntax::Seq(
         Sep::Space,
-        &[
-            Syntax::Keywords(&["auto"]),
-            Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Length { min: 0.0 }]),
-        ],
+        &[AUTO, Syntax::OneOf(&[NONE, LENGTH_NON_NEGATIVE])],
     ),
-    Syntax::Keywords(&["none"]),
-    Syntax::Length { min: 0.0 },
+    NONE,
+    LENGTH_NON_NEGATIVE,
 ]);
 
 /// Counter parts: none, <custom-ident> <integer>?, reversed(<custom-ident>).
-static COUNTER_NONE: Syntax = Syntax::Keywords(&["none"]);
 static COUNTER_NAME: Syntax = Syntax::Ident { not: &["none"] };
-static COUNTER_REVERSED: Syntax = Syntax::Func("reversed", &Syntax::Ident { not: &["none"] });
-static COUNTER_INTEGER: Syntax = Syntax::Integer {
-    min: i32::MIN,
-    max: i32::MAX,
-};
+static COUNTER_REVERSED: Syntax = Syntax::Func("reversed", &COUNTER_NAME);
 
 /// PageName: auto or a custom ident.
-static PAGE: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Ident { not: &[] }]);
+static PAGE: Syntax = Syntax::OneOf(&[AUTO, IDENT_ANY]);
 
 /// Quotes: auto, none, or space-separated string pairs.
-static QUOTE_PAIR: Syntax = Syntax::Seq(Sep::Space, &[Syntax::Str, Syntax::Str]);
-static QUOTES: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto", "none"]),
-    space_repeat(&QUOTE_PAIR, MAX_ITEMS),
-]);
+static QUOTE_PAIR: Syntax = Syntax::Seq(Sep::Space, &[STR, STR]);
+static QUOTES: Syntax = Syntax::OneOf(&[AUTO_NONE, space_repeat(&QUOTE_PAIR, MAX_ITEMS)]);
 
 pub static ROWS: &[ExtRow] = rows! {
     BlockStepAlign => "auto", Syntax::Keywords(&["auto", "center", "start", "end"]);
     BlockStepInsert => "margin-box", Syntax::Keywords(&["margin-box", "padding-box", "content-box"]);
     BlockStepRound => "up", Syntax::Keywords(&["up", "down", "nearest"]);
-    BlockStepSize => "none", Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Length { min: 0.0 }]);
+    BlockStepSize => "none", Syntax::OneOf(&[NONE, LENGTH_NON_NEGATIVE]);
     BreakAfter => "auto", BREAK_BETWEEN;
     BreakBefore => "auto", BREAK_BETWEEN;
     BreakInside => "auto", BREAK_WITHIN;
     Clip => "auto", CLIP;
-    ColumnRuleColor => "currentcolor", Syntax::Color;
+    ColumnRuleColor => "currentcolor", COLOR;
     ColumnRuleStyle => "none", Syntax::Keywords(&[
         "hidden", "none", "inset", "groove", "outset", "ridge", "dotted", "dashed", "solid", "double",
     ]);
@@ -139,7 +126,7 @@ pub static ROWS: &[ExtRow] = rows! {
     ReadingFlow => "normal", Syntax::Keywords(&[
         "normal", "flex-visual", "flex-flow", "grid-rows", "grid-columns", "grid-order", "source-order",
     ]);
-    ReadingOrder => "0", Syntax::Integer { min: i32::MIN, max: i32::MAX };
+    ReadingOrder => "0", INTEGER_ANY;
 };
 /// Write a space-separated rect argument list with commas, as ClipRect ToCss does.
 fn comma_list(value: ExtValue) -> Option<ExtValue> {
@@ -224,7 +211,7 @@ fn parse_counters(
     kind: CounterKind,
 ) -> Option<ExtValue> {
     let start = input.save();
-    if parse_part(&COUNTER_NONE, input, pool, ctx).is_some() {
+    if parse_part(&NONE, input, pool, ctx).is_some() {
         return Some(ExtValue::Keyword("none"));
     }
     input.restore(start);
@@ -278,7 +265,7 @@ fn next_counter_value(
     reversed: bool,
 ) -> i32 {
     let mark = input.save();
-    if let Some(ExtValue::Integer(value)) = parse_part(&COUNTER_INTEGER, input, pool, ctx) {
+    if let Some(ExtValue::Integer(value)) = parse_part(&INTEGER_ANY, input, pool, ctx) {
         if value == i32::MIN {
             return i32::MIN + 1;
         }

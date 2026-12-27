@@ -9,13 +9,12 @@ use super::syntax::{
     FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::value::ExtValue;
-use super::ExtRow;
+use super::{ExtRow, IDENT_ANY, LENGTH_PCT_NON_NEGATIVE, NONE, NUMBER_ANY, PERCENT_ANY};
 use crate::computed::StylePool;
 
 /// Bound for the dashed-ident and fallback lists, matching the engine's list limits.
 const MAX_LIST_ITEMS: usize = 256;
 
-static IDENT_ANY: Syntax = Syntax::Ident { not: &[] };
 static DASHED: Syntax = Syntax::Map(&IDENT_ANY, only_dashed);
 
 /// Keep a `<dashed-ident>` (Stylo values/mod.rs DashedIdent::from_ident).
@@ -26,10 +25,7 @@ fn only_dashed(value: ExtValue) -> Option<ExtValue> {
     }
 }
 
-static ANCHOR_NAME: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["none"]),
-    comma_repeat(&DASHED, MAX_LIST_ITEMS),
-]);
+static ANCHOR_NAME: Syntax = Syntax::OneOf(&[NONE, comma_repeat(&DASHED, MAX_LIST_ITEMS)]);
 static ANCHOR_SCOPE: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["all", "none"]),
     comma_repeat(&DASHED, MAX_LIST_ITEMS),
@@ -48,27 +44,15 @@ static POSITION_TRY_FALLBACKS: Syntax = Syntax::Custom(parse_try_fallbacks);
 static POSITION_VISIBILITY: Syntax = Syntax::FlagSet(&VISIBILITY_SPEC);
 static CORNER_KEYWORD: Syntax =
     Syntax::Keywords(&["round", "scoop", "bevel", "notch", "square", "squircle"]);
-static CORNER_ARG: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["infinity", "-infinity"]),
-    Syntax::Number {
-        min: f32::MIN,
-        max: f32::MAX,
-    },
-]);
+static CORNER_ARG: Syntax =
+    Syntax::OneOf(&[Syntax::Keywords(&["infinity", "-infinity"]), NUMBER_ANY]);
 static CORNER_SUPERELLIPSE: Syntax = Syntax::Func("superellipse", &CORNER_ARG);
 static CORNER_SHAPE: Syntax = Syntax::OneOf(&[
     Syntax::Map(&CORNER_KEYWORD, corner_keyword),
     CORNER_SUPERELLIPSE,
 ]);
-static THRESHOLD_INPUT: Syntax = Syntax::OneOf(&[
-    Syntax::Percent { min: f32::MIN },
-    Syntax::Number {
-        min: f32::MIN,
-        max: f32::MAX,
-    },
-]);
+static THRESHOLD_INPUT: Syntax = Syntax::OneOf(&[PERCENT_ANY, NUMBER_ANY]);
 static SHAPE_IMAGE_THRESHOLD: Syntax = Syntax::Map(&THRESHOLD_INPUT, clamp_unit);
-static SHAPE_MARGIN: Syntax = Syntax::LengthPct { min: 0.0 };
 
 /// `corner-*-shape` keywords, each computed to `superellipse(K)` (computed/corner_shape.rs).
 fn corner_keyword(value: ExtValue) -> Option<ExtValue> {
@@ -512,7 +496,7 @@ pub static ROWS: &[ExtRow] = rows! {
     CornerEndStartShape => "superellipse(1)", CORNER_SHAPE;
     CornerEndEndShape => "superellipse(1)", CORNER_SHAPE;
     ShapeImageThreshold => "0", SHAPE_IMAGE_THRESHOLD;
-    ShapeMargin => "0px", SHAPE_MARGIN;
+    ShapeMargin => "0px", LENGTH_PCT_NON_NEGATIVE;
 };
 
 #[cfg(test)]

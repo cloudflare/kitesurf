@@ -5,7 +5,9 @@
 //! Interface, overflow, overscroll and scrollbar longhands.
 
 use super::syntax::{comma_repeat, rows};
-use super::{ExtRow, ExtValue, Sep, Syntax};
+use super::{
+    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, LENGTH_NON_NEGATIVE, NUMBER_ANY, URL,
+};
 
 const CURSOR_KEYWORDS: &[&str] = &[
     "none",
@@ -58,43 +60,32 @@ const CURSOR_KIND: Syntax = Syntax::OneOf(&[
     Syntax::Alias(CURSOR_ALIASES),
 ]);
 
-const CURSOR_HOTSPOT_NUMBER: Syntax = Syntax::Number {
-    min: f32::MIN,
-    max: f32::MAX,
-};
-
-static CURSOR_HOTSPOT: Syntax =
-    Syntax::Seq(Sep::Space, &[CURSOR_HOTSPOT_NUMBER, CURSOR_HOTSPOT_NUMBER]);
-static CURSOR_IMAGE: Syntax = Syntax::Seq(Sep::Space, &[Syntax::Url, Syntax::Opt(&CURSOR_HOTSPOT)]);
+static CURSOR_HOTSPOT: Syntax = Syntax::Seq(Sep::Space, &[NUMBER_ANY, NUMBER_ANY]);
+static CURSOR_IMAGE: Syntax = Syntax::Seq(Sep::Space, &[URL, Syntax::Opt(&CURSOR_HOTSPOT)]);
 static CURSOR: Syntax = Syntax::OneOf(&[
     CURSOR_KIND,
     Syntax::Seq(Sep::Comma, &[comma_repeat(&CURSOR_IMAGE, 64), CURSOR_KIND]),
 ]);
 
-static AUTO_OR_COLOR: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Color]);
+static AUTO_OR_COLOR: Syntax = Syntax::OneOf(&[AUTO, COLOR]);
 
 const CLIP_MARGIN_BOX: Syntax = Syntax::Keywords(&["content-box", "padding-box", "border-box"]);
 
 static OVERFLOW_CLIP_MARGIN: Syntax = Syntax::Map(
-    &Syntax::AnyOrder(&[CLIP_MARGIN_BOX, Syntax::Length { min: 0.0 }]),
+    &Syntax::AnyOrder(&[CLIP_MARGIN_BOX, LENGTH_NON_NEGATIVE]),
     clip_margin,
 );
 
 static OVERSCROLL_BEHAVIOR: Syntax = Syntax::Keywords(&["auto", "contain", "chain", "none"]);
 
-static SCROLLBAR_COLOR: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
-    Syntax::Seq(Sep::Space, &[Syntax::Color, Syntax::Color]),
-]);
+static SCROLLBAR_COLOR: Syntax = Syntax::OneOf(&[AUTO, Syntax::Seq(Sep::Space, &[COLOR, COLOR])]);
 
 static SCROLLBAR_GUTTER_MIXED: Syntax = Syntax::AnyOrder(&[
     Syntax::Keywords(&["stable"]),
     Syntax::Keywords(&["both-edges"]),
 ]);
-static SCROLLBAR_GUTTER: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
-    Syntax::Map(&SCROLLBAR_GUTTER_MIXED, require_stable),
-]);
+static SCROLLBAR_GUTTER: Syntax =
+    Syntax::OneOf(&[AUTO, Syntax::Map(&SCROLLBAR_GUTTER_MIXED, require_stable)]);
 
 static APPEARANCE: Syntax = Syntax::Keywords(&[
     "none",
@@ -189,7 +180,7 @@ pub static ROWS: &[ExtRow] = rows! {
     CaretColor => "auto", AUTO_OR_COLOR;
     Cursor => "auto", CURSOR;
     FieldSizing => "fixed", Syntax::Keywords(&["fixed", "content"]);
-    ForcedColorAdjust => "auto", Syntax::Keywords(&["auto", "none"]);
+    ForcedColorAdjust => "auto", AUTO_NONE;
     Interactivity => "auto", Syntax::Keywords(&["auto", "inert"]);
     OverflowClipMargin => "0px", OVERFLOW_CLIP_MARGIN;
     OverscrollBehaviorX => "auto", OVERSCROLL_BEHAVIOR;

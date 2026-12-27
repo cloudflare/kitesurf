@@ -38,10 +38,49 @@ pub struct ExtRow {
     pub syntax: &'static Syntax,
 }
 
+/// Shared primitive syntax nodes used across families.
+pub(crate) static NONE: Syntax = Syntax::Keywords(&["none"]);
+pub(crate) static AUTO: Syntax = Syntax::Keywords(&["auto"]);
+pub(crate) static NORMAL: Syntax = Syntax::Keywords(&["normal"]);
+pub(crate) static AUTO_NONE: Syntax = Syntax::Keywords(&["auto", "none"]);
+pub(crate) static NONE_ALL: Syntax = Syntax::Keywords(&["none", "all"]);
+pub(crate) static CENTER: Syntax = Syntax::Keywords(&["center"]);
+pub(crate) static COLOR: Syntax = Syntax::Color;
+pub(crate) static URL: Syntax = Syntax::Url;
+pub(crate) static STR: Syntax = Syntax::Str;
+pub(crate) static ANGLE: Syntax = Syntax::Angle;
+pub(crate) static IMAGE: Syntax = Syntax::Image;
+pub(crate) static IDENT_ANY: Syntax = Syntax::Ident { not: &[] };
+pub(crate) static INTEGER_ANY: Syntax = Syntax::Integer {
+    min: i32::MIN,
+    max: i32::MAX,
+};
+pub(crate) static NUMBER_ANY: Syntax = Syntax::Number {
+    min: f32::MIN,
+    max: f32::MAX,
+};
+pub(crate) static NUMBER_UNBOUNDED: Syntax = Syntax::Number {
+    min: f32::NEG_INFINITY,
+    max: f32::INFINITY,
+};
+pub(crate) static NUMBER_NON_NEGATIVE: Syntax = Syntax::Number {
+    min: 0.0,
+    max: f32::MAX,
+};
+pub(crate) static PERCENT_ANY: Syntax = Syntax::Percent { min: f32::MIN };
+pub(crate) static PERCENT_UNBOUNDED: Syntax = Syntax::Percent {
+    min: f32::NEG_INFINITY,
+};
+pub(crate) static PERCENT_NON_NEGATIVE: Syntax = Syntax::Percent { min: 0.0 };
+pub(crate) static LENGTH_ANY: Syntax = Syntax::Length {
+    min: f32::NEG_INFINITY,
+};
+pub(crate) static LENGTH_NON_NEGATIVE: Syntax = Syntax::Length { min: 0.0 };
 /// Length or percentage with no lower bound, shared by several families.
 pub(crate) static LENGTH_PCT: Syntax = Syntax::LengthPct {
     min: f32::NEG_INFINITY,
 };
+pub(crate) static LENGTH_PCT_NON_NEGATIVE: Syntax = Syntax::LengthPct { min: 0.0 };
 
 /// Space-separated list that collapses to its single item.
 pub(crate) fn space_list(mut items: Vec<ExtValue>) -> ExtValue {
@@ -70,31 +109,39 @@ pub static FAMILIES: &[&[ExtRow]] = &[
     transforms::ROWS,
 ];
 
-/// Row per property id, built at compile time from every family.
-const ROW_TABLE: [Option<&'static ExtRow>; PROPERTY_ID_COUNT] = build_row_table();
+/// Row per property id: family index in the high byte, offset in the low byte.
+const ROW_TABLE: [u16; PROPERTY_ID_COUNT] = build_row_table();
 
-const fn build_row_table() -> [Option<&'static ExtRow>; PROPERTY_ID_COUNT] {
-    let mut table = [None; PROPERTY_ID_COUNT];
+const ROW_NONE: u16 = u16::MAX;
+
+const fn build_row_table() -> [u16; PROPERTY_ID_COUNT] {
+    let mut table = [ROW_NONE; PROPERTY_ID_COUNT];
     let mut family_index = 0;
     while family_index < FAMILIES.len() {
         let family = FAMILIES[family_index];
-        let mut i = 0;
-        while i < family.len() {
-            let entry = &family[i];
-            let index = entry.id as usize;
+        assert!(family.len() < 256, "family too large for u16 row index");
+        let mut offset = 0;
+        while offset < family.len() {
+            let index = family[offset].id as usize;
             if index < PROPERTY_ID_COUNT {
-                table[index] = Some(entry);
+                table[index] = ((family_index as u16) << 8) | offset as u16;
             }
-            i += 1;
+            offset += 1;
         }
         family_index += 1;
     }
+    assert!(FAMILIES.len() < 255, "too many families for u16 row index");
     table
 }
 
 /// Look up the row for an Ext property id in O(1); every valid id is in range.
 pub fn row(id: PropertyId) -> Option<&'static ExtRow> {
-    ROW_TABLE[id as usize]
+    let packed = ROW_TABLE[id as usize];
+    if packed == ROW_NONE {
+        return None;
+    }
+    let family = FAMILIES.get((packed >> 8) as usize)?;
+    family.get((packed & 0xFF) as usize)
 }
 
 /// Parse a row's initial text, cached once per pool. Simple keyword and

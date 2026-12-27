@@ -9,7 +9,10 @@ use super::syntax::{
     space_repeat, try_part, ComponentKind, ExtCtx, Input, PosPart, Side, Syntax,
 };
 use super::value::{ExtValue, Sep};
-use super::ExtRow;
+use super::{
+    ExtRow, ANGLE, CENTER, COLOR, LENGTH_ANY, LENGTH_NON_NEGATIVE, NONE, NORMAL, NUMBER_ANY,
+    NUMBER_NON_NEGATIVE, PERCENT_NON_NEGATIVE, PERCENT_UNBOUNDED, URL,
+};
 use crate::computed::types::LengthPct;
 use crate::computed::StylePool;
 use crate::syntax::tokenizer::unescape_css;
@@ -32,31 +35,9 @@ pub static ROWS: &[ExtRow] = rows! {
     BoxShadowSpread => "0px", BOX_SHADOW_SPREAD;
 };
 
-static NONE: Syntax = Syntax::Keywords(&["none"]);
-static NORMAL: Syntax = Syntax::Keywords(&["normal"]);
-static CENTER: Syntax = Syntax::Keywords(&["center"]);
 static AXIS: Syntax = Syntax::Keywords(&["x", "y", "z"]);
 static IMAGE_ORIENTATION: Syntax = Syntax::Keywords(&["from-image", "none"]);
 static SHADOW_POSITION: Syntax = Syntax::Keywords(&["inset", "outset"]);
-static LENGTH_ANY: Syntax = Syntax::Length {
-    min: f32::NEG_INFINITY,
-};
-static LENGTH_NON_NEGATIVE: Syntax = Syntax::Length { min: 0.0 };
-static PERCENT_ANY: Syntax = Syntax::Percent {
-    min: f32::NEG_INFINITY,
-};
-static PERCENT_NON_NEGATIVE: Syntax = Syntax::Percent { min: 0.0 };
-static NUMBER_ANY: Syntax = Syntax::Number {
-    min: f32::MIN,
-    max: f32::MAX,
-};
-static NUMBER_NON_NEGATIVE: Syntax = Syntax::Number {
-    min: 0.0,
-    max: f32::MAX,
-};
-static ANGLE: Syntax = Syntax::Angle;
-static COLOR: Syntax = Syntax::Color;
-static URL: Syntax = Syntax::Url;
 
 static PERSPECTIVE: Syntax = Syntax::OneOf(&[NONE, LENGTH_NON_NEGATIVE]);
 static POSITION: Syntax = Syntax::Custom(parse_position_value);
@@ -109,7 +90,7 @@ fn next_scale_factor(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'
     if let Some(ExtValue::Number(number)) = try_part(&NUMBER_ANY, input, pool, ctx) {
         return Some(number);
     }
-    match try_part(&PERCENT_ANY, input, pool, ctx) {
+    match try_part(&PERCENT_UNBOUNDED, input, pool, ctx) {
         Some(ExtValue::Percent(percent)) => Some(percent / 100.0),
         _ => None,
     }

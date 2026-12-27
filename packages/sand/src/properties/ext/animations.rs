@@ -16,7 +16,7 @@ use super::syntax::{
     ExtCtx, Input, Syntax,
 };
 use super::value::{ExtValue, Sep};
-use super::ExtRow;
+use super::{ExtRow, AUTO, NONE, NORMAL, NUMBER_ANY, NUMBER_NON_NEGATIVE, PERCENT_ANY, STR};
 
 const MAX_LIST: usize = 1024;
 
@@ -29,13 +29,6 @@ const STEP_POSITIONS: &[&str] = &[
     "end",
 ];
 const TIMING_KEYWORDS: &[&str] = &["linear", "ease", "ease-in", "ease-out", "ease-in-out"];
-
-static NUMBER_ANY: Syntax = Syntax::Number {
-    min: f32::MIN,
-    max: f32::MAX,
-};
-static PERCENT_ANY: Syntax = Syntax::Percent { min: f32::MIN };
-static STR: Syntax = Syntax::Str;
 
 const fn list(item: &'static Syntax) -> Syntax {
     comma_repeat(item, MAX_LIST)
@@ -60,10 +53,8 @@ static DIRECTION: Syntax = list(&Syntax::Keywords(&[
     "alternate",
     "alternate-reverse",
 ]));
-static DURATION_ITEM: Syntax = Syntax::OneOf(&[
-    Syntax::Map(&Syntax::Keywords(&["auto"]), auto_duration),
-    Syntax::Time { min: 0.0 },
-]);
+static DURATION_ITEM: Syntax =
+    Syntax::OneOf(&[Syntax::Map(&AUTO, auto_duration), Syntax::Time { min: 0.0 }]);
 static DURATION: Syntax = list(&DURATION_ITEM);
 static FILL_MODE: Syntax = list(&Syntax::Keywords(&[
     "none",
@@ -71,22 +62,16 @@ static FILL_MODE: Syntax = list(&Syntax::Keywords(&[
     "backwards",
     "both",
 ]));
-static ITERATION_ITEM: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["infinite"]),
-    Syntax::Number {
-        min: 0.0,
-        max: f32::MAX,
-    },
-]);
+static ITERATION_ITEM: Syntax =
+    Syntax::OneOf(&[Syntax::Keywords(&["infinite"]), NUMBER_NON_NEGATIVE]);
 static ITERATION: Syntax = list(&ITERATION_ITEM);
 static NAME: Syntax = list(&KEYFRAMES_NAME);
 static PLAY_STATE: Syntax = list(&Syntax::Keywords(&["running", "paused"]));
 static TIMING_FUNCTIONS: Syntax = list(&TIMING_FUNCTION);
 static BEHAVIOR: Syntax = list(&Syntax::Keywords(&["normal", "allow-discrete"]));
-static PROPERTY: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["none"]), list(&TRANSITION_PROPERTY)]);
-static CLASS: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["none"]), space_list(&CLASS_IDENT)]);
-static WILL_CHANGE: Syntax =
-    Syntax::OneOf(&[Syntax::Keywords(&["auto"]), list(&WILL_CHANGE_IDENT)]);
+static PROPERTY: Syntax = Syntax::OneOf(&[NONE, list(&TRANSITION_PROPERTY)]);
+static CLASS: Syntax = Syntax::OneOf(&[NONE, space_list(&CLASS_IDENT)]);
+static WILL_CHANGE: Syntax = Syntax::OneOf(&[AUTO, list(&WILL_CHANGE_IDENT)]);
 
 static RANGE_NAME: Syntax = Syntax::Keywords(&[
     "cover",
@@ -107,9 +92,7 @@ fn parse_range_item(
     default_pct: f32,
 ) -> Option<ExtValue> {
     let mark = input.save();
-    if let Some(ExtValue::Keyword(kw)) =
-        parse_part(&Syntax::Keywords(&["normal"]), input, pool, ctx)
-    {
+    if let Some(ExtValue::Keyword(kw)) = parse_part(&NORMAL, input, pool, ctx) {
         return Some(ExtValue::Keyword(kw));
     }
     input.restore(mark);

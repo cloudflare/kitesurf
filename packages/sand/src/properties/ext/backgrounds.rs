@@ -10,7 +10,10 @@ use super::syntax::{
     comma_repeat, keyword_part, pair_dedup, parse_comma_list, parse_part, parse_pos_pair,
     parse_pos_part, rows, try_part, ExtCtx, FlagOutput, FlagSpec, Input, PosPart, Side, Syntax,
 };
-use super::{space_list, ExtRow, ExtValue};
+use super::{
+    space_list, ExtRow, ExtValue, AUTO, IMAGE, LENGTH_NON_NEGATIVE, LENGTH_PCT_NON_NEGATIVE,
+    NUMBER_NON_NEGATIVE, PERCENT_NON_NEGATIVE,
+};
 use crate::computed::types::LengthPct;
 use crate::computed::StylePool;
 use crate::values::calc::CalcNode;
@@ -22,8 +25,7 @@ static POSITION_X: Syntax = Syntax::Custom(position_x);
 static POSITION_Y: Syntax = Syntax::Custom(position_y);
 static OBJECT_POSITION: Syntax = Syntax::Custom(object_position);
 
-static SIZE_SIDE: Syntax =
-    Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::LengthPct { min: 0.0 }]);
+static SIZE_SIDE: Syntax = Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEGATIVE]);
 static COVER_CONTAIN: Syntax = Syntax::Keywords(&["cover", "contain"]);
 static SIZE: Syntax = Syntax::Custom(background_size);
 
@@ -69,7 +71,7 @@ static BACKGROUND_BLEND_MODE: Syntax = comma_repeat(&BLEND_KEYWORD, MAX_LAYERS);
 static ATTACHMENT_KEYWORD: Syntax = Syntax::Keywords(&["scroll", "fixed", "local"]);
 static BACKGROUND_ATTACHMENT: Syntax = comma_repeat(&ATTACHMENT_KEYWORD, MAX_LAYERS);
 
-static MASK_IMAGE: Syntax = comma_repeat(&Syntax::Image, MAX_LAYERS);
+static MASK_IMAGE: Syntax = comma_repeat(&IMAGE, MAX_LAYERS);
 static MASK_MODE: Syntax = comma_repeat(
     &Syntax::Keywords(&["match-source", "alpha", "luminance"]),
     MAX_LAYERS,
@@ -81,35 +83,15 @@ static MASK_COMPOSITE: Syntax = comma_repeat(
 static MASK_TYPE: Syntax = Syntax::Keywords(&["luminance", "alpha"]);
 
 static FILL: Syntax = Syntax::Keywords(&["fill"]);
-static LENGTH_OR_NUMBER: Syntax = Syntax::OneOf(&[
-    Syntax::Number {
-        min: 0.0,
-        max: f32::MAX,
-    },
-    Syntax::Length { min: 0.0 },
-]);
-static NUMBER_OR_PERCENT: Syntax = Syntax::OneOf(&[
-    Syntax::Percent { min: 0.0 },
-    Syntax::Number {
-        min: 0.0,
-        max: f32::MAX,
-    },
-]);
-static WIDTH_SIDE: Syntax = Syntax::OneOf(&[
-    Syntax::Number {
-        min: 0.0,
-        max: f32::MAX,
-    },
-    Syntax::LengthPct { min: 0.0 },
-    Syntax::Keywords(&["auto"]),
-]);
+static LENGTH_OR_NUMBER: Syntax = Syntax::OneOf(&[NUMBER_NON_NEGATIVE, LENGTH_NON_NEGATIVE]);
+static NUMBER_OR_PERCENT: Syntax = Syntax::OneOf(&[PERCENT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]);
+static WIDTH_SIDE: Syntax = Syntax::OneOf(&[NUMBER_NON_NEGATIVE, LENGTH_PCT_NON_NEGATIVE, AUTO]);
 static BORDER_IMAGE_SLICE: Syntax = Syntax::Custom(border_image_slice);
 static BORDER_IMAGE_WIDTH: Syntax = Syntax::Custom(border_image_width);
 static BORDER_IMAGE_OUTSET: Syntax = Syntax::Custom(border_image_outset);
 static BORDER_IMAGE_REPEAT_KEYWORD: Syntax =
     Syntax::Keywords(&["stretch", "repeat", "round", "space"]);
 static BORDER_IMAGE_REPEAT: Syntax = Syntax::PairDedup(&BORDER_IMAGE_REPEAT_KEYWORD);
-static BORDER_IMAGE_SOURCE: Syntax = Syntax::Image;
 
 static BOX_DECORATION_BREAK: Syntax = Syntax::Keywords(&["slice", "clone"]);
 static OBJECT_FIT_SPEC: FlagSpec = FlagSpec::new(
@@ -131,7 +113,7 @@ pub static ROWS: &[ExtRow] = rows! {
     BorderImageOutset => "0", BORDER_IMAGE_OUTSET;
     BorderImageRepeat => "stretch", BORDER_IMAGE_REPEAT;
     BorderImageSlice => "100%", BORDER_IMAGE_SLICE;
-    BorderImageSource => "none", BORDER_IMAGE_SOURCE;
+    BorderImageSource => "none", IMAGE;
     BorderImageWidth => "1", BORDER_IMAGE_WIDTH;
     BoxDecorationBreak => "slice", BOX_DECORATION_BREAK;
     MaskClip => "border-box", BOX_LIST;

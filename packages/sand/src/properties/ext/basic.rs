@@ -4,7 +4,7 @@
 
 //! Basic family: easy keyword and color longhands.
 
-use super::{ExtRow, Syntax};
+use super::{ExtRow, Syntax, AUTO, IMAGE, LENGTH_NON_NEGATIVE, NONE, NONE_ALL};
 use crate::properties::PropertyId;
 
 pub static ROWS: &[ExtRow] = &[
@@ -32,7 +32,7 @@ pub static ROWS: &[ExtRow] = &[
     ExtRow {
         id: PropertyId::ColumnHeight,
         initial: "auto",
-        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Length { min: 0.0 }]),
+        syntax: &Syntax::OneOf(&[AUTO, LENGTH_NON_NEGATIVE]),
     },
     ExtRow {
         id: PropertyId::ColumnWrap,
@@ -42,12 +42,12 @@ pub static ROWS: &[ExtRow] = &[
     ExtRow {
         id: PropertyId::ListStyleImage,
         initial: "none",
-        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Image]),
+        syntax: &Syntax::OneOf(&[NONE, IMAGE]),
     },
     ExtRow {
         id: PropertyId::ColumnSpan,
         initial: "none",
-        syntax: &Syntax::Keywords(&["none", "all"]),
+        syntax: &NONE_ALL,
     },
     ExtRow {
         id: PropertyId::EmptyCells,

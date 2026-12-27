@@ -8,16 +8,17 @@ use super::syntax::{
     clamp_unit, rows, take_keyword, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::value::{ExtValue, Sep};
-use super::{parse_part, ExtRow, LENGTH_PCT};
+use super::{
+    parse_part, ExtRow, AUTO, COLOR, LENGTH_PCT, LENGTH_PCT_NON_NEGATIVE, NONE, NUMBER_UNBOUNDED,
+    PERCENT_UNBOUNDED, STR, URL,
+};
 use crate::computed::shapes::parse_d_path;
 use crate::computed::StylePool;
 use crate::syntax::tokenizer::unescape_css;
 
-const NONNEG_LENGTH_PCT: Syntax = Syntax::LengthPct { min: 0.0 };
 const FILL_RULE: Syntax = Syntax::Keywords(&["nonzero", "evenodd"]);
 const COLOR_INTERPOLATION: Syntax = Syntax::Keywords(&["auto", "srgb", "linearrgb"]);
-const URL_OR_NONE: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Url]);
-const STRING: Syntax = Syntax::Str;
+const URL_OR_NONE: Syntax = Syntax::OneOf(&[NONE, URL]);
 static D_PATH: Syntax = Syntax::Custom(parse_d);
 
 fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
@@ -33,7 +34,7 @@ fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Opt
         return None;
     }
     let mut inner = input.enter(component)?;
-    let ExtValue::Str(text) = parse_part(&STRING, &mut inner, pool, ctx)? else {
+    let ExtValue::Str(text) = parse_part(&STR, &mut inner, pool, ctx)? else {
         return None;
     };
     if inner.peek().is_some() {
@@ -43,24 +44,16 @@ fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Opt
     Some(ExtValue::DPath(commands.into_boxed_slice()))
 }
 
-const OPACITY_INPUT: Syntax = Syntax::OneOf(&[
-    Syntax::Number {
-        min: f32::NEG_INFINITY,
-        max: f32::INFINITY,
-    },
-    Syntax::Percent {
-        min: f32::NEG_INFINITY,
-    },
-]);
+const OPACITY_INPUT: Syntax = Syntax::OneOf(&[NUMBER_UNBOUNDED, PERCENT_UNBOUNDED]);
 const OPACITY: Syntax = Syntax::Map(&OPACITY_INPUT, clamp_unit);
 const SVG_OPACITY: Syntax = Syntax::OneOf(&[
     OPACITY,
     Syntax::Keywords(&["context-fill-opacity", "context-stroke-opacity"]),
 ]);
 
-const PAINT_FALLBACK: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Color]);
+const PAINT_FALLBACK: Syntax = Syntax::OneOf(&[NONE, COLOR]);
 const PAINT: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["none"]),
+    NONE,
     Syntax::Seq(
         Sep::Space,
         &[
@@ -68,8 +61,8 @@ const PAINT: Syntax = Syntax::OneOf(&[
             Syntax::Opt(&PAINT_FALLBACK),
         ],
     ),
-    Syntax::Seq(Sep::Space, &[Syntax::Url, Syntax::Opt(&PAINT_FALLBACK)]),
-    Syntax::Color,
+    Syntax::Seq(Sep::Space, &[URL, Syntax::Opt(&PAINT_FALLBACK)]),
+    COLOR,
 ]);
 
 /// Comma or whitespace separated non-negative length-percentages, or `none`.
@@ -84,7 +77,7 @@ fn parse_dasharray(
     }
     let mut items = Vec::new();
     while input.peek().is_some() {
-        items.push(parse_part(&NONNEG_LENGTH_PCT, input, pool, ctx)?);
+        items.push(parse_part(&LENGTH_PCT_NON_NEGATIVE, input, pool, ctx)?);
         if input.peek().map(|component| component.kind()) == Some(ComponentKind::Delim(',')) {
             input.next_component()?;
             input.peek()?;
@@ -149,20 +142,20 @@ pub static ROWS: &[ExtRow] = rows! {
     Fill => "rgb(0, 0, 0)", PAINT;
     FillOpacity => "1", SVG_OPACITY;
     FillRule => "nonzero", FILL_RULE;
-    FloodColor => "rgb(0, 0, 0)", Syntax::Color;
+    FloodColor => "rgb(0, 0, 0)", COLOR;
     FloodOpacity => "1", OPACITY;
-    LightingColor => "rgb(255, 255, 255)", Syntax::Color;
+    LightingColor => "rgb(255, 255, 255)", COLOR;
     MarkerEnd => "none", URL_OR_NONE;
     MarkerMid => "none", URL_OR_NONE;
     MarkerStart => "none", URL_OR_NONE;
     PaintOrder => "normal", PAINT_ORDER;
-    R => "0px", NONNEG_LENGTH_PCT;
-    Rx => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]);
-    Ry => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]);
+    R => "0px", LENGTH_PCT_NON_NEGATIVE;
+    Rx => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEGATIVE]);
+    Ry => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEGATIVE]);
     ShapeRendering => "auto", Syntax::Keywords(&[
         "auto", "optimizespeed", "crispedges", "geometricprecision",
     ]);
-    StopColor => "rgb(0, 0, 0)", Syntax::Color;
+    StopColor => "rgb(0, 0, 0)", COLOR;
     StopOpacity => "1", OPACITY;
     Stroke => "none", PAINT;
     StrokeDasharray => "none", Syntax::Custom(parse_dasharray);
@@ -171,7 +164,7 @@ pub static ROWS: &[ExtRow] = rows! {
     StrokeLinejoin => "miter", Syntax::Keywords(&["miter", "round", "bevel"]);
     StrokeMiterlimit => "4", Syntax::Number { min: 0.0, max: f32::INFINITY };
     StrokeOpacity => "1", SVG_OPACITY;
-    StrokeWidth => "1px", NONNEG_LENGTH_PCT;
+    StrokeWidth => "1px", LENGTH_PCT_NON_NEGATIVE;
     TextAnchor => "start", Syntax::Keywords(&["start", "middle", "end"]);
     VectorEffect => "none", Syntax::Keywords(&["none", "non-scaling-stroke"]);
     X => "0px", LENGTH_PCT;
