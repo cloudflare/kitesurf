@@ -178,7 +178,6 @@ F test/language/statements/try/tco-finally.js
 F test/language/statements/while/tco-body.js
 F test/language/types/reference/put-value-prop-base-primitive-realm.js
 F test/staging/decorators/public-auto-accessor.js
-F test/staging/sm/Array/species.js
 F test/staging/sm/ArrayBuffer/slice-species.js
 F test/staging/sm/Function/function-caller-restrictions.js
 F test/staging/sm/Reflect/construct.js
