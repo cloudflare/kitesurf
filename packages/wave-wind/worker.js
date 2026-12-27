@@ -31,55 +31,9 @@ const STREAM_PARSE_CHUNK = 256 * 1024;
 
 const PAGE_SHIM_SCRIPT = `(function () {
   try {
-    if (typeof WebSocket === "undefined") {
-      function KSWebSocket(url) {
-        this.url = String(url);
-        this.readyState = 1;
-        this.protocol = "";
-        this.extensions = "";
-        this.bufferedAmount = 0;
-        this.binaryType = "blob";
-        this.onopen = null;
-        this.onmessage = null;
-        this.onerror = null;
-        this.onclose = null;
-        this.__ksListeners = {};
-      }
-      KSWebSocket.prototype.CONNECTING = 0;
-      KSWebSocket.prototype.OPEN = 1;
-      KSWebSocket.prototype.CLOSING = 2;
-      KSWebSocket.prototype.CLOSED = 3;
-      KSWebSocket.prototype.addEventListener = function (type, fn) {
-        if (typeof fn !== "function") return;
-        var key = "__ks_" + String(type);
-        var list = this.__ksListeners[key] || (this.__ksListeners[key] = []);
-        if (list.indexOf(fn) < 0) list.push(fn);
-      };
-      KSWebSocket.prototype.removeEventListener = function (type, fn) {
-        var list = this.__ksListeners["__ks_" + String(type)];
-        if (!list) return;
-        var i = list.indexOf(fn);
-        if (i >= 0) list.splice(i, 1);
-      };
-      KSWebSocket.prototype.dispatchEvent = function (event) {
-        var type = String((event && event.type) || "");
-        var list = (this.__ksListeners["__ks_" + type] || []).slice();
-        var handler = this["on" + type];
-        for (var i = 0; i < list.length; i++) {
-          try { list[i].call(this, event); } catch (e) {}
-        }
-        if (typeof handler === "function") {
-          try { handler.call(this, event); } catch (e) {}
-        }
-        return true;
-      };
-      KSWebSocket.prototype.send = function () {};
-      KSWebSocket.prototype.close = function () { this.readyState = 3; };
-      KSWebSocket.CONNECTING = 0;
-      KSWebSocket.OPEN = 1;
-      KSWebSocket.CLOSING = 2;
-      KSWebSocket.CLOSED = 3;
-      try { globalThis.WebSocket = KSWebSocket; } catch (e) { WebSocket = KSWebSocket; }
+    var ksPendingCrypto = globalThis.__ks_crypto_pending;
+    if (ksPendingCrypto && typeof ksPendingCrypto.clear === "function") {
+      ksPendingCrypto.clear();
     }
   } catch (e) {}
   try {
@@ -1041,6 +995,123 @@ function base64ToBytes(str) {
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
   return out;
+}
+
+function cryptoKeyValue(value) {
+  if (!value || typeof value !== "object") return false;
+  if (typeof CryptoKey !== "undefined" && value instanceof CryptoKey) return true;
+  return (
+    typeof value.type === "string" &&
+    typeof value.extractable === "boolean" &&
+    value.algorithm !== null &&
+    typeof value.algorithm === "object" &&
+    Array.isArray(value.usages)
+  );
+}
+
+function encodeCryptoMarker(value, depth) {
+  const level = depth || 0;
+  if (level > 16) return null;
+  if (value === undefined) return { $undefined: true };
+  if (value === null) return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (value instanceof ArrayBuffer) {
+    return { $bytes: bytesToBase64(new Uint8Array(value)) };
+  }
+  if (ArrayBuffer.isView(value)) {
+    return {
+      $bytes: bytesToBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)),
+    };
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => encodeCryptoMarker(item, level + 1));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      out[key] = encodeCryptoMarker(value[key], level + 1);
+    }
+    for (const key of ["name", "length", "hash", "modulusLength", "publicExponent", "namedCurve"]) {
+      if (!Object.prototype.hasOwnProperty.call(out, key) && value[key] !== undefined) {
+        out[key] = encodeCryptoMarker(value[key], level + 1);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function decodeCryptoArgs(value, keys) {
+  if (Array.isArray(value)) return value.map((item) => decodeCryptoArgs(item, keys));
+  if (value && typeof value === "object") {
+    if (typeof value.$bytes === "string") return base64ToBytes(value.$bytes);
+    if (typeof value.$key === "number") {
+      const key = keys.get(value.$key);
+      if (!key) throw new Error("Unknown CryptoKey handle");
+      return key;
+    }
+    if (value.$undefined === true) return undefined;
+    const out = {};
+    for (const key of Object.keys(value)) {
+      out[key] = decodeCryptoArgs(value[key], keys);
+    }
+    return out;
+  }
+  return value;
+}
+
+function encodeCryptoKeyRecord(key, session) {
+  session.cryptoKeySeq += 1;
+  const handle = session.cryptoKeySeq;
+  session.cryptoKeys.set(handle, key);
+  let algorithm = { name: "" };
+  try {
+    if (key.algorithm && typeof key.algorithm === "object") algorithm = key.algorithm;
+  } catch {}
+  return {
+    handle,
+    type: typeof key.type === "string" && key.type ? key.type : "secret",
+    extractable: key.extractable === true,
+    usages: Array.isArray(key.usages) ? key.usages.map(String) : [],
+    algorithm: encodeCryptoMarker(algorithm, 0),
+  };
+}
+
+function encodeCryptoResultValue(value, session) {
+  if (value === undefined) return { kind: "undefined" };
+  if (typeof value === "boolean") return { kind: "bool", value };
+  if (typeof value === "string") return { kind: "string", value };
+  if (value instanceof ArrayBuffer) {
+    return { kind: "bytes", base64: bytesToBase64(new Uint8Array(value)) };
+  }
+  if (ArrayBuffer.isView(value)) {
+    return {
+      kind: "bytes",
+      base64: bytesToBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)),
+    };
+  }
+  if (cryptoKeyValue(value)) {
+    return { kind: "key", key: encodeCryptoKeyRecord(value, session) };
+  }
+  if (
+    value &&
+    typeof value === "object" &&
+    cryptoKeyValue(value.publicKey) &&
+    cryptoKeyValue(value.privateKey)
+  ) {
+    return {
+      kind: "keyPair",
+      publicKey: encodeCryptoKeyRecord(value.publicKey, session),
+      privateKey: encodeCryptoKeyRecord(value.privateKey, session),
+    };
+  }
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json === "string") return { kind: "json", value: JSON.parse(json) };
+  } catch {}
+  return { kind: "undefined" };
 }
 
 function buttonName(button) {
@@ -2746,6 +2817,12 @@ class RetainedPageScriptSession extends RpcTarget {
     this.pendingExceptions = [];
     this.pendingMutations = [];
     this.pendingUpstream = [];
+    this.cryptoKeys = new Map();
+    this.cryptoKeySeq = 0;
+    this.wsSockets = new Map();
+    this.wsCloseRequests = new Map();
+    this.pageEpoch = 0;
+    this.hostFlushScheduled = false;
     this.pendingDocumentReopened = false;
     this.loadGatePending = false;
     this.loadGateSerial = 0;
@@ -3386,6 +3463,250 @@ class RetainedPageScriptSession extends RpcTarget {
     }
   }
 
+  async deliverPendingCrypto(items) {
+    const subtle = globalThis.crypto && globalThis.crypto.subtle;
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const id = Number(item.id) || 0;
+      const op = typeof item.op === "string" ? item.op : "";
+      try {
+        if (!id) throw new Error("Invalid crypto request id");
+        if (!subtle || typeof subtle[op] !== "function") {
+          throw new Error("Unsupported crypto.subtle operation: " + op);
+        }
+        const args = decodeCryptoArgs(Array.isArray(item.args) ? item.args : [], this.cryptoKeys);
+        const result = await subtle[op](...args);
+        const encoded = encodeCryptoResultValue(result, this);
+        this.ksCall("__ks.deliverCryptoResult", { id, ok: true, result: encoded });
+      } catch (err) {
+        const name = err && typeof err.name === "string" && err.name ? err.name : "OperationError";
+        const message =
+          err && typeof err.message === "string" && err.message ? err.message : errorMessage(err);
+        try {
+          this.ksCall("__ks.deliverCryptoResult", {
+            id,
+            ok: false,
+            error: { name, message },
+          });
+        } catch {}
+      }
+    }
+  }
+
+  scheduleHostFlush() {
+    if (this.closed || this.hostFlushScheduled) return;
+    this.hostFlushScheduled = true;
+    void this.withLock(() => {
+      this.hostFlushScheduled = false;
+      if (this.closed) return undefined;
+      return this.flushHostEvents({ pumpAsync: false });
+    }).catch(() => {
+      this.hostFlushScheduled = false;
+    });
+  }
+
+  deliverPageSocketEvent(payload, flush) {
+    if (this.closed) return;
+    try {
+      this.ksCall("__ks.deliverWsEvent", payload);
+    } catch {}
+    if (flush) this.scheduleHostFlush();
+  }
+
+  async handleWsEvents(events) {
+    for (const item of events) {
+      if (!item || typeof item !== "object") continue;
+      const kind = typeof item.kind === "string" ? item.kind : "";
+      try {
+        if (kind === "open") await this.connectPageSocket(item);
+        else if (kind === "send") this.sendPageSocket(item);
+        else if (kind === "close") this.closePageSocket(item);
+      } catch {}
+    }
+  }
+
+  async connectPageSocket(item) {
+    const id = Number(item.id) || 0;
+    if (!id) return;
+    const epoch = this.pageEpoch;
+    const rawUrl = typeof item.url === "string" ? item.url : "";
+    const protocols = Array.isArray(item.protocols)
+      ? item.protocols.map(String).filter((value) => value.length > 0)
+      : [];
+    let fetchUrl = rawUrl;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === "ws:") parsed.protocol = "http:";
+      else if (parsed.protocol === "wss:") parsed.protocol = "https:";
+      fetchUrl = parsed.toString();
+    } catch {
+      this.failPageSocket(id, "invalid URL");
+      return;
+    }
+    const headers = { Upgrade: "websocket" };
+    if (protocols.length > 0) headers["Sec-WebSocket-Protocol"] = protocols.join(", ");
+    let response = null;
+    let socket = null;
+    try {
+      response = await fetch(fetchUrl, { headers, redirect: "manual" });
+      socket = response && response.webSocket ? response.webSocket : null;
+      if (!socket) {
+        try {
+          await response?.body?.cancel?.();
+        } catch {}
+        this.failPageSocket(id, "WebSocket upgrade failed: HTTP " + (response?.status ?? "?"));
+        return;
+      }
+      if (this.closed || epoch !== this.pageEpoch) {
+        try {
+          socket.accept();
+        } catch {}
+        try {
+          socket.close();
+        } catch {}
+        return;
+      }
+      let protocol = "";
+      try {
+        protocol = String(response?.headers?.get?.("sec-websocket-protocol") ?? "") || "";
+      } catch {}
+      socket.accept();
+      this.wsSockets.set(id, socket);
+      this.attachPageSocketListeners(id, socket, epoch);
+      const pendingClose = this.wsCloseRequests.get(id);
+      if (pendingClose) this.wsCloseRequests.delete(id);
+      this.deliverPageSocketEvent({ id, kind: "open", protocol }, true);
+      if (pendingClose) {
+        try {
+          socket.close(pendingClose.code, pendingClose.reason);
+        } catch {}
+      }
+    } catch (err) {
+      this.wsSockets.delete(id);
+      this.failPageSocket(id, errorMessage(err));
+    }
+  }
+
+  attachPageSocketListeners(id, socket, epoch) {
+    let delivery = Promise.resolve();
+    const enqueue = (task) => {
+      delivery = delivery.then(task).catch(() => {});
+    };
+    const stale = () => this.closed || epoch !== this.pageEpoch;
+    socket.addEventListener("message", (event) => {
+      const raw = event?.data;
+      enqueue(() => {
+        if (!stale()) return this.handlePageSocketMessage(id, raw, epoch);
+        return undefined;
+      });
+    });
+    socket.addEventListener("error", () => {
+      enqueue(() => {
+        if (!stale()) this.deliverPageSocketEvent({ id, kind: "error" }, true);
+      });
+    });
+    socket.addEventListener("close", (event) => {
+      this.wsSockets.delete(id);
+      const code = typeof event?.code === "number" ? event.code : 1005;
+      const reason = String(event?.reason ?? "");
+      const wasClean = event?.wasClean !== false;
+      enqueue(() => {
+        if (!stale()) {
+          this.deliverPageSocketEvent({ id, kind: "close", code, reason, wasClean }, true);
+        }
+      });
+    });
+  }
+
+  async handlePageSocketMessage(id, raw, epoch) {
+    if (this.closed || epoch !== this.pageEpoch) return;
+    let data = raw;
+    const isBlobLike =
+      data !== null &&
+      typeof data === "object" &&
+      typeof data.arrayBuffer === "function" &&
+      !(data instanceof ArrayBuffer) &&
+      !ArrayBuffer.isView(data);
+    if (isBlobLike) {
+      try {
+        data = await data.arrayBuffer();
+      } catch {
+        return;
+      }
+      if (this.closed || epoch !== this.pageEpoch) return;
+    }
+    if (typeof data === "string") {
+      this.deliverPageSocketEvent({ id, kind: "message", text: data }, true);
+      return;
+    }
+    if (data instanceof ArrayBuffer) {
+      const view = new Uint8Array(data);
+      this.deliverPageSocketEvent({ id, kind: "message", dataBase64: bytesToBase64(view) }, true);
+      return;
+    }
+    if (ArrayBuffer.isView(data)) {
+      const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      this.deliverPageSocketEvent({ id, kind: "message", dataBase64: bytesToBase64(view) }, true);
+      return;
+    }
+    if (data !== undefined && data !== null) {
+      this.deliverPageSocketEvent({ id, kind: "message", text: String(data) }, true);
+    }
+  }
+
+  sendPageSocket(item) {
+    const id = Number(item.id) || 0;
+    const socket = this.wsSockets.get(id);
+    if (!socket) return;
+    try {
+      if (typeof item.text === "string") socket.send(item.text);
+      else if (typeof item.dataBase64 === "string") socket.send(base64ToBytes(item.dataBase64));
+    } catch {}
+  }
+
+  closePageSocket(item) {
+    const id = Number(item.id) || 0;
+    const socket = this.wsSockets.get(id);
+    const rawCode = Number(item.code);
+    const code = Number.isFinite(rawCode) && rawCode > 0 ? rawCode : 1000;
+    const reason = typeof item.reason === "string" ? item.reason : "";
+    if (!socket) {
+      this.wsCloseRequests.set(id, { code, reason });
+      return;
+    }
+    try {
+      socket.close(code, reason);
+    } catch {
+      this.deliverPageSocketEvent(
+        { id, kind: "close", code: 1006, reason: "", wasClean: false },
+        true,
+      );
+    }
+  }
+
+  failPageSocket(id, message) {
+    try {
+      console.warn("[kitesurf] WebSocket connect failed: " + message);
+    } catch {}
+    this.wsCloseRequests.delete(id);
+    this.wsSockets.delete(id);
+    this.deliverPageSocketEvent({ id, kind: "error" }, true);
+    this.deliverPageSocketEvent(
+      { id, kind: "close", code: 1006, reason: "", wasClean: false },
+      true,
+    );
+  }
+
+  closePageSockets() {
+    for (const socket of this.wsSockets.values()) {
+      try {
+        socket.close(1000, "");
+      } catch {}
+    }
+    this.wsSockets.clear();
+    this.wsCloseRequests.clear();
+  }
+
   async fetchPendingScriptLoad(item) {
     const id = item?.id;
     const url = typeof item?.url === "string" ? item.url : "";
@@ -3930,6 +4251,24 @@ class RetainedPageScriptSession extends RpcTarget {
         })();
         await Promise.race([
           batchRun,
+          new Promise((resolve) => setTimeout(resolve, capMs)),
+        ]);
+      }
+      const pendingCrypto = Array.isArray(events.pendingCrypto) ? events.pendingCrypto : [];
+      if (pendingCrypto.length > 0) {
+        busy = true;
+        didAsync = true;
+        await this.deliverPendingCrypto(pendingCrypto);
+      }
+      const pendingWsEvents = Array.isArray(events.pendingWsEvents)
+        ? events.pendingWsEvents
+        : [];
+      if (pendingWsEvents.length > 0) {
+        busy = true;
+        didAsync = true;
+        const capMs = this.initialNavigateFlush || pumpAsync ? 8000 : 1500;
+        await Promise.race([
+          this.handleWsEvents(pendingWsEvents).catch(() => {}),
           new Promise((resolve) => setTimeout(resolve, capMs)),
         ]);
       }
@@ -4633,6 +4972,9 @@ class RetainedPageScriptSession extends RpcTarget {
     if (this.inited) {
       await this.flushHostEvents({ pumpAsync: false });
     }
+    this.closePageSockets();
+    this.pageEpoch += 1;
+    this.cryptoKeys.clear();
     if (!this.inited) {
       this.initWasm(vw, vh);
     } else if (vw !== this.viewportWidth || vh !== this.viewportHeight) {
@@ -6076,6 +6418,8 @@ class RetainedPageScriptSession extends RpcTarget {
     try {
       this.closedResolve?.();
     } catch {}
+    this.closePageSockets();
+    this.cryptoKeys.clear();
     for (const stub of [this.upstream, this.outbound]) {
       try {
         stub?.[Symbol.dispose]?.();

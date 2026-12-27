@@ -53,6 +53,7 @@ fn js_illegal_constructor(
     Err(type_error("Illegal constructor"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install_cssom_extensions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -60,6 +61,7 @@ pub(super) fn install_cssom_extensions(
     style_decl_proto: ObjectId,
     token_list_proto: ObjectId,
     style_sheet_proto: ObjectId,
+    style_sheet_base_proto: ObjectId,
     css_obj: ObjectId,
 ) {
     // CSS namespace object @@toStringTag.
@@ -95,6 +97,24 @@ pub(super) fn install_cssom_extensions(
         "toStringTag",
         token_list_tag,
         false,
+    );
+
+    // StyleSheet base class; CSSStyleSheet.prototype inherits from its prototype.
+    let style_sheet_tag = intern_js_str(vm, "StyleSheet");
+    install_symbol_data(
+        vm,
+        host,
+        style_sheet_base_proto,
+        "toStringTag",
+        style_sheet_tag,
+        false,
+    );
+    install_ctor(
+        vm,
+        host,
+        "StyleSheet",
+        style_sheet_base_proto,
+        js_illegal_constructor,
     );
 
     // CSSStyleSheet: constructable methods and @@toStringTag.
@@ -647,8 +667,18 @@ pub(super) fn install_cssom_extensions(
     );
 
     // Remaining CSSRule subclasses.
-    for ctor_name in ["CSSFontFaceRule", "CSSCounterStyleRule", "CSSImportRule"] {
-        let proto = alloc_ordinary(vm, Some(css_rule_proto));
+    let rule_classes = [
+        ("CSSFontFaceRule", css_rule_proto),
+        ("CSSCounterStyleRule", css_rule_proto),
+        ("CSSImportRule", css_rule_proto),
+        ("CSSPageRule", grouping_proto),
+        ("CSSMarginRule", css_rule_proto),
+        ("CSSLayerBlockRule", grouping_proto),
+        ("CSSLayerStatementRule", css_rule_proto),
+        ("CSSFontPaletteValuesRule", css_rule_proto),
+    ];
+    for (ctor_name, parent_proto) in rule_classes {
+        let proto = alloc_ordinary(vm, Some(parent_proto));
         if ctor_name == "CSSImportRule" {
             install_accessor(
                 vm,

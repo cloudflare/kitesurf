@@ -49,6 +49,7 @@ use super::indexed_db::install_indexed_db;
 use super::viewport_navigation::install_viewport_navigation;
 use super::browser_caps::install_browser_caps;
 use super::webrtc_fonts::install_webrtc_fonts;
+use super::subtle_ws::install_subtle_ws;
 use super::window::install_window;
 
 fn window_frame_count() -> usize {
@@ -222,6 +223,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_viewport_navigation(vm, host, global);
     install_browser_caps(vm, host, global);
     install_webrtc_fonts(vm, host, global);
+    install_subtle_ws(vm, host, global);
     install_window_frames(vm, host);
     install_iframe_window_methods(vm, host);
 }

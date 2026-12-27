@@ -433,7 +433,7 @@ PerformanceObserver.prototype.takeRecords = function takeRecords() {
   this._records = [];
   return records;
 };
-PerformanceObserver.supportedEntryTypes = ["mark", "measure"];
+PerformanceObserver.supportedEntryTypes = ["mark", "measure", "navigation", "resource", "paint"];
 g.PerformanceObserver = PerformanceObserver;
 g.PerformanceObserverEntryList = PerformanceObserverEntryList;
 g.__ksNotifyPerformanceEntry = function(entry) {

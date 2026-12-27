@@ -4,8 +4,11 @@
 
 //! Element and HTMLElement/SVGElement prototype installation.
 
+use wind::error::JsError;
 use wind::host::HostHooks;
+use wind::value::Value;
 use wind::vm::Vm;
+use crate::state::with_state;
 use crate::wind_interface;
 
 use super::aria::install_aria_reflections;
@@ -145,6 +148,7 @@ wind_interface! {
         method "focus" => html_focus;
         method "blur" => html_blur;
         method "click" => html_click;
+        method "attachInternals" => attach_internals;
     }
 }
 
@@ -184,4 +188,98 @@ pub(super) fn install_element_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, p
     install_mathml_element(vm, host, protos.mathml_element);
     install_svg_element(vm, host, protos.svg_element);
     install_event_handler_props(vm, host, protos.svg_element);
+}
+
+fn attach_internals_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, message: &str) -> JsError {
+    throw_dom_exception(vm, host, "NotSupportedError", message)
+}
+
+fn disabled_features_contains(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    ctor: Value,
+    feature: &str,
+) -> bool {
+    let Ok(features) = get_prop(vm, host, ctor, "disabledFeatures") else {
+        return false;
+    };
+    if !features.is_object() {
+        return false;
+    }
+    let length = get_prop(vm, host, features, "length")
+        .ok()
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 64.0) as usize;
+    for index in 0..length {
+        let Ok(item) = get_prop(vm, host, features, &index.to_string()) else {
+            continue;
+        };
+        if str_of(vm, host, item) == feature {
+            return true;
+        }
+    }
+    false
+}
+
+fn attach_internals(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let tag = element_tag(vm, node);
+    let ctor = if tag.contains('-') {
+        with_state(|s| s.custom_elements.get(&tag).copied())
+    } else {
+        None
+    };
+    let Some(ctor) = ctor else {
+        return Err(attach_internals_error(
+            vm,
+            host,
+            "attachInternals: the element is not a custom element",
+        ));
+    };
+    let prototype = get_prop(vm, host, ctor, "prototype")
+        .ok()
+        .and_then(|value| value.as_object());
+    let upgraded = this
+        .as_object()
+        .zip(prototype)
+        .is_some_and(|(obj, proto)| vm.heap.header(obj).proto == Some(proto));
+    if !upgraded {
+        return Err(attach_internals_error(
+            vm,
+            host,
+            "attachInternals: the element is not a custom element",
+        ));
+    }
+    if disabled_features_contains(vm, host, ctor, "internals") {
+        return Err(attach_internals_error(
+            vm,
+            host,
+            "attachInternals: the element's class disables it",
+        ));
+    }
+    if get_internal(vm, host, this, "__ks_internals").is_some() {
+        return Err(attach_internals_error(
+            vm,
+            host,
+            "attachInternals: the element already has its internals",
+        ));
+    }
+    let proto = global_proto(vm, host, "ElementInternals");
+    let internals = make_plain_object_with_proto(vm, host, proto, &[]);
+    set_internal(vm, host, internals, "__ks_internals", Value::TRUE);
+    set_internal(
+        vm,
+        host,
+        internals,
+        "__ks_internals_node",
+        Value::from_u32(node.raw()),
+    );
+    set_internal(vm, host, this, "__ks_internals", internals);
+    Ok(internals)
 }

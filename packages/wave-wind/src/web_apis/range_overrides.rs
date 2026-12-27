@@ -11,19 +11,21 @@ use wind::value::Value;
 use wind::vm::{NativeFnPtr, Vm, get_own_property_desc};
 
 use crate::state::{
-    WaveWindState, install_accessor, install_ctor, install_data, install_method, make_proto,
-    with_state, with_state_mut,
+    WaveWindState, install_accessor, install_ctor, install_data, install_method, make_dom_rect,
+    make_proto, type_error, with_state, with_state_mut,
 };
-use crate::traits::WaveNode;
+use crate::traits::{WaveGeometry, WaveNode};
 
+use super::dom_exception::throw_dom_exception;
 use super::helpers::{
-    arg, get_prop_named, install_symbol_data, node_child_index, proto_of_global, registry_set,
-    str_value, value_to_number,
+    arg, define_hidden, get_hidden, get_prop_named, illegal_constructor, install_symbol_data,
+    new_object_with_proto, node_child_index, proto_of_global, registry_set, str_value,
+    value_to_number, wrap_node_value,
 };
 use super::event_overrides::call_original_method;
 use super::range::{
-    is_char_data_type, light_parent_node, range_live_split_text, range_node_length_light,
-    webidl_unsigned_long,
+    RangeNode, is_char_data_type, light_parent_node, range_live_split_text,
+    range_node_length_light, range_node_type, unwrap_range_node, webidl_unsigned_long,
 };
 use super::range_ops::{
     range_clone_range, range_collapse, range_collapsed_getter, range_common_ancestor_getter,
@@ -321,8 +323,267 @@ pub(super) fn install_character_data_range_overrides(vm: &mut Vm, host: &mut dyn
     }
 }
 
+fn static_range_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let init = arg(args, 0);
+    if !init.is_object() {
+        return Err(type_error("StaticRange: argument must be a dictionary"));
+    }
+    let sc_val = get_prop_named(vm, host, init, "startContainer")?;
+    let so_val = get_prop_named(vm, host, init, "startOffset")?;
+    let ec_val = get_prop_named(vm, host, init, "endContainer")?;
+    let eo_val = get_prop_named(vm, host, init, "endOffset")?;
+    if sc_val.is_undefined()
+        || so_val.is_undefined()
+        || ec_val.is_undefined()
+        || eo_val.is_undefined()
+    {
+        return Err(type_error(
+            "Failed to construct 'StaticRange': required member missing",
+        ));
+    }
+    let sc = unwrap_range_node(vm, host, sc_val)?;
+    let ec = unwrap_range_node(vm, host, ec_val)?;
+    for node in [sc, ec] {
+        if matches!(node, RangeNode::Attr(_)) {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "InvalidNodeTypeError",
+                "Failed to construct 'StaticRange': Attr nodes are not allowed.",
+            ));
+        }
+        if range_node_type(vm, host, node) == 10 {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "InvalidNodeTypeError",
+                "Failed to construct 'StaticRange': doctype is not valid.",
+            ));
+        }
+    }
+    let start_offset = webidl_unsigned_long(value_to_number(vm, host, so_val).unwrap_or(0.0));
+    let end_offset = webidl_unsigned_long(value_to_number(vm, host, eo_val).unwrap_or(0.0));
+    let proto = proto_of_global(vm, host, "StaticRange")?;
+    let obj = new_object_with_proto(vm, proto);
+    let sc_hidden = match sc {
+        RangeNode::Node(n) => Value::from_u32(n.raw()),
+        RangeNode::Attr(id) => Value::from_object(id),
+    };
+    let ec_hidden = match ec {
+        RangeNode::Node(n) => Value::from_u32(n.raw()),
+        RangeNode::Attr(id) => Value::from_object(id),
+    };
+    define_hidden(vm, host, obj, "__ks_start_container", sc_hidden);
+    define_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_start_offset",
+        Value::from_u32(start_offset),
+    );
+    define_hidden(vm, host, obj, "__ks_end_container", ec_hidden);
+    define_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_end_offset",
+        Value::from_u32(end_offset),
+    );
+    Ok(Value::from_object(obj))
+}
+
+fn caret_hidden_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: wind::value::ObjectId,
+) -> Result<Value, JsError> {
+    for key in [
+        "__ks_offset_node",
+        "__ks_caret_node",
+        "__ks_caret_offset_node",
+    ] {
+        let value = get_hidden(vm, host, obj, key)?;
+        if !value.is_undefined() {
+            return Ok(value);
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn caret_offset_node_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let value = caret_hidden_node(vm, host, obj)?;
+    if value.is_undefined() {
+        return Err(type_error("Illegal invocation"));
+    }
+    if value.is_object() {
+        return Ok(value);
+    }
+    let raw = value
+        .as_i32()
+        .map(|n| n as u32)
+        .or_else(|| value.as_f64().map(|n| n as u32));
+    Ok(raw
+        .and_then(NodeId::from_raw)
+        .map(|node| wrap_node_value(vm, node))
+        .unwrap_or(Value::NULL))
+}
+
+fn caret_offset_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let mut value = get_hidden(vm, host, obj, "__ks_offset")?;
+    if value.is_undefined() {
+        value = get_hidden(vm, host, obj, "__ks_caret_offset")?;
+    }
+    if value.is_undefined() {
+        return Err(type_error("Illegal invocation"));
+    }
+    Ok(value)
+}
+
+fn caret_get_client_rect(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let rect = get_hidden(vm, host, obj, "__ks_caret_rect")?;
+    if rect.is_object() {
+        return Ok(rect);
+    }
+    let value = caret_hidden_node(vm, host, obj)?;
+    if value.is_undefined() {
+        return Err(type_error("Illegal invocation"));
+    }
+    let node = if value.is_object() {
+        WaveWindState::unwrap_node(vm, value)
+    } else {
+        value
+            .as_i32()
+            .map(|n| n as u32)
+            .or_else(|| value.as_f64().map(|n| n as u32))
+            .and_then(NodeId::from_raw)
+    };
+    let (x, y, w, h) = match node {
+        Some(node) => {
+            let rect = with_state_mut(|s| s.page.bounding_client_rect(node));
+            (
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+            )
+        }
+        None => (0.0, 0.0, 0.0, 0.0),
+    };
+    Ok(make_dom_rect(vm, host, x, y, w, h))
+}
+
 pub(super) fn install_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let proto = make_proto(vm, None);
+    let abstract_proto = make_proto(vm, None);
+    install_ctor(
+        vm,
+        host,
+        "AbstractRange",
+        abstract_proto,
+        illegal_constructor,
+    );
+    let abstract_tag = str_value(vm, "AbstractRange");
+    install_symbol_data(vm, host, abstract_proto, "toStringTag", abstract_tag);
+    install_accessor(
+        vm,
+        host,
+        abstract_proto,
+        "startContainer",
+        Some(range_start_container_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        abstract_proto,
+        "startOffset",
+        Some(range_start_offset_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        abstract_proto,
+        "endContainer",
+        Some(range_end_container_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        abstract_proto,
+        "endOffset",
+        Some(range_end_offset_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        abstract_proto,
+        "collapsed",
+        Some(range_collapsed_getter),
+        None,
+    );
+    let static_proto = make_proto(vm, Some(abstract_proto));
+    let static_tag = str_value(vm, "StaticRange");
+    install_symbol_data(vm, host, static_proto, "toStringTag", static_tag);
+    install_ctor(vm, host, "StaticRange", static_proto, static_range_ctor);
+    let caret_proto = make_proto(vm, None);
+    let caret_tag = str_value(vm, "CaretPosition");
+    install_symbol_data(vm, host, caret_proto, "toStringTag", caret_tag);
+    install_ctor(vm, host, "CaretPosition", caret_proto, illegal_constructor);
+    install_accessor(
+        vm,
+        host,
+        caret_proto,
+        "offsetNode",
+        Some(caret_offset_node_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        caret_proto,
+        "offset",
+        Some(caret_offset_get),
+        None,
+    );
+    install_method(
+        vm,
+        host,
+        caret_proto,
+        "getClientRect",
+        caret_get_client_rect,
+    );
+    let proto = make_proto(vm, Some(abstract_proto));
     with_state_mut(|s| s.protos.range = Some(proto));
     let ctor = install_ctor(vm, host, "Range", proto, range_ctor);
     let tag = str_value(vm, "Range");

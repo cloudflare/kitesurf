@@ -19,15 +19,16 @@ use crate::state::{
     with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
-use crate::traits::{WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::dom_exception::throw_dom_exception;
 use super::encoding::structured_clone_inner;
 use super::helpers::{
-    arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_prop_named,
-    get_prop_str, global_object_id, global_value, illegal_constructor, json_stringify,
-    new_object_with_proto, opt_string, proto_of_global, promise_resolve, set_hidden, str_value,
-    this_obj, to_bool, value_to_number, value_to_string,
+    arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_hidden_node,
+    get_prop_named, get_prop_str, global_object_id, global_value, illegal_constructor,
+    json_stringify, new_object_with_proto, opt_string, proto_of_global, promise_resolve,
+    set_hidden, set_prop_named, str_value, this_obj, to_bool, unwrap_node_arg, value_to_number,
+    value_to_string,
 };
 
 // ---------------------------------------------------------------------------
@@ -1024,15 +1025,29 @@ pub(super) fn install_performance(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     );
     set_ctor_parent(vm, mark_ctor, entry_ctor);
     set_ctor_parent(vm, measure_ctor, entry_ctor);
+    for name in [
+        "PerformanceNavigationTiming",
+        "PerformanceResourceTiming",
+        "PerformancePaintTiming",
+    ] {
+        let subtype_proto = make_proto(vm, Some(entry_proto));
+        let subtype_ctor = install_ctor(vm, host, name, subtype_proto, illegal_constructor);
+        define_function_meta(vm, host, Value::from_object(subtype_ctor), name, 0);
+        set_ctor_parent(vm, subtype_ctor, entry_ctor);
+    }
     let detail_atom = vm.intern("detail");
     let detail_getter = vm.register_native(detail_atom, performance_detail_get);
     define_function_meta(vm, host, detail_getter, "get detail", 0);
     install_getter(vm, host, mark_proto, "detail", detail_getter);
     install_getter(vm, host, measure_proto, "detail", detail_getter);
 
-    let proto = make_proto(vm, None);
+    let event_target_proto = proto_of_global(vm, host, "EventTarget").ok().flatten();
+    let proto = make_proto(vm, event_target_proto);
     let perf_ctor = install_ctor(vm, host, "Performance", proto, illegal_constructor);
     define_function_meta(vm, host, Value::from_object(perf_ctor), "Performance", 0);
+    if let Some(event_target_ctor) = global_value(vm, "EventTarget").as_object() {
+        set_ctor_parent(vm, perf_ctor, event_target_ctor);
+    }
     install_perf_method(vm, host, proto, "now", 0, performance_now);
     install_perf_method(vm, host, proto, "mark", 1, performance_mark);
     install_perf_method(vm, host, proto, "measure", 1, performance_measure);
@@ -1416,6 +1431,8 @@ pub(super) fn install_console_override(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
 
 std::thread_local! {
     static PENDING_CE_UPGRADE: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_WHEN_DEFINED_TAG: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn html_element_ctor(
@@ -1513,9 +1530,77 @@ pub(crate) fn maybe_upgrade_custom_element(
     let Ok(prototype) = get_prop_named(vm, host, ctor, "prototype") else {
         return;
     };
-    if prototype.is_object() {
-        upgrade_element_with_ctor(vm, host, node, ctor, prototype, false);
+    let Some(proto_id) = prototype.as_object() else {
+        return;
+    };
+    let upgraded = with_state(|s| s.reflectors.get(node))
+        .is_some_and(|el| vm.heap.header(el).proto == Some(proto_id));
+    if upgraded {
+        return;
     }
+    upgrade_element_with_ctor(vm, host, node, ctor, prototype, false);
+}
+
+fn when_defined_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Option<ObjectId> {
+    let registry = global_value(vm, "customElements").as_object()?;
+    let map = get_hidden(vm, host, registry, "__ks_when_defined").ok()?;
+    map.as_object()
+}
+
+fn resolve_when_defined(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str, ctor: Value) {
+    let Some(map_id) = when_defined_map(vm, host) else {
+        return;
+    };
+    let map = Value::from_object(map_id);
+    let Ok(list) = get_prop_named(vm, host, map, name) else {
+        return;
+    };
+    if !list.is_object() {
+        return;
+    }
+    let len = array_len(vm, host, list);
+    for index in 0..len {
+        let Ok(resolve) = get_element(vm, host, list, Value::from_i32(index as i32)) else {
+            continue;
+        };
+        if is_callable(vm, resolve) {
+            let _ = vm.call_value(resolve, Value::UNDEFINED, &[ctor], host);
+        }
+    }
+    let _ = set_prop_named(vm, host, map, name, Value::UNDEFINED);
+}
+
+fn when_defined_executor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Option<Value> {
+    let registry = global_value(vm, "customElements").as_object()?;
+    let executor = get_hidden(vm, host, registry, "__ks_when_defined_executor").ok()?;
+    is_callable(vm, executor).then_some(executor)
+}
+
+fn custom_elements_when_defined_executor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(name) = PENDING_WHEN_DEFINED_TAG.with(|cell| cell.borrow_mut().pop()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let resolve = arg(args, 0);
+    let Some(map_id) = when_defined_map(vm, host) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let map = Value::from_object(map_id);
+    let existing = get_prop_named(vm, host, map, &name)?;
+    let list = if existing.is_object() {
+        existing
+    } else {
+        let array = make_js_array(vm, host, &[], None);
+        set_prop_named(vm, host, map, &name, array)?;
+        array
+    };
+    let len = array_len(vm, host, list);
+    set_element(vm, host, list, Value::from_i32(len as i32), resolve, false)?;
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn custom_elements_define(
@@ -1533,14 +1618,14 @@ pub(super) fn custom_elements_define(
     let root = with_state(|s| s.page.document_root());
     let nodes = with_state(|s| s.page.get_elements_by_tag_name(root, &name));
     with_state_mut(|s| {
-        s.custom_elements.insert(name, ctor);
+        s.custom_elements.insert(name.clone(), ctor);
     });
-    if !prototype.is_object() {
-        return Ok(Value::UNDEFINED);
+    if prototype.is_object() {
+        for node in nodes {
+            upgrade_element_with_ctor(vm, host, node, ctor, prototype, true);
+        }
     }
-    for node in nodes {
-        upgrade_element_with_ctor(vm, host, node, ctor, prototype, true);
-    }
+    resolve_when_defined(vm, host, &name, ctor);
     Ok(Value::UNDEFINED)
 }
 
@@ -1581,32 +1666,128 @@ pub(super) fn custom_elements_when_defined(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let name = arg_string(vm, host, args, 0)?;
-    let found = with_state(|s| s.custom_elements.get(&name).copied());
-    promise_resolve(vm, host, found.unwrap_or(Value::UNDEFINED))
+    if let Some(ctor) = with_state(|s| s.custom_elements.get(&name).copied()) {
+        return promise_resolve(vm, host, ctor);
+    }
+    let promise_ctor = global_value(vm, "Promise");
+    if !is_callable(vm, promise_ctor) {
+        return promise_resolve(vm, host, Value::UNDEFINED);
+    }
+    let Some(executor) = when_defined_executor(vm, host) else {
+        return promise_resolve(vm, host, Value::UNDEFINED);
+    };
+    PENDING_WHEN_DEFINED_TAG.with(|cell| cell.borrow_mut().push(name.clone()));
+    let result = vm.construct_value_with_target(host, promise_ctor, &[executor], promise_ctor);
+    PENDING_WHEN_DEFINED_TAG.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if stack.last().map(String::as_str) == Some(name.as_str()) {
+            stack.pop();
+        }
+    });
+    result
 }
 
-pub(super) fn custom_elements_noop(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+pub(super) fn custom_elements_upgrade(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> Result<Value, JsError> {
+    let root = unwrap_node_arg(vm, arg(args, 0))?;
+    let candidates = with_state(|s| {
+        let mut nodes = Vec::new();
+        if s.page.node_type(root) == 1 {
+            nodes.push(root);
+        }
+        nodes.extend(s.page.get_elements_by_tag_name(root, "*"));
+        nodes
+    });
+    for node in candidates {
+        let tag = with_state(|s| s.page.local_name(node).map(|name| name.to_string()));
+        if let Some(tag) = tag {
+            maybe_upgrade_custom_element(vm, host, node, &tag);
+        }
+    }
     Ok(Value::UNDEFINED)
 }
 
+fn custom_elements_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let proto = proto_of_global(vm, host, "CustomElementRegistry")?;
+    Ok(Value::from_object(new_object_with_proto(vm, proto)))
+}
+
 pub(super) fn install_custom_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let registry_obj = new_object_with_proto(vm, None);
-    install_method(vm, host, registry_obj, "define", custom_elements_define);
-    install_method(vm, host, registry_obj, "get", custom_elements_get);
-    install_method(vm, host, registry_obj, "getName", custom_elements_get_name);
-    install_method(
+    let registry_proto = make_proto(vm, None);
+    install_perf_method(
+        vm,
+        host,
+        registry_proto,
+        "define",
+        2,
+        custom_elements_define,
+    );
+    install_perf_method(vm, host, registry_proto, "get", 1, custom_elements_get);
+    install_perf_method(
+        vm,
+        host,
+        registry_proto,
+        "getName",
+        1,
+        custom_elements_get_name,
+    );
+    install_perf_method(
+        vm,
+        host,
+        registry_proto,
+        "whenDefined",
+        1,
+        custom_elements_when_defined,
+    );
+    install_perf_method(
+        vm,
+        host,
+        registry_proto,
+        "upgrade",
+        1,
+        custom_elements_upgrade,
+    );
+    let ctor = install_ctor(
+        vm,
+        host,
+        "CustomElementRegistry",
+        registry_proto,
+        custom_elements_ctor,
+    );
+    define_function_meta(
+        vm,
+        host,
+        Value::from_object(ctor),
+        "CustomElementRegistry",
+        0,
+    );
+    let registry_obj = new_object_with_proto(vm, Some(registry_proto));
+    let map = new_object_with_proto(vm, None);
+    define_hidden(
         vm,
         host,
         registry_obj,
-        "whenDefined",
-        custom_elements_when_defined,
+        "__ks_when_defined",
+        Value::from_object(map),
     );
-    install_method(vm, host, registry_obj, "upgrade", custom_elements_noop);
+    let executor_atom = vm.intern("whenDefinedExecutor");
+    let executor = vm.register_native(executor_atom, custom_elements_when_defined_executor);
+    define_hidden(
+        vm,
+        host,
+        registry_obj,
+        "__ks_when_defined_executor",
+        executor,
+    );
     let global = global_object_id(vm);
     install_data(
         vm,
@@ -1618,4 +1799,545 @@ pub(super) fn install_custom_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>)
         true,
         true,
     );
+    install_element_internals(vm, host);
+}
+
+// ElementInternals
+
+const INTERNALS_VALIDITY_FLAGS: [&str; 10] = [
+    "valueMissing",
+    "typeMismatch",
+    "patternMismatch",
+    "tooLong",
+    "tooShort",
+    "rangeUnderflow",
+    "rangeOverflow",
+    "stepMismatch",
+    "badInput",
+    "customError",
+];
+
+struct InternalsAriaSpec {
+    attr: &'static str,
+    keywords: &'static [&'static str],
+    invalid: Option<&'static str>,
+    default: Option<&'static str>,
+}
+
+const INTERNALS_ARIA: [(&str, InternalsAriaSpec); 8] = [
+    (
+        "role",
+        InternalsAriaSpec {
+            attr: "role",
+            keywords: &[],
+            invalid: None,
+            default: None,
+        },
+    ),
+    (
+        "ariaLabel",
+        InternalsAriaSpec {
+            attr: "aria-label",
+            keywords: &[],
+            invalid: None,
+            default: None,
+        },
+    ),
+    (
+        "ariaHidden",
+        InternalsAriaSpec {
+            attr: "aria-hidden",
+            keywords: &["true", "false"],
+            invalid: Some("false"),
+            default: Some("false"),
+        },
+    ),
+    (
+        "ariaDisabled",
+        InternalsAriaSpec {
+            attr: "aria-disabled",
+            keywords: &["true", "false"],
+            invalid: Some("false"),
+            default: Some("false"),
+        },
+    ),
+    (
+        "ariaChecked",
+        InternalsAriaSpec {
+            attr: "aria-checked",
+            keywords: &["true", "false", "mixed"],
+            invalid: None,
+            default: None,
+        },
+    ),
+    (
+        "ariaExpanded",
+        InternalsAriaSpec {
+            attr: "aria-expanded",
+            keywords: &["true", "false"],
+            invalid: None,
+            default: None,
+        },
+    ),
+    (
+        "ariaSelected",
+        InternalsAriaSpec {
+            attr: "aria-selected",
+            keywords: &["true", "false"],
+            invalid: None,
+            default: None,
+        },
+    ),
+    (
+        "ariaPressed",
+        InternalsAriaSpec {
+            attr: "aria-pressed",
+            keywords: &["true", "false", "mixed"],
+            invalid: None,
+            default: None,
+        },
+    ),
+];
+
+fn internals_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<ObjectId, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_internals")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    Ok(obj)
+}
+
+fn internals_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<(ObjectId, wave_dom::NodeId), JsError> {
+    let obj = internals_object(vm, host, this)?;
+    let node = get_hidden_node(vm, host, obj, "__ks_internals_node")?;
+    Ok((obj, node))
+}
+
+fn internals_is_form_associated(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: wave_dom::NodeId,
+) -> bool {
+    let Some(tag) = with_state(|s| s.page.local_name(node).map(|name| name.to_string())) else {
+        return false;
+    };
+    if !tag.contains('-') {
+        return false;
+    }
+    let Some(ctor) = with_state(|s| s.custom_elements.get(&tag).copied()) else {
+        return false;
+    };
+    let Ok(prototype) = get_prop_named(vm, host, ctor, "prototype") else {
+        return false;
+    };
+    let Some(proto_id) = prototype.as_object() else {
+        return false;
+    };
+    let matches = with_state(|s| s.reflectors.get(node))
+        .is_some_and(|el| vm.heap.header(el).proto == Some(proto_id));
+    if !matches {
+        return false;
+    }
+    get_prop_named(vm, host, ctor, "formAssociated")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false)
+}
+
+fn require_form_internals(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<(ObjectId, wave_dom::NodeId), JsError> {
+    let (obj, node) = internals_target(vm, host, this)?;
+    if !internals_is_form_associated(vm, host, node) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "ElementInternals: the element's class is not form-associated",
+        ));
+    }
+    Ok((obj, node))
+}
+
+fn internals_attr_get(page: &WavePage, node: wave_dom::NodeId, attr: &str) -> Option<String> {
+    page.get_attribute(node, &markup5ever::LocalName::from(attr))
+        .map(|(_, value)| value.to_owned())
+}
+
+fn internals_attr_set(node: wave_dom::NodeId, attr: &str, value: Option<&str>) {
+    let local = markup5ever::LocalName::from(attr);
+    let old = with_state_mut(|s| {
+        let prev = s
+            .page
+            .get_attribute(node, &local)
+            .map(|(_, v)| v.to_owned());
+        match value {
+            Some(text) => {
+                s.page.set_attribute(node, local, text);
+            }
+            None => {
+                s.page.remove_attribute(node, &local);
+            }
+        }
+        prev
+    });
+    crate::dom_bindings::bump_dom_epoch();
+    crate::observers::notify_attribute(node, attr, old);
+}
+
+fn find_form_by_id(page: &WavePage, node: wave_dom::NodeId, id: &str) -> Option<wave_dom::NodeId> {
+    let root = page.get_root_node(node);
+    page.get_elements_by_tag_name(root, "*")
+        .into_iter()
+        .find(|&candidate| {
+            page.namespace(candidate).is_some_and(|ns| ns.is_html())
+                && page
+                    .local_name(candidate)
+                    .is_some_and(|name| str::eq_ignore_ascii_case(name, "form"))
+                && page.get_root_node(candidate) == root
+                && page
+                    .get_attribute(candidate, &markup5ever::LocalName::from("id"))
+                    .is_some_and(|(_, value)| value == id)
+        })
+}
+
+fn internals_form_owner(page: &WavePage, node: wave_dom::NodeId) -> Option<wave_dom::NodeId> {
+    if let Some((_, id)) = page.get_attribute(node, &markup5ever::LocalName::from("form")) {
+        return (!id.is_empty())
+            .then(|| find_form_by_id(page, node, id))
+            .flatten();
+    }
+    let mut current = page.parent_node(node);
+    while let Some(parent) = current {
+        if page
+            .local_name(parent)
+            .is_some_and(|name| str::eq_ignore_ascii_case(name, "form"))
+        {
+            return Some(parent);
+        }
+        current = page.parent_node(parent);
+    }
+    None
+}
+
+fn make_internals_validity(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, flags: &[bool]) -> Value {
+    let proto = proto_of_global(vm, host, "ValidityState").ok().flatten();
+    let obj = new_object_with_proto(vm, proto);
+    let any = flags.iter().any(|on| *on);
+    for (name, &on) in INTERNALS_VALIDITY_FLAGS.iter().zip(flags.iter()) {
+        let value = if on { Value::TRUE } else { Value::FALSE };
+        define_visible(vm, host, obj, name, value);
+    }
+    let valid = if any { Value::FALSE } else { Value::TRUE };
+    define_visible(vm, host, obj, "valid", valid);
+    Value::from_object(obj)
+}
+
+fn internals_shadow_root(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (_obj, node) = internals_target(vm, host, this)?;
+    let shadow = with_state(|s| s.page.doc.element(node).and_then(|el| el.shadow_root()));
+    Ok(match shadow {
+        Some(shadow) => with_state_mut(|s| s.wrap_node(vm, shadow)),
+        None => Value::NULL,
+    })
+}
+
+fn internals_states(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = internals_object(vm, host, this)?;
+    let existing = get_hidden(vm, host, obj, "__ks_internals_states")?;
+    if existing.is_object() {
+        return Ok(existing);
+    }
+    let set_ctor = global_value(vm, "Set");
+    let states = if is_callable(vm, set_ctor) {
+        vm.construct_value_with_target(host, set_ctor, &[], set_ctor)?
+    } else {
+        Value::from_object(new_object_with_proto(vm, None))
+    };
+    set_hidden(vm, host, obj, "__ks_internals_states", states)?;
+    Ok(states)
+}
+
+fn internals_form_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (_, node) = require_form_internals(vm, host, this)?;
+    let form = with_state(|s| internals_form_owner(&s.page, node));
+    Ok(match form {
+        Some(form) => with_state_mut(|s| s.wrap_node(vm, form)),
+        None => Value::NULL,
+    })
+}
+
+fn internals_validity_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (obj, _) = require_form_internals(vm, host, this)?;
+    let existing = get_hidden(vm, host, obj, "__ks_internals_validity")?;
+    if existing.is_object() {
+        return Ok(existing);
+    }
+    let flags = vec![false; INTERNALS_VALIDITY_FLAGS.len()];
+    let validity = make_internals_validity(vm, host, &flags);
+    set_hidden(vm, host, obj, "__ks_internals_validity", validity)?;
+    Ok(validity)
+}
+
+fn internals_validation_message_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (obj, _) = require_form_internals(vm, host, this)?;
+    let message = get_hidden(vm, host, obj, "__ks_internals_message")?;
+    Ok(if message.is_undefined() {
+        str_value(vm, "")
+    } else {
+        message
+    })
+}
+
+fn internals_will_validate_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    require_form_internals(vm, host, this)?;
+    Ok(Value::TRUE)
+}
+
+fn internals_check_validity(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let (obj, _) = require_form_internals(vm, host, this)?;
+    let validity = get_hidden(vm, host, obj, "__ks_internals_validity")?;
+    let valid = if validity.is_object() {
+        get_prop_named(vm, host, validity, "valid")
+            .map(|value| to_bool(vm, value))
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    Ok(if valid { Value::TRUE } else { Value::FALSE })
+}
+
+fn internals_set_form_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (obj, _) = require_form_internals(vm, host, this)?;
+    let value = arg(args, 0);
+    set_hidden(vm, host, obj, "__ks_internals_form_value", value)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn internals_set_validity(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (obj, _) = require_form_internals(vm, host, this)?;
+    let flags_arg = arg(args, 0);
+    let mut flags = vec![false; INTERNALS_VALIDITY_FLAGS.len()];
+    if flags_arg.is_object() {
+        for (index, name) in INTERNALS_VALIDITY_FLAGS.iter().enumerate() {
+            let value = get_prop_named(vm, host, flags_arg, name)?;
+            flags[index] = to_bool(vm, value);
+        }
+    }
+    let message_arg = arg(args, 1);
+    let message = if message_arg.is_undefined() || message_arg.is_null() {
+        String::new()
+    } else {
+        value_to_string(vm, host, message_arg)?
+    };
+    let any = flags.iter().any(|on| *on);
+    if any && message.is_empty() {
+        return Err(type_error("a flag needs a message"));
+    }
+    let validity = make_internals_validity(vm, host, &flags);
+    set_hidden(vm, host, obj, "__ks_internals_validity", validity)?;
+    let stored = if any { message } else { String::new() };
+    let message_value = str_value(vm, &stored);
+    set_hidden(vm, host, obj, "__ks_internals_message", message_value)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn internals_aria_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let (obj, node) = internals_target(vm, host, this)?;
+    let spec = &INTERNALS_ARIA[magic as usize].1;
+    let raw = with_state(|s| internals_attr_get(&s.page, node, spec.attr));
+    if spec.keywords.is_empty() {
+        return Ok(match raw {
+            Some(text) => str_value(vm, &text),
+            None => Value::NULL,
+        });
+    }
+    if let Some(text) = raw {
+        let lower = text.to_ascii_lowercase();
+        let matched = spec
+            .keywords
+            .iter()
+            .find(|keyword| **keyword == lower.as_str())
+            .copied();
+        if let Some(keyword) = matched {
+            return Ok(str_value(vm, keyword));
+        }
+        return Ok(match spec.invalid {
+            Some(value) => str_value(vm, value),
+            None => Value::NULL,
+        });
+    }
+    let attr = spec.attr;
+    let key = format!("__ks_inter_aria_removed_{attr}");
+    let removed = get_hidden(vm, host, obj, &key)?;
+    if removed.as_bool() == Some(true) {
+        return Ok(Value::NULL);
+    }
+    Ok(match spec.default {
+        Some(value) => str_value(vm, value),
+        None => Value::NULL,
+    })
+}
+
+fn internals_aria_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let (obj, node) = internals_target(vm, host, this)?;
+    let spec = &INTERNALS_ARIA[magic as usize].1;
+    let value = arg(args, 0);
+    let attr = spec.attr;
+    let removed_key = format!("__ks_inter_aria_removed_{attr}");
+    if value.is_nullish() {
+        internals_attr_set(node, spec.attr, None);
+        if !spec.keywords.is_empty() {
+            set_hidden(vm, host, obj, &removed_key, Value::TRUE)?;
+        }
+    } else {
+        let text = value_to_string(vm, host, value)?;
+        internals_attr_set(node, spec.attr, Some(&text));
+        if !spec.keywords.is_empty() {
+            set_hidden(vm, host, obj, &removed_key, Value::UNDEFINED)?;
+        }
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn install_getter_fn(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    func: NativeFnPtr,
+) {
+    let atom = vm.intern(name);
+    let getter = vm.register_native(atom, func);
+    let getter_name = format!("get {name}");
+    define_function_meta(vm, host, getter, &getter_name, 0);
+    install_getter(vm, host, target, name, getter);
+}
+
+fn install_aria_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    magic: u16,
+) {
+    let atom = vm.intern(name);
+    let get = vm.register_magic_native(atom, internals_aria_get, magic);
+    let set = vm.register_magic_native(atom, internals_aria_set, magic);
+    let key = intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(get),
+        set: Some(set),
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = define_own_property(vm, host, Value::from_object(target), key, &desc);
+}
+
+fn install_element_internals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    let ctor = install_ctor(vm, host, "ElementInternals", proto, illegal_constructor);
+    define_function_meta(vm, host, Value::from_object(ctor), "ElementInternals", 0);
+    install_getter_fn(vm, host, proto, "shadowRoot", internals_shadow_root);
+    install_getter_fn(vm, host, proto, "form", internals_form_get);
+    install_getter_fn(vm, host, proto, "states", internals_states);
+    install_getter_fn(vm, host, proto, "validity", internals_validity_get);
+    install_getter_fn(
+        vm,
+        host,
+        proto,
+        "validationMessage",
+        internals_validation_message_get,
+    );
+    install_getter_fn(vm, host, proto, "willValidate", internals_will_validate_get);
+    install_perf_method(
+        vm,
+        host,
+        proto,
+        "checkValidity",
+        0,
+        internals_check_validity,
+    );
+    install_perf_method(
+        vm,
+        host,
+        proto,
+        "reportValidity",
+        0,
+        internals_check_validity,
+    );
+    install_perf_method(vm, host, proto, "setFormValue", 1, internals_set_form_value);
+    install_perf_method(vm, host, proto, "setValidity", 0, internals_set_validity);
+    for (index, entry) in INTERNALS_ARIA.iter().enumerate() {
+        install_aria_accessor(vm, host, proto, entry.0, index as u16);
+    }
 }

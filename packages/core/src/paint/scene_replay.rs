@@ -79,7 +79,7 @@ pub(crate) struct ResourceStore {
     solid_images: HashMap<u64, Color>,
     font_order: Vec<u64>,
     image_order: Vec<u64>,
-    ksq2_images: std::collections::HashSet<u64>,
+    canvas_images: std::collections::HashSet<u64>,
     font_bytes_total: usize,
     image_bytes_total: usize,
     #[cfg_attr(
@@ -107,8 +107,12 @@ pub(crate) struct ResourceStore {
 
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
-/// KSQ2 images are live canvas frames with a new hash per frame; keep only the newest two.
-const KSQ2_IMAGE_CACHE_LIMIT: usize = 2;
+/// Live canvas frames use a new hash per frame; keep only the newest two.
+const CANVAS_IMAGE_CACHE_LIMIT: usize = 2;
+/// Raw batch images at or above this size are live canvas frames, not web assets.
+const CANVAS_RAW_IMAGE_MIN_BYTES: usize = 256 * 1024;
+/// Uncompressed RGBA pixels; large raw batch images are live canvas frames.
+const IMAGE_FORMAT_RAW: u8 = 0;
 
 impl ResourceStore {
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -236,7 +240,12 @@ impl ResourceStore {
         removed
     }
 
-    fn insert_image_with_format(&mut self, key: u64, img: ImageData, ksq2: bool) {
+    #[cfg(test)]
+    fn insert_image(&mut self, key: u64, img: ImageData) {
+        self.insert_image_with_format(key, img, false);
+    }
+
+    fn insert_image_with_format(&mut self, key: u64, img: ImageData, ephemeral_canvas: bool) {
         let len = img.data.data().len();
         match opaque_solid_color(&img) {
             Some(color) => self.solid_images.insert(key, color),
@@ -246,16 +255,16 @@ impl ResourceStore {
             self.image_bytes_total = self.image_bytes_total.saturating_sub(old.data.data().len());
             self.image_order.retain(|k| *k != key);
         }
-        if ksq2 {
-            self.ksq2_images.insert(key);
+        if ephemeral_canvas {
+            self.canvas_images.insert(key);
         } else {
-            self.ksq2_images.remove(&key);
+            self.canvas_images.remove(&key);
         }
         self.image_bytes_total += len;
         self.image_order.push(key);
         self.bump_generation();
-        if ksq2 {
-            self.evict_ksq2_over(KSQ2_IMAGE_CACHE_LIMIT);
+        if ephemeral_canvas {
+            self.evict_canvas_images_over(CANVAS_IMAGE_CACHE_LIMIT);
         }
         self.evict_images_over(IMAGE_BYTES_BUDGET);
     }
@@ -265,20 +274,20 @@ impl ResourceStore {
         // A cached key is broken only after a failed upgrade; let a later engine ref retry it.
         self.broken_images.remove(&key);
         self.solid_images.remove(&key);
-        self.ksq2_images.remove(&key);
+        self.canvas_images.remove(&key);
         if let Some(old) = self.images.remove(&key) {
             self.image_bytes_total = self.image_bytes_total.saturating_sub(old.data.data().len());
             self.bump_generation();
         }
     }
 
-    fn evict_ksq2_over(&mut self, limit: usize) {
-        while self.ksq2_images.len() > limit {
+    fn evict_canvas_images_over(&mut self, limit: usize) {
+        while self.canvas_images.len() > limit {
             let Some(oldest) = self
                 .image_order
                 .iter()
                 .copied()
-                .find(|k| self.ksq2_images.contains(k))
+                .find(|k| self.canvas_images.contains(k))
             else {
                 break;
             };
@@ -358,7 +367,10 @@ impl ResourceStore {
                     continue;
                 }
                 if let Some(img) = decode_image_payload(w, h, format, hint, body.into()) {
-                    self.insert_image_with_format(hash, img, format == IMAGE_FORMAT_QUAD2X2);
+                    let raw_canvas = format == IMAGE_FORMAT_RAW
+                        && img.data.data().len() >= CANVAS_RAW_IMAGE_MIN_BYTES;
+                    let ephemeral_canvas = format == IMAGE_FORMAT_QUAD2X2 || raw_canvas;
+                    self.insert_image_with_format(hash, img, ephemeral_canvas);
                     self.broken_images.remove(&hash);
                     self.pending_images.remove(&hash);
                     stored += 1;
@@ -429,8 +441,8 @@ impl ResourceStore {
         };
         match decode_image_payload(w, h, 2, hint, bytes.into()) {
             Some(img) => {
-                let ksq2 = super::quad2x2::header_matches(bytes, w, h);
-                self.insert_image_with_format(key, img, ksq2);
+                let ephemeral_canvas = super::quad2x2::header_matches(bytes, w, h);
+                self.insert_image_with_format(key, img, ephemeral_canvas);
                 self.broken_images.remove(&key);
                 1
             }

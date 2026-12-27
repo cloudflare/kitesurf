@@ -651,6 +651,14 @@ pub struct PendingFetch {
     pub emitted: bool,
 }
 
+/// One in-flight `crypto.subtle` operation awaiting host delivery.
+pub struct PendingCrypto {
+    pub id: u32,
+    pub op: String,
+    pub args_json: String,
+    pub emitted: bool,
+}
+
 /// One dynamic `<script src>` or `<link rel=stylesheet>` awaiting host delivery.
 #[derive(Clone, Debug)]
 pub struct PendingResourceLoad {
@@ -676,6 +684,31 @@ pub enum WorkerOutboundEvent {
     Create { worker_id: u32, url: String },
     PostMessage { worker_id: u32, data_json: String },
     Terminate { worker_id: u32 },
+}
+
+/// Outbound WebSocket operation awaiting the host bridge.
+pub enum WsOutboundEvent {
+    Open {
+        id: u32,
+        url: String,
+        protocols: Vec<String>,
+    },
+    Send {
+        id: u32,
+        text: Option<String>,
+        data: Option<Vec<u8>>,
+    },
+    Close {
+        id: u32,
+        code: u16,
+        reason: String,
+    },
+}
+
+/// Live page `WebSocket` awaiting host event delivery.
+pub struct WsConnection {
+    pub obj: Value,
+    pub buffered: usize,
 }
 
 /// Dynamic observer state owned by `observers.rs` (Mutation/Resize/IntersectionObserver).
@@ -861,6 +894,16 @@ pub struct WaveWindState {
     pub pending_xhrs: Vec<PendingXhr>,
     /// Monotonic id source for `PendingXhr`.
     pub next_xhr_id: u32,
+    /// Pending `crypto.subtle` ops awaiting `__ks.deliverCryptoResult`.
+    pub pending_crypto: Vec<PendingCrypto>,
+    /// Monotonic id source for `PendingCrypto`.
+    pub next_crypto_id: u32,
+    /// Outbound WebSocket operations awaiting host drain.
+    pub ws_events: Vec<WsOutboundEvent>,
+    /// Live page WebSocket objects keyed by WebSocket id.
+    pub ws_connections: FxHashMap<u32, WsConnection>,
+    /// Monotonic id source for page WebSockets.
+    pub next_ws_id: u32,
     /// Live dedicated Worker objects keyed by `w{id}`.
     pub workers: FxHashMap<String, Value>,
     /// Monotonic id source for dedicated workers.
@@ -1028,6 +1071,11 @@ impl WaveWindState {
             next_fetch_id: 0,
             pending_xhrs: Vec::new(),
             next_xhr_id: 0,
+            pending_crypto: Vec::new(),
+            next_crypto_id: 0,
+            ws_events: Vec::new(),
+            ws_connections: FxHashMap::default(),
+            next_ws_id: 0,
             workers: FxHashMap::default(),
             next_worker_id: 0,
             worker_events: Vec::new(),
@@ -1312,6 +1360,9 @@ impl WaveWindState {
         }
         for pending in &self.pending_xhrs {
             visit(pending.xhr_obj);
+        }
+        for conn in self.ws_connections.values() {
+            visit(conn.obj);
         }
         for value in self.workers.values() {
             if value.is_object() {

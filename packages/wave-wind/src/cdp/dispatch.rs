@@ -176,6 +176,8 @@ fn dispatch_ks_bridge(
         "__ks.seedRuntime"
         | "__ks.enableAsyncFetch"
         | "__ks.deliverFetch"
+        | "__ks.deliverCryptoResult"
+        | "__ks.deliverWsEvent"
         | "__ks.drainHostEvents"
         | "__ks.pumpTimers"
         | "__ks.syncCookies"

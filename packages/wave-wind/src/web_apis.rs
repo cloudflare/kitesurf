@@ -47,6 +47,7 @@ mod indexed_db;
 mod viewport_navigation;
 mod browser_caps;
 mod webrtc_fonts;
+mod subtle_ws;
 mod window;
 mod install;
 

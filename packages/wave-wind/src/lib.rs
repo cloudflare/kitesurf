@@ -660,6 +660,11 @@ impl WaveWindEngine {
             s.pending_xhrs = Vec::new();
             s.workers = Default::default();
             s.worker_events = Vec::new();
+            s.pending_crypto = Vec::new();
+            s.ws_events = Vec::new();
+            s.ws_connections = Default::default();
+            s.pointer_lock_element = None;
+            s.last_mouse_pos = None;
             s.document_reopened = false;
             s.deferred_dom_ready = false;
             s.observers = Default::default();

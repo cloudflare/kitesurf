@@ -16,7 +16,8 @@ use wind::vm::{Vm, get_property, is_callable};
 
 use crate::state::{
     SameDocNavRecord, StateGuard, StorageEventOp, TimerEntry, TimerQueue, WaveWindHost,
-    WaveWindState, WorkerOutboundEvent, install_data, make_js_array, with_state, with_state_mut,
+    WaveWindState, WorkerOutboundEvent, WsOutboundEvent, install_data, make_js_array, with_state,
+    with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement};
@@ -42,6 +43,8 @@ pub(super) fn dispatch_host_bridge(
         "__ks.installBindings" => cdp_install_bindings(engine, params),
         "__ks.setInitScripts" => cdp_set_init_scripts(engine, params),
         "__ks.deliverWorkerEvent" => cdp_deliver_worker_event(engine, params),
+        "__ks.deliverCryptoResult" => cdp_deliver_crypto_result(engine, params),
+        "__ks.deliverWsEvent" => cdp_deliver_ws_event(engine, params),
         "__ks.deliverXhr" => cdp_deliver_xhr(engine, params),
         "__ks.deliverScriptLoad" => cdp_deliver_script_load(engine, params),
         "__ks.deliverStyleLoad" => cdp_deliver_style_load(engine, params),
@@ -620,6 +623,48 @@ pub(super) fn cdp_deliver_worker_event(
 }
 
 const XHR_DELIVER_GC_BYTES: usize = 16 * 1024;
+const CRYPTO_RESULT_HOOK: &str = "__ks_deliver_crypto_result";
+const WS_EVENT_HOOK: &str = "__ks_deliver_ws_event";
+
+fn global_prop_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str) -> Value {
+    let Some(global) = vm.global_object else {
+        return Value::UNDEFINED;
+    };
+    let atom = vm.intern(name);
+    get_property(vm, host, Value::from_object(global), atom).unwrap_or(Value::UNDEFINED)
+}
+
+fn invoke_page_delivery_hook(engine: &mut crate::WaveWindEngine, hook_name: &str, params: &Json) {
+    let payload = params.to_json_string();
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let vm = &mut engine.realm.vm;
+    let hook = global_prop_value(vm, &mut host, hook_name);
+    if is_callable(vm, hook) {
+        let arg = intern_js_str(vm, &payload);
+        let result = vm.with_rooted([hook, arg], |vm| {
+            vm.call_value(hook, Value::UNDEFINED, &[arg], &mut host)
+        });
+        if let Err(err) = result {
+            state.borrow_mut().errors.push(format!("{err:?}"));
+        }
+    }
+    settle_host_jobs(vm, &mut host);
+}
+
+pub(super) fn cdp_deliver_crypto_result(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    invoke_page_delivery_hook(engine, CRYPTO_RESULT_HOOK, params);
+    ok_true()
+}
+
+pub(super) fn cdp_deliver_ws_event(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    invoke_page_delivery_hook(engine, WS_EVENT_HOOK, params);
+    ok_true()
+}
 
 /// Delivers one async XHR reply onto its `XMLHttpRequest` object and fires its events.
 pub(super) fn cdp_deliver_xhr(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
@@ -1144,6 +1189,57 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ("bodyBase64", Json::String(base64_encode(&pending.body))),
         ]));
     }
+    let mut crypto_json = Vec::new();
+    for pending in &mut s.pending_crypto {
+        if pending.emitted {
+            continue;
+        }
+        pending.emitted = true;
+        let args = super::json::parse_json(&pending.args_json).unwrap_or(Json::Array(Vec::new()));
+        crypto_json.push(json_obj(vec![
+            ("id", Json::Number(f64::from(pending.id))),
+            ("op", Json::String(pending.op.clone())),
+            ("args", args),
+        ]));
+    }
+    let ws_events = std::mem::take(&mut s.ws_events);
+    let mut ws_json = Vec::with_capacity(ws_events.len());
+    for event in ws_events {
+        match event {
+            WsOutboundEvent::Open { id, url, protocols } => {
+                let protocols = Json::Array(protocols.into_iter().map(Json::String).collect());
+                ws_json.push(json_obj(vec![
+                    ("kind", Json::String("open".to_owned())),
+                    ("id", Json::Number(f64::from(id))),
+                    ("url", Json::String(url)),
+                    ("protocols", protocols),
+                ]));
+            }
+            WsOutboundEvent::Send { id, text, data } => {
+                if let Some(conn) = s.ws_connections.get_mut(&id) {
+                    conn.buffered = 0;
+                }
+                let mut fields = vec![
+                    ("kind", Json::String("send".to_owned())),
+                    ("id", Json::Number(f64::from(id))),
+                ];
+                if let Some(text) = text {
+                    fields.push(("text", Json::String(text)));
+                } else if let Some(data) = data {
+                    fields.push(("dataBase64", Json::String(base64_encode(&data))));
+                }
+                ws_json.push(json_obj(fields));
+            }
+            WsOutboundEvent::Close { id, code, reason } => {
+                ws_json.push(json_obj(vec![
+                    ("kind", Json::String("close".to_owned())),
+                    ("id", Json::Number(f64::from(id))),
+                    ("code", Json::Number(f64::from(code))),
+                    ("reason", Json::String(reason)),
+                ]));
+            }
+        }
+    }
     let mut script_load_json = Vec::with_capacity(s.pending_script_loads.len());
     for load in &s.pending_script_loads {
         let crossorigin = wave_dom::NodeId::from_raw(load.node_raw)
@@ -1251,6 +1347,8 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("bindings", Json::Array(binding_json)),
         ("pendingFetches", Json::Array(pending_json)),
         ("pendingXhrs", Json::Array(xhr_json)),
+        ("pendingCrypto", Json::Array(crypto_json)),
+        ("pendingWsEvents", Json::Array(ws_json)),
         ("pendingScriptLoads", Json::Array(script_load_json)),
         ("pendingStyleLoads", Json::Array(style_load_json)),
         ("pendingImageLoads", Json::Array(image_load_json)),

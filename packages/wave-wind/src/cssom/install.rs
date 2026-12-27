@@ -36,7 +36,8 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let object_proto = vm.intrinsics.object_proto;
     let style_decl_proto = alloc_ordinary(vm, object_proto);
     let token_list_proto = alloc_ordinary(vm, object_proto);
-    let style_sheet_proto = alloc_ordinary(vm, object_proto);
+    let style_sheet_base_proto = alloc_ordinary(vm, object_proto);
+    let style_sheet_proto = alloc_ordinary(vm, Some(style_sheet_base_proto));
 
     with_state_mut(|s| {
         s.protos.css_style_declaration = Some(style_decl_proto);
@@ -70,6 +71,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         style_decl_proto,
         token_list_proto,
         style_sheet_proto,
+        style_sheet_base_proto,
         css_obj,
     );
     install_typed_om(vm, host);

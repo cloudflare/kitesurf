@@ -5,17 +5,18 @@
 //! DOMRect, DOMPoint and DOMQuad prototypes, constructors and helpers.
 
 use wind::error::JsError;
-use wind::host::HostHooks;
+use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
-use wind::vm::Vm;
+use wind::vm::{NativeFnPtr, Vm, define_own_property, get_element};
 use crate::state::{
-    install_accessor, install_ctor, install_data, install_method, make_dom_rect, make_proto,
+    install_accessor, install_ctor, install_data, install_method, make_dom_rect, make_js_array,
+    make_proto, type_error, with_state,
 };
 
 use super::helpers::{
-    arg, arg_f64, declare_hidden_proto, f64_of, get_internal, get_prop, global_value, hidden_proto,
-    install_to_string_tag, make_plain_object, make_plain_object_with_proto, set_internal,
-    set_reflector_proto,
+    arg, arg_f64, arg_webidl_u32, ctor_illegal, declare_hidden_proto, f64_of, get_internal,
+    get_prop, global_value, hidden_proto, install_to_string_tag, make_plain_object,
+    make_plain_object_with_proto, set_internal, set_reflector_proto,
 };
 use super::install::DomProtos;
 
@@ -795,12 +796,262 @@ fn install_dom_quad_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, ctor, "fromQuad", dom_quad_from_quad);
 }
 
+fn array_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> usize {
+    get_prop(vm, host, value, "length")
+        .ok()
+        .and_then(|v| {
+            v.as_i32()
+                .map(|n| n.max(0) as usize)
+                .or_else(|| v.as_f64().map(|n| n.max(0.0) as usize))
+        })
+        .unwrap_or(0)
+}
+
+fn dom_rect_list_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<Value, JsError> {
+    if let Some(array) = get_internal(vm, host, this, "__ks_rects")
+        && array.is_object()
+    {
+        return Ok(array);
+    }
+    Err(type_error("Illegal invocation"))
+}
+
+fn dom_rect_list_length(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let array = dom_rect_list_array(vm, host, this)?;
+    Ok(Value::from_i32(array_length(vm, host, array) as i32))
+}
+
+fn dom_rect_list_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let array = dom_rect_list_array(vm, host, this)?;
+    let index = arg_webidl_u32(vm, host, args, 0) as usize;
+    if index >= array_length(vm, host, array) {
+        return Ok(Value::NULL);
+    }
+    Ok(get_element(vm, host, array, Value::from_i32(index as i32)).unwrap_or(Value::UNDEFINED))
+}
+
+fn dom_rect_list_iterator(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let array = dom_rect_list_array(vm, host, this)?;
+    let proto = hidden_proto(vm, "__ks_dom_rect_list_iter_proto");
+    let iter = make_plain_object_with_proto(vm, host, proto, &[]);
+    if iter.as_object().is_some() {
+        set_internal(vm, host, iter, "__ks_iter_items", array);
+        set_internal(vm, host, iter, "__ks_iter_index", Value::from_i32(0));
+    }
+    Ok(iter)
+}
+
+fn dom_rect_list_iter_next(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let items = get_internal(vm, host, this, "__ks_iter_items")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let index = get_internal(vm, host, this, "__ks_iter_index")
+        .and_then(|v| v.as_i32())
+        .unwrap_or(0);
+    if index < 0 || index as usize >= array_length(vm, host, items) {
+        return Ok(make_plain_object(
+            vm,
+            host,
+            &[("value", Value::UNDEFINED), ("done", Value::TRUE)],
+        ));
+    }
+    let value = get_element(vm, host, items, Value::from_i32(index)).unwrap_or(Value::UNDEFINED);
+    set_internal(
+        vm,
+        host,
+        this,
+        "__ks_iter_index",
+        Value::from_i32(index + 1),
+    );
+    Ok(make_plain_object(
+        vm,
+        host,
+        &[("value", value), ("done", Value::FALSE)],
+    ))
+}
+
+fn dom_rect_list_iter_self(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(this)
+}
+
+fn install_symbol_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    symbol_name: &str,
+    func: NativeFnPtr,
+) {
+    let symbol_ctor = global_value(vm, host, "Symbol");
+    if !symbol_ctor.is_object() {
+        return;
+    }
+    let Ok(symbol) = get_prop(vm, host, symbol_ctor, symbol_name) else {
+        return;
+    };
+    let atom = vm.intern(&format!("[Symbol.{symbol_name}]"));
+    let function = vm.register_native(atom, func);
+    let desc = PropDesc::data(function, true, false, true);
+    let _ = define_own_property(vm, host, Value::from_object(target), symbol, &desc);
+}
+
+fn make_dom_rect_list(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, items: &[Value]) -> Value {
+    let proto = hidden_proto(vm, "__ks_dom_rect_list_proto");
+    let obj = make_plain_object_with_proto(vm, host, proto, &[]);
+    if let Some(id) = obj.as_object() {
+        for (index, item) in items.iter().enumerate() {
+            let key = index.to_string();
+            install_data(vm, host, id, &key, *item, false, true, true);
+        }
+        let array = make_js_array(vm, host, items, None);
+        set_internal(vm, host, obj, "__ks_rects", array);
+    }
+    obj
+}
+
+fn dom_rect_list_from_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Value {
+    let len = get_prop(vm, host, value, "length")
+        .ok()
+        .and_then(|v| {
+            v.as_i32()
+                .map(|n| n.max(0) as usize)
+                .or_else(|| v.as_f64().map(|n| n.max(0.0) as usize))
+        })
+        .unwrap_or(0)
+        .min(4096);
+    let mut items = Vec::with_capacity(len);
+    for index in 0..len {
+        items.push(
+            get_element(vm, host, value, Value::from_i32(index as i32)).unwrap_or(Value::UNDEFINED),
+        );
+    }
+    make_dom_rect_list(vm, host, &items)
+}
+
+fn call_client_rects(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    key: &str,
+) -> Result<Value, JsError> {
+    let Some(original) = hidden_proto(vm, key) else {
+        return Ok(make_dom_rect_list(vm, host, &[]));
+    };
+    let result = vm.call_value(Value::from_object(original), this, args, host)?;
+    Ok(dom_rect_list_from_value(vm, host, result))
+}
+
+fn element_get_client_rects_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    call_client_rects(vm, host, this, args, "__ks_orig_element_get_client_rects")
+}
+
+fn range_get_client_rects_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    call_client_rects(vm, host, this, args, "__ks_orig_range_get_client_rects")
+}
+
+fn wrap_client_rects(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: ObjectId,
+    key: &str,
+    wrapper: NativeFnPtr,
+) {
+    let Ok(original) = get_prop(vm, host, Value::from_object(proto), "getClientRects") else {
+        return;
+    };
+    if !wind::vm::is_callable(vm, original) {
+        return;
+    }
+    let Some(original_id) = original.as_object() else {
+        return;
+    };
+    declare_hidden_proto(vm, key, original_id);
+    install_method(vm, host, proto, "getClientRects", wrapper);
+}
+
+fn install_client_rects_wrappers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(proto) = with_state(|s| s.protos.element) {
+        wrap_client_rects(
+            vm,
+            host,
+            proto,
+            "__ks_orig_element_get_client_rects",
+            element_get_client_rects_list,
+        );
+    }
+    if let Some(proto) = with_state(|s| s.protos.range) {
+        wrap_client_rects(
+            vm,
+            host,
+            proto,
+            "__ks_orig_range_get_client_rects",
+            range_get_client_rects_list,
+        );
+    }
+}
+
+fn install_dom_rect_list_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_dom_rect_list_proto", proto);
+    install_to_string_tag(vm, host, proto, "DOMRectList");
+    install_accessor(vm, host, proto, "length", Some(dom_rect_list_length), None);
+    install_method(vm, host, proto, "item", dom_rect_list_item);
+    install_symbol_method(vm, host, proto, "iterator", dom_rect_list_iterator);
+    install_ctor(vm, host, "DOMRectList", proto, ctor_illegal);
+    let iter_proto = make_proto(vm, None);
+    declare_hidden_proto(vm, "__ks_dom_rect_list_iter_proto", iter_proto);
+    install_method(vm, host, iter_proto, "next", dom_rect_list_iter_next);
+    install_symbol_method(vm, host, iter_proto, "iterator", dom_rect_list_iter_self);
+}
+
 pub(super) fn install_geometry_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     protos: &DomProtos,
 ) {
     install_dom_rect_extras(vm, host, protos);
+    install_dom_rect_list_proto(vm, host);
     install_dom_point_protos(vm, host);
     install_dom_quad_proto(vm, host);
+    crate::register_late_install(install_client_rects_wrappers);
+    super::animations::register_install();
 }
