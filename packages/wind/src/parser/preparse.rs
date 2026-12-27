@@ -68,6 +68,7 @@ pub(crate) fn entry_min_bytes(
 
 /// Parses a deferred function slice while allowing zero-AST preparsing only for nested
 /// child functions (`lazy_depth > 2`), so the deferred root body itself always builds AST.
+#[cfg(test)]
 pub(crate) fn parse_lazy_entry_rules(
     source: &str,
     atoms: &mut AtomTable,

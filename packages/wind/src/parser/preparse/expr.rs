@@ -550,7 +550,6 @@ impl Parser<'_> {
                 Some(Lhs::Other)
             }
             Kw::This if self.lazy_user == 0 || (!self.ctx.in_arrow && !self.ctx.class_init) => {
-                let bytes = self.source.as_bytes();
                 let end = self.cur.span.end as usize;
                 match self.pp_dot_chain_member(end) {
                     Ok(true) => return Some(Lhs::Member),

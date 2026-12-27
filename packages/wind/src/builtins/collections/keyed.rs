@@ -5,8 +5,8 @@
 //! Keyed access to the `Map` and `Set` tables of a heap, by the payload index of their object.
 //! `(Value, Value)` entries select a `Map` and `Value` entries a `Set`.
 
-use crate::builtins::collections_ops::{hash_parts, same_value_zero_parts};
 use crate::heap::arena::BufferBytes;
+use crate::builtins::collections_ops::{hash_parts, same_value_zero_parts};
 use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
 use crate::string::StringArena;
@@ -295,14 +295,6 @@ pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     }
 }
 
-pub(crate) fn map_delete(vm: &mut Vm, payload: u32, key: Value) -> bool {
-    remove::<(Value, Value)>(vm, payload, key)
-}
-
-pub(crate) fn set_delete(vm: &mut Vm, payload: u32, key: Value) -> bool {
-    remove::<Value>(vm, payload, key)
-}
-
 #[inline(always)]
 pub(super) fn canonical_key(key: Value) -> Value {
     if key.to_bits() == (-0.0_f64).to_bits() {
@@ -387,14 +379,6 @@ pub(super) fn clear<E: Entry>(vm: &mut Vm, payload: u32) {
         let after = table.buffer_bytes();
         ((), Some((before, after)))
     });
-}
-
-pub(crate) fn map_clear(vm: &mut Vm, payload: u32) {
-    clear::<(Value, Value)>(vm, payload);
-}
-
-pub(crate) fn set_clear(vm: &mut Vm, payload: u32) {
-    clear::<Value>(vm, payload);
 }
 
 pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {

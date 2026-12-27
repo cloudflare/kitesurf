@@ -7,7 +7,7 @@
 use crate::builtins::{R, arg, err, proxy};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind};
-use crate::value::{ObjectId, ShapeId, Value};
+use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
 use super::imp::{Host, bump_proto, is_proxy_header, nn, parse_proto};
@@ -124,41 +124,6 @@ pub(super) fn object_set_prototype_of(
         return Err(refused_proto(vm, id));
     }
     Ok(target)
-}
-
-/// Walks `first`'s prototype chain for `Object.prototype.isPrototypeOf` without call setup.
-/// Proxies, host objects, and non-object receivers fall back to `proto_is_prototype_of`.
-#[inline(never)]
-#[optimize(size)]
-pub(crate) fn is_prototype_of_shortcut(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {
-    if argc == 0 {
-        return Value::FALSE;
-    }
-    let Some(mut cur) = first.as_object() else {
-        return Value::FALSE;
-    };
-    let Some(wanted) = this.as_object() else {
-        return Value::EMPTY;
-    };
-    loop {
-        let Some((word0, _, word3)) = vm.heap.array_header_words(cur) else {
-            return Value::EMPTY;
-        };
-        let kind = (word3 >> 16) & 0xFF;
-        if kind == ObjectKind::Proxy as u64
-            || kind == ObjectKind::Host as u64
-            || word0 as u32 == ShapeId::PROXY.0
-        {
-            return Value::EMPTY;
-        }
-        let Some(proto) = ObjectId::from_raw((word0 >> 32) as u32) else {
-            return Value::FALSE;
-        };
-        if proto == wanted {
-            return Value::TRUE;
-        }
-        cur = proto;
-    }
 }
 
 #[cfg(test)]

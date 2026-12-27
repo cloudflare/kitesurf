@@ -12,6 +12,7 @@ use super::{
     node_power, reverse_range,
 };
 
+#[cfg(test)]
 const MAX_RETAINED_TEMP: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +180,7 @@ impl PowerSortMachine {
             g_after: GallopAfter::MergeAtSkipA,
         }
     }
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_done(&self) -> bool {
         self.phase == Phase::Done
@@ -186,6 +188,7 @@ impl PowerSortMachine {
     pub(crate) fn take_values(&mut self) -> Vec<Value> {
         core::mem::take(&mut self.values)
     }
+    #[cfg(test)]
     pub(crate) fn release_buffers(&mut self) {
         self.values = Vec::new();
         self.phase = Phase::Done;

@@ -4,6 +4,7 @@
 
 //! `instanceof` and `Function.prototype[Symbol.hasInstance]`.
 
+use crate::builtins::to_bool;
 use super::*;
 
 pub(crate) fn instance_of_operator(

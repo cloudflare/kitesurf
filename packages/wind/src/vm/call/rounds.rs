@@ -37,35 +37,6 @@ pub(super) fn enter_fast_round(vm: &Vm) -> Option<u32> {
     Some(rounds)
 }
 
-/// Counts one fast round and reserves one unit of work, returning the round count and the fuel
-/// left, or `None` when the round must take the slow path.
-#[inline(always)]
-pub(super) fn fast_round_fuel(vm: &Vm) -> Option<(u32, Option<u64>)> {
-    let rounds = enter_fast_round(vm)?;
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
-    } else if vm.fuel <= 1 {
-        return None;
-    } else {
-        Some(vm.fuel - 1)
-    };
-    Some((rounds, next_fuel))
-}
-
-/// Records the round count and reserved fuel of a fast round.
-#[inline(always)]
-pub(super) fn commit_round(
-    tier_up: &mut crate::vm::TierUpState,
-    fuel: &mut u64,
-    rounds: u32,
-    next_fuel: Option<u64>,
-) {
-    tier_up.rounds = rounds;
-    if let Some(left) = next_fuel {
-        *fuel = left;
-    }
-}
-
 #[cfg(test)]
 #[inline]
 pub(super) fn poison_unwritten(regs: &mut [Value], from: usize, to: usize) {
@@ -194,9 +165,6 @@ const METHOD: usize = 0;
 const SOURCE: usize = 1;
 const CALLBACK: usize = 2;
 const THIS: usize = 3;
-/// The index of the current element. For a map or a set it is where to look for the next one,
-/// as entries can move while the function runs.
-const POSITION: usize = 4;
 const END: usize = 5;
 /// The list that is being filled or the value so far. It is empty while `reduce` has none, and
 /// the first element then takes its place.

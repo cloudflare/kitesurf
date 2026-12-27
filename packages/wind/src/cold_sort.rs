@@ -47,6 +47,7 @@ pub(crate) fn cold_sort_pages_desc(slice: &mut [(u32, u8)]) {
 /// Sorts strings by their byte order with the same heap sort.
 #[cold]
 #[optimize(size)]
+#[cfg(feature = "intl")]
 pub(crate) fn cold_sort_strings(slice: &mut [String]) {
     heapsort(slice, &mut |left, right| left.cmp(right));
 }
@@ -63,6 +64,7 @@ pub(crate) fn cold_sort_strings_utf16(slice: &mut [String]) {
 /// Sorts string references by their byte order with the same heap sort.
 #[cold]
 #[optimize(size)]
+#[cfg(feature = "intl")]
 pub(crate) fn cold_sort_strs(slice: &mut [&str]) {
     heapsort(slice, &mut |left, right| left.cmp(right));
 }
@@ -70,6 +72,7 @@ pub(crate) fn cold_sort_strs(slice: &mut [&str]) {
 /// Sorts `(key, value)` string pairs ascending with the same heap sort.
 #[cold]
 #[optimize(size)]
+#[cfg(feature = "intl")]
 pub(crate) fn cold_sort_string_pairs(slice: &mut [(String, String)]) {
     heapsort(slice, &mut |left, right| left.cmp(right));
 }
@@ -77,6 +80,7 @@ pub(crate) fn cold_sort_string_pairs(slice: &mut [(String, String)]) {
 /// Sorts `(key, value)` string pairs by key with the same heap sort.
 #[cold]
 #[optimize(size)]
+#[cfg(feature = "intl")]
 pub(crate) fn cold_sort_string_pairs_by_key(slice: &mut [(String, String)]) {
     heapsort(slice, &mut |left, right| left.0.cmp(&right.0));
 }

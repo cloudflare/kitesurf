@@ -100,26 +100,6 @@ impl PreludeSpec {
         })
     }
 
-    /// Compiles the prelude once and calls its result with `this` and `args`.
-    #[optimize(size)]
-    pub(crate) fn invoke(
-        &self,
-        vm: &mut Vm,
-        host: &mut dyn HostHooks<Vm>,
-        this: Value,
-        args: &[Value],
-    ) -> R<Value> {
-        with_roots(vm, |vm| {
-            vm.root_temp(this);
-            for &arg in args {
-                vm.root_temp(arg);
-            }
-            let implementation = self.ensure(vm, host)?;
-            vm.root_temp(implementation);
-            vm.call_value(implementation, this, args, host)
-        })
-    }
-
     /// Compiles the prelude once and calls its result with `magic` prepended to `args`.
     #[optimize(size)]
     pub(crate) fn invoke_magic(

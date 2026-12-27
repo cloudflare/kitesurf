@@ -364,6 +364,7 @@ impl ArenaMeta {
     }
 
     #[inline(always)]
+    #[cfg(test)]
     pub(super) fn free_capacity(&self) -> usize {
         self.free.capacity()
     }

@@ -985,7 +985,7 @@ fn replace_complex(
         );
         return match exec_all_global(vm, plain, input, ranges_only)? {
             engine::GlobalMatches::Empty => Ok(sv(input)),
-            engine::GlobalMatches::Ranges(mut ranges) => match replacement {
+            engine::GlobalMatches::Ranges(ranges) => match replacement {
                 Replacement::Function(function) => {
                     call_replacer_ranges(vm, host, function, input, &ranges)
                 }

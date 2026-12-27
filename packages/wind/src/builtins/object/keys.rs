@@ -489,34 +489,6 @@ pub(crate) fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bo
     own_key_values(vm, host, arg(args, 0), symbols)
 }
 
-/// Returns an empty array for primitives and shaped objects without visible own symbols.
-/// Nullish inputs, proxies, host objects, dictionaries, and symbol-bearing shapes fall back.
-#[inline(never)]
-#[optimize(size)]
-pub(crate) fn get_own_property_symbols_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
-    if argc == 0 || first.is_nullish() {
-        return Value::EMPTY;
-    }
-    let Some(id) = first.as_object() else {
-        return crate::vm::new_array(vm, ElementsKind::Empty);
-    };
-    let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
-        return Value::EMPTY;
-    };
-    let kind = (word3 >> 16) & 0xFF;
-    let shape = ShapeId(word0 as u32);
-    if kind == ObjectKind::Proxy as u64
-        || kind == ObjectKind::Host as u64
-        || (shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY && !shape.is_dynamic())
-    {
-        return Value::EMPTY;
-    }
-    if vm.heap.shapes.has_symbol(shape) {
-        return Value::EMPTY;
-    }
-    crate::vm::new_array(vm, ElementsKind::Empty)
-}
-
 #[cfg(test)]
 mod tests {
     fn check(source: &str, expected: &str) {

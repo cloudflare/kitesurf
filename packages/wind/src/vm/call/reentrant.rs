@@ -17,9 +17,7 @@ use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::frame::{FRAME_COLLECTS, FRAME_IS_GUARDED, FRAME_IS_INVOKE, MAX_CALL_DEPTH};
-use super::super::{
-    ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, NativeCallGuard, RunStep, Vm, VmRunGuard,
-};
+use super::super::{NATIVE_WORK_PER_STEP, NativeCallGuard, RunStep, Vm, VmRunGuard};
 use super::start::{Place, Target, closure_parts, find_plain, pass, push, target_cached};
 use super::{
     ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,

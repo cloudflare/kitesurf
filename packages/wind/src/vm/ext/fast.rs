@@ -17,7 +17,7 @@ use crate::heap::{CompiledHandle, FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_S
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::dispatch_cold::{Pin, bool_value, compare_fast, ext_ordered_opcode, ext_strict_not_eq};
 use crate::vm::fast_ops::{loose_eq_fast, loose_eq_prim};
-use crate::vm::{Vm, ic_cold, instance_of, iter, keyed, ops, upvalue};
+use crate::vm::{Vm, instance_of, iter, keyed, ops, upvalue};
 
 use super::{ExtArgs, skip_empty_scope_step};
 

@@ -41,6 +41,7 @@ impl DenseHit {
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn dense_index_value(index: u32) -> Value {
     debug_assert!(index <= i32::MAX as u32);
@@ -58,6 +59,7 @@ fn bound_slice<T>(data: &[T], bound: u32, rev: bool) -> Option<&[T]> {
 }
 
 /// Dense shortcut search: `None` bails to the generic path, `Some` carries the hit.
+#[cfg(test)]
 #[inline(always)]
 fn shortcut_search<const REV: bool>(
     vm: &mut Vm,
@@ -98,6 +100,7 @@ fn shortcut_search<const REV: bool>(
     Some(hit)
 }
 
+#[cfg(test)]
 pub(crate) fn search_shortcut_fwd(
     vm: &mut Vm,
     array: Value,
@@ -119,6 +122,7 @@ pub(crate) fn search_shortcut_fwd(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> Value {
     let Some(hit) = shortcut_search::<true>(vm, array, wanted, IndexEqMode::StrictEq) else {
         return Value::EMPTY;

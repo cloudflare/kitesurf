@@ -752,35 +752,6 @@ pub(crate) fn json_parse_shortcut(vm: &mut Vm, id: crate::value::StringId) -> Va
     }
 }
 
-/// Fast path for 1- and 2-argument `JSON.stringify` native shortcuts.
-/// Returns `Value::EMPTY` on fallback or error so `json_stringify` handles throws.
-#[inline(never)]
-pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> u64 {
-    if argc == 2 {
-        return json_stringify_2_shortcut(vm, first, second);
-    }
-    if argc != 1 {
-        return Value::EMPTY.to_bits();
-    }
-    match super::json_codec::json_stringify_direct(vm, first, "") {
-        Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
-        Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
-        Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
-    }
-}
-
-#[inline(never)]
-fn json_stringify_2_shortcut(vm: &mut Vm, value: Value, replacer: Value) -> u64 {
-    if replacer.is_object() {
-        return Value::EMPTY.to_bits();
-    }
-    match super::json_codec::json_stringify_direct(vm, value, "") {
-        Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
-        Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
-        Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
-    }
-}
-
 /// Installs the `JSON` namespace and its methods into the realm.
 #[optimize(size)]
 #[inline(never)]

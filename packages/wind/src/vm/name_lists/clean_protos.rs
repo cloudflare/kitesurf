@@ -143,59 +143,6 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     true
 }
 
-pub(crate) fn clean_to_string_protos(vm: &mut Vm) -> bool {
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    if vm
-        .name_lists
-        .tables()
-        .is_some_and(|t| t.clean_to_string_protos == Some(epoch))
-    {
-        return true;
-    }
-    let Some(obj_proto) = vm.intrinsics.object_proto else {
-        return false;
-    };
-    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    let header = vm.heap.header(obj_proto);
-    let clean_obj = header.proto.is_none()
-        && header.kind == ObjectKind::Ordinary
-        && header.shape != ShapeId::PROXY
-        && vm.global_object != Some(obj_proto)
-        && own_private(vm, obj_proto, tag_atom).is_none();
-    if !clean_obj {
-        return false;
-    }
-    let protos = [
-        vm.intrinsics.array_proto,
-        vm.intrinsics.regexp_proto,
-        vm.intrinsics.function_proto,
-        vm.intrinsics.string_proto,
-        vm.intrinsics.number_proto,
-        vm.intrinsics.boolean_proto,
-    ];
-    for proto in protos {
-        let Some(p) = proto else {
-            return false;
-        };
-        let header = vm.heap.header(p);
-        let clean = header.proto == Some(obj_proto)
-            && !matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
-            && header.shape != ShapeId::PROXY
-            && vm.global_object != Some(p)
-            && own_private(vm, p, tag_atom).is_none();
-        if !clean {
-            return false;
-        }
-    }
-    watch(vm, obj_proto, None);
-    for p in protos.into_iter().flatten() {
-        watch(vm, p, None);
-    }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    vm.name_lists.tables_mut().clean_to_string_protos = Some(epoch);
-    true
-}
-
 fn has_data_object(vm: &Vm, id: ObjectId, atom: Atom, expected: ObjectId) -> bool {
     own_private(vm, id, atom)
         .is_some_and(|(flags, val, _)| !flags.is_accessor() && val == Value::from_object(expected))

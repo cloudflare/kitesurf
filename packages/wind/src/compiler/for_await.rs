@@ -18,7 +18,7 @@ use crate::parser::ast::{
 use crate::value::Value;
 
 use super::stmt_using::collect_using_range_entries;
-use super::{BlockExit, Ctx, R, STATE_NORMAL, STATE_THROW, lexical_binding_kind, lexical_for_head};
+use super::{BlockExit, Ctx, R, STATE_THROW, lexical_binding_kind, lexical_for_head};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IterKind {

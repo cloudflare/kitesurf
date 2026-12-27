@@ -445,6 +445,7 @@ impl StringArena {
     /// Returns flat ASCII bytes for static and `JsStringData` ASCII strings without sret.
     /// Slices, Latin-1, UTF-16, wide blocks, and ropes return `None` for the caller's fallback.
     #[inline(always)]
+    #[cfg(test)]
     pub(crate) fn ascii_bytes(&self, id: StringId) -> Option<&[u8]> {
         if !id.is_gc_managed() {
             let raw = id.0 as usize;

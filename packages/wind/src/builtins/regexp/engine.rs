@@ -966,26 +966,6 @@ pub(super) fn exec_ascii_cached(
     })
 }
 
-/// Resolves an uncached or evicted pattern handle in `PATTERN_CACHE` and remembers it on
-/// `regexp`. Returns `0` when the pattern is not yet compiled in the cache.
-#[inline(never)]
-#[optimize(size)]
-pub(super) fn resolve_handle(vm: &mut Vm, regexp: ObjectId, flags: RegExpFlags) -> u64 {
-    let data = vm.heap.header(regexp).regexp_data();
-    let resolved = PATTERN_CACHE.with(|cell| {
-        cell.borrow_mut()
-            .resolve_cached(vm, &data, flags)
-            .map(|(_, handle, was_cached)| (handle, was_cached))
-    });
-    let Some((handle, was_cached)) = resolved else {
-        return 0;
-    };
-    if !was_cached {
-        remember_handle(vm, regexp, handle);
-    }
-    u64::from(handle.slot) | (u64::from(handle.stamp) << 32)
-}
-
 /// Lends the capture slice populated by the immediately preceding ASCII match hit.
 /// Resets oversized scratch buffers before dropping the thread-local borrow.
 pub(super) fn with_last_captures<T>(run: impl FnOnce(&[Option<Range<usize>>]) -> T) -> T {

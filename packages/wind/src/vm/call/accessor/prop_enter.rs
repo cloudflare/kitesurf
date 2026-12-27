@@ -6,20 +6,19 @@
 //! Returning `Option<Resume>` avoids leaving the inner interpreter loop and reloading the frame.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{Entry, IcKind, InlineCache};
+use crate::compiler::bytecode::{IcKind, InlineCache};
 use crate::heap::ObjectKind;
 use crate::value::{ObjectId, ShapeId, Value};
 
-use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
-use super::super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
+use super::super::super::frame::NO_RESULT;
 use super::super::super::ic::{
     GETTER_SLOTS, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, accessor_target_at,
     accessor_target_ordinary, is_absent_in_shape, may_have_accessor, note_getter_miss,
     pic_accessor_slot, pic_get_accessor, pic_set_accessor, place, probe_ordinary_getter_set,
     probe_shape_getter, proto_accessor, record_accessor, record_shape_getter,
 };
-use super::super::super::{Vm, plain_object};
+use super::super::super::Vm;
 use super::super::leave::PackedResume;
 use super::super::start::{self, Place, Target, find_plain};
 
@@ -464,92 +463,6 @@ fn resolve_accessor_miss(vm: &mut Vm, id: ObjectId, atom: Atom, is_setter: bool)
     let target = find_plain(vm, func.as_object()?)?;
     let _ = record_accessor(vm, id, atom, target, is_setter);
     Some(target)
-}
-
-#[inline(never)]
-pub(crate) fn reflect_get_packed(
-    vm: &mut Vm,
-    window: usize,
-    a: u8,
-    argc: u8,
-    resume_pc: u32,
-    first: Value,
-    second: Value,
-) -> u64 {
-    let Some(id) = first.as_object() else {
-        return Value::EMPTY.to_bits();
-    };
-    let atom = match second.as_symbol() {
-        Some(symbol) => Atom::from_symbol(symbol),
-        None => match second.as_string() {
-            Some(text) => super::super::super::ops::string_to_atom(vm, text),
-            None => return Value::EMPTY.to_bits(),
-        },
-    };
-    if let Some(value) = plain_object::read_cached(vm, id, atom) {
-        return value.to_bits();
-    }
-    let receiver = if argc >= 3 {
-        vm.regs.get(window + 4).copied().unwrap_or(Value::UNDEFINED)
-    } else {
-        first
-    };
-    if enter_reflect_getter(vm, id, atom, receiver, a, resume_pc) {
-        super::super::super::packed::Packed::from_call(super::super::super::CallOutcome::Pushed)
-            .to_bits()
-    } else {
-        Value::EMPTY.to_bits()
-    }
-}
-
-fn enter_reflect_getter(
-    vm: &mut Vm,
-    id: ObjectId,
-    atom: Atom,
-    receiver: Value,
-    dest: u8,
-    resume_pc: u32,
-) -> bool {
-    if is_private_atom(atom) {
-        return false;
-    }
-    let Some(caller) = vm.frames.last() else {
-        return false;
-    };
-    if vm.frames.len() >= caller.call_depth(MAX_CALL_DEPTH) {
-        return false;
-    }
-    let base = caller.reg_end() as usize;
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || (header.elements.is_some()
-            && super::super::super::property_cold::atom_index(vm, atom).is_some())
-    {
-        return false;
-    }
-    let proto = header.proto.map_or(0, ObjectId::raw);
-    let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
-    let target = probe_ordinary_accessor(vm, id, word0, header.shape, atom, false, false)
-        .or_else(|| resolve_accessor_miss(vm, id, atom, false));
-    let Some(target) = target else {
-        return false;
-    };
-    if !receiver.is_object() && target.entry.has(Entry::CONVERTS_THIS) {
-        return false;
-    }
-    if let Some(caller) = vm.frames.last_mut() {
-        caller.set_pc(resume_pc);
-    }
-    start::push(
-        vm,
-        &target,
-        Place {
-            ret_dst: u16::from(dest),
-            ..Place::new(base, 0)
-        },
-    );
-    vm.regs[base] = receiver;
-    true
 }
 
 /// Reads a shaped getter slot from the receiver's cell slice or its overflow buffer.

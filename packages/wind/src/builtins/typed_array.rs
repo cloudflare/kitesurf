@@ -33,7 +33,7 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 use view::{
     TAG_AB, TAG_SAB, TAG_TA, dict_proto, install_data_view, re, ta_at, ta_buffer, ta_checked,
-    ta_fill, ta_field_getter, ta_reverse, ta_reversed, ta_slice, te,
+    ta_fill, ta_field_getter, ta_reverse, ta_slice, te,
 };
 
 type HostRef<'a> = &'a mut dyn HostHooks<Vm>;

@@ -583,7 +583,7 @@ fn run_property(
     host: &mut dyn HostHooks<Vm>,
     op: ExtOp,
     args: ExtArgs,
-    instr_pc: u32,
+    _instr_pc: u32,
     _pc: &mut u32,
     base: usize,
 ) -> Step {

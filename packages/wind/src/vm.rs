@@ -106,8 +106,8 @@ pub use property::{
 };
 pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
-    async_generator_next, async_generator_return, async_generator_throw, get_iterator,
-    protocol_step, resume_async_fn, resume_async_generator, step_property,
+    async_generator_next, async_generator_return, async_generator_throw, resume_async_fn,
+    resume_async_generator, step_property,
 };
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,

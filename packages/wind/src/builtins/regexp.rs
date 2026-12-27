@@ -44,8 +44,8 @@ mod literal;
 mod plain;
 mod split;
 
-pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};
-pub(crate) use literal::{replace_literal_direct, replace_literal_shortcut};
+pub(crate) use fast_exec::test_literal_direct;
+pub(crate) use literal::replace_literal_direct;
 pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::split_text;
 pub use iterator::regexp_match_all;

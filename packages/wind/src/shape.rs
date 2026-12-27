@@ -215,24 +215,6 @@ impl ShapeTable {
             .is_some_and(|s| s.flags & SHAPE_ALL_CONFIGURABLE != 0)
     }
 
-    /// Returns `true` when `shape` may carry or inherit a `Symbol.toStringTag` property.
-    /// Missing shapes are treated as dirty so callers take the general lookup path.
-    #[inline(always)]
-    pub(crate) fn has_to_string_tag(&self, shape: ShapeId) -> bool {
-        self.hot
-            .get(shape.0 as usize)
-            .is_none_or(|s| s.flags & SHAPE_HAS_TO_STRING_TAG != 0)
-    }
-
-    /// Returns `true` when `shape` may carry a tag or an `arguments` `callee` property.
-    /// Missing shapes are treated as dirty so callers take the general lookup path.
-    #[inline(always)]
-    pub(crate) fn has_to_string_tag_or_callee(&self, shape: ShapeId) -> bool {
-        self.hot
-            .get(shape.0 as usize)
-            .is_none_or(|s| s.flags & (SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE) != 0)
-    }
-
     /// Returns `true` when `shape` may override ToPrimitive or `Object.prototype.toString`.
     /// Missing shapes are treated as dirty so callers take the general lookup path.
     #[inline(always)]

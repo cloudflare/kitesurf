@@ -72,7 +72,9 @@ pub trait ColdStore {
 /// Watermark-driven governor over the cold stores of one isolate.
 pub struct MemoryGovernor {
     soft: usize,
+    #[cfg(test)]
     high: usize,
+    #[cfg(test)]
     hard: usize,
     pressure: AtomicBool,
     epoch: u32,
@@ -87,7 +89,9 @@ impl MemoryGovernor {
     pub fn new() -> Self {
         Self {
             soft: SOFT_WATERMARK_BYTES,
+            #[cfg(test)]
             high: HIGH_WATERMARK_BYTES,
+            #[cfg(test)]
             hard: HARD_WATERMARK_BYTES,
             pressure: AtomicBool::new(false),
             epoch: 0,

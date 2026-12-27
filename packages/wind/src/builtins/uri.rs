@@ -540,7 +540,7 @@ fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
 
 #[cfg(feature = "local-uri")]
 #[optimize(size)]
-fn store_decoded(heap: &mut Heap, id: StringId, decoded: DecodedStr) -> Result<StringId, JsError> {
+fn store_decoded(heap: &mut Heap, _id: StringId, decoded: DecodedStr) -> Result<StringId, JsError> {
     match decoded {
         DecodedStr::Latin1 { bytes, ascii } => Ok(if ascii {
             heap.strings.adopt_latin1_chunk(bytes, true)
@@ -691,39 +691,6 @@ fn encode_id_fast(
 }
 
 #[cfg(feature = "local-uri")]
-#[inline(never)]
-#[optimize(size)]
-pub(crate) fn encode_uri_shortcut(
-    vm: &mut crate::vm::Vm,
-    argc: u8,
-    first: crate::value::Value,
-    include_reserved: bool,
-) -> crate::value::Value {
-    if argc == 0 {
-        return crate::value::Value::EMPTY;
-    }
-    let Some(id) = first.as_string() else {
-        if vm.fuel == u64::MAX
-            && (first.is_i32() || first.is_bool() || first.is_null() || first.is_undefined())
-        {
-            return vm
-                .heap
-                .strings
-                .primitive_text(first)
-                .map_or(crate::value::Value::EMPTY, crate::value::Value::from_string);
-        }
-        return crate::value::Value::EMPTY;
-    };
-    if vm.fuel != u64::MAX && vm.charge_work(u64::from(vm.heap.strings.len(id))).is_err() {
-        return crate::value::Value::EMPTY;
-    }
-    match encode_id_fast(&mut vm.heap, id, include_reserved) {
-        Ok(out) => crate::value::Value::from_string(out),
-        Err(_) => crate::value::Value::EMPTY,
-    }
-}
-
-#[cfg(feature = "local-uri")]
 #[cold]
 #[inline(never)]
 #[optimize(size)]
@@ -771,30 +738,6 @@ fn decode_id_fast(
     store_decoded(heap, id, decoded)
 }
 
-#[cfg(feature = "local-uri")]
-#[inline(never)]
-#[optimize(size)]
-pub(crate) fn decode_uri_shortcut(
-    vm: &mut crate::vm::Vm,
-    argc: u8,
-    first: crate::value::Value,
-    preserve_reserved: bool,
-) -> crate::value::Value {
-    if argc == 0 {
-        return crate::value::Value::EMPTY;
-    }
-    let Some(id) = first.as_string() else {
-        return crate::value::Value::EMPTY;
-    };
-    if vm.fuel != u64::MAX && vm.charge_work(u64::from(vm.heap.strings.len(id))).is_err() {
-        return crate::value::Value::EMPTY;
-    }
-    match decode_id_fast(&mut vm.heap, id, preserve_reserved) {
-        Ok(out) => crate::value::Value::from_string(out),
-        Err(_) => crate::value::Value::EMPTY,
-    }
-}
-
 /// `encodeURI` over heap string handles.
 #[cfg(feature = "local-uri")]
 pub fn encode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
@@ -831,28 +774,6 @@ pub fn escape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
 pub fn unescape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
     let units = heap.strings.code_units(id);
     intern_units(heap, &unescape(&units))
-}
-
-#[cfg(not(feature = "local-uri"))]
-#[inline(never)]
-pub(crate) fn decode_uri_shortcut(
-    _vm: &mut crate::vm::Vm,
-    _argc: u8,
-    _first: crate::value::Value,
-    _preserve_reserved: bool,
-) -> crate::value::Value {
-    crate::value::Value::EMPTY
-}
-
-#[cfg(not(feature = "local-uri"))]
-#[inline(never)]
-pub(crate) fn encode_uri_shortcut(
-    _vm: &mut crate::vm::Vm,
-    _argc: u8,
-    _first: crate::value::Value,
-    _include_reserved: bool,
-) -> crate::value::Value {
-    crate::value::Value::EMPTY
 }
 
 #[cfg(not(feature = "local-uri"))]

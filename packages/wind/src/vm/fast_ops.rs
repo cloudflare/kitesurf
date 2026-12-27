@@ -137,55 +137,6 @@ fn push_array_element_slow(vm: &mut Vm, word0: u64, elements: ElementsId, value:
     vm.heap.elements.push_one(elements, value)
 }
 
-/// Appends two or more arguments to a plain dense array without entering `array_push`.
-/// Checks prototype cleanliness and dense capacity upfront so any fallback leaves state intact.
-#[inline(never)]
-pub(super) fn push_array_many(vm: &mut Vm, id: ObjectId, window: usize, count: usize) -> Value {
-    if count < 2
-        || window
-            .checked_add(2 + count)
-            .is_none_or(|end| end > vm.regs.len())
-    {
-        return Value::EMPTY;
-    }
-    let expected = vm.heap.shapes.plain_array_word0();
-    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
-        return Value::EMPTY;
-    };
-    if word0 != expected || !is_plain_array_word3(word3) {
-        return Value::EMPTY;
-    }
-    let max = super::MAX_DENSE_ARRAY_LEN as usize;
-    let (elements, start) = match ElementsId::from_raw(word1 as u32) {
-        Some(elements) => {
-            let Some(kind) = vm.heap.elements.get(elements) else {
-                return Value::EMPTY;
-            };
-            if matches!(kind, ElementsKind::Sparse(_)) || (kind.len() as usize) + count > max {
-                return Value::EMPTY;
-            }
-            (elements, 0)
-        }
-        None => {
-            if count > max {
-                return Value::EMPTY;
-            }
-            let first = vm.regs[window + 2];
-            vm.heap.attach_first_element(id, first);
-            let Some(elements) = vm.heap.elements_of(id) else {
-                return Value::EMPTY;
-            };
-            (elements, 1)
-        }
-    };
-    let mut len = Value::EMPTY;
-    for offset in start..count {
-        let value = vm.regs[window + 2 + offset];
-        len = vm.heap.elements.push_one(elements, value);
-    }
-    len
-}
-
 #[cold]
 #[inline(never)]
 fn append_first_element(

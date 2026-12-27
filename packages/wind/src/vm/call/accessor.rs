@@ -15,7 +15,7 @@ use super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
 mod prop_enter;
 
 use super::super::ic::{Entered, cached_getter, cached_setter, record_accessor, store_accessor_slot};
-pub(crate) use prop_enter::{enter_prop_get_fast, enter_prop_set_fast, reflect_get_packed};
+pub(crate) use prop_enter::{enter_prop_get_fast, enter_prop_set_fast};
 use super::start::{Place, Target, find_plain, push};
 
 struct Call {

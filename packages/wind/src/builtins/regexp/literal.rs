@@ -327,46 +327,6 @@ pub(super) fn replace_literal(
     }
 }
 
-/// Shortcuts `String.prototype.replace` for plain ASCII literals without allocating objects.
-/// Errors and unsupported cases return `Value::EMPTY` before mutating `lastIndex` or statics.
-#[inline(never)]
-pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template: Sid) -> V {
-    let Some(head) = super::fast_exec::fast_rx_head(vm, rx) else {
-        return V::EMPTY;
-    };
-    if !head.intrinsic_proto || !head.raw_li.is_number() {
-        return V::EMPTY;
-    }
-    let verdict = plain::protocol(vm);
-    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
-        return V::EMPTY;
-    }
-    let flags_bits = head.flags.0;
-    if flags_bits & Flags::STICKY != 0 {
-        return V::EMPTY;
-    }
-    let global = flags_bits & Flags::GLOBAL != 0;
-    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, head.source) {
-        match replace_literal_core(vm, head.source, input, template, global) {
-            Some(Ok(outcome)) => {
-                if global {
-                    plain::store_inline_li(vm, head.id, head.raw_li, 0);
-                }
-                return match outcome {
-                    LiteralOutcome::Miss => sv(input),
-                    LiteralOutcome::Hit { result, last } => {
-                        legacy::record_match_only(vm, input, last.start, last.end);
-                        sv(result)
-                    }
-                };
-            }
-            Some(Err(_)) => return V::EMPTY,
-            None => {}
-        }
-    }
-    super::fast_replace::replace_cached_shortcut(vm, &head, input, template)
-}
-
 #[inline(never)]
 pub(crate) fn replace_literal_direct(
     vm: &mut Vm,
