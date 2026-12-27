@@ -405,8 +405,9 @@ impl<'a> Compiler<'a> {
             ctor_samples: 0,
             source_id: 0,
         };
-        #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
-        debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
+        if crate::compiler::verify::verify_chunk_inner(&body).is_err() {
+            return None;
+        }
         Some(self.chunks.push(body))
     }
 

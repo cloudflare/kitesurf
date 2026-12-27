@@ -170,6 +170,8 @@ impl<'a> Parser<'a> {
             strict: strict || is_module,
             is_module,
             module_top_level: true,
+            top_level_code: true,
+            has_top_level_await: false,
             ctx,
             allow_in: true,
             depth: 0,

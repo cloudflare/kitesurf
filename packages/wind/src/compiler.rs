@@ -27,35 +27,32 @@ mod pattern;
 mod private_names;
 mod retarget;
 pub(crate) mod scope;
-#[cfg(test)]
-mod segment;
 pub(crate) mod spill;
 mod stmt;
 pub(crate) mod swap;
 mod tail_loop;
-#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 mod verify;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
+pub(crate) use module::module_root_bindings;
 pub use emit::verify_chunk;
 pub use swap::{deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk};
 #[cfg(test)]
 pub(crate) use bytecode::decode::instruction_words;
 
-use crate::atom::AtomTable;
+use crate::atom::{Atom, AtomTable};
 use crate::branchless::branchless_lower_bound;
 use crate::cold_sort::cold_sort_indices;
 use crate::compiler::bytecode::{ChunkArena, ChunkFlags};
-use crate::compiler::emit::Compiler;
+use crate::compiler::emit::{Compiler, ModuleEmit};
 use crate::compiler::module::ModulePart;
 use crate::error::JsError;
-use crate::module::tla::contains_module_top_level_await;
 use crate::heap::Heap;
 use crate::parser::PError;
 use crate::parser::ast::Program;
 use crate::value::ChunkId;
+use rustc_hash::FxHashMap;
 
 type CResult<T> = Result<T, PError>;
 
@@ -510,7 +507,8 @@ pub fn compile_module(
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
 ) -> Result<ChunkId, JsError> {
-    compile_module_part(program, ModulePart::Whole, heap, atoms, chunks).map_err(PError::into_inner)
+    compile_module_part(program, ModulePart::Whole, heap, atoms, chunks, None)
+        .map_err(PError::into_inner)
 }
 
 /// Compiles a parsed ES module into a link chunk and the body chunk that must run after it.
@@ -519,9 +517,13 @@ pub(crate) fn compile_linked_module(
     heap: &mut Heap,
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
+    rename: &FxHashMap<Atom, Atom>,
+    meta: Atom,
 ) -> Result<(ChunkId, ChunkId), JsError> {
-    let mut part =
-        |part| compile_module_part(program, part, heap, atoms, chunks).map_err(PError::into_inner);
+    let mut part = |part| {
+        compile_module_part(program, part, heap, atoms, chunks, Some((rename, meta)))
+            .map_err(PError::into_inner)
+    };
     Ok((part(ModulePart::Link)?, part(ModulePart::Body)?))
 }
 
@@ -531,18 +533,17 @@ fn compile_module_part(
     heap: &mut Heap,
     atoms: &mut AtomTable,
     chunks: &mut ChunkArena,
+    module: Option<(&FxHashMap<Atom, Atom>, Atom)>,
 ) -> CResult<ChunkId> {
     let _nesting = crate::nesting::start();
     let (arena, strings) = (&program.arena, &program.arena.strings);
-    let id = spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
-        Compiler::new(arena, strings, heap, atoms, chunks, spill).compile_root(
-            program,
-            Some(part),
-            true,
-        )
+    let id = spill::compile_or_spill(heap, atoms, chunks, move |heap, atoms, chunks, spill| {
+        let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
+        compiler.module = module.map(|(rename, meta)| ModuleEmit { rename, meta });
+        compiler.compile_root(program, Some(part), true)
     })?;
     if part != ModulePart::Link
-        && contains_module_top_level_await(program)?
+        && program.has_top_level_await
         && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut())
     {
         body.flags.0 |= ChunkFlags::ASYNC;

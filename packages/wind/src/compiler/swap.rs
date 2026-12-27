@@ -7,7 +7,6 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::*;
-#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
@@ -854,7 +853,6 @@ pub fn restore_chunk(
         return Err(corrupt("swapped chunk digest mismatch"));
     }
     let body = deserialize_chunk(&bytes)?;
-    #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
     verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
     verify_restored_constants(&body, &roots)?;
     let Some(chunk) = chunks.get_mut(id) else {

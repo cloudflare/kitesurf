@@ -487,9 +487,13 @@ impl Parser<'_> {
                         Span::new(start, end),
                     )
                 }
-                PrefixOp::Await(start) => self
-                    .arena
-                    .push_expr(ExprKind::Await { arg: expr }, Span::new(start, end)),
+                PrefixOp::Await(start) => {
+                    if self.is_module && self.top_level_code {
+                        self.has_top_level_await = true;
+                    }
+                    self.arena
+                        .push_expr(ExprKind::Await { arg: expr }, Span::new(start, end))
+                }
             };
         }
         Ok(expr)

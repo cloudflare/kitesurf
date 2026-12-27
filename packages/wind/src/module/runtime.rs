@@ -24,12 +24,11 @@ use crate::module::namespace::{
     build_deferred_namespace, build_namespace, collect_export_names, defer_helper_atom, dns_atom,
     mangle_atom, ns_atom, run_chunk,
 };
-use crate::module::rewrite::{
-    ImmutableBinding, SourceChunks, compile_source, predeclare_source, rewrite_chunks,
-};
-use crate::parser::parse_script_with_proposals;
+use crate::compiler::{compile_linked_module, module_root_bindings};
+use crate::parser::ast::Program;
+use crate::parser::parse_module_with_proposals;
 use crate::realm::{Intrinsics, Realm};
-use crate::value::Value;
+use crate::value::{ChunkId, Value};
 use crate::SmallMap;
 use crate::vm::{Vm, get_property, set_property};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -81,10 +80,26 @@ enum ModuleKind {
     Namespace(Value),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+struct SourceChunks {
+    link: ChunkId,
+    body: ChunkId,
+}
+
 struct PreparedModule {
-    kind: ModuleKind,
-    immutable: Vec<ImmutableBinding>,
+    kind: PreparedKind,
+}
+
+enum PreparedKind {
+    Source(PreparedSource),
+    Json(Value),
+    Text(Value),
+    Namespace(Value),
+}
+
+struct PreparedSource {
+    program: Program,
+    source: String,
 }
 
 pub enum ImportProgress {
@@ -130,24 +145,61 @@ fn set_prop(vm: &mut Vm, object: Value, atom: Atom, value: Value) -> Res<()> {
     set_property(vm, &mut crate::DefaultHost, object, atom, value, false).map(|_| ())
 }
 
+fn import_meta_atom(vm: &mut Vm, seed: u32, id: ModuleId) -> Atom {
+    vm.atoms.intern(&format!("$ksi${seed}${}", id.0))
+}
+
+/// Resolves each root binding to its mangled global name and lists the slots to declare.
+fn predeclare_source(
+    vm: &mut Vm,
+    seed: u32,
+    graph: &ModuleGraph,
+    id: ModuleId,
+    program: &Program,
+) -> Res<(FxHashMap<Atom, Atom>, Vec<(Atom, bool)>)> {
+    let bindings = module_root_bindings(program, &mut vm.atoms)?;
+    let mut rename = FxHashMap::default();
+    let mut globals = Vec::new();
+    for (atom, is_var) in bindings {
+        let (entry, module_target) = {
+            let record = graph.record(id);
+            let entry = record.live_bindings.get(&atom).copied();
+            let target = entry.map(|resolved| resolved.module);
+            (entry, target)
+        };
+        let binding = entry.map(|resolved| resolved.binding);
+        let replacement = match (binding, module_target) {
+            (Some(BindingName::Name(target)), Some(module)) => {
+                mangle_atom(vm, seed, module, target)
+            }
+            _ => {
+                let global = mangle_atom(vm, seed, id, atom);
+                let defined = is_var && binding.is_none();
+                globals.push((global, defined));
+                global
+            }
+        };
+        rename.insert(atom, replacement);
+    }
+    Ok((rename, globals))
+}
+
 fn prepare_module(
     vm: &mut Vm,
     intrinsics: Intrinsics,
     mod_type: Option<&str>,
     source: ModuleSource,
     host: &mut dyn HostHooks<Vm>,
-    url: Option<&str>,
 ) -> Res<(ModuleStaticInfo, PreparedModule)> {
-    let value = match (source, mod_type) {
+    match (source, mod_type) {
         (ModuleSource::Namespace(value), _) => {
             let info = prepare_namespace(vm, host, value)?;
-            return Ok((
+            Ok((
                 info,
                 PreparedModule {
-                    kind: ModuleKind::Namespace(value),
-                    immutable: Vec::new(),
+                    kind: PreparedKind::Namespace(value),
                 },
-            ));
+            ))
         }
         (ModuleSource::Json(text), _) => {
             let base = vm.enter_roots();
@@ -159,62 +211,43 @@ fn prepare_module(
                 intrinsics.array_proto,
             );
             vm.exit_roots(base);
-            ModuleKind::Json(parsed?)
+            let value = parsed?;
+            vm.heap.keep_alive_until_job_end(value);
+            Ok((
+                default_module_info(vm),
+                PreparedModule {
+                    kind: PreparedKind::Json(value),
+                },
+            ))
         }
         (ModuleSource::Text(text), _) => {
-            ModuleKind::Text(Value::from_string(vm.heap.strings.intern_str(&text)))
+            let value = Value::from_string(vm.heap.strings.intern_str(&text));
+            vm.heap.keep_alive_until_job_end(value);
+            Ok((
+                default_module_info(vm),
+                PreparedModule {
+                    kind: PreparedKind::Text(value),
+                },
+            ))
         }
         (ModuleSource::Source(text), None) => {
-            let first = vm.chunks.mark();
-            let (info, chunks, immutable) = compile_source(vm, &text)?;
-            if let Some(url) = url {
-                vm.set_source_url(first, url);
-            }
-            return Ok((
+            let program = parse_module_with_proposals(&text, &mut vm.atoms, vm.proposals)?;
+            let info = extract_module_info(&program, &mut vm.atoms)?;
+            Ok((
                 info,
                 PreparedModule {
-                    kind: ModuleKind::Source(chunks),
-                    immutable,
+                    kind: PreparedKind::Source(PreparedSource {
+                        program,
+                        source: text,
+                    }),
                 },
-            ));
+            ))
         }
-        (ModuleSource::Source(_), Some(other)) => {
-            return Err(err(
-                ErrorKind::SyntaxError,
-                &format!("Unsupported module type '{other}'"),
-            ));
-        }
-    };
-    if let ModuleKind::Json(v) | ModuleKind::Text(v) = value {
-        vm.heap.keep_alive_until_job_end(v);
+        (ModuleSource::Source(_), Some(other)) => Err(err(
+            ErrorKind::SyntaxError,
+            &format!("Unsupported module type '{other}'"),
+        )),
     }
-    Ok((
-        default_module_info(vm),
-        PreparedModule {
-            kind: value,
-            immutable: Vec::new(),
-        },
-    ))
-}
-
-const IMMUTABLE_ASSIGN_HELPER: &str = "$ks_immutable_assign";
-
-fn ensure_helpers(vm: &mut Vm) -> Res<()> {
-    let atom = vm.atoms.intern(IMMUTABLE_ASSIGN_HELPER);
-    if vm.global_binding(atom).is_some() {
-        return Ok(());
-    }
-    let source = "(function(){throw new TypeError('Assignment to constant variable');})";
-    let program = parse_script_with_proposals(source, &mut vm.atoms, true, vm.proposals)?;
-    let chunk = {
-        let heap = &mut vm.heap;
-        let atoms = &mut vm.atoms;
-        crate::compiler::compile_script(&program, heap, atoms, &mut vm.chunks, true)?
-    };
-    let value = vm.execute_chunk(chunk, Value::UNDEFINED, &[], &mut crate::DefaultHost)?;
-    vm.heap.keep_alive_until_job_end(value);
-    vm.declare_global(atom, value, true);
-    Ok(())
 }
 
 type Prepared = FxHashMap<ModuleKey, PreparedModule>;
@@ -242,8 +275,7 @@ impl ModuleLoader for GraphLoader<'_, '_> {
             Some(host) => host,
             None => &mut crate::DefaultHost,
         };
-        let (info, prepared) =
-            prepare_module(self.vm, self.intrinsics, mod_type, source, host, Some(url))?;
+        let (info, prepared) = prepare_module(self.vm, self.intrinsics, mod_type, source, host)?;
         self.prepared
             .insert((url.to_owned(), mod_type.map(str::to_owned)), prepared);
         Ok(info)
@@ -449,7 +481,7 @@ impl ModuleRuntime {
                         Some(host) => host,
                         None => &mut crate::DefaultHost,
                     };
-                    prepare_module(vm, intrinsics, module_type, source, hooks, Some(url))?
+                    prepare_module(vm, intrinsics, module_type, source, hooks)?
                 };
                 let id = self.graph.add_module(url, module_type, info);
                 self.prepared
@@ -469,7 +501,6 @@ impl ModuleRuntime {
         }
         self.graph.link(id)?;
         self.process_reachable(vm, seed, id, host.as_deref_mut())?;
-        ensure_helpers(vm)?;
         {
             let hooks = eval_hooks(
                 &mut *loader,
@@ -668,23 +699,46 @@ impl ModuleRuntime {
                 .prepared
                 .remove(&key)
                 .ok_or_else(|| internal("missing prepared module"))?;
-            let kind = prepared.kind;
-            match kind {
-                ModuleKind::Source(chunks) => {
-                    let meta = self.build_import_meta(vm, seed, id, &key.0)?;
-                    let rename = predeclare_source(vm, seed, &self.graph, id, chunks.link)?;
-                    let throw_helper = vm.atoms.intern(IMMUTABLE_ASSIGN_HELPER);
-                    rewrite_chunks(vm, chunks, &rename, meta, &prepared.immutable, throw_helper)?;
+            let kind = match prepared.kind {
+                PreparedKind::Source(source) => {
+                    let meta = import_meta_atom(vm, seed, id);
+                    let (rename, globals) =
+                        predeclare_source(vm, seed, &self.graph, id, &source.program)?;
+                    let first = vm.chunks.mark();
+                    let (link, body) = compile_linked_module(
+                        &source.program,
+                        &mut vm.heap,
+                        &mut vm.atoms,
+                        &mut vm.chunks,
+                        &rename,
+                        meta,
+                    )?;
+                    vm.attach_source(first, &source.source);
+                    vm.set_source_url(first, &key.0);
+                    vm.chunks.hold(link);
+                    vm.chunks.hold(body);
+                    for (global, defined) in globals {
+                        vm.declare_global(global, Value::UNDEFINED, defined);
+                    }
+                    self.build_import_meta(vm, seed, id, &key.0)?;
+                    ModuleKind::Source(SourceChunks { link, body })
                 }
-                ModuleKind::Json(value) | ModuleKind::Text(value) => {
+                PreparedKind::Json(value) => {
                     let global = mangle_atom(vm, seed, id, default_atom);
                     vm.declare_global(global, value, true);
+                    ModuleKind::Json(value)
                 }
-                ModuleKind::Namespace(_) => {
+                PreparedKind::Text(value) => {
+                    let global = mangle_atom(vm, seed, id, default_atom);
+                    vm.declare_global(global, value, true);
+                    ModuleKind::Text(value)
+                }
+                PreparedKind::Namespace(value) => {
                     let exports = self.graph.record(id).info.local_exports.clone();
                     register_live_exports(vm, seed, id, &exports);
+                    ModuleKind::Namespace(value)
                 }
-            }
+            };
             self.modules.insert(id, kind);
         }
         self.bind_namespaces(vm, seed, entry, &new_ids)?;
@@ -817,7 +871,7 @@ impl ModuleRuntime {
         vm.heap.keep_alive_until_job_end(resolve);
         let resolve_atom = vm.atoms.intern("resolve");
         set_prop(vm, object_value, resolve_atom, resolve)?;
-        let global = vm.atoms.intern(&format!("$ksi${seed}${}", id.0));
+        let global = import_meta_atom(vm, seed, id);
         vm.declare_global(global, object_value, true);
         Ok(global)
     }

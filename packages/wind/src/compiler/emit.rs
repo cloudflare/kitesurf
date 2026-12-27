@@ -24,7 +24,6 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 use crate::small_map::SmallMap;
 
-#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 pub use crate::compiler::verify::verify_chunk;
 use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
 use crate::value::{ChunkId, Value};
@@ -322,6 +321,13 @@ pub(crate) struct FuncSnapshotCache {
     pub(crate) restored_origin: Option<i64>,
 }
 
+/// Module link facts the compiler needs to emit live bindings and `import.meta` directly.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleEmit<'a> {
+    pub(crate) rename: &'a FxHashMap<Atom, Atom>,
+    pub(crate) meta: Atom,
+}
+
 /// Whole-program compiler state shared across nested function chunks.
 pub(crate) struct Compiler<'a> {
     pub arena: &'a AstArena,
@@ -357,6 +363,8 @@ pub(crate) struct Compiler<'a> {
     pub(crate) snapshot_cache: Vec<FuncSnapshotCache>,
     /// Facts about each function, computed at most once per source.
     pub(crate) facts: SmallMap<FnId, Rc<Facts>>,
+    /// Link-time rename and `import.meta` atoms when compiling an ES module.
+    pub(crate) module: Option<ModuleEmit<'a>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -407,7 +415,16 @@ impl<'a> Compiler<'a> {
             private_epoch: 0,
             snapshot_cache: Vec::new(),
             facts: SmallMap::default(),
+            module: None,
         }
+    }
+
+    /// Maps a module root binding to its mangled global name; other atoms pass through.
+    #[inline]
+    pub(crate) fn global_atom(&self, atom: Atom) -> Atom {
+        self.module
+            .and_then(|module| module.rename.get(&atom).copied())
+            .unwrap_or(atom)
     }
 
     #[inline]

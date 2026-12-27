@@ -36,6 +36,231 @@ pub(crate) enum ModulePart {
     Body,
 }
 
+fn collect_decl_names(
+    arena: &AstArena,
+    stmt_id: StmtId,
+    decls: &mut Vec<(Atom, BindingKind)>,
+    functions: &mut Vec<(Atom, FnId, Option<Atom>)>,
+) -> Result<(), JsError> {
+    if stmt_id.is_none() {
+        return Ok(());
+    }
+    let stmt = arena.stmt(stmt_id);
+    match &stmt.kind {
+        StmtKind::VarDecl { kind, decls: range } => {
+            let binding_kind = match kind {
+                VarKind::Var => BindingKind::Var,
+                VarKind::Let => BindingKind::Let,
+                VarKind::Const | VarKind::Using | VarKind::AwaitUsing => BindingKind::Const,
+            };
+            for decl in arena.declarators(*range) {
+                let mut names = NameList::new();
+                pattern_names(arena, decl.pat, &mut names);
+                for &(atom, _) in &names {
+                    decls.push((atom, binding_kind));
+                }
+            }
+        }
+        StmtKind::FunctionDecl { func } => {
+            if let Some(name) = arena.functions[func.0 as usize].name {
+                decls.push((name, BindingKind::Function));
+                functions.push((name, *func, None));
+            }
+        }
+        StmtKind::ClassDecl { class } => {
+            if let Some(name) = arena.classes[class.0 as usize].name {
+                decls.push((name, BindingKind::Class));
+            }
+        }
+        _ => return collect_nested_var_names(arena, stmt_id, decls),
+    }
+    Ok(())
+}
+
+fn push_var_names(arena: &AstArena, range: Range, decls: &mut Vec<(Atom, BindingKind)>) {
+    for decl in arena.declarators(range) {
+        let mut names = NameList::new();
+        pattern_names(arena, decl.pat, &mut names);
+        for &(atom, _) in &names {
+            decls.push((atom, BindingKind::Var));
+        }
+    }
+}
+
+#[optimize(size)]
+fn collect_nested_var_names(
+    arena: &AstArena,
+    stmt_id: StmtId,
+    decls: &mut Vec<(Atom, BindingKind)>,
+) -> Result<(), JsError> {
+    if stmt_id.is_none() {
+        return Ok(());
+    }
+    let _guard = crate::nesting::guard()?;
+    let node = arena.stmt(stmt_id);
+    match &node.kind {
+        StmtKind::VarDecl {
+            kind: VarKind::Var,
+            decls: range,
+        } => push_var_names(arena, *range, decls),
+        StmtKind::Block { body } => {
+            for &inner in arena.stmt_items(*body) {
+                collect_nested_var_names(arena, inner, decls)?;
+            }
+        }
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            let mut consequent = *consequent;
+            let mut alternate = *alternate;
+            loop {
+                collect_nested_var_names(arena, consequent, decls)?;
+                if alternate.is_none() {
+                    break;
+                }
+                let (next_consequent, next_alternate) = match &arena.stmt(alternate).kind {
+                    StmtKind::If {
+                        consequent,
+                        alternate,
+                        ..
+                    } => (*consequent, *alternate),
+                    _ => {
+                        collect_nested_var_names(arena, alternate, decls)?;
+                        break;
+                    }
+                };
+                consequent = next_consequent;
+                alternate = next_alternate;
+            }
+        }
+        StmtKind::For {
+            init: ForInit::Var(VarKind::Var, range),
+            body,
+            ..
+        } => {
+            push_var_names(arena, *range, decls);
+            collect_nested_var_names(arena, *body, decls)?;
+        }
+        StmtKind::For { body, .. }
+        | StmtKind::While { body, .. }
+        | StmtKind::DoWhile { body, .. }
+        | StmtKind::Labeled { body, .. } => {
+            collect_nested_var_names(arena, *body, decls)?;
+        }
+        StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
+            if let ForHead::Var(VarKind::Var, range) = left {
+                push_var_names(arena, *range, decls);
+            }
+            collect_nested_var_names(arena, *body, decls)?;
+        }
+        StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        } => {
+            collect_nested_var_names(arena, *block, decls)?;
+            if let Some(catch) = handler {
+                collect_nested_var_names(arena, catch.body, decls)?;
+            }
+            collect_nested_var_names(arena, *finalizer, decls)?;
+        }
+        StmtKind::Switch { cases, .. } => {
+            for case in arena.cases(*cases) {
+                for &inner in arena.stmt_items(case.consequent) {
+                    collect_nested_var_names(arena, inner, decls)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[optimize(size)]
+fn collect_module_decls(
+    arena: &AstArena,
+    program: &Program,
+    default_binding: Atom,
+    default_name: Atom,
+    decls: &mut Vec<(Atom, BindingKind)>,
+    functions: &mut Vec<(Atom, FnId, Option<Atom>)>,
+) -> Result<(), JsError> {
+    for &item_id in program.module_items() {
+        match &arena.module_items[item_id.0 as usize] {
+            ModuleItem::Import(decl) => {
+                for spec in arena.import_specs(decl.specifiers) {
+                    let local = match spec {
+                        ImportSpecifier::Default(atom)
+                        | ImportSpecifier::Namespace(atom)
+                        | ImportSpecifier::Named { local: atom, .. } => *atom,
+                    };
+                    decls.push((local, BindingKind::Const));
+                }
+            }
+            ModuleItem::Stmt(stmt) => {
+                collect_decl_names(arena, *stmt, decls, functions)?;
+            }
+            ModuleItem::Export(decl) => match decl {
+                ExportDecl::Declaration(stmt) => {
+                    collect_decl_names(arena, *stmt, decls, functions)?;
+                }
+                ExportDecl::DefaultExpr(_) => {
+                    decls.push((default_binding, BindingKind::Let));
+                }
+                ExportDecl::DefaultFunction(func) => match arena.functions[func.0 as usize].name {
+                    Some(name) => {
+                        decls.push((name, BindingKind::Function));
+                        functions.push((name, *func, None));
+                    }
+                    None => {
+                        decls.push((default_binding, BindingKind::Function));
+                        functions.push((default_binding, *func, Some(default_name)));
+                    }
+                },
+                ExportDecl::DefaultClass(class) => {
+                    let name = arena.classes[class.0 as usize].name;
+                    match name {
+                        Some(name) => decls.push((name, BindingKind::Class)),
+                        None => decls.push((default_binding, BindingKind::Let)),
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Root bindings of a module with whether each one is a `var`-like global declaration.
+pub(crate) fn module_root_bindings(
+    program: &Program,
+    atoms: &mut crate::atom::AtomTable,
+) -> Result<Vec<(Atom, bool)>, crate::error::JsError> {
+    let default_binding = atoms.intern("*default*");
+    let default_name = atoms.intern("default");
+    let (mut decls, mut functions) = (Vec::new(), Vec::new());
+    collect_module_decls(
+        &program.arena,
+        program,
+        default_binding,
+        default_name,
+        &mut decls,
+        &mut functions,
+    )
+    .map_err(JsError::into_inner)?;
+    let mut seen = rustc_hash::FxHashSet::default();
+    Ok(decls
+        .into_iter()
+        .filter(|(atom, _)| seen.insert(*atom))
+        .map(|(atom, kind)| {
+            let is_var = matches!(kind, BindingKind::Var | BindingKind::Function);
+            (atom, is_var)
+        })
+        .collect())
+}
+
 impl<'a> Compiler<'a> {
     #[optimize(size)]
     pub(crate) fn compile_module_root(
@@ -88,51 +313,14 @@ impl<'a> Compiler<'a> {
         let mut functions: Vec<(Atom, FnId, Option<Atom>)> = Vec::new();
         let default_binding = self.atoms.intern("*default*");
         let default_name = self.atoms.intern("default");
-        for &item_id in program.module_items() {
-            match &self.arena.module_items[item_id.0 as usize] {
-                ModuleItem::Import(decl) => {
-                    for spec in self.arena.import_specs(decl.specifiers) {
-                        let local = match spec {
-                            ImportSpecifier::Default(atom)
-                            | ImportSpecifier::Namespace(atom)
-                            | ImportSpecifier::Named { local: atom, .. } => *atom,
-                        };
-                        decls.push((local, BindingKind::Const));
-                    }
-                }
-                ModuleItem::Stmt(stmt) => {
-                    self.collect_decl_names(*stmt, &mut decls, &mut functions)?;
-                }
-                ModuleItem::Export(decl) => match decl {
-                    ExportDecl::Declaration(stmt) => {
-                        self.collect_decl_names(*stmt, &mut decls, &mut functions)?;
-                    }
-                    ExportDecl::DefaultExpr(_) => {
-                        decls.push((default_binding, BindingKind::Let));
-                    }
-                    ExportDecl::DefaultFunction(func) => {
-                        match self.arena.functions[func.0 as usize].name {
-                            Some(name) => {
-                                decls.push((name, BindingKind::Function));
-                                functions.push((name, *func, None));
-                            }
-                            None => {
-                                decls.push((default_binding, BindingKind::Function));
-                                functions.push((default_binding, *func, Some(default_name)));
-                            }
-                        }
-                    }
-                    ExportDecl::DefaultClass(class) => {
-                        let name = self.arena.classes[class.0 as usize].name;
-                        match name {
-                            Some(name) => decls.push((name, BindingKind::Class)),
-                            None => decls.push((default_binding, BindingKind::Let)),
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
+        collect_module_decls(
+            self.arena,
+            program,
+            default_binding,
+            default_name,
+            &mut decls,
+            &mut functions,
+        )?;
         for (atom, kind) in decls {
             if self.local_binding(atom).is_some() {
                 continue;
@@ -141,12 +329,16 @@ impl<'a> Compiler<'a> {
             if part == ModulePart::Body {
                 continue;
             }
-            let idx = self.chunk_atom_idx(atom)?;
-            let op = match kind {
-                BindingKind::Var | BindingKind::Function => ExtOp::DeclareGlobalVar,
-                _ => ExtOp::DeclareGlobalLex,
+            let target = self.global_atom(atom);
+            let idx = self.chunk_atom_idx(target)?;
+            let (op, flag) = match kind {
+                BindingKind::Var | BindingKind::Function => (ExtOp::DeclareGlobalVar, 0),
+                _ => (
+                    ExtOp::DeclareGlobalLex,
+                    u16::from(kind == BindingKind::Const),
+                ),
             };
-            self.emit_ext(op, 0, idx as u32, span);
+            self.emit_ext(op, flag, idx as u32, span);
         }
         if part == ModulePart::Body {
             return Ok(());
@@ -158,7 +350,8 @@ impl<'a> Compiler<'a> {
             if let Some(name) = display_name {
                 self.emit_define_function_name(tmp, name, span)?;
             }
-            let idx = self.chunk_atom_idx(atom)?;
+            let target = self.global_atom(atom);
+            let idx = self.chunk_atom_idx(target)?;
             self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
             self.free_temps(mark);
         }
@@ -185,6 +378,7 @@ impl<'a> Compiler<'a> {
                 self.emit_define_function_name(tmp, name, span)?;
             }
         }
+        let target = self.global_atom(target);
         let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
         self.free_temps(mark);
@@ -224,7 +418,8 @@ impl<'a> Compiler<'a> {
             let mut names = NameList::new();
             pattern_names(self.arena, decl.pat, &mut names);
             for &(atom, _) in &names {
-                let idx = self.chunk_atom_idx(atom)?;
+                let target = self.global_atom(atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
             }
         }
@@ -250,11 +445,11 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 ModuleItem::Stmt(id) => {
-                    self.collect_decl_names(*id, &mut decls, &mut functions)?;
+                    collect_decl_names(arena, *id, &mut decls, &mut functions)?;
                 }
                 ModuleItem::Export(decl) => match decl {
                     ExportDecl::Declaration(id) => {
-                        self.collect_decl_names(*id, &mut decls, &mut functions)?;
+                        collect_decl_names(arena, *id, &mut decls, &mut functions)?;
                     }
                     ExportDecl::DefaultFunction(func) => {
                         let name = arena.functions[func.0 as usize].name;
@@ -289,150 +484,6 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
-    fn collect_decl_names(
-        &self,
-        stmt_id: StmtId,
-        decls: &mut Vec<(Atom, BindingKind)>,
-        functions: &mut Vec<(Atom, FnId, Option<Atom>)>,
-    ) -> Result<(), JsError> {
-        if stmt_id.is_none() {
-            return Ok(());
-        }
-        let stmt = self.arena.stmt(stmt_id);
-        match &stmt.kind {
-            StmtKind::VarDecl { kind, decls: range } => {
-                let binding_kind = match kind {
-                    VarKind::Var => BindingKind::Var,
-                    VarKind::Let => BindingKind::Let,
-                    VarKind::Const | VarKind::Using | VarKind::AwaitUsing => BindingKind::Const,
-                };
-                for decl in self.arena.declarators(*range) {
-                    let mut names = NameList::new();
-                    pattern_names(self.arena, decl.pat, &mut names);
-                    for &(atom, _) in &names {
-                        decls.push((atom, binding_kind));
-                    }
-                }
-            }
-            StmtKind::FunctionDecl { func } => {
-                if let Some(name) = self.arena.functions[func.0 as usize].name {
-                    decls.push((name, BindingKind::Function));
-                    functions.push((name, *func, None));
-                }
-            }
-            StmtKind::ClassDecl { class } => {
-                if let Some(name) = self.arena.classes[class.0 as usize].name {
-                    decls.push((name, BindingKind::Class));
-                }
-            }
-            _ => return self.collect_nested_var_names(stmt_id, decls),
-        }
-        Ok(())
-    }
-
-    #[optimize(size)]
-    fn push_var_names(&self, range: Range, decls: &mut Vec<(Atom, BindingKind)>) {
-        for decl in self.arena.declarators(range) {
-            let mut names = NameList::new();
-            pattern_names(self.arena, decl.pat, &mut names);
-            for &(atom, _) in &names {
-                decls.push((atom, BindingKind::Var));
-            }
-        }
-    }
-
-    #[optimize(size)]
-    fn collect_nested_var_names(
-        &self,
-        stmt_id: StmtId,
-        decls: &mut Vec<(Atom, BindingKind)>,
-    ) -> Result<(), JsError> {
-        if stmt_id.is_none() {
-            return Ok(());
-        }
-        let _guard = crate::nesting::guard()?;
-        let node = self.arena.stmt(stmt_id);
-        match &node.kind {
-            StmtKind::VarDecl {
-                kind: VarKind::Var,
-                decls: range,
-            } => self.push_var_names(*range, decls),
-            StmtKind::Block { body } => {
-                for &inner in self.arena.stmt_items(*body) {
-                    self.collect_nested_var_names(inner, decls)?;
-                }
-            }
-            StmtKind::If {
-                consequent,
-                alternate,
-                ..
-            } => {
-                let mut consequent = *consequent;
-                let mut alternate = *alternate;
-                loop {
-                    self.collect_nested_var_names(consequent, decls)?;
-                    if alternate.is_none() {
-                        break;
-                    }
-                    let (next_consequent, next_alternate) = match &self.arena.stmt(alternate).kind {
-                        StmtKind::If {
-                            consequent,
-                            alternate,
-                            ..
-                        } => (*consequent, *alternate),
-                        _ => {
-                            self.collect_nested_var_names(alternate, decls)?;
-                            break;
-                        }
-                    };
-                    consequent = next_consequent;
-                    alternate = next_alternate;
-                }
-            }
-            StmtKind::For {
-                init: ForInit::Var(VarKind::Var, range),
-                body,
-                ..
-            } => {
-                self.push_var_names(*range, decls);
-                self.collect_nested_var_names(*body, decls)?;
-            }
-            StmtKind::For { body, .. }
-            | StmtKind::While { body, .. }
-            | StmtKind::DoWhile { body, .. }
-            | StmtKind::Labeled { body, .. } => {
-                self.collect_nested_var_names(*body, decls)?;
-            }
-            StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
-                if let ForHead::Var(VarKind::Var, range) = left {
-                    self.push_var_names(*range, decls);
-                }
-                self.collect_nested_var_names(*body, decls)?;
-            }
-            StmtKind::Try {
-                block,
-                handler,
-                finalizer,
-            } => {
-                self.collect_nested_var_names(*block, decls)?;
-                if let Some(catch) = handler {
-                    self.collect_nested_var_names(catch.body, decls)?;
-                }
-                self.collect_nested_var_names(*finalizer, decls)?;
-            }
-            StmtKind::Switch { cases, .. } => {
-                for case in self.arena.cases(*cases) {
-                    for &inner in self.arena.stmt_items(case.consequent) {
-                        self.collect_nested_var_names(inner, decls)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    #[optimize(size)]
     pub(crate) fn emit_module_class(
         &mut self,
         class: ClassId,
@@ -443,6 +494,7 @@ impl<'a> Compiler<'a> {
         let tmp = self.alloc_temp(span)?;
         let name = self.atoms.intern("default");
         self.compile_named_class_into(class, tmp, Some(name), span)?;
+        let target = self.global_atom(target);
         let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
         self.free_temps(mark);
@@ -535,9 +587,9 @@ impl<'a> Compiler<'a> {
                 Folded::Null | Folded::Undefined => false,
                 Folded::Str(units) => !units.is_empty(),
             }),
-            UnaryOp::Minus => Folded::Number(-const_number(&value)?),
-            UnaryOp::Plus => Folded::Number(const_number(&value)?),
-            UnaryOp::BitNot => Folded::Number((!to_int32(const_number(&value)?)) as f64),
+            UnaryOp::Minus => Folded::Number(-folded_number(&value)?),
+            UnaryOp::Plus => Folded::Number(folded_number(&value)?),
+            UnaryOp::BitNot => Folded::Number((!to_int32(folded_number(&value)?)) as f64),
             UnaryOp::Delete => Folded::Bool(true),
         })
     }
@@ -970,11 +1022,10 @@ pub(crate) fn computed_property_kind(kind: MethodKind) -> u32 {
     }
 }
 
-mod fold;
 mod templates;
-pub(crate) use fold::Folded;
+pub(crate) use crate::compiler::const_fold::Folded;
 use crate::builtins::number_ops::to_int32;
-use fold::{apply_binary_const, const_number};
+use crate::compiler::const_fold::{apply_binary_const, folded_number};
 
 #[cfg(test)]
 mod tests;

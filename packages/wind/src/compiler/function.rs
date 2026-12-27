@@ -924,8 +924,7 @@ impl<'a> Compiler<'a> {
                 ctor_samples: 0,
                 source_id: 0,
             };
-            #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
-            debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
+            crate::compiler::verify::verify_chunk_inner(&body)?;
             return Ok(self.chunks.push(body));
         }
         self.push_func(

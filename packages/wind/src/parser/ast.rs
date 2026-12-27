@@ -787,6 +787,7 @@ pub struct Program {
     pub module_body: Range,
     pub is_module: bool,
     pub strict: bool,
+    pub has_top_level_await: bool,
 }
 
 impl Program {

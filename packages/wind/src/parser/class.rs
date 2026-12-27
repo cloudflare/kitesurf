@@ -276,6 +276,8 @@ impl Parser<'_> {
         }
         let value = if self.eat_punct(Punct::Assign)? {
             let outer = self.ctx;
+            let saved_top_level_code = self.top_level_code;
+            self.top_level_code = false;
             self.ctx.allow_super = true;
             self.ctx.allow_super_call = false;
             self.ctx.in_function = true;
@@ -287,6 +289,7 @@ impl Parser<'_> {
             let scope = self.push_lazy_scope();
             self.declare_lazy_specials(false);
             let value = self.with_in_allowed(|p| p.parse_assignment_expression());
+            self.top_level_code = saved_top_level_code;
             self.pop_lazy_scope(scope);
             self.ctx = outer;
             value?

@@ -235,7 +235,8 @@ impl<'a> Compiler<'a> {
                 self.emit_undefined(dst, span);
             }
             Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
+                let target = self.global_atom(atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
             }
             Resolved::Dynamic { .. } => return Err(dynamic_error()),
@@ -628,7 +629,8 @@ impl<'a> Compiler<'a> {
                     return self.emit_dynamic_typeof(atom, depth, dst, span, arg_span);
                 }
                 Resolved::Global => {
-                    let atom_idx = self.chunk_atom_idx(atom)?;
+                    let target = self.global_atom(atom);
+                    let atom_idx = self.chunk_atom_idx(target)?;
                     self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
                     return Ok(());
                 }
@@ -980,6 +982,11 @@ impl<'a> Compiler<'a> {
     }
     fn emit_meta(&mut self, dst: u8, property: Atom, span: Span) -> Result<(), JsError> {
         if self.atoms.resolve(property) == Some("meta") {
+            if let Some(module) = self.module {
+                let idx = self.chunk_atom_idx(module.meta)?;
+                self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
+                return Ok(());
+            }
             self.emit_ext(ExtOp::GetImportMeta, dst as u16, 0, span);
             return Ok(());
         }

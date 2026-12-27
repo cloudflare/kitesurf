@@ -212,6 +212,9 @@ impl Parser<'_> {
                 self.cur.span,
             ));
         }
+        if kind.is_await_using() && self.is_module && self.top_level_code {
+            self.has_top_level_await = true;
+        }
         if self.ctx.in_switch > 0 {
             return Err(JsError::syntax(
                 "Lexical declaration cannot appear in a case clause",
@@ -391,6 +394,9 @@ impl Parser<'_> {
         } else {
             false
         };
+        if is_await && self.is_module && self.top_level_code {
+            self.has_top_level_await = true;
+        }
         self.expect_punct(Punct::LParen)?;
         let scope = self.push_lazy_scope();
         let result = match self.cur.kind {
@@ -443,6 +449,9 @@ impl Parser<'_> {
                 "await using is only allowed in async functions and modules",
                 self.cur.span,
             ));
+        }
+        if kind == VarKind::AwaitUsing && self.is_module && self.top_level_code {
+            self.has_top_level_await = true;
         }
         if kind == VarKind::Var {
             self.has_var = true;
