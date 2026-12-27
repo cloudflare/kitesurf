@@ -9,21 +9,14 @@ description = "Wasm core for kitesurf: DOM data plane + Stylo + Blitz render."
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ratatui = { version = "0.29", default-features = false }
 unicode-width = "0.2"
-# UAX #29 grapheme clusters for canvas TextMetrics::getTextClusters(). Already
-# in the lock file through ratatui.
+# UAX #29 grapheme clusters for terminal cell layout.
 unicode-segmentation = "1"
-tui-input = { version = "0.14", default-features = false }
-ratatui-image = { version = "=8.1.1", default-features = false }
 # Stylo (Servo/Firefox CSS engine). Used directly by `style/cssom.rs` for
 # stylesheet parsing exposed to JS, and indirectly by `wave-dom` for cascade
 # and computed styles. Pinned to 0.25 to match the workspace crates.
 stylo = { version = "0.25", default-features = false, features = ["servo"] }
 stylo_atoms = "0.25"
-# Au (app units) for stylo length types. Already a transitive dep via
-# stylo; cargo unifies on 0.7.
-app_units = "0.7"
 # ToCss/CssWriter for px serialization in computed_style's layout-
 # resolved values (and the color round-trip tests); transitive anyway.
 stylo_traits = "0.25"
@@ -53,21 +46,20 @@ anyrender_vello_cpu = { workspace = true }
 vello_cpu = { workspace = true }
 peniko = { workspace = true }
 kurbo = { workspace = true }
-bytemuck = "1"
-linebender_resource_handle = "0.1"
 
 wuff = { workspace = true }
-png = { workspace = true }
-fdeflate = { workspace = true }
+# Only the scene rasterizer's PNG/JPEG encoders and PDF paint use these; see
+# the feature list below.
+fdeflate = { workspace = true, optional = true }
 crc32fast = { workspace = true }
 
-jpeg-encoder = { workspace = true }
+jpeg-encoder = { workspace = true, optional = true }
 
 flate2 = { workspace = true }
 
 skrifa = { workspace = true }
 
-krilla = { workspace = true }
+krilla = { workspace = true, optional = true }
 
 image = { workspace = true }
 
@@ -86,10 +78,6 @@ ryu-js = "1.0.3"
 
 tracing = { workspace = true }
 tracing-core = { workspace = true }
-tracing-subscriber = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true }
 
 getrandom_03 = { workspace = true }
 serde-wasm-bindgen = "0.6"
@@ -101,13 +89,17 @@ wave-layout = { path = "../wave-layout" }
 wave-paint = { path = "../wave-paint" }
 
 [features]
-native-host = []
-scene-rasterizer-wasm = []
+native-host = ["dep:fdeflate", "dep:jpeg-encoder"]
+scene-rasterizer-wasm = ["dep:fdeflate", "dep:jpeg-encoder"]
 default = ["console_error_panic_hook", "blitz", "pdf"]
-blitz = []
-pdf = []
+blitz = ["dep:jpeg-encoder"]
+pdf = ["dep:krilla"]
 
 [dev-dependencies]
+# Unit tests decode PNG frames and exercise the replay PNG/JPEG encoders.
+fdeflate = { workspace = true }
+jpeg-encoder = { workspace = true }
+png = { workspace = true }
 
 # [profile.*] lives in the workspace root Cargo.toml — cargo only
 # honors profiles there. Note: this crate's panic=unwind (so the DOM survives a panic) now

@@ -75,10 +75,6 @@ console_error_panic_hook = "0.1"
 
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-core = { version = "0.1", default-features = false }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
-tracing-opentelemetry = { version = "0.33", default-features = false }
-opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
 getrandom = { version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 # Annex B supplies legacy builtins used by real pages, without Intl/ICU.
@@ -111,7 +107,6 @@ boa_string = { path = "packages/core/target/vendor-patched/boa_string-0.22.0" }
 # Patched for SVG2 geometry properties from CSS (`circle { r: 65px }`),
 # which usvg drops.
 usvg = { path = "packages/core/target/vendor-patched/usvg-0.51.0" }
-ratatui-image = { path = "packages/core/target/vendor-patched/ratatui-image-8.1.1" }
 jpeg-encoder = { path = "packages/core/target/vendor-patched/jpeg-encoder-0.7.0" }
 html5ever = { path = "packages/core/target/vendor-patched/html5ever-0.40.1" }
 cssparser = { path = "packages/core/target/vendor-patched/cssparser-0.38.0" }

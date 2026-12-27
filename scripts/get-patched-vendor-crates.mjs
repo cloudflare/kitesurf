@@ -38,7 +38,6 @@ const CRATES = [
   { name: "usvg", version: "0.51.0" },
   { name: "vello_common", version: "0.5.0" },
   { name: "vello_cpu", version: "0.5.0" },
-  { name: "ratatui-image", version: "8.1.1" },
   { name: "jpeg-encoder", version: "0.7.0" },
   { name: "html5ever", version: "0.40.1" },
   { name: "cssparser", version: "0.38.0" },

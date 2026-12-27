@@ -93,7 +93,6 @@ All plumbing git invocations run with `GIT_CONFIG_GLOBAL=/dev/null` /
 | `usvg`                       | `0.51.0`       | `linebender/resvg`, path `crates/usvg/`                   | registry tarball |
 | `vello_common`               | `0.5.0`        | `linebender/vello`, path `vello_common/`                  | registry tarball |
 | `vello_cpu`                  | `0.5.0`        | `linebender/vello`, path `vello_cpu/`                     | registry tarball |
-| `ratatui-image`              | `8.1.1`        | `benjajaja/ratatui-image`                                 | registry tarball |
 | `jpeg-encoder`               | `0.7.0`        | `vstroebel/jpeg-encoder`                                  | registry tarball |
 | `html5ever`                  | `0.40.1`       | `servo/html5ever`, path `html5ever/`                      | registry tarball |
 | `wasm-bindgen`               | `0.2.130`      | `wasm-bindgen/wasm-bindgen`                               | registry tarball |
@@ -178,10 +177,6 @@ One-line orientation (see each series' patches for the full why):
   populated measurement-cache slots.
 - **stylo_taffy** — map anchor-dependent values to their fallback (or
   the property's initial value) instead of panicking.
-- **ratatui-image** — feature-gates the terminal-capability query
-  (`query`, default-on) so the crate builds for wasm at all: rustix is
-  declared unconditionally for `cfg(not(windows))`, and its errno dep
-  hard-errors on `target_os = "unknown"`. Upstreamable as-is.
 - **stylo** — `@page` descriptors for the servo build, which omits Gecko-only longhands,
   unstyled-snapshot invalidation tolerance, and a finished
   animation keeping its `animation-fill-mode: forwards` contribution.
