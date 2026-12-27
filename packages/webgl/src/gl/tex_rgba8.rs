@@ -474,6 +474,27 @@ fn plain_2d_copy_len(
     (rgba8_len >= needed).then_some(needed)
 }
 
+/// Builds the source geometry of one RGBA8 upload from the unpack state.
+fn rgba8_source<'a>(
+    rgba8: &'a [u8],
+    src_w: u32,
+    src_h: u32,
+    unpack: UnpackParams,
+    is_image_bitmap: bool,
+) -> Rgba8Source<'a> {
+    Rgba8Source {
+        pixels: rgba8,
+        src_w: src_w as usize,
+        src_h: src_h as usize,
+        skip_pixels: unpack.skip_pixels,
+        skip_rows: unpack.skip_rows,
+        image_height: unpack.image_height as usize,
+        skip_images: unpack.skip_images as usize,
+        flip_y: !is_image_bitmap && unpack.flip_y,
+        premultiply: !is_image_bitmap && unpack.premultiply_alpha,
+    }
+}
+
 /// Minimal unpack state for the encoded tightly packed buffer.
 fn tight_unpack() -> UnpackParams {
     UnpackParams {
@@ -504,6 +525,106 @@ impl GlContext {
         self.textures.get(&id)?.level_gl_format(0, level as usize)
     }
 
+    /// Validates the client format and type shared by every RGBA8 upload.
+    fn rgba8_client_type(&mut self, format: u32, ty: u32) -> Option<TexDataType> {
+        let Some(data_type) = TexDataType::from_gl(ty) else {
+            self.set_error(constants::INVALID_ENUM);
+            return None;
+        };
+        if !is_supported_format(format) {
+            self.set_error(constants::INVALID_ENUM);
+            return None;
+        }
+        Some(data_type)
+    }
+
+    /// Validates a sub-image upload against the destination level's stored format.
+    fn check_level_upload(
+        &mut self,
+        level_gl_format: Option<(u32, u32)>,
+        format: u32,
+        ty: u32,
+    ) -> bool {
+        let Some((lvl_ifmt, lvl_ty)) = level_gl_format else {
+            return true;
+        };
+        let result = format_validation::validate_level_upload_format(
+            self.api,
+            &self.enabled_extensions,
+            lvl_ifmt,
+            lvl_ty,
+            format,
+            ty,
+            true,
+        );
+        match result {
+            Ok(()) => true,
+            Err(code) => {
+                self.set_error(code);
+                false
+            }
+        }
+    }
+
+    /// Runs upload with the given unpack state, restoring the previous state afterwards.
+    fn with_unpack(&mut self, unpack: UnpackParams, upload: impl FnOnce(&mut Self)) {
+        let prev = self.unpack;
+        self.unpack = unpack;
+        upload(self);
+        self.unpack = prev;
+    }
+
+    /// Installs an exact, tightly packed RGBA8 2D copy without re-encoding it.
+    fn plain_2d_copy(
+        &mut self,
+        plain: Option<usize>,
+        rgba8: &[u8],
+        upload: impl FnOnce(&mut Self, &[u8]),
+    ) -> bool {
+        let Some(needed) = plain else {
+            return false;
+        };
+        let mut packed = self.unpack;
+        packed.alignment = 1;
+        packed.row_length = 0;
+        self.with_unpack(packed, |ctx| upload(ctx, &rgba8[..needed]));
+        true
+    }
+
+    /// Encodes the source region and installs it with a tightly packed unpack state.
+    #[allow(clippy::too_many_arguments)]
+    fn install_encoded_rgba8(
+        &mut self,
+        format: u32,
+        data_type: TexDataType,
+        compact: bool,
+        dims: [i32; 3],
+        source: &Rgba8Source<'_>,
+        is_3d: bool,
+        install: impl FnOnce(&mut Self, &[u8]),
+    ) {
+        let encoded_ty = if compact {
+            TexDataType::UnsignedByte
+        } else {
+            data_type
+        };
+        let bytes = encode_region_bounded(
+            format,
+            encoded_ty,
+            dims[0] as usize,
+            dims[1] as usize,
+            dims[2] as usize,
+            source,
+            is_3d,
+            self.max_memory_bytes,
+        );
+        let Some(bytes) = bytes else {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        };
+        self.with_unpack(tight_unpack(), |ctx| install(ctx, &bytes));
+    }
+
     /// Uploads a top-down RGBA8 image source into a 2D texture level.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_2d_from_rgba8(
@@ -527,26 +648,22 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(data_type) = TexDataType::from_gl(ty) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(data_type) = self.rgba8_client_type(format, ty) else {
             return;
         };
-        if !is_supported_format(format) {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        if let Err(code) = format_validation::validate_dom_tex_image_format(
+        let checked = format_validation::validate_dom_tex_image_format(
             self.api,
             &self.enabled_extensions,
             internal_fmt,
             format,
             ty,
-        ) {
+        );
+        if let Err(code) = checked {
             self.set_error(code);
             return;
         }
-        let compact_u8_float = is_compact_rgba32f_source(internal_fmt, format, ty);
-        if let Some(needed) = plain_2d_copy_len(
+        let compact = is_compact_rgba32f_source(internal_fmt, format, ty);
+        let plain = plain_2d_copy_len(
             width,
             height,
             format,
@@ -556,11 +673,9 @@ impl GlContext {
             rgba8.len(),
             is_image_bitmap,
             &self.unpack,
-        ) {
-            let prev = self.unpack;
-            self.unpack.alignment = 1;
-            self.unpack.row_length = 0;
-            self.tex_image_2d(
+        );
+        let installed = self.plain_2d_copy(plain, rgba8, |ctx, data| {
+            ctx.tex_image_2d(
                 target_gl,
                 level,
                 internal_fmt,
@@ -568,70 +683,49 @@ impl GlContext {
                 height,
                 format,
                 ty,
-                Some(&rgba8[..needed]),
+                Some(data),
             );
-            self.unpack = prev;
+        });
+        if installed {
             return;
         }
-        let unpack = self.unpack;
-        let source = Rgba8Source {
-            pixels: rgba8,
-            src_w: src_w as usize,
-            src_h: src_h as usize,
-            skip_pixels: unpack.skip_pixels,
-            skip_rows: unpack.skip_rows,
-            image_height: unpack.image_height as usize,
-            skip_images: unpack.skip_images as usize,
-            flip_y: !is_image_bitmap && unpack.flip_y,
-            premultiply: !is_image_bitmap && unpack.premultiply_alpha,
-        };
-        let encoded_ty = if compact_u8_float {
-            TexDataType::UnsignedByte
-        } else {
-            data_type
-        };
-        let Some(bytes) = encode_region_bounded(
+        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
+        self.install_encoded_rgba8(
             format,
-            encoded_ty,
-            width as usize,
-            height as usize,
-            1,
+            data_type,
+            compact,
+            [width, height, 1],
             &source,
             false,
-            self.max_memory_bytes,
-        ) else {
-            self.set_error(constants::OUT_OF_MEMORY);
-            return;
-        };
-        let prev = self.unpack;
-        self.unpack = tight_unpack();
-        if compact_u8_float {
-            self.tex_image_2d_compact_u8_float(
-                target_gl,
-                level,
-                internal_fmt,
-                width,
-                height,
-                format,
-                ty,
-                &bytes,
-            );
-        } else {
-            self.tex_image_2d(
-                target_gl,
-                level,
-                internal_fmt,
-                width,
-                height,
-                format,
-                ty,
-                Some(&bytes),
-            );
-        }
-        self.unpack = prev;
+            |ctx, bytes| {
+                if compact {
+                    ctx.tex_image_2d_compact_u8_float(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        format,
+                        ty,
+                        bytes,
+                    );
+                } else {
+                    ctx.tex_image_2d(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        format,
+                        ty,
+                        Some(bytes),
+                    );
+                }
+            },
+        );
     }
 
-    /// Replaces a 2D texture sub-rectangle from a top-down RGBA8 image source.
+    /// Uploads a top-down RGBA8 image source into a 2D texture sub-rectangle.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_sub_image_2d_from_rgba8(
         &mut self,
@@ -655,32 +749,16 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(data_type) = TexDataType::from_gl(ty) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(data_type) = self.rgba8_client_type(format, ty) else {
             return;
         };
-        if !is_supported_format(format) {
-            self.set_error(constants::INVALID_ENUM);
+        let level_gl_format = self.destination_level_gl_format_2d(target_gl, level);
+        if !self.check_level_upload(level_gl_format, format, ty) {
             return;
         }
-        let level_gl_format = self.destination_level_gl_format_2d(target_gl, level);
-        if let Some((lvl_ifmt, lvl_ty)) = level_gl_format {
-            if let Err(code) = format_validation::validate_level_upload_format(
-                self.api,
-                &self.enabled_extensions,
-                lvl_ifmt,
-                lvl_ty,
-                format,
-                ty,
-                true,
-            ) {
-                self.set_error(code);
-                return;
-            }
-        }
-        let compact_u8_float = level_gl_format
+        let compact = level_gl_format
             .is_some_and(|(lvl_ifmt, _)| is_compact_rgba32f_source(lvl_ifmt, format, ty));
-        if let Some(needed) = plain_2d_copy_len(
+        let plain = plain_2d_copy_len(
             width,
             height,
             format,
@@ -690,67 +768,34 @@ impl GlContext {
             rgba8.len(),
             is_image_bitmap,
             &self.unpack,
-        ) {
-            let prev = self.unpack;
-            self.unpack.alignment = 1;
-            self.unpack.row_length = 0;
-            self.tex_sub_image_2d(
-                target_gl,
-                level,
-                x,
-                y,
-                width,
-                height,
-                format,
-                ty,
-                &rgba8[..needed],
-            );
-            self.unpack = prev;
+        );
+        let installed = self.plain_2d_copy(plain, rgba8, |ctx, data| {
+            ctx.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, data);
+        });
+        if installed {
             return;
         }
-        let unpack = self.unpack;
-        let source = Rgba8Source {
-            pixels: rgba8,
-            src_w: src_w as usize,
-            src_h: src_h as usize,
-            skip_pixels: unpack.skip_pixels,
-            skip_rows: unpack.skip_rows,
-            image_height: unpack.image_height as usize,
-            skip_images: unpack.skip_images as usize,
-            flip_y: !is_image_bitmap && unpack.flip_y,
-            premultiply: !is_image_bitmap && unpack.premultiply_alpha,
-        };
-        let encoded_ty = if compact_u8_float {
-            TexDataType::UnsignedByte
-        } else {
-            data_type
-        };
-        let Some(bytes) = encode_region_bounded(
+        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
+        self.install_encoded_rgba8(
             format,
-            encoded_ty,
-            width as usize,
-            height as usize,
-            1,
+            data_type,
+            compact,
+            [width, height, 1],
             &source,
             false,
-            self.max_memory_bytes,
-        ) else {
-            self.set_error(constants::OUT_OF_MEMORY);
-            return;
-        };
-        let prev = self.unpack;
-        self.unpack = tight_unpack();
-        if compact_u8_float {
-            self.tex_sub_image_2d_compact_u8_float(
-                target_gl, level, x, y, width, height, format, ty, &bytes,
-            );
-        } else {
-            self.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, &bytes);
-        }
-        self.unpack = prev;
+            |ctx, bytes| {
+                if compact {
+                    ctx.tex_sub_image_2d_compact_u8_float(
+                        target_gl, level, x, y, width, height, format, ty, bytes,
+                    );
+                } else {
+                    ctx.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, bytes);
+                }
+            },
+        );
     }
 
-    /// Uploads a top-down RGBA8 image source into a 3D texture or 2D array level.
+    /// Uploads a top-down RGBA8 image source into a 3D texture or array level.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_3d_from_rgba8(
         &mut self,
@@ -774,89 +819,63 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(data_type) = TexDataType::from_gl(ty) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(data_type) = self.rgba8_client_type(format, ty) else {
             return;
         };
-        if !is_supported_format(format) {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        if let Err(code) = format_validation::validate_dom_tex_image_format(
+        let checked = format_validation::validate_dom_tex_image_format(
             self.api,
             &self.enabled_extensions,
             internal_fmt,
             format,
             ty,
-        ) {
+        );
+        if let Err(code) = checked {
             self.set_error(code);
             return;
         }
-        let compact_u8_float = is_compact_rgba32f_source(internal_fmt, format, ty);
+        let compact = is_compact_rgba32f_source(internal_fmt, format, ty);
         if depth == 0 {
             return;
         }
-        let unpack = self.unpack;
-        let source = Rgba8Source {
-            pixels: rgba8,
-            src_w: src_w as usize,
-            src_h: src_h as usize,
-            skip_pixels: unpack.skip_pixels,
-            skip_rows: unpack.skip_rows,
-            image_height: unpack.image_height as usize,
-            skip_images: unpack.skip_images as usize,
-            flip_y: !is_image_bitmap && unpack.flip_y,
-            premultiply: !is_image_bitmap && unpack.premultiply_alpha,
-        };
-        let encoded_ty = if compact_u8_float {
-            TexDataType::UnsignedByte
-        } else {
-            data_type
-        };
-        let Some(bytes) = encode_region_bounded(
+        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
+        self.install_encoded_rgba8(
             format,
-            encoded_ty,
-            width as usize,
-            height as usize,
-            depth as usize,
+            data_type,
+            compact,
+            [width, height, depth],
             &source,
             true,
-            self.max_memory_bytes,
-        ) else {
-            self.set_error(constants::OUT_OF_MEMORY);
-            return;
-        };
-        let prev = self.unpack;
-        self.unpack = tight_unpack();
-        if compact_u8_float {
-            self.tex_image_3d_compact_u8_float(
-                target_gl,
-                level,
-                internal_fmt,
-                width,
-                height,
-                depth,
-                format,
-                ty,
-                &bytes,
-            );
-        } else {
-            self.tex_image_3d(
-                target_gl,
-                level,
-                internal_fmt,
-                width,
-                height,
-                depth,
-                format,
-                ty,
-                Some(&bytes),
-            );
-        }
-        self.unpack = prev;
+            |ctx, bytes| {
+                if compact {
+                    ctx.tex_image_3d_compact_u8_float(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        ty,
+                        bytes,
+                    );
+                } else {
+                    ctx.tex_image_3d(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        ty,
+                        Some(bytes),
+                    );
+                }
+            },
+        );
     }
 
-    /// Replaces a 3D texture or 2D array sub-box from a top-down RGBA8 image source.
+    /// Uploads a top-down RGBA8 image source into a 3D texture sub-box.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_sub_image_3d_from_rgba8(
         &mut self,
@@ -882,76 +901,38 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(data_type) = TexDataType::from_gl(ty) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(data_type) = self.rgba8_client_type(format, ty) else {
             return;
         };
-        if !is_supported_format(format) {
-            self.set_error(constants::INVALID_ENUM);
+        let level_gl_format = self.destination_level_gl_format_3d(target_gl, level);
+        if !self.check_level_upload(level_gl_format, format, ty) {
             return;
         }
-        let level_gl_format = self.destination_level_gl_format_3d(target_gl, level);
-        if let Some((lvl_ifmt, lvl_ty)) = level_gl_format {
-            if let Err(code) = format_validation::validate_level_upload_format(
-                self.api,
-                &self.enabled_extensions,
-                lvl_ifmt,
-                lvl_ty,
-                format,
-                ty,
-                true,
-            ) {
-                self.set_error(code);
-                return;
-            }
-        }
-        let compact_u8_float = level_gl_format
+        let compact = level_gl_format
             .is_some_and(|(lvl_ifmt, _)| is_compact_rgba32f_source(lvl_ifmt, format, ty));
         if depth == 0 {
             return;
         }
-        let unpack = self.unpack;
-        let source = Rgba8Source {
-            pixels: rgba8,
-            src_w: src_w as usize,
-            src_h: src_h as usize,
-            skip_pixels: unpack.skip_pixels,
-            skip_rows: unpack.skip_rows,
-            image_height: unpack.image_height as usize,
-            skip_images: unpack.skip_images as usize,
-            flip_y: !is_image_bitmap && unpack.flip_y,
-            premultiply: !is_image_bitmap && unpack.premultiply_alpha,
-        };
-        let encoded_ty = if compact_u8_float {
-            TexDataType::UnsignedByte
-        } else {
-            data_type
-        };
-        let Some(bytes) = encode_region_bounded(
+        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
+        self.install_encoded_rgba8(
             format,
-            encoded_ty,
-            width as usize,
-            height as usize,
-            depth as usize,
+            data_type,
+            compact,
+            [width, height, depth],
             &source,
             true,
-            self.max_memory_bytes,
-        ) else {
-            self.set_error(constants::OUT_OF_MEMORY);
-            return;
-        };
-        let prev = self.unpack;
-        self.unpack = tight_unpack();
-        if compact_u8_float {
-            self.tex_sub_image_3d_compact_u8_float(
-                target_gl, level, x, y, z, width, height, depth, format, ty, &bytes,
-            );
-        } else {
-            self.tex_sub_image_3d(
-                target_gl, level, x, y, z, width, height, depth, format, ty, &bytes,
-            );
-        }
-        self.unpack = prev;
+            |ctx, bytes| {
+                if compact {
+                    ctx.tex_sub_image_3d_compact_u8_float(
+                        target_gl, level, x, y, z, width, height, depth, format, ty, bytes,
+                    );
+                } else {
+                    ctx.tex_sub_image_3d(
+                        target_gl, level, x, y, z, width, height, depth, format, ty, bytes,
+                    );
+                }
+            },
+        );
     }
 }
 
