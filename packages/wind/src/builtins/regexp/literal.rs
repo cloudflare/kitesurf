@@ -28,7 +28,6 @@ fn is_plain_ascii_byte(b: u8) -> bool {
     mask & (1u64 << (b & 63)) == 0
 }
 
-#[optimize(size)]
 fn decode_ascii_escape(byte: u8) -> Option<u8> {
     match byte {
         b't' => Some(b'\t'),
@@ -59,7 +58,6 @@ fn may_be_ascii_literal(strings: &StringArena, pat_id: Sid) -> bool {
     }
 }
 
-#[optimize(size)]
 fn decode_ascii_literal<'a>(pat: &'a [u8], buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
     if pat.is_empty() {
         return None;
@@ -352,7 +350,13 @@ pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template:
                 if global {
                     plain::store_inline_li(vm, head.id, head.raw_li, 0);
                 }
-                return literal_value(vm, input, outcome);
+                return match outcome {
+                    LiteralOutcome::Miss => sv(input),
+                    LiteralOutcome::Hit { result, last } => {
+                        legacy::record_match_only(vm, input, last.start, last.end);
+                        sv(result)
+                    }
+                };
             }
             Some(Err(_)) => return V::EMPTY,
             None => {}
