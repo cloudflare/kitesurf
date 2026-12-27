@@ -817,7 +817,6 @@ pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) 
     true
 }
 
-#[optimize(size)]
 fn assign_key(vm: &mut Vm, host: Host<'_>, target: Value, source: Value, key: KeyKind) -> R<()> {
     if is_enumerable(vm, host, source, key)? {
         let value = own_get(vm, host, source, key)?;

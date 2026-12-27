@@ -680,7 +680,10 @@ pub(in crate::vm::call) fn run_hot(
                 done_or_fallback(super::parse::parse_int_shortcut(vm, argc, first, second))
             }
         }
-        Shortcut::OBJECT_ASSIGN if argc == 2 => {
+        Shortcut::OBJECT_ASSIGN => {
+            if argc != 2 {
+                return HotOutcome::Fallback;
+            }
             let Some((first, second)) = read_args2(vm, window, argc) else {
                 return HotOutcome::Fallback;
             };
@@ -688,6 +691,19 @@ pub(in crate::vm::call) fn run_hot(
                 && crate::builtins::object::copy::assign_empty_plain(vm, dest, from)
             {
                 HotOutcome::Done(Packed::from_bits(first.to_bits()))
+            } else {
+                HotOutcome::Fallback
+            }
+        }
+        Shortcut::OBJECT_DEFINE_PROPERTY => {
+            if argc >= 3
+                && let Some(&[first, second, desc]) = vm.regs.get(window + 2..window + 5)
+            {
+                done_or_fallback(
+                    crate::builtins::object::descriptor::define_property_shortcut(
+                        vm, first, second, desc,
+                    ),
+                )
             } else {
                 HotOutcome::Fallback
             }
