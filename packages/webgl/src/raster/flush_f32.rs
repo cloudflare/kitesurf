@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
-use crate::texture::{f16_to_f32_x4, f32x4_to_f16x4};
+use crate::texture::{f16_to_f32_x4, f16x8_to_f32x4_pair, f32x4_pair_to_f16x8, f32x4_to_f16x4};
 use std::rc::Rc;
 
 /// Partial-mask or out-of-bounds VRS `Rgba32F` quad, outlined so the full-quad fast path
@@ -404,16 +404,6 @@ fn store_f32_row8<const ADDITIVE: bool>(dst: &mut [f32], p0: Lane4, p1: Lane4, f
     }
 }
 
-/// Encodes one `Rgba16F` pixel colour, forcing an opaque alpha when requested.
-#[inline(always)]
-fn encode_f16_pixel(color: Lane4, force: bool) -> [u16; 4] {
-    let mut out = color.to_f32s();
-    if force {
-        out[3] = 1.0;
-    }
-    f32x4_to_f16x4(Lane4::from_f32s(out[0], out[1], out[2], out[3]))
-}
-
 /// Stores one `Rgba16F` pixel into a 4-half slice, using SIMD `f16_to_f32_x4` when adding.
 #[inline(always)]
 fn store_f16_chunk<const ADDITIVE: bool>(dst: &mut [u16], src: Lane4, force: bool) {
@@ -431,10 +421,13 @@ fn store_f16_chunk<const ADDITIVE: bool>(dst: &mut [u16], src: Lane4, force: boo
 
 /// Stores two adjacent `Rgba16F` pixels into an already-bounds-checked 8-half row chunk.
 #[inline(always)]
-fn store_f16_row8<const ADDITIVE: bool>(dst: &mut [u16], p0: Lane4, p1: Lane4, force: bool) {
-    let (lo, hi) = dst.split_at_mut(4);
-    store_f16_chunk::<ADDITIVE>(&mut lo[..4], p0, force);
-    store_f16_chunk::<ADDITIVE>(&mut hi[..4], p1, force);
+fn store_f16_row8<const ADDITIVE: bool>(dst: &mut [u16; 8], p0: Lane4, p1: Lane4, force: bool) {
+    if ADDITIVE {
+        let (d0, d1) = f16x8_to_f32x4_pair(dst);
+        *dst = f32x4_pair_to_f16x8(p0.add(d0), p1.add(d1), force);
+    } else {
+        *dst = f32x4_pair_to_f16x8(p0, p1, force);
+    }
 }
 
 #[cold]
@@ -490,17 +483,16 @@ fn write_f16_quad<const ADDITIVE: bool, const BROADCAST: bool>(
         let row1 = row0 + width * 4;
         if row1 + 8 <= halves.len() {
             if BROADCAST && !ADDITIVE {
-                let mut h = f32x4_to_f16x4(pixels[0]);
-                if force {
-                    h[3] = 0x3C00;
-                }
-                let pair = [h[0], h[1], h[2], h[3], h[0], h[1], h[2], h[3]];
+                let pair = f32x4_pair_to_f16x8(pixels[0], pixels[0], force);
                 halves[row0..row0 + 8].copy_from_slice(&pair);
                 halves[row1..row1 + 8].copy_from_slice(&pair);
             } else {
-                let (top, bot) = (row0..row0 + 8, row1..row1 + 8);
-                store_f16_row8::<ADDITIVE>(&mut halves[top], pixels[0], pixels[1], force);
-                store_f16_row8::<ADDITIVE>(&mut halves[bot], pixels[2], pixels[3], force);
+                if let Ok(top) = <&mut [u16; 8]>::try_from(&mut halves[row0..row0 + 8]) {
+                    store_f16_row8::<ADDITIVE>(top, pixels[0], pixels[1], force);
+                }
+                if let Ok(bot) = <&mut [u16; 8]>::try_from(&mut halves[row1..row1 + 8]) {
+                    store_f16_row8::<ADDITIVE>(bot, pixels[2], pixels[3], force);
+                }
             }
             return;
         }

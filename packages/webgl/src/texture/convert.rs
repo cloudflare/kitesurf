@@ -1111,6 +1111,15 @@ pub(super) fn f16_to_f32_x4_bits(raw: v128) -> v128 {
     if i8x16_bitmask(is_special) != 0 {
         return f16_to_f32_x4_bits_slow(raw);
     }
+    f16_to_f32_x4_bits_finite(raw)
+}
+
+/// Decodes four u16-extended half lanes covering every finite half (normals, zero and all
+/// subnormals); callers reject Inf/NaN lanes first.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_to_f32_x4_bits_finite(raw: v128) -> v128 {
+    let abs = v128_and(raw, i32x4_splat(0x7fff));
     let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
     let is_sub_or_zero = i32x4_lt(abs, i32x4_splat(0x0400));
     let normal = i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000));
@@ -1308,8 +1317,20 @@ pub(super) fn store_u16x8(out: &mut [u16], packed: v128) {
 pub(super) fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let bits = f32x4(v[0], v[1], v[2], v[3]);
-        let res = f32_bits_to_f16_x4(bits);
+        f32x4_to_f16x4(Lane4::from_f32s(v[0], v[1], v[2], v[3]))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.map(|x| f32_to_f16_bits(x.to_bits()))
+    }
+}
+
+/// Encodes four f32 lanes held in a `Lane4` as half floats; bit-identical to `f32_to_f16`.
+#[inline(always)]
+pub(crate) fn f32x4_to_f16x4(v: Lane4) -> [u16; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let res = f32_bits_to_f16_x4(v.0);
         let packed = u16x8_narrow_i32x4(res, res);
         let lo = i64x2_extract_lane::<0>(packed) as u64;
         [
@@ -1321,14 +1342,94 @@ pub(super) fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        v.map(|x| f32_to_f16_bits(x.to_bits()))
+        f32_to_f16_x4(v.to_f32s())
     }
 }
 
-/// Encodes four f32 lanes held in a `Lane4` as half floats; bit-identical to `f32_to_f16`.
+/// Encodes two `Lane4` colours into eight half lanes behind one shared fast-path check and a
+/// single narrow; `force_alpha` replaces both alpha lanes (3 and 7) with `1.0`.
 #[inline(always)]
-pub(crate) fn f32x4_to_f16x4(v: Lane4) -> [u16; 4] {
-    f32_to_f16_x4(v.to_f32s())
+pub(crate) fn f32x4_pair_to_f16x8(p0: Lane4, p1: Lane4, force_alpha: bool) -> [u16; 8] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::u16x8_replace_lane;
+        let (bits0, bits1) = (p0.0, p1.0);
+        let abs0 = v128_and(bits0, i32x4_splat(0x7fff_ffff));
+        let abs1 = v128_and(bits1, i32x4_splat(0x7fff_ffff));
+        let normal0 = f16_fast_normal_mask(abs0);
+        let normal1 = f16_fast_normal_mask(abs1);
+        let valid0 = v128_or(normal0, i32x4_eq(abs0, i32x4_splat(0)));
+        let valid1 = v128_or(normal1, i32x4_eq(abs1, i32x4_splat(0)));
+        let (res0, res1) = if i8x16_bitmask(v128_and(valid0, valid1)) == 0xffff {
+            (
+                f32_bits_to_f16_fast_lanes(bits0, abs0, normal0),
+                f32_bits_to_f16_fast_lanes(bits1, abs1, normal1),
+            )
+        } else {
+            (
+                f32_bits_to_f16_x4_slow(bits0),
+                f32_bits_to_f16_x4_slow(bits1),
+            )
+        };
+        let mut packed = u16x8_narrow_i32x4(res0, res1);
+        if force_alpha {
+            packed = u16x8_replace_lane::<3>(packed, 0x3C00);
+            packed = u16x8_replace_lane::<7>(packed, 0x3C00);
+        }
+        let mut out = [0u16; 8];
+        store_u16x8(&mut out, packed);
+        out
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let a = f32x4_to_f16x4(p0);
+        let b = f32x4_to_f16x4(p1);
+        let mut out = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+        if force_alpha {
+            out[3] = 0x3C00;
+            out[7] = 0x3C00;
+        }
+        out
+    }
+}
+
+/// Decodes eight half lanes into two `Lane4` colours behind one shared special-lane check.
+#[inline(always)]
+pub(crate) fn f16x8_to_f32x4_pair(h: &[u16; 8]) -> (Lane4, Lane4) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::u32x4_extend_high_u16x8;
+        let lo = u64::from(h[0])
+            | (u64::from(h[1]) << 16)
+            | (u64::from(h[2]) << 32)
+            | (u64::from(h[3]) << 48);
+        let hi = u64::from(h[4])
+            | (u64::from(h[5]) << 16)
+            | (u64::from(h[6]) << 32)
+            | (u64::from(h[7]) << 48);
+        let raw = i64x2(lo as i64, hi as i64);
+        let raw0 = u32x4_extend_low_u16x8(raw);
+        let raw1 = u32x4_extend_high_u16x8(raw);
+        let spec0 = i32x4_ge(v128_and(raw0, i32x4_splat(0x7fff)), i32x4_splat(0x7c00));
+        let spec1 = i32x4_ge(v128_and(raw1, i32x4_splat(0x7fff)), i32x4_splat(0x7c00));
+        if i8x16_bitmask(v128_or(spec0, spec1)) != 0 {
+            return (
+                Lane4(f16_to_f32_x4_bits_slow(raw0)),
+                Lane4(f16_to_f32_x4_bits_slow(raw1)),
+            );
+        }
+        (
+            Lane4(f16_to_f32_x4_bits_finite(raw0)),
+            Lane4(f16_to_f32_x4_bits_finite(raw1)),
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        (
+            f16_to_f32_x4([h[0], h[1], h[2], h[3]]),
+            f16_to_f32_x4([h[4], h[5], h[6], h[7]]),
+        )
+    }
 }
 
 /// Branchless scalar mirror of the SIMD float-to-half bit mapping.
@@ -1485,6 +1586,88 @@ mod f32x4_to_f16_tests {
             let got = f32x4_to_f16x4(Lane4::from_f32s(lanes[0], lanes[1], lanes[2], lanes[3]));
             for (i, &value) in chunk.iter().enumerate() {
                 assert_eq!(got[i], f32_to_f16(value), "bits {:#010x}", value.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn pair_encode_matches_scalar_bit_for_bit() {
+        let mut values = vec![
+            0.0f32,
+            -0.0,
+            f32::from_bits(1),
+            2.0f32.powi(-24),
+            -2.0f32.powi(-25),
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 3.0 * 2.0f32.powi(-11),
+            65504.0,
+            65519.0,
+            65520.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        for bits in 0..=0xffffu32 {
+            values.push(f16_to_f32(bits as u16));
+        }
+        let mut state = 0x1234_5678u32;
+        for _ in 0..4096 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            values.push(f32::from_bits(state));
+        }
+        let mut lanes = [0.0f32; 8];
+        for chunk in values.chunks(8) {
+            for (i, slot) in lanes.iter_mut().enumerate() {
+                if i < chunk.len() {
+                    *slot = chunk[i];
+                } else {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *slot = f32::from_bits(state);
+                }
+            }
+            let p0 = Lane4::from_f32s(lanes[0], lanes[1], lanes[2], lanes[3]);
+            let p1 = Lane4::from_f32s(lanes[4], lanes[5], lanes[6], lanes[7]);
+            for force in [false, true] {
+                let got = f32x4_pair_to_f16x8(p0, p1, force);
+                for (i, &value) in lanes.iter().enumerate() {
+                    let want = if force && i % 4 == 3 {
+                        0x3C00
+                    } else {
+                        f32_to_f16(value)
+                    };
+                    if got[i] != want {
+                        panic!("force={} lane={} bits={:#010x}", force, i, value.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pair_decode_matches_scalar_bit_for_bit() {
+        for base in (0..=0xffffu32).step_by(8) {
+            let mut h = [0u16; 8];
+            for (i, slot) in h.iter_mut().enumerate() {
+                *slot = base as u16 + i as u16;
+            }
+            let (d0, d1) = f16x8_to_f32x4_pair(&h);
+            let lanes = [d0.to_f32s(), d1.to_f32s()];
+            for (i, &half) in h.iter().enumerate() {
+                let got = lanes[i / 4][i % 4];
+                let want = f16_to_f32(half);
+                // NaN payload and sign are engine-dependent in the scalar reference.
+                if want.is_nan() {
+                    assert!(
+                        got.is_nan(),
+                        "half={:#06x} got={:#010x}",
+                        half,
+                        got.to_bits()
+                    );
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "half={:#06x}", half);
+                }
             }
         }
     }

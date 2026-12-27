@@ -924,7 +924,9 @@ mod wrap;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use convert::{f16_to_f32, f16_to_f32_x4, f32_to_f16, f32x4_to_f16x4};
+pub(crate) use convert::{
+    f16_to_f32, f16_to_f32_x4, f16x8_to_f32x4_pair, f32_to_f16, f32x4_pair_to_f16x8, f32x4_to_f16x4,
+};
 #[cfg(test)]
 pub(crate) use convert::u8_int_to_lane;
 pub use bound::{BoundSamplers, CoarseLodSampler, Grad2DLodSampler, SUPER_QUAD_LOD_BIAS};
