@@ -35,7 +35,6 @@ impl DateParts {
         millis: 0,
     };
 
-    #[optimize(size)]
     fn from_local_ms(local_ms: i64) -> Self {
         let days = local_ms.div_euclid(86_400_000);
         let rem = local_ms.rem_euclid(86_400_000) as u32;
@@ -77,7 +76,6 @@ thread_local! {
 /// Returns the cached calendar breakdown for `local_ms`, recomputing only on a miss.
 /// Callers pass finite clipped timestamps so integer division stays exact.
 #[inline]
-#[optimize(size)]
 pub(crate) fn parts(local_ms: i64) -> DateParts {
     LAST_PARTS.with(|cell| {
         let cached = cell.get();
@@ -88,4 +86,89 @@ pub(crate) fn parts(local_ms: i64) -> DateParts {
         cell.set(fresh);
         fresh
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DateParts, parts};
+    use crate::counters::{Event, total};
+    use crate::{Engine, ErrorKind, eval_fresh};
+
+    fn fields(parts: DateParts) -> (i32, u8, u8, u8, u8, u8, u8, u16) {
+        (
+            parts.year,
+            parts.month,
+            parts.date,
+            parts.week_day,
+            parts.hours,
+            parts.minutes,
+            parts.seconds,
+            parts.millis,
+        )
+    }
+
+    #[test]
+    fn date_parts_cache_matches_known_dates() {
+        assert_eq!(fields(parts(0)), (1970, 0, 1, 4, 0, 0, 0, 0));
+        assert_eq!(fields(parts(-1)), (1969, 11, 31, 3, 23, 59, 59, 999));
+        let leap = (2024, 1, 29, 4, 13, 45, 30, 123);
+        assert_eq!(fields(parts(1_709_214_330_123)), leap);
+        assert_eq!(fields(parts(1_709_214_330_123)), leap);
+    }
+
+    #[test]
+    fn date_shortcuts_avoid_builtin_calls_and_handle_edge_cases() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var d = new Date(1709214330123);
+                 function spin(n) {
+                     var s = 0;
+                     for (var i = 0; i < n; i++) {
+                         d.setTime(1709214330123 + i * 1000);
+                         s += d.getFullYear() + d.getMonth() + d.getDate() + d.getDay()
+                             + d.getHours() + d.getMinutes() + d.getSeconds()
+                             + d.getMilliseconds();
+                     }
+                     return s;
+                 }
+                 spin(2);",
+            )
+            .expect("setup");
+        if !cfg!(feature = "gc_zeal") {
+            let before = total(Event::BuiltinCall);
+            assert_eq!(engine.eval_script("spin(8)").expect("spin"), "18180");
+            assert_eq!(total(Event::BuiltinCall) - before, 0);
+        } else {
+            assert_eq!(engine.eval_script("spin(8)").expect("spin"), "18180");
+        }
+        assert_eq!(
+            eval_fresh(
+                "var inv = new Date(NaN);
+                 [inv.getFullYear(), inv.getMonth(), inv.getDate(), inv.getDay(),
+                  inv.getHours(), inv.getMinutes(), inv.getSeconds(),
+                  inv.getMilliseconds()].every(Number.isNaN)"
+            )
+            .expect("invalid date"),
+            "true"
+        );
+        assert_eq!(
+            eval_fresh(
+                "var d = new Date(0);
+                 [Object.is(d.setTime(-0), 0), Number.isNaN(d.setTime()),
+                  d.setTime(\"1000\"), d.setTime({ valueOf() { return 2000; } }),
+                  Date.prototype.getUTCFullYear.call(d),
+                  Date.prototype.getFullYear.call(d)].join(\",\")"
+            )
+            .expect("setTime"),
+            "true,true,1000,2000,1970,1970"
+        );
+        for source in [
+            "Date.prototype.getDay.call({})",
+            "Date.prototype.setTime.call({}, 0)",
+        ] {
+            let error = eval_fresh(source).expect_err(source);
+            assert_eq!(error.kind, ErrorKind::TypeError, "{source}");
+        }
+    }
 }
