@@ -33,19 +33,6 @@ impl SortKey {
     }
 }
 
-/// Non-generic sort core so callers share one cold sort.
-#[inline(never)]
-fn sort_indices_stable_dyn(
-    len: usize,
-    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..len).collect();
-    crate::cold_sort::cold_sort_indices(&mut order, &mut |left, right| {
-        cmp(left, right).then_with(|| left.cmp(&right))
-    });
-    order
-}
-
 /// Stable merge sort over indices that stops at the first comparator error, so a failed
 /// fuel charge unwinds without leaving an in-flight sort with a broken order.
 fn merge_sort_indices(
@@ -101,7 +88,9 @@ pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
     len: usize,
     mut cmp: F,
 ) -> Vec<usize> {
-    sort_indices_stable_dyn(len, &mut cmp)
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
+    order
 }
 
 /// Orders keys that are all strings too short to charge fuel, reading each string's view once
