@@ -212,7 +212,7 @@ fn invoke_table_slot(
 pub unsafe fn compiled_frag_shader_from_table_index(
     table_index: u32,
     inputs: u8,
-    uniforms: u8,
+    uniforms: u16,
     has_discard: bool,
     uses_aux: bool,
 ) -> Option<CompiledFragShader> {

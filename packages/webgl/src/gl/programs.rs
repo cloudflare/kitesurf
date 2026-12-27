@@ -534,6 +534,60 @@ impl GlContext {
         true
     }
 
+    /// Emits the specialized fragment variants recognized as WASM modules.
+    pub fn emit_spec_variants(&self, prog: u32) -> Vec<crate::shader::gale::EmittedShaderModule> {
+        let Some(program) = self.programs.get(&prog) else {
+            return Vec::new();
+        };
+        program
+            .fs_spec_cache
+            .iter()
+            .filter_map(|variant| {
+                let kernel = variant.fast_kernel.as_deref()?;
+                let tape = kernel.micro_tape()?;
+                crate::shader::wasm_emit::emit_tape_wasm(&variant.program, tape)
+            })
+            .collect()
+    }
+
+    /// Digests of the specialized fragment variants, in cache order.
+    pub fn spec_variant_digests(&self, prog: u32) -> Vec<[u8; 32]> {
+        let Some(program) = self.programs.get(&prog) else {
+            return Vec::new();
+        };
+        program
+            .fs_spec_cache
+            .iter()
+            .map(|variant| crate::shader::gale::program_digest(&variant.program))
+            .collect()
+    }
+
+    /// Installs a compiled WASM kernel on the specialized variant matching `digest`.
+    pub fn attach_compiled_fs_variant(
+        &mut self,
+        prog: u32,
+        digest: [u8; 32],
+        shader: crate::shader::gale::CompiledFragShader,
+    ) -> bool {
+        let Some(program) = self.programs.get_mut(&prog) else {
+            return false;
+        };
+        if !program.linked {
+            return false;
+        }
+        let Some(variant) = program.fs_spec_cache.iter_mut().find(|variant| {
+            crate::shader::gale::program_digest(&variant.program) == digest
+                && !matches!(
+                    variant.fast_kernel.as_deref(),
+                    Some(NativeFragKernel::CompiledWasm(_))
+                )
+        }) else {
+            return false;
+        };
+        variant.fast_kernel = Some(Box::new(NativeFragKernel::CompiledWasm(shader)));
+        true
+    }
+
     /// `glGetProgramParameter`: status flags, attached shader count, and active counts.
     pub fn get_program_parameter(&self, prog: u32, pname: u32) -> Option<i32> {
         let program = self.programs.get(&prog)?;

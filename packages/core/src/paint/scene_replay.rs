@@ -79,6 +79,7 @@ pub(crate) struct ResourceStore {
     solid_images: HashMap<u64, Color>,
     font_order: Vec<u64>,
     image_order: Vec<u64>,
+    ksq2_images: std::collections::HashSet<u64>,
     font_bytes_total: usize,
     image_bytes_total: usize,
     #[cfg_attr(
@@ -106,6 +107,8 @@ pub(crate) struct ResourceStore {
 
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
+/// KSQ2 images are live canvas frames with a new hash per frame; keep only the newest two.
+const KSQ2_IMAGE_CACHE_LIMIT: usize = 2;
 
 impl ResourceStore {
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -233,7 +236,7 @@ impl ResourceStore {
         removed
     }
 
-    fn insert_image(&mut self, key: u64, img: ImageData) {
+    fn insert_image_with_format(&mut self, key: u64, img: ImageData, ksq2: bool) {
         let len = img.data.data().len();
         match opaque_solid_color(&img) {
             Some(color) => self.solid_images.insert(key, color),
@@ -243,23 +246,50 @@ impl ResourceStore {
             self.image_bytes_total = self.image_bytes_total.saturating_sub(old.data.data().len());
             self.image_order.retain(|k| *k != key);
         }
+        if ksq2 {
+            self.ksq2_images.insert(key);
+        } else {
+            self.ksq2_images.remove(&key);
+        }
         self.image_bytes_total += len;
         self.image_order.push(key);
         self.bump_generation();
+        if ksq2 {
+            self.evict_ksq2_over(KSQ2_IMAGE_CACHE_LIMIT);
+        }
         self.evict_images_over(IMAGE_BYTES_BUDGET);
+    }
+
+    fn remove_image(&mut self, key: u64) {
+        self.image_order.retain(|k| *k != key);
+        // A cached key is broken only after a failed upgrade; let a later engine ref retry it.
+        self.broken_images.remove(&key);
+        self.solid_images.remove(&key);
+        self.ksq2_images.remove(&key);
+        if let Some(old) = self.images.remove(&key) {
+            self.image_bytes_total = self.image_bytes_total.saturating_sub(old.data.data().len());
+            self.bump_generation();
+        }
+    }
+
+    fn evict_ksq2_over(&mut self, limit: usize) {
+        while self.ksq2_images.len() > limit {
+            let Some(oldest) = self
+                .image_order
+                .iter()
+                .copied()
+                .find(|k| self.ksq2_images.contains(k))
+            else {
+                break;
+            };
+            self.remove_image(oldest);
+        }
     }
 
     fn evict_images_over(&mut self, budget: usize) {
         while self.image_bytes_total > budget && self.image_order.len() > 1 {
-            let evict = self.image_order.remove(0);
-            // A cached key is broken only after a failed upgrade; let a later engine ref retry it.
-            self.broken_images.remove(&evict);
-            self.solid_images.remove(&evict);
-            if let Some(old) = self.images.remove(&evict) {
-                self.image_bytes_total =
-                    self.image_bytes_total.saturating_sub(old.data.data().len());
-                self.bump_generation();
-            }
+            let evict = self.image_order[0];
+            self.remove_image(evict);
         }
     }
 
@@ -328,7 +358,7 @@ impl ResourceStore {
                     continue;
                 }
                 if let Some(img) = decode_image_payload(w, h, format, hint, body.into()) {
-                    self.insert_image(hash, img);
+                    self.insert_image_with_format(hash, img, format == IMAGE_FORMAT_QUAD2X2);
                     self.broken_images.remove(&hash);
                     self.pending_images.remove(&hash);
                     stored += 1;
@@ -399,7 +429,8 @@ impl ResourceStore {
         };
         match decode_image_payload(w, h, 2, hint, bytes.into()) {
             Some(img) => {
-                self.insert_image(key, img);
+                let ksq2 = super::quad2x2::header_matches(bytes, w, h);
+                self.insert_image_with_format(key, img, ksq2);
                 self.broken_images.remove(&key);
                 1
             }

@@ -13,6 +13,7 @@ mod textures_fbos_draw;
 use std::cell::RefCell;
 
 use kitesurf_webgl::gl::{ContextConfig, GlContext, GlQuality, ParameterValue};
+use kitesurf_webgl::shader::gale::CompiledFragShader;
 use kitesurf_webgl::shader::ir::GlApi;
 use kitesurf_webgl::target::MAX_TARGET_DIM;
 use markup5ever::LocalName;
@@ -123,9 +124,9 @@ thread_local! {
 
 #[derive(Default)]
 struct GaleRegistry {
-    slots: FxHashMap<String, (u32, u8, u8, bool)>,
+    slots: FxHashMap<String, (u32, u8, u16, bool)>,
     emitted_seen: FxHashSet<String>,
-    pending_emits: Vec<(String, u8, u8, bool, Vec<u8>)>,
+    pending_emits: Vec<(String, u8, u16, bool, Vec<u8>)>,
     attached_count: u32,
 }
 
@@ -141,7 +142,7 @@ pub fn register_gale_slot(
     digest_hex: String,
     slot: u32,
     inputs: u8,
-    uniforms: u8,
+    uniforms: u16,
     has_discard: bool,
 ) -> bool {
     if slot == 0 || digest_hex.is_empty() {
@@ -157,6 +158,7 @@ pub fn register_gale_slot(
 
 /// Drains the emitted Gale shader modules as a JSON array with base64 Wasm bytes.
 pub fn take_gale_emitted_json() -> String {
+    harvest_spec_variants();
     let entries = GALE_REGISTRY.with(|cell| std::mem::take(&mut cell.borrow_mut().pending_emits));
     let mut out = String::from("[");
     for (index, (digest, inputs, uniforms, has_discard, wasm)) in entries.iter().enumerate() {
@@ -192,27 +194,34 @@ pub fn gale_stats_json() -> String {
     })
 }
 
+/// Attaches the kernel registered under `key` with `attach`; true when `key` was registered.
+fn attach_registered(key: &str, attach: impl FnOnce(CompiledFragShader) -> bool) -> bool {
+    let registered = GALE_REGISTRY.with(|cell| cell.borrow().slots.get(key).copied());
+    let Some((slot, inputs, uniforms, has_discard)) = registered else {
+        return false;
+    };
+    let compiled = unsafe {
+        crate::webgl_gale::compiled_frag_shader_from_table_index(
+            slot,
+            inputs,
+            uniforms,
+            has_discard,
+            false,
+        )
+    };
+    if compiled.is_some_and(attach) {
+        GALE_REGISTRY.with(|cell| cell.borrow_mut().attached_count += 1);
+    }
+    true
+}
+
 /// Attaches a registered Gale kernel or queues a newly emitted module after a link.
 pub(super) fn on_program_linked(ctx: &mut GlContext, prog: u32) {
     let Some(digest) = ctx.program_digest(prog) else {
         return;
     };
     let key = digest_hex(&digest);
-    let registered = GALE_REGISTRY.with(|cell| cell.borrow().slots.get(&key).copied());
-    if let Some((slot, inputs, uniforms, has_discard)) = registered {
-        let compiled = unsafe {
-            crate::webgl_gale::compiled_frag_shader_from_table_index(
-                slot,
-                inputs,
-                uniforms,
-                has_discard,
-                false,
-            )
-        };
-        let attached = compiled.is_some_and(|shader| ctx.attach_compiled_fs(prog, shader));
-        if attached {
-            GALE_REGISTRY.with(|cell| cell.borrow_mut().attached_count += 1);
-        }
+    if attach_registered(&key, |shader| ctx.attach_compiled_fs(prog, shader)) {
         return;
     }
     let seen = GALE_REGISTRY.with(|cell| cell.borrow().emitted_seen.contains(&key));
@@ -222,8 +231,16 @@ pub(super) fn on_program_linked(ctx: &mut GlContext, prog: u32) {
     let Some(emitted) = ctx.emit_program_wasm(prog) else {
         return;
     };
+    queue_gale_emitted(key, emitted);
+}
+
+/// Queues an emitted Gale module once per digest, unless its slot is already registered.
+fn queue_gale_emitted(key: String, emitted: kitesurf_webgl::shader::gale::EmittedShaderModule) {
     GALE_REGISTRY.with(|cell| {
         let mut registry = cell.borrow_mut();
+        if registry.slots.contains_key(&key) || registry.emitted_seen.contains(&key) {
+            return;
+        }
         registry.emitted_seen.insert(key.clone());
         registry.pending_emits.push((
             key,
@@ -235,6 +252,32 @@ pub(super) fn on_program_linked(ctx: &mut GlContext, prog: u32) {
     });
 }
 
+/// Attaches a registered Gale kernel to one specialized fragment variant.
+fn attach_registered_variant(ctx: &mut GlContext, prog: u32, digest: [u8; 32]) {
+    let key = digest_hex(&digest);
+    attach_registered(&key, |shader| {
+        ctx.attach_compiled_fs_variant(prog, digest, shader)
+    });
+}
+
+/// Attaches already-registered specialized variants and queues new ones for emission.
+fn harvest_spec_variants() {
+    WEBGL_REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+        for entry in registry.contexts.values_mut() {
+            for prog in entry.ctx.linked_program_ids() {
+                for digest in entry.ctx.spec_variant_digests(prog) {
+                    attach_registered_variant(&mut entry.ctx, prog, digest);
+                }
+                for emitted in entry.ctx.emit_spec_variants(prog) {
+                    let key = digest_hex(&emitted.program_digest);
+                    queue_gale_emitted(key, emitted);
+                }
+            }
+        }
+    });
+}
+
 /// Reattaches registered Gale kernels to every linked program in every live GL context.
 pub fn reattach_all_gale_shaders() -> u32 {
     let before = GALE_REGISTRY.with(|cell| cell.borrow().attached_count);
@@ -243,6 +286,9 @@ pub fn reattach_all_gale_shaders() -> u32 {
         for entry in registry.contexts.values_mut() {
             for prog in entry.ctx.linked_program_ids() {
                 on_program_linked(&mut entry.ctx, prog);
+                for digest in entry.ctx.spec_variant_digests(prog) {
+                    attach_registered_variant(&mut entry.ctx, prog, digest);
+                }
             }
         }
     });

@@ -12,9 +12,9 @@ use crate::raster::fast_kernels::{
     EXT_SAMPLE_CUBE, EXT_VABS, EXT_VADDS, EXT_VDIVR, EXT_VDIVS, EXT_VFLOOR, EXT_VFRACT, EXT_VMAXS,
     EXT_VMINS, EXT_VNEG, EXT_VSQRT, EXT_VSUBR, EXT_VSUBS, K_ADD, K_AND, K_CLAMP, K_CMP,
     K_DISCARD_CMP, K_DISCARD_IF, K_DIV, K_DOT3, K_DOT3_MAX, K_LOAD, K_MAX, K_MIN, K_MOV, K_MUL,
-    K_MULADD, K_NEG, K_NORM3, K_NORM3_BIN, K_POW, K_RSQRT, K_SAMPLE2D, K_SELECT, K_SQRT, K_SUB,
-    K_VADD, K_VFMADD, K_VFMADDS, K_VMUL, K_VMULS, K_VSUB, MAX_TAPE_CONSTS, MAX_TEMPS, SRC_INPUT,
-    SRC_UNIFORM,
+    K_MULADD, K_NEG, K_NORM3, K_NORM3_BIN, K_POW, K_RSQRT, K_SAMPLE2D, K_SAMPLE2D_MADD,
+    K_SAMPLE2D_MULS, K_SELECT, K_SQRT, K_SUB, K_VADD, K_VFMADD, K_VFMADDS, K_VMUL, K_VMULS, K_VSUB,
+    MAX_TAPE_CONSTS, MAX_TEMPS, SRC_INPUT, SRC_UNIFORM,
 };
 use crate::shader::gale::{
     build_id, program_digest, EmittedShaderModule, COMPILED_SHADER_ABI_VERSION, CTX_OFF_ACTIVE_PTR,
@@ -123,6 +123,7 @@ const ELSE: u8 = 0x05;
 const END: u8 = 0x0b;
 const BR_IF: u8 = 0x0d;
 const CALL: u8 = 0x10;
+const DROP: u8 = 0x1a;
 const SELECT: u8 = 0x1b;
 const LOCAL_GET: u8 = 0x20;
 const LOCAL_SET: u8 = 0x21;
@@ -205,7 +206,9 @@ impl HostFns {
         let (mut sample2d_used, mut sample_cube_used, mut pow_used) = (false, false, false);
         for op in tape.ops() {
             let kind = op.kind();
-            sample2d_used |= kind & 0x9f == K_SAMPLE2D;
+            let bare = kind & 0x9f;
+            sample2d_used |=
+                bare == K_SAMPLE2D || bare == K_SAMPLE2D_MULS || bare == K_SAMPLE2D_MADD;
             sample_cube_used |=
                 kind & 0x1f == K_DOT3_MAX && kind & 0x80 != 0 && op.c() == EXT_SAMPLE_CUBE;
             pow_used |= kind & 0x1f == K_POW && kind & 0x80 == 0;
@@ -614,15 +617,21 @@ fn plan_temp_slots(tape: &MicroTape, hosts: HostFns) -> Option<TempPlan> {
     let mut phys_slots = 0usize;
     let mut next_ev = 0usize;
     for (i, &write_mask) in writes.iter().enumerate() {
+        // Only the fused madd sample reads and rewrites one run in place.
+        let in_place = ops[i].kind() & 0x1f == K_SAMPLE2D_MADD;
         let mut bits = write_mask;
         while bits != 0 {
             let slot = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if reads[i] & (1 << slot) != 0 {
-                return None;
-            }
             let last = last_use[next_ev];
             next_ev += 1;
+            if reads[i] & (1 << slot) != 0 {
+                if !in_place {
+                    return None;
+                }
+                free_after[usize::from(phys[slot])] = last;
+                continue;
+            }
             let chosen = free_after[..phys_slots].iter().position(|&end| end < i);
             let p = match chosen {
                 Some(p) => p,
@@ -734,6 +743,21 @@ struct Emit<'a> {
     trace: bool,
     read_mask: u32,
     write_mask: u32,
+}
+
+/// Sample result layout consumed by the shared sampler dispatch.
+#[derive(Clone, Copy)]
+enum Sample2dTarget<'a> {
+    Full {
+        op: &'a MicroOp,
+        dst: usize,
+    },
+    Fused {
+        op: &'a MicroOp,
+        dst: usize,
+        width: usize,
+        madd: bool,
+    },
 }
 
 impl Emit<'_> {
@@ -1100,9 +1124,31 @@ impl Emit<'_> {
         if dst + 4 > self.ntemps {
             return None;
         }
+        let sampler = u32::from(op.c());
+        self.sample2d_dispatch(sampler, Sample2dTarget::Full { op, dst })
+    }
+
+    /// Fused sample op: scales the first `width` sampled channels by `op.c()` and, for the
+    /// madd form, adds the destination run in place.
+    fn sample2d_fused(&mut self, op: &MicroOp, width: usize, dst: usize, madd: bool) -> Option<()> {
+        if width == 0 || width > 4 || dst + width > self.ntemps {
+            return None;
+        }
+        let sampler = u32::from(op.dst() >> 5);
+        self.sample2d_dispatch(
+            sampler,
+            Sample2dTarget::Fused {
+                op,
+                dst,
+                width,
+                madd,
+            },
+        )
+    }
+
+    fn sample2d_dispatch(&mut self, sampler: u32, target: Sample2dTarget<'_>) -> Option<()> {
         let fn_idx = self.hosts.sample2d?;
         let pot_fn = self.hosts.sample2d_pot?;
-        let sampler = u32::from(op.c());
         if sampler < GALE_MAX_TEX2D_UNITS as u32 {
             // Condition: descs != 0, then `flags & (U8 | RGB565 | MIXED)`.
             local_get(&mut self.out, LOC_CTX);
@@ -1138,14 +1184,38 @@ impl Emit<'_> {
             i32_const(&mut self.out, sampler * GALE_TEX2D_DESC_BYTES);
             self.out.push(I32_ADD);
             local_set(&mut self.out, LOC_DESCS);
-            self.sample2d_inline(op, dst, pot_fn)?;
+            self.sample2d_inline_target(target, pot_fn)?;
             self.out.push(ELSE);
-            self.sample2d_host(op, dst, fn_idx)?;
+            self.sample2d_host_target(target, fn_idx)?;
             self.out.push(END);
         } else {
-            self.sample2d_host(op, dst, fn_idx)?;
+            self.sample2d_host_target(target, fn_idx)?;
         }
         Some(())
+    }
+
+    fn sample2d_inline_target(&mut self, target: Sample2dTarget<'_>, helper_fn: u32) -> Option<()> {
+        match target {
+            Sample2dTarget::Full { op, dst } => self.sample2d_inline(op, dst, helper_fn),
+            Sample2dTarget::Fused {
+                op,
+                dst,
+                width,
+                madd,
+            } => self.sample2d_fused_inline(op, dst, width, madd, helper_fn),
+        }
+    }
+
+    fn sample2d_host_target(&mut self, target: Sample2dTarget<'_>, fn_idx: u32) -> Option<()> {
+        match target {
+            Sample2dTarget::Full { op, dst } => self.sample2d_host(op, dst, fn_idx),
+            Sample2dTarget::Fused {
+                op,
+                dst,
+                width,
+                madd,
+            } => self.sample2d_fused_host(op, dst, width, madd, fn_idx),
+        }
     }
 
     /// Calls the inline quad helper at `helper_fn` for each quad and stores its RGBA channels.
@@ -1161,6 +1231,48 @@ impl Emit<'_> {
             leb_u32(&mut self.out, helper_fn);
             // Results arrive in R, G, B, A order, so pop A first.
             for ch in (0..4).rev() {
+                self.store(dst + ch, quad)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Inline fused sample: folds each quad's sampled channels with the weight and, for madd,
+    /// the old destination lanes before dropping unused channels.
+    fn sample2d_fused_inline(
+        &mut self,
+        op: &MicroOp,
+        dst: usize,
+        width: usize,
+        madd: bool,
+        helper_fn: u32,
+    ) -> Option<()> {
+        let weight = self.scratch();
+        for quad in 0..4 {
+            local_get(&mut self.out, LOC_DESCS);
+            self.operand(op.a(), 0, quad)?;
+            self.operand(op.b(), 0, quad)?;
+            local_get(&mut self.out, LOC_CTX);
+            self.out.push(F32_LOAD);
+            memarg(&mut self.out, 2, CTX_OFF_DERIV_SCALE);
+            self.out.push(CALL);
+            leb_u32(&mut self.out, helper_fn);
+            // Read the weight before storing channels, in case it aliases the accumulator.
+            self.operand(op.c(), 0, quad)?;
+            local_set(&mut self.out, weight);
+            for ch in (0..4).rev() {
+                if ch >= width {
+                    self.out.push(DROP);
+                    continue;
+                }
+                local_get(&mut self.out, weight);
+                if madd {
+                    self.operand((dst + ch) as u8, 0, quad)?;
+                }
+                simd(
+                    &mut self.out,
+                    if madd { F32X4_RELAXED_MADD } else { F32X4_MUL },
+                );
                 self.store(dst + ch, quad)?;
             }
         }
@@ -1188,6 +1300,51 @@ impl Emit<'_> {
             for quad in 0..4 {
                 let offset = (128 + ch * 64 + quad * 16) as u32;
                 load_v128(&mut self.out, LOC_SCRATCH, offset);
+                self.store(dst + ch, quad)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Host fallback for fused samples: folds the host's RGBA results per quad in place.
+    fn sample2d_fused_host(
+        &mut self,
+        op: &MicroOp,
+        dst: usize,
+        width: usize,
+        madd: bool,
+        fn_idx: u32,
+    ) -> Option<()> {
+        for (src, base) in [(op.a(), 0u32), (op.b(), 64u32)] {
+            for quad in 0..4 {
+                local_get(&mut self.out, LOC_SCRATCH);
+                self.operand(src, 0, quad)?;
+                simd(&mut self.out, V128_STORE);
+                memarg(&mut self.out, 4, base + (quad * 16) as u32);
+            }
+        }
+        local_get(&mut self.out, LOC_CTX);
+        i32_const(&mut self.out, u32::from(op.dst() >> 5));
+        for offset in [0u32, 64, 128] {
+            push_scratch_arg(&mut self.out, offset);
+        }
+        self.out.push(CALL);
+        leb_u32(&mut self.out, fn_idx);
+        let weight = self.scratch();
+        for quad in 0..4 {
+            self.operand(op.c(), 0, quad)?;
+            local_set(&mut self.out, weight);
+            for ch in 0..width {
+                let offset = (128 + ch * 64 + quad * 16) as u32;
+                load_v128(&mut self.out, LOC_SCRATCH, offset);
+                local_get(&mut self.out, weight);
+                if madd {
+                    self.operand((dst + ch) as u8, 0, quad)?;
+                }
+                simd(
+                    &mut self.out,
+                    if madd { F32X4_RELAXED_MADD } else { F32X4_MUL },
+                );
                 self.store(dst + ch, quad)?;
             }
         }
@@ -1511,6 +1668,8 @@ impl Emit<'_> {
                 }
             }
             K_SAMPLE2D => self.sample2d(op, dst)?,
+            K_SAMPLE2D_MULS => self.sample2d_fused(op, width, dst, false)?,
+            K_SAMPLE2D_MADD => self.sample2d_fused(op, width, dst, true)?,
             K_DISCARD_IF => self.discard_if(op)?,
             K_DISCARD_CMP => self.discard_cmp(op)?,
             K_LOAD => self.load_run(op, width, dst)?,

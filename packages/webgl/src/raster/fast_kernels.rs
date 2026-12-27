@@ -659,7 +659,7 @@ pub(crate) struct MicroTape {
     /// Highest varying slot read plus one; a batch with fewer slots falls back to the VM.
     inputs: u8,
     /// Highest uniform index read plus one; a batch with fewer uniforms falls back to the VM.
-    uniforms: u8,
+    uniforms: u16,
     /// True when the ops include a lane discard.
     discard: bool,
     /// Highest temporary index written plus one, clamped to `MAX_TEMPS`.
@@ -715,7 +715,7 @@ impl MicroTape {
     }
 
     /// Highest uniform index read plus one.
-    pub(crate) fn uniforms(&self) -> u8 {
+    pub(crate) fn uniforms(&self) -> u16 {
         self.uniforms
     }
 

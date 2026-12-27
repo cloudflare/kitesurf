@@ -49,6 +49,8 @@ const R_SAMPLE2D_SHADOW: u8 = 0x45;
 
 /// Pre-fusion raw-op budget: fusions shrink the stream before the tape cap is checked.
 const MAX_RAW_TAPE_OPS: usize = MAX_TAPE_OPS * 2;
+/// Highest uniform index a `K_LOAD` op can address: six bits in `a` plus eight in `c`.
+const KLOAD_UNIFORM_LIMIT: usize = 1 << 14;
 
 impl RawOp {
     #[inline(always)]
@@ -194,7 +196,7 @@ fn raw_reads(op: &RawOp, out: &mut [u16; 16]) -> usize {
 }
 
 /// Encodes one operand, widening the varying and uniform coverage the caller must satisfy.
-fn enc_src(v: RVal, lanes: u8, map: &[u8], inputs: &mut u8, uniforms: &mut u8) -> Option<u8> {
+fn enc_src(v: RVal, lanes: u8, map: &[u8], inputs: &mut u8, uniforms: &mut u16) -> Option<u8> {
     match v {
         RVal::Temp(r) => {
             let p = *map.get(r as usize)?;
@@ -216,7 +218,7 @@ fn enc_src(v: RVal, lanes: u8, map: &[u8], inputs: &mut u8, uniforms: &mut u8) -
             if top >= 64 {
                 return None;
             }
-            *uniforms = (*uniforms).max((top + 1) as u8);
+            *uniforms = (*uniforms).max(top + 1);
             Some((SRC_UNIFORM << 6) | idx as u8)
         }
         RVal::Const(slot) => {
@@ -406,7 +408,7 @@ fn enc_scalar(
     map: &[u8],
     hoist: &Hoist,
     inputs: &mut u8,
-    uniforms: &mut u8,
+    uniforms: &mut u16,
 ) -> Option<u8> {
     if let Some(slot) = hoist.slot(v) {
         return Some((SRC_TEMP << 6) | slot);
@@ -422,7 +424,7 @@ fn enc_run(
     map: &[u8],
     hoist: &Hoist,
     inputs: &mut u8,
-    uniforms: &mut u8,
+    uniforms: &mut u16,
     used: &mut u32,
     gather: &mut u32,
     tape: &mut MicroTape,
@@ -453,7 +455,7 @@ fn enc_run(
                 if top >= 64 {
                     return None;
                 }
-                *uniforms = (*uniforms).max((top + 1) as u8);
+                *uniforms = (*uniforms).max(top + 1);
             }
             _ => {}
         }
@@ -1291,7 +1293,7 @@ fn emit_hoist_group(
         if tag == SRC_INPUT {
             tape.inputs = tape.inputs.max((start + count) as u8);
         } else if tag == SRC_UNIFORM {
-            tape.uniforms = tape.uniforms.max((start + count) as u8);
+            tape.uniforms = tape.uniforms.max((start + count) as u16);
         }
         let width_bits = (count as u8 - 1) & 3;
         push_op(
@@ -1370,7 +1372,7 @@ fn encode_tape_ops(
         };
         let a = if let Some((idx, width)) = high_load {
             let top = idx.checked_add(u16::from(width) - 1)?;
-            if top >= 255 {
+            if usize::from(top) >= KLOAD_UNIFORM_LIMIT {
                 return None;
             }
             for k in 1..usize::from(width) {
@@ -1378,7 +1380,7 @@ fn encode_tape_ops(
                     return None;
                 }
             }
-            uniforms = uniforms.max((top + 1) as u8);
+            uniforms = uniforms.max(top + 1);
             (SRC_UNIFORM << 6) | (idx & 63) as u8
         } else {
             enc_run(
@@ -3128,9 +3130,64 @@ fn visit_operands(op: &RawOp, mut f: impl FnMut(RVal)) {
     f(op.dv);
 }
 
-/// Moves uniforms at slots past the six-bit operand field into leading `K_LOAD` ops, whose
-/// `c` byte carries the high slot bits, so unused `std140` blocks cannot block recognition.
-fn remap_high_uniforms(
+/// Highest uniform index past the six-bit operand field in `raw`/`out_vals`; `0` when none.
+/// Returns `None` when an index falls past the 14-bit `K_LOAD` base range.
+fn high_uniform_limit(raw: &[RawOp], out_vals: &[RVal; 4]) -> Option<u16> {
+    let mut max = 0u16;
+    let mut note = |v: RVal| -> Option<()> {
+        let RVal::Uniform(idx) = v else {
+            return Some(());
+        };
+        if idx < 64 {
+            return Some(());
+        }
+        if usize::from(idx) >= KLOAD_UNIFORM_LIMIT {
+            return None;
+        }
+        max = max.max(idx);
+        Some(())
+    };
+    for op in raw {
+        let ol = operand_lanes(op.kind(), op.width);
+        let runs = [op.a(), op.b(), op.c(), op.d];
+        for (vals, lanes) in runs.iter().zip(ol) {
+            for &v in &vals[..usize::from(lanes)] {
+                note(v)?;
+            }
+        }
+        note(op.du)?;
+        note(op.dv)?;
+    }
+    for &v in out_vals.iter() {
+        note(v)?;
+    }
+    Some(max)
+}
+
+/// Builds a raw `K_LOAD` op reading the contiguous uniform run `start..start + len`.
+fn kload_raw(start: u16, len: u8, dst: u16) -> RawOp {
+    let mut a = [RVal::Unused; 4];
+    for (k, slot) in a.iter_mut().enumerate().take(usize::from(len)) {
+        *slot = RVal::Uniform(start + k as u16);
+    }
+    RawOp {
+        kind: K_LOAD,
+        width: len,
+        dst,
+        lanes: len,
+        a,
+        b: [RVal::Unused; 4],
+        c: [RVal::Unused; 4],
+        d: [RVal::Unused; 4],
+        du: RVal::Unused,
+        dv: RVal::Unused,
+        imm: 0,
+    }
+}
+
+/// Moves high uniforms into fresh temporaries loaded by one `K_LOAD` per contiguous run at
+/// the run's first use, so `K_LOAD`'s 14-bit `a`/`c` base reaches every `std140` slot.
+fn remap_high_uniforms_hoist(
     raw: &mut Vec<RawOp>,
     out_vals: &mut [RVal; 4],
     num_regs: &mut usize,
@@ -3138,18 +3195,16 @@ fn remap_high_uniforms(
     let mut highs: Vec<u16> = Vec::new();
     for op in raw.iter() {
         visit_operands(op, |v| {
-            if let RVal::Uniform(idx) = v {
-                if idx >= 64 {
-                    highs.push(idx);
-                }
+            let RVal::Uniform(idx) = v else { return };
+            if idx >= 64 {
+                highs.push(idx);
             }
         });
     }
     for v in out_vals.iter() {
-        if let RVal::Uniform(idx) = *v {
-            if idx >= 64 {
-                highs.push(idx);
-            }
+        let RVal::Uniform(idx) = *v else { continue };
+        if idx >= 64 {
+            highs.push(idx);
         }
     }
     if highs.is_empty() {
@@ -3157,8 +3212,10 @@ fn remap_high_uniforms(
     }
     highs.sort_unstable();
     highs.dedup();
-    let mut mapping: Vec<(u16, u16)> = Vec::with_capacity(highs.len());
-    let mut loads: Vec<RawOp> = Vec::new();
+    if usize::from(*highs.last()?) >= KLOAD_UNIFORM_LIMIT {
+        return None;
+    }
+    let mut groups: Vec<(u16, u8, u16)> = Vec::new();
     let mut i = 0usize;
     while i < highs.len() {
         let start = highs[i];
@@ -3166,7 +3223,98 @@ fn remap_high_uniforms(
         while i + len < highs.len() && len < 4 && highs[i + len] == start + len as u16 {
             len += 1;
         }
-        if usize::from(start) + len > 255 {
+        let fresh = *num_regs;
+        let end = fresh.checked_add(len)?;
+        if end > usize::from(u16::MAX) + 1 {
+            return None;
+        }
+        let fresh16 = u16::try_from(fresh).ok()?;
+        groups.push((start, len as u8, fresh16));
+        *num_regs = end;
+        i += len;
+    }
+    let first_use = raw.len();
+    let mut uses = vec![first_use; groups.len()];
+    let find = |idx: u16| -> Option<usize> {
+        let pos = groups.partition_point(|&(start, _, _)| start <= idx);
+        if pos == 0 {
+            return None;
+        }
+        let (start, len, _) = groups[pos - 1];
+        (idx >= start && idx < start + u16::from(len)).then_some(pos - 1)
+    };
+    for (i, op) in raw.iter_mut().enumerate() {
+        each_operand_mut(op, |v| {
+            let RVal::Uniform(idx) = *v else { return };
+            if idx < 64 {
+                return;
+            }
+            let Some(g) = find(idx) else { return };
+            let (start, _, reg) = groups[g];
+            *v = RVal::Temp(reg + (idx - start));
+            uses[g] = uses[g].min(i);
+        });
+    }
+    for v in out_vals.iter_mut() {
+        let RVal::Uniform(idx) = *v else { continue };
+        if idx < 64 {
+            continue;
+        }
+        let Some(g) = find(idx) else { continue };
+        let (start, _, reg) = groups[g];
+        *v = RVal::Temp(reg + (idx - start));
+        uses[g] = uses[g].min(first_use);
+    }
+    let mut merged = Vec::with_capacity(raw.len() + groups.len());
+    for (i, &op) in raw.iter().enumerate() {
+        for (g, &(start, len, reg)) in groups.iter().enumerate() {
+            if uses[g] == i {
+                merged.push(kload_raw(start, len, reg));
+            }
+        }
+        merged.push(op);
+    }
+    for (g, &(start, len, reg)) in groups.iter().enumerate() {
+        if uses[g] == first_use {
+            merged.push(kload_raw(start, len, reg));
+        }
+    }
+    *raw = merged;
+    Some(())
+}
+
+/// Replaces each high-uniform run in `vals` with a fresh temporary loaded before its op.
+fn replace_operand_reload(
+    vals: &mut [RVal; 4],
+    lanes: u8,
+    loads: &mut Vec<RawOp>,
+    num_regs: &mut usize,
+) -> Option<()> {
+    let n = usize::from(lanes).min(vals.len());
+    let mut k = 0usize;
+    while k < n {
+        let RVal::Uniform(idx) = vals[k] else {
+            k += 1;
+            continue;
+        };
+        if idx < 64 {
+            k += 1;
+            continue;
+        }
+        if usize::from(idx) >= KLOAD_UNIFORM_LIMIT {
+            return None;
+        }
+        let mut len = 1usize;
+        while k + len < n {
+            let Some(next) = idx.checked_add(len as u16) else {
+                break;
+            };
+            if vals[k + len] != RVal::Uniform(next) {
+                break;
+            }
+            len += 1;
+        }
+        if usize::from(idx) + len > KLOAD_UNIFORM_LIMIT {
             return None;
         }
         let fresh = *num_regs;
@@ -3175,57 +3323,54 @@ fn remap_high_uniforms(
             return None;
         }
         let fresh16 = u16::try_from(fresh).ok()?;
-        let mut a = [RVal::Unused; 4];
-        for (k, slot) in a.iter_mut().enumerate().take(len) {
-            let idx = start + k as u16;
-            *slot = RVal::Uniform(idx);
-            mapping.push((idx, fresh16 + k as u16));
+        for j in 0..len {
+            vals[k + j] = RVal::Temp(fresh16 + j as u16);
         }
-        loads.push(RawOp {
-            kind: K_LOAD,
-            width: len as u8,
-            dst: fresh16,
-            lanes: len as u8,
-            a,
-            b: [RVal::Unused; 4],
-            c: [RVal::Unused; 4],
-            d: [RVal::Unused; 4],
-            du: RVal::Unused,
-            dv: RVal::Unused,
-            imm: 0,
-        });
+        loads.push(kload_raw(idx, len as u8, fresh16));
         *num_regs = end;
-        i += len;
+        k += len;
     }
-    let find = |idx: u16| -> Option<RVal> {
-        mapping
-            .binary_search_by_key(&idx, |&(old, _)| old)
-            .ok()
-            .map(|pos| RVal::Temp(mapping[pos].1))
-    };
-    for op in raw.iter_mut() {
-        each_operand_mut(op, |v| {
-            if let RVal::Uniform(idx) = *v {
-                if idx >= 64 {
-                    if let Some(replacement) = find(idx) {
-                        *v = replacement;
-                    }
-                }
-            }
-        });
+    Some(())
+}
+
+/// Reloads one scalar operand lane as a fresh temporary loaded just before its op.
+fn replace_scalar_reload(
+    lane: &mut RVal,
+    loads: &mut Vec<RawOp>,
+    num_regs: &mut usize,
+) -> Option<()> {
+    let mut vals = [*lane, RVal::Unused, RVal::Unused, RVal::Unused];
+    replace_operand_reload(&mut vals, 1, loads, num_regs)?;
+    *lane = vals[0];
+    Some(())
+}
+
+/// Reloads high uniforms into short-lived temporaries just before each use, trading extra
+/// `K_LOAD` ops for zero long-lived uniform temporaries when hoisting would exhaust the file.
+fn remap_high_uniforms_reload(
+    raw: &mut Vec<RawOp>,
+    out_vals: &mut [RVal; 4],
+    num_regs: &mut usize,
+) -> Option<()> {
+    let mut merged = Vec::with_capacity(raw.len() + 8);
+    for op in raw.iter() {
+        let mut op = *op;
+        let ol = operand_lanes(op.kind(), op.width);
+        let mut loads = Vec::new();
+        replace_operand_reload(&mut op.a, ol[0], &mut loads, num_regs)?;
+        replace_operand_reload(&mut op.b, ol[1], &mut loads, num_regs)?;
+        replace_operand_reload(&mut op.c, ol[2], &mut loads, num_regs)?;
+        replace_operand_reload(&mut op.d, ol[3], &mut loads, num_regs)?;
+        replace_scalar_reload(&mut op.du, &mut loads, num_regs)?;
+        replace_scalar_reload(&mut op.dv, &mut loads, num_regs)?;
+        merged.extend(loads);
+        merged.push(op);
     }
+    let mut tail = Vec::new();
     for v in out_vals.iter_mut() {
-        if let RVal::Uniform(idx) = *v {
-            if idx >= 64 {
-                if let Some(replacement) = find(idx) {
-                    *v = replacement;
-                }
-            }
-        }
+        replace_scalar_reload(v, &mut tail, num_regs)?;
     }
-    let mut merged = Vec::with_capacity(loads.len() + raw.len());
-    merged.extend(loads);
-    merged.append(raw);
+    merged.extend(tail);
     *raw = merged;
     Some(())
 }
@@ -3351,25 +3496,56 @@ pub(super) fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option
     fuse_clamp_ops(&mut raw, &out_vals);
     fuse_chain_ops(&mut raw, &out_vals, &consts);
     fuse_sin_ops(&mut raw, &out_vals);
-    remap_high_uniforms(&mut raw, &mut out_vals, &mut num_regs)?;
-    if raw.len() > MAX_TAPE_OPS {
-        return None;
-    }
-    let mut tape = MicroTape {
-        ops: [MicroOp::NONE; MAX_TAPE_OPS],
-        len: 0,
-        consts,
-        inputs: 0,
-        uniforms: 0,
-        discard: false,
-        num_temps: 1,
-        flags: 0,
-        out: [0; 4],
-        uv_deltas: [0; MAX_UV_DELTAS],
-        uv_delta_count: 0,
-        uv_ops: [0; MAX_TAPE_SAMPLES as usize],
+    let high_uniform = high_uniform_limit(&raw, &out_vals)?;
+    let base_raw = if high_uniform == 0 {
+        Vec::new()
+    } else {
+        raw.clone()
     };
-    encode_tape(&raw, num_regs, out_vals, samples, &mut tape)?;
-    tape.discard = discards > 0;
-    Some(NativeFragKernel::Micro(tape))
+    let base_out = out_vals;
+    let base_regs = num_regs;
+    // Hoist high uniforms into first-use temporaries first; fall back to per-use reloads when
+    // hoisted temporaries would overflow the temp file or the tape op budget.
+    let attempts = if high_uniform == 0 { 1 } else { 2 };
+    for attempt in 0..attempts {
+        let reload = attempt == 1;
+        if reload {
+            raw = base_raw.clone();
+            out_vals = base_out;
+            num_regs = base_regs;
+        }
+        if high_uniform != 0 {
+            let remapped = if reload {
+                remap_high_uniforms_reload(&mut raw, &mut out_vals, &mut num_regs)
+            } else {
+                remap_high_uniforms_hoist(&mut raw, &mut out_vals, &mut num_regs)
+            };
+            if remapped.is_none() {
+                continue;
+            }
+        }
+        if raw.len() > MAX_TAPE_OPS {
+            continue;
+        }
+        let mut tape = MicroTape {
+            ops: [MicroOp::NONE; MAX_TAPE_OPS],
+            len: 0,
+            consts,
+            inputs: 0,
+            uniforms: 0,
+            discard: false,
+            num_temps: 1,
+            flags: 0,
+            out: [0; 4],
+            uv_deltas: [0; MAX_UV_DELTAS],
+            uv_delta_count: 0,
+            uv_ops: [0; MAX_TAPE_SAMPLES as usize],
+        };
+        if encode_tape(&raw, num_regs, out_vals, samples, &mut tape).is_none() {
+            continue;
+        }
+        tape.discard = discards > 0;
+        return Some(NativeFragKernel::Micro(tape));
+    }
+    None
 }

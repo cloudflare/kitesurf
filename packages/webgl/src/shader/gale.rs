@@ -219,6 +219,10 @@ pub fn program_digest(program: &CompiledProgram) -> [u8; 32] {
     h.bytes(format!("{:?}", program.fs.ops).as_bytes());
     h.bytes(format!("{:?}", program.fs.fast_ops).as_bytes());
     h.bytes(format!("{:?}", program.fs.const_inits).as_bytes());
+    h.u64(program.fs.uniform_inits.len() as u64);
+    for &(reg, slot) in &program.fs.uniform_inits {
+        h.u64((u64::from(reg) << 16) | u64::from(slot));
+    }
     for &c in &program.fs.const_pool {
         h.bytes(&c.to_le_bytes());
     }
@@ -246,7 +250,7 @@ pub struct CompiledFragShader {
     pub invoker: CompiledFragInvoker,
     pub slot: u32,
     pub inputs: u8,
-    pub uniforms: u8,
+    pub uniforms: u16,
     pub has_discard: bool,
     pub uses_aux: bool,
 }
@@ -271,7 +275,7 @@ pub struct EmittedShaderModule {
     pub build_id: [u8; 32],
     pub program_digest: [u8; 32],
     pub inputs: u8,
-    pub uniforms: u8,
+    pub uniforms: u16,
     pub has_discard: bool,
     pub uses_aux: bool,
     pub wasm_bytes: Vec<u8>,

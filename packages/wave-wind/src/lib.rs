@@ -1757,9 +1757,7 @@ pub unsafe extern "C" fn ww_gale_register_slot(
     // Bit 8 of `inputs` carries `has_discard` from `ww_gale_take_emitted` without an ABI change.
     let has_discard = inputs & 0x100 != 0;
     let slot_inputs = (inputs & 0xff) as u8;
-    let Ok(slot_uniforms) = u8::try_from(uniforms) else {
-        return -1;
-    };
+    let slot_uniforms = u16::try_from(uniforms).unwrap_or(u16::MAX);
     if webgl::register_gale_slot(
         digest.to_owned(),
         slot,
