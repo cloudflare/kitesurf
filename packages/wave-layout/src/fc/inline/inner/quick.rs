@@ -12,13 +12,135 @@ use wave_text::fonts::{FontId, FontRegistry};
 use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams, Shaper};
 use wave_text::TextContext;
 
-use super::plain::{AtomicSpec, Lines, Piece};
-pub(super) use super::quick_boxes::{Boxes, FloatBand};
-use super::quick_boxes::{AtomicEvent, AtomicItem, AtomicOut};
 use super::spacing_trim::{punct_class, trimmed_mark, Punct, Trimmed};
 use super::super::baseline::AlignGroup;
 use super::*;
-use crate::context::mix_key;
+use crate::context::{mix_key, ExclusionSpace};
+
+/// Text that has no DOM node, inside `node`: before its content, or after it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Piece {
+    pub(crate) node: NodeId,
+    pub(crate) after: bool,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// Where the computed style of the text is, noted with `note_style`.
+    pub(crate) style: usize,
+}
+
+/// One atomic box of a paragraph, already laid out.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtomicSpec {
+    pub(crate) node: NodeId,
+    pub(crate) size: PhysicalSize,
+    pub(crate) margins: PhysicalEdges,
+    pub(crate) baseline: f32,
+}
+
+/// Where the line breaker put an atomic box, in the border box of its block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AtomicPos {
+    pub(crate) node: NodeId,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+/// The lines of one paragraph, from the top of its first line.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lines {
+    pub(crate) height: f32,
+    pub(crate) count: u32,
+    /// Tops and ascents of the first and the last line, apart so that sums keep their order.
+    pub(crate) first: (f32, f32),
+    pub(crate) last: (f32, f32),
+    /// The lines stay the same in this range of widths.
+    pub(crate) widths: [f32; 2],
+    /// Overflow of the lines relative to the content box of their block.
+    pub(crate) scroll: PhysicalRect,
+    pub(crate) ink: PhysicalRect,
+}
+
+/// One atomic box of a paragraph, in the order its item comes in the line.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AtomicItem {
+    pub(super) node: NodeId,
+    pub(super) margin_left: f32,
+    pub(super) baseline: f32,
+}
+
+/// One atomic event of the paragraph, kept out of the event list so events stay small.
+#[derive(Clone, Copy)]
+pub(super) struct AtomicEvent {
+    pub(super) width: f32,
+    pub(super) over: f32,
+    pub(super) under: f32,
+    pub(super) line_height: f32,
+    pub(super) base: BaselineShift,
+    pub(super) break_after: bool,
+    pub(super) node: NodeId,
+    pub(super) margin_left: f32,
+    pub(super) baseline: f32,
+}
+
+/// Where the quick line breaker writes the atomic boxes it places.
+pub(super) struct Boxes<'a> {
+    pub(super) positions: &'a mut Vec<AtomicPos>,
+    pub(super) origin: (f32, f32),
+}
+
+pub(super) struct AtomicOut<'a, 'b> {
+    pub(super) items: &'a [AtomicItem],
+    pub(super) positions: &'b mut Vec<AtomicPos>,
+    pub(super) origin: (f32, f32),
+}
+
+/// The inline size, baseline extents and height of an atomic box in a left-to-right line.
+pub(super) fn atomic_metrics(spec: &AtomicSpec) -> (f32, f32, f32, f32) {
+    let m = spec.margins;
+    let width = spec.size.width + m.left + m.right;
+    let over = m.top + spec.baseline;
+    let under = spec.size.height + m.bottom - spec.baseline;
+    (width, over, under, m.top + spec.size.height + m.bottom)
+}
+
+pub(super) struct FloatBand<'a> {
+    pub(super) space: &'a mut ExclusionSpace,
+    pub(super) origin: f32,
+    pub(super) block_origin: f32,
+}
+
+impl FloatBand<'_> {
+    pub(super) fn band(&mut self, at: f32, step: f32, inline: f32) -> (f32, f32) {
+        line_band(self.space, at, step, self.origin, inline)
+    }
+
+    pub(super) fn next_band(&mut self, at: f32, step: f32, inline: f32) -> f32 {
+        let within = (self.origin, self.origin + inline);
+        let (next, _, _) = self.space.find_band_for_box(at, FIT_SLACK, step, within);
+        next
+    }
+
+    pub(super) fn retry(
+        &mut self,
+        at: f32,
+        width: f32,
+        band_width: f32,
+        first_indent: f32,
+        step: f32,
+        inline: f32,
+    ) -> Option<f32> {
+        let within = (self.origin, self.origin + inline);
+        first_item_retry(
+            self.space,
+            at,
+            width,
+            band_width,
+            first_indent,
+            step,
+            within,
+        )
+    }
+}
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
 mod ascii;
 mod quick_rtl;
@@ -4098,7 +4220,7 @@ fn push_atomic_event(
     base: BaselineShift,
     parent_qs: u32,
 ) {
-    let (width, over, under, line_height) = super::quick_boxes::atomic_metrics(spec);
+    let (width, over, under, line_height) = atomic_metrics(spec);
     let break_after = quick.style_list[parent_qs as usize]
         .white_space
         .allows_wrap();
@@ -6061,7 +6183,7 @@ fn place_atomics<I: QItemSource + ?Sized>(
         let item = items.item_at(at);
         if item.kind == Kind::Atomic {
             if let Some(info) = out.items.get(state.atomic_seen) {
-                out.positions.push(crate::fc::inline::AtomicPos {
+                out.positions.push(AtomicPos {
                     node: info.node,
                     x: cursor + info.margin_left,
                     y: out.origin.1 + block + ascent - info.baseline,

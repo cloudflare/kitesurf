@@ -32,10 +32,8 @@ pub mod round_grid;
 mod sibling_visits;
 pub mod sort;
 pub mod style_extract;
-pub mod sweep;
 pub mod child_index;
 pub mod view;
-mod view_records;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -45,7 +43,6 @@ use std::num::NonZeroU32;
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::selector_parser::PseudoElement;
 use wave_dom::{Damage, Document, NodeId};
-use wave_text::fonts::FontRegistry;
 use wave_text::TextContext;
 
 use crate::box_builder::{
@@ -66,7 +63,6 @@ use crate::geometry::{Direction, PhysicalPoint, PhysicalRect, PhysicalSize, Writ
 use crate::query::{Places, ScrollState};
 use crate::sort::{ordered_f32, sort_keyed};
 use crate::style_extract::FLAG_SKIPS_CONTENTS;
-use crate::sweep::read::{NodeIndex, ReadStyles, RoundedCache};
 
 const _: () = assert!(size_of::<BoxId>() == 4);
 const _: () = assert!(size_of::<Option<BoxId>>() == 4);
@@ -186,21 +182,6 @@ pub struct LayoutEngine {
     /// the tree drops it, so a later view only queries it and walks nothing.
     evicted_inlines: Option<EvictedInlines>,
     places: OnceCell<Places>,
-    /// Node to record table over `records`, built once per layout pass.
-    record_index: OnceCell<NodeIndex>,
-    /// Lazy per-record style slots over `records`, filled on demand and kept for one layout.
-    record_styles: OnceCell<ReadStyles>,
-    /// Memoized rounded box and origin per record, dropped when the records change.
-    record_rounded: RoundedCache,
-    /// The sweep's records when it laid out the current page, or `None` for the old layout.
-    records: Option<Box<sweep::RecordLayout>>,
-    /// The fonts of the last layout, for shaping record lines on demand.
-    record_fonts: Option<FontRegistry>,
-    /// Whether the sweep lays pages out. Off by default: it keeps no lines that paint and queries
-    /// can read, so a page would show no text.
-    record_layout: bool,
-    /// Why the sweep refused the last page, when it did.
-    record_fallback: Option<String>,
 }
 
 /// What besides the fragments decides which text is near the screen. The size of the screen is not
@@ -522,23 +503,6 @@ impl AutoBandCache {
         }
         reaches
     }
-}
-
-/// State the old layout engine needs for the tail of a pass that the sweep did not finish.
-struct OldPass<'a> {
-    doc: &'a Document,
-    text: &'a mut TextContext,
-    root_box: BoxId,
-    viewport: wave_dom::Viewport,
-    viewport_key: (f32, f32),
-    quirks: bool,
-    reuse_allowed: bool,
-    incremental: bool,
-    anchors: &'a mut Option<AnchorMap>,
-    lacks_anchors: bool,
-    prev_fragments: &'a mut FragmentTree,
-    added_text: usize,
-    page_scroll: Option<PhysicalPoint>,
 }
 
 /// Layout position, scroll offset and visible rows that a fragment passes to its children, from
@@ -1075,9 +1039,6 @@ impl LayoutEngine {
         self.evicted_inlines = None;
         self.print_dead_text = 0;
         self.places.take();
-        self.record_index.take();
-        self.record_styles.take();
-        self.record_rounded.clear();
         self.fragments.invalidate_child_index();
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
@@ -1095,9 +1056,6 @@ impl LayoutEngine {
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
         let font_generation = text.fonts.generation();
-        if self.record_fonts.as_ref().map(|fonts| fonts.generation()) != Some(font_generation) {
-            self.record_fonts = Some(text.fonts.clone());
-        }
         let font_generation_changed =
             self.has_laid_out && font_generation != self.last_font_generation;
         let auto_changed = self.auto_pending;
@@ -1183,25 +1141,14 @@ impl LayoutEngine {
             // copied subtree does not re-stick a box that clips inside of it.
             self.forget_layouts_around_sticky_boxes();
         }
-        let use_records = self.record_layout && !auto_in_place;
-        if needs_boxes && !use_records {
+        if needs_boxes {
             reuse_allowed = self.rebuild_boxes(
                 doc,
                 text,
                 metadata_changed,
                 reuse_allowed,
                 &mut prev_fragments,
-                false,
             );
-        }
-        if use_records
-            && self.boxes.root().is_some()
-            && self.records.is_none()
-            && self.record_fallback.is_none()
-        {
-            // The sweep keeps boxes only for the leaves that the old engine lays out.
-            self.boxes = BoxTree::new();
-            reuse_allowed = false;
         }
         if reuse_allowed {
             prev_fragments.index_for_copies();
@@ -1214,59 +1161,6 @@ impl LayoutEngine {
         self.last_font_generation = font_generation;
         self.cache_hits = 0;
         self.cache_misses = 0;
-        // The sweep lays out the whole page from its records, so it cannot reuse the cached
-        // subtrees that an in-place `auto` change just kept.
-        if use_records {
-            let viewport_size = PhysicalSize {
-                width: viewport.width,
-                height: viewport.height,
-            };
-            let record_inputs = self.inputs(doc, text);
-            // The sweep never reads the old fragments or cache, so free them before the new tree.
-            prev_fragments.clear();
-            self.cache.clear();
-            reuse_allowed = false;
-            match self.layout_with_records(doc, text, record_inputs, viewport_size) {
-                Ok(()) => {
-                    self.fragments.drop_undo_log();
-                    self.has_laid_out = true;
-                    self.last_viewport = viewport_key;
-                    self.last_quirks = quirks;
-                    self.restore_scroll_offsets(doc, page_scroll);
-                    self.ensure_visible_inline_shaped_after_layout(doc, text);
-                    // The reshape fills the prepared cache with the whole paragraph, and no sweep
-                    // pass reads it before the next clear.
-                    self.cache.clear();
-                    text.shaper.release_spare();
-                    self.text_left = self.fragments.text_bytes().saturating_sub(added_text);
-                    self.cache_hits = 0;
-                    self.cache_misses = 0;
-                    self.record_fallback = None;
-                    // Cap the paragraph width cache between layouts at 1 MB of live memory.
-                    crate::sweep::trim_record_widths(self.records.as_deref_mut(), 1 << 20);
-                    self.shrink_layout_scratch();
-                    return &self.fragments;
-                }
-                Err(reason) => {
-                    self.record_fallback = Some(reason);
-                    self.records = None;
-                    self.fragments.clear();
-                    // The old engine needs the full box tree that the sweep left out.
-                    if self.boxes.root().is_none() || needs_boxes {
-                        reuse_allowed = self.rebuild_boxes(
-                            doc,
-                            text,
-                            metadata_changed,
-                            false,
-                            &mut prev_fragments,
-                            false,
-                        );
-                    }
-                }
-            }
-        } else {
-            self.records = None;
-        }
         let uses_anchors = self.boxes.uses_anchors();
         let mut anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
         let lacks_anchors = anchors.as_ref().is_some_and(AnchorMap::is_cut);
@@ -1280,40 +1174,6 @@ impl LayoutEngine {
             self.last_quirks = quirks;
             return &self.fragments;
         };
-        self.layout_pass_old(OldPass {
-            doc,
-            text,
-            root_box,
-            viewport,
-            viewport_key,
-            quirks,
-            reuse_allowed,
-            incremental,
-            anchors: &mut anchors,
-            lacks_anchors,
-            prev_fragments: &mut *prev_fragments,
-            added_text,
-            page_scroll,
-        })
-    }
-
-    #[inline(never)]
-    fn layout_pass_old(&mut self, pass: OldPass<'_>) -> &FragmentTree {
-        let OldPass {
-            doc,
-            text,
-            root_box,
-            viewport,
-            viewport_key,
-            quirks,
-            reuse_allowed,
-            incremental,
-            anchors,
-            lacks_anchors,
-            prev_fragments,
-            added_text,
-            page_scroll,
-        } = pass;
         let anchors = anchors.take();
         let root_style = self.boxes.style(root_box);
         let mode = root_style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
@@ -1353,12 +1213,12 @@ impl LayoutEngine {
             self.first_line_sources = ctx.first_line_sources;
             (frag, ctx.copied, ctx.cache_hits, ctx.cache_misses)
         };
-        self.follow_copies(prev_fragments, copied);
+        self.follow_copies(&prev_fragments, copied);
         if lacks_anchors {
             self.cache.clear();
         }
         self.fragments
-            .keep_wide_spans(prev_fragments, |node| doc.links(node).is_some());
+            .keep_wide_spans(&prev_fragments, |node| doc.links(node).is_some());
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,
         // and so do the caller's next steps: keeping the tree would add its size to their peaks.
         prev_fragments.clear();
@@ -1443,7 +1303,6 @@ impl LayoutEngine {
         metadata_changed: bool,
         mut reuse_allowed: bool,
         prev_fragments: &mut FragmentTree,
-        use_records: bool,
     ) -> bool {
         reuse_allowed &= !metadata_changed;
         if !reuse_allowed {
@@ -1454,9 +1313,7 @@ impl LayoutEngine {
         }
         #[cfg(test)]
         KEPT_FOR_BUILD.set(self.boxes.len() + prev_fragments.len());
-        // The sweep lays out from its own records and never reads the old fragments or cache.
-        let skip_keep = use_records && self.records.is_some();
-        let keep = reuse_allowed && !skip_keep;
+        let keep = reuse_allowed;
         if !keep {
             // Nothing will read the old boxes, fragments or layouts, so drop them before the
             // build instead of keeping them beside the new tree.
@@ -1696,13 +1553,9 @@ impl LayoutEngine {
         }
     }
 
-    /// The scroll key of the root, from the fragments or from the records without them.
+    /// The scroll key of the root.
     fn root_scroll_key(&self) -> Option<FragmentId> {
-        if let Some(root) = self.fragments.root() {
-            return Some(root);
-        }
-        let records = self.records.as_deref()?;
-        FragmentId::from_index(records.root_record()?)
+        self.fragments.root()
     }
 
     /// Keep the offsets by node, because a layout gives the fragments other ids. Only a box that
@@ -2948,7 +2801,7 @@ impl LayoutEngine {
         let Some(mut space) = space.or_else(|| self.space_of_cut_text(doc, old_id)) else {
             return false;
         };
-        let Some(box_id) = self.evicted_text_box(doc, text, fragment.box_id, node) else {
+        let Some(box_id) = self.evicted_text_box(fragment.box_id) else {
             return false;
         };
         let writing_mode = space.writing_mode;
@@ -3003,27 +2856,9 @@ impl LayoutEngine {
         true
     }
 
-    /// The box to lay evicted text out with. The sweep keeps boxes only for the leaves that the
-    /// old engine lays out, so the box of a paragraph is built on demand here.
-    fn evicted_text_box(
-        &mut self,
-        doc: &Document,
-        text: &mut TextContext,
-        box_id: BoxId,
-        node: Option<NodeId>,
-    ) -> Option<BoxId> {
-        if self.boxes.get(box_id).is_some() {
-            return Some(box_id);
-        }
-        if !self
-            .records
-            .as_deref()
-            .is_some_and(|layout| layout.has_leaf_boxes())
-        {
-            return None;
-        }
-        let node = node?;
-        self.boxes.build_subtree(doc, node, text)
+    /// The box to lay evicted text out with.
+    fn evicted_text_box(&self, box_id: BoxId) -> Option<BoxId> {
+        self.boxes.get(box_id).map(|_| box_id)
     }
 
     /// Whether `id` is the fragment of a box that was not there: no payload, lines or children.
@@ -3074,14 +2909,9 @@ impl LayoutEngine {
         }
     }
 
-    /// Drop shaped content that a layout outside a pass kept for reuse. The sweep never reads the
-    /// old cache; elsewhere only the recent store goes, so kept content and layouts stay.
+    /// Drop shaped content that a layout outside a pass kept for reuse.
     fn release_prepared_inlines(&mut self) {
-        if self.records.is_some() {
-            self.cache.clear();
-        } else {
-            self.cache.prepared.end_pass();
-        }
+        self.cache.prepared.end_pass();
     }
 
     /// Give back spare room in the layout tables and scratch maps after a pass.
@@ -3098,9 +2928,6 @@ impl LayoutEngine {
         self.auto_band.shrink();
         if let Some(cache) = self.evicted_inlines.as_mut() {
             cache.shrink();
-        }
-        if let Some(layout) = self.records.as_mut() {
-            layout.shrink();
         }
     }
 

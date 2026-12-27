@@ -27,7 +27,7 @@ use wave_dom::{Document, NodeId};
 use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
-use wave_layout::view::{LayoutView, LineCache, Piece, Rounded};
+use wave_layout::view::{LayoutView, Piece, Rounded};
 use style::values::computed::BackgroundClip;
 use wave_text::fonts::FontRegistry;
 
@@ -702,9 +702,8 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
         cache: Option<&mut stacking::PlanStyleCache>,
-        fonts: Option<&FontRegistry>,
+        _fonts: Option<&FontRegistry>,
     ) -> &stacking::StackingPlan {
-        let line_cache = fonts.and_then(|fonts| view.line_cache(fonts));
         let styles = BoxStyles::new(doc, resources);
         let clip_radii = |piece: Piece| -> [borders_shadows::CornerRadius; 4] {
             let radii = view.border_box(piece).and_then(|Rounded(border)| {
@@ -859,7 +858,6 @@ impl DisplayListBuilder {
                 &mut self.glyph_scratch,
                 &mut self.line_scratch,
                 &mut work_budget,
-                line_cache.as_ref(),
             );
             if pseudo.is_some() {
                 sink.end_pseudo();
@@ -1351,7 +1349,6 @@ fn paint_fragment_entry<S: PaintSink>(
     glyph_scratch: &mut Vec<PaintGlyph>,
     line_scratch: &mut backgrounds_text::LineScratch,
     work_budget: &mut Option<u64>,
-    line_cache: Option<&LineCache<'_>>,
 ) {
     let node = view.node(fragment);
     let hidden = view.visibility_hidden(fragment)
@@ -1387,7 +1384,6 @@ fn paint_fragment_entry<S: PaintSink>(
                 layer_budget,
                 glyph_scratch,
                 line_scratch,
-                line_cache,
             );
         }
         return;

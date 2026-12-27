@@ -14,7 +14,6 @@ use wave_layout::fragment::{Fragment, FragmentTree, LineBox, LineItem};
 use wave_layout::geometry::PhysicalRect;
 use wave_layout::query;
 use wave_layout::style_extract::{BoxStyle, OverflowMode, PositionKind};
-use wave_layout::sweep::{Since, SweepProbe};
 use wave_layout::{BoxId, LayoutEngine};
 
 use crate::layout::geometry::{bounding_rect_for_node, bounding_rect_for_node_with_scroll};
@@ -40,113 +39,6 @@ impl DomHandle {
         }
         Ok((doc, internal_id))
     }
-}
-
-/// A sweep over one page, for the bench.
-#[wasm_bindgen]
-pub struct SweepHandle(
-    SweepProbe,
-    std::rc::Weak<std::cell::RefCell<crate::wave_doc::WaveDoc>>,
-    Option<Stamp>,
-);
-
-// wasm-bindgen needs this marker. The weak reference is only used to compare identity.
-impl std::panic::RefUnwindSafe for SweepHandle {}
-
-#[derive(PartialEq)]
-struct Stamp {
-    style: u32,
-    resolves: [u32; 2],
-    damage: wave_dom::Damage,
-}
-
-impl Stamp {
-    fn clean(handle: &DomHandle, doc: &Document) -> Option<Self> {
-        // Pending changes set layout_dirty. A resolve can clear it and the DOM lists,
-        // but advances one of the two counts, including for animation-only resolves.
-        let resolves = handle.resolve_counts.get();
-        let damage = doc.raw_damage();
-        if handle.layout_dirty.get()
-            || resolves.contains(&u32::MAX)
-            || !(damage.is_empty() || damage == wave_dom::Damage::PAINT)
-            || doc.child_changes().is_some()
-            || !doc.emptied_lists()?.is_empty()
-            || doc.has_unstyled_change()
-            || doc.is_layout_dirty(doc.root())
-            || doc.has_dirty_layout_descendants(doc.root())
-        {
-            return None;
-        }
-        Some(Self {
-            damage,
-            style: doc.style_epoch(),
-            resolves,
-        })
-    }
-}
-
-#[wasm_bindgen]
-impl SweepHandle {
-    pub fn report(&self) -> String {
-        self.0.report().to_owned()
-    }
-
-    pub fn result(&self) -> String {
-        self.0.result()
-    }
-
-    /// Build the marks of an edit, sweep fresh and check that the marks explain every difference.
-    #[wasm_bindgen(js_name = "debugReuse")]
-    pub fn debug_reuse(&mut self, handle: &DomHandle, edit: &str, flags: u32) -> String {
-        let marks = style_and_mark(&self.0, handle, flags);
-        handle.ensure_layout();
-        let mut doc = handle.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::reuse_probe::check(
-            &mut self.0,
-            &doc.layout,
-            &doc.dom,
-            &mut doc.text,
-            &marks,
-            edit,
-        )
-    }
-
-    /// Update the records of the last sweep after an edit, without a fresh sweep.
-    #[wasm_bindgen(js_name = "debugUpdate")]
-    pub fn debug_update(&mut self, handle: &DomHandle, edit: &str) -> String {
-        let marks = style_and_mark(&self.0, handle, 0);
-        let mut doc = handle.doc.borrow_mut();
-        let doc = &mut *doc;
-        wave_layout::sweep::reuse_probe::debug_update(
-            &mut self.0,
-            &doc.layout,
-            &doc.dom,
-            &mut doc.text,
-            &marks,
-            edit,
-        )
-    }
-}
-
-/// Style the edited page and mark the records of the last sweep that the edit touched.
-fn style_and_mark(
-    probe: &SweepProbe,
-    handle: &DomHandle,
-    flags: u32,
-) -> wave_layout::sweep::reuse_probe::ReuseMarks {
-    let mut doc = handle.doc.borrow_mut();
-    let doc = &mut *doc;
-    let emptied = doc.dom.emptied_lists();
-    let raw_damage = doc.dom.raw_damage();
-    doc.resolve_style_only(crate::now_for_animations());
-    wave_layout::sweep::reuse_probe::build_marks(
-        probe,
-        &doc.dom,
-        flags,
-        emptied.as_deref(),
-        raw_damage,
-    )
 }
 
 fn debug_write_pseudo_child(
@@ -501,67 +393,12 @@ impl DomHandle {
         engine.layout_document(&doc.dom, &mut doc.text).len()
     }
 
-    /// The layout engine of the last layout: records or old, its reason and its leaves.
-    #[wasm_bindgen(js_name = "layoutEngineReport")]
-    pub fn layout_engine_report(&self) -> String {
-        self.ensure_layout();
-        let doc = self.doc.borrow();
-        doc.layout.layout_report()
-    }
-
-    /// Compare the sweep of `wave_layout::sweep` with the layout of the page.
-    #[wasm_bindgen(js_name = "debugSweep")]
-    pub fn debug_sweep(&self) -> SweepHandle {
-        self.ensure_layout();
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        SweepHandle(
-            SweepProbe::new(&doc.layout, &doc.dom, &mut doc.text),
-            std::rc::Rc::downgrade(&self.doc),
-            Stamp::clean(self, &doc.dom),
-        )
-    }
-
     /// Only the styles. On a page with a size container `flushStyles` lays out too.
     #[wasm_bindgen(js_name = "debugStyle")]
     pub fn debug_style(&self) {
         self.doc
             .borrow_mut()
             .resolve_style_only(crate::now_for_animations());
-    }
-
-    /// Repeat the sweep, `step` pixels at a time and with at most `stops` stops. A `counted` run
-    /// has its work in the result.
-    #[wasm_bindgen(js_name = "debugSweepRun")]
-    pub fn debug_sweep_run(
-        &self,
-        sweep: &mut SweepHandle,
-        step: f32,
-        stops: u32,
-        root_width: Option<f32>,
-        counted: Option<bool>,
-    ) {
-        let mut doc = self.doc.borrow_mut();
-        let doc = &mut *doc;
-        let stamp = Stamp::clean(self, &doc.dom);
-        let owner = std::rc::Rc::downgrade(&self.doc);
-        let since = if owner.ptr_eq(&sweep.1) && stamp.is_some() && stamp == sweep.2 {
-            Since::Unchanged
-        } else {
-            Since::Unknown
-        };
-        sweep.0.run(
-            &doc.layout,
-            &doc.dom,
-            &mut doc.text,
-            step,
-            stops,
-            root_width,
-            since,
-            counted.unwrap_or(false),
-        );
-        sweep.1 = owner;
-        sweep.2 = stamp;
     }
 
     #[wasm_bindgen(js_name = "debugDumpInlineLayouts")]

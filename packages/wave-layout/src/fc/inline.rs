@@ -9,26 +9,20 @@ pub mod first_line;
 
 #[rustfmt::skip]
 mod inner {
-mod atomic;
 mod ellipsis;
 mod justify;
-mod lines;
-mod plain;
 mod prepared;
+#[allow(dead_code)]
 mod quick;
 mod quick_cjk;
 mod quick_cjk_cache;
-mod quick_boxes;
 mod ruby_lines;
 mod spacing_trim;
-pub(super) mod widths;
 mod word_pieces;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
-pub(crate) use atomic::{live_atomic, AtomicLayout};
-pub(crate) use plain::{AtomicPos, AtomicSpec, LineFinder, LineOof, Lines, Piece, Pieces, WordWidths};
 pub(crate) use prepared::PreparedInlines;
-pub(crate) use quick::QuickState;
+pub(crate) use quick::{Lines, Piece, QuickState};
 use prepared::{prepare, ContentKey, SizeUse};
 use word_pieces::WordPieces;
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -8327,11 +8321,7 @@ mod tests {
     }
 }
 }
-pub(crate) use inner::{
-    live_atomic, AtomicLayout, AtomicPos, AtomicSpec, LineFinder, LineOof, Lines, Piece, Pieces,
-    PreparedInlines, QuickState, WordWidths,
-};
-pub(crate) use inner::widths::Request as WidthsRequest;
+pub(crate) use inner::{Lines, Piece, PreparedInlines, QuickState};
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, has_native_look,
     leading_extents, node_language, resolve_style_font, rounded_metrics, run_font_box,
