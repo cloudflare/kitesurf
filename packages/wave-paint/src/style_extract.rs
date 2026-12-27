@@ -52,7 +52,7 @@ use crate::{
 /// Maximum gradient stops retained per gradient.
 pub const MAX_GRADIENT_STOPS: usize = 256;
 
-fn gradient_space(space: style::color::ColorSpace) -> GradientSpace {
+pub(crate) fn gradient_space(space: style::color::ColorSpace) -> GradientSpace {
     use style::color::ColorSpace as Css;
     match space {
         Css::Srgb => GradientSpace::Srgb,
@@ -272,7 +272,7 @@ fn inset_radii(
     [tl, tr, br, bl].map(|r| CornerRadius::new(r.rx.max(0.0), r.ry.max(0.0)))
 }
 
-fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape {
+pub(crate) fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape {
     if radii.iter().all(|r| r.is_zero()) {
         return ClipShape::Rect(rect);
     }
@@ -1716,7 +1716,7 @@ fn normalize_stops(raw: Vec<(Option<f32>, Rgba8)>) -> Vec<GradientStop> {
         .collect()
 }
 
-fn resolve_position_lp(lp: &LengthPercentage, basis: f32) -> f32 {
+pub(crate) fn resolve_position_lp(lp: &LengthPercentage, basis: f32) -> f32 {
     let basis = if basis.is_finite() { basis } else { 0.0 };
     let value = lp.resolve(Length::new(basis)).px();
     if value.is_finite() {
@@ -1740,7 +1740,7 @@ fn resolve_size_component(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum IntrinsicSize {
+pub(crate) enum IntrinsicSize {
     Size([f32; 2]),
     Ratio(f32),
     Width(f32),
@@ -1848,17 +1848,20 @@ impl IntrinsicSize {
     }
 }
 
-struct LayerGeometry {
-    paint_rect: PhysicalRect,
-    tile_size: [f32; 2],
-    tile_position: [f32; 2],
-    repeat: [bool; 2],
-    clip: ClipShape,
+pub(crate) struct LayerGeometry {
+    pub(crate) paint_rect: PhysicalRect,
+    pub(crate) tile_size: [f32; 2],
+    pub(crate) tile_position: [f32; 2],
+    pub(crate) repeat: [bool; 2],
+    pub(crate) clip: ClipShape,
+    pub(crate) clip_rect: PhysicalRect,
 }
 
+/// Resolve one layer's geometry. Masks pass round corner shapes, no viewport and a border-box
+/// origin; backgrounds pass the element's corner shapes and a padding-box origin.
 #[allow(clippy::too_many_arguments)]
-fn layer_geometry(
-    bg: &BackgroundLists<'_>,
+pub(crate) fn layer_geometry(
+    lists: &LayerLists<'_>,
     index: usize,
     border_rect: PhysicalRect,
     padding_rect: PhysicalRect,
@@ -1869,13 +1872,14 @@ fn layer_geometry(
     padding: PhysicalEdges,
     natural: IntrinsicSize,
     fixed_viewport: Option<PhysicalRect>,
+    default_origin: BackgroundOrigin,
 ) -> LayerGeometry {
-    let clip_kind = nth_layer(bg.clip, index)
+    let clip_kind = nth_layer(lists.clip, index)
         .copied()
         .unwrap_or(BackgroundClip::BorderBox);
-    let origin_kind = nth_layer(bg.origin, index)
+    let origin_kind = nth_layer(lists.origin, index)
         .copied()
-        .unwrap_or(BackgroundOrigin::PaddingBox);
+        .unwrap_or(default_origin);
     let element_origin_rect = match origin_kind {
         BackgroundOrigin::BorderBox => border_rect,
         BackgroundOrigin::PaddingBox => padding_rect,
@@ -1908,7 +1912,7 @@ fn layer_geometry(
     } else {
         rounded_clip_shape(clip_rect, clip_radii)
     };
-    let size_kind = nth_layer(bg.size, index)
+    let size_kind = nth_layer(lists.size, index)
         .cloned()
         .unwrap_or_else(BackgroundSize::auto);
     let area = [origin_rect.width.max(0.0), origin_rect.height.max(0.0)];
@@ -1945,13 +1949,13 @@ fn layer_geometry(
     } else {
         0.0
     };
-    let pos_x = nth_layer(bg.position_x, index)
+    let pos_x = nth_layer(lists.position_x, index)
         .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width - width));
-    let pos_y = nth_layer(bg.position_y, index).map_or(0.0, |lp| {
+    let pos_y = nth_layer(lists.position_y, index).map_or(0.0, |lp| {
         resolve_position_lp(lp, origin_rect.height - height)
     });
     let tile_position = [origin_rect.x + pos_x, origin_rect.y + pos_y];
-    let repeat_kind = nth_layer(bg.repeat, index)
+    let repeat_kind = nth_layer(lists.repeat, index)
         .cloned()
         .unwrap_or_else(BackgroundRepeat::repeat);
     let repeat = [
@@ -1975,6 +1979,7 @@ fn layer_geometry(
         tile_position,
         repeat,
         clip,
+        clip_rect,
     }
 }
 
@@ -2094,17 +2099,18 @@ fn data_svg_work(url: &str) -> Option<u64> {
     Some(svg_markup_work(&decode_data_url(payload)?))
 }
 
-struct BackgroundLists<'a> {
-    images: &'a [Image],
-    position_x: &'a [LengthPercentage],
-    position_y: &'a [LengthPercentage],
-    repeat: &'a [BackgroundRepeat],
-    size: &'a [BackgroundSize],
-    clip: &'a [BackgroundClip],
-    origin: &'a [BackgroundOrigin],
+/// The per-layer lists of one property group, shared by backgrounds and masks.
+pub(crate) struct LayerLists<'a> {
+    pub(crate) images: &'a [Image],
+    pub(crate) position_x: &'a [LengthPercentage],
+    pub(crate) position_y: &'a [LengthPercentage],
+    pub(crate) repeat: &'a [BackgroundRepeat],
+    pub(crate) size: &'a [BackgroundSize],
+    pub(crate) clip: &'a [BackgroundClip],
+    pub(crate) origin: &'a [BackgroundOrigin],
 }
 
-fn nth_layer<T>(list: &[T], index: usize) -> Option<&T> {
+pub(crate) fn nth_layer<T>(list: &[T], index: usize) -> Option<&T> {
     match list.len() {
         0 => None,
         1 => list.first(),
@@ -2113,8 +2119,8 @@ fn nth_layer<T>(list: &[T], index: usize) -> Option<&T> {
     }
 }
 
-fn background_lists(bg: &Background) -> BackgroundLists<'_> {
-    BackgroundLists {
+fn background_lists(bg: &Background) -> LayerLists<'_> {
+    LayerLists {
         images: &bg.background_image.0,
         position_x: &bg.background_position_x.0,
         position_y: &bg.background_position_y.0,
@@ -2125,7 +2131,7 @@ fn background_lists(bg: &Background) -> BackgroundLists<'_> {
     }
 }
 
-fn gradient_stops_linear(
+pub(crate) fn gradient_stops_linear(
     items: &[GradientItem<Color, LengthPercentage>],
     current: &AbsoluteColor,
     line_length: f32,
@@ -2149,7 +2155,7 @@ fn gradient_stops_linear(
     normalize_stops(raw)
 }
 
-fn gradient_stops_conic(
+pub(crate) fn gradient_stops_conic(
     items: &[GradientItem<Color, style::values::computed::AngleOrPercentage>],
     current: &AbsoluteColor,
 ) -> Vec<GradientStop> {
@@ -2170,7 +2176,7 @@ fn gradient_stops_conic(
     normalize_stops(raw)
 }
 
-fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> f32 {
+pub(crate) fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> f32 {
     match direction {
         LineDirection::Angle(angle) => angle.degrees(),
         LineDirection::Horizontal(HorizontalPositionKeyword::Left) => 270.0,
@@ -2196,7 +2202,7 @@ fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> 
     }
 }
 
-fn extent_radii(
+pub(crate) fn extent_radii(
     extent: ShapeExtent,
     center: [f32; 2],
     rect: PhysicalRect,
@@ -2252,7 +2258,7 @@ fn extent_radii(
 #[allow(clippy::too_many_arguments)]
 fn extract_image_layer(
     image: &Image,
-    lists: &BackgroundLists<'_>,
+    lists: &LayerLists<'_>,
     index: usize,
     node: Option<NodeId>,
     border_rect: PhysicalRect,
@@ -2279,6 +2285,7 @@ fn extract_image_layer(
             padding,
             natural,
             fixed_viewport,
+            BackgroundOrigin::PaddingBox,
         )
     };
     image_layer(image, node, current, provider, &geometry)
@@ -2393,26 +2400,11 @@ fn image_layer(
                             extent_radii(*extent, center, g.paint_rect, false)
                         }
                     };
-                    let ray = rx;
-                    let raw = items
-                        .iter()
-                        .filter_map(|item| match item {
-                            GradientItem::SimpleColorStop(color) => {
-                                Some((None, resolve_color(color, current)))
-                            }
-                            GradientItem::ComplexColorStop { color, position } => {
-                                let p = resolve_position_lp(position, ray);
-                                let offset = if ray > 0.0 { p / ray } else { 0.0 };
-                                Some((Some(offset), resolve_color(color, current)))
-                            }
-                            GradientItem::InterpolationHint(_) => None,
-                        })
-                        .collect();
                     Some(BackgroundLayer::RadialGradient {
                         rect: g.paint_rect,
                         center,
                         radii: [rx, ry],
-                        stops: normalize_stops(raw),
+                        stops: gradient_stops_linear(items, current, rx),
                         space: gradient_space(color_interpolation_method.space),
                         repeating: flags.contains(GradientFlags::REPEATING),
                         repeat: g.repeat,
@@ -2468,6 +2460,7 @@ pub(crate) fn image_layer_filling(
         tile_position: [rect.x, rect.y],
         repeat: [false, false],
         clip: ClipShape::Rect(rect),
+        clip_rect: rect,
     })
 }
 

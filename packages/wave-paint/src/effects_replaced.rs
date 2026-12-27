@@ -5,26 +5,20 @@
 //! CSS compositing effects and replaced-element painting.
 
 use crate::backgrounds_text::{linear_gradient_endpoints, BackgroundLayer};
-use crate::borders_shadows::CornerRadius;
-use crate::style_extract::resolve_color;
-use crate::{
-    BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintPartKind,
-    PaintResourceProvider, PaintSink,
+use crate::borders_shadows::{CornerRadius, CornerShape};
+use crate::style_extract::{
+    extent_radii, gradient_space, gradient_stops_conic, gradient_stops_linear, layer_geometry,
+    line_direction_degrees, nth_layer, resolve_color, resolve_position_lp, rounded_clip_shape,
+    IntrinsicSize, LayerGeometry, LayerLists,
 };
+use crate::{BlendModeKind, ClipShape, FilterOp, PaintPartKind, PaintResourceProvider, PaintSink};
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
-use style::values::computed::image::LineDirection;
 use style::values::computed::url::ComputedUrl;
 use style::values::computed::{
-    BackgroundClip, BackgroundOrigin, BackgroundRepeat, BackgroundSize, Color, Image, Length,
-    LengthPercentage, MaskComposite, MaskMode, NonNegativeLengthPercentage, Percentage,
+    BackgroundOrigin, Image, Length, LengthPercentage, MaskComposite, MaskMode, Percentage,
 };
-use style::values::generics::image::{
-    Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
-};
-use style::values::generics::length::GenericLengthPercentageOrAuto;
-use style::values::specified::background::BackgroundRepeatKeyword;
-use style::values::specified::position::{HorizontalPositionKeyword, VerticalPositionKeyword};
+use style::values::generics::image::{Circle, Ellipse, EndingShape, GradientFlags};
 use wave_dom::NodeId;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 
@@ -586,23 +580,34 @@ fn extract_mask_layers(
     provider: Option<&dyn PaintResourceProvider>,
 ) -> Option<MaskSpec> {
     let svg = cv.get_svg();
+    let lists = LayerLists {
+        images: &svg.mask_image.0,
+        position_x: &svg.mask_position_x.0,
+        position_y: &svg.mask_position_y.0,
+        repeat: &svg.mask_repeat.0,
+        size: &svg.mask_size.0,
+        clip: &svg.mask_clip.0,
+        origin: &svg.mask_origin.0,
+    };
     let current = cv.get_inherited_text().color;
     let max_layers = crate::DEFAULT_MAX_LAYERS as usize;
-    let images = &svg.mask_image.0;
-    let count = images.len().min(max_layers);
+    let count = lists.images.len().min(max_layers);
     let mut layers = Vec::with_capacity(count);
-    for (index, image) in images.iter().take(count).enumerate() {
+    for (index, image) in lists.images.iter().take(count).enumerate() {
         let natural = mask_image_natural(image, node, provider);
-        let geometry = mask_layer_geometry(
-            cv,
+        let geometry = layer_geometry(
+            &lists,
             index,
             border_rect,
             padding_rect,
             content_rect,
             radii,
+            [CornerShape::Round; 4],
             border,
             padding,
             natural,
+            None,
+            BackgroundOrigin::BorderBox,
         );
         let source = mask_image_source(image, node, provider, &geometry, &current);
         layers.push(MaskLayerSpec {
@@ -618,14 +623,6 @@ fn extract_mask_layers(
         border_rect,
         layers,
     })
-}
-
-fn nth_layer<T>(list: &[T], index: usize) -> Option<&T> {
-    if list.is_empty() {
-        None
-    } else {
-        list.get(index % list.len())
-    }
 }
 
 fn mask_mode_at(cv: &ComputedValues, index: usize) -> MaskModeKind {
@@ -649,229 +646,21 @@ fn mask_image_natural(
     image: &Image,
     node: Option<NodeId>,
     provider: Option<&dyn PaintResourceProvider>,
-) -> Option<[f32; 2]> {
+) -> IntrinsicSize {
     let Image::Url(url) = image else {
-        return None;
+        return IntrinsicSize::None;
     };
-    let url = url.url()?.as_str();
-    let (_, width, height) = provider?.background_image(node?, url)?;
-    (width > 0.0 && height > 0.0).then_some([width, height])
-}
-
-struct MaskGeometry {
-    paint_rect: PhysicalRect,
-    tile_size: [f32; 2],
-    tile_position: [f32; 2],
-    repeat: [bool; 2],
-    clip: ClipShape,
-    clip_rect: PhysicalRect,
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn mask_layer_geometry(
-    cv: &ComputedValues,
-    index: usize,
-    border_rect: PhysicalRect,
-    padding_rect: PhysicalRect,
-    content_rect: PhysicalRect,
-    radii: [CornerRadius; 4],
-    border: PhysicalEdges,
-    padding: PhysicalEdges,
-    natural: Option<[f32; 2]>,
-) -> MaskGeometry {
-    let svg = cv.get_svg();
-    let origin = nth_layer(&svg.mask_origin.0, index)
-        .copied()
-        .unwrap_or(BackgroundOrigin::BorderBox);
-    let clip_kind = nth_layer(&svg.mask_clip.0, index)
-        .copied()
-        .unwrap_or(BackgroundClip::BorderBox);
-    let origin_rect = mask_box_rect(origin, border_rect, padding_rect, content_rect);
-    let clip_rect = mask_clip_rect(clip_kind, border_rect, padding_rect, content_rect);
-    let clip_radii = mask_clip_radii(clip_kind, radii, border, padding);
-    let clip = rounded_clip_shape(clip_rect, clip_radii);
-    let size = nth_layer(&svg.mask_size.0, index)
-        .cloned()
-        .unwrap_or_else(BackgroundSize::auto);
-    let extent = natural.unwrap_or([origin_rect.width, origin_rect.height]);
-    let (width, height) = resolve_mask_size(&size, origin_rect, extent);
-    let width = finite(width, 0.0).max(0.0);
-    let height = finite(height, 0.0).max(0.0);
-    let pos_x = nth_layer(&svg.mask_position_x.0, index)
-        .map_or(0.0, |lp| resolve_position_lp(lp, origin_rect.width - width));
-    let pos_y = nth_layer(&svg.mask_position_y.0, index).map_or(0.0, |lp| {
-        resolve_position_lp(lp, origin_rect.height - height)
-    });
-    let tile_position = [origin_rect.x + pos_x, origin_rect.y + pos_y];
-    let repeat = nth_layer(&svg.mask_repeat.0, index)
-        .map(mask_repeat_flags)
-        .unwrap_or([true, true]);
-    MaskGeometry {
-        paint_rect: PhysicalRect {
-            x: tile_position[0],
-            y: tile_position[1],
-            width,
-            height,
-        },
-        tile_size: [width, height],
-        tile_position,
-        repeat,
-        clip,
-        clip_rect,
-    }
-}
-
-fn mask_box_rect(
-    origin: BackgroundOrigin,
-    border_rect: PhysicalRect,
-    padding_rect: PhysicalRect,
-    content_rect: PhysicalRect,
-) -> PhysicalRect {
-    match origin {
-        BackgroundOrigin::PaddingBox => padding_rect,
-        BackgroundOrigin::ContentBox => content_rect,
-        _ => border_rect,
-    }
-}
-
-fn mask_clip_rect(
-    clip: BackgroundClip,
-    border_rect: PhysicalRect,
-    padding_rect: PhysicalRect,
-    content_rect: PhysicalRect,
-) -> PhysicalRect {
-    match clip {
-        BackgroundClip::PaddingBox => padding_rect,
-        BackgroundClip::ContentBox => content_rect,
-        _ => border_rect,
-    }
-}
-
-#[inline(never)]
-fn mask_clip_radii(
-    clip: BackgroundClip,
-    radii: [CornerRadius; 4],
-    border: PhysicalEdges,
-    padding: PhysicalEdges,
-) -> [CornerRadius; 4] {
-    match clip {
-        BackgroundClip::PaddingBox => inset_radii(radii, border, padding, false),
-        BackgroundClip::ContentBox => inset_radii(radii, border, padding, true),
-        _ => radii,
-    }
-}
-
-fn mask_repeat_flags(repeat: &BackgroundRepeat) -> [bool; 2] {
-    let axis =
-        |keyword: BackgroundRepeatKeyword| !matches!(keyword, BackgroundRepeatKeyword::NoRepeat);
-    [axis(repeat.0), axis(repeat.1)]
-}
-
-#[inline(never)]
-fn resolve_mask_size(
-    size: &BackgroundSize,
-    origin_rect: PhysicalRect,
-    extent: [f32; 2],
-) -> (f32, f32) {
-    let has_extent = extent[0] > 0.0 && extent[1] > 0.0;
-    if let BackgroundSize::ExplicitSize { width, height } = size {
-        let w = resolve_size_component(width, origin_rect.width);
-        let h = resolve_size_component(height, origin_rect.height);
-        return match (w, h) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => {
-                let ratio_h = if has_extent {
-                    w * (extent[1] / extent[0])
-                } else {
-                    origin_rect.height
-                };
-                (w, ratio_h)
-            }
-            (None, Some(h)) => {
-                let ratio_w = if has_extent {
-                    h * (extent[0] / extent[1])
-                } else {
-                    origin_rect.width
-                };
-                (ratio_w, h)
-            }
-            (None, None) => (extent[0], extent[1]),
-        };
-    }
-    let scale = if has_extent {
-        let sx = origin_rect.width / extent[0];
-        let sy = origin_rect.height / extent[1];
-        if matches!(size, BackgroundSize::Cover) {
-            sx.max(sy)
-        } else {
-            sx.min(sy)
-        }
+    let (Some(url), Some(provider), Some(node)) = (url.url(), provider, node) else {
+        return IntrinsicSize::None;
+    };
+    let Some((_, width, height)) = provider.background_image(node, url.as_str()) else {
+        return IntrinsicSize::None;
+    };
+    if width > 0.0 && height > 0.0 {
+        IntrinsicSize::Size([width, height])
     } else {
-        1.0
-    };
-    (extent[0] * scale, extent[1] * scale)
-}
-
-fn resolve_size_component(
-    value: &GenericLengthPercentageOrAuto<NonNegativeLengthPercentage>,
-    basis: f32,
-) -> Option<f32> {
-    match value {
-        GenericLengthPercentageOrAuto::LengthPercentage(lp) => {
-            let resolved = lp.0.resolve(Length::new(basis.max(0.0))).px();
-            resolved.is_finite().then_some(resolved.max(0.0))
-        }
-        GenericLengthPercentageOrAuto::Auto => None,
+        IntrinsicSize::None
     }
-}
-
-fn resolve_position_lp(lp: &LengthPercentage, basis: f32) -> f32 {
-    let value = lp.resolve(Length::new(finite(basis, 0.0))).px();
-    finite(value, 0.0)
-}
-
-#[inline(never)]
-fn inset_radii(
-    radii: [CornerRadius; 4],
-    border: PhysicalEdges,
-    padding: PhysicalEdges,
-    include_padding: bool,
-) -> [CornerRadius; 4] {
-    let pad = |value: f32| if include_padding { value } else { 0.0 };
-    [
-        CornerRadius::new(
-            radii[0].rx - border.left - pad(padding.left),
-            radii[0].ry - border.top - pad(padding.top),
-        ),
-        CornerRadius::new(
-            radii[1].rx - border.right - pad(padding.right),
-            radii[1].ry - border.top - pad(padding.top),
-        ),
-        CornerRadius::new(
-            radii[2].rx - border.right - pad(padding.right),
-            radii[2].ry - border.bottom - pad(padding.bottom),
-        ),
-        CornerRadius::new(
-            radii[3].rx - border.left - pad(padding.left),
-            radii[3].ry - border.bottom - pad(padding.bottom),
-        ),
-    ]
-    .map(|r| CornerRadius::new(r.rx.max(0.0), r.ry.max(0.0)))
-}
-
-#[inline(never)]
-fn rounded_clip_shape(rect: PhysicalRect, radii: [CornerRadius; 4]) -> ClipShape {
-    if radii.iter().all(|r| r.is_zero()) {
-        return ClipShape::Rect(rect);
-    }
-    if radii.iter().all(|r| (r.rx - r.ry).abs() <= f32::EPSILON) {
-        return ClipShape::RoundedRect {
-            rect,
-            radii: radii.map(|r| r.rx.max(0.0)),
-        };
-    }
-    ClipShape::RoundedRectElliptical { rect, radii }
 }
 
 #[inline(never)]
@@ -879,7 +668,7 @@ fn mask_image_source(
     image: &Image,
     node: Option<NodeId>,
     provider: Option<&dyn PaintResourceProvider>,
-    geometry: &MaskGeometry,
+    geometry: &LayerGeometry,
     current: &AbsoluteColor,
 ) -> Option<BackgroundLayer> {
     match image {
@@ -899,7 +688,7 @@ fn mask_url_layer(
     url: &ComputedUrl,
     node: Option<NodeId>,
     provider: Option<&dyn PaintResourceProvider>,
-    geometry: &MaskGeometry,
+    geometry: &LayerGeometry,
 ) -> Option<BackgroundLayer> {
     let url = url.url()?.as_str();
     let provider = provider?;
@@ -928,7 +717,7 @@ fn mask_url_layer(
 #[inline(never)]
 fn mask_gradient_layer(
     gradient: &style::values::computed::Gradient,
-    geometry: &MaskGeometry,
+    geometry: &LayerGeometry,
     current: &AbsoluteColor,
 ) -> Option<BackgroundLayer> {
     let rect = geometry.paint_rect;
@@ -950,7 +739,7 @@ fn mask_gradient_layer(
                 rect,
                 angle_deg,
                 stops: gradient_stops_linear(items, current, length),
-                space: mask_gradient_space(color_interpolation_method.space),
+                space: gradient_space(color_interpolation_method.space),
                 repeating: flags.contains(GradientFlags::REPEATING),
                 repeat: geometry.repeat,
                 clip: Some(geometry.clip.clone()),
@@ -989,7 +778,7 @@ fn mask_gradient_layer(
                 center,
                 radii: [rx, ry],
                 stops: gradient_stops_linear(items, current, rx),
-                space: mask_gradient_space(color_interpolation_method.space),
+                space: gradient_space(color_interpolation_method.space),
                 repeating: flags.contains(GradientFlags::REPEATING),
                 repeat: geometry.repeat,
                 clip: Some(geometry.clip.clone()),
@@ -1012,218 +801,11 @@ fn mask_gradient_layer(
                 center,
                 angle_deg: angle.degrees(),
                 stops: gradient_stops_conic(items, current),
-                space: mask_gradient_space(color_interpolation_method.space),
+                space: gradient_space(color_interpolation_method.space),
                 repeating: flags.contains(GradientFlags::REPEATING),
                 repeat: geometry.repeat,
                 clip: Some(geometry.clip.clone()),
             })
-        }
-    }
-}
-
-#[inline(never)]
-fn mask_gradient_space(space: style::color::ColorSpace) -> GradientSpace {
-    use style::color::ColorSpace as Css;
-    match space {
-        Css::Srgb => GradientSpace::Srgb,
-        Css::Hsl => GradientSpace::Hsl,
-        Css::Hwb => GradientSpace::Hwb,
-        Css::Lab => GradientSpace::Lab,
-        Css::Lch => GradientSpace::Lch,
-        Css::Oklab => GradientSpace::Oklab,
-        Css::Oklch => GradientSpace::Oklch,
-        Css::SrgbLinear => GradientSpace::LinearSrgb,
-        Css::DisplayP3 => GradientSpace::DisplayP3,
-        Css::DisplayP3Linear => GradientSpace::LinearSrgb,
-        Css::A98Rgb => GradientSpace::A98Rgb,
-        Css::ProphotoRgb => GradientSpace::ProphotoRgb,
-        Css::Rec2020 => GradientSpace::Rec2020,
-        Css::XyzD50 => GradientSpace::XyzD50,
-        Css::XyzD65 => GradientSpace::XyzD65,
-    }
-}
-
-#[inline(never)]
-fn gradient_stops_linear(
-    items: &[GradientItem<Color, LengthPercentage>],
-    current: &AbsoluteColor,
-    line_length: f32,
-) -> Vec<GradientStop> {
-    let raw = items
-        .iter()
-        .filter_map(|item| match item {
-            GradientItem::SimpleColorStop(color) => Some(GradientStop {
-                offset: f32::NAN,
-                color: resolve_color(color, current),
-            }),
-            GradientItem::ComplexColorStop { color, position } => {
-                let p = resolve_position_lp(position, line_length);
-                let offset = if line_length > 0.0 {
-                    p / line_length
-                } else {
-                    0.0
-                };
-                Some(GradientStop {
-                    offset,
-                    color: resolve_color(color, current),
-                })
-            }
-            GradientItem::InterpolationHint(_) => None,
-        })
-        .collect();
-    normalize_stops(raw)
-}
-
-#[inline(never)]
-fn gradient_stops_conic(
-    items: &[GradientItem<Color, style::values::computed::AngleOrPercentage>],
-    current: &AbsoluteColor,
-) -> Vec<GradientStop> {
-    let raw = items
-        .iter()
-        .filter_map(|item| match item {
-            GradientItem::SimpleColorStop(color) => Some(GradientStop {
-                offset: f32::NAN,
-                color: resolve_color(color, current),
-            }),
-            GradientItem::ComplexColorStop { color, position } => {
-                let offset = match position {
-                    style::values::computed::AngleOrPercentage::Percentage(p) => p.0,
-                    style::values::computed::AngleOrPercentage::Angle(a) => a.degrees() / 360.0,
-                };
-                Some(GradientStop {
-                    offset,
-                    color: resolve_color(color, current),
-                })
-            }
-            GradientItem::InterpolationHint(_) => None,
-        })
-        .collect();
-    normalize_stops(raw)
-}
-
-/// Resolve omitted stop positions, using NaN as the omitted marker.
-#[inline(never)]
-fn normalize_stops(mut raw: Vec<GradientStop>) -> Vec<GradientStop> {
-    if raw.is_empty() {
-        return raw;
-    }
-    let len = raw.len();
-    if raw[0].offset.is_nan() {
-        raw[0].offset = 0.0;
-    }
-    if raw[len - 1].offset.is_nan() {
-        raw[len - 1].offset = 1.0;
-    }
-    let mut index = 0;
-    while index < len {
-        if !raw[index].offset.is_nan() {
-            index += 1;
-            continue;
-        }
-        let start = index - 1;
-        let mut end = index;
-        while end < len && raw[end].offset.is_nan() {
-            end += 1;
-        }
-        let start_pos = raw[start].offset;
-        let end_pos = raw[end].offset;
-        let count = end - start;
-        for step in 1..count {
-            let fraction = step as f32 / count as f32;
-            raw[start + step].offset = start_pos + (end_pos - start_pos) * fraction;
-        }
-        index = end;
-    }
-    let mut max = f32::NEG_INFINITY;
-    for stop in &mut raw {
-        let fallback = if max.is_finite() { max } else { 0.0 };
-        let candidate = if stop.offset.is_finite() {
-            stop.offset
-        } else {
-            fallback
-        };
-        max = candidate.max(max);
-        stop.offset = max;
-    }
-    raw
-}
-
-fn line_direction_degrees(direction: LineDirection, width: f32, height: f32) -> f32 {
-    match direction {
-        LineDirection::Angle(angle) => angle.degrees(),
-        LineDirection::Horizontal(HorizontalPositionKeyword::Left) => 270.0,
-        LineDirection::Horizontal(HorizontalPositionKeyword::Right) => 90.0,
-        LineDirection::Vertical(VerticalPositionKeyword::Top) => 0.0,
-        LineDirection::Vertical(VerticalPositionKeyword::Bottom) => 180.0,
-        LineDirection::Corner(x, y) => {
-            let hx = if matches!(x, HorizontalPositionKeyword::Right) {
-                1.0
-            } else {
-                -1.0
-            };
-            let vy = if matches!(y, VerticalPositionKeyword::Bottom) {
-                1.0
-            } else {
-                -1.0
-            };
-            (hx * height)
-                .atan2(-vy * width)
-                .to_degrees()
-                .rem_euclid(360.0)
-        }
-    }
-}
-
-fn extent_radii(
-    extent: ShapeExtent,
-    center: [f32; 2],
-    rect: PhysicalRect,
-    circle: bool,
-) -> [f32; 2] {
-    let cx = center[0] - rect.x;
-    let cy = center[1] - rect.y;
-    let left = cx.max(0.0);
-    let right = (rect.width - cx).max(0.0);
-    let top = cy.max(0.0);
-    let bottom = (rect.height - cy).max(0.0);
-    let near_x = left.min(right);
-    let near_y = top.min(bottom);
-    let far_x = left.max(right);
-    let far_y = top.max(bottom);
-    let sqrt2 = std::f32::consts::SQRT_2;
-    match extent {
-        ShapeExtent::ClosestSide | ShapeExtent::Contain => {
-            if circle {
-                let r = near_x.min(near_y);
-                [r, r]
-            } else {
-                [near_x, near_y]
-            }
-        }
-        ShapeExtent::FarthestSide | ShapeExtent::Cover => {
-            if circle {
-                let r = far_x.max(far_y);
-                [r, r]
-            } else {
-                [far_x, far_y]
-            }
-        }
-        ShapeExtent::ClosestCorner => {
-            if circle {
-                let r = near_x.hypot(near_y);
-                [r, r]
-            } else {
-                [near_x * sqrt2, near_y * sqrt2]
-            }
-        }
-        ShapeExtent::FarthestCorner => {
-            if circle {
-                let r = far_x.hypot(far_y);
-                [r, r]
-            } else {
-                [far_x * sqrt2, far_y * sqrt2]
-            }
         }
     }
 }
