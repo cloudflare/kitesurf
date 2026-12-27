@@ -11,9 +11,9 @@ use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineBox, LineItem
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::{
     collect_stacking_order, fragment_to_viewport, mat_apply, mat_invert, origin,
-    point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains, sticky_offset,
-    transform_local_rect, union_rects, HitTestResult, Places, Run, RunText, ScrollState,
-    StackingWalk, IDENTITY,
+    point_in_clipping_ancestors, raw_fragment_to_viewport, rect, rect_contains,
+    sticky_fragment_for_node, sticky_offset, transform_local_rect, union_rects, HitTestResult,
+    Places, Run, RunText, ScrollState, StackingWalk, IDENTITY,
 };
 use crate::FragmentId;
 
@@ -708,44 +708,20 @@ pub fn sticky_nodes(tree: &FragmentTree) -> Vec<(FragmentId, Option<NodeId>)> {
     out.into_vec()
 }
 
-fn sticky_fragment_for(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
-    if tree.sticky(0).is_none() {
-        return None;
-    }
-    tree.fragments_for_node(node)
-        .iter()
-        .copied()
-        .find(|&id| {
-            tree.get(id)
-                .is_some_and(|f| matches!(f.payload(), FragmentPayload::Sticky(_)))
-        })
-        .or_else(|| {
-            let mut found = None;
-            walk_fragments(tree, &mut |id, fragment| {
-                if fragment.node_id == Some(node)
-                    && matches!(fragment.payload(), FragmentPayload::Sticky(_))
-                {
-                    found = Some(id);
-                }
-            });
-            found
-        })
-}
-
 /// Sticky pin shift for a node under the current scroll state.
 pub fn sticky_shift_for_node(
     tree: &FragmentTree,
     node: NodeId,
     scroll: &ScrollState,
 ) -> PhysicalPoint {
-    sticky_fragment_for(tree, node)
+    sticky_fragment_for_node(tree, node)
         .and_then(|id| sticky_offset(tree, id, scroll))
         .unwrap_or_default()
 }
 
 /// Resolved sticky insets `[top, right, bottom, left]` for a node.
 pub fn sticky_resolved_insets(tree: &FragmentTree, node: NodeId) -> Option<[Option<f32>; 4]> {
-    let frag_id = sticky_fragment_for(tree, node)?;
+    let frag_id = sticky_fragment_for_node(tree, node)?;
     let fragment = tree.get(frag_id)?;
     let FragmentPayload::Sticky(index) = fragment.payload() else {
         return None;

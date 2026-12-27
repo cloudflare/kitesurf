@@ -217,62 +217,110 @@ pub(crate) fn fragment_to_viewport(
     fragment_to_viewport_inner(tree, frag_id, scroll, true)
 }
 
-fn fragment_to_viewport_inner(
+/// A fragment-to-viewport transform: affine, or projective with whether a perspective step ran.
+enum ViewportTransform {
+    Affine(Mat),
+    Projective([f32; 16], bool),
+}
+
+/// Walk from `frag_id` to the root, composing transforms, sticky shifts and scroll offsets.
+/// `projective` selects the 4x4 path that also applies perspective transforms.
+fn viewport_walk(
     tree: &FragmentTree,
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
     apply_sticky: bool,
-) -> Option<Mat> {
-    let mut m = IDENTITY;
+    projective: bool,
+) -> Option<ViewportTransform> {
+    let mut affine = IDENTITY;
+    let mut matrix = mat4_identity();
     let mut current = Some(frag_id);
     let mut fixed_below = false;
     let mut sticky = None;
+    let mut saw_perspective = false;
     while let Some(id) = current {
         let fragment = tree.get(id)?;
         if fragment.is_fixed_position() {
             fixed_below = true;
         }
-        m = apply_fragment_transform(tree, id, fragment.border_rect, m);
+        if projective {
+            let rect = fragment.border_rect;
+            if let Some(perspective) = tree.perspective_transform(id) {
+                saw_perspective = true;
+                let origin = perspective.origin_pct;
+                let step = conjugate_mat4_about(
+                    &perspective.matrix,
+                    rect.width * origin[0],
+                    rect.height * origin[1],
+                );
+                matrix = mul_mat4(&step, &matrix);
+            } else if let Some(transform) = tree.transform(id) {
+                let origin = tree.transform_origin_pct(id);
+                let step = mat4_from_affine(transform_about(
+                    transform,
+                    rect.width * origin[0],
+                    rect.height * origin[1],
+                ));
+                matrix = mul_mat4(&step, &matrix);
+            }
+        } else if let Some(transform) = tree.transform(id) {
+            let origin = tree.transform_origin_pct(id);
+            let rect = fragment.border_rect;
+            let step = transform_about(transform, rect.width * origin[0], rect.height * origin[1]);
+            affine = mat_mul(step, affine);
+        }
         let shift = match scroll {
             Some(scroll) if apply_sticky && is_sticky(fragment) => {
                 next_sticky_shift(tree, id, scroll, &mut sticky)
             }
             _ => PhysicalPoint::default(),
         };
-        m = mat_mul(
-            mat_translate(
-                fragment.border_rect.x + shift.x,
-                fragment.border_rect.y + shift.y,
-            ),
-            m,
-        );
+        let x = fragment.border_rect.x + shift.x;
+        let y = fragment.border_rect.y + shift.y;
+        if projective {
+            matrix = mul_mat4(&translate_mat4(x, y, 0.0), &matrix);
+        } else {
+            affine = mat_mul(mat_translate(x, y), affine);
+        }
+        let mut scroll_step = |scroll_id: FragmentId| {
+            let Some(scroll) = scroll else {
+                return;
+            };
+            let offset = scroll.get(scroll_id);
+            if projective {
+                matrix = mul_mat4(&translate_mat4(-offset.x, -offset.y, 0.0), &matrix);
+            } else {
+                affine = mat_mul(mat_translate(-offset.x, -offset.y), affine);
+            }
+        };
         if id == frag_id && tree.root() == Some(id) && !fixed_below {
-            m = apply_scroll_translate(m, scroll, id);
+            scroll_step(id);
         }
         current = fragment.parent;
         if let Some(parent_id) = current {
             let parent = tree.get(parent_id)?;
             if (parent.clips_overflow() || tree.root() == Some(parent_id)) && !fixed_below {
-                m = apply_scroll_translate(m, scroll, parent_id);
+                scroll_step(parent_id);
             }
         }
     }
-    Some(m)
+    Some(if projective {
+        ViewportTransform::Projective(matrix, saw_perspective)
+    } else {
+        ViewportTransform::Affine(affine)
+    })
 }
 
-fn apply_fragment_transform(
+fn fragment_to_viewport_inner(
     tree: &FragmentTree,
-    id: FragmentId,
-    border_rect: PhysicalRect,
-    m: Mat,
-) -> Mat {
-    let Some(transform) = tree.transform(id) else {
-        return m;
-    };
-    let origin = tree.transform_origin_pct(id);
-    let ox = border_rect.width * origin[0];
-    let oy = border_rect.height * origin[1];
-    mat_mul(transform_about(transform, ox, oy), m)
+    frag_id: FragmentId,
+    scroll: Option<&ScrollState>,
+    apply_sticky: bool,
+) -> Option<Mat> {
+    match viewport_walk(tree, frag_id, scroll, apply_sticky, false)? {
+        ViewportTransform::Affine(m) => Some(m),
+        ViewportTransform::Projective(..) => None,
+    }
 }
 
 fn is_sticky(fragment: &crate::fragment::Fragment) -> bool {
@@ -302,14 +350,6 @@ fn next_sticky_shift(
 ) -> PhysicalPoint {
     let chain = chain.get_or_insert_with(|| sticky_chain(tree, id, scroll));
     chain.pop().map(|(_, shift)| shift).unwrap_or_default()
-}
-
-fn apply_scroll_translate(m: Mat, scroll: Option<&ScrollState>, id: FragmentId) -> Mat {
-    let Some(scroll) = scroll else {
-        return m;
-    };
-    let offset = scroll.get(id);
-    mat_mul(mat_translate(-offset.x, -offset.y), m)
 }
 
 fn layout_origin(tree: &FragmentTree, frag_id: FragmentId) -> Option<(f32, f32)> {
@@ -517,66 +557,10 @@ fn fragment_to_viewport_projective(
     frag_id: FragmentId,
     scroll: Option<&ScrollState>,
 ) -> Option<([f32; 16], bool)> {
-    let mut m = mat4_identity();
-    let mut current = Some(frag_id);
-    let mut fixed_below = false;
-    let mut sticky = None;
-    let mut saw_perspective = false;
-    while let Some(id) = current {
-        let fragment = tree.get(id)?;
-        if fragment.is_fixed_position() {
-            fixed_below = true;
-        }
-        if let Some(perspective) = tree.perspective_transform(id) {
-            saw_perspective = true;
-            let origin = perspective.origin_pct;
-            let ox = fragment.border_rect.width * origin[0];
-            let oy = fragment.border_rect.height * origin[1];
-            let step = conjugate_mat4_about(&perspective.matrix, ox, oy);
-            m = mul_mat4(&step, &m);
-        } else if let Some(transform) = tree.transform(id) {
-            let origin = tree.transform_origin_pct(id);
-            let ox = fragment.border_rect.width * origin[0];
-            let oy = fragment.border_rect.height * origin[1];
-            let step = mat4_from_affine(transform_about(transform, ox, oy));
-            m = mul_mat4(&step, &m);
-        }
-        let shift = match scroll {
-            Some(scroll) if is_sticky(fragment) => next_sticky_shift(tree, id, scroll, &mut sticky),
-            _ => PhysicalPoint::default(),
-        };
-        m = mul_mat4(
-            &translate_mat4(
-                fragment.border_rect.x + shift.x,
-                fragment.border_rect.y + shift.y,
-                0.0,
-            ),
-            &m,
-        );
-        if id == frag_id && tree.root() == Some(id) && !fixed_below {
-            m = apply_scroll_translate_projective(m, scroll, id);
-        }
-        current = fragment.parent;
-        if let Some(parent_id) = current {
-            let parent = tree.get(parent_id)?;
-            if (parent.clips_overflow() || tree.root() == Some(parent_id)) && !fixed_below {
-                m = apply_scroll_translate_projective(m, scroll, parent_id);
-            }
-        }
+    match viewport_walk(tree, frag_id, scroll, true, true)? {
+        ViewportTransform::Projective(m, saw_perspective) => Some((m, saw_perspective)),
+        ViewportTransform::Affine(_) => None,
     }
-    Some((m, saw_perspective))
-}
-
-fn apply_scroll_translate_projective(
-    m: [f32; 16],
-    scroll: Option<&ScrollState>,
-    id: FragmentId,
-) -> [f32; 16] {
-    let Some(scroll) = scroll else {
-        return m;
-    };
-    let offset = scroll.get(id);
-    mul_mat4(&translate_mat4(-offset.x, -offset.y, 0.0), &m)
 }
 
 fn transform_client_rect(
@@ -1517,7 +1501,10 @@ pub fn sticky_raw_insets(
     ])
 }
 
-fn sticky_fragment_for_node(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
+pub(crate) fn sticky_fragment_for_node(tree: &FragmentTree, node: NodeId) -> Option<FragmentId> {
+    if tree.sticky(0).is_none() {
+        return None;
+    }
     tree.fragments_for_node(node)
         .iter()
         .copied()

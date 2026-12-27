@@ -604,15 +604,51 @@ where
     }
 }
 
-/// Walks the whole tree for a new fragment tree, recording evicted fragments and candidates.
-struct EvictedTreeWalk<'a> {
-    engine: &'a LayoutEngine,
-    cache: &'a mut EvictedInlines,
-    cut_columns: &'a mut FxHashSet<FragmentId>,
-    candidates: &'a mut Vec<ReshapeCandidate>,
+/// What an evicted-fragment walk does with a near candidate.
+enum NearSink<'a> {
+    /// Mark that a reshape left an evicted inline to revisit.
+    Pending(&'a mut bool),
+    /// Collect the candidates of a view.
+    Collect {
+        cut_columns: &'a mut FxHashSet<FragmentId>,
+        candidates: &'a mut Vec<ReshapeCandidate>,
+    },
 }
 
-impl FrameWalk for EvictedTreeWalk<'_> {
+impl NearSink<'_> {
+    fn record(
+        &mut self,
+        engine: &LayoutEngine,
+        id: FragmentId,
+        fragment: &Fragment,
+        frame: BandFrame,
+        is_complex: bool,
+    ) {
+        match self {
+            Self::Pending(pending) => **pending = true,
+            Self::Collect {
+                cut_columns,
+                candidates,
+            } => engine.push_reshape_candidate(
+                id,
+                fragment,
+                frame,
+                is_complex,
+                cut_columns,
+                candidates,
+            ),
+        }
+    }
+}
+
+/// Walks fragments for the evicted inlines they hold, recording them in the cache.
+struct EvictedWalk<'a> {
+    engine: &'a LayoutEngine,
+    cache: &'a mut EvictedInlines,
+    sink: NearSink<'a>,
+}
+
+impl FrameWalk for EvictedWalk<'_> {
     fn visit(
         &mut self,
         id: FragmentId,
@@ -620,69 +656,12 @@ impl FrameWalk for EvictedTreeWalk<'_> {
         frame: BandFrame,
         is_complex: bool,
     ) -> bool {
-        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-        let is_partial = self.engine.partial_lines(id, fragment).is_some();
-        if is_evicted || is_partial {
-            let height = self.engine.height_with_overflow(fragment);
-            let is_moving = self.engine.frame_moves_at(id, frame, is_complex);
-            self.cache.insert_entry(
-                id,
-                frame.y,
-                height,
-                is_complex,
-                is_moving,
-                &self.engine.fragments,
-            );
-            if self.engine.is_near_candidate(id, fragment, frame) {
-                self.engine.push_reshape_candidate(
-                    id,
-                    fragment,
-                    frame,
-                    is_complex,
-                    self.cut_columns,
-                    self.candidates,
-                );
-            }
-        }
-        true
-    }
-
-    fn descend(&mut self, _: FragmentId) -> bool {
-        true
-    }
-}
-
-/// Walks the subtree of a reshape for the evicted inlines it left.
-struct SubtreeEvictedWalk<'a> {
-    engine: &'a LayoutEngine,
-    cache: &'a mut EvictedInlines,
-    pending: &'a mut bool,
-}
-
-impl FrameWalk for SubtreeEvictedWalk<'_> {
-    fn visit(
-        &mut self,
-        id: FragmentId,
-        fragment: &Fragment,
-        frame: BandFrame,
-        complex: bool,
-    ) -> bool {
-        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-        let is_partial = self.engine.partial_lines(id, fragment).is_some();
-        if is_evicted || is_partial {
-            let height = self.engine.height_with_overflow(fragment);
-            let is_moving = self.engine.frame_moves_at(id, frame, complex);
-            self.cache.insert_entry(
-                id,
-                frame.y,
-                height,
-                complex,
-                is_moving,
-                &self.engine.fragments,
-            );
-            if self.engine.is_near_candidate(id, fragment, frame) {
-                *self.pending = true;
-            }
+        if self
+            .engine
+            .record_evicted_fragment(self.cache, id, fragment, frame, is_complex)
+        {
+            self.sink
+                .record(self.engine, id, fragment, frame, is_complex);
         }
         true
     }
@@ -703,9 +682,7 @@ struct CachedComplexWalk<'a> {
 
 impl FrameWalk for CachedComplexWalk<'_> {
     fn visit(&mut self, id: FragmentId, fragment: &Fragment, frame: BandFrame, _: bool) -> bool {
-        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-        let is_partial = self.engine.partial_lines(id, fragment).is_some();
-        if (is_evicted || is_partial)
+        if self.engine.is_evicted_fragment(id, fragment)
             && self.moving_ids.contains(id.index())
             && self.engine.is_near_candidate(id, fragment, frame)
         {
@@ -2078,28 +2055,14 @@ impl LayoutEngine {
         let Some(fragment) = self.fragments.get(old_id) else {
             return;
         };
-        let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
-        let is_partial = self.partial_lines(old_id, fragment).is_some();
         let is_root = Some(old_id) == self.fragments.root();
         let inside = if is_complex || is_root {
             self.band_frame_inside(old_id, fragment, frame)
         } else {
             frame
         };
-        if is_evicted || is_partial {
-            let height = self.height_with_overflow(fragment);
-            let is_moving = self.frame_moves_at(old_id, frame, is_complex);
-            cache.insert_entry(
-                old_id,
-                frame.y,
-                height,
-                is_complex,
-                is_moving,
-                &self.fragments,
-            );
-            if self.is_near_candidate(old_id, fragment, frame) {
-                *pending = true;
-            }
+        if self.record_evicted_fragment(cache, old_id, fragment, frame, is_complex) {
+            *pending = true;
         }
         stack.clear();
         for child in self.fragments.children(old_id) {
@@ -2109,10 +2072,10 @@ impl LayoutEngine {
         if stack.is_empty() {
             return;
         }
-        let mut walk = SubtreeEvictedWalk {
+        let mut walk = EvictedWalk {
             engine: self,
             cache,
-            pending,
+            sink: NearSink::Pending(pending),
         };
         self.visit_frames_with_stack(stack, &mut walk);
     }
@@ -2608,6 +2571,37 @@ impl LayoutEngine {
             .flatten()
     }
 
+    /// Whether `fragment` is an evicted or partly kept inline that a reshape must revisit.
+    fn is_evicted_fragment(&self, id: FragmentId, fragment: &Fragment) -> bool {
+        matches!(fragment.payload(), FragmentPayload::EvictedInline { .. })
+            || self.partial_lines(id, fragment).is_some()
+    }
+
+    /// Record an evicted inline in `cache`, returning whether it is a near candidate.
+    fn record_evicted_fragment(
+        &self,
+        cache: &mut EvictedInlines,
+        id: FragmentId,
+        fragment: &Fragment,
+        frame: BandFrame,
+        is_complex: bool,
+    ) -> bool {
+        if !self.is_evicted_fragment(id, fragment) {
+            return false;
+        }
+        let height = self.height_with_overflow(fragment);
+        let is_moving = self.frame_moves_at(id, frame, is_complex);
+        cache.insert_entry(
+            id,
+            frame.y,
+            height,
+            is_complex,
+            is_moving,
+            &self.fragments,
+        );
+        self.is_near_candidate(id, fragment, frame)
+    }
+
     /// Whether a partial text needs its lines laid out again for the current view.
     fn partial_needs_reshape(&self, partial: PartialLines, frame: BandFrame) -> bool {
         if self.inline_eviction_disabled {
@@ -2672,11 +2666,13 @@ impl LayoutEngine {
         if !self.fragments.has_evicted() {
             return cache;
         }
-        let mut walk = EvictedTreeWalk {
+        let mut walk = EvictedWalk {
             engine: self,
             cache: &mut cache,
-            cut_columns,
-            candidates,
+            sink: NearSink::Collect {
+                cut_columns,
+                candidates,
+            },
         };
         self.visit_frames_where(&mut walk);
         cache
