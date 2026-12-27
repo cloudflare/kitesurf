@@ -8,7 +8,7 @@ use crate::builtins::number_ops::to_int32;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::typed_array_ops::{TypedArrayKind as Kind, number_bits, write_le};
 use crate::builtins::{R, arg, with_roots};
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::{DenseView, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 use crate::vm::property::current_array_length;
@@ -120,16 +120,13 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
     let Some(elem_id) = vm.heap.elements_of(id) else {
         return (length.as_f64() == Some(0.0)).then_some(Ok(Vec::new()));
     };
-    let elems = vm.heap.elements.get(elem_id)?;
-    let len = match elems {
-        ElementsKind::Empty => 0,
-        ElementsKind::PackedI32(items) => items.len(),
-        ElementsKind::PackedF64(items) => items.len(),
-        ElementsKind::InlineI32 { len, .. } => usize::from(*len),
-        ElementsKind::InlineValue(value) if value.is_number() => 1,
-        ElementsKind::PackedValues(items) if items.iter().all(|v| v.is_number()) => items.len(),
-        _ => return None,
-    };
+    let dense = vm.heap.elements.get(elem_id)?.as_dense()?;
+    if let DenseView::Values(items) = dense
+        && !items.iter().all(|v| v.is_number())
+    {
+        return None;
+    }
+    let len = dense.len();
     if length.as_f64() != Some(len as f64) {
         return None;
     }
@@ -139,22 +136,13 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
         return Some(Err(re("ArrayBuffer allocation failed")));
     }
     bytes.resize(byte_len, 0);
-    match elems {
-        ElementsKind::Empty => {}
-        ElementsKind::PackedI32(items) => encode_into(kind, items, &mut bytes, f64::from),
-        ElementsKind::PackedF64(items) => encode_into(kind, items, &mut bytes, |value| value),
-        ElementsKind::InlineI32 { len, data } => {
-            let items = ElementsKind::inline_i32_slice(*len, data);
-            encode_into(kind, items, &mut bytes, f64::from);
-        }
-        ElementsKind::InlineValue(value) => {
-            let items = [value.as_number_unchecked()];
-            encode_into(kind, &items, &mut bytes, |value| value);
-        }
-        ElementsKind::PackedValues(items) => {
+    match dense {
+        DenseView::Empty => {}
+        DenseView::I32(items) => encode_into(kind, items, &mut bytes, f64::from),
+        DenseView::F64(items) => encode_into(kind, items, &mut bytes, |value| value),
+        DenseView::Values(items) => {
             encode_into(kind, items, &mut bytes, |value| value.as_number_unchecked());
         }
-        ElementsKind::Sparse(_) => unreachable!(),
     }
     Some(Ok(bytes))
 }

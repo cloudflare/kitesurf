@@ -15,8 +15,8 @@ use crate::builtins::{
 };
 use crate::error::ErrorKind;
 use crate::heap::{
-    ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjectKind,
-    ObjHeader,
+    DenseView, ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
+    ObjectKind, ObjHeader,
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
@@ -368,14 +368,14 @@ fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool 
     else {
         return false;
     };
-    match kind {
-        ElementsKind::Sparse(_) => true,
-        ElementsKind::PackedValues(data) => {
+    match kind.as_dense() {
+        None => true,
+        Some(DenseView::Values(data)) => {
             let end = range.end.min(data.len() as u64) as usize;
             let start = range.start.min(end as u64) as usize;
             data[start..end].iter().any(|value| value.is_empty())
         }
-        _ => false,
+        Some(_) => false,
     }
 }
 

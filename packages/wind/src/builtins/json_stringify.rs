@@ -12,7 +12,7 @@ use super::members::needs_lookup;
 use super::{Ctx, JsonWork, is_callable};
 use crate::atom::{Atom, AtomTable};
 use crate::error::JsError;
-use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
 use crate::string::{JsStringData, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry};
@@ -537,29 +537,23 @@ impl Serializer<'_> {
             self.out.push_ascii(b"[]");
             return Ok(());
         }
-        match kind {
-            ElementsKind::Empty => {
+        let Some(dense) = kind.as_dense() else {
+            return self.write_sparse_array(kind, ctx, depth, layouts);
+        };
+        match dense {
+            DenseView::Empty => {
                 self.out.push_ascii(b"[]");
                 Ok(())
             }
-            ElementsKind::PackedI32(items) => {
+            DenseView::I32(items) => {
                 self.write_i32_array(items, depth);
                 Ok(())
             }
-            ElementsKind::PackedF64(items) => {
+            DenseView::F64(items) => {
                 self.write_f64_array(items, depth);
                 Ok(())
             }
-            ElementsKind::PackedValues(items) => self.write_value_array(items, ctx, depth, layouts),
-            ElementsKind::InlineI32 { len, data } => {
-                let items = ElementsKind::inline_i32_slice(*len, data);
-                self.write_i32_array(items, depth);
-                Ok(())
-            }
-            ElementsKind::InlineValue(value) => {
-                self.write_value_array(core::slice::from_ref(value), ctx, depth, layouts)
-            }
-            ElementsKind::Sparse(_) => self.write_sparse_array(kind, ctx, depth, layouts),
+            DenseView::Values(items) => self.write_value_array(items, ctx, depth, layouts),
         }
     }
 

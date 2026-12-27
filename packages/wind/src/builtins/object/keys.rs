@@ -10,7 +10,7 @@ use crate::atom::Atom;
 use crate::builtins::{Host, MAX_ARRAY_MATERIALIZE_LEN, R, arg, err, make_array_owned, with_roots};
 use crate::cold_sort::cold_sort_u32;
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::Vm;
@@ -294,28 +294,25 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
     else {
         return 0;
     };
-    match kind {
-        ElementsKind::PackedI32(data) => return data.len() as u32,
-        ElementsKind::PackedF64(data) => return data.len() as u32,
-        ElementsKind::InlineI32 { len, .. } => return u32::from(*len),
-        ElementsKind::InlineValue(_) => return 1,
-        ElementsKind::PackedValues(values) if !values.iter().any(|value| value.is_empty()) => {
-            return values.len() as u32;
-        }
-        ElementsKind::PackedValues(values) => {
-            let present = values
-                .iter()
-                .enumerate()
-                .filter(|(_, value)| !value.is_empty());
-            listed.extend(present.map(|(index, _)| index as u32));
-        }
-        ElementsKind::Sparse(map) => {
-            let present = map.iter().filter(|(_, value)| !value.is_empty());
-            listed.extend(present.map(|(index, _)| *index));
-        }
-        ElementsKind::Empty => {}
+    if let ElementsKind::Sparse(map) = kind {
+        let present = map.iter().filter(|(_, value)| !value.is_empty());
+        listed.extend(present.map(|(index, _)| *index));
+        return 0;
     }
-    0
+    let Some(dense) = kind.as_dense() else {
+        return 0;
+    };
+    if let DenseView::Values(values) = dense
+        && values.iter().any(|value| value.is_empty())
+    {
+        let present = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| !value.is_empty());
+        listed.extend(present.map(|(index, _)| index as u32));
+        return 0;
+    }
+    dense.len() as u32
 }
 
 /// Writes every own key of an object that is neither a proxy nor a host object into `out`.

@@ -13,7 +13,7 @@ use crate::builtins::number::box_primitive;
 use crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN;
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty};
 use crate::builtins::{Host, R, arg, fresh_object, make_array, make_array_owned, with_roots};
-use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
+use crate::heap::{DenseView, ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
 use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
 use crate::string::StringArena;
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
@@ -241,15 +241,13 @@ fn entries_fast_overflow(
     len: usize,
 ) -> Option<Value> {
     let mut keys = [Value::UNDEFINED; 8];
-    match vm.heap.elements.get(key_elems) {
-        Some(ElementsKind::PackedValues(slice)) if slice.len() == len => {
-            keys[..len].copy_from_slice(slice);
-        }
-        Some(ElementsKind::InlineValue(key)) if len == 1 => {
-            keys[0] = *key;
-        }
-        _ => return None,
+    let Some(DenseView::Values(slice)) = vm.heap.elements.get_dense(key_elems) else {
+        return None;
+    };
+    if slice.len() != len {
+        return None;
     }
+    keys[..len].copy_from_slice(slice);
     let header = vm.heap.header(id);
     let mut vals = [Value::UNDEFINED; 8];
     for (slot, dst) in vals.iter_mut().take(len).enumerate() {

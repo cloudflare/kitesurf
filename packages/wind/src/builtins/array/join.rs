@@ -6,7 +6,7 @@
 //! the property protocol or temporary heap strings.
 
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
-use crate::heap::{ElementsKind, Heap, ObjectKind, SparseElements};
+use crate::heap::{DenseView, ElementsKind, Heap, ObjectKind, SparseElements};
 use crate::string::{StringArena, Text, TextBuilder};
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
@@ -209,22 +209,17 @@ pub(super) fn push_dense_run(
         return (start, 0);
     }
     let sep = Separator::new(sep);
-    match kind {
-        ElementsKind::PackedValues(items) => {
-            push_values_run(&heap.strings, items, start, end, sep, out)
-        }
-        ElementsKind::PackedI32(items) => push_i32_run(items, start, end, sep, out),
-        ElementsKind::PackedF64(items) => push_f64_run(&heap.strings, items, start, end, sep, out),
-        ElementsKind::InlineI32 { len: count, data } => {
-            let items = ElementsKind::inline_i32_slice(*count, data);
-            push_i32_run(items, start, end, sep, out)
-        }
-        ElementsKind::InlineValue(value) => {
-            let items = core::slice::from_ref(value);
-            push_values_run(&heap.strings, items, start, end, sep, out)
-        }
-        ElementsKind::Sparse(map) => push_sparse_run(&heap.strings, map, start, end, sep, out),
-        ElementsKind::Empty => (start, 0),
+    let Some(dense) = kind.as_dense() else {
+        let ElementsKind::Sparse(map) = kind else {
+            return (start, 0);
+        };
+        return push_sparse_run(&heap.strings, map, start, end, sep, out);
+    };
+    match dense {
+        DenseView::I32(items) => push_i32_run(items, start, end, sep, out),
+        DenseView::F64(items) => push_f64_run(&heap.strings, items, start, end, sep, out),
+        DenseView::Values(items) => push_values_run(&heap.strings, items, start, end, sep, out),
+        DenseView::Empty => (start, 0),
     }
 }
 

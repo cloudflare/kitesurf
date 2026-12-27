@@ -9,6 +9,7 @@ use core::cmp::Ordering;
 use super::*;
 use crate::builtins::convert::to_string_value;
 use crate::builtins::sort::{OrderStep, power_sort_values};
+use crate::heap::DenseView;
 use crate::value::StringId;
 
 pub(super) fn sort_generic(
@@ -62,41 +63,25 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
     let Some(elements) = header.elements else {
         return Ok((len == 0).then(|| (Vec::new(), 0)));
     };
-    let Some(kind) = vm.heap.elements.get(elements) else {
+    let Some(dense) = vm.heap.elements.get_dense(elements) else {
         return Ok(None);
     };
-    if u64::from(kind.len()) != len {
+    if dense.len() as u64 != len {
         return Ok(None);
     }
-    let (values, undefined_count, root) = match kind {
-        ElementsKind::Empty => (Vec::new(), 0, false),
-        ElementsKind::PackedI32(data) => {
+    let (values, undefined_count, root) = match dense {
+        DenseView::Empty => (Vec::new(), 0, false),
+        DenseView::I32(data) => {
             let mut values = Vec::with_capacity(data.len());
             values.extend(data.iter().map(|&value| Value::from_i32(value)));
             (values, 0, false)
         }
-        ElementsKind::PackedF64(data) => {
+        DenseView::F64(data) => {
             let mut values = Vec::with_capacity(data.len());
             values.extend(data.iter().map(|&value| Value::from_f64(value)));
             (values, 0, false)
         }
-        ElementsKind::InlineI32 { len, data } => {
-            let mut values = Vec::with_capacity(usize::from(*len));
-            values.extend(
-                ElementsKind::inline_i32_slice(*len, data)
-                    .iter()
-                    .map(|&value| Value::from_i32(value)),
-            );
-            (values, 0, false)
-        }
-        ElementsKind::InlineValue(value) => {
-            if value.is_undefined() {
-                (Vec::new(), 1, false)
-            } else {
-                (vec![*value], 0, true)
-            }
-        }
-        ElementsKind::PackedValues(data) => {
+        DenseView::Values(data) => {
             if data.iter().any(|value| value.is_empty()) {
                 return Ok(None);
             }
@@ -111,7 +96,6 @@ fn collect_dense(vm: &mut Vm, target: Value, len: u64) -> R<Option<(Vec<Value>, 
             }
             (values, undefined_count, true)
         }
-        ElementsKind::Sparse(_) => return Ok(None),
     };
     if vm.fuel != u64::MAX && len > 0 {
         vm.charge_work(len.saturating_mul(2 * ELEMENT_ACCESS_WORK))?;

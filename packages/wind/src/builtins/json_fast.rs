@@ -12,7 +12,7 @@ use super::stringify::{FastError, Serializer, has_own, is_exotic, write_json_key
 use super::{Ctx, is_callable};
 use crate::atom::Atom;
 use crate::builtins::check_json_depth;
-use crate::heap::{ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry, JsonPlainLayout, JsonShapePlan, NameLists};
 
@@ -120,27 +120,6 @@ impl Serializer<'_> {
         }
         self.write_object_with_header(o, h, c, d + 1, None)?;
         Ok(())
-    }
-    #[inline]
-    fn write_dense_leaf(
-        &mut self,
-        kind: Option<&ElementsKind>,
-        d: usize,
-    ) -> Result<bool, FastError> {
-        match kind {
-            None | Some(ElementsKind::Empty) => self.out.push_ascii(b"[]"),
-            Some(ElementsKind::InlineI32 { len, data }) => {
-                let items = ElementsKind::inline_i32_slice(*len, data);
-                self.write_i32_array(items, d);
-            }
-            Some(ElementsKind::PackedI32(items)) => self.write_i32_array(items, d),
-            Some(ElementsKind::PackedF64(items)) => self.write_f64_array(items, d),
-            Some(ElementsKind::PackedValues(_)) | Some(ElementsKind::InlineValue(_)) => {
-                return Ok(false);
-            }
-            Some(ElementsKind::Sparse(_)) => return Err(FastError::Fallback),
-        }
-        Ok(true)
     }
     #[cold]
     #[inline(never)]
@@ -276,13 +255,27 @@ impl Serializer<'_> {
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
             check_json_depth(d + 1).map_err(FastError::Error)?;
             let kind = h.elements.and_then(|eid| ctx.heap.elements.get(eid));
-            if self.write_dense_leaf(kind, d + 1)? {
+            let Some(dense) = kind.and_then(ElementsKind::as_dense) else {
+                if kind.is_some() {
+                    return Err(FastError::Fallback);
+                }
+                self.out.push_ascii(b"[]");
                 return Ok(None);
-            }
-            let items = match kind {
-                Some(ElementsKind::PackedValues(i)) => i,
-                Some(ElementsKind::InlineValue(v)) => core::slice::from_ref(v),
-                _ => return Ok(None),
+            };
+            let items = match dense {
+                DenseView::Empty => {
+                    self.out.push_ascii(b"[]");
+                    return Ok(None);
+                }
+                DenseView::I32(items) => {
+                    self.write_i32_array(items, d + 1);
+                    return Ok(None);
+                }
+                DenseView::F64(items) => {
+                    self.write_f64_array(items, d + 1);
+                    return Ok(None);
+                }
+                DenseView::Values(items) => items,
             };
             if cp && self.array_needs_pause(items, ctx, ls) {
                 return Ok(Some((idx, oid)));
