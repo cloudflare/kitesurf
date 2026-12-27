@@ -114,6 +114,9 @@ pub(super) fn exec_return_vec4_slow(
         let _ = exec_rare_arm(regs, masks, ctx, outs, op, sp, all_alive, all_active);
         let mut last_shadow = None;
         exec_sample_2d_shadow_dispatch(regs, ctx, &masks.active, all_active, op, &mut last_shadow);
+        // Same defensive second call site for the compare and vector-family dispatchers.
+        exec_cmp_fast(regs, op);
+        exec_vec_family_fast(regs, &masks.active, op, all_active);
     }
     let fragment = ctx.fragment;
     let src = op.ra();
@@ -870,6 +873,58 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
     }
 }
 
+/// `Lt`/`Le`/`Gt`/`Ge`/`Eq`/`Ne`/`Step`: one outlined handler for the 64-byte lane temporaries
+/// those arms kept in `run`'s frame. `exec_return_vec4_slow` holds a second call site so
+/// `wasm-opt -O3` cannot pull the compare windows back into the interpreter loop.
+#[inline(never)]
+fn exec_cmp_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    let v = match op.tag() {
+        Tag::Lt => regs.rd(op.rb()).lt(regs.rd(op.rc())),
+        Tag::Le => regs.rd(op.rb()).le(regs.rd(op.rc())),
+        Tag::Gt => regs.rd(op.rb()).gt(regs.rd(op.rc())),
+        Tag::Ge => regs.rd(op.rb()).ge(regs.rd(op.rc())),
+        Tag::Eq => regs.rd(op.rb()).eq(regs.rd(op.rc())),
+        Tag::Ne => regs.rd(op.rb()).ne(regs.rd(op.rc())),
+        Tag::Step => regs
+            .rd(op.rc())
+            .ge(regs.rd(op.rb()))
+            .and(Lane16::splat_f32(1.0)),
+        _ => return,
+    };
+    regs.wr(op.ra(), v);
+}
+
+/// Vector ops whose own handler has a single call site, so `wasm-opt -O3` inlines it into `run`
+/// and charges their lane temporaries and spills to `run`'s frame. Routing every one of them
+/// through this dispatcher, which `run` calls from several arms and `exec_return_vec4_slow`
+/// calls once defensively, keeps those bodies out of the interpreter loop.
+#[inline(never)]
+fn exec_vec_family_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    op: FastOp,
+    all_active: bool,
+) {
+    match op.tag() {
+        Tag::VecMaskedFmaddS => exec_vec_masked_fmadd_s_fast(regs, active, op, all_active),
+        Tag::VecFmadd => exec_vec_fmadd_fast(regs, active, op, all_active),
+        Tag::VecFmsubS => exec_vec_fmsub_s_cold(regs, active, op, all_active),
+        Tag::VecSelect => exec_vec_select_cold(regs, active, op, all_active),
+        Tag::VecClampS => exec_vec_clamp_s_cold(regs, active, op, all_active),
+        Tag::SubMulAdd => exec_sub_mul_add_cold(regs, op),
+        Tag::MulAddMulAdd => exec_mul_add_mul_add_fast(regs, op),
+        Tag::MulFract => exec_mul_fract_fast(regs, op),
+        Tag::Cross3 | Tag::Reflect3 | Tag::Smoothstep => exec_vec3_fast(regs, op),
+        Tag::Norm3 => exec_norm3_fast(regs, op),
+        Tag::VecBinNorm3 => exec_vec_bin_norm3(regs, op),
+        Tag::Dot3Max => exec_dot3_max(regs, op),
+        Tag::VecBinSMulSub => exec_vec_bin_s_mul_sub_fast(regs, op),
+        Tag::VecBinSMulMul => exec_vec_bin_s_mul_mul_fast(regs, op),
+        _ => {}
+    }
+}
+
 /// Executes a compiled fast program over the fixed register array.
 #[inline(never)]
 #[allow(clippy::too_many_lines)]
@@ -991,7 +1046,7 @@ pub(in crate::shader::vm) fn run(
             }
 
             Tag::MulAddMulAdd => {
-                exec_mul_add_mul_add_fast(&mut *regs.0, op);
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::ExitIfCmp => {
                 let leaving =
@@ -1113,17 +1168,8 @@ pub(in crate::shader::vm) fn run(
             Tag::ReduceDot3 => {
                 exec_reduce_dot3_fast(&mut *regs.0, &masks.active, all_active, op);
             }
-            Tag::VecFmsubS => {
-                exec_vec_fmsub_s_cold(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::VecSelect => {
-                exec_vec_select_cold(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::VecClampS => {
-                exec_vec_clamp_s_cold(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::SubMulAdd => {
-                exec_sub_mul_add_cold(&mut *regs.0, op);
+            Tag::VecFmsubS | Tag::VecSelect | Tag::VecClampS | Tag::SubMulAdd => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::LoadUniformIndexed => {
                 exec_load_uniform_indexed(
@@ -1277,16 +1323,10 @@ pub(in crate::shader::vm) fn run(
                 exec_dot3_fast(&mut *regs.0, op);
             }
             Tag::Cross3 | Tag::Reflect3 | Tag::Smoothstep => {
-                exec_vec3_fast(&mut *regs.0, op);
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
-            Tag::Norm3 => {
-                exec_norm3_fast(&mut *regs.0, op);
-            }
-            Tag::VecBinNorm3 => {
-                exec_vec_bin_norm3(&mut *regs.0, op);
-            }
-            Tag::Dot3Max => {
-                exec_dot3_max(&mut *regs.0, op);
+            Tag::Norm3 | Tag::VecBinNorm3 | Tag::Dot3Max => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecMov => {
                 let dst = op.a();
@@ -1319,14 +1359,8 @@ pub(in crate::shader::vm) fn run(
             Tag::VecBinSMulAddS => {
                 exec_vec_bin_s_mul_add_fast(&mut *regs.0, op);
             }
-            Tag::VecBinSMulSub => {
-                exec_vec_bin_s_mul_sub_fast(&mut *regs.0, op);
-            }
-            Tag::VecBinSMulMul => {
-                exec_vec_bin_s_mul_mul_fast(&mut *regs.0, op);
-            }
-            Tag::VecFmadd => {
-                exec_vec_fmadd_fast(&mut *regs.0, &masks.active, op, all_active);
+            Tag::VecBinSMulSub | Tag::VecBinSMulMul | Tag::VecFmadd => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecFmaddS => {
                 exec_vec_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
@@ -1350,38 +1384,10 @@ pub(in crate::shader::vm) fn run(
                 exec_vec_un_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
             }
             Tag::VecMaskedFmaddS => {
-                exec_vec_masked_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
-            Tag::Lt => {
-                let v = regs.rd(op.rb()).lt(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-            }
-            Tag::Le => {
-                let v = regs.rd(op.rb()).le(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-            }
-            Tag::Gt => {
-                let v = regs.rd(op.rb()).gt(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-            }
-            Tag::Ge => {
-                let v = regs.rd(op.rb()).ge(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-            }
-            Tag::Eq => {
-                let v = regs.rd(op.rb()).eq(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-            }
-            Tag::Ne => {
-                let v = regs.rd(op.rb()).ne(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-            }
-            Tag::Step => {
-                let v = regs
-                    .rd(op.rc())
-                    .ge(regs.rd(op.rb()))
-                    .and(Lane16::splat_f32(1.0));
-                regs.wr(op.ra(), v);
+            Tag::Lt | Tag::Le | Tag::Gt | Tag::Ge | Tag::Eq | Tag::Ne | Tag::Step => {
+                exec_cmp_fast(&mut *regs.0, op);
             }
             Tag::And => {
                 let v = regs.rd(op.rb()).and(regs.rd(op.rc()));
@@ -1672,7 +1678,7 @@ pub(in crate::shader::vm) fn run(
                 exit!(op);
             }
             Tag::MulFract => {
-                exec_mul_fract_fast(&mut *regs.0, op);
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::SubMulAddFast => {
                 let b = regs.rd(op.rb());
