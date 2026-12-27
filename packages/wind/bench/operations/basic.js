@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// One language feature or built-in per operation. The time of the loop is part of each,
-// so compare an operation with itself in another build, not with its neighbours.
+// One language feature or built-in per operation. The time of the loop is part of each.
+/* oxlint-disable no-unused-vars -- What an operation leaves unused is part of its work. */
 var cases = {
   loop(n) {
     let s = 0;

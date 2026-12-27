@@ -8,6 +8,8 @@
 const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
 const geomean = (values) => Math.exp(mean(values.map(Math.log)));
 
+/** @param {number[]} values
+ * @returns {number} */
 export function median(values) {
   const sorted = values.toSorted((a, b) => a - b);
   const middle = sorted.length >> 1;
@@ -30,6 +32,8 @@ function octaneTimes({ samples, reports }) {
   return [{ name, ns: geomean(times), reference: reference[0] }];
 }
 
+/** Octane's rows carry its score beside the nanoseconds that every row has.
+ * @returns {{rows: {name: string, ns: number, score?: number}[], memory: object}} */
 export function rows({ kind, name, samples, reports, ...memory }) {
   if (kind === "octane") {
     const times = octaneTimes({ samples, reports });
@@ -50,16 +54,16 @@ export function rows({ kind, name, samples, reports, ...memory }) {
   return { rows: [...samples].map(best), memory };
 }
 
-// A build compared with itself had 69 of 629 rows with 5% and 6 of 8 pairs, only by chance.
-// So a change counts from 5% on, and only if three quarters of at least 24 pairs agree.
+/** A build compared with itself had 69 of 629 rows with 5% and 6 of 8 pairs, only by chance.
+ * @returns {"" | "faster" | "SLOWER"} */
 export function verdict({ change, wins, pairs }) {
   if (pairs < 24 || Math.abs(change) < 0.05) return "";
   if (change > 0) return wins >= 0.75 * pairs ? "faster" : "";
   return wins <= 0.25 * pairs ? "SLOWER" : "";
 }
 
-// Only times of the same run are divided, because machines differ more than engines do.
-// The medians of each side are shown for orientation and decide nothing.
+/** Only times of the same run are divided, because machines differ more than engines do.
+ * @returns {object[]} */
 export function compare(results) {
   const byRow = new Map();
   for (const { kind, baseline, candidate } of results) {
@@ -86,6 +90,8 @@ export function compare(results) {
   });
 }
 
+/** @returns {{after: number, before?: number, change?: number}} geometric means;
+ * without a baseline there is only `after` */
 export function total(comparison) {
   const compared = comparison.filter((row) => row.pairs);
   const after = geomean(comparison.map((row) => row.after));
