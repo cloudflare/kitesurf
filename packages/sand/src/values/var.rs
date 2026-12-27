@@ -92,11 +92,21 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
 /// pass through unchanged, so the tokenizer and Expander are skipped entirely.
 fn contains_var_call(s: &str) -> bool {
     let bytes = s.as_bytes();
-    let mut i = 0;
-    while let Some(&[a, b, c, d]) = bytes.get(i..i + 4) {
-        let kind = (a | 0x20, b | 0x20, c | 0x20);
-        if matches!(kind, (b'v', b'a', b'r') | (b'e', b'n', b'v')) && d == b'(' {
-            return true;
+    let len = bytes.len();
+    if len < 4 {
+        return false;
+    }
+    let mut i = 3;
+    while i < len {
+        if bytes[i] == b'(' {
+            let kind = (
+                bytes[i - 3] | 0x20,
+                bytes[i - 2] | 0x20,
+                bytes[i - 1] | 0x20,
+            );
+            if matches!(kind, (b'v', b'a', b'r') | (b'e', b'n', b'v')) {
+                return true;
+            }
         }
         i += 1;
     }
@@ -107,10 +117,12 @@ fn contains_var_call(s: &str) -> bool {
 /// unbalanced parentheses so trailing content is never mistaken for a close.
 fn split_simple_var(inner: &str) -> Option<(&str, Option<&str>)> {
     let bytes = inner.as_bytes();
+    let len = bytes.len();
     let mut depth = 0i32;
     let mut comma = None;
     let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
+    while i < len {
+        let b = bytes[i];
         if b == b'"' || b == b'\'' {
             i = skip_quoted(bytes, i);
             continue;
@@ -487,9 +499,11 @@ fn validate_env_name(name: &str) -> Result<(), VarError> {
 
 fn split_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
     let bytes = inner.as_bytes();
+    let len = bytes.len();
     let mut depth = 0i32;
     let mut i = 0;
-    while let Some(&c) = bytes.get(i) {
+    while i < len {
+        let c = bytes[i];
         if c == b'"' || c == b'\'' {
             i = skip_quoted(bytes, i);
             continue;
@@ -533,9 +547,11 @@ fn validate_name(name: &str) -> Result<(), VarError> {
 }
 
 fn find_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
     let mut depth = 1u32;
     let mut i = start;
-    while let Some(&c) = bytes.get(i) {
+    while i < len {
+        let c = bytes[i];
         if c == b'"' || c == b'\'' {
             i = skip_quoted(bytes, i);
             continue;
@@ -562,8 +578,10 @@ fn skip_quoted(bytes: &[u8], start: usize) -> usize {
     let Some(&quote) = bytes.get(start) else {
         return bytes.len();
     };
+    let len = bytes.len();
     let mut i = start + 1;
-    while let Some(&c) = bytes.get(i) {
+    while i < len {
+        let c = bytes[i];
         if c == b'\\' {
             i += 2;
             continue;
@@ -577,8 +595,10 @@ fn skip_quoted(bytes: &[u8], start: usize) -> usize {
 }
 
 fn skip_comment(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
     let mut i = start + 2;
-    while let Some(&c) = bytes.get(i) {
+    while i < len {
+        let c = bytes[i];
         if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
             return i + 2;
         }

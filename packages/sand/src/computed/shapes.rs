@@ -22,8 +22,18 @@ pub(crate) enum Sep {
     Comma,
     Whitespace,
 }
+/// True when `byte` is the separator selected by `COMMA`.
+#[inline(always)]
+fn is_sep<const COMMA: bool>(byte: u8) -> bool {
+    if COMMA {
+        byte == b','
+    } else {
+        byte.is_ascii_whitespace()
+    }
+}
+
+#[cfg(test)]
 impl Sep {
-    #[inline(always)]
     fn hit(self, byte: u8) -> bool {
         match self {
             Sep::Comma => byte == b',',
@@ -77,22 +87,23 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Advances `i` over 8-byte chunks with no `sep` byte and no paren.
+/// Advances `i` over 8-byte chunks with no `COMMA` separator and no paren.
 #[inline]
-fn skip_flat(bytes: &[u8], i: usize, sep: Sep) -> usize {
-    match sep {
-        Sep::Comma => skip_plain(bytes, i, *b",()"),
-        Sep::Whitespace => skip_ws(bytes, i),
+fn skip_flat<const COMMA: bool>(bytes: &[u8], i: usize) -> usize {
+    if COMMA {
+        skip_plain(bytes, i, *b",()")
+    } else {
+        skip_ws(bytes, i)
     }
 }
 
-/// Picks the SWAR stop set for `depth`; `sep` is only read when `depth == 0`.
+/// Picks the SWAR stop set for `depth`; `COMMA` is only read when `depth == 0`.
 #[inline]
-fn skip_nested(bytes: &[u8], i: usize, depth: usize, sep: Sep) -> usize {
+fn skip_nested<const COMMA: bool>(bytes: &[u8], i: usize, depth: usize) -> usize {
     if depth > 0 {
         return skip_plain(bytes, i, *b"()");
     }
-    skip_flat(bytes, i, sep)
+    skip_flat::<COMMA>(bytes, i)
 }
 
 /// Emits `start..end` when a token was opened, else an empty token if kept.
@@ -111,12 +122,11 @@ fn emit<'a>(
     }
 }
 
-/// Splits on `sep` assuming no parens; true means a paren was seen.
+/// Splits on the separator picked by `COMMA`; true means a paren was seen.
 /// Without parens `depth` stays 0, so `max_nesting_depth` never rejects.
 #[inline]
-fn split_flat<'a>(
+fn split_flat<'a, const COMMA: bool>(
     input: &'a str,
-    sep: Sep,
     keep_empty: bool,
     out: &mut SmallVec<[&'a str; 4]>,
 ) -> bool {
@@ -124,23 +134,31 @@ fn split_flat<'a>(
     let len = bytes.len();
     let (mut i, mut start) = (0usize, None);
     while i < len {
-        let Some(&byte) = bytes.get(i) else {
-            break;
-        };
+        let byte = bytes[i];
         if byte == b'(' || byte == b')' {
             return true;
         }
-        if sep.hit(byte) {
+        if is_sep::<COMMA>(byte) {
             emit(input, start.take(), i, keep_empty, out);
             i += 1;
             continue;
         }
         let run_start = i;
         if len - i >= 8 {
-            i = skip_flat(bytes, i, sep);
+            i = skip_flat::<COMMA>(bytes, i);
         }
         if i == run_start {
             i += 1;
+            while i < len {
+                let byte = bytes[i];
+                if byte == b'(' || byte == b')' {
+                    return true;
+                }
+                if is_sep::<COMMA>(byte) {
+                    break;
+                }
+                i += 1;
+            }
         }
         start.get_or_insert(run_start);
     }
@@ -151,9 +169,8 @@ fn split_flat<'a>(
 /// Depth-aware split; only reached when the input holds a paren.
 #[cold]
 #[inline(never)]
-fn split_nested<'a>(
+fn split_nested<'a, const COMMA: bool>(
     input: &'a str,
-    sep: Sep,
     max_depth: usize,
     keep_empty: bool,
     out: &mut SmallVec<[&'a str; 4]>,
@@ -162,9 +179,7 @@ fn split_nested<'a>(
     let len = bytes.len();
     let (mut i, mut depth, mut start) = (0usize, 0usize, None);
     while i < len {
-        let Some(&byte) = bytes.get(i) else {
-            break;
-        };
+        let byte = bytes[i];
         if byte == b'(' {
             depth += 1;
             if depth > max_depth {
@@ -176,13 +191,13 @@ fn split_nested<'a>(
             depth = depth.checked_sub(1)?;
             start.get_or_insert(i);
             i += 1;
-        } else if depth == 0 && sep.hit(byte) {
+        } else if depth == 0 && is_sep::<COMMA>(byte) {
             emit(input, start.take(), i, keep_empty, out);
             i += 1;
         } else {
             let run_start = i;
             if len - i >= 8 {
-                i = skip_nested(bytes, i, depth, sep);
+                i = skip_nested::<COMMA>(bytes, i, depth);
             }
             if i == run_start {
                 i += 1;
@@ -204,10 +219,19 @@ pub(crate) fn split_tokens<'a>(
     keep_empty: bool,
 ) -> Option<SmallVec<[&'a str; 4]>> {
     let mut out = SmallVec::new();
-    if split_flat(input, sep, keep_empty, &mut out) {
+    let paren = if matches!(sep, Sep::Comma) {
+        split_flat::<true>(input, keep_empty, &mut out)
+    } else {
+        split_flat::<false>(input, keep_empty, &mut out)
+    };
+    if paren {
         out.clear();
         let max_depth = usize::from(limits.max_nesting_depth);
-        split_nested(input, sep, max_depth, keep_empty, &mut out)?;
+        if matches!(sep, Sep::Comma) {
+            split_nested::<true>(input, max_depth, keep_empty, &mut out)?;
+        } else {
+            split_nested::<false>(input, max_depth, keep_empty, &mut out)?;
+        }
     }
     (out.len() <= limits.max_tokens).then_some(out)
 }
