@@ -685,12 +685,7 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    fn with_view_slow_dyn(
-        &mut self,
-        id: StringId,
-        wide: bool,
-        read: &mut dyn FnMut(TextView<'_>),
-    ) {
+    fn with_view_slow_dyn(&mut self, id: StringId, wide: bool, read: &mut dyn FnMut(TextView<'_>)) {
         let widened = self.view.id == id;
         let bytes = match self.stored(id) {
             Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),

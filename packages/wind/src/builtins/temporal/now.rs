@@ -159,6 +159,8 @@ fn now_plain_time_iso(
     new_time(vm, &time)
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn install_now(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     let now = fresh_object(

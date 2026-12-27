@@ -110,6 +110,7 @@ pub(super) fn ordinary(vm: &mut Vm, class: SlabClass, proto: Option<ObjectId>) -
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_ctor(vm: &mut Vm, proto: ObjectId) -> Option<ObjectId> {
     let ctor = native_function(vm, "Promise", state::promise_ctor, 1)?;
     let mut header = vm.heap.header(ctor);
@@ -131,6 +132,7 @@ fn install_ctor(vm: &mut Vm, proto: ObjectId) -> Option<ObjectId> {
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_statics(vm: &mut Vm, ctor: ObjectId, promise: &mut PromiseIntrinsics) {
     promise.resolve = method(vm, ctor, "resolve", statics::promise_resolve, 1);
     let methods: [(&str, NativeFnPtr, u32); 7] = [
@@ -162,6 +164,7 @@ fn install_statics(vm: &mut Vm, ctor: ObjectId, promise: &mut PromiseIntrinsics)
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_prototype(vm: &mut Vm, proto: ObjectId, promise: &mut PromiseIntrinsics) {
     promise.then = method(vm, proto, "then", reactions::promise_then, 2);
     method(vm, proto, "catch", reactions::promise_catch, 1);
@@ -187,6 +190,7 @@ fn prelude_capability(vm: &mut Vm, host: Host<'_>, _this: Value, _args: &[Value]
 /// The async iteration that is still JavaScript works on these. They use the original
 /// constructor, so a page that replaces `Promise` cannot get between the steps.
 #[optimize(size)]
+#[inline(never)]
 fn install_prelude_helpers(vm: &mut Vm) {
     let helpers: [(&str, NativeFnPtr); 3] = [
         ("__ks_promise_resolve", prelude_resolve),
@@ -202,6 +206,7 @@ fn install_prelude_helpers(vm: &mut Vm) {
 
 /// Installs `Promise`, its statics and prototype, and `queueMicrotask`.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_promise_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     global_fn(vm, "queueMicrotask", jobs::queue_microtask);

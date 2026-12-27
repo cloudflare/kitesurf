@@ -110,6 +110,8 @@ pub(super) fn collect_iterable_values(
     })
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
     vm.intrinsics.typed_array_ctors[usize::from(kind.code())]
         .map(Value::from_object)
@@ -117,6 +119,8 @@ fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
         .ok_or_else(|| te("missing TypedArray constructor"))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn species_create(
     vm: &mut Vm,
     host: HostRef<'_>,

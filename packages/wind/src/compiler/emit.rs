@@ -22,6 +22,7 @@ use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
+use crate::small_map::SmallMap;
 
 pub use crate::compiler::verify::verify_chunk;
 use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
@@ -354,7 +355,7 @@ pub(crate) struct Compiler<'a> {
     pub(crate) private_epoch: u32,
     pub(crate) snapshot_cache: Vec<FuncSnapshotCache>,
     /// Facts about each function, computed at most once per source.
-    pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
+    pub(crate) facts: SmallMap<FnId, Rc<Facts>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -404,7 +405,7 @@ impl<'a> Compiler<'a> {
             pending_lazy_plan: None,
             private_epoch: 0,
             snapshot_cache: Vec::new(),
-            facts: FxHashMap::default(),
+            facts: SmallMap::default(),
         }
     }
 

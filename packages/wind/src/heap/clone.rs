@@ -77,6 +77,7 @@ impl Heap {
 }
 
 impl Clone for Heap {
+    #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn clone(&self) -> Self {

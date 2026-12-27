@@ -7,6 +7,7 @@
 use super::Vm;
 
 impl Clone for Vm {
+    #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn clone(&self) -> Self {

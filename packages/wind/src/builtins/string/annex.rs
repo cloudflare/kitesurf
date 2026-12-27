@@ -77,6 +77,7 @@ uri_global!(g_escape, uri::escape_id);
 uri_global!(g_unescape, uri::unescape_id);
 
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>, proto: Value) {
     meta::install_methods(vm, host, proto, HTML_METHODS);
     let _ = global_fn(vm, "escape", g_escape);

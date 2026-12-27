@@ -311,6 +311,8 @@ fn relative_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) 
         Ok(out.finish())
     })
 }
+#[inline(never)]
+#[optimize(size)]
 pub(in super::super) fn install_relative_time_format(vm: &mut Vm, intl: Value) {
     install_intl_class(
         vm,

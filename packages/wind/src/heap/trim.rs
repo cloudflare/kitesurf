@@ -65,6 +65,8 @@ pub(super) use for_arenas;
 impl Heap {
     /// Only for the end of a full collection, when nobody holds an address. Without `at_once`, room
     /// that was in use since the last one stays, because growing again leaves holes in the memory.
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn trim(&mut self, at_once: bool) {
         self.strings.dynamic.trim_preserving_young(at_once);

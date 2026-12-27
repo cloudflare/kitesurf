@@ -549,6 +549,8 @@ fn format_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 fn format_range_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     range_parts(vm, host, this, args, "formatRangeToParts")?.to_array(vm, "source")
 }
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "NumberFormat", number_format_ctor, 0, |vm, pv| {
         add_method(vm, pv, "resolvedOptions", resolved_options, 0);

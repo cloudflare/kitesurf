@@ -10,10 +10,11 @@ use crate::host::HostHooks;
 use crate::string::{MAX_STRING_UNITS, StringArena, Text, TextBuilder, copy_slice_no_bulk};
 use crate::value::{StringId, Value};
 use crate::vm::frame::FRAME_IS_ROUND;
-use crate::vm::{NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuard};
+use crate::vm::{NATIVE_WORK_PER_STEP, TIER_UP_BACK_EDGES, Vm};
 
 use super::super::start::rewind_known;
-use super::{Direct, LoopGuard, pop_frame_for_unwind};
+use super::Direct;
+use super::driver::{self, ActiveKind};
 
 const REPLACE_ASCII_MAX: usize = 512 * 1024;
 const REPLACE_RETAIN_MAX: usize = 64 * 1024;
@@ -527,16 +528,13 @@ struct ActiveReplaceGuard<'a> {
     vm: &'a mut Vm,
     saved: Option<Box<ActiveReplace>>,
     callers: usize,
-    active: (usize, usize, usize, u32),
+    active: driver::ActiveFrame,
 }
 
 impl Drop for ActiveReplaceGuard<'_> {
     fn drop(&mut self) {
-        while self.vm.frames.len() > self.callers {
-            pop_frame_for_unwind(self.vm);
-        }
-        let (body, code, upvals, upvals_len) = self.active;
-        crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
+        driver::pop_frames(self.vm, self.callers);
+        driver::restore_active_frame(self.active);
         if let Some(saved) = self.saved.take() {
             self.vm.active_replace = Some(saved);
         } else if let Some(slot) = self.vm.active_replace.as_deref_mut() {
@@ -558,28 +556,6 @@ impl Drop for ActiveReplaceGuard<'_> {
     }
 }
 
-fn sync_replace_frame(vm: &mut Vm) {
-    let reg_base = vm.top_reg_base();
-    let frame_depth = vm.frames.len();
-    if let Some(rep) = vm.active_replace.as_deref_mut() {
-        rep.reg_base = reg_base;
-        rep.frame_depth = frame_depth;
-    }
-}
-
-/// Refreshes the static active-frame cells from the current top frame.
-/// Keeps nested loops and accessor calls reading the frame they are running.
-#[inline(always)]
-fn sync_active_frame(vm: &mut Vm) {
-    let Some(frame) = vm.frames.last().copied() else {
-        return;
-    };
-    if frame.body() == 0 {
-        return;
-    }
-    let _ = crate::vm::dispatch_cold::Resume::at_regs(vm.regs.as_mut_ptr(), &frame);
-}
-
 /// Pushes the replace callback frame, syncs active cells, and seeds its match slice.
 /// Nothing allocates or reaches a safe point between slicing and the register write.
 #[inline(never)]
@@ -599,8 +575,8 @@ fn push_replace_frame(
         ],
         FRAME_IS_ROUND,
     )?;
-    sync_replace_frame(vm);
-    sync_active_frame(vm);
+    driver::sync_frame(vm, ActiveKind::Replace);
+    driver::sync_active_frame(vm);
     let base = vm.top_reg_base();
     let slice = vm.heap.strings.slice_match_cached(input, start, end);
     if let Some(slot) = vm.regs.get_mut(base + 1) {
@@ -701,10 +677,8 @@ fn consume_replace_slow(
     {
         None
     } else {
-        while vm.frames.len() > callers {
-            pop_frame_for_unwind(vm);
-        }
-        sync_active_frame(vm);
+        driver::pop_frames(vm, callers);
+        driver::sync_active_frame(vm);
         let base = vm.enter_roots();
         vm.root_temp(value);
         let result = crate::builtins::to_str(vm, host, value);
@@ -730,12 +704,7 @@ fn run_replace_driver(
     callers: usize,
 ) -> Result<Value, JsError> {
     let ranges = core::mem::take(ranges);
-    let active = (
-        crate::vm::slot::active_body(),
-        crate::vm::slot::active_code(),
-        crate::vm::slot::active_upvals(),
-        crate::vm::slot::active_upvals_len(),
-    );
+    let active = driver::capture_active_frame();
     let reuse = vm
         .active_replace
         .as_deref()
@@ -829,63 +798,52 @@ fn run_replace_driver(
     };
     push_replace_frame(guard.vm, direct, input, first_start, first_end)?;
     let roots = guard.vm.heap.roots.len();
-    loop {
-        let step = guard.vm.run_bytecode(host);
-        guard.vm.heap.roots.truncate(roots);
-        let RunStep::Return(value) = step else {
-            continue;
-        };
-        if guard.vm.pending_error.is_some() || guard.vm.pending_throw.is_some() {
-            return Err(guard.vm.take_failure(host));
-        }
-        if guard.vm.pending_thrown_error.is_some() {
-            guard.vm.clear_pending_thrown();
-        }
-        if guard
-            .vm
-            .active_replace
-            .as_deref()
-            .is_none_or(|rep| rep.index >= rep.ranges.len())
-        {
-            break;
-        }
-        consume_replace_slow(guard.vm, host, input, value, callers)?;
-        if guard
-            .vm
-            .active_replace
-            .as_deref()
-            .is_none_or(|rep| rep.index >= rep.ranges.len())
-        {
-            break;
-        }
-        guard.vm.safe_point(host);
-        guard.vm.tier_up.rounds = guard.vm.tier_up.rounds.wrapping_add(1);
-        if guard.vm.fuel != u64::MAX {
-            guard.vm.charge_work(NATIVE_WORK_PER_STEP)?;
-        }
-        let (next_start, next_end) = {
-            let rep = guard.vm.active_replace.as_deref().expect("active replace");
-            let range = &rep.ranges[rep.index];
-            (range.start, range.end)
-        };
-        if guard.vm.frames.len() > callers {
-            rewind_known(guard.vm, 3, usize::from(direct.params));
-            sync_active_frame(guard.vm);
-            let base = guard.vm.top_reg_base();
-            let next_slice = guard
-                .vm
-                .heap
-                .strings
-                .slice_match_cached(input, next_start, next_end);
-            if let Some([m, at, inp]) = guard.vm.regs.get_mut(base + 1..base + 4) {
-                *m = Value::from_string(next_slice);
-                *at = Value::from_i32(next_start as i32);
-                *inp = Value::from_string(input);
+    let mut on_return =
+        |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value| -> Result<bool, JsError> {
+            let done = vm
+                .active_replace
+                .as_deref()
+                .is_none_or(|rep| rep.index >= rep.ranges.len());
+            if done {
+                return Ok(true);
             }
-        } else {
-            push_replace_frame(guard.vm, direct, input, next_start, next_end)?;
-        }
-    }
+            consume_replace_slow(vm, host, input, value, callers)?;
+            let done = vm
+                .active_replace
+                .as_deref()
+                .is_none_or(|rep| rep.index >= rep.ranges.len());
+            if done {
+                return Ok(true);
+            }
+            vm.safe_point(host);
+            vm.tier_up.rounds = vm.tier_up.rounds.wrapping_add(1);
+            if vm.fuel != u64::MAX {
+                vm.charge_work(NATIVE_WORK_PER_STEP)?;
+            }
+            let (next_start, next_end) = {
+                let rep = vm.active_replace.as_deref().expect("active replace");
+                let range = &rep.ranges[rep.index];
+                (range.start, range.end)
+            };
+            if vm.frames.len() > callers {
+                rewind_known(vm, 3, usize::from(direct.params));
+                driver::sync_active_frame(vm);
+                let base = vm.top_reg_base();
+                let next_slice = vm
+                    .heap
+                    .strings
+                    .slice_match_cached(input, next_start, next_end);
+                if let Some([m, at, inp]) = vm.regs.get_mut(base + 1..base + 4) {
+                    *m = Value::from_string(next_slice);
+                    *at = Value::from_i32(next_start as i32);
+                    *inp = Value::from_string(input);
+                }
+            } else {
+                push_replace_frame(vm, direct, input, next_start, next_end)?;
+            }
+            Ok(false)
+        };
+    driver::run_loop(guard.vm, host, roots, &mut on_return)?;
     let (mut out, mut ascii_buf, ascii_len, in_ascii, copied) = {
         let rep = guard
             .vm
@@ -956,31 +914,10 @@ pub(crate) fn replace_in_loop(
     input: StringId,
     ranges: &mut Vec<Range<u32>>,
 ) -> Result<Option<Value>, JsError> {
-    super::super::super::slot::with_slot(vm, |vm| {
-        vm.clear_pending_thrown();
-        let Some(direct) =
-            Direct::new(vm, function, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
-        else {
-            return Ok(None);
-        };
-        if !vm.enter_stack_guard(1) {
-            return Ok(None);
-        }
-        let base_roots = vm.enter_roots();
-        vm.root_temp(function);
-        vm.root_temp(direct.this);
-        vm.root_temp(Value::from_string(input));
-        let callers = vm.frames.len();
-        let mut loop_guard = LoopGuard {
-            run: VmRunGuard::new(vm, callers),
-            entered: true,
-            root_base: Some(base_roots),
-        };
-        let result = run_replace_driver(loop_guard.run.vm, host, &direct, input, ranges, callers);
-        loop_guard.run.armed = false;
-        drop(loop_guard);
-        result.map(Some)
-    })
+    let mut run = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, direct: &Direct, callers: usize| {
+        run_replace_driver(vm, host, direct, input, ranges, callers)
+    };
+    driver::with_direct_loop(vm, host, function, &[Value::from_string(input)], &mut run)
 }
 
 #[cfg(test)]

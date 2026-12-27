@@ -170,6 +170,8 @@ fn add_accessor(vm: &mut Vm, ctor: Oid, name: &str, getter: NFn, setter: Option<
     }
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install_legacy(vm: &mut Vm, ctor: Oid) -> R<()> {
     vm.heap.flush_regexp_legacy();
     let mut slots = vec![V0; SLOT_COUNT];

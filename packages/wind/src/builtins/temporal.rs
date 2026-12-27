@@ -298,6 +298,8 @@ pub(crate) fn make_temporal(vm: &mut Vm, name: &str, tag: u32, state: &str) -> R
 }
 
 /// Installs the full `Temporal` namespace.
+#[inline(never)]
+#[optimize(size)]
 pub fn install_temporal_builtins(vm: &mut Vm) {
     let base = vm.enter_roots();
     let object_proto = vm.intrinsics.object_proto;

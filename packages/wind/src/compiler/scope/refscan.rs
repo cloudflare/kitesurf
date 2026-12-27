@@ -12,6 +12,8 @@ pub(crate) use patterns::reads_class_name_early;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
+use crate::small_map::SmallMap;
+
 use super::analysis::{BodyScanner, SMALL_TRACKER, Visit, visit_expr};
 use super::{BindingKind, LexDecl};
 use crate::atom::Atom;
@@ -192,7 +194,7 @@ pub(crate) fn analyze_lexicals(
         StmtKind::FunctionDecl { func } => arena.functions[func.0 as usize].name,
         _ => None,
     };
-    let functions: FxHashMap<Atom, StmtId> = stmts
+    let functions: SmallMap<Atom, StmtId> = stmts
         .iter()
         .filter(|&&stmt| !stmt.is_none())
         .filter_map(|&stmt| function_name(stmt).map(|name| (name, stmt)))

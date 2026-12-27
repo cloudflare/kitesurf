@@ -577,6 +577,7 @@ const ATOMICS_METHODS: [MethodSpec; 14] = [
 /// Installs the global `Atomics` object and its static methods.
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_atomics_builtins(vm: &mut Vm) {
     let atomics_atom = vm.atoms.intern("Atomics");
     let existing = vm.global_binding(atomics_atom).map(|binding| binding.value);

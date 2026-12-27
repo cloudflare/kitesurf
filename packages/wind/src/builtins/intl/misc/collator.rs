@@ -174,6 +174,8 @@ fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) 
         Ok(out.finish())
     })
 }
+#[inline(never)]
+#[optimize(size)]
 pub(in super::super) fn install_collator(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "Collator", collator_ctor, 0, |vm, pv| {
         add_method(vm, pv, "resolvedOptions", collator_resolved, 0);

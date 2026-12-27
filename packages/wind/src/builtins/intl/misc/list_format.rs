@@ -195,6 +195,8 @@ fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R
         Ok(out.finish())
     })
 }
+#[inline(never)]
+#[optimize(size)]
 pub(in super::super) fn install_list_format(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "ListFormat", list_format_ctor, 0, |vm, pv| {
         add_method(vm, pv, "format", list_format_call, 1);

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::small_map::{SmallMap, SmallSet};
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
@@ -287,7 +287,7 @@ pub struct LazyStore {
     pub(super) snapshots: Vec<Option<LazySnapshotSlot>>,
     pub(super) snapshot_free: Vec<u16>,
     pub(super) last_snapshot: u16,
-    pub(super) overflow: FxHashMap<u32, LazyOverflow>,
+    pub(super) overflow: SmallMap<u32, LazyOverflow>,
 }
 /// Retained bytes for lazy entries and shared snapshots.
 #[derive(Clone, Copy, Debug, Default)]
@@ -657,7 +657,7 @@ impl LazyStore {
             self.privates.clear();
             self.snapshots.clear();
             self.snapshot_free.clear();
-            self.overflow = FxHashMap::default();
+            self.overflow = SmallMap::default();
             self.last_snapshot = 0;
             self.live_plan_items = 0;
             self.privates_bytes = 0;
@@ -688,7 +688,7 @@ impl LazyStore {
                 .is_some_and(|entry| entry.is_live())
         });
         if self.overflow.is_empty() && self.overflow.capacity() > 0 {
-            self.overflow = FxHashMap::default();
+            self.overflow = SmallMap::default();
         }
         trim_list(&mut self.entries);
         trim_list(&mut self.entry_free);
@@ -814,9 +814,9 @@ impl LazyStore {
     #[optimize(size)]
     pub fn mem_stats(&self) -> LazyMemStats {
         let mut stats = LazyMemStats::default();
-        let mut seen_snaps: FxHashSet<usize> = FxHashSet::default();
-        let mut seen_parents: FxHashSet<usize> = FxHashSet::default();
-        let mut seen_scopes: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_snaps: SmallSet<usize> = SmallSet::default();
+        let mut seen_parents: SmallSet<usize> = SmallSet::default();
+        let mut seen_scopes: SmallSet<usize> = SmallSet::default();
         for script in self.scripts.iter().flatten() {
             if script.live > 0 {
                 stats.script_bytes += script.source.len() as u64;
@@ -848,9 +848,9 @@ impl LazyStore {
         for entry in self.entries.iter().filter(|entry| entry.is_live()) {
             visit(entry.property_name());
         }
-        let mut seen_snaps: FxHashSet<usize> = FxHashSet::default();
-        let mut seen_parents: FxHashSet<usize> = FxHashSet::default();
-        let mut seen_scopes: FxHashSet<usize> = FxHashSet::default();
+        let mut seen_snaps: SmallSet<usize> = SmallSet::default();
+        let mut seen_parents: SmallSet<usize> = SmallSet::default();
+        let mut seen_scopes: SmallSet<usize> = SmallSet::default();
         let snapshots = self
             .snapshots
             .iter()
@@ -875,8 +875,8 @@ impl LazyStore {
 }
 fn visit_parent_atoms(
     parent: &Arc<LazyParentSnapshot>,
-    seen_parents: &mut FxHashSet<usize>,
-    seen_scopes: &mut FxHashSet<usize>,
+    seen_parents: &mut SmallSet<usize>,
+    seen_scopes: &mut SmallSet<usize>,
     visit: &mut impl FnMut(Atom),
 ) {
     if !seen_parents.insert(Arc::as_ptr(parent) as usize) {
@@ -888,7 +888,7 @@ fn visit_parent_atoms(
 }
 fn visit_scope_atoms(
     scope: &Arc<ScopeSnapshot>,
-    seen_scopes: &mut FxHashSet<usize>,
+    seen_scopes: &mut SmallSet<usize>,
     visit: &mut impl FnMut(Atom),
 ) {
     if !seen_scopes.insert(Arc::as_ptr(scope) as usize) {
@@ -924,8 +924,8 @@ fn cut_snapshots(snapshots: &mut Vec<Option<LazySnapshotSlot>>, free: &mut Vec<u
 }
 fn snapshot_bytes(
     snapshot: &LazyCompilerSnapshot,
-    seen_parents: &mut FxHashSet<usize>,
-    seen_scopes: &mut FxHashSet<usize>,
+    seen_parents: &mut SmallSet<usize>,
+    seen_scopes: &mut SmallSet<usize>,
 ) -> u64 {
     let mut bytes = core::mem::size_of::<LazyCompilerSnapshot>()
         + snapshot.parents.capacity() * core::mem::size_of::<Arc<LazyParentSnapshot>>();

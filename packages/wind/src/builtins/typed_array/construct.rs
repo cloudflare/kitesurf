@@ -157,6 +157,8 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
     Some(Ok(bytes))
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn make_from_iterable(
     vm: &mut Vm,
     host: HostRef<'_>,

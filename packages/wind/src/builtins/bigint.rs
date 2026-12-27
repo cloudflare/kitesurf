@@ -187,6 +187,7 @@ fn bigint_to_locale_string(
 
 /// Installs the `BigInt` constructor, `asIntN`/`asUintN`, and prototype methods.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_bigint_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = BuiltinHost;
     let proto = intrinsics.bigint_proto.or(vm.intrinsics.bigint_proto);

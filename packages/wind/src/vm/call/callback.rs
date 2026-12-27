@@ -24,11 +24,10 @@ use super::super::{
     ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuard,
 };
 use super::start::{Place, closure_parts, find_plain, pass, push, rewind_known, target_cached};
-use super::{
-    ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
-    push_invoke_frame,
-};
+use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
 
+#[path = "driver.rs"]
+mod driver;
 #[path = "replace.rs"]
 mod replace;
 pub(crate) use replace::{ActiveReplace, replace_in_loop};
@@ -456,9 +455,7 @@ fn run_reaction_frame_slot(
 #[cold]
 #[inline(never)]
 fn take_reaction_error(vm: &mut Vm, callers: usize) -> Value {
-    while vm.frames.len() > callers {
-        pop_frame_for_unwind(vm);
-    }
+    driver::pop_frames(vm, callers);
     let thrown = vm.pending_throw.take();
     if let Some(error) = vm.pending_error.take() {
         return crate::vm::caught_value(vm, &error);
@@ -604,24 +601,13 @@ struct ActiveSortGuard<'a> {
 
 impl Drop for ActiveSortGuard<'_> {
     fn drop(&mut self) {
-        while self.vm.frames.len() > self.callers {
-            pop_frame_for_unwind(self.vm);
-        }
+        driver::pop_frames(self.vm, self.callers);
         if let Some(saved) = self.saved.take() {
             self.vm.active_sort = Some(saved);
         } else if let Some(slot) = self.vm.active_sort.as_deref_mut() {
             slot.frame_depth = 0;
             slot.machine.release_buffers();
         }
-    }
-}
-
-fn sync_sort_frame(vm: &mut Vm) {
-    let reg_base = vm.top_reg_base();
-    let frame_depth = vm.frames.len();
-    if let Some(sort) = vm.active_sort.as_deref_mut() {
-        sort.reg_base = reg_base;
-        sort.frame_depth = frame_depth;
     }
 }
 
@@ -639,9 +625,7 @@ fn classify_sort_slow(
     if value.is_f64() {
         return Ok(value.as_f64_unchecked() < 0.0);
     }
-    while vm.frames.len() > callers {
-        pop_frame_for_unwind(vm);
-    }
+    driver::pop_frames(vm, callers);
     let base = vm.enter_roots();
     vm.root_temp(value);
     let result = to_num(vm, host, value);
@@ -674,57 +658,47 @@ fn run_sort_driver(
         charge_order_work(guard.vm)?;
     }
     direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
-    sync_sort_frame(guard.vm);
+    driver::sync_frame(guard.vm, driver::ActiveKind::Sort);
 
     let roots = guard.vm.heap.roots.len();
-    loop {
-        let step = guard.vm.run_bytecode(host);
-        guard.vm.heap.roots.truncate(roots);
-        let RunStep::Return(value) = step else {
-            continue;
-        };
-        if guard.vm.pending_error.is_some() || guard.vm.pending_throw.is_some() {
-            return Err(guard.vm.take_failure(host));
-        }
-        if guard.vm.pending_thrown_error.is_some() {
-            guard.vm.clear_pending_thrown();
-        }
-        if guard
-            .vm
-            .active_sort
-            .as_deref()
-            .is_none_or(|sort| sort.machine.is_done())
-        {
-            break;
-        }
-        let less = classify_sort_slow(guard.vm, host, value, callers)?;
-        guard.vm.safe_point(host);
-        guard.vm.tier_up.rounds = guard.vm.tier_up.rounds.wrapping_add(1);
-        let mut pair = [Value::UNDEFINED; 2];
-        let has_next = guard
-            .vm
-            .active_sort
-            .as_deref_mut()
-            .is_some_and(|sort| sort.machine.step_into(less, &mut pair));
-        if !has_next {
-            break;
-        }
-        let [next_left, next_right] = pair;
-        if guard.vm.fuel != u64::MAX {
-            charge_order_work(guard.vm)?;
-        }
-        if guard.vm.frames.len() > callers {
-            rewind_known(guard.vm, 2, usize::from(direct.params));
-            let base = guard.vm.top_reg_base();
-            if let Some([a, b]) = guard.vm.regs.get_mut(base + 1..base + 3) {
-                *a = next_left;
-                *b = next_right;
+    let mut on_return =
+        |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value| -> Result<bool, JsError> {
+            if vm
+                .active_sort
+                .as_deref()
+                .is_none_or(|sort| sort.machine.is_done())
+            {
+                return Ok(true);
             }
-        } else {
-            direct.push(guard.vm, &[next_left, next_right], FRAME_IS_ROUND)?;
-            sync_sort_frame(guard.vm);
-        }
-    }
+            let less = classify_sort_slow(vm, host, value, callers)?;
+            vm.safe_point(host);
+            vm.tier_up.rounds = vm.tier_up.rounds.wrapping_add(1);
+            let mut pair = [Value::UNDEFINED; 2];
+            let has_next = vm
+                .active_sort
+                .as_deref_mut()
+                .is_some_and(|sort| sort.machine.step_into(less, &mut pair));
+            if !has_next {
+                return Ok(true);
+            }
+            let [next_left, next_right] = pair;
+            if vm.fuel != u64::MAX {
+                charge_order_work(vm)?;
+            }
+            if vm.frames.len() > callers {
+                rewind_known(vm, 2, usize::from(direct.params));
+                let base = vm.top_reg_base();
+                if let Some([a, b]) = vm.regs.get_mut(base + 1..base + 3) {
+                    *a = next_left;
+                    *b = next_right;
+                }
+            } else {
+                direct.push(vm, &[next_left, next_right], FRAME_IS_ROUND)?;
+                driver::sync_frame(vm, driver::ActiveKind::Sort);
+            }
+            Ok(false)
+        };
+    driver::run_loop(guard.vm, host, roots, &mut on_return)?;
     if let Some(sort) = guard.vm.active_sort.as_deref_mut() {
         *values = sort.machine.take_values();
     }
@@ -739,30 +713,10 @@ pub(crate) fn sort_in_loop(
     values: &mut Vec<Value>,
     comparator: Value,
 ) -> Result<bool, JsError> {
-    super::super::slot::with_slot(vm, |vm| {
-        vm.clear_pending_thrown();
-        let Some(direct) =
-            Direct::new(vm, comparator, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
-        else {
-            return Ok(false);
-        };
-        if !vm.enter_stack_guard(1) {
-            return Ok(false);
-        }
-        let base_roots = vm.enter_roots();
-        vm.root_temp(comparator);
-        vm.root_temp(direct.this);
-        let callers = vm.frames.len();
-        let mut loop_guard = LoopGuard {
-            run: VmRunGuard::new(vm, callers),
-            entered: true,
-            root_base: Some(base_roots),
-        };
-        let result = run_sort_driver(loop_guard.run.vm, host, &direct, values, callers);
-        loop_guard.run.armed = false;
-        drop(loop_guard);
-        result.map(|()| true)
-    })
+    let mut run = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, direct: &Direct, callers: usize| {
+        run_sort_driver(vm, host, direct, values, callers).map(|()| Value::UNDEFINED)
+    };
+    driver::with_direct_loop(vm, host, comparator, &[], &mut run).map(|result| result.is_some())
 }
 
 fn range_error() -> JsError {

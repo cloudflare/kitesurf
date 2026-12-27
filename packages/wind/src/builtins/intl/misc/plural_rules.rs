@@ -253,6 +253,8 @@ fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
         Ok(out.finish())
     })
 }
+#[inline(never)]
+#[optimize(size)]
 pub(in super::super) fn install_plural_rules(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "PluralRules", plural_rules_ctor, 0, |vm, pv| {
         add_method(vm, pv, "select", plural_select_method, 1);

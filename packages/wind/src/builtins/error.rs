@@ -329,6 +329,7 @@ fn proto_to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) ->
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_ctor(
     vm: &mut Vm,
     host: Host<'_>,
@@ -350,6 +351,7 @@ fn install_ctor(
 
 /// Installs the `Error` family, `AggregateError`, and `isError`.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let current = if intrinsics.error_proto.is_some() { *intrinsics } else { vm.intrinsics };
     let _ = with_roots(vm, |vm| -> R<()> {

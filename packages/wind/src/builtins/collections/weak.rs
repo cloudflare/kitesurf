@@ -733,6 +733,7 @@ const FINALIZATION_METHODS: [MethodSpec; 2] = [
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     capture_array_iterator_originals(vm, host);
     let object_proto = vm.intrinsics.object_proto;

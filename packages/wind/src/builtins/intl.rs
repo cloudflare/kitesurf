@@ -28,6 +28,7 @@ use crate::error::ErrorKind;
 #[rustfmt::skip] use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
+use crate::small_map::SmallSet;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
@@ -223,6 +224,8 @@ pub(super) fn make_bound_function(
 #[rustfmt::skip] pub(super) fn set_data_prop(vm: &mut Vm, target: Value, name: &str, value: Value) -> R<()> { let atom = vm.atoms.intern(name); if let Some(id) = target.as_object() { define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?; } Ok(()) }
 
 /// Creates the prototype and constructor of an `Intl` class.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install_intl_proto_ctor(
     vm: &mut Vm,
     intl: Value,
@@ -239,6 +242,8 @@ pub(super) fn install_intl_proto_ctor(
 
 /// Creates an `Intl` class, adds prototype members, then its static `supportedLocalesOf`
 /// and `@@toStringTag`.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install_intl_class(
     vm: &mut Vm,
     intl: Value,
@@ -707,7 +712,7 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         vm.root_temp(object);
         let length = get_prop(vm, host, object, "length")?; let len = to_length_u32(vm, host, length)?;
         let mut out: Vec<String> = Vec::new();
-        let mut seen: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        let mut seen: SmallSet<String> = SmallSet::default();
         for index in 0..len {
             vm.charge_work(1)?;
             if !has_index_key(vm, host, object, index)? { continue }

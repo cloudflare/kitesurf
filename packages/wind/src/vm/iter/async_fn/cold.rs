@@ -8,6 +8,7 @@ use super::*;
 /// value. The record keeps its list, since most functions that wait do so more than once.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn unpark_push_slow(
     vm: &mut Vm,
     closure: ObjectId,
@@ -37,6 +38,7 @@ pub(super) fn unpark_push_slow(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fail_not_waiting(vm: &mut Vm) -> Option<u64> {
     vm.pending_error = Some(internal_error("async function is not waiting"));
     None
@@ -44,6 +46,7 @@ pub(super) fn fail_not_waiting(vm: &mut Vm) -> Option<u64> {
 
 /// Settles the promise of a function that has ended, or subscribes one that waits. The caller
 /// has opened a root frame that holds `task`, and gets the promise.
+#[optimize(size)]
 pub(super) fn finish(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -80,6 +83,7 @@ pub(super) fn finish(
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn finish_settled(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -113,6 +117,7 @@ pub(super) fn finish_settled(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn settle_stack_overflow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Task) {
     let reason = caught_value(vm, &stack_error());
     finish_settled(vm, host, Some(task), Err(reason));
@@ -120,6 +125,7 @@ pub(super) fn settle_stack_overflow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, t
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn settle_failure(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -144,19 +150,17 @@ pub(super) fn resume_async_fn_turn(
     let (base, reg) = match unpark(vm, record) {
         Some(packed) => ((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as u16),
         None => {
-            let error = vm
-                .pending_error
-                .take()
-                .unwrap_or_else(|| internal_error("async function is not waiting"));
+            let error = unpark_error(vm);
             return Turn::Throw(caught_value(vm, &error));
         }
     };
     match outcome {
-        Ok(value) => write_resume_value(vm, base, reg, value),
+        Ok(value) => {
+            let end = vm.regs.len();
+            write_resume_value(&mut vm.regs, base, end, reg, value);
+        }
         Err(reason) => {
-            let after = vm.frames.last().map_or(0, |frame| frame.pc());
-            let thrown = raise_throw(vm, after.saturating_sub(2), reason);
-            if matches!(thrown, OpResult::Unhandled) {
+            if !inject_throw(vm, reason) {
                 return failure(vm, callers);
             }
         }

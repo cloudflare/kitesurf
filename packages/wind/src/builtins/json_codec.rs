@@ -485,9 +485,21 @@ impl<'a, 'b> Parser<'a, 'b> {
                 return Err(fault(self.input_str(), "Exponent part is missing a number", pos)); }
             while matches!(bytes.get(pos), Some(b'0'..=b'9')) { pos += 1; }
         }
+        match fast_float2::parse::<f64, _>(&self.bytes[start..pos]) {
+            Ok(value) => {
+                self.pos = pos;
+                Ok(Value::from_number(value))
+            }
+            Err(_) => self.parse_float_slow(start, pos),
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn parse_float_slow(&mut self, start: usize, pos: usize) -> Result<Value, JsError> {
         self.pos = pos;
-        fast_float2::parse::<f64, _>(&self.bytes[start..pos])
-            .or_else(|_| self.input_str()[start..pos].parse::<f64>())
+        self.input_str()[start..pos]
+            .parse::<f64>()
             .map(Value::from_number)
             .map_err(|_| fault(self.input_str(), "No number after minus sign", start))
     }

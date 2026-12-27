@@ -241,6 +241,8 @@ fn instant_to_json(
     Ok(text_value(vm, &string))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(

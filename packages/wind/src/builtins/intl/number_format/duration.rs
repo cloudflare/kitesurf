@@ -323,6 +323,8 @@ fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) 
     })
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(in crate::builtins::intl) fn install_duration_format(vm: &mut Vm, intl: Value) {
     install_intl_class(
         vm,

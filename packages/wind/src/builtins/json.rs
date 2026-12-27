@@ -357,6 +357,7 @@ pub(crate) fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Valu
     Ok((root, holder, empty))
 }
 
+#[optimize(size)]
 fn parse_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -676,6 +677,7 @@ fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: V
     Ok(())
 }
 
+#[optimize(size)]
 fn stringify_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -781,6 +783,7 @@ fn json_stringify_2_shortcut(vm: &mut Vm, value: Value, replacer: Value) -> u64 
 
 /// Installs the `JSON` namespace and its methods into the realm.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;

@@ -477,6 +477,7 @@ const COLLECTION_TAGS: [&str; 2] = ["Map Iterator", "Set Iterator"];
 /// The caller has a root frame open, which keeps the functions for the whole operation.
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_proto(
     vm: &mut Vm,
     host: Host<'_>,
@@ -527,6 +528,7 @@ fn species_get(_vm: &mut Vm, _host: Host<'_>, this: Value, _args: &[Value]) -> R
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_species(vm: &mut Vm, ctor: Value, proto: ObjectId) {
     let Some(id) = ctor.as_object() else { return; };
     let name_atom = vm.atoms.intern("get [Symbol.species]");
@@ -539,6 +541,7 @@ fn install_species(vm: &mut Vm, ctor: Value, proto: ObjectId) {
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str) {
     let Some(native_id) =
         define_method_native(vm, crate::atom::Atom::NEXT, "next", MethodImpl::Direct(next), 0)
@@ -559,6 +562,7 @@ fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_all(vm: &mut Vm) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
@@ -611,6 +615,7 @@ fn install_all(vm: &mut Vm) {
 
 /// Installs `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, and `FinalizationRegistry`.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_collections_builtins(vm: &mut Vm) {
     install_all(vm);
 }

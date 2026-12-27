@@ -151,6 +151,8 @@ fn str_arg(vm: &mut Vm, host: H<'_>, root: V, value: V) -> R<Sid> {
 }
 
 /// Installs the RegExp constructor, prototype accessors, and methods.
+#[inline(never)]
+#[optimize(size)]
 pub fn install_regexp_builtins(vm: &mut Vm) {
     install_regexp_builtins_core(vm);
 }
@@ -164,6 +166,7 @@ pub fn install_regexp_builtins_core(vm: &mut Vm) {
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_into_vm(vm: &mut Vm) -> R<()> {
     let proto = match vm.intrinsics.regexp_proto { Some(p) => p, None => { let p = alloc_proto(vm, vm.intrinsics.object_proto); vm.intrinsics.regexp_proto = Some(p); p } };
     vm.root_temp(V::from_object(proto));

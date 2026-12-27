@@ -132,15 +132,7 @@ fn try_step_plain(
         super::resume::reopen_captured(vm, payload, base);
     }
     if started {
-        let (offset, value) = if sent.is_empty() {
-            (usize::from(reg >> 8), Value::TRUE)
-        } else {
-            (usize::from(reg as u8), sent)
-        };
-        let slot = base + offset;
-        if slot < reg_end {
-            vm.regs[slot] = value;
-        }
+        super::resume::write_resume_value(&mut vm.regs, base, reg_end, reg, sent);
     }
     let ran = run_async_gen_loop(vm, host, guarded);
     Some(match ran {
@@ -178,18 +170,6 @@ fn try_step_plain(
         }
         Err(reason) => Stop::Throw(reason),
     })
-}
-
-fn advance(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    generator: ObjectId,
-    op: GenOp,
-    sent: Value,
-    guarded: bool,
-) -> Stop {
-    try_step_plain(vm, host, generator, op, sent, guarded)
-        .unwrap_or_else(|| advance_slow(vm, host, generator, op, sent, guarded))
 }
 
 /// Steps an async generator iterator straight into the awaiting async function or generator.
@@ -286,6 +266,7 @@ pub(crate) fn async_iter_step_op(
     ExtOutcome::Unhandled
 }
 
+#[optimize(size)]
 fn deliver_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -320,6 +301,7 @@ fn deliver_target(
 
 /// Settles the oldest request. The caller has opened a root frame that holds `generator`
 /// and the value in `outcome`.
+#[optimize(size)]
 fn settle_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -347,6 +329,7 @@ fn settle_request(
 
 /// Subscribes the generator to `value`. The error of a `constructor` getter comes back as
 /// the reason that the waiting code has to see instead of an outcome.
+#[optimize(size)]
 fn wait_for(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -378,6 +361,7 @@ fn wait_for(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn wait_for_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -394,6 +378,7 @@ fn wait_for_slow(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn store_suspend_slow(
     vm: &mut Vm,
@@ -415,20 +400,10 @@ fn store_suspend_slow(
     let registers = vm.regs.get(base..end).unwrap_or(&[]);
     let mut mark_write = false;
     if let Some(mut data) = vm.heap.generators.get_raw_mut_removing(payload) {
-        mark_write =
-            data.closure != Some(closure) || value.is_gc_managed() || !saved_upvalues.is_empty();
-        data.state = GeneratorState::SuspendedYield;
+        mark_write = value.is_gc_managed() || !saved_upvalues.is_empty();
+        mark_write |= super::resume::set_position(&mut data, closure, resume_pc, argc, dest_reg);
         data.flags = (data.flags & GEN_FLAG_ASYNC) | extra_flags;
-        data.argc = argc;
-        data.pc = resume_pc;
-        data.reg = dest_reg;
-        data.closure = Some(closure);
-        data.saved.clear();
-        if data.saved.capacity() < registers.len() {
-            data.saved.reserve_exact(registers.len());
-        }
-        data.saved.resize(registers.len(), Value::UNDEFINED);
-        mark_write |= super::resume::copy_values(registers, &mut data.saved);
+        mark_write |= super::resume::save_registers(&mut data, registers);
         for &(offset, _) in &saved_upvalues {
             if let Some(slot) = data.saved.get_mut(usize::from(offset)) {
                 *slot = Value::UNDEFINED;
@@ -491,17 +466,12 @@ fn suspend_invoke_fast_at(
     if !need_slow {
         let registers = vm.regs.get(base..end).unwrap_or(&[]);
         if let Some(data) = vm.heap.generators.slot_mut(payload) {
-            if data.saved.len() == registers.len()
-                && let Some(extra) = data.extra.as_deref_mut()
-            {
-                mark_write = data.closure != Some(closure) || value.is_gc_managed();
-                data.state = GeneratorState::SuspendedYield;
+            if data.saved.len() == registers.len() && data.extra.is_some() {
+                mark_write = value.is_gc_managed();
+                mark_write |= super::resume::set_position(data, closure, resume_pc, argc, dest_reg);
                 data.flags = (data.flags & GEN_FLAG_ASYNC) | extra_flags;
-                data.argc = argc;
-                data.pc = resume_pc;
-                data.reg = dest_reg;
-                data.closure = Some(closure);
                 mark_write |= super::resume::copy_values(registers, &mut data.saved);
+                let extra = data.extra_mut();
                 extra.yielded = value;
                 extra.delegate = Value::UNDEFINED;
                 extra.next = Value::UNDEFINED;
@@ -540,6 +510,7 @@ enum Waiting {
 
 /// Takes the next waiting request after a settled yield. The promise for it stays queued
 /// until the body yields again or ends, so a nested call still sees it at the front.
+#[optimize(size)]
 fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) -> Waiting {
     let Some(completion) = first_completion(vm, generator) else {
         return Waiting::Done;
@@ -579,7 +550,9 @@ fn drive(
         if sent.is_gc_managed() {
             vm.root_temp(sent);
         }
-        let next = match advance(vm, host, generator, op, sent, guarded) {
+        let next = match try_step_plain(vm, host, generator, op, sent, guarded)
+            .unwrap_or_else(|| advance_slow(vm, host, generator, op, sent, guarded))
+        {
             Stop::Await(value) => match wait_for(vm, host, generator, AsyncStage::Body, value) {
                 Ok(()) => None,
                 Err(reason) => Some((GenOp::Throw, reason)),
@@ -721,32 +694,9 @@ fn push_for_await_slow(vm: &mut Vm, inner_payload: u32, reaction: Reaction) {
     }
 }
 
-fn run_body(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    generator: ObjectId,
-    op: GenOp,
-    sent: Value,
-    guarded: bool,
-) {
-    drive(vm, host, generator, op, sent, guarded);
-}
-
-fn resume(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId, completion: Completion) {
-    set_state(vm, generator, AsyncState::Executing);
-    match completion {
-        Completion::Normal(value) => run_body(vm, host, generator, GenOp::Next, value, false),
-        Completion::Throw(reason) => run_body(vm, host, generator, GenOp::Throw, reason, false),
-        Completion::Return(value) => {
-            if let Err(reason) = wait_for(vm, host, generator, AsyncStage::Return, value) {
-                run_body(vm, host, generator, GenOp::Throw, reason, false);
-            }
-        }
-    }
-}
-
 /// Answers the request that led to a `yield`. If another one is waiting, the body goes on
 /// with it at once, before any other job runs.
+#[optimize(size)]
 fn finish_yield(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -772,6 +722,7 @@ fn finish_yield(
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn finish_body(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -832,6 +783,7 @@ fn finish_body(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn finish_body_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -853,6 +805,7 @@ fn finish_body_slow(
 /// Continues after an awaited promise settled. The job that calls this has opened a root
 /// frame that holds the generator and the value in `outcome`.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn resume_async_generator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -866,15 +819,16 @@ pub(crate) fn resume_async_generator(
             settle_request(vm, host, generator, outcome, true);
             drain(vm, host, generator);
         }
-        (_, Err(reason)) => run_body(vm, host, generator, GenOp::Throw, reason, guarded),
-        (AsyncStage::Body, Ok(value)) => run_body(vm, host, generator, GenOp::Next, value, guarded),
+        (_, Err(reason)) => drive(vm, host, generator, GenOp::Throw, reason, guarded),
+        (AsyncStage::Body, Ok(value)) => drive(vm, host, generator, GenOp::Next, value, guarded),
         (AsyncStage::Return, Ok(value)) => {
-            run_body(vm, host, generator, GenOp::Return, value, guarded)
+            drive(vm, host, generator, GenOp::Return, value, guarded)
         }
         (AsyncStage::Yield, Ok(value)) => finish_yield(vm, host, generator, value, guarded),
     }
 }
 
+#[optimize(size)]
 fn add_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -903,7 +857,18 @@ fn add_request(
     match (state, completion) {
         (AsyncState::Executing | AsyncState::Draining, _) => {}
         (AsyncState::SuspendedYield, _) | (AsyncState::SuspendedStart, Completion::Normal(_)) => {
-            resume(vm, host, generator, completion);
+            set_state(vm, generator, AsyncState::Executing);
+            match completion {
+                Completion::Normal(value) => drive(vm, host, generator, GenOp::Next, value, false),
+                Completion::Throw(reason) => {
+                    drive(vm, host, generator, GenOp::Throw, reason, false)
+                }
+                Completion::Return(value) => {
+                    if let Err(reason) = wait_for(vm, host, generator, AsyncStage::Return, value) {
+                        drive(vm, host, generator, GenOp::Throw, reason, false);
+                    }
+                }
+            }
         }
         (AsyncState::SuspendedStart | AsyncState::Completed, _) => {
             if state != AsyncState::Completed {
@@ -923,6 +888,7 @@ fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     data.flatten()?.is_async_queue().then_some(id)
 }
 
+#[optimize(size)]
 fn call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

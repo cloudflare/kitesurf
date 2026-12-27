@@ -52,6 +52,8 @@ fn resolved_with_numbering(parsed: &super::LocaleId, numbering_system: &str) -> 
     locale.to_string()
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_collator(vm, intl);
     install_plural_rules(vm, intl);

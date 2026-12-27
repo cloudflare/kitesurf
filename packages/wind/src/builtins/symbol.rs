@@ -393,6 +393,7 @@ fn symbol_to_primitive(
 
 /// Installs the `Symbol` constructor, well-known symbols, and prototype methods.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_symbol_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let current = if intrinsics.object_proto.is_some() {
         *intrinsics

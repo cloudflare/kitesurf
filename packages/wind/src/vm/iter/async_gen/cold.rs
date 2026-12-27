@@ -6,6 +6,7 @@ use super::*;
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn advance_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -35,6 +36,7 @@ pub(super) fn advance_slow(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fail_for_await_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -53,6 +55,7 @@ pub(super) fn fail_for_await_step(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn finish_delegated(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -77,6 +80,7 @@ pub(super) fn finish_delegated(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn finish_yield_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -104,6 +108,7 @@ pub(super) fn finish_yield_slow(
 /// operand is awaited even though no code is left to see it.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn drain(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) {
     loop {
         let base = vm.enter_roots();

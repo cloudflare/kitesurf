@@ -83,7 +83,6 @@ impl<K, V> SmallMap<K, V> {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.entries.capacity()
     }
@@ -92,7 +91,6 @@ impl<K, V> SmallMap<K, V> {
         self.entries.reserve(additional);
     }
 
-    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.index = None;
@@ -102,7 +100,6 @@ impl<K, V> SmallMap<K, V> {
         self.entries.iter().map(|(key, value)| (key, value))
     }
 
-    #[cfg(test)]
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.iter().map(|(key, _)| key)
     }
@@ -118,6 +115,15 @@ impl<'a, K, V> IntoIterator for &'a SmallMap<K, V> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter()
+    }
+}
+
+impl<K, V> IntoIterator for SmallMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
     }
 }
 
@@ -178,7 +184,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         Some(&mut self.entries[slot as usize].1)
     }
 
-    #[cfg(test)]
     pub(crate) fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -278,12 +283,59 @@ impl<'a, K: Eq + Hash, V> Entry<'a, K, V> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn or_default(self) -> &'a mut V
     where
         V: Default,
     {
         self.or_insert(V::default())
+    }
+}
+
+/// A set that scans a short vector and switches to a shared index once it grows.
+#[derive(Clone, Debug)]
+pub(crate) struct SmallSet<T> {
+    map: SmallMap<T, ()>,
+}
+
+impl<T> Default for SmallSet<T> {
+    fn default() -> Self {
+        Self {
+            map: SmallMap::default(),
+        }
+    }
+}
+
+impl<T: Eq + Hash> SmallSet<T> {
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        self.map.insert(value, ()).is_none()
+    }
+
+    pub(crate) fn contains<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.map.contains_key(value)
+    }
+
+    pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.map.remove(value).is_some()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+impl<T: Eq + Hash> FromIterator<T> for SmallSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut set = Self::default();
+        for value in iter {
+            set.insert(value);
+        }
+        set
     }
 }
 

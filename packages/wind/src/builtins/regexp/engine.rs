@@ -5,12 +5,10 @@
 //! RegExp compilation with duplicate named capture group backreferences.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::R;
@@ -23,6 +21,7 @@ use super::ascii_scan::FastAsciiClass;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
+use crate::small_map::SmallMap;
 use crate::string::{AsciiSlice, TextView};
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
@@ -401,7 +400,7 @@ impl PatternText {
 #[derive(Default)]
 struct PatternCache {
     entries: Vec<Option<PatternEntry>>,
-    slots: FxHashMap<PatternKey, u32>,
+    slots: SmallMap<PatternKey, u32>,
     tick: u64,
     total_units: usize,
     last_slot: u32,
@@ -1130,7 +1129,7 @@ fn rewrite_named_group_astral(
 
 #[optimize(size)]
 fn has_duplicate_backref(scan: &PatternScan) -> bool {
-    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut names: SmallMap<&str, usize> = SmallMap::default();
     for (name, _) in &scan.named {
         *names.entry(name.as_ref()).or_default() += 1;
     }

@@ -411,6 +411,9 @@ impl Serializer<'_> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn write_indexed_object(
         &mut self,
         id: ObjectId,
@@ -459,6 +462,7 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b'"');
     }
 
+    #[optimize(size)]
     fn write_characters(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize, first: &mut bool) {
         let text = ctx.heap.get_inline(id, 0).and_then(Value::as_string);
         let units = text.map_or_else(Vec::new, |text| ctx.heap.strings.code_units(text));
@@ -471,6 +475,7 @@ impl Serializer<'_> {
         }
     }
 
+    #[optimize(size)]
     fn named_members(
         &self,
         id: ObjectId,
@@ -660,6 +665,7 @@ fn array_index(key: &str) -> Option<u32> {
 
 // An object can hold integer keys both as elements and as names, depending on how they were
 // added, so both sources are merged. An element wins because lookups read it first.
+#[optimize(size)]
 fn indexed_members(
     ctx: &Ctx<'_>,
     header: &ObjHeader,

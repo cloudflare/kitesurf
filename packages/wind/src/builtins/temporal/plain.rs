@@ -139,6 +139,8 @@ fn add_proto_metadata(vm: &mut Vm, proto: ObjectId, name: &str) {
 }
 
 /// Installs a type's constructor, prototype methods, and accessors.
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn install_type(
     vm: &mut Vm,
     temporal: ObjectId,
@@ -163,6 +165,8 @@ pub(crate) fn install_type(
 }
 
 /// Installs all five plain Temporal types.
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn install_plain_temporal(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     super::plain_date::install(vm, temporal);

@@ -15,10 +15,11 @@ use crate::string::StringArena;
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::frame::FRAME_IS_ROUND;
 use crate::vm::name_lists::{NameLists, ShapeKey};
-use crate::vm::{NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuard};
+use crate::vm::{NATIVE_WORK_PER_STEP, TIER_UP_BACK_EDGES, Vm};
 
 use super::super::start::find_plain;
-use super::{Direct, LoopGuard};
+use super::Direct;
+use super::driver::{self, ActiveKind};
 
 #[derive(Clone, Copy)]
 enum KeySpec {
@@ -62,8 +63,8 @@ pub(crate) struct ActiveRevive {
     cur_key: KeySpec,
     pending_write: bool,
     done: bool,
-    frame_depth: usize,
-    reg_base: usize,
+    pub(super) frame_depth: usize,
+    pub(super) reg_base: usize,
     walk: Vec<WalkFrame>,
 }
 
@@ -644,16 +645,13 @@ fn step_revive_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
 struct ActiveReviveGuard<'a> {
     vm: &'a mut Vm,
     callers: usize,
-    active: (usize, usize, usize, u32),
+    active: driver::ActiveFrame,
 }
 
 impl Drop for ActiveReviveGuard<'_> {
     fn drop(&mut self) {
-        while self.vm.frames.len() > self.callers {
-            crate::vm::call::pop_frame_for_unwind(self.vm);
-        }
-        let (body, code, upvals, upvals_len) = self.active;
-        crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
+        driver::pop_frames(self.vm, self.callers);
+        driver::restore_active_frame(self.active);
         let Some(mut slot) = self.vm.active_revive.take() else {
             return;
         };
@@ -674,26 +672,6 @@ impl Drop for ActiveReviveGuard<'_> {
     }
 }
 
-fn sync_revive_frame(vm: &mut Vm) {
-    let reg_base = vm.top_reg_base();
-    let frame_depth = vm.frames.len();
-    if let Some(rev) = vm.active_revive.as_deref_mut() {
-        rev.reg_base = reg_base;
-        rev.frame_depth = frame_depth;
-    }
-}
-
-#[inline(always)]
-fn sync_active_frame(vm: &mut Vm) {
-    let Some(frame) = vm.frames.last().copied() else {
-        return;
-    };
-    if frame.body() == 0 {
-        return;
-    }
-    let _ = crate::vm::dispatch_cold::Resume::at_regs(vm.regs.as_mut_ptr(), &frame);
-}
-
 fn push_revive_frame(
     vm: &mut Vm,
     direct: &Direct,
@@ -708,8 +686,8 @@ fn push_revive_frame(
         slots[1] = key_val;
         slots[2] = val;
     }
-    sync_revive_frame(vm);
-    sync_active_frame(vm);
+    driver::sync_frame(vm, ActiveKind::Revive);
+    driver::sync_active_frame(vm);
     Ok(())
 }
 
@@ -775,10 +753,8 @@ fn step_driver_slow(
         rev.pending_write = false;
         return Ok(Some(value));
     }
-    while vm.frames.len() > callers {
-        crate::vm::call::pop_frame_for_unwind(vm);
-    }
-    sync_active_frame(vm);
+    driver::pop_frames(vm, callers);
+    driver::sync_active_frame(vm);
     if pending_write {
         let temp = vm.heap.roots.len();
         vm.root_temp(value);
@@ -824,12 +800,7 @@ fn run_revive_driver(
     parsed: Value,
     callers: usize,
 ) -> Result<Value, JsError> {
-    let active = (
-        crate::vm::slot::active_body(),
-        crate::vm::slot::active_code(),
-        crate::vm::slot::active_upvals(),
-        crate::vm::slot::active_upvals_len(),
-    );
+    let active = driver::capture_active_frame();
     let root_holder = crate::builtins::json::root_holder(vm, parsed)?.0;
     let reuse = vm
         .active_revive
@@ -860,39 +831,35 @@ fn run_revive_driver(
         guard.vm.heap.roots.truncate(temp);
     }
     let roots = guard.vm.heap.roots.len();
-    loop {
-        let step = guard.vm.run_bytecode(host);
-        guard.vm.heap.roots.truncate(roots);
-        let RunStep::Return(value) = step else {
-            continue;
+    let mut result = Value::UNDEFINED;
+    let mut on_return =
+        |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value| -> Result<bool, JsError> {
+            let (done, pending_write, cur_holder, cur_key) = {
+                let rev = vm.active_revive.as_deref().expect("active revive");
+                (rev.done, rev.pending_write, rev.cur_holder, rev.cur_key)
+            };
+            if done {
+                result = value;
+                return Ok(true);
+            }
+            let step = step_driver_slow(
+                vm,
+                host,
+                direct,
+                callers,
+                value,
+                pending_write,
+                cur_holder,
+                cur_key,
+            )?;
+            if let Some(done_value) = step {
+                result = done_value;
+                return Ok(true);
+            }
+            Ok(false)
         };
-        if guard.vm.pending_error.is_some() || guard.vm.pending_throw.is_some() {
-            return Err(guard.vm.take_failure(host));
-        }
-        if guard.vm.pending_thrown_error.is_some() {
-            guard.vm.clear_pending_thrown();
-        }
-        let (done, pending_write, cur_holder, cur_key) = {
-            let rev = guard.vm.active_revive.as_deref().expect("active revive");
-            (rev.done, rev.pending_write, rev.cur_holder, rev.cur_key)
-        };
-        if done {
-            return Ok(value);
-        }
-        let step = step_driver_slow(
-            guard.vm,
-            host,
-            direct,
-            callers,
-            value,
-            pending_write,
-            cur_holder,
-            cur_key,
-        )?;
-        if let Some(done_value) = step {
-            return Ok(done_value);
-        }
-    }
+    driver::run_loop(guard.vm, host, roots, &mut on_return)?;
+    Ok(result)
 }
 
 pub(crate) fn revive_in_loop(
@@ -901,30 +868,10 @@ pub(crate) fn revive_in_loop(
     parsed: Value,
     reviver: Value,
 ) -> Result<Option<Value>, JsError> {
-    crate::vm::slot::with_slot(vm, |vm| {
-        vm.clear_pending_thrown();
-        let Some(direct) =
-            Direct::new(vm, reviver, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
-        else {
-            return Ok(None);
-        };
-        if !vm.enter_stack_guard(1) {
-            return Ok(None);
-        }
-        let base_roots = vm.enter_roots();
-        vm.root_temp(reviver);
-        vm.root_temp(parsed);
-        let callers = vm.frames.len();
-        let mut loop_guard = LoopGuard {
-            run: VmRunGuard::new(vm, callers),
-            entered: true,
-            root_base: Some(base_roots),
-        };
-        let result = run_revive_driver(loop_guard.run.vm, host, &direct, parsed, callers);
-        loop_guard.run.armed = false;
-        drop(loop_guard);
-        result.map(Some)
-    })
+    let mut run = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, direct: &Direct, callers: usize| {
+        run_revive_driver(vm, host, direct, parsed, callers)
+    };
+    driver::with_direct_loop(vm, host, reviver, &[parsed], &mut run)
 }
 
 #[cfg(test)]

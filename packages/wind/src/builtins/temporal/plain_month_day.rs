@@ -142,6 +142,8 @@ fn month_day_to_json(
     Ok(text_value(vm, &md.to_ixdtf_string(DisplayCalendar::Auto)))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(

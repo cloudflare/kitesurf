@@ -379,6 +379,7 @@ pub(super) fn compile_methods(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Resu
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_global_methods(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -480,6 +481,7 @@ const ASYNC_FROM_SYNC_METHODS: [MethodSpec; 3] = [
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_iterator_natives(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

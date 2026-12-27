@@ -687,6 +687,7 @@ const PROTO_METHODS: &[MethodSpec] = &[
 ];
 /// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let Some(string_proto) = intrinsics.string_proto.or(vm.intrinsics.string_proto) else {
         return;

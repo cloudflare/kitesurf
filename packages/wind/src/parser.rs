@@ -32,8 +32,9 @@ pub(crate) use lazy_state::{
     LazyRefs, parse_dynamic_function_with_scratch, parse_script_rules_with_scratch,
 };
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+
+use crate::small_map::SmallSet;
 use stmt::FunctionSpec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
@@ -253,7 +254,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
-    pub(crate) failed_arrows: FxHashSet<u64>,
+    pub(crate) failed_arrows: SmallSet<u64>,
     /// Opens in this byte range were scanned and cannot start an arrow.
     pub(crate) no_arrow_range: (u32, u32),
     pub(crate) decode_surrogates: bool,

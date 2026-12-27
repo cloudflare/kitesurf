@@ -4,10 +4,9 @@
 
 //! Declaration-scope early errors, checked as each construct closes.
 
-use std::collections::hash_map::Entry;
-
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+
+use crate::small_map::SmallMap;
 
 use super::ast::{
     AstArena, ExportDecl, ImportSpecifier, ModuleItem, ModuleItemId, PatId, PatKind, PatProp,
@@ -53,7 +52,7 @@ const FEW_NAMES: usize = 16;
 pub(crate) enum VarBucket {
     Empty,
     Small(SmallVec<[(Atom, Span); 8]>),
-    Map(FxHashMap<Atom, Span>),
+    Map(SmallMap<Atom, Span>),
 }
 
 const SMALL_MAX: usize = 8;
@@ -64,16 +63,13 @@ fn keep_earliest(entry: &mut (Atom, Span), span: Span) {
     }
 }
 
-fn insert_var(map: &mut FxHashMap<Atom, Span>, atom: Atom, span: Span) {
-    match map.entry(atom) {
-        Entry::Occupied(mut entry) => {
-            if span.start < entry.get().start {
-                entry.insert(span);
-            }
+fn insert_var(map: &mut SmallMap<Atom, Span>, atom: Atom, span: Span) {
+    if let Some(existing) = map.get_mut(&atom) {
+        if span.start < existing.start {
+            *existing = span;
         }
-        Entry::Vacant(entry) => {
-            entry.insert(span);
-        }
+    } else {
+        map.insert(atom, span);
     }
 }
 
@@ -91,7 +87,7 @@ impl VarBucket {
                     return;
                 }
                 if small.len() >= SMALL_MAX {
-                    let mut map: FxHashMap<Atom, Span> = small.drain(..).collect();
+                    let mut map: SmallMap<Atom, Span> = small.drain(..).collect();
                     insert_var(&mut map, atom, span);
                     *self = Self::Map(map);
                 } else {
@@ -120,7 +116,7 @@ impl VarBucket {
         match (self, other) {
             (Self::Small(mut small), Self::Small(other_small)) => {
                 if small.len() + other_small.len() > SMALL_MAX {
-                    let mut map: FxHashMap<Atom, Span> = small.drain(..).collect();
+                    let mut map: SmallMap<Atom, Span> = small.drain(..).collect();
                     for (atom, span) in other_small {
                         insert_var(&mut map, atom, span);
                     }
@@ -358,7 +354,7 @@ pub(crate) fn check_scope_list(
         collect_pat_names(arena, param, None, &mut param_names);
     }
     let many = lexical.len() > FEW_NAMES;
-    let mut table: FxHashMap<Atom, bool> = FxHashMap::default();
+    let mut table: SmallMap<Atom, bool> = SmallMap::default();
     for (index, entry) in lexical.iter().enumerate() {
         let previous = if many {
             table.insert(entry.atom, entry.duplicate_ok)

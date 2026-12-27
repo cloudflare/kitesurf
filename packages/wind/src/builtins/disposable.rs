@@ -556,6 +556,7 @@ fn suppressed_error_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value,
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_suppressed_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
     let error_proto = vm.intrinsics.error_proto.unwrap_or(object_proto);
@@ -607,6 +608,7 @@ const STACK_DISPOSE: [(&str, NativeFnPtr, SymbolId, NativeFnPtr); 2] = [
 
 #[cfg(feature = "local-disposable")]
 #[optimize(size)]
+#[inline(never)]
 fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
     let Some(object_proto) = vm.intrinsics.object_proto else { return; };
     let proto = alloc_proto(vm, Some(object_proto));
@@ -643,6 +645,7 @@ fn install_stack(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, kind: StackKind) {
 
 /// Installs `SuppressedError` and, with `local-disposable`, the disposable stacks.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_disposable_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();

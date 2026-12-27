@@ -198,6 +198,7 @@ fn from_async_intrinsic_promise(
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor_value: Value) {
     let base = vm.enter_roots();
     FROM_ASYNC_SPEC.capture(vm, host).expect("Array.fromAsync intrinsics");

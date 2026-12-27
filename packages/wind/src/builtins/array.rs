@@ -89,6 +89,7 @@ impl HostHooks<Vm> for InstallHost {}
 
 /// Installs all `Array` and `Array.prototype` builtins into the realm.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = InstallHost;
     let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
@@ -135,6 +136,7 @@ fn reset_array_proto(vm: &mut Vm, array_proto: ObjectId) {
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_array(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -194,6 +196,7 @@ pub(crate) fn is_default_species_getter(vm: &Vm, value: Value) -> bool {
 
 /// Installs the built-in `[Symbol.species]` getter on a constructor.
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn install_species_getter(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -214,6 +217,7 @@ pub(super) fn install_species_getter(
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_unscopables(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, array_proto: ObjectId) {
     let unscopables = fresh_object(
         vm,

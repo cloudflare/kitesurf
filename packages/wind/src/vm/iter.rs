@@ -485,11 +485,9 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
             .is_some_and(|d| d.extra.is_some() && d.saved.capacity() >= count);
     if fast {
         if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
-            data.state = GeneratorState::SuspendedYield;
+            resume::set_position(&mut data, frame.closure(), meta.pc, frame.argc(), meta.reg);
             data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
-            data.argc = frame.argc(); data.pc = meta.pc; data.reg = meta.reg;
-            data.closure = Some(frame.closure());
-            data.saved.clear(); data.saved.extend_from_slice(&vm.regs[start..end]);
+            resume::save_registers(&mut data, &vm.regs[start..end]);
             data.saved.resize(count, Value::UNDEFINED);
             if let Some(extra) = data.extra.as_deref_mut() {
                 extra.yielded = meta.yielded; extra.delegate = meta.delegate;
@@ -497,11 +495,9 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
             }
         }
     } else if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
-        data.state = GeneratorState::SuspendedYield;
+        resume::set_position(&mut data, frame.closure(), meta.pc, frame.argc(), meta.reg);
         data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
-        data.argc = frame.argc(); data.pc = meta.pc; data.reg = meta.reg;
-        data.closure = Some(frame.closure());
-        data.saved.clear(); data.saved.extend_from_slice(&vm.regs[start..end]);
+        resume::save_registers(&mut data, &vm.regs[start..end]);
         data.saved.resize(count, Value::UNDEFINED);
         for &(offset, _) in &saved_upvalues {
             if let Some(slot) = data.saved.get_mut(usize::from(offset)) {

@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Weak};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::small_map::{SmallMap, SmallSet};
 
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;
@@ -52,13 +52,13 @@ pub(super) struct ChunkSource {
 /// The table is dropped entirely once every collection in it is empty.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ChunkArenaCold {
-    pub(super) prologues: FxHashMap<ChunkId, Prologue>,
-    pub(super) freed_sources: FxHashMap<ChunkId, u32>,
-    pub(super) text_spans: FxHashMap<ChunkId, Span>,
-    pub(super) overflow_sources: FxHashMap<ChunkId, u32>,
-    pub(super) late_builtins: FxHashSet<ChunkId>,
-    pub(super) anonymous_sources: FxHashSet<ChunkId>,
-    pub(super) spare_rounds: FxHashMap<ChunkId, u8>,
+    pub(super) prologues: SmallMap<ChunkId, Prologue>,
+    pub(super) freed_sources: SmallMap<ChunkId, u32>,
+    pub(super) text_spans: SmallMap<ChunkId, Span>,
+    pub(super) overflow_sources: SmallMap<ChunkId, u32>,
+    pub(super) late_builtins: SmallSet<ChunkId>,
+    pub(super) anonymous_sources: SmallSet<ChunkId>,
+    pub(super) spare_rounds: SmallMap<ChunkId, u8>,
 }
 
 impl ChunkArenaCold {

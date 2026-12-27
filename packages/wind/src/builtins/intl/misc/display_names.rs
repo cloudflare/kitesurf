@@ -218,6 +218,8 @@ fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Val
         Ok(out.finish())
     })
 }
+#[inline(never)]
+#[optimize(size)]
 pub(in super::super) fn install_display_names(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "DisplayNames", display_names_ctor, 2, |vm, pv| {
         add_method(vm, pv, "of", display_names_of, 1);

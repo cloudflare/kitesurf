@@ -108,6 +108,8 @@ pub(crate) fn buffer_mut(
         .get_raw_mut(header.payload as u32)
         .ok_or_else(|| te("invalid ArrayBuffer"))
 }
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn alloc_buffer_header(
     vm: &mut Vm,
     raw: u32,
@@ -133,6 +135,8 @@ pub(super) fn alloc_buffer_header(
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 /// Allocates an ArrayBuffer header from already-allocated bytes.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn alloc_buffer_parts(
     vm: &mut Vm,
     bytes: Vec<u8>,
@@ -152,6 +156,8 @@ pub(super) fn buffer_state(vm: &Vm, id: ObjectId) -> R<(usize, bool)> {
     Ok((buffer_byte_len(vm, id), data.is_detached()))
 }
 /// Allocates an immutable fixed-length ArrayBuffer from existing bytes.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn alloc_immutable_buffer_parts(
     vm: &mut Vm,
     bytes: Vec<u8>,
@@ -166,6 +172,8 @@ pub(super) fn alloc_immutable_buffer_parts(
 }
 /// Allocates a zero-filled ArrayBuffer object via fallible zeroed allocation so fresh Wasm
 /// pages skip redundant clearing while OOM still throws a JavaScript `RangeError`.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn alloc_buffer(
     vm: &mut Vm,
     len: u32,
@@ -183,6 +191,8 @@ pub(super) fn alloc_buffer(
     ))
 }
 /// Allocates a TypedArray or DataView view object.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn alloc_view(
     vm: &mut Vm,
     buf: ObjectId,
@@ -196,6 +206,8 @@ pub(super) fn alloc_view(
 
 /// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
 /// fixed, mutable, zero-offset full-buffer local views so hot accesses need one bounds check.
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn pack_typed_payload(
     vm: &Vm,
     buf: ObjectId,
@@ -241,6 +253,8 @@ pub(crate) fn pack_typed_payload(
     low | (u64::from(fast) << 32)
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn alloc_view_flags(
     vm: &mut Vm,
     buf: ObjectId,
@@ -286,6 +300,8 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     super::external::sync_buffer_views(vm, buf);
 }
 /// Creates a prototype object whose properties live in dictionary storage.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn dict_proto(vm: &mut Vm, parent: Option<ObjectId>) -> ObjectId {
     let id = alloc_proto(vm, parent);
     let raw = vm.heap.alloc_dict(DictObject::new()).0.get();
@@ -382,6 +398,8 @@ pub(super) fn ctor_or_super_proto(
 }
 
 /// Verifies the receiver can act as a `new` target without reading `prototype`.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn require_ctor_context(
     vm: &Vm,
     this: Value,
@@ -417,6 +435,8 @@ pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, b
     Ok((buf, view, header.flags & VIEW_TRACKING != 0))
 }
 /// Checks a DataView's backing buffer and returns its current bounds.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn dv_bounds(
     vm: &Vm,
     buf: ObjectId,
@@ -446,6 +466,8 @@ pub(super) fn dv_bounds(
     Ok(view)
 }
 /// Resolves the constructor used by a species-creating builtin.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn species_constructor(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -470,11 +492,15 @@ pub(super) fn species_constructor(
     Ok(species)
 }
 /// Truncates a numeric conversion, mapping `NaN` to zero.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn to_trunc(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
     let number = to_num(vm, host, value)?;
     Ok(if number.is_nan() { 0.0 } else { number.trunc() })
 }
 /// Truncates a numeric conversion and rejects values outside `0..=max`.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn bounded_trunc(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -489,6 +515,8 @@ pub(super) fn bounded_trunc(
     Ok(trunc)
 }
 /// Builds V8's invalid typed array length error.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn invalid_ta_length(vm: &Vm, value: Value) -> JsError {
     re(&format!(
         "Invalid typed array length: {}",
@@ -501,6 +529,8 @@ pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
     Ok(bounded_trunc(vm, host, value, max, "invalid integer index")? as u32)
 }
 /// Converts a TypedArray constructor length argument, reporting V8's message on failure.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
     if let Some(length) = value.as_i32()
         && length >= 0
@@ -570,6 +600,8 @@ pub(super) fn from_end(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32) -
     Ok(Some(trunc as u32))
 }
 /// Returns the low 64 bits of a BigInt as an unsigned value.
+#[inline(never)]
+#[optimize(size)]
 pub(crate) fn bigint_low_bits(big: &BigInt) -> u64 {
     bigint_ops::as_uint_n(64, big)
         .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
@@ -618,6 +650,8 @@ pub(super) fn value_to_element(
 }
 
 /// Converts a value with ECMAScript `ToLength` semantics into a `u64`.
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn to_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
     let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {

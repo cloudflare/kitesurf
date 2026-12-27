@@ -31,6 +31,8 @@ fn parent_iterator_proto(vm: &mut Vm) -> Option<Oid> {
         .as_object()
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install_iterator_proto(vm: &mut Vm) -> R<()> {
     let parent = parent_iterator_proto(vm).or(vm.intrinsics.object_proto);
     let proto_id = fresh_object(

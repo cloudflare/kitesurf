@@ -462,6 +462,7 @@ pub(crate) fn install_builtin_ctor(
 
 /// Registers a builtin constructor and declares its global binding.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_ctor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -478,6 +479,7 @@ pub(crate) fn install_ctor(
 
 /// Registers a non-constructor global function binding.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
     let length = length_by_name(name).unwrap_or(0);

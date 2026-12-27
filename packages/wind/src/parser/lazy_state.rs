@@ -4,8 +4,9 @@
 
 //! Parser-side lazy metadata: free references and function flags.
 
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+
+use crate::small_map::SmallSet;
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::scope::{NameList, collect_block_lexicals, collect_function_vars, pattern_names};
@@ -179,7 +180,7 @@ impl<'a> Parser<'a> {
             has_direct_eval: false,
             has_var: false,
             eval_privates: Vec::new(),
-            failed_arrows: FxHashSet::default(),
+            failed_arrows: SmallSet::default(),
             no_arrow_range: (0, 0),
             decode_surrogates: false,
             proposals: false,

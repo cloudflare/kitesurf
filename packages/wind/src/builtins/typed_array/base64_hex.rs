@@ -205,6 +205,7 @@ fn decode_hex(units: &[u16], max_length: usize) -> Decoded {
     Decoded::ok(bytes, read)
 }
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn base64_len(len: usize, omit_padding: bool) -> Option<usize> {
     let full = (len / 3).checked_mul(4)?;
     let tail = match len % 3 {
@@ -228,6 +229,7 @@ fn base64_len(len: usize, omit_padding: bool) -> Option<usize> {
 }
 
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_base64_with_limit(
     bytes: &[u8],
     alphabet: Alphabet,
@@ -272,10 +274,12 @@ fn encode_base64_with_limit(
     Ok(out)
 }
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_base64(bytes: &[u8], alphabet: Alphabet, omit_padding: bool) -> R<Vec<u8>> {
     encode_base64_with_limit(bytes, alphabet, omit_padding, MAX_STRING_UNITS as usize)
 }
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_hex_with_limit(bytes: &[u8], limit: usize) -> R<Vec<u8>> {
     let len = bytes
         .len()
@@ -291,6 +295,7 @@ fn encode_hex_with_limit(bytes: &[u8], limit: usize) -> R<Vec<u8>> {
 }
 
 #[cfg(feature = "local-base64-hex")]
+#[optimize(size)]
 fn encode_hex(bytes: &[u8]) -> R<Vec<u8>> {
     encode_hex_with_limit(bytes, MAX_STRING_UNITS as usize)
 }
@@ -323,6 +328,7 @@ fn make_uint8_array(vm: &mut Vm, bytes: Vec<u8>) -> R<Value> {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn result_pair(vm: &mut Vm, read: usize, written: usize) -> R<Value> {
     with_roots(vm, |vm| {
         let id = fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, vm.intrinsics.object_proto);
@@ -335,6 +341,7 @@ fn result_pair(vm: &mut Vm, read: usize, written: usize) -> R<Value> {
     })
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn from_base64(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     #[cfg(feature = "local-base64-hex")]
     {
@@ -351,6 +358,7 @@ fn from_base64(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<V
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn from_hex(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     #[cfg(feature = "local-base64-hex")]
     {
@@ -365,6 +373,7 @@ fn from_hex(vm: &mut Vm, _host: Host<'_>, _this: Value, args: &[Value]) -> R<Val
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn to_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     uint8_kind(vm, host, this)?;
     let options = arg(args, 0);
@@ -387,6 +396,7 @@ fn to_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn to_hex(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     #[cfg(feature = "local-base64-hex")]
     {
@@ -403,6 +413,7 @@ fn to_hex(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value>
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn set_from_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     uint8_writable(vm, host, this)?;
     #[cfg(feature = "local-base64-hex")]
@@ -422,6 +433,7 @@ fn set_from_base64(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
     }
 }
 #[rustfmt::skip]
+#[optimize(size)]
 fn set_from_hex(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = uint8_writable(vm, host, this)?;
     #[cfg(feature = "local-base64-hex")]
@@ -440,6 +452,8 @@ fn set_from_hex(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 }
 /// Installs the Uint8Array base64 and hex static and prototype methods.
 #[rustfmt::skip]
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let Some(ctor) = named_ctor(vm, "Uint8Array") else { return; };
     let Ok(proto_value) = get_property(vm, host, ctor, crate::atom::Atom::PROTOTYPE) else { return; };

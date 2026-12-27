@@ -20,7 +20,7 @@ use super::invalid;
 #[inline(never)]
 #[optimize(size)]
 pub(super) fn verify_const_arrays(body: &ChunkBody) -> Result<(), JsError> {
-    let mut string_consts: Option<rustc_hash::FxHashSet<u64>> = None;
+    let mut string_consts: Option<crate::small_map::SmallSet<u64>> = None;
     for array in body.const_arrays() {
         if array.len() > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
             return Err(invalid("const array length out of range"));

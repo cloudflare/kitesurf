@@ -28,6 +28,8 @@ type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
 const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
 const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn dv_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let source = arg(args, 0);
     let default = vm.intrinsics.data_view_proto;
@@ -253,6 +255,8 @@ const DV_METHODS: &[MethodSpec] = &[
     ),
 ];
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn register_dv_methods(vm: &mut Vm, host: HostRef<'_>, p: Value) {
     install_methods(vm, host, p, DV_METHODS);
 }
@@ -289,6 +293,8 @@ fn max_option(vm: &mut Vm, host: HostRef<'_>, options: Value, len: u64) -> R<Opt
     Ok(Some(max))
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn buffer_ctor(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -333,10 +339,14 @@ fn buffer_ctor(
     Ok(Value::from_object(id))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn ab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     buffer_ctor(vm, host, this, args, false, TAG_AB)
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn sab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     buffer_ctor(vm, host, this, args, true, TAG_SAB)
 }
@@ -526,6 +536,8 @@ pub(super) fn ab_slice_to_immutable(
     Ok(Value::from_object(id))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
     if external_buffer_handle(vm, id).is_some() {
@@ -544,6 +556,8 @@ pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
     Ok(Value::UNDEFINED)
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn transfer_state(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -575,6 +589,8 @@ enum TransferMode {
     Immutable,
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn transfer_builtin(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -610,6 +626,8 @@ fn transfer_builtin(
     Ok(Value::from_object(next))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn ab_transfer_immutable(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -619,10 +637,14 @@ pub(super) fn ab_transfer_immutable(
     transfer_builtin(vm, host, this, args, TransferMode::Immutable)
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn ab_transfer(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     transfer_builtin(vm, host, this, args, TransferMode::Resizable)
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn ab_to_fixed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     transfer_builtin(vm, host, this, args, TransferMode::Fixed)
 }
@@ -634,6 +656,8 @@ pub(super) fn ab_is_view(vm: &mut Vm, _: HostRef<'_>, _: Value, args: &[Value]) 
     Ok(b(is_view))
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
     if external_buffer_handle(vm, id).is_some() {

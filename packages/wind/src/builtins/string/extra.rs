@@ -714,6 +714,7 @@ uri_global!(g_decode_uri, uri::decode_uri_id);
 uri_global!(g_decode_comp, uri::decode_uri_component_id);
 
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn install_extra(vm: &mut Vm, host: Host<'_>, proto: Value) {
     let methods: &[(&str, NativeFnPtr)] = &[
         ("match", s_match),

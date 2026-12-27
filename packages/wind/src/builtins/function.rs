@@ -479,6 +479,7 @@ fn bound_chunk(vm: &mut Vm) -> ChunkId {
 /// Every bound function runs the same code with other captured values. One that nobody can
 /// reach keeps that code and its helper alive, so that `bind` need not create them.
 #[optimize(size)]
+#[inline(never)]
 fn install_bound_template(vm: &mut Vm) -> R<Value> {
     let name = vm.atoms.intern("boundCall");
     let helper = vm.register_native(name, bound_call_trampoline);

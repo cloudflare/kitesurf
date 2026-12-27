@@ -566,6 +566,8 @@ fn date_for_format(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     Ok(clipped)
 }
 
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_intl_class(
         vm,

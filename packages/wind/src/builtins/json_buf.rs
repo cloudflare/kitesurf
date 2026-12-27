@@ -249,13 +249,21 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
+    fn fail(&mut self) {
+        self.failed = true;
+        self.cur.truncate(self.pos);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn flush_chunk(&mut self) {
         if self.pos == 0 || self.failed {
             return;
         }
         if self.flushed.saturating_add(self.pos) > MAX_JSON_OUTPUT_BYTES {
-            self.failed = true;
-            self.cur.truncate(self.pos);
+            self.fail();
             return;
         }
         self.cur.truncate(self.pos);
@@ -263,8 +271,7 @@ impl JsonBuf {
         let next_len = CHUNK_BYTES.min(remaining);
         let mut fresh = Vec::new();
         if fresh.try_reserve_exact(next_len).is_err() {
-            self.failed = true;
-            self.cur.truncate(self.pos);
+            self.fail();
             return;
         }
         fresh.resize(next_len, 0);
@@ -278,6 +285,7 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn reserve_cur(&mut self, extra: usize) {
         if self.failed {
             return;
@@ -285,8 +293,7 @@ impl JsonBuf {
         let needed = self.pos.saturating_add(extra);
         let limit = MAX_JSON_OUTPUT_BYTES.saturating_sub(self.flushed);
         if needed > limit {
-            self.failed = true;
-            self.cur.truncate(self.pos);
+            self.fail();
             return;
         }
         let target = needed
@@ -297,28 +304,38 @@ impl JsonBuf {
             if target > self.cur.capacity()
                 && self.cur.try_reserve_exact(target - self.cur.len()).is_err()
             {
-                self.failed = true;
-                self.cur.truncate(self.pos);
+                self.fail();
                 return;
             }
             self.cur.resize(target, 0);
         }
     }
 
+    // Flushes a full chunk and grows the buffer, so every slow path shares one copy.
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
+    fn slow_room(&mut self, need: usize) -> bool {
+        if self.pos >= CHUNK_BYTES {
+            self.flush_chunk();
+        }
+        let room = CHUNK_BYTES - self.pos;
+        let want = need.min(room);
+        if self.cur.len() - self.pos < want {
+            self.reserve_cur(want);
+        }
+        !self.failed
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn push_byte_slow(&mut self, byte: u8) {
         if let Some(wide) = self.wide.as_mut() {
             wide.push(u16::from(byte));
             return;
         }
-        if self.pos >= CHUNK_BYTES {
-            self.flush_chunk();
-        }
-        if self.pos == self.cur.len() {
-            self.reserve_cur(1);
-        }
-        if self.failed {
+        if !self.slow_room(1) {
             return;
         }
         self.cur[self.pos] = byte;
@@ -327,6 +344,7 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn push_latin1_slow(&mut self, bytes: &[u8]) {
         if self.ascii && !bytes.is_ascii() {
             self.ascii = false;
@@ -336,24 +354,20 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn push_bytes_slow(&mut self, mut bytes: &[u8]) {
         if let Some(wide) = self.wide.as_mut() {
             wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
             return;
         }
         while !bytes.is_empty() {
-            if self.pos >= CHUNK_BYTES {
-                self.flush_chunk();
-            }
-            let room = CHUNK_BYTES - self.pos;
-            let want = bytes.len().min(room);
-            if self.cur.len() - self.pos < want {
-                self.reserve_cur(want);
-            }
-            if self.failed {
+            if !self.slow_room(bytes.len()) {
                 return;
             }
-            let take = want.min(self.cur.len() - self.pos);
+            let take = bytes
+                .len()
+                .min(CHUNK_BYTES - self.pos)
+                .min(self.cur.len() - self.pos);
             let end = self.pos + take;
             self.cur[self.pos..end].copy_from_slice(&bytes[..take]);
             self.pos = end;
@@ -363,6 +377,7 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn push_utf16_slow(&mut self, units: &[u16]) {
         let mut wide = Vec::new();
         if let Some(chunks) = self.chunks.take() {

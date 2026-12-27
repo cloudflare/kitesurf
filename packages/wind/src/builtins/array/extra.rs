@@ -8,6 +8,38 @@ use super::format::{array_to_locale_string, array_to_string};
 use super::ops;
 use super::*;
 
+const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
+    MethodSpec::direct("at", ops::at),
+    MethodSpec::direct("indexOf", ops::index_of),
+    MethodSpec::direct("lastIndexOf", ops::rindex),
+    MethodSpec::direct("includes", ops::includes),
+    MethodSpec::direct("find", array_find),
+    MethodSpec::direct("findIndex", array_find_index),
+    MethodSpec::direct("findLast", array_find_last),
+    MethodSpec::direct("findLastIndex", array_find_last_index),
+    MethodSpec::direct("forEach", array_for_each),
+    MethodSpec::direct("map", array_map),
+    MethodSpec::direct("filter", array_filter),
+    MethodSpec::direct("every", array_every),
+    MethodSpec::direct("some", array_some),
+    MethodSpec::direct("reduce", array_reduce),
+    MethodSpec::direct("reduceRight", array_reduce_right),
+    MethodSpec::direct("flat", array_flat),
+    MethodSpec::direct("flatMap", array_flat_map),
+    MethodSpec::direct("concat", array_concat),
+    MethodSpec::direct("slice", array_slice),
+    MethodSpec::direct("join", array_join),
+    MethodSpec::direct("toString", array_to_string),
+    MethodSpec::direct("toLocaleString", array_to_locale_string),
+    MethodSpec::direct("toReversed", ops::reversed),
+    MethodSpec::direct("toSorted", ops::sorted),
+    MethodSpec::direct("toSpliced", ops::spliced),
+    MethodSpec::direct("with", ops::with_index),
+    MethodSpec::direct("keys", ops::keys),
+    MethodSpec::direct("entries", ops::entries),
+    MethodSpec::direct("values", ops::values),
+];
+
 #[inline(never)]
 #[optimize(size)]
 pub(super) fn install_extra(
@@ -18,35 +50,7 @@ pub(super) fn install_extra(
     iterator_atom: Atom,
 ) {
     let proto = Value::from_object(array_proto);
-    method(vm, host, proto, "at", ops::at);
-    method(vm, host, proto, "indexOf", ops::index_of);
-    method(vm, host, proto, "lastIndexOf", ops::rindex);
-    method(vm, host, proto, "includes", ops::includes);
-    method(vm, host, proto, "find", array_find);
-    method(vm, host, proto, "findIndex", array_find_index);
-    method(vm, host, proto, "findLast", array_find_last);
-    method(vm, host, proto, "findLastIndex", array_find_last_index);
-    method(vm, host, proto, "forEach", array_for_each);
-    method(vm, host, proto, "map", array_map);
-    method(vm, host, proto, "filter", array_filter);
-    method(vm, host, proto, "every", array_every);
-    method(vm, host, proto, "some", array_some);
-    method(vm, host, proto, "reduce", array_reduce);
-    method(vm, host, proto, "reduceRight", array_reduce_right);
-    method(vm, host, proto, "flat", array_flat);
-    method(vm, host, proto, "flatMap", array_flat_map);
-    method(vm, host, proto, "concat", array_concat);
-    method(vm, host, proto, "slice", array_slice);
-    method(vm, host, proto, "join", array_join);
-    method(vm, host, proto, "toString", array_to_string);
-    method(vm, host, proto, "toLocaleString", array_to_locale_string);
-    method(vm, host, proto, "toReversed", ops::reversed);
-    method(vm, host, proto, "toSorted", ops::sorted);
-    method(vm, host, proto, "toSpliced", ops::spliced);
-    method(vm, host, proto, "with", ops::with_index);
-    method(vm, host, proto, "keys", ops::keys);
-    method(vm, host, proto, "entries", ops::entries);
-    method(vm, host, proto, "values", ops::values);
+    install_methods(vm, host, proto, ARRAY_PROTO_EXTRA_METHODS);
     let values_atom = vm.atoms.intern("values");
     let Ok(values_fn) = get_property(vm, host, proto, values_atom) else {
         return;

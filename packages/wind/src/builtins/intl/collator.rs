@@ -559,6 +559,8 @@ fn s_locale_upper(
 ) -> R<Value> {
     locale_case(vm, host, this, args, false)
 }
+#[inline(never)]
+#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
     method(vm, host, proto, "localeCompare", s_locale_compare);
     method(vm, host, proto, "toLocaleLowerCase", s_locale_lower);

@@ -135,6 +135,7 @@ pub(crate) fn builtin_tag(vm: &mut Vm, host: Host<'_>, value: Value) -> R<&'stat
     })
 }
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_stdlib_tags(vm: &mut Vm, host: Host<'_>) {
     let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
     for (name, text) in [("Map", "Map"), ("Set", "Set"), ("WeakMap", "WeakMap"), ("WeakSet", "WeakSet"), ("Promise", "Promise"), ("BigInt", "BigInt")] {
@@ -945,6 +946,7 @@ const PROTO_METHODS: &[MethodSpec] = &[
 ];
 /// Installs the full `Object` constructor, static methods, and prototype API.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_object_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let Some(object_proto) = intrinsics.object_proto.or(vm.intrinsics.object_proto) else { return };
     let _ = with_roots(vm, |vm| -> R<()> {

@@ -520,13 +520,14 @@ fn finish_trap_fast_inner(
 
 /// Runs a plain JS trap from Rust when `trap` is a closure that needs only a frame.
 /// Returns `None` for every other callee so the general call path keeps its rules.
+#[cold]
 #[inline(never)]
-pub(crate) fn call_plain_trap<const N: usize>(
+pub(crate) fn call_plain_trap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     trap: Value,
     handler: Value,
-    args: [Value; N],
+    args: &[Value],
 ) -> Option<Result<Value, JsError>> {
     let target = find_plain(vm, trap.as_object()?)?;
     Some(invoke_trap_fast(vm, host, &target, handler, args))
@@ -534,13 +535,14 @@ pub(crate) fn call_plain_trap<const N: usize>(
 
 /// Runs a plain JS proxy trap from Rust with a minimal stack frame and stack-depth guard.
 /// Keeps 512-deep Wasm recursion safe while bypassing `call_value_weighted` and `push_from_rust`.
+#[cold]
 #[inline(never)]
-fn invoke_trap_fast<const N: usize>(
+fn invoke_trap_fast(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     target: &Target,
     handler: Value,
-    args: [Value; N],
+    args: &[Value],
 ) -> Result<Value, JsError> {
     let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 2) else {
         return Err(JsError::new(
@@ -557,7 +559,7 @@ fn invoke_trap_fast<const N: usize>(
     let base = vm.register_top();
     let place = Place {
         flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED,
-        ..Place::new(base, N)
+        ..Place::new(base, args.len())
     };
     start::push(vm, target, place);
     start::pass(vm, base, handler, &args);
@@ -614,7 +616,7 @@ pub(crate) fn fast_proxy_get(
         host,
         &target,
         data.handler,
-        [data.target, key, receiver],
+        &[data.target, key, receiver],
     );
     let result = match outcome {
         Ok(result) => result,
@@ -663,7 +665,7 @@ pub(crate) fn fast_proxy_set(
         host,
         &target,
         data.handler,
-        [data.target, key, value, receiver],
+        &[data.target, key, value, receiver],
     );
     let result = match outcome {
         Ok(result) => result,
@@ -711,7 +713,7 @@ pub(crate) fn fast_proxy_has(
     if atom.is_symbol() {
         vm.root_atom(atom);
     }
-    let outcome = invoke_trap_fast(vm, host, &target, data.handler, [data.target, key]);
+    let outcome = invoke_trap_fast(vm, host, &target, data.handler, &[data.target, key]);
     let result = match outcome {
         Ok(result) => result,
         Err(error) => {
@@ -752,7 +754,7 @@ pub(crate) fn fast_proxy_delete(
     if atom.is_symbol() {
         vm.root_atom(atom);
     }
-    let outcome = invoke_trap_fast(vm, host, &target, data.handler, [data.target, key]);
+    let outcome = invoke_trap_fast(vm, host, &target, data.handler, &[data.target, key]);
     let result = match outcome {
         Ok(result) => result,
         Err(error) => {

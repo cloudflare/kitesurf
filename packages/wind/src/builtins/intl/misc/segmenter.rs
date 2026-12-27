@@ -368,6 +368,8 @@ fn segmenter_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value])
         Ok(out.finish())
     })
 }
+#[inline(never)]
+#[optimize(size)]
 pub(in super::super) fn install_segmenter(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "Segmenter", segmenter_ctor, 0, |vm, pv| {
         add_method(vm, pv, "segment", segment_method, 1);
