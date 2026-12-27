@@ -44,6 +44,11 @@ use super::form_data::install_form_data;
 use super::blob::{install_blob, install_file_reader};
 use super::streams::install_streams;
 use super::navigator_screen::{install_navigator, install_screen};
+use super::audio::install_audio;
+use super::indexed_db::install_indexed_db;
+use super::viewport_navigation::install_viewport_navigation;
+use super::browser_caps::install_browser_caps;
+use super::webrtc_fonts::install_webrtc_fonts;
 use super::window::install_window;
 
 fn window_frame_count() -> usize {
@@ -211,6 +216,12 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_network(vm, host);
     install_worker(vm, host);
     install_window(vm, host);
+    let global = global_object_value(vm);
+    install_audio(vm, host, global);
+    install_indexed_db(vm, host, global);
+    install_viewport_navigation(vm, host, global);
+    install_browser_caps(vm, host, global);
+    install_webrtc_fonts(vm, host, global);
     install_window_frames(vm, host);
     install_iframe_window_methods(vm, host);
 }

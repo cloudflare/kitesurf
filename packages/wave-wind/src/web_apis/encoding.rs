@@ -32,7 +32,7 @@ use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
     get_hidden, get_hidden_string, get_prop_named, global_value, new_object_with_proto,
-    proto_of_global, str_value, this_obj, value_to_number,
+    proto_of_global, set_prop_named, str_value, this_obj, value_to_number,
 };
 
 // ---------------------------------------------------------------------------
@@ -875,6 +875,316 @@ fn is_instance_of_global(
     Ok(false)
 }
 
+fn data_clone_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, message: &str) -> JsError {
+    throw_dom_exception(vm, host, "DataCloneError", message)
+}
+
+fn call_method_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    name: &str,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let func = get_prop_named(vm, host, target, name)?;
+    vm.call_value(func, target, args, host)
+}
+
+fn collect_iterator_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iterator: Value,
+) -> Result<Vec<Value>, JsError> {
+    let next = get_prop_named(vm, host, iterator, "next")?;
+    let mut values = Vec::new();
+    loop {
+        let step = vm.call_value(next, iterator, &[], host)?;
+        if get_prop_named(vm, host, step, "done")?
+            .as_bool()
+            .unwrap_or(false)
+        {
+            break;
+        }
+        values.push(get_prop_named(vm, host, step, "value")?);
+    }
+    Ok(values)
+}
+
+fn clone_array_buffer_view(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<Value, JsError> {
+    let is_data_view = is_instance_of_global(vm, host, id, "DataView")?;
+    let buffer = get_prop_named(vm, host, value, "buffer")?;
+    let cloned_buffer = structured_clone_inner(vm, host, buffer, seen)?;
+    let byte_offset = get_prop_named(vm, host, value, "byteOffset")?;
+    let length_name = if is_data_view { "byteLength" } else { "length" };
+    let length = get_prop_named(vm, host, value, length_name)?;
+    let ctor = get_prop_named(vm, host, value, "constructor")?;
+    if !ctor.is_object() || !is_callable(vm, ctor) {
+        return Err(data_clone_error(vm, host, "Object cannot be cloned"));
+    }
+    let clone =
+        vm.construct_value_with_target(host, ctor, &[cloned_buffer, byte_offset, length], ctor)?;
+    seen.insert(id.raw(), clone);
+    Ok(clone)
+}
+
+fn clone_regexp(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<Value, JsError> {
+    let source = get_prop_named(vm, host, value, "source")?;
+    let flags = get_prop_named(vm, host, value, "flags")?;
+    let ctor = global_value(vm, "RegExp");
+    let clone = vm.construct_value_with_target(host, ctor, &[source, flags], ctor)?;
+    seen.insert(id.raw(), clone);
+    Ok(clone)
+}
+
+fn clone_map(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, "Map");
+    let clone = vm.construct_value_with_target(host, ctor, &[], ctor)?;
+    seen.insert(id.raw(), clone);
+    let iterator = call_method_value(vm, host, value, "entries", &[])?;
+    for pair in collect_iterator_values(vm, host, iterator)? {
+        let key = get_element(vm, host, pair, Value::from_i32(0))?;
+        let item = get_element(vm, host, pair, Value::from_i32(1))?;
+        let cloned_key = structured_clone_inner(vm, host, key, seen)?;
+        let cloned_item = structured_clone_inner(vm, host, item, seen)?;
+        call_method_value(vm, host, clone, "set", &[cloned_key, cloned_item])?;
+    }
+    Ok(clone)
+}
+
+fn clone_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, "Set");
+    let clone = vm.construct_value_with_target(host, ctor, &[], ctor)?;
+    seen.insert(id.raw(), clone);
+    let iterator = call_method_value(vm, host, value, "values", &[])?;
+    for item in collect_iterator_values(vm, host, iterator)? {
+        let cloned = structured_clone_inner(vm, host, item, seen)?;
+        call_method_value(vm, host, clone, "add", &[cloned])?;
+    }
+    Ok(clone)
+}
+
+fn clone_own_properties(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+    target: Value,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<(), JsError> {
+    let keys = own_property_keys(vm, host, source)?;
+    for key in keys {
+        let Some(sid) = key.as_string() else {
+            continue;
+        };
+        let key_text = vm.heap.strings.to_rust_string_lossy(sid);
+        let atom = vm.intern(&key_text);
+        let item = get_property(vm, host, source, atom)?;
+        let cloned = structured_clone_inner(vm, host, item, seen)?;
+        let _ = set_property(vm, host, target, atom, cloned, false);
+    }
+    Ok(())
+}
+
+fn clone_error(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+    is_dom_exception: bool,
+) -> Result<Value, JsError> {
+    let message = get_prop_named(vm, host, value, "message")?;
+    let clone = if is_dom_exception {
+        let name = get_prop_named(vm, host, value, "name")?;
+        let ctor = global_value(vm, "DOMException");
+        vm.construct_value_with_target(host, ctor, &[message, name], ctor)?
+    } else {
+        let mut ctor = get_prop_named(vm, host, value, "constructor")?;
+        if !ctor.is_object() || !is_callable(vm, ctor) {
+            ctor = global_value(vm, "Error");
+        }
+        vm.construct_value_with_target(host, ctor, &[message], ctor)?
+    };
+    seen.insert(id.raw(), clone);
+    clone_own_properties(vm, host, value, clone, seen)?;
+    Ok(clone)
+}
+
+fn clone_blob(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+    is_file: bool,
+) -> Result<Value, JsError> {
+    let bytes_value = get_hidden(vm, host, id, "__ks_blob_bytes")?;
+    if !bytes_value.is_object() {
+        return Err(data_clone_error(vm, host, "Object cannot be cloned"));
+    }
+    let bytes = read_bytes_value(vm, host, bytes_value)?;
+    let type_text = get_hidden_string(vm, host, id, "__ks_blob_type")?.unwrap_or_default();
+    let uint8 = make_uint8_array(vm, host, &bytes)?;
+    let parts = make_js_array(vm, host, &[uint8], None);
+    let options = new_object_with_proto(vm, None);
+    let options_value = Value::from_object(options);
+    let type_value = str_value(vm, &type_text);
+    set_prop_named(vm, host, options_value, "type", type_value)?;
+    let clone = if is_file {
+        let name = get_prop_named(vm, host, value, "name")?;
+        let last_modified = get_prop_named(vm, host, value, "lastModified")?;
+        set_prop_named(vm, host, options_value, "lastModified", last_modified)?;
+        let ctor = global_value(vm, "File");
+        vm.construct_value_with_target(host, ctor, &[parts, name, options_value], ctor)?
+    } else {
+        let ctor = global_value(vm, "Blob");
+        vm.construct_value_with_target(host, ctor, &[parts, options_value], ctor)?
+    };
+    seen.insert(id.raw(), clone);
+    Ok(clone)
+}
+
+fn clone_plain_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<Value, JsError> {
+    let clone_id = {
+        let __p = vm.intrinsics.object_proto;
+        new_object_with_proto(vm, __p)
+    };
+    let clone = Value::from_object(clone_id);
+    seen.insert(id.raw(), clone);
+    clone_own_properties(vm, host, value, clone, seen)?;
+    Ok(clone)
+}
+
+fn clone_default_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    id: ObjectId,
+    seen: &mut FxHashMap<u32, Value>,
+) -> Result<Value, JsError> {
+    if is_instance_of_global(vm, host, id, "DOMException")? {
+        return clone_error(vm, host, value, id, seen, true);
+    }
+    if is_instance_of_global(vm, host, id, "Error")? {
+        return clone_error(vm, host, value, id, seen, false);
+    }
+    if is_instance_of_global(vm, host, id, "File")? {
+        return clone_blob(vm, host, value, id, seen, true);
+    }
+    if is_instance_of_global(vm, host, id, "Blob")? {
+        return clone_blob(vm, host, value, id, seen, false);
+    }
+    clone_plain_object(vm, host, value, id, seen)
+}
+
+fn collect_transfer_list(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+    replacements: &mut FxHashMap<u32, Value>,
+    originals: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    if options.is_nullish() {
+        return Ok(());
+    }
+    if !options.is_object() {
+        return Err(data_clone_error(vm, host, "options must be an object"));
+    }
+    let transfer = get_prop_named(vm, host, options, "transfer")?;
+    if transfer.is_undefined() {
+        return Ok(());
+    }
+    if !transfer.is_object() {
+        return Err(data_clone_error(vm, host, "transfer is not a sequence"));
+    }
+    let len = array_len(vm, host, transfer);
+    for i in 0..len {
+        let entry = get_element(vm, host, transfer, Value::from_i32(i as i32))?;
+        let Some(entry_id) = entry.as_object() else {
+            return Err(data_clone_error(
+                vm,
+                host,
+                "Transferable is not an ArrayBuffer",
+            ));
+        };
+        if vm.heap.kind_of(entry_id) != ObjectKind::ArrayBuffer
+            || is_instance_of_global(vm, host, entry_id, "SharedArrayBuffer")?
+        {
+            return Err(data_clone_error(
+                vm,
+                host,
+                "Transferable is not an ArrayBuffer",
+            ));
+        }
+        if replacements.contains_key(&entry_id.raw()) {
+            return Err(data_clone_error(
+                vm,
+                host,
+                "Duplicate transferable in transfer list",
+            ));
+        }
+        let detached = get_prop_named(vm, host, entry, "detached")?
+            .as_bool()
+            .unwrap_or(false);
+        if detached {
+            return Err(data_clone_error(
+                vm,
+                host,
+                "ArrayBuffer is already detached",
+            ));
+        }
+        let bytes = read_bytes_value(vm, host, entry)?;
+        let view = make_uint8_array(vm, host, &bytes)?;
+        let buffer = get_prop_named(vm, host, view, "buffer")?;
+        replacements.insert(entry_id.raw(), buffer);
+        originals.push(entry);
+    }
+    Ok(())
+}
+
+fn detach_transferred_buffers(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    originals: &[Value],
+) -> Result<(), JsError> {
+    for &original in originals {
+        let transfer = get_prop_named(vm, host, original, "transfer")?;
+        if is_callable(vm, transfer) {
+            let _ = vm.call_value(transfer, original, &[], host)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn structured_clone_inner(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -882,12 +1192,7 @@ pub(super) fn structured_clone_inner(
     seen: &mut FxHashMap<u32, Value>,
 ) -> Result<Value, JsError> {
     if value.is_symbol() {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "DataCloneError",
-            "Symbol cannot be cloned",
-        ));
+        return Err(data_clone_error(vm, host, "Symbol cannot be cloned"));
     }
     if !value.is_object() {
         return Ok(value);
@@ -900,23 +1205,13 @@ pub(super) fn structured_clone_inner(
     }
     let kind = vm.heap.kind_of(id);
     if is_callable(vm, value) {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "DataCloneError",
-            "Function cannot be cloned",
-        ));
+        return Err(data_clone_error(vm, host, "Function cannot be cloned"));
     }
     if is_instance_of_global(vm, host, id, "Event")?
         || is_instance_of_global(vm, host, id, "URL")?
         || is_instance_of_global(vm, host, id, "URLSearchParams")?
     {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "DataCloneError",
-            "Object cannot be cloned",
-        ));
+        return Err(data_clone_error(vm, host, "Object cannot be cloned"));
     }
     match kind {
         ObjectKind::Array => {
@@ -930,69 +1225,29 @@ pub(super) fn structured_clone_inner(
             }
             Ok(array)
         }
-        ObjectKind::ArrayBuffer | ObjectKind::TypedArray => {
+        ObjectKind::ArrayBuffer => {
             let bytes = read_bytes_value(vm, host, value)?;
             let view = make_uint8_array(vm, host, &bytes)?;
-            if kind == ObjectKind::ArrayBuffer {
-                let buffer = get_prop_named(vm, host, view, "buffer")?;
-                seen.insert(id.raw(), buffer);
-                Ok(buffer)
-            } else {
-                let ctor = get_prop_named(vm, host, value, "constructor")?;
-                let len = array_len(vm, host, value);
-                if ctor.is_object()
-                    && is_callable(vm, ctor)
-                    && let Ok(clone) = vm.construct_value_with_target(
-                        host,
-                        ctor,
-                        &[Value::from_u32(len as u32)],
-                        ctor,
-                    )
-                {
-                    seen.insert(id.raw(), clone);
-                    for i in 0..len {
-                        let item = get_element(vm, host, value, Value::from_i32(i as i32))?;
-                        let _ =
-                            set_element(vm, host, clone, Value::from_i32(i as i32), item, false);
-                    }
-                    return Ok(clone);
-                }
-                seen.insert(id.raw(), view);
-                Ok(view)
-            }
+            let buffer = get_prop_named(vm, host, view, "buffer")?;
+            seen.insert(id.raw(), buffer);
+            Ok(buffer)
         }
+        ObjectKind::TypedArray => clone_array_buffer_view(vm, host, value, id, seen),
         ObjectKind::Date => {
             let get_time = get_prop_named(vm, host, value, "getTime")?;
             let time = vm.call_value(get_time, value, &[], host)?;
             let date_ctor = global_value(vm, "Date");
-            vm.construct_value_with_target(host, date_ctor, &[time], date_ctor)
-        }
-        ObjectKind::Host | ObjectKind::DomNode => Err(throw_dom_exception(
-            vm,
-            host,
-            "DataCloneError",
-            "Object cannot be cloned",
-        )),
-        _ => {
-            let clone_id = {
-                let __p = vm.intrinsics.object_proto;
-                new_object_with_proto(vm, __p)
-            };
-            let clone = Value::from_object(clone_id);
+            let clone = vm.construct_value_with_target(host, date_ctor, &[time], date_ctor)?;
             seen.insert(id.raw(), clone);
-            let keys = own_property_keys(vm, host, value)?;
-            for key in keys {
-                let Some(sid) = key.as_string() else {
-                    continue;
-                };
-                let key_text = vm.heap.strings.to_rust_string_lossy(sid);
-                let atom = vm.intern(&key_text);
-                let item = get_property(vm, host, value, atom)?;
-                let cloned = structured_clone_inner(vm, host, item, seen)?;
-                let _ = set_property(vm, host, clone, atom, cloned, false);
-            }
             Ok(clone)
         }
+        ObjectKind::RegExp => clone_regexp(vm, host, value, id, seen),
+        ObjectKind::Map => clone_map(vm, host, value, id, seen),
+        ObjectKind::Set => clone_set(vm, host, value, id, seen),
+        ObjectKind::Host | ObjectKind::DomNode => {
+            Err(data_clone_error(vm, host, "Object cannot be cloned"))
+        }
+        _ => clone_default_object(vm, host, value, id, seen),
     }
 }
 
@@ -1003,7 +1258,11 @@ pub(super) fn structured_clone_native(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let mut seen = FxHashMap::default();
-    structured_clone_inner(vm, host, arg(args, 0), &mut seen)
+    let mut originals = Vec::new();
+    collect_transfer_list(vm, host, arg(args, 1), &mut seen, &mut originals)?;
+    let result = structured_clone_inner(vm, host, arg(args, 0), &mut seen)?;
+    detach_transferred_buffers(vm, host, &originals)?;
+    Ok(result)
 }
 
 #[cfg(test)]

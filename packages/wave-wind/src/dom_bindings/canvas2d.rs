@@ -25,16 +25,16 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, set_element};
 
 use crate::dom_bindings::helpers::{
-    arg, arg_f64, arg_str, ctor_illegal, declare_hidden_proto, element_tag, f64_of, get_internal,
-    get_prop, global_value, hidden_proto, install_to_string_tag, make_plain_object,
-    make_plain_object_with_proto, resolved_promise, set_internal, str_of, str_value,
-    throw_dom_exception, try_str_of,
+    arg, arg_f64, arg_str, arg_u32, ctor_illegal, declare_hidden_proto, element_tag, f64_of,
+    get_internal, get_prop, global_proto, global_value, hidden_proto, install_to_string_tag,
+    make_plain_object, make_plain_object_with_proto, resolved_promise, set_attr_raw, set_internal,
+    set_reflector_proto, str_of, str_value, this_node, throw_dom_exception, try_str_of, wrap_node,
 };
 use crate::state::{
-    WaveWindState, install_ctor, install_method, make_js_array, make_proto, type_error, with_state,
-    with_state_mut,
+    WaveWindState, install_ctor, install_data, install_method, make_js_array, make_proto,
+    type_error, with_state, with_state_mut,
 };
-use crate::traits::{WaveElement, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use crate::wind_interface;
 
 const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -6449,6 +6449,178 @@ fn create_image_bitmap(
     Ok(resolved_promise(vm, host, bitmap))
 }
 
+// ---------------------------------------------------------------------------
+// OffscreenCanvas bindings
+// ---------------------------------------------------------------------------
+
+fn offscreen_canvas_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let ctor = global_value(vm, host, "OffscreenCanvas");
+    if !this.is_object() || this != ctor {
+        return Err(type_error("Constructor requires 'new'"));
+    }
+    let width = arg_u32(vm, host, args, 0);
+    let height = arg_u32(vm, host, args, 1);
+    let node = with_state_mut(|s| s.page.create_element(LocalName::from("canvas")));
+    set_attr_raw(vm, node, "width", &width.to_string());
+    set_attr_raw(vm, node, "height", &height.to_string());
+    ensure_surface(node.raw(), width, height);
+    let value = wrap_node(vm, node);
+    let proto = hidden_proto(vm, "__ks_offscreen_canvas_proto");
+    set_reflector_proto(vm, value, proto);
+    Ok(value)
+}
+
+fn canvas_snapshot_pixels(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    node: NodeId,
+) -> (u32, u32, Vec<u8>) {
+    let raw = node.raw();
+    if crate::webgl::has_webgl_context(raw)
+        && let Some(snapshot) = crate::webgl::decode_dom_image_rgba8(vm, host, value)
+    {
+        return snapshot;
+    }
+    let (width, height) = with_surface_dims_or_attrs(raw, node);
+    let pixels = rasterize_canvas(raw, 0)
+        .map(|pixels| pixels.as_ref().clone())
+        .unwrap_or_else(|| vec![0u8; (width as usize) * (height as usize) * 4]);
+    (width, height, pixels)
+}
+
+fn clear_canvas_for_bitmap_transfer(raw: u32) {
+    CANVAS_STORE.with(|cell| {
+        if let Some(surface) = cell.borrow_mut().get_mut(&raw) {
+            surface.ops.clear();
+            surface.raster_cache = None;
+            surface.tainted = false;
+        }
+    });
+    mark_canvas_mutated();
+}
+
+fn offscreen_transfer_to_image_bitmap(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let (width, height, pixels) = canvas_snapshot_pixels(vm, host, this, node);
+    clear_canvas_for_bitmap_transfer(node.raw());
+    Ok(make_bitmap_value(vm, host, width, height, pixels))
+}
+
+fn blob_options(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, options: Value) -> (String, f64) {
+    let mut mime = String::from("image/png");
+    let mut quality = 0.92;
+    if !options.is_object() {
+        return (mime, quality);
+    }
+    if let Ok(kind) = get_prop(vm, host, options, "type")
+        && !kind.is_undefined()
+    {
+        let raw = str_of(vm, host, kind);
+        let essence = raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        mime = match essence.as_str() {
+            "image/jpeg" | "image/jpg" => String::from("image/jpeg"),
+            "image/webp" => String::from("image/webp"),
+            _ => String::from("image/png"),
+        };
+    }
+    if let Ok(value) = get_prop(vm, host, options, "quality")
+        && !value.is_undefined()
+    {
+        let q = f64_of(vm, host, value);
+        if q.is_finite() && (0.0..=1.0).contains(&q) {
+            quality = q;
+        }
+    }
+    (mime, quality)
+}
+
+fn encode_blob_bytes(width: u32, height: u32, pixels: &[u8], mime: &str, quality: f64) -> Vec<u8> {
+    use image::{ExtendedColorType, ImageEncoder};
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if pixels.len() < expected {
+        return Vec::new();
+    }
+    let encoder_pixels = &pixels[..expected];
+    let mut out = Vec::new();
+    match mime {
+        "image/jpeg" => {
+            let mut rgb = Vec::with_capacity(expected / 4 * 3);
+            for chunk in encoder_pixels.chunks_exact(4) {
+                let alpha = f32::from(chunk[3]) / 255.0;
+                rgb.push((f32::from(chunk[0]) * alpha).round() as u8);
+                rgb.push((f32::from(chunk[1]) * alpha).round() as u8);
+                rgb.push((f32::from(chunk[2]) * alpha).round() as u8);
+            }
+            let level = (quality * 100.0).round().clamp(1.0, 100.0) as u8;
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, level);
+            let _ = encoder.write_image(&rgb, width, height, ExtendedColorType::Rgb8);
+        }
+        "image/webp" => {
+            let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+            let _ = encoder.write_image(encoder_pixels, width, height, ExtendedColorType::Rgba8);
+        }
+        _ => {
+            let encoder = image::codecs::png::PngEncoder::new(&mut out);
+            let _ = encoder.write_image(encoder_pixels, width, height, ExtendedColorType::Rgba8);
+        }
+    }
+    out
+}
+
+fn make_blob_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    bytes: &[u8],
+    content_type: &str,
+) -> Value {
+    let mut items = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        items.push(Value::from_i32(i32::from(byte)));
+    }
+    let data = make_js_array(vm, host, &items, None);
+    let proto = global_proto(vm, host, "Blob");
+    let blob = make_plain_object_with_proto(vm, host, proto, &[]);
+    let type_value = str_value(vm, content_type);
+    set_internal(vm, host, blob, "__ks_blob_type", type_value);
+    set_internal(vm, host, blob, "__ks_blob_bytes", data);
+    blob
+}
+
+fn offscreen_convert_to_blob(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let (mime, quality) = blob_options(vm, host, arg(args, 0));
+    let (width, height, pixels) = canvas_snapshot_pixels(vm, host, this, node);
+    let bytes = encode_blob_bytes(width, height, &pixels, &mime, quality);
+    let blob = make_blob_value(vm, host, &bytes, &mime);
+    Ok(resolved_promise(vm, host, blob))
+}
+
 fn matrix_from_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -10153,6 +10325,16 @@ wind_interface! {
 }
 
 wind_interface! {
+    fn install_offscreen_canvas_proto_entries(vm, host, proto) {
+        prop "width" => (super::canvas_width_get, super::canvas_width_set);
+        prop "height" => (super::canvas_height_get, super::canvas_height_set);
+        method "getContext" => super::canvas_get_context;
+        method "transferToImageBitmap" => offscreen_transfer_to_image_bitmap;
+        method "convertToBlob" => offscreen_convert_to_blob;
+    }
+}
+
+wind_interface! {
     fn install_dommatrix_readonly_entries(vm, host, proto) {
         method "multiply" => matrix_multiply;
         method "translate" => matrix_translate;
@@ -10226,6 +10408,30 @@ fn install_imagebitmap_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_to_string_tag(vm, host, proto, "ImageBitmap");
     install_imagebitmap_proto_entries(vm, host, proto);
     install_ctor(vm, host, "ImageBitmap", proto, ctor_illegal);
+}
+
+fn install_offscreen_canvas_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let parent = with_state(|s| s.protos.event_target);
+    let proto = make_proto(vm, parent);
+    declare_hidden_proto(vm, "__ks_offscreen_canvas_proto", proto);
+    install_to_string_tag(vm, host, proto, "OffscreenCanvas");
+    install_offscreen_canvas_proto_entries(vm, host, proto);
+    install_ctor(vm, host, "OffscreenCanvas", proto, offscreen_canvas_ctor);
+    let ctx_ctor = global_value(vm, host, "CanvasRenderingContext2D");
+    if let Some(global) = vm.global_object
+        && ctx_ctor.is_object()
+    {
+        install_data(
+            vm,
+            host,
+            global,
+            "OffscreenCanvasRenderingContext2D",
+            ctx_ctor,
+            true,
+            false,
+            true,
+        );
+    }
 }
 
 fn install_matrix_axis_prop(
@@ -10343,6 +10549,7 @@ pub(crate) fn install_canvas_media(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         return;
     }
     install_context_proto(vm, host);
+    install_offscreen_canvas_proto(vm, host);
     install_path2d_proto(vm, host);
     install_text_metrics_proto(vm, host);
     install_imagedata_proto(vm, host);
@@ -10406,5 +10613,68 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(result, "ok");
+    }
+
+    #[test]
+    fn offscreen_canvas_draws_2d_pixels_and_transfers_image_bitmap() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        let metrics = engine.load_page(
+            "https://example.test/",
+            "<!doctype html><html><body></body></html>",
+            &[],
+            false,
+            false,
+        );
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var offscreen = new OffscreenCanvas(8, 8);
+                    var ctx = offscreen.getContext('2d');
+                    ctx.fillStyle = '#00ff00';
+                    ctx.fillRect(0, 0, 8, 8);
+                    var pixel = ctx.getImageData(0, 0, 1, 1).data;
+                    var bitmap = offscreen.transferToImageBitmap();
+                    var alias = OffscreenCanvasRenderingContext2D ===
+                        CanvasRenderingContext2D;
+                    return [
+                        pixel[0], pixel[1], pixel[2], pixel[3],
+                        bitmap.width, bitmap.height, alias
+                    ].join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "0,255,0,255,8,8,true");
+    }
+
+    #[test]
+    fn offscreen_canvas_convert_to_blob_returns_png_blob() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        let metrics = engine.load_page(
+            "https://example.test/",
+            "<!doctype html><html><body></body></html>",
+            &[],
+            false,
+            false,
+        );
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let started = engine
+            .eval_js(
+                r#"(function(){
+                    var offscreen = new OffscreenCanvas(4, 4);
+                    var ctx = offscreen.getContext('2d');
+                    ctx.fillStyle = '#ff0000';
+                    ctx.fillRect(0, 0, 4, 4);
+                    window.__offscreenBlob = '';
+                    offscreen.convertToBlob({ type: 'image/png' }).then(function(blob){
+                        window.__offscreenBlob = blob.type + ':' + (blob.size > 0);
+                    });
+                    return 'ok';
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(started, "ok");
+        let info = engine.eval_js("window.__offscreenBlob").expect("eval");
+        assert_eq!(info, "image/png:true");
     }
 }

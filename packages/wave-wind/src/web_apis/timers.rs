@@ -160,23 +160,6 @@ pub(super) fn cancel_idle_callback(
     clear_timer(vm, host, this, args)
 }
 
-pub(super) fn set_immediate(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let callback = arg(args, 0);
-    Ok(timer_schedule(
-        vm,
-        0.0,
-        None,
-        callback,
-        timer_args(args),
-        false,
-    ))
-}
-
 pub(super) fn queue_microtask_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

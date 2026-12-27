@@ -118,6 +118,15 @@ pub(super) fn nav_send_beacon(
     Ok(Value::FALSE)
 }
 
+pub(super) fn nav_get_gamepads(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(make_js_array(vm, host, &[Value::NULL; 4], None))
+}
+
 const_str_getter!(nav_language_getter, "en-US");
 const_str_getter!(nav_platform_getter, "Cloudflare Workers");
 const_str_getter!(nav_vendor_getter, "Google Inc.");
@@ -165,6 +174,7 @@ wind_interface! {
         readonly "deviceMemory" => nav_device_memory_getter;
         readonly "maxTouchPoints" => nav_max_touch_points_getter;
         method "sendBeacon" => nav_send_beacon;
+        method "getGamepads" => nav_get_gamepads;
     }
 }
 

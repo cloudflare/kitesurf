@@ -42,6 +42,11 @@ mod form_data;
 mod blob;
 mod streams;
 mod navigator_screen;
+mod audio;
+mod indexed_db;
+mod viewport_navigation;
+mod browser_caps;
+mod webrtc_fonts;
 mod window;
 mod install;
 

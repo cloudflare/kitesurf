@@ -24,7 +24,7 @@ use crate::state::{
 use crate::traits::WaveDocument;
 
 use super::helpers::{
-    arg, arg_string, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
+    arg, arg_string, bool_val, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
     global_object_value, global_value, new_object_with_proto, promise_reject, promise_resolve,
     set_prop_named, str_value, to_bool, value_to_number, value_to_string, viewport_size,
 };
@@ -33,7 +33,7 @@ use super::event_dispatch::{dispatch_event_override, dispatch_window_event_value
 use super::messaging::post_window_message;
 use super::timers::{
     cancel_animation_frame, cancel_idle_callback, clear_timer, queue_microtask_native,
-    request_animation_frame, request_idle_callback, set_immediate, set_interval, set_timeout,
+    request_animation_frame, request_idle_callback, set_interval, set_timeout,
 };
 use super::selection::get_selection;
 use super::dom_exception::throw_dom_exception;
@@ -454,6 +454,54 @@ pub(super) fn window_noop(
     Ok(Value::UNDEFINED)
 }
 
+fn window_find(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::FALSE)
+}
+
+pub(super) fn window_is_secure_context_getter(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let secure = with_state(|s| {
+        let url = &s.url;
+        url.scheme() == "https"
+            || url.as_str() == "about:blank"
+            || matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+    });
+    Ok(bool_val(secure))
+}
+
+pub(super) fn window_client_information_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    get_global_prop(vm, host, "navigator")
+}
+
+fn install_bar_prop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, global: ObjectId, name: &str) {
+    let bar = new_object_with_proto(vm, None);
+    install_data(vm, host, bar, "visible", Value::TRUE, true, true, true);
+    install_data(
+        vm,
+        host,
+        global,
+        name,
+        Value::from_object(bar),
+        true,
+        true,
+        true,
+    );
+}
+
 pub(super) fn window_get_selection(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -846,8 +894,6 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         request_idle_callback,
     );
     install_method(vm, host, global, "cancelIdleCallback", cancel_idle_callback);
-    install_method(vm, host, global, "setImmediate", set_immediate);
-    install_method(vm, host, global, "clearImmediate", clear_timer);
     let existing_microtask =
         get_global_prop(vm, host, "queueMicrotask").unwrap_or(Value::UNDEFINED);
     if !is_callable(vm, existing_microtask) {
@@ -856,6 +902,65 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, global, "btoa", btoa_native);
     install_method(vm, host, global, "atob", atob_native);
     install_method(vm, host, global, "structuredClone", structured_clone_native);
+    install_accessor(
+        vm,
+        host,
+        global,
+        "isSecureContext",
+        Some(window_is_secure_context_getter),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        global,
+        "clientInformation",
+        Some(window_client_information_getter),
+        None,
+    );
+    install_data(
+        vm,
+        host,
+        global,
+        "originAgentCluster",
+        Value::TRUE,
+        true,
+        true,
+        true,
+    );
+    let status_value = str_value(vm, "");
+    install_data(vm, host, global, "status", status_value, true, true, true);
+    let external_id = new_object_with_proto(vm, None);
+    install_data(
+        vm,
+        host,
+        global,
+        "external",
+        Value::from_object(external_id),
+        true,
+        true,
+        true,
+    );
+    for name in [
+        "locationbar",
+        "menubar",
+        "personalbar",
+        "scrollbars",
+        "statusbar",
+        "toolbar",
+    ] {
+        install_bar_prop(vm, host, global, name);
+    }
+    for name in ["screenX", "screenY", "screenLeft", "screenTop"] {
+        install_data(vm, host, global, name, Value::from_i32(0), true, true, true);
+    }
+    for name in ["moveTo", "moveBy", "resizeTo", "resizeBy"] {
+        install_named_method(vm, host, global, name, window_noop, 2);
+    }
+    for name in ["captureEvents", "releaseEvents"] {
+        install_named_method(vm, host, global, name, window_noop, 0);
+    }
+    install_named_method(vm, host, global, "find", window_find, 0);
     install_window_prototype_chain(vm, host, global);
 }
 
@@ -1575,10 +1680,17 @@ impl WindowScrollIdl for WindowScrollBinding<'_> {
     fn structuredClone(
         &self,
         value: Value,
-        _options: Option<StructuredSerializeOptions>,
+        options: Option<StructuredSerializeOptions>,
     ) -> Result<Value, JsError> {
-        self.ctx
-            .with(|vm, host| structured_clone_native(vm, host, Value::UNDEFINED, &[value]))
+        self.ctx.with(|vm, host| match options {
+            Some(options) => {
+                let opts = new_object_with_proto(vm, None);
+                let opts_value = Value::from_object(opts);
+                set_prop_named(vm, host, opts_value, "transfer", options.transfer)?;
+                structured_clone_native(vm, host, Value::UNDEFINED, &[value, opts_value])
+            }
+            None => structured_clone_native(vm, host, Value::UNDEFINED, &[value]),
+        })
     }
 
     fn fetch(&self, input: Value, init: Option<RequestInit>) -> Result<Value, JsError> {

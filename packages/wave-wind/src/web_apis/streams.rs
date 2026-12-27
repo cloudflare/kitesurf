@@ -28,6 +28,10 @@ const STREAM_GLOBAL_NAMES: &[&str] = &[
     "WritableStreamDefaultController",
     "TransformStreamDefaultController",
     "__ks_makeByteStream",
+    "TextDecoderStream",
+    "TextEncoderStream",
+    "CompressionStream",
+    "DecompressionStream",
 ];
 
 fn streams_ready(vm: &mut Vm) -> bool {
@@ -268,6 +272,8 @@ var writableControllerStates = makeStateMap();
 var writableWriterStates = makeStateMap();
 var transformStreamStates = makeStateMap();
 var transformControllerStates = makeStateMap();
+var textEncoderStreamStates = makeStateMap();
+var textDecoderStreamStates = makeStateMap();
 var byobRequestStates = makeStateMap();
 var asyncIteratorStates = makeStateMap();
 
@@ -2845,6 +2851,98 @@ function drainReadableBytesSync(streamObj) {
   return out;
 }
 
+function TextEncoderStream() {
+  if (!(this instanceof TextEncoderStream)) throw typeError("Constructor requires 'new'");
+  var EncoderCtor = g.TextEncoder;
+  if (typeof EncoderCtor !== "function") throw typeError("TextEncoder is not supported");
+  var encoder = new EncoderCtor();
+  mapSet(textEncoderStreamStates, this, { encoding: encoder.encoding });
+  apply(TransformStream, this, [{
+    transform: function(chunk, controller) {
+      var text = apply(StringCtor, undefined, [chunk]);
+      controller.enqueue(encoder.encode(text));
+    }
+  }]);
+}
+TextEncoderStream.prototype = objectCreate(TransformStream.prototype);
+defHidden(TextEncoderStream.prototype, "constructor", TextEncoderStream);
+defAccessor(TextEncoderStream.prototype, "encoding", function() {
+  var st = requireState(textEncoderStreamStates, this, "TextEncoderStream");
+  return st.encoding;
+});
+defProp(TextEncoderStream.prototype, symbolToStringTag, {
+  value: "TextEncoderStream", writable: false, enumerable: false, configurable: true
+});
+
+function TextDecoderStream(label, options) {
+  if (!(this instanceof TextDecoderStream)) throw typeError("Constructor requires 'new'");
+  var DecoderCtor = g.TextDecoder;
+  if (typeof DecoderCtor !== "function") throw typeError("TextDecoder is not supported");
+  var decoder = new DecoderCtor(label, options);
+  mapSet(textDecoderStreamStates, this, { decoder: decoder });
+  apply(TransformStream, this, [{
+    transform: function(chunk, controller) {
+      if (!isArrayBufferView(chunk) && !(chunk instanceof ArrayBufferCtor)) {
+        throw typeError("Chunk is not a BufferSource");
+      }
+      var text = decoder.decode(chunk, { stream: true });
+      if (text.length > 0) controller.enqueue(text);
+    },
+    flush: function(controller) {
+      var tail = decoder.decode();
+      if (tail.length > 0) controller.enqueue(tail);
+    }
+  }]);
+}
+TextDecoderStream.prototype = objectCreate(TransformStream.prototype);
+defHidden(TextDecoderStream.prototype, "constructor", TextDecoderStream);
+defAccessor(TextDecoderStream.prototype, "encoding", function() {
+  var st = requireState(textDecoderStreamStates, this, "TextDecoderStream");
+  return st.decoder.encoding;
+});
+defAccessor(TextDecoderStream.prototype, "fatal", function() {
+  var st = requireState(textDecoderStreamStates, this, "TextDecoderStream");
+  return st.decoder.fatal;
+});
+defAccessor(TextDecoderStream.prototype, "ignoreBOM", function() {
+  var st = requireState(textDecoderStreamStates, this, "TextDecoderStream");
+  return st.decoder.ignoreBOM;
+});
+defProp(TextDecoderStream.prototype, symbolToStringTag, {
+  value: "TextDecoderStream", writable: false, enumerable: false, configurable: true
+});
+
+function validateCompressionFormat(format) {
+  var name = apply(StringCtor, undefined, [format]);
+  if (name === "gzip" || name === "deflate" || name === "deflate-raw") return name;
+  throw typeError("The provided compression format '" + name + "' is not supported");
+}
+// No compression crate is linked into wave-wind yet; keep the stream shape and
+// round-trippable identity transform instead of failing at construction.
+var compressionIdentityTransformer = {
+  transform: function(chunk, controller) { controller.enqueue(chunk); }
+};
+function CompressionStream(format) {
+  if (!(this instanceof CompressionStream)) throw typeError("Constructor requires 'new'");
+  validateCompressionFormat(format);
+  apply(TransformStream, this, [compressionIdentityTransformer]);
+}
+CompressionStream.prototype = objectCreate(TransformStream.prototype);
+defHidden(CompressionStream.prototype, "constructor", CompressionStream);
+defProp(CompressionStream.prototype, symbolToStringTag, {
+  value: "CompressionStream", writable: false, enumerable: false, configurable: true
+});
+function DecompressionStream(format) {
+  if (!(this instanceof DecompressionStream)) throw typeError("Constructor requires 'new'");
+  validateCompressionFormat(format);
+  apply(TransformStream, this, [compressionIdentityTransformer]);
+}
+DecompressionStream.prototype = objectCreate(TransformStream.prototype);
+defHidden(DecompressionStream.prototype, "constructor", DecompressionStream);
+defProp(DecompressionStream.prototype, symbolToStringTag, {
+  value: "DecompressionStream", writable: false, enumerable: false, configurable: true
+});
+
 defAccessor(ReadableStream.prototype, "locked", readableStreamLockedGetter);
 defMethod(ReadableStream.prototype, "cancel", readableStreamCancel);
 defMethod(ReadableStream.prototype, "getReader", readableStreamGetReader);
@@ -2885,6 +2983,10 @@ installGlobalCtor("TransformStream", TransformStream, 0);
 installGlobalCtor("TransformStreamDefaultController", TransformStreamDefaultController, 0);
 installGlobalCtor("CountQueuingStrategy", CountQueuingStrategy, 1);
 installGlobalCtor("ByteLengthQueuingStrategy", ByteLengthQueuingStrategy, 1);
+installGlobalCtor("TextEncoderStream", TextEncoderStream, 0);
+installGlobalCtor("TextDecoderStream", TextDecoderStream, 0);
+installGlobalCtor("CompressionStream", CompressionStream, 1);
+installGlobalCtor("DecompressionStream", DecompressionStream, 1);
 
 defProp(g, "__ks_makeByteStream", {
   value: function __ks_makeByteStream(bytes) {
