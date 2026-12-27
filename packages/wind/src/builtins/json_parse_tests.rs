@@ -971,7 +971,9 @@ fn reviver_nested_interleaved_and_context() {
         "6|[1,2,null,null,null,9]"
     );
     assert_eq!(
-        eval(r#"JSON.stringify(JSON.parse('{"a":1}', new Proxy((k, v) => v * 2, {})))"#),
+        eval(
+            r#"JSON.stringify(JSON.parse('{"a":1}', new Proxy((k, v) => typeof v === 'number' ? v * 2 : v, {})))"#,
+        ),
         r#"{"a":2}"#
     );
     assert_eq!(

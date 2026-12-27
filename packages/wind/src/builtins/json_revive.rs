@@ -5,14 +5,14 @@
 //! Fast reviver walk: plain-object slots and dense array elements are read and
 //! written directly, so the generic property path only runs for exotic objects.
 
-use super::json_codec::JsonSources;
+use crate::builtins::json_codec::JsonSources;
 use super::{
     R, create_json_property, delete_json_property, format_u64, internalize, internalize_known, sval,
 };
 use crate::atom::Atom;
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::shape::ShapeId;
+use crate::value::ShapeId;
 use crate::value::{ObjectId, Value};
 use crate::vm::name_lists::{ShapeKey, own_shape_keys};
 use crate::vm::plain_object::assign;
@@ -103,7 +103,7 @@ fn read_slot(vm: &Vm, id: ObjectId, atom: Atom, offset: u16) -> Option<Value> {
     if slot.offset != offset || slot.flags.is_accessor() {
         return None;
     }
-    Some(super::json_codec::read_plain_property_fast(
+    Some(crate::builtins::json_codec::read_plain_property_fast(
         &vm.heap, id, &header, offset,
     ))
 }

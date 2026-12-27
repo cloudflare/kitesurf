@@ -142,6 +142,7 @@ pub(super) struct Serializer<'a> {
     pub(super) array_proto_plain: bool,
     pub(super) date_proto_plain: bool,
     pub(super) other_plain_protos: SmallVec<[ObjectId; 8]>,
+    pub(super) picked: Option<super::picked::PickedState<'a>>,
 }
 
 pub(crate) fn json_stringify_direct(
@@ -170,6 +171,7 @@ pub(crate) fn json_stringify_direct(
         array_proto_plain,
         date_proto_plain,
         other_plain_protos: SmallVec::new(),
+        picked: None,
     };
     let result = {
         let ctx = Ctx {

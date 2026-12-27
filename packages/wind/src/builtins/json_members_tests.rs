@@ -487,7 +487,7 @@ fn picked_stringify_fast_path_and_edge_cases() {
         ),
         (
             "JSON.stringify({ a: 1, toJSON() { return { a: 2, b: 3 }; } }, ['a', 'b'])",
-            r#"{"a":2}"#,
+            r#"{"a":2,"b":3}"#,
         ),
         (
             "JSON.stringify({ a: [{ a: 1, b: 2 }, { b: 3, a: 4 }] }, ['a', 'b'])",
@@ -495,7 +495,7 @@ fn picked_stringify_fast_path_and_edge_cases() {
         ),
         (
             "var o = { a: 1, b: { a: 2, c: 3 } }; JSON.stringify(o, ['b', 'a'])",
-            r#"{"b":{"a":2}}"#,
+            r#"{"b":{"a":2},"a":1}"#,
         ),
     ]);
     let error = crate::eval_fresh("var o = { a: 1 }; o.self = o; JSON.stringify(o, ['self'])")

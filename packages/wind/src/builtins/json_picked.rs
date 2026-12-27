@@ -28,7 +28,7 @@ pub(super) struct PickedKey {
 
 pub(super) struct PickedList {
     pub(super) keys: Vec<PickedKey>,
-    pub(super) bytes: SmallVec<[u8; 32]>,
+    pub(super) bytes: Vec<u8>,
 }
 
 /// Per-shape slot cache for the property list. `last_shape` is `ShapeId::DICT`
@@ -42,7 +42,7 @@ pub(super) struct PickedState<'a> {
 fn empty_picked() -> PickedList {
     PickedList {
         keys: Vec::new(),
-        bytes: SmallVec::new(),
+        bytes: Vec::new(),
     }
 }
 
