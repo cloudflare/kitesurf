@@ -203,7 +203,7 @@ fn latin1_encoding_matches_the_wide_path_and_checks_the_limit() {
         heap.strings.code_units(wide_id)
     );
     assert!(matches!(
-        encode_latin1_long(b"abc", 0, COMP_SAFE, 2),
+        encode_latin1_long(b"abc", 0, &COMP_EXTRA, 2),
         Err(err) if err.kind == ErrorKind::RangeError
     ));
 }
