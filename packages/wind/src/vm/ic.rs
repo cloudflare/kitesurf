@@ -494,8 +494,8 @@ pub(super) fn view_own(
 #[inline(never)]
 fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> Value {
     let base = view_cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells`; `trim_pages` only
+    // drops trailing free pages on full GC, and no allocation runs while `cells` is held.
     unsafe {
         let shape_word = *cells.add(base as usize);
         if (shape_word as u32) != shape.0 || shape == ShapeId::DICT {
