@@ -232,3 +232,70 @@ fn write_helpers_for_fresh_objects_leave_the_clean_mark_clear() {
     heap.set_payload_fresh(id, 0x0003_0000_0000_0007);
     assert_eq!(heap.header(id).payload, 0x0003_0000_0000_0007);
 }
+
+#[test]
+fn checked_next_page_end_enforces_max_granules_bounds() {
+    let page = PAGE_GRANULES as usize;
+    let max = crate::heap::MAX_GRANULES;
+    assert!(max.is_multiple_of(page));
+    assert_eq!(checked_next_page_end(page, max), 2 * page);
+    assert_eq!(checked_next_page_end(max - page, max), max);
+    let panic = std::panic::catch_unwind(|| checked_next_page_end(max - page + 1, max));
+    assert!(panic.is_err());
+    let panic = std::panic::catch_unwind(|| checked_next_page_end(max, max));
+    assert!(panic.is_err());
+    let panic = std::panic::catch_unwind(|| checked_next_page_end(usize::MAX, max));
+    assert!(panic.is_err());
+}
+
+#[test]
+fn take_from_next_page_rejects_growth_past_max_granules_and_still_reuses_empty_pages() {
+    struct MaxGranulesGuard(usize);
+    impl MaxGranulesGuard {
+        fn new(limit: usize) -> Self {
+            let previous = crate::heap::TEST_MAX_GRANULES.with(|cell| cell.replace(limit));
+            Self(previous)
+        }
+    }
+    impl Drop for MaxGranulesGuard {
+        fn drop(&mut self) {
+            crate::heap::TEST_MAX_GRANULES.with(|cell| cell.set(self.0));
+        }
+    }
+
+    let page = PAGE_GRANULES as usize;
+    let cap = 2 * page;
+    let _guard = MaxGranulesGuard::new(cap);
+    let mut heap = Heap::new();
+    assert_eq!(heap.cells.len(), page);
+    let first = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+    let frame = heap.roots.push_frame();
+    heap.roots.push(Value::from_object(first));
+    assert_eq!(heap.cells.len(), cap);
+    assert_eq!(heap.page_class.len(), 2);
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary))
+    }));
+    let panic = panic.expect_err("growth past the cap must panic");
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    assert!(
+        message.contains("the heap is too large for another page"),
+        "unexpected panic message: {message}"
+    );
+    assert_eq!(heap.cells.len(), cap);
+    assert_eq!(heap.page_class.len(), 2);
+    assert!(heap.is_live(first));
+
+    heap.roots.pop_frame(frame);
+    crate::gc::collect(&mut heap, &[], &mut crate::host::NoopHostHooks);
+    heap.complete_sweep();
+
+    let reused = heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
+    assert_eq!(heap.cells.len(), cap);
+    assert!(heap.is_live(reused));
+}

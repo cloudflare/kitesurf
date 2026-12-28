@@ -10,7 +10,7 @@ use super::trim::MIN_TRIM_BYTES;
 use super::{
     ElementsArena, FLAG_CLEAN, FLAG_EXOTIC, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
     GRANULE_BYTES, Heap, ObjHeader, ObjectKind, PAGE_GRANULES, PAGE_SHIFT, SLAB_CLASSES, SlabClass,
-    UpvalListId, upval_slab::UpvalSlab,
+    UpvalListId, checked_next_page_end, max_granules, upval_slab::UpvalSlab,
 };
 use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 
@@ -586,10 +586,11 @@ impl Heap {
         if let Some(start) = self.take_empty_page_for_class(class) {
             return start;
         }
-        let start = self.cells.len() as u32;
+        let start = self.cells.len();
+        let end = checked_next_page_end(start, max_granules());
         self.reserve_granules(PAGE_GRANULES as usize);
-        self.cells
-            .resize(start as usize + PAGE_GRANULES as usize, [0u64; 2]);
+        self.cells.resize(end, [0u64; 2]);
+        let start = start as u32;
         self.page_class.push(class as u8);
         self.pages.used.push(start >> PAGE_SHIFT);
         let stride = class.granules_per_cell();
