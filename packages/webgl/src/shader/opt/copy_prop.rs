@@ -475,7 +475,7 @@ pub(super) fn single_def_copies(shader: &CompiledShader) -> RegMap<u16> {
     if copies.is_empty() {
         return RegMap::default();
     }
-    op_bits.sort_unstable_by_key(|&(op, _)| op);
+    crate::keyed_sort::sort_by_u64_key(&mut op_bits, |&(op, _)| u64::from(op));
 
     let ins = must_reach(ops, &op_bits, bits);
 

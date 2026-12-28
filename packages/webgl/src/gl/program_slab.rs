@@ -27,29 +27,38 @@ pub struct StringSlab {
     blocks: Box<[(Span, u32)]>,
 }
 
+/// Stable name sort shared by location and block pairs so one sort is compiled.
+fn sort_by_name(pairs: &mut [(String, i64)]) {
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+}
+
 impl StringSlab {
     /// Packs uniform `(name, location)` pairs and block names into one payload.
     /// Duplicate location names keep their first location, matching the old map insert.
-    pub fn build(mut locations: Vec<(String, i32)>, blocks: Vec<String>) -> Self {
-        locations.sort_by(|left, right| left.0.cmp(&right.0));
+    pub fn build(locations: Vec<(String, i32)>, blocks: Vec<String>) -> Self {
+        let mut locations: Vec<(String, i64)> = locations
+            .into_iter()
+            .map(|(name, location)| (name, i64::from(location)))
+            .collect();
+        sort_by_name(&mut locations);
         locations.dedup_by(|left, right| left.0 == right.0);
         // The block index is its declaration order, so keep it across the sort.
-        let mut blocks: Vec<(String, u32)> = blocks
+        let mut blocks: Vec<(String, i64)> = blocks
             .into_iter()
             .enumerate()
-            .map(|(index, name)| (name, index as u32))
+            .map(|(index, name)| (name, index as i64))
             .collect();
-        blocks.sort_by(|left, right| left.0.cmp(&right.0));
+        sort_by_name(&mut blocks);
         let payload_len = locations.iter().map(|(name, _)| name.len()).sum::<usize>()
             + blocks.iter().map(|(name, _)| name.len()).sum::<usize>();
         let mut bytes = String::with_capacity(payload_len);
         let mut spans = Vec::with_capacity(locations.len());
         for (name, location) in &locations {
-            spans.push((push_name(&mut bytes, name), *location));
+            spans.push((push_name(&mut bytes, name), *location as i32));
         }
         let mut block_spans = Vec::with_capacity(blocks.len());
         for (name, index) in &blocks {
-            block_spans.push((push_name(&mut bytes, name), *index));
+            block_spans.push((push_name(&mut bytes, name), *index as u32));
         }
         Self {
             bytes: bytes.into_boxed_str(),

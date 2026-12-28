@@ -1859,7 +1859,9 @@ impl GlContext {
         if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
             return;
         }
-        inactive.sort_by_key(|&(id, _, last_use)| (last_use, id));
+        crate::keyed_sort::sort_by_u64_key(&mut inactive, |&(id, _, last_use)| {
+            (u64::from(last_use) << 32) | u64::from(id)
+        });
         for (id, _, _) in inactive {
             if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
                 break;

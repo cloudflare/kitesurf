@@ -177,7 +177,7 @@ pub(super) fn extend_over_loops(ops: &[Op], intervals: &mut [Option<Interval>], 
         .collect();
     // Innermost first, so an extension an inner loop forces is already in place when its enclosing
     // loop is checked and properly nested loops settle in one sweep.
-    loops.sort_by_key(|&(start, _)| std::cmp::Reverse(start));
+    crate::keyed_sort::sort_by_u64_key(&mut loops, |&(start, _)| u64::MAX - start as u64);
     let groups: Vec<usize> = (0..intervals.len())
         .filter(|&g| !pinned.get(g).copied().unwrap_or(false))
         .collect();
@@ -273,7 +273,9 @@ pub(super) fn allocate_registers(shader: &mut CompiledShader) {
     let mut setup_order: Vec<usize> = (0..groups.len())
         .filter(|&g| !pinned[g] && setup_intervals[g].is_some())
         .collect();
-    setup_order.sort_by_key(|&g| setup_intervals[g].map(|iv| iv.start));
+    crate::keyed_sort::sort_by_u64_key(&mut setup_order, |&g| {
+        setup_intervals[g].map_or(0, |iv| iv.start as u64 + 1)
+    });
     let mut setup_busy = Vec::new();
     for g in setup_order {
         let Some(iv) = setup_intervals[g] else {
@@ -294,7 +296,9 @@ pub(super) fn allocate_registers(shader: &mut CompiledShader) {
     let mut order: Vec<usize> = (0..groups.len())
         .filter(|&g| !pinned[g] && intervals[g].is_some())
         .collect();
-    order.sort_by_key(|&g| intervals[g].map(|iv| iv.start));
+    crate::keyed_sort::sort_by_u64_key(&mut order, |&g| {
+        intervals[g].map_or(0, |iv| iv.start as u64 + 1)
+    });
     let mut busy_until: Vec<usize> = Vec::new();
     for g in order {
         let Some(iv) = intervals[g] else { continue };
@@ -409,7 +413,7 @@ pub(super) fn copy_sources(
     }
     // Sharing a register is only safe when the copy runs before every read of `dst`; otherwise
     // the read would see the source where `dst` still holds its earlier value.
-    op_bits.sort_unstable_by_key(|&(op, _)| op);
+    crate::keyed_sort::sort_by_u64_key(&mut op_bits, |&(op, _)| u64::from(op));
     let ins = must_reach(&shader.ops, &op_bits, sources.len() as u32);
     let mut dominated = vec![true; sources.len()];
     let mut reads = Vec::new();
@@ -766,7 +770,7 @@ pub(super) fn rematerialize_round(
         shader.ops = ops;
         return false;
     }
-    inserts.sort_by_key(|&(at, _)| at);
+    crate::keyed_sort::sort_by_u64_key(&mut inserts, |&(at, _)| at as u64);
     let mut out = Vec::with_capacity(ops.len() + inserts.len());
     let mut remap = vec![0u32; ops.len() + 1];
     let mut pending = inserts.into_iter().peekable();

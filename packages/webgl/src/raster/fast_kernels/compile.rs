@@ -2938,7 +2938,7 @@ pub(super) fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option
     let mut regs: Vec<Option<RVal>> = vec![None; fs.num_regs];
     // Sorted register ids keep runs of adjacent literal registers adjacent in the window.
     let mut inits: Vec<(u16, f32)> = fs.const_inits.clone();
-    inits.sort_by_key(|&(r, _)| r);
+    crate::keyed_sort::sort_by_u64_key(&mut inits, |&(r, _)| u64::from(r));
     for (r, value) in inits {
         let slot = alloc_const(&mut consts, &mut next_const, value)?;
         *regs.get_mut(r as usize)? = Some(RVal::Const(slot));

@@ -240,10 +240,13 @@ pub(super) fn hoist_loop_invariants(shader: &mut CompiledShader) {
     if loops.is_empty() || loops.len() > MAX_HOIST_LOOPS {
         return;
     }
-    loops.sort_by_key(|&(start, end)| end - start);
+    crate::keyed_sort::sort_by_u64_key(&mut loops, |&(start, end)| (end - start) as u64);
     let mut structured = vec![true; loops.len()];
     let mut by_start: Vec<usize> = (0..loops.len()).collect();
-    by_start.sort_unstable_by_key(|&i| (loops[i].0, core::cmp::Reverse(loops[i].1)));
+    crate::keyed_sort::sort_by_u64_key(&mut by_start, |&i| {
+        let (start, end) = loops[i];
+        ((start as u64) << 32) | u64::from(u32::MAX - end as u32)
+    });
     let mut open: Vec<usize> = Vec::with_capacity(loops.len());
     for idx in by_start {
         let (c, d) = loops[idx];

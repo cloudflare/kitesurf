@@ -76,7 +76,9 @@ fn varying_pack_vars(varyings: &[VaryingDesc]) -> Vec<PackVar> {
 /// Fits variables into a `max_rows` by 4 grid using the Appendix A.7 packing order.
 fn pack_rows(vars: impl IntoIterator<Item = PackVar>, max_rows: u32) -> bool {
     let mut vars: Vec<PackVar> = vars.into_iter().collect();
-    vars.sort_unstable_by(|a, b| b.cols.cmp(&a.cols).then(b.rows.cmp(&a.rows)));
+    crate::keyed_sort::sort_by_u64_key(&mut vars, |v| {
+        (u64::from(u32::MAX - v.cols) << 32) | u64::from(u32::MAX - v.rows)
+    });
     let max_rows = max_rows as usize;
     let mut grid = vec![0u8; max_rows];
     for var in vars {

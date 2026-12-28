@@ -12,6 +12,7 @@ pub mod cmd;
 pub mod draw_state;
 pub mod gl;
 pub(crate) mod gl_enums;
+mod keyed_sort;
 pub mod math;
 pub mod raster;
 pub mod shader;
