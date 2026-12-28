@@ -8,6 +8,13 @@ use super::plane::{linear_to_srgb_u8, srgb_to_linear_u8, ColorPlane};
 use super::state::Rect;
 use std::rc::Rc;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{
+    i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4_splat, i8x16_shuffle,
+    u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_shr, u64x2, u64x2_extract_lane,
+    u8x16_narrow_i16x8, v128,
+};
+
 /// Direct linear RGBA8 byte -> sRGB RGBA8 byte LUT for the RGB channels.
 #[rustfmt::skip]
 static LINEAR8_TO_SRGB8: [u8; 256] = [
@@ -346,6 +353,13 @@ impl RenderTarget {
                 src_gl_rect,
                 dst_gl_rect,
                 region,
+            )
+        {
+            return;
+        }
+        if linear
+            && blit_scaled_rgba8_linear_if_exact(
+                src_plane, dst_plane, src_dims, dst_dims, region, &mapping,
             )
         {
             return;
@@ -872,6 +886,483 @@ fn blit_color_from_generic(
     }
 }
 
+/// One destination column's linear source tap: left/right texel, right weight in `0..=256`.
+#[derive(Clone, Copy)]
+struct LinearTap {
+    x0: usize,
+    x1: usize,
+    wx1: u16,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    interior: bool,
+    valid: bool,
+}
+
+/// Exact per-column linear source tap matching `sample_bilinear`, quantized to `0..=256`.
+fn blit_linear_x_taps(region_x: i32, width: i32, mapping: &BlitMapping) -> Vec<LinearTap> {
+    let (col_min, col_max) = (mapping.col_min, mapping.col_max);
+    (0..width)
+        .map(|i| {
+            let gl_x = (region_x + i) as f32 + 0.5;
+            let sx = mapping.source_gl_x(gl_x);
+            let valid = mapping.contains_x(sx);
+            let cx = sx - 0.5;
+            let x0f = cx.floor();
+            let fx = (cx - x0f).clamp(0.0, 1.0);
+            let wx1 = (fx * 256.0 + 0.5) as u16;
+            let raw_x0 = x0f as i32;
+            let x0 = raw_x0.clamp(col_min, col_max) as usize;
+            let x1 = (raw_x0 + 1).clamp(col_min, col_max) as usize;
+            LinearTap {
+                x0,
+                x1,
+                wx1,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                interior: raw_x0 >= col_min && raw_x0 < col_max,
+                valid,
+            }
+        })
+        .collect()
+}
+
+/// One top-down RGBA8 source row as bytes, or `None` when `y` is outside the plane.
+fn rgba8_row(bytes: &[u8], width: i32, height: i32, y: i64, stride_bytes: usize) -> Option<&[u8]> {
+    if width <= 0 || y < 0 || y >= i64::from(height) {
+        return None;
+    }
+    let start = y as usize * stride_bytes;
+    bytes.get(start..start + stride_bytes)
+}
+
+/// One 4-byte texel at a byte offset, or transparent black when the slice is short.
+#[inline(always)]
+fn rgba8_pixel_at(row: &[u8], at: usize) -> [u8; 4] {
+    let Some(px) = row.get(at..at + 4) else {
+        return [0; 4];
+    };
+    let Ok(px) = <&[u8; 4]>::try_from(px) else {
+        return [0; 4];
+    };
+    *px
+}
+
+/// Loads two adjacent RGBA8 texels at byte offset `at` as one little-endian word.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn rgba8_pair_word(row: &[u8], at: usize) -> Option<u64> {
+    let bytes = row.get(at..at + 8)?;
+    let word = <&[u8; 8]>::try_from(bytes).ok()?;
+    Some(u64::from_le_bytes(*word))
+}
+
+/// Fixed-point bilinear blend matching the SIMD pair kernel's rounding exactly.
+#[inline(always)]
+fn blend_fixed_rgba8(
+    c00: [u8; 4],
+    c10: [u8; 4],
+    c01: [u8; 4],
+    c11: [u8; 4],
+    wx1: u16,
+    wy1: u16,
+) -> [u8; 4] {
+    let wx1 = u32::from(wx1);
+    let wy1 = u32::from(wy1);
+    let (wx0, wy0) = (256 - wx1, 256 - wy1);
+    let mut out = [0u8; 4];
+    for ch in 0..4 {
+        let top = (u32::from(c00[ch]) * wx0 + u32::from(c10[ch]) * wx1 + 128) >> 8;
+        let bot = (u32::from(c01[ch]) * wx0 + u32::from(c11[ch]) * wx1 + 128) >> 8;
+        out[ch] = ((top * wy0 + bot * wy1 + 128) >> 8) as u8;
+    }
+    out
+}
+
+/// One scalar linear output pixel, with tap indices already clamped to the source window.
+#[cold]
+#[inline(never)]
+fn blit_linear_pixel(row0: &[u8], row1: &[u8], tap: LinearTap, wy1: u16) -> [u8; 4] {
+    let (at0, at1) = (tap.x0 * 4, tap.x1 * 4);
+    blend_fixed_rgba8(
+        rgba8_pixel_at(row0, at0),
+        rgba8_pixel_at(row0, at1),
+        rgba8_pixel_at(row1, at0),
+        rgba8_pixel_at(row1, at1),
+        tap.wx1,
+        wy1,
+    )
+}
+
+/// First pixel of each `u64` lane in `v`, zero-extended to eight u16 lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pair_first_pixels(v: v128) -> v128 {
+    let s = i8x16_shuffle::<0, 1, 2, 3, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+    u16x8_extend_low_u8x16(s)
+}
+
+/// Second pixel of each `u64` lane in `v`, zero-extended to eight u16 lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pair_second_pixels(v: v128) -> v128 {
+    let s = i8x16_shuffle::<4, 5, 6, 7, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+    u16x8_extend_low_u8x16(s)
+}
+
+/// Fixed-point `(a * wa + b * wb + round) >> 8` over eight u16 lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend16(a: v128, b: v128, wa: v128, wb: v128, round: v128) -> v128 {
+    let sum = i16x8_add(i16x8_add(i16x8_mul(a, wa), i16x8_mul(b, wb)), round);
+    u16x8_shr(sum, 8)
+}
+
+/// 2x interior horizontal weights `(wx0, wx1, round)`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn linear_2x_weights() -> (v128, v128, v128) {
+    let wx1 = u64x2(0x00c0_00c0_00c0_00c0, 0x0040_0040_0040_0040);
+    (i16x8_sub(i16x8_splat(256), wx1), wx1, i16x8_splat(128))
+}
+
+/// Splits one row and its destination tail into `pairs` horizontal SIMD steps.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn interior_pair_slices<'a>(
+    row: &'a [u8],
+    dst_tail: &'a mut [u8],
+    pairs: usize,
+) -> Option<(&'a [[u8; 8]], &'a mut [[u8; 16]])> {
+    let (src_chunks, _) = row.as_chunks::<8>();
+    let src_chunks = src_chunks.get(..pairs + 1)?;
+    let (dst_chunks, _) = dst_tail.as_chunks_mut::<16>();
+    let dst_slice = dst_chunks.get_mut(..pairs)?;
+    Some((src_chunks, dst_slice))
+}
+
+/// Fixed-point bilinear blend of two destination pixels in one 128-bit step.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_pair_rgba8(a0: u64, b0: u64, a1: u64, b1: u64, wx1_a: u16, wx1_b: u16, wy1: u16) -> u64 {
+    let (v0, v1) = (u64x2(a0, b0), u64x2(a1, b1));
+    let pair_w = u32::from(wx1_a) | (u32::from(wx1_b) << 16);
+    let w = i32x4_splat(pair_w as i32);
+    let wx1 = i16x8_shuffle::<0, 0, 0, 0, 1, 1, 1, 1>(w, w);
+    let c256 = i16x8_splat(256);
+    let wx0 = i16x8_sub(c256, wx1);
+    let round = i16x8_splat(128);
+    let top = blend16(
+        pair_first_pixels(v0),
+        pair_second_pixels(v0),
+        wx0,
+        wx1,
+        round,
+    );
+    let bot = blend16(
+        pair_first_pixels(v1),
+        pair_second_pixels(v1),
+        wx0,
+        wx1,
+        round,
+    );
+    let wy = i16x8_splat(wy1 as i16);
+    let wy0 = i16x8_sub(c256, wy);
+    narrow_low_u64(blend16(top, bot, wy0, wy, round))
+}
+
+/// Scalar fixed-point blend of two RGBA8 pixels with `b` weight `w1` in `0..=256`.
+#[inline(always)]
+fn linear_2x_blend_pixel(a: [u8; 4], b: [u8; 4], w1: u32) -> [u8; 4] {
+    let w0 = 256 - w1;
+    let mut out = [0u8; 4];
+    for ch in 0..4 {
+        let sum = u32::from(a[ch]) * w0 + u32::from(b[ch]) * w1 + 128;
+        out[ch] = (sum >> 8) as u8;
+    }
+    out
+}
+
+/// Joins two RGBA8 pixels into one 8-byte block.
+#[inline(always)]
+fn linear_2x_pair_bytes(a: [u8; 4], b: [u8; 4]) -> [u8; 8] {
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// Horizontal blend of two destination pixels in one u16x8 step for exact 2x.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn linear_2x_h_u16x8(prev: u32, cur: u32, next: u32, wx0: v128, wx1: v128, round: v128) -> v128 {
+    let v = u64x2(
+        u64::from(prev) | (u64::from(cur) << 32),
+        u64::from(cur) | (u64::from(next) << 32),
+    );
+    let left = pair_first_pixels(v);
+    blend16(left, pair_second_pixels(v), wx0, wx1, round)
+}
+
+/// Narrows the low eight u16 lanes of `v` to the low `u64` of a byte vector.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn narrow_low_u64(v: v128) -> u64 {
+    u64x2_extract_lane::<0>(u8x16_narrow_i16x8(v, v))
+}
+
+/// Writes the horizontal pair for the last odd interior source pixel of an exact 2x row.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn linear_2x_odd_h_pair(row: &[u8], src_w: usize, out: &mut [u8; 16]) {
+    let cur_idx = src_w - 2;
+    let prev = linear_2x_row_word(row, cur_idx - 1);
+    let cur = linear_2x_row_word(row, cur_idx);
+    let next = linear_2x_row_word(row, cur_idx + 1);
+    let (wx0, wx1, round) = linear_2x_weights();
+    linear_2x_store16(out, linear_2x_h_u16x8(prev, cur, next, wx0, wx1, round));
+}
+
+/// One RGBA8 texel from a source row, or transparent black when out of range.
+#[inline(always)]
+fn linear_2x_row_texel(row: &[u8], index: usize) -> [u8; 4] {
+    let at = index * 4;
+    let Some(px) = row.get(at..at + 4) else {
+        return [0; 4];
+    };
+    let Ok(px) = <&[u8; 4]>::try_from(px) else {
+        return [0; 4];
+    };
+    *px
+}
+
+/// One little-endian RGBA8 texel word from a source row, or zero when out of range.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn linear_2x_row_word(row: &[u8], index: usize) -> u32 {
+    let at = index * 4;
+    let Some(word) = row.get(at..at + 4) else {
+        return 0;
+    };
+    let Ok(word) = <&[u8; 4]>::try_from(word) else {
+        return 0;
+    };
+    u32::from_le_bytes(*word)
+}
+
+/// Horizontal blend of four destination pixels from four source texels in two u16x8 vectors.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn linear_2x_h4_row(v: v128, wx0: v128, wx1: v128, round: v128) -> (v128, v128) {
+    let a = u16x8_extend_low_u8x16(v);
+    let b = u16x8_extend_high_u8x16(v);
+    let m = i16x8_shuffle::<4, 5, 6, 7, 8, 9, 10, 11>(a, b);
+    (
+        blend16(a, m, wx0, wx1, round),
+        blend16(m, b, wx0, wx1, round),
+    )
+}
+
+/// Stores one 16-byte vector as two little-endian `u64` halves of a 16-byte chunk.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn linear_2x_store16(out: &mut [u8; 16], bytes: v128) {
+    let (halves, _) = out.as_chunks_mut::<8>();
+    halves[0] = u64x2_extract_lane::<0>(bytes).to_le_bytes();
+    halves[1] = u64x2_extract_lane::<1>(bytes).to_le_bytes();
+}
+
+/// Writes the horizontal edge pixels of one source row for exact 2x: left, then right pair.
+#[inline(never)]
+fn linear_2x_row_h_edges(row: &[u8], src_w: usize, out: &mut [u8; 16]) {
+    if src_w == 1 {
+        let p = linear_2x_row_texel(row, 0);
+        out[..8].copy_from_slice(&linear_2x_pair_bytes(p, p));
+        out[8..].copy_from_slice(&linear_2x_pair_bytes(p, p));
+        return;
+    }
+    let first = linear_2x_row_texel(row, 0);
+    let second = linear_2x_row_texel(row, 1);
+    let before_last = linear_2x_row_texel(row, src_w - 2);
+    let last = linear_2x_row_texel(row, src_w - 1);
+    let p1 = linear_2x_blend_pixel(first, second, 64);
+    let p2 = linear_2x_blend_pixel(before_last, last, 192);
+    out[..8].copy_from_slice(&linear_2x_pair_bytes(first, p1));
+    out[8..].copy_from_slice(&linear_2x_pair_bytes(p2, last));
+}
+
+/// Splits a 16-byte edge block into its two little-endian pixel-pair words.
+#[inline(always)]
+fn linear_2x_edge_words(edges: &[u8; 16]) -> (u64, u64) {
+    let (halves, _) = edges.as_chunks::<8>();
+    (u64::from_le_bytes(halves[0]), u64::from_le_bytes(halves[1]))
+}
+
+/// Writes the left and right 8-byte edge pixel pairs into one destination row.
+#[inline(always)]
+fn linear_2x_store_edge_words(dst: &mut [u8], left: u64, right: u64) {
+    let (chunks, _) = dst.as_chunks_mut::<8>();
+    if let Some(first) = chunks.first_mut() {
+        *first = left.to_le_bytes();
+    }
+    if let Some(last) = chunks.last_mut() {
+        *last = right.to_le_bytes();
+    }
+}
+
+/// Horizontal filter of one source row for the clamped top or bottom destination row.
+fn linear_2x_row_single(row: &[u8], dst_row: &mut [u8], src_w: usize) {
+    let mut edges = [0u8; 16];
+    linear_2x_row_h_edges(row, src_w, &mut edges);
+    let (lo_word, hi_word) = linear_2x_edge_words(&edges);
+    linear_2x_store_edge_words(dst_row, lo_word, hi_word);
+    let interior = src_w.saturating_sub(2);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let (wx0, wx1, round) = linear_2x_weights();
+        let pairs = interior / 2;
+        if pairs > 0 {
+            let Some(tail) = dst_row.get_mut(8..) else {
+                return;
+            };
+            let Some((src_chunks, dst_slice)) = interior_pair_slices(row, tail, pairs) else {
+                return;
+            };
+            for (pair, out) in src_chunks.windows(2).zip(dst_slice.iter_mut()) {
+                let v = u64x2(u64::from_le_bytes(pair[0]), u64::from_le_bytes(pair[1]));
+                let (h0, h1) = linear_2x_h4_row(v, wx0, wx1, round);
+                linear_2x_store16(out, u8x16_narrow_i16x8(h0, h1));
+            }
+        }
+        if interior & 1 != 0 {
+            let mut h_bytes = [0u8; 16];
+            linear_2x_odd_h_pair(row, src_w, &mut h_bytes);
+            let (h_lo, _) = linear_2x_edge_words(&h_bytes);
+            let at = 8 + 16 * pairs;
+            if let Some(slot) = dst_row.get_mut(at..at + 8) {
+                slot.copy_from_slice(&h_lo.to_le_bytes());
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        if interior > 0 {
+            let mut prev = linear_2x_row_texel(row, 0);
+            let mut cur = linear_2x_row_texel(row, 1);
+            let (interior_chunks, _) = dst_row[8..].as_chunks_mut::<8>();
+            for (i, out) in interior_chunks.iter_mut().take(interior).enumerate() {
+                let next = linear_2x_row_texel(row, i + 2);
+                let even = linear_2x_blend_pixel(prev, cur, 192);
+                let odd = linear_2x_blend_pixel(cur, next, 64);
+                *out = linear_2x_pair_bytes(even, odd);
+                prev = cur;
+                cur = next;
+            }
+        }
+    }
+}
+
+/// Horizontal and vertical blend of two adjacent source rows for exact 2x.
+fn linear_2x_row_pair(top: &[u8], bot: &[u8], dst_a: &mut [u8], dst_b: &mut [u8], src_w: usize) {
+    let (mut top_edges, mut bot_edges) = ([0u8; 16], [0u8; 16]);
+    linear_2x_row_h_edges(top, src_w, &mut top_edges);
+    linear_2x_row_h_edges(bot, src_w, &mut bot_edges);
+    let (mut a_edges, mut b_edges) = ([0u8; 16], [0u8; 16]);
+    for i in 0..16 {
+        let t = u32::from(top_edges[i]);
+        let b = u32::from(bot_edges[i]);
+        a_edges[i] = ((t * 192 + b * 64 + 128) >> 8) as u8;
+        b_edges[i] = ((t * 64 + b * 192 + 128) >> 8) as u8;
+    }
+    let (a_lo, a_hi) = linear_2x_edge_words(&a_edges);
+    let (b_lo, b_hi) = linear_2x_edge_words(&b_edges);
+    linear_2x_store_edge_words(dst_a, a_lo, a_hi);
+    linear_2x_store_edge_words(dst_b, b_lo, b_hi);
+    let interior = src_w.saturating_sub(2);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let round = i16x8_splat(128);
+        let (w192, w64) = (i16x8_splat(192), i16x8_splat(64));
+        let pairs = interior / 2;
+        if pairs > 0 {
+            let (wx0, wx1, _) = linear_2x_weights();
+            let (Some(tail_a), Some(tail_b)) = (dst_a.get_mut(8..), dst_b.get_mut(8..)) else {
+                return;
+            };
+            let (Some((top_chunks, a_slice)), Some((bot_chunks, b_slice))) = (
+                interior_pair_slices(top, tail_a, pairs),
+                interior_pair_slices(bot, tail_b, pairs),
+            ) else {
+                return;
+            };
+            for (((tp, bp), out_a), out_b) in top_chunks
+                .windows(2)
+                .zip(bot_chunks.windows(2))
+                .zip(a_slice.iter_mut())
+                .zip(b_slice.iter_mut())
+            {
+                let vt = u64x2(u64::from_le_bytes(tp[0]), u64::from_le_bytes(tp[1]));
+                let vb = u64x2(u64::from_le_bytes(bp[0]), u64::from_le_bytes(bp[1]));
+                let (top0, top1) = linear_2x_h4_row(vt, wx0, wx1, round);
+                let (bot0, bot1) = linear_2x_h4_row(vb, wx0, wx1, round);
+                let a0 = blend16(top0, bot0, w192, w64, round);
+                let a1 = blend16(top1, bot1, w192, w64, round);
+                linear_2x_store16(out_a, u8x16_narrow_i16x8(a0, a1));
+                let b0 = blend16(top0, bot0, w64, w192, round);
+                let b1 = blend16(top1, bot1, w64, w192, round);
+                linear_2x_store16(out_b, u8x16_narrow_i16x8(b0, b1));
+            }
+        }
+        if interior & 1 != 0 {
+            let mut top_h = [0u8; 16];
+            let mut bot_h = [0u8; 16];
+            linear_2x_odd_h_pair(top, src_w, &mut top_h);
+            linear_2x_odd_h_pair(bot, src_w, &mut bot_h);
+            let (top_lo, top_hi) = linear_2x_edge_words(&top_h);
+            let (bot_lo, bot_hi) = linear_2x_edge_words(&bot_h);
+            let (h_top, h_bot) = (u64x2(top_lo, top_hi), u64x2(bot_lo, bot_hi));
+            let at = 8 + 16 * pairs;
+            if let (Some(slot_a), Some(slot_b)) =
+                (dst_a.get_mut(at..at + 8), dst_b.get_mut(at..at + 8))
+            {
+                let a_word = narrow_low_u64(blend16(h_top, h_bot, w192, w64, round));
+                let b_word = narrow_low_u64(blend16(h_top, h_bot, w64, w192, round));
+                slot_a.copy_from_slice(&a_word.to_le_bytes());
+                slot_b.copy_from_slice(&b_word.to_le_bytes());
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        if interior > 0 {
+            let mut top_prev = linear_2x_row_texel(top, 0);
+            let mut top_cur = linear_2x_row_texel(top, 1);
+            let mut bot_prev = linear_2x_row_texel(bot, 0);
+            let mut bot_cur = linear_2x_row_texel(bot, 1);
+            let (interior_a, _) = dst_a[8..].as_chunks_mut::<8>();
+            let (interior_b, _) = dst_b[8..].as_chunks_mut::<8>();
+            for (i, (out_a, out_b)) in interior_a
+                .iter_mut()
+                .zip(interior_b.iter_mut())
+                .take(interior)
+                .enumerate()
+            {
+                let top_next = linear_2x_row_texel(top, i + 2);
+                let bot_next = linear_2x_row_texel(bot, i + 2);
+                let te = linear_2x_blend_pixel(top_prev, top_cur, 192);
+                let to = linear_2x_blend_pixel(top_cur, top_next, 64);
+                let be = linear_2x_blend_pixel(bot_prev, bot_cur, 192);
+                let bo = linear_2x_blend_pixel(bot_cur, bot_next, 64);
+                *out_a = linear_2x_pair_bytes(
+                    linear_2x_blend_pixel(te, be, 64),
+                    linear_2x_blend_pixel(to, bo, 64),
+                );
+                *out_b = linear_2x_pair_bytes(
+                    linear_2x_blend_pixel(te, be, 192),
+                    linear_2x_blend_pixel(to, bo, 192),
+                );
+                top_prev = top_cur;
+                top_cur = top_next;
+                bot_prev = bot_cur;
+                bot_cur = bot_next;
+            }
+        }
+    }
+}
+
 /// Runs the full-plane exact 2x bilinear RGBA8 path when the blit matches it exactly.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -922,44 +1413,153 @@ fn blit_linear_2x_if_exact(
     true
 }
 
-/// Full-plane exact 2x bilinear RGBA8 upscale with constant 64/192 fixed-point weights.
+/// Full-plane exact 2x bilinear RGBA8 upscale with constant 64/192 weights.
 #[inline(never)]
 fn blit_linear_2x_plane(src: &[u8], dst: &mut [u8], src_w: usize, src_h: usize) {
     if src_w == 0 || src_h == 0 {
         return;
     }
-    let (sw, sh) = (src_w as i32, src_h as i32);
-    let texel = |x: i32, y: i32| -> [u8; 4] {
-        let col = x.clamp(0, sw - 1) as usize;
-        let row = y.clamp(0, sh - 1) as usize;
-        let at = (row * src_w + col) * 4;
-        let px = &src[at..at + 4];
-        [px[0], px[1], px[2], px[3]]
+    let src_row_bytes = src_w * 4;
+    let dst_row_bytes = src_w * 8;
+    let middle_bytes = dst_row_bytes * 2 * (src_h - 1);
+    let Some((first_src, rest_src)) = src.split_at_checked(src_row_bytes) else {
+        return;
     };
-    let blend = |a: [u8; 4], b: [u8; 4], w1: u32| -> [u8; 4] {
-        let w0 = 256 - w1;
-        let mut out = [0u8; 4];
-        for ch in 0..4 {
-            let sum = u32::from(a[ch]) * w0 + u32::from(b[ch]) * w1 + 128;
-            out[ch] = (sum >> 8) as u8;
+    let Some((first_dst, rest_dst)) = dst.split_at_mut_checked(dst_row_bytes) else {
+        return;
+    };
+    let Some((middle_dst, last_dst)) = rest_dst.split_at_mut_checked(middle_bytes) else {
+        return;
+    };
+    linear_2x_row_single(first_src, first_dst, src_w);
+    let mut prev_src = first_src;
+    let mut src_rest = rest_src;
+    let mut dst_rest = middle_dst;
+    let pair_bytes = dst_row_bytes * 2;
+    for _ in 1..src_h {
+        let Some((next_src, src_tail)) = src_rest.split_at_checked(src_row_bytes) else {
+            return;
+        };
+        let Some((pair, dst_tail)) = dst_rest.split_at_mut_checked(pair_bytes) else {
+            return;
+        };
+        let Some((row_a, row_b)) = pair.split_at_mut_checked(dst_row_bytes) else {
+            return;
+        };
+        linear_2x_row_pair(prev_src, next_src, row_a, row_b, src_w);
+        prev_src = next_src;
+        src_rest = src_tail;
+        dst_rest = dst_tail;
+    }
+    linear_2x_row_single(prev_src, last_dst, src_w);
+}
+
+/// Bilinear RGBA8 blit for non-sRGB planes, fixed-point and two pixels per SIMD step.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_scaled_rgba8_linear(
+    src: &[u8],
+    dst: &mut [u8],
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    region: Rect,
+    mapping: &BlitMapping,
+) {
+    let (src_w, src_h) = (src_dims.0 as i32, src_dims.1 as i32);
+    let (dst_w, dst_h) = (dst_dims.0 as i32, dst_dims.1 as i32);
+    let x_taps = blit_linear_x_taps(region.x, region.w, mapping);
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let row_bytes = region.w as usize * 4;
+    let (tap_pairs, tail_tap) = x_taps.as_chunks::<2>();
+    for py in region.y..region.y + region.h {
+        let gl_y = dst_h as f32 - py as f32 - 0.5;
+        let sy = mapping.source_gl_y(gl_y);
+        if !mapping.contains_y(sy) {
+            continue;
         }
-        out
-    };
-    for py in 0..sh * 2 {
-        let wy1 = if py % 2 == 0 { 192 } else { 64 };
-        let y0 = if py % 2 == 0 { py / 2 - 1 } else { py / 2 };
-        for px in 0..sw * 2 {
-            let wx1 = if px % 2 == 0 { 192 } else { 64 };
-            let x0 = if px % 2 == 0 { px / 2 - 1 } else { px / 2 };
-            let top = blend(texel(x0, y0), texel(x0 + 1, y0), wx1);
-            let bot = blend(texel(x0, y0 + 1), texel(x0 + 1, y0 + 1), wx1);
-            let out = blend(top, bot, wy1);
-            let at = (py as usize * src_w * 2 + px as usize) * 4;
-            if let Some(slot) = dst.get_mut(at..at + 4) {
-                slot.copy_from_slice(&out);
+        let td_y = src_h as f32 - sy;
+        let cy = td_y - 0.5;
+        let y0f = cy.floor();
+        let fy = (cy - y0f).clamp(0.0, 1.0);
+        let wy1 = (fy * 256.0 + 0.5) as u16;
+        let raw_y0 = y0f as i64;
+        let y0 = raw_y0.clamp(mapping.row_min as i64, mapping.row_max as i64);
+        let y1 = (raw_y0 + 1).clamp(mapping.row_min as i64, mapping.row_max as i64);
+        let Some(row0) = rgba8_row(src, src_w, src_h, y0, src_stride) else {
+            continue;
+        };
+        let Some(row1) = rgba8_row(src, src_w, src_h, y1, src_stride) else {
+            continue;
+        };
+        let dst_start = py as usize * dst_stride + region.x as usize * 4;
+        let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
+            continue;
+        };
+        let (dst_pairs, tail) = dst_row.as_chunks_mut::<8>();
+        for (out, pair) in dst_pairs.iter_mut().zip(tap_pairs.iter()) {
+            let [ta, tb] = *pair;
+            if !ta.valid && !tb.valid {
+                continue;
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if ta.valid && tb.valid && ta.interior && tb.interior {
+                let (off_a, off_b) = (ta.x0 * 4, tb.x0 * 4);
+                if let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+                    rgba8_pair_word(row0, off_a),
+                    rgba8_pair_word(row0, off_b),
+                    rgba8_pair_word(row1, off_a),
+                    rgba8_pair_word(row1, off_b),
+                ) {
+                    let word = blend_pair_rgba8(a0, b0, a1, b1, ta.wx1, tb.wx1, wy1);
+                    *out = word.to_le_bytes();
+                    continue;
+                }
+            }
+            if ta.valid {
+                let pa = blit_linear_pixel(row0, row1, ta, wy1);
+                out[..4].copy_from_slice(&pa);
+            }
+            if tb.valid {
+                let pb = blit_linear_pixel(row0, row1, tb, wy1);
+                out[4..].copy_from_slice(&pb);
+            }
+        }
+        let (tail_slots, _) = tail.as_chunks_mut::<4>();
+        if let (Some(tap), Some(slot)) = (tail_tap.first(), tail_slots.first_mut()) {
+            if tap.valid {
+                *slot = blit_linear_pixel(row0, row1, *tap, wy1);
             }
         }
     }
+}
+
+/// Runs the fixed-point scaled bilinear RGBA8 path for non-sRGB planes.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_scaled_rgba8_linear_if_exact(
+    src_plane: &ColorPlane,
+    dst_plane: &mut ColorPlane,
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    region: Rect,
+    mapping: &BlitMapping,
+) -> bool {
+    let (ColorPlane::Rgba8(src), ColorPlane::Rgba8(dst)) = (src_plane, dst_plane) else {
+        return false;
+    };
+    if src.srgb || dst.srgb {
+        return false;
+    }
+    blit_scaled_rgba8_linear(
+        src.as_bytes(),
+        &mut dst.bytes,
+        src_dims,
+        dst_dims,
+        region,
+        mapping,
+    );
+    true
 }
 
 /// Clamped top-down destination region of a plane blit; `None` when nothing is copied.
