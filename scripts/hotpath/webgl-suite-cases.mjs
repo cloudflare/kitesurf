@@ -2022,8 +2022,11 @@ function stencilTileState() {
       .useProgram(fillProgram)
       .bindBuffer(GL.ARRAY_BUFFER, fillVbo)
       .bufferData(GL.ARRAY_BUFFER, floatBytes(fill))
+      // Every enabled attribute needs a buffer before any draw, even one the mask never reads.
       .enableVertexAttribArray(fillPos)
+      .vertexAttribPointer(fillPos, 3, GL.FLOAT, false, 24, 0)
       .enableVertexAttribArray(fillColor)
+      .vertexAttribPointer(fillColor, 3, GL.FLOAT, false, 24, 12)
       .finish(),
   );
   const cmds = cmdBuf()
