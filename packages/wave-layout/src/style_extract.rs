@@ -2306,6 +2306,7 @@ impl Hash for DeferredSlot {
     }
 }
 /// Whether an inline box paints a background, an outline or a box shadow of its own.
+#[inline]
 pub fn paints_own_box(cv: &ComputedValues) -> bool {
     let background = cv.get_background();
     let current = cv.get_inherited_text().color;
@@ -3429,6 +3430,7 @@ fn length_pct_nonzero(value: LengthPct) -> bool {
     }
 }
 
+#[inline]
 fn margin_nonzero(value: LengthPctAuto) -> bool {
     match value {
         LengthPctAuto::Px(px) => px != 0.0,

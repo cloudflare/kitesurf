@@ -1190,6 +1190,7 @@ impl FragmentTree {
     }
 
     /// The cold record of `id`, when it has any cold data at all.
+    #[inline]
     fn extras_of(&self, id: FragmentId) -> Option<&FragmentExtras> {
         self.extras.get(&id).map(|record| &**record)
     }

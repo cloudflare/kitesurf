@@ -91,6 +91,7 @@ struct CoveragePage {
 pub(super) struct SharedMemo(Mutex<FaceMemo>);
 
 impl SharedMemo {
+    #[inline]
     pub(super) fn lock(&self) -> MutexGuard<'_, FaceMemo> {
         // A panic leaves nothing half done here that a later lookup could not use.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)

@@ -1679,6 +1679,7 @@ impl Builder<'_> {
         is_inline_level_box(node.kind, display)
     }
 
+    #[inline]
     fn box_is_oof(&self, id: BoxId) -> bool {
         self.tree.get(id).is_some_and(|node| {
             matches!(

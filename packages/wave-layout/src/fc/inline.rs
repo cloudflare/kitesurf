@@ -296,6 +296,7 @@ impl InlineScratch {
     }
 
     /// Refresh the per-pass bidi and inline-edge flags.
+    #[inline]
     fn refresh_pass_flags(&mut self, base_rtl: bool) {
         self.has_bidi = base_rtl
             || self.parts_pool.iter().any(|part| part.level != 0)
@@ -1908,6 +1909,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     ctx.inline_scratch = Some(s);
     fragment
 }
+#[inline]
 pub(crate) fn computed_unicode_bidi(doc: Option<&wave_dom::Document>, node: Option<NodeId>) -> UnicodeBidi {
     let (Some(doc), Some(node)) = (doc, node) else { return UnicodeBidi::Normal };
     doc.with_computed_style(node, |cv| *cv.get_unicode_bidi()).unwrap_or(UnicodeBidi::Normal)
@@ -5311,6 +5313,7 @@ fn assign_edge_levels(items: &mut [Item], edges: &mut [Edge], pool: &[Part], ato
     }
 }
 
+#[inline]
 fn mark_seen(s: &mut InlineScratch, node_id: NodeId) {
     if s.seen_nodes.last() != Some(&node_id) {
         s.seen_nodes.push(node_id);
@@ -6168,6 +6171,7 @@ fn trim_glyphs(glyphs: &mut [ShapedGlyph], start: u16, len: u16, vertical: bool)
     let e = s.saturating_add(len as usize).min(glyphs.len());
     for glyph in &mut glyphs[s..e] { if vertical { glyph.y_advance = 0.0; } else { glyph.x_advance = 0.0; } }
 }
+#[inline]
 fn trailing_only_items(items: &[Item], pool: &[Part], atomics: &[Atomic], edges: &[Edge], mut index: usize, end: usize) -> bool {
     while index < end {
         match items.get(index) {
@@ -6489,6 +6493,7 @@ fn whole_metric(value: f32) -> f32 {
     (value - 0.5 - 1e-4).ceil()
 }
 /// Font metrics with a whole-pixel ascent and descent, for all line layout.
+#[inline]
 pub(crate) fn rounded_metrics(fonts: &wave_text::fonts::FontRegistry, font: Option<FontId>, font_size: f32) -> wave_text::fonts::FontMetrics {
     let mut metrics = font
         .and_then(|id| fonts.metrics(id, font_size))
@@ -6497,6 +6502,7 @@ pub(crate) fn rounded_metrics(fonts: &wave_text::fonts::FontRegistry, font: Opti
     metrics.descent = whole_metric(metrics.descent);
     metrics
 }
+#[inline]
 pub(crate) fn style_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> (f32, f32, f32) {
     let id = resolve_style_font(fonts, style, None).map(|resolved| resolved.id);
     part_metrics(fonts, id, style)
@@ -6621,6 +6627,7 @@ fn logical_rect(inline: f32, block: f32, inline_size: f32, block_size: f32, cont
 fn inline_start_is_high(mode: WritingMode, direction: Direction) -> bool {
     matches!(inline_start_side(mode, direction), PhysSide::Right | PhysSide::Bottom)
 }
+#[inline]
 fn physical_inline_rect(phys_inline: f32, block: f32, inline_size: f32, block_size: f32, container: PhysicalSize, mode: WritingMode, direction: Direction) -> PhysicalRect {
     let container_inline = if mode.is_vertical() { container.height } else { container.width };
     let inline = if inline_start_is_high(mode, direction) { container_inline - phys_inline - inline_size } else { phys_inline };
@@ -6744,6 +6751,7 @@ fn recompute_logical(edges: &mut Edges, mode: WritingMode, direction: Direction)
     edges.logical = logical;
     edges.margin_logical = margin_logical;
 }
+#[inline]
 fn edges(style: &BoxStyle, basis: f32, mode: WritingMode, direction: Direction) -> Edges {
     let padding = padding(style, Some(basis));
     let border = phys(style.border);

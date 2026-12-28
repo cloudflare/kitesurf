@@ -4624,6 +4624,7 @@ impl Document {
         }
     }
 
+    #[inline]
     fn is_html_element(&self, node: NodeId) -> bool {
         self.element(node).is_some_and(|el| el.ns.is_html())
     }

@@ -1088,6 +1088,7 @@ impl ElementData {
     }
 
     /// Look up an attribute value in `ns`.
+    #[inline]
     pub fn attr_ns<'a>(
         &self,
         pool: &AttrPool,

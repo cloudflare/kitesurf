@@ -209,6 +209,7 @@ fn candidate_wins(a: &LayoutCandidate, b: &LayoutCandidate) -> bool {
     a.order < b.order
 }
 #[rustfmt::skip]
+#[inline]
 fn offer_candidate(slots: &mut [LayoutCandidate], index: usize, candidate: LayoutCandidate) {
     let Some(slot) = slots.get_mut(index) else { return; };
     if candidate_wins(&candidate, slot) { *slot = candidate; }
@@ -290,6 +291,7 @@ fn cell_column_visible(st: &Structure, cell: &Cell) -> bool {
     (cell.col..col_end).any(|c| !st.collapsed_cols.get(c).copied().unwrap_or(false))
 }
 #[rustfmt::skip]
+#[inline]
 fn cell_visible(st: &Structure, cell: &Cell) -> bool {
     if st.collapsed_rows.get(cell.row).copied().unwrap_or(false) { return false; }
     if st.collapsed_cols.get(cell.col).copied().unwrap_or(false) { return false; }
@@ -2208,6 +2210,7 @@ fn row_positions(st: &Structure, rows: &[f32], origin: f32, gap: f32) -> (Vec<f3
     axis_positions(rows, &st.collapsed_rows, origin, gap, |row| st.rows[row].1 != st.rows[row - 1].1)
 }
 #[rustfmt::skip]
+#[inline]
 pub(crate) fn spanned_size(sizes: &[f32], collapsed: &[bool], start: usize, span: usize, gap: f32) -> f32 {
     let end = (start + span).min(sizes.len());
     if start >= end { return 0.0; }
@@ -2493,6 +2496,7 @@ fn accumulate_overflow(ctx: &Ctx<'_>, frag: FragmentId, origin_x: f32, origin_y:
     *max_y = max_y.max(origin_y + scroll.height);
 }
 #[rustfmt::skip]
+#[inline]
 fn style_of(boxes: &BoxTree, id: BoxId) -> Option<&BoxStyle> { boxes.style(id) }
 /// The `<col>` and the `<colgroup>` of a column, in that order.
 fn specs_of(st: &Structure, index: usize) -> &[(usize, BoxId)] {

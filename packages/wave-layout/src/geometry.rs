@@ -85,6 +85,7 @@ pub struct LogicalRect {
 
 impl LogicalRect {
     /// Convert this rectangle to physical coordinates within `container`.
+    #[inline]
     pub fn to_physical(
         self,
         container: PhysicalSize,
@@ -263,6 +264,7 @@ pub struct PhysicalEdges {
 
 impl PhysicalEdges {
     /// Convert these edges to logical edges for `mode` and `dir`.
+    #[inline]
     pub fn to_logical(self, mode: WritingMode, dir: Direction) -> LogicalEdges {
         let mapping = AxisMapping::new(mode, dir);
         LogicalEdges {
