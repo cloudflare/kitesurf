@@ -516,10 +516,10 @@ fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> 
 
 /// Reads a property of a dictionary object. `EMPTY` leaves the read to the general path.
 #[inline(never)]
-fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Value {
-    let base = view_cell_base(id);
-    // SAFETY: same as header_word: the cell never shrinks.
-    let (word0, word1) = unsafe { (*cells.add(base as usize), *cells.add(base as usize + 1)) };
+fn view_dictionary(vm: &mut Vm, atom: Atom, id: ObjectId) -> Value {
+    let Some(&[word0, word1]) = vm.heap.cells.get(id.raw() as usize) else {
+        return Value::EMPTY;
+    };
     if word0 as u32 != ShapeId::DICT.0 {
         return Value::EMPTY;
     }
@@ -654,7 +654,7 @@ fn view_pic_rest(
                 return proto_cache::probe_or_search(vm, proto, atom);
             }
             kind if kind == IcKind::Dictionary as u32 => {
-                return view_dictionary(vm, cells, atom, id);
+                return view_dictionary(vm, atom, id);
             }
             kind if kind == IcKind::ArrayLength as u32 => {
                 let word3 = header_word(cells, id, 3);
@@ -729,7 +729,7 @@ fn fast_get_object_rest(
     match kind {
         k if k == IcKind::Dictionary as u32 => {
             let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
-            view_dictionary(vm, view.cells, atom, id)
+            view_dictionary(vm, atom, id)
         }
         k if k == IcKind::OwnAccessor as u32
             || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
