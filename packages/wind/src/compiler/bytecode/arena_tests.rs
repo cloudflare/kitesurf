@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use super::{ChunkBody, ChunkId};
 use crate::DefaultHost;
-use crate::compiler::bytecode::{ChunkArena, Opcode, encode_abx, source_text_from_str};
+use crate::compiler::bytecode::{
+    ChunkArena, Opcode, VerifiedChunkBody, encode_abx, source_text_from_str,
+};
 use crate::compiler::lazy_store::LazyStore;
 use crate::compiler::{evict_chunk, evict_chunk_round, restore_chunk};
 use crate::counters::{Event, total};
@@ -20,22 +22,27 @@ use crate::value::{ShapeId, Value};
 use crate::vm::{CallFrame, Vm};
 
 fn push(vm: &mut Vm) -> ChunkId {
-    vm.chunks.push(ChunkBody::default())
+    vm.chunks
+        .push(VerifiedChunkBody::verified_for_test(ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ..ChunkBody::default()
+        }))
 }
 
 fn parent_of(vm: &mut Vm, children: &[ChunkId]) -> ChunkId {
-    vm.chunks.push(ChunkBody {
-        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
-        cold: ChunkBody::pack_cold(
-            Vec::new(),
-            Box::default(),
-            children.to_vec(),
-            Box::default(),
-            Box::default(),
-            0,
-        ),
-        ..ChunkBody::default()
-    })
+    vm.chunks
+        .push(VerifiedChunkBody::verified_for_test(ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            cold: ChunkBody::pack_cold(
+                Vec::new(),
+                Box::default(),
+                children.to_vec(),
+                Box::default(),
+                Box::default(),
+                0,
+            ),
+            ..ChunkBody::default()
+        }))
 }
 
 fn collect(vm: &mut Vm) -> usize {
@@ -345,7 +352,10 @@ fn swapped_chunk_preserves_source_text_and_url_and_overflow_source_id() {
     }
     assert!(evict_chunk_round(&mut vm.chunks, &[], f_id, &store).expect("round"));
     let mut arena = super::ChunkArena::new();
-    let id = arena.push(ChunkBody::default());
+    let id = arena.push(VerifiedChunkBody::verified_for_test(ChunkBody {
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+        ..ChunkBody::default()
+    }));
     arena.set_chunk_source_id(id, 70_000);
     assert_eq!(arena.source_id_of(id), 70_000);
     assert_eq!(

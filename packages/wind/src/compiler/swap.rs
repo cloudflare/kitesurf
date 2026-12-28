@@ -7,7 +7,6 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::*;
-use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
 use crate::value::{ChunkId, ShapeId, Value};
@@ -730,7 +729,7 @@ pub(crate) fn evict_chunk_named(
     let Some(key) = store.put(&bytes) else {
         return Ok(false);
     };
-    clear_swap_caches(body);
+    clear_swap_caches(body.as_body_mut());
     let digest = chunk_digest(swap_key, &bytes);
     let byte_len = bytes.len() as u32;
     chunk.storage = ChunkStorage::Swapped(Box::new(SwappedChunk {
@@ -850,7 +849,8 @@ pub fn restore_chunk(
         return Err(corrupt("swapped chunk digest mismatch"));
     }
     let body = deserialize_chunk(&bytes)?;
-    verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
+    let body = VerifiedChunkBody::verify(body)
+        .map_err(|_| corrupt("swapped chunk failed verification"))?;
     verify_restored_constants(&body, &roots)?;
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for restore"));
@@ -907,11 +907,10 @@ mod tests {
         let body = ChunkBody {
             code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
             ics: Box::from([InlineCache::with_fields(Atom(1), ShapeId(7), 3, 0)]),
-            ic_atoms: Box::from([Atom(1)]),
             pics: Box::from([pic]),
             ..ChunkBody::default()
         };
-        chunks.push(body)
+        chunks.push(VerifiedChunkBody::verified_for_test(body))
     }
 
     #[test]

@@ -134,7 +134,7 @@ impl ChunkArena {
         };
         let resident = match &mut chunk.storage {
             ChunkStorage::Resident(body) => {
-                body.source_id = if sid < u32::from(OVERFLOW_SOURCE_ID) {
+                body.as_body_mut().source_id = if sid < u32::from(OVERFLOW_SOURCE_ID) {
                     sid as u16
                 } else {
                     OVERFLOW_SOURCE_ID

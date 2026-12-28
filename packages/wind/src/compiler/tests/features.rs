@@ -742,11 +742,11 @@ fn swap_preserves_heap_constants_across_collection() {
     let store = MemStore::new(1);
     let text = vm.heap.strings.intern_str("swapped literal");
     let integer = vm.heap.alloc_bigint(123.into());
-    let id = vm.register_chunk(ChunkBody {
+    let id = vm.register_chunk(VerifiedChunkBody::verified_for_test(ChunkBody {
         code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         consts: vec![Value::from_string(text), Value::from_bigint(integer)],
         ..ChunkBody::default()
-    });
+    }));
     assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
     vm.collect_garbage(&mut crate::DefaultHost);
     restore_chunk(&mut vm.chunks, id, &store).expect("restore");
@@ -765,20 +765,22 @@ fn swap_preserves_atom_ids_until_restore() {
     let binding = vm.atoms.intern("swappedBinding");
     let property = vm.atoms.intern("swappedProperty");
     let unused = vm.atoms.intern("unrelated");
-    let id = vm.chunks.push(ChunkBody {
-        name,
-        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
-        ic_atoms: Box::from([property]),
-        cold: ChunkBody::pack_cold(
-            vec![binding],
-            Box::default(),
-            Vec::new(),
-            Box::default(),
-            Box::default(),
-            0,
-        ),
-        ..ChunkBody::default()
-    });
+    let id = vm
+        .chunks
+        .push(VerifiedChunkBody::verified_for_test(ChunkBody {
+            name,
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ic_atoms: Box::from([property]),
+            cold: ChunkBody::pack_cold(
+                vec![binding],
+                Box::default(),
+                Vec::new(),
+                Box::default(),
+                Box::default(),
+                0,
+            ),
+            ..ChunkBody::default()
+        }));
     assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
     vm.reclaim_atoms(0);
     assert_eq!(vm.atoms.resolve(unused), None);
