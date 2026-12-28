@@ -2051,23 +2051,28 @@ fn number_as_f64(value: Value) -> f64 {
 fn array_from_slice(heap: &mut Heap, proto: Option<ObjectId>, vals: &[Value]) -> u64 {
     let kind = match vals {
         [] => None,
-        [v0] if v0.is_i32() => Some(ElementsKind::PackedI32(vec![v0.as_i32_unchecked()])),
-        [v0] if v0.is_number() => Some(ElementsKind::PackedF64(vec![v0.as_f64_unchecked()])),
-        [v0] => Some(ElementsKind::PackedValues(vec![*v0])),
-        [a, b] if Value::both_i32(*a, *b) => Some(ElementsKind::PackedI32(vec![
-            a.as_i32_unchecked(),
-            b.as_i32_unchecked(),
-        ])),
+        [v0] if v0.is_i32() => Some(ElementsKind::InlineI32 {
+            len: 1,
+            data: [v0.as_i32_unchecked(), 0, 0],
+        }),
+        [v0] if !v0.is_empty() => Some(ElementsKind::InlineValue(*v0)),
+        [a, b] if Value::both_i32(*a, *b) => Some(ElementsKind::InlineI32 {
+            len: 2,
+            data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
+        }),
         [a, b] if Value::both_number(*a, *b) => Some(ElementsKind::PackedF64(vec![
             number_as_f64(*a),
             number_as_f64(*b),
         ])),
         [a, b] => Some(ElementsKind::PackedValues(vec![*a, *b])),
-        [a, b, c] if a.is_i32() && b.is_i32() && c.is_i32() => Some(ElementsKind::PackedI32(vec![
-            a.as_i32_unchecked(),
-            b.as_i32_unchecked(),
-            c.as_i32_unchecked(),
-        ])),
+        [a, b, c] if a.is_i32() && b.is_i32() && c.is_i32() => Some(ElementsKind::InlineI32 {
+            len: 3,
+            data: [
+                a.as_i32_unchecked(),
+                b.as_i32_unchecked(),
+                c.as_i32_unchecked(),
+            ],
+        }),
         [a, b, c] if a.is_number() && b.is_number() && c.is_number() => {
             Some(ElementsKind::PackedF64(vec![
                 number_as_f64(*a),

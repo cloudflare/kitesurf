@@ -324,7 +324,9 @@ impl Vm {
             return;
         }
         match op {
-            Some(Opcode::GetPropIc) if engine::needs_engine(self, recv, atom, false) => {
+            Some(Opcode::GetPropIc)
+                if recv.is_object() && engine::needs_engine(self, recv, atom, false) =>
+            {
                 self.note_accessor_miss(site, recv, atom, false);
             }
             Some(Opcode::CallMethodIc) => {

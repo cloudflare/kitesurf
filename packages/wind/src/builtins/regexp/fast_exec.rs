@@ -490,6 +490,63 @@ pub(crate) fn test_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, inp
     TRUE
 }
 
+/// Runs `exec()` on a stateless RegExp literal for ASCII inputs without allocating a RegExp.
+#[inline(never)]
+pub(crate) fn exec_literal_direct(vm: &mut Vm, source: Sid, flags_bits: u16, input: Sid) -> u64 {
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) {
+        return V::EMPTY.to_bits();
+    }
+    let handle = engine::lookup_handle_u64(vm, source, Flags(flags_bits));
+    if handle == 0 {
+        return V::EMPTY.to_bits();
+    }
+    let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
+        return V::EMPTY.to_bits();
+    };
+    let res =
+        engine::exec_ascii_cached(handle, text, 0, &mut vm.fuel, &mut vm.regex_work_remainder);
+    if res == engine::ASCII_FALLBACK
+        || res == engine::ASCII_HANDLE_MISS
+        || res == engine::ASCII_EXHAUSTED
+    {
+        return V::EMPTY.to_bits();
+    }
+    if res == engine::ASCII_NO_MATCH {
+        return V::NULL.to_bits();
+    }
+    let packed = res & !engine::ASCII_HAS_CAPTURES;
+    if res & engine::ASCII_HAS_CAPTURES != 0 {
+        return finish_exec_captures(vm, input, packed, true).to_bits();
+    }
+    let single_raw = single_ascii_match(text, res);
+    legacy::record_match_only(vm, input, packed as u32, (packed >> 32) as u32);
+    build_match_array_0(vm, input, packed, single_raw).to_bits()
+}
+
+/// Returns `true` when `input` provably has zero matches for a plain RegExp literal replace.
+#[inline(never)]
+pub(crate) fn replace_literal_miss_direct(
+    vm: &mut Vm,
+    source: Sid,
+    flags_bits: u16,
+    input: Sid,
+) -> bool {
+    let verdict = plain::protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::REPLACE) {
+        return false;
+    }
+    let handle = engine::lookup_handle_u64(vm, source, Flags(flags_bits));
+    if handle == 0 {
+        return false;
+    }
+    let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
+        return false;
+    };
+    engine::exec_ascii_cached(handle, text, 0, &mut vm.fuel, &mut vm.regex_work_remainder)
+        == engine::ASCII_NO_MATCH
+}
+
 #[cfg(test)]
 mod tests {
     use crate::counters::{Event, total};

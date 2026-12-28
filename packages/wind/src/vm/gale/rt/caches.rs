@@ -1274,7 +1274,7 @@ struct ClosureTemplate {
 struct ClosureEntry {
     key: u64,
     lazy_compiled: u64,
-    gc_count: u64,
+    evictions: u32,
     template: ClosureTemplate,
 }
 struct ClosureCache {
@@ -1314,7 +1314,7 @@ fn cached_closure_template(
         && let Some(cached) = cache.entries[slot]
         && cached.key == key
         && cached.lazy_compiled == vm.lazy_compiled
-        && cached.gc_count == vm.heap.gc_count()
+        && cached.evictions == vm.chunks.evictions()
     {
         return Some(cached.template);
     }
@@ -1369,7 +1369,7 @@ fn fill_closure_template(
     cache.entries[slot] = Some(ClosureEntry {
         key,
         lazy_compiled: vm.lazy_compiled,
-        gc_count: vm.heap.gc_count(),
+        evictions: vm.chunks.evictions(),
         template,
     });
     Some(template)
@@ -1551,6 +1551,11 @@ pub extern "C" fn h_new_closure_closed(closure: u32, reg_base: u32, child_index:
         vm.heap.rests(rests);
         return Value::from_object(object).to_bits();
     }
+    new_closure_closed_slow(vm, id, reg_base, child_index)
+}
+#[cold]
+#[inline(never)]
+fn new_closure_closed_slow(vm: &mut Vm, id: ObjectId, reg_base: u32, child_index: u32) -> u64 {
     let Some(child) = closure_child(vm, id, child_index) else {
         return SENTINEL;
     };
@@ -2697,6 +2702,11 @@ pub extern "C" fn h_regexp_exec_lit(this: u64, closure: u32, pat: u32, flags: u3
     if vm.fuel < 16 {
         return SENTINEL;
     }
+    let direct = crate::builtins::regexp::exec_literal_direct(vm, source, bits, sid);
+    if direct != Value::EMPTY.to_bits() {
+        *super::regexp_proto_epoch() = vm.heap.shapes.global_proto_epoch();
+        return direct;
+    }
     let rx = regexp_literal_value(vm, source, bits);
     let out =
         crate::builtins::regexp::exec_or_test_shortcut(vm, rx, Value::from_string(sid), false, 0);
@@ -2982,6 +2992,61 @@ pub extern "C" fn h_str_replace_rx_lit(
             val.to_bits()
         }
         _ => SENTINEL,
+    }
+}
+/// `REGEXP_REPLACE_LIT` with a string replacement: checks `callee` is `String.prototype.replace`.
+#[unsafe(no_mangle)]
+pub extern "C" fn h_str_replace_rx_lit_op(
+    callee: u64,
+    this: u64,
+    closure: u32,
+    pat: u32,
+    flags: u32,
+    repl: u64,
+) -> u64 {
+    if !crate::vm::call::is_string_replace(vm(), Value::from_bits(callee)) {
+        return SENTINEL;
+    }
+    h_str_replace_rx_lit(this, closure, pat, flags, repl)
+}
+/// `REGEXP_REPLACE_LIT` with a callable replacement from call window `at`; `EMPTY` falls back.
+#[unsafe(no_mangle)]
+pub extern "C" fn h_str_replace_rx_lit_fn(at: u32, closure: u32, pat: u32, flags: u32) -> u64 {
+    let _awake = awake();
+    let (vm, host) = (vm(), host());
+    let at = at as usize;
+    let (callee, this, repl) = (vm.regs[at], vm.regs[at + 1], vm.regs[at + 3]);
+    if !crate::vm::call::is_string_replace(vm, callee) {
+        return Value::EMPTY.to_bits();
+    }
+    let Some(input) = this.as_string() else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some((source, bits)) = regexp_literal_parts(vm, closure, pat, flags) else {
+        return Value::EMPTY.to_bits();
+    };
+    if bits & RegExpFlags::STICKY != 0 {
+        return Value::EMPTY.to_bits();
+    }
+    if let Some(repl_id) = repl.as_string() {
+        let direct =
+            crate::builtins::regexp::replace_literal_direct(vm, source, bits, input, repl_id);
+        if !direct.is_empty() {
+            return direct.to_bits();
+        }
+    } else if !crate::builtins::proxy::is_callable_value(vm, repl) {
+        return Value::EMPTY.to_bits();
+    } else if crate::builtins::regexp::replace_literal_miss_direct(vm, source, bits, input) {
+        return this.to_bits();
+    }
+    let rx = regexp_literal_value(vm, source, bits);
+    match crate::builtins::regexp::replace_text(vm, host, rx, [this, repl], false) {
+        Some(Ok(val)) => {
+            *super::regexp_proto_epoch() = vm.heap.shapes.global_proto_epoch();
+            val.to_bits()
+        }
+        Some(Err(err)) => native_result(Err(err)),
+        None => Value::EMPTY.to_bits(),
     }
 }
 /// Runs `text.replace(pat, repl)` for a plain RegExp and string or callable replacement, reading

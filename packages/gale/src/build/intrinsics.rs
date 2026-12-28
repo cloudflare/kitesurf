@@ -8304,6 +8304,75 @@ impl B<'_, '_> {
                     self.set_reg(d, v);
                 }
             }
+            ExtOp::NewRegExp
+                if self.cx.opt.alloc
+                    && (i.bx >> 8) as u8 == wind::compiler::bytecode::REGEXP_REPLACE_LIT =>
+            {
+                let pat = (i.payload & 0xFFFF) as u16;
+                let flags = (i.payload >> 16) as u16;
+                let sticky = flags & wind::parser::RegExpFlags::STICKY != 0;
+                if sticky {
+                    self.slow_op(i);
+                } else {
+                    let callee = self.reg(d);
+                    let recv = self.reg(d + 1);
+                    let repl = self.reg(d + 3);
+                    if self.ty(repl) == T_STR {
+                        self.tagged(callee);
+                        self.tagged(recv);
+                        self.closure_id();
+                        self.i32c(i32::from(pat));
+                        self.i32c(i32::from(flags));
+                        self.tagged(repl);
+                        self.call("h_str_replace_rx_lit_op");
+                        let out = self.local(I64);
+                        self.set(out);
+                        self.get(out);
+                        self.i64c(SENTINEL);
+                        self.e(&[0x51]);
+                        self.guard("built-in with effects needs the interpreter");
+                        self.get(out);
+                        let v = self.take(Rep::Tagged, T_STR);
+                        self.effect();
+                        self.wrote(&[0]);
+                        self.st.moved();
+                        self.st.arrays.clear();
+                        self.set_reg(d, v);
+                    } else {
+                        let win = self.win();
+                        for r in [d, d + 1, d + 3] {
+                            let v = self.reg(r);
+                            self.spill(win + r as u32, v);
+                        }
+                        self.flush(i);
+                        self.push_frames(i.next);
+                        self.get(L_BASE);
+                        self.i32c((win + d as u32) as i32);
+                        self.e(&[0x6A]);
+                        self.closure_id();
+                        self.i32c(i32::from(pat));
+                        self.i32c(i32::from(flags));
+                        self.call("h_str_replace_rx_lit_fn");
+                        let out = self.local(I64);
+                        self.set(out);
+                        self.get(out);
+                        self.i64c(SENTINEL);
+                        self.e(&[0x51]);
+                        let stub = self.stub(Stub::Unwind);
+                        self.leave_if(stub);
+                        self.get(out);
+                        self.i64c(Value::EMPTY.to_bits());
+                        self.e(&[0x51]);
+                        self.guard("built-in with effects needs the interpreter");
+                        self.get(out);
+                        let v = self.take(Rep::Tagged, T_STR);
+                        let above = win + d as u32;
+                        self.ran_code(Some(above));
+                        self.st.homes.remove(&above);
+                        self.set_reg(d, v);
+                    }
+                }
+            }
             ExtOp::ToPropertyKey => {
                 let src = self.reg(p(0));
                 let to_string = p(1) != 0;

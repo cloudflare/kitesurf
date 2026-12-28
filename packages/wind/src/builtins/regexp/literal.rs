@@ -182,18 +182,45 @@ fn find_lit(hay: &[u8], pat: &[u8]) -> Option<usize> {
     crate::builtins::string_ops::find_bytes(hay, pat)
 }
 
+fn find_lit_ci(hay: &[u8], pat: &[u8]) -> Option<usize> {
+    let n = pat.len();
+    if hay.len() < n {
+        return None;
+    }
+    let last = hay.len() - n;
+    let first = pat[0];
+    if !first.is_ascii_alphabetic() {
+        let mut i = 0;
+        while i <= last {
+            let rel = crate::builtins::string_ops::find_byte(&hay[i..=last], first)?;
+            let at = i + rel;
+            if hay[at..at + n].eq_ignore_ascii_case(pat) {
+                return Some(at);
+            }
+            i = at + 1;
+        }
+        return None;
+    }
+    let lo = first.to_ascii_lowercase();
+    let hi = first.to_ascii_uppercase();
+    (0..=last).find(|&i| (hay[i] == lo || hay[i] == hi) && hay[i..i + n].eq_ignore_ascii_case(pat))
+}
+
 fn replace_literal_core(
     vm: &mut Vm,
     pat_id: Sid,
     input: Sid,
     template: Sid,
     global: bool,
+    ignore_case: bool,
+    unicode: bool,
 ) -> Option<R<LiteralOutcome>> {
     if !pat_id.is_gc_managed()
         && !template.is_gc_managed()
         && pat_id != Sid::EMPTY
         && template != Sid::EMPTY
         && is_plain_ascii_byte((pat_id.0 - 1) as u8)
+        && !(ignore_case && ((pat_id.0 - 1) as u8).is_ascii_alphabetic())
         && (template.0 - 1) as u8 != b'$'
         && vm.heap.strings.is_ascii(input)
         && let Some(Text::Latin1(haystack)) = vm.heap.strings.text(input)
@@ -248,9 +275,14 @@ fn replace_literal_core(
     }
     let mut pat_buf = [0u8; 32];
     let pat = decode_ascii_literal(pat, &mut pat_buf)?;
+    let ci = ignore_case && pat.iter().any(|b| b.is_ascii_alphabetic());
+    if ci && (unicode || !vm.heap.strings.is_ascii(input)) {
+        return None;
+    }
+    let find = if ci { find_lit_ci } else { find_lit };
     let input_len = haystack.len();
     let pat_len = pat.len();
-    let Some(first) = find_lit(haystack, pat) else {
+    let Some(first) = find(haystack, pat) else {
         if let Err(error) = vm.charge_work(input_len as u64) {
             return Some(Err(error));
         }
@@ -275,7 +307,7 @@ fn replace_literal_core(
         if !global {
             break;
         }
-        let Some(rel) = find_lit(&haystack[from..], pat) else {
+        let Some(rel) = find(&haystack[from..], pat) else {
             break;
         };
         pos = from + rel;
@@ -301,11 +333,21 @@ pub(super) fn replace_literal(
     input: Sid,
     template: Sid,
 ) -> Option<R<V>> {
-    if plain.flags.0 & (Flags::IGNORE_CASE | Flags::STICKY) != 0 {
+    if plain.flags.0 & Flags::STICKY != 0 {
         return None;
     }
     let global = plain.flags.0 & Flags::GLOBAL != 0;
-    let outcome = replace_literal_core(vm, plain.data.source, input, template, global)?;
+    let ignore_case = plain.flags.0 & Flags::IGNORE_CASE != 0;
+    let unicode = plain.flags.0 & (Flags::UNICODE | Flags::UNICODE_SETS) != 0;
+    let outcome = replace_literal_core(
+        vm,
+        plain.data.source,
+        input,
+        template,
+        global,
+        ignore_case,
+        unicode,
+    )?;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => return Some(Err(error)),
@@ -344,8 +386,18 @@ pub(crate) fn replace_literal_shortcut(vm: &mut Vm, rx: V, input: Sid, template:
         return V::EMPTY;
     }
     let global = flags_bits & Flags::GLOBAL != 0;
-    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, head.source) {
-        match replace_literal_core(vm, head.source, input, template, global) {
+    let ignore_case = flags_bits & Flags::IGNORE_CASE != 0;
+    let unicode = flags_bits & (Flags::UNICODE | Flags::UNICODE_SETS) != 0;
+    if may_be_ascii_literal(&vm.heap.strings, head.source) {
+        match replace_literal_core(
+            vm,
+            head.source,
+            input,
+            template,
+            global,
+            ignore_case,
+            unicode,
+        ) {
             Some(Ok(outcome)) => {
                 if global {
                     plain::store_inline_li(vm, head.id, head.raw_li, 0);
@@ -381,8 +433,10 @@ pub(crate) fn replace_literal_direct(
         return V::EMPTY;
     }
     let global = flags_bits & Flags::GLOBAL != 0;
-    if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, source) {
-        match replace_literal_core(vm, source, input, template, global) {
+    let ignore_case = flags_bits & Flags::IGNORE_CASE != 0;
+    let unicode = flags_bits & (Flags::UNICODE | Flags::UNICODE_SETS) != 0;
+    if may_be_ascii_literal(&vm.heap.strings, source) {
+        match replace_literal_core(vm, source, input, template, global, ignore_case, unicode) {
             Some(Ok(outcome)) => {
                 return match outcome {
                     LiteralOutcome::Miss => sv(input),

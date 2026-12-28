@@ -461,6 +461,7 @@ pub fn effects(function: u32) -> &'static [Effect] {
         | "h_str_split_rx_lit"
         | "h_str_replace_rx"
         | "h_str_replace_rx_lit"
+        | "h_str_replace_rx_lit_op"
         | "h_str_match"
         | "h_str_match_lit"
         | "h_str_search"
@@ -555,6 +556,7 @@ pub fn effects(function: u32) -> &'static [Effect] {
         "h_call"
         | "h_call_spread"
         | "h_str_replace_rx_fn"
+        | "h_str_replace_rx_lit_fn"
         | "h_coll_for_each"
         | "h_json_parse"
         | "h_apply_args" => &[Everything],

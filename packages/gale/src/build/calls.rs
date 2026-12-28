@@ -1072,10 +1072,10 @@ impl B<'_, '_> {
         };
         let recv = self.reg(i.a + 1);
         if self.cx.opt.alloc
-            && &*name == "test"
             && matches!(self.vals[recv as usize].def, Def::VirtualRegExp { .. })
             && let Some((Callee::Native(k), expect)) = self.callee(&site.targets)
-            && k == Intrinsic::RegExpTest
+            && ((&*name == "test" && k == Intrinsic::RegExpTest)
+                || (&*name == "exec" && k == Intrinsic::RegExpExec))
             && let Some(proto) = self.cx.vm.intrinsics.regexp_proto
         {
             let args = self.args(i.a + 2, i.b);

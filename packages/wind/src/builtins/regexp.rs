@@ -46,7 +46,9 @@ pub(crate) use legacy::record_match_only as record_rx_match_only;
 pub(crate) use plain::protocol as regexp_protocol;
 mod split;
 
-pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};
+pub(crate) use fast_exec::{
+    exec_literal_direct, exec_or_test_shortcut, replace_literal_miss_direct, test_literal_direct,
+};
 pub(crate) use literal::{replace_literal_direct, replace_literal_shortcut};
 pub(crate) use plain::{match_text, replace_text, search_text};
 pub(crate) use split::split_text;

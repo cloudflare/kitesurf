@@ -172,6 +172,12 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = &[
     ("h_str_search_lit", &[I64, I32, I32, I32], &[I32]),
     ("h_regexp_exec_lit", &[I64, I32, I32, I32], &[I64]),
     ("h_str_replace_rx_lit", &[I64, I32, I32, I32, I64], &[I64]),
+    (
+        "h_str_replace_rx_lit_op",
+        &[I64, I64, I32, I32, I32, I64],
+        &[I64],
+    ),
+    ("h_str_replace_rx_lit_fn", &[I32, I32, I32, I32], &[I64]),
     ("h_array_spread", &[I32, I32], &[I64]),
     ("h_call_spread", &[I64, I64, I32, I32, I32], &[I64]),
     ("h_regexp_exec_bool", &[I64, I64], &[I32]),
