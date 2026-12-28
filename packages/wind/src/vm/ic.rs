@@ -245,15 +245,18 @@ pub(crate) fn fast_pic_set(
     {
         return false;
     }
-    let proto = ObjectId::from_raw((shape_word >> 32) as u32);
-    if !defines && !may_add(vm, proto, atom) {
+    let proto_raw = (shape_word >> 32) as u32;
+    if !defines
+        && !vm.heap.shapes.is_clean_add_proto(proto_raw)
+        && !may_add_miss(vm, proto_raw, atom)
+    {
         return false;
     }
     let base = view_cell_base(id);
     let word_index = base + 4 + offset;
     let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     // SAFETY: `id` is live, `admits_write` ran the barrier, and `offset < inline_cap`
-    // bounds the slot; `cells` was reloaded from `vm.heap.cells` after `may_add`.
+    // bounds the slot; `cells` is read from `vm.heap.cells` after `may_add_miss`.
     unsafe {
         *cells.add(base as usize) = (shape_word & 0xFFFF_FFFF_0000_0000) | u64::from(next_shape);
         *cells.add(word_index as usize) = value.to_bits();
@@ -300,23 +303,29 @@ fn fast_transition_set(
     if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
         return false;
     }
-    let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
-    debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
-    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
-        && !allows_fast_transition_raw(vm, word3, atom)
-    {
-        return false;
+    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8 {
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
+        if !allows_fast_transition_raw(vm, word3, atom) {
+            return false;
+        }
     }
-    let proto = ObjectId::from_raw((word0 >> 32) as u32);
-    if !defines && !may_add(vm, proto, atom) {
-        return false;
+    let proto_raw = (word0 >> 32) as u32;
+    let mut cells = cells;
+    if !defines && !vm.heap.shapes.is_clean_add_proto(proto_raw) {
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
+        if !may_add(vm, ObjectId::from_raw(proto_raw), atom) {
+            return false;
+        }
+        cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     }
     if word3 & u64::from(FLAG_CLEAN) != 0 {
         vm.heap.record_write(id);
+        cells = vm.heap.cells.as_mut_ptr() as *mut u64;
     }
-    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-    // SAFETY: `id` is live, `offset < inline_cap` and `record_write` ran above, and `cells`
-    // was reloaded from `vm.heap.cells` after `may_add` and `record_write`.
+    // SAFETY: `id` is live, `offset < inline_cap`, and `cells` was reloaded after any call
+    // (`may_add` or `record_write`) that could reallocate `vm.heap.cells`.
     unsafe {
         let next_shape = u64::from(slot_or_pic);
         *cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
@@ -325,7 +334,12 @@ fn fast_transition_set(
     true
 }
 
-#[inline]
+#[inline(never)]
+fn may_add_miss(vm: &mut Vm, proto_raw: u32, atom: Atom) -> bool {
+    may_add(vm, ObjectId::from_raw(proto_raw), atom)
+}
+
+#[inline(always)]
 pub(crate) fn may_add(vm: &mut Vm, proto: Option<ObjectId>, atom: crate::atom::Atom) -> bool {
     match proto {
         Some(proto) => proto_cache::inherited_allows_addition(vm, proto, atom),
@@ -430,8 +444,12 @@ fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defi
     if header.shape != cache.shape || header.flags & checked != FLAG_EXTENSIBLE || !plain {
         return false;
     }
-    if !defines && !may_add(vm, header.proto, cache.atom) {
-        return false;
+    if !defines {
+        let proto_raw = header.proto.map_or(0, ObjectId::raw);
+        if !vm.heap.shapes.is_clean_add_proto(proto_raw) && !may_add_miss(vm, proto_raw, cache.atom)
+        {
+            return false;
+        }
     }
     if write_own_slot(vm, id, cache.aux_meta() as u16, value).is_err() {
         return false;

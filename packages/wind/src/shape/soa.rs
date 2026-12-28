@@ -40,7 +40,9 @@ impl ShapeHot {
                 flags: PropertyFlags::NONE,
             },
             prop_count: 0,
-            flags: SHAPE_ALL_CONFIGURABLE | SHAPE_ALL_PLAIN_DATA,
+            flags: SHAPE_ALL_CONFIGURABLE
+                | SHAPE_ALL_PLAIN_DATA
+                | super::flags::SHAPE_ALL_WRITABLE_DATA,
         }
     }
 
