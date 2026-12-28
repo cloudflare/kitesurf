@@ -108,7 +108,6 @@ pub(crate) fn buffer_mut(
         .get_raw_mut(header.payload as u32)
         .ok_or_else(|| te("invalid ArrayBuffer"))
 }
-#[inline(never)]
 pub(super) fn alloc_buffer_header(
     vm: &mut Vm,
     raw: u32,
@@ -134,7 +133,6 @@ pub(super) fn alloc_buffer_header(
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 /// Allocates an ArrayBuffer header from already-allocated bytes.
-#[inline(never)]
 pub(super) fn alloc_buffer_parts(
     vm: &mut Vm,
     bytes: Vec<u8>,
@@ -187,7 +185,6 @@ pub(super) fn alloc_buffer(
     ))
 }
 /// Allocates a TypedArray or DataView view object.
-#[inline(never)]
 pub(super) fn alloc_view(
     vm: &mut Vm,
     buf: ObjectId,
@@ -201,7 +198,6 @@ pub(super) fn alloc_view(
 
 /// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
 /// fixed, mutable, zero-offset full-buffer local views so hot accesses need one bounds check.
-#[inline(never)]
 pub(crate) fn pack_typed_payload(
     vm: &Vm,
     buf: ObjectId,
@@ -247,7 +243,6 @@ pub(crate) fn pack_typed_payload(
     low | (u64::from(fast) << 32)
 }
 
-#[inline(never)]
 pub(super) fn alloc_view_flags(
     vm: &mut Vm,
     buf: ObjectId,
