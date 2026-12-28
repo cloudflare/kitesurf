@@ -395,7 +395,11 @@ impl Chunk {
         let mut entry = Entry::of(body)?;
         if asks {
             entry.0 = (entry.0
-                & !(Entry::CALLS | Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | TRIVIAL_TAG_MASK))
+                & !(Entry::CALLS
+                    | Entry::CONSTRUCTS
+                    | Entry::CONSTRUCTS_CLASS
+                    | Entry::CONSTRUCTS_DERIVED
+                    | TRIVIAL_TAG_MASK))
                 | Entry::ASKS_GALE;
         }
         body.warm_ics();

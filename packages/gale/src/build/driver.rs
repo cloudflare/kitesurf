@@ -298,7 +298,16 @@ fn drop_uncompiled_callees(funs: &mut [Fun], lost: &mut Vec<String>) {
                         .get(&(ins.pc as u32))
                         .is_some_and(|s| u64::from(s.n).saturating_mul(12) >= p.weight)
             });
-        let tiny_leaf = p.entries > 0 && p.weight <= u64::from(p.entries).saturating_mul(4);
+        let has_call = code.ins.values().any(|ins| {
+            matches!(
+                ins.op,
+                Opcode::Call | Opcode::CallMethodIc | Opcode::Construct | Opcode::ApplyArguments
+            ) || ins.is(ExtOp::CallSpread)
+                || ins.is(ExtOp::ConstructSpread)
+                || ins.is(ExtOp::SuperConstruct)
+        });
+        let tiny_leaf =
+            p.entries > 0 && !has_call && p.weight <= u64::from(p.entries).saturating_mul(8);
         if hot_super || tiny_leaf {
             let why = if hot_super {
                 "super property"

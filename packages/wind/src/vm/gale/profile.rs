@@ -157,6 +157,34 @@ fn note_map(maps: &mut Vec<(u32, u32)>, m: (u32, u32)) -> bool {
     }
     known
 }
+/// Records the receiver's `(shape, meta)` map and multi-object flag into `site`.
+fn note_receiver_map(vm: &Vm, site: &mut Site, v: Value) {
+    let Some(id) = v.as_object() else {
+        return;
+    };
+    if site.first != id.raw() {
+        if site.first != 0 {
+            site.r |= R_OBJECTS;
+        }
+        site.first = id.raw();
+    }
+    if site.many {
+        return;
+    }
+    let h = vm.heap.header(id);
+    let flags = match h.kind {
+        ObjectKind::Closure | ObjectKind::NativeFn => {
+            h.flags & !(crate::heap::FLAG_IS_PROTO | crate::heap::FLAG_INLINE_UPVALS)
+        }
+        ObjectKind::Array => h.flags & !crate::heap::FLAG_SHARED_ELEMENTS,
+        _ => h.flags,
+    };
+    let m = (
+        h.shape.0,
+        u32::from(flags) | u32::from(h.kind.as_u8()) << 16 | u32::from(h.inline_cap) << 24,
+    );
+    site.many |= !note_map(&mut site.maps, m);
+}
 /// A recorded map without the number of properties that fit in the cell.
 pub fn without_size((shape, meta): (u32, u32)) -> (u32, u32) {
     (shape, meta & 0x00FF_FFFF)
@@ -227,13 +255,21 @@ impl Vm {
     pub(crate) fn gale_sample_gc(&mut self) {
         self.gale.burst_budget = 16;
         let full_burst = self.heap.gc_count().is_multiple_of(2);
+        self.gale_rearm_warmed(full_burst, 256);
+    }
+    /// Re-arms warmed functions for one burst after a constructor settles or overflows its slab.
+    pub(crate) fn gale_sample_phase_change(&mut self) {
+        self.gale.burst_budget = 16;
+        self.gale_rearm_warmed(true, 32);
+    }
+    fn gale_rearm_warmed(&mut self, full_burst: bool, min_entries: u32) {
         let to_check: Vec<u32> = learned()
             .fns
             .iter()
             .enumerate()
             .filter_map(|(i, f)| {
                 f.as_deref()
-                    .filter(|f| f.entries >= 256 || !f.loops.is_empty())
+                    .filter(|f| f.entries >= min_entries || !f.loops.is_empty())
                     .map(|_| i as u32)
             })
             .collect();
@@ -252,6 +288,83 @@ impl Vm {
                 *word |= SHOW_GALE;
             }
         }
+    }
+    /// Records receiver maps and exotic flags on cold property IC misses after unpatching.
+    pub(crate) fn gale_note_ic_miss(
+        &mut self,
+        chunk: ChunkId,
+        pc: u32,
+        recv: Value,
+        atom: crate::atom::Atom,
+        val: Option<Value>,
+    ) {
+        let Some(f) = learned()
+            .fns
+            .get_mut(chunk.0.get() as usize)
+            .and_then(|f| f.as_deref_mut())
+        else {
+            return;
+        };
+        let Some(site) = f.sites.get_mut(pc as usize) else {
+            return;
+        };
+        let op = self
+            .chunks
+            .get(chunk)
+            .and_then(|c| c.as_resident())
+            .and_then(|b| b.code.get(pc as usize))
+            .map(|&w| decode_op(w));
+        site.a |= type_of(recv);
+        note_receiver_map(self, site, recv);
+        if let Some(v) = val {
+            site.b |= type_of(v);
+            if op == Some(Opcode::SetPropIc) && engine::needs_engine(self, recv, atom, true) {
+                self.note_accessor_miss(site, recv, atom, true);
+            }
+            return;
+        }
+        match op {
+            Some(Opcode::GetPropIc) if engine::needs_engine(self, recv, atom, false) => {
+                self.note_accessor_miss(site, recv, atom, false);
+            }
+            Some(Opcode::CallMethodIc) => {
+                if let Some(callee) = engine::peek_property(self, recv, atom) {
+                    note_target(&mut site.targets, target_of(self, callee));
+                } else {
+                    if engine::needs_engine(self, recv, atom, false) {
+                        self.note_accessor_miss(site, recv, atom, false);
+                    }
+                    note_target(&mut site.targets, Target::Other);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn note_accessor_miss(
+        &self,
+        site: &mut Site,
+        recv: Value,
+        atom: crate::atom::Atom,
+        write: bool,
+    ) {
+        let Some(id) = recv.as_object() else {
+            site.r |= R_ENGINE;
+            return;
+        };
+        site.r |= if engine::has_own_plain(self, id, atom) {
+            R_ENGINE
+        } else {
+            R_ENGINE | R_INHERITED
+        };
+        let acc = if write {
+            engine::setter_of(self, id, atom)
+        } else {
+            engine::getter_of(self, id, atom)
+        };
+        note_target(
+            &mut site.targets,
+            acc.map_or(Target::Other, |g| target_of(self, g)),
+        );
     }
     /// Attributes unprofiled loop iterations from `backward_slow` and periodically re-samples.
     pub(crate) fn gale_sample_loop(
@@ -275,7 +388,11 @@ impl Vm {
             f.loops.push((target, instr_pc, elapsed));
         }
         f.ticks = f.ticks.wrapping_add(1);
-        if (f.ticks <= 5 || f.ticks.is_multiple_of(4))
+        self.gale.global_ticks = self.gale.global_ticks.wrapping_add(1);
+        if self.gale.global_ticks.is_multiple_of(8) {
+            self.gale.burst_budget = 16;
+            self.gale_rearm_warmed(true, 64);
+        } else if (f.ticks <= 5 || f.ticks.is_multiple_of(4))
             && let Some(body) = self.chunks.get_mut(chunk).and_then(|c| c.as_resident_mut())
         {
             self.gale.burst_budget = 16;
@@ -432,34 +549,7 @@ impl Vm {
             usize::from(decode_b(word)),
             usize::from(decode_c(word)),
         );
-        let map = |site: &mut Site, v: Value| {
-            if let Some(id) = v.as_object() {
-                if site.r & R_OBJECTS == 0 {
-                    if site.first != 0 && site.first != id.raw() {
-                        site.r |= R_OBJECTS;
-                    }
-                    site.first = id.raw();
-                }
-                if site.many {
-                    return;
-                }
-                let h = self.heap.header(id);
-                let flags = match h.kind {
-                    ObjectKind::Closure | ObjectKind::NativeFn => {
-                        h.flags & !(crate::heap::FLAG_IS_PROTO | crate::heap::FLAG_INLINE_UPVALS)
-                    }
-                    ObjectKind::Array => h.flags & !crate::heap::FLAG_SHARED_ELEMENTS,
-                    _ => h.flags,
-                };
-                let m = (
-                    h.shape.0,
-                    u32::from(flags)
-                        | u32::from(h.kind.as_u8()) << 16
-                        | u32::from(h.inline_cap) << 24,
-                );
-                site.many |= !note_map(&mut site.maps, m);
-            }
-        };
+        let map = |site: &mut Site, v: Value| note_receiver_map(self, site, v);
         let pair = |site: &mut Site, l: Value, r: Value| {
             site.a |= type_of(l);
             site.b |= type_of(r);
@@ -940,10 +1030,14 @@ impl Vm {
             | Opcode::StepLtJmp
             | Opcode::GetGlobalIc
             | Opcode::GetGlobalSlot => 16,
-            Opcode::GetPropIc
-            | Opcode::SetPropIc
-            | Opcode::DefinePropIc
-            | Opcode::GetElem
+            Opcode::GetPropIc | Opcode::SetPropIc | Opcode::DefinePropIc => {
+                if site.many {
+                    32
+                } else {
+                    64
+                }
+            }
+            Opcode::GetElem
             | Opcode::GetElemRef
             | Opcode::SetElem
             | Opcode::GetElemAt
@@ -956,7 +1050,7 @@ impl Vm {
                 if site.many {
                     32
                 } else {
-                    256
+                    128
                 }
             }
             _ => 32,
@@ -1188,7 +1282,7 @@ fn scale_entries(f: &mut FnFeedback) {
             && s.maps.is_empty()
             && s.targets.is_empty()
             && s.inner.is_empty();
-        if unpatched_zero || s.n == 16 || s.n == 32 {
+        if unpatched_zero || s.n >= 16 {
             s.n = s.n.max(f.entries);
         }
     }

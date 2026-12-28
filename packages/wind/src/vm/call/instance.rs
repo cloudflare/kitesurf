@@ -115,7 +115,7 @@ fn keep_large(vm: &mut Vm, proto: Option<ObjectId>) {
 /// prototype must be reachable from something else.
 #[inline]
 pub(crate) fn create(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
-    if vm.gale.runs() {
+    if vm.gale.has_few_ctors() {
         keep_large(vm, proto);
     }
     let (class, sampled) = class_for(vm, proto);
@@ -141,7 +141,7 @@ pub(super) fn create_inline_with_class(
     vm: &mut Vm,
     proto: Option<ObjectId>,
 ) -> (Value, u16, SlabClass) {
-    if vm.gale.runs() {
+    if vm.gale.has_few_ctors() {
         keep_large(vm, proto);
     }
     let (class, sampled) = class_for(vm, proto);
@@ -177,7 +177,11 @@ fn sample(vm: &mut Vm, proto: ObjectId, mut header: ObjHeader, instance: Value) 
         },
     };
     header.aux_u32 += SAMPLE;
+    let settled = samples(header.aux_u32) == SAMPLES;
     keep_need(vm, proto, header, count);
+    if settled && vm.gale.learns() {
+        vm.gale_sample_phase_change();
+    }
 }
 
 /// Called when an object needs more room outside its cell. Keeps post-overflow growth apart from
@@ -201,6 +205,9 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
     if first {
         keep_need(vm, proto, header, u32::from(count));
         crate::vm::instance_of::clear_ctor_cache(vm);
+        if count > need && vm.gale.learns() {
+            vm.gale_sample_phase_change();
+        }
     } else {
         header.aux_u32 = (word & !0xFF) | u32::from(late.max(count.min(0xFF))) | RECORD;
         vm.heap.set_header(proto, &header);

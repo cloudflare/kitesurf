@@ -146,7 +146,7 @@ pub(crate) fn first_run(body: &mut ChunkBody) {
 }
 /// Makes the interpreter show Gale the instructions of a function, or stop that. A function that
 /// is not compiled yet has nothing to show.
-fn mark(body: &mut ChunkBody, on: bool) {
+pub(super) fn mark(body: &mut ChunkBody, on: bool) {
     let mut at = 0;
     while let Some(word) = body.code.get_mut(at) {
         let op = decode_op(*word);
@@ -239,6 +239,10 @@ pub struct State {
     reopens: Bits,
     /// Remaining callee re-sample bursts allowed from the current loop-burst tick.
     pub(super) burst_budget: u8,
+    /// Global count of `backward_slow` ticks in `Mode::Learn` for periodic full-realm bursts.
+    pub(super) global_ticks: u32,
+    /// Whether any compiled constructor in the linked Gale module expects `Class4` sizing.
+    pub(super) has_few_ctors: bool,
 }
 impl State {
     /// Whether a call of this chunk is Gale's to look at.
@@ -272,6 +276,11 @@ impl State {
     /// Whether compiled code runs in this realm.
     pub(crate) fn runs(&self) -> bool {
         self.mode == Mode::Run
+    }
+    /// Whether any compiled constructor in this realm needs `keep_large`.
+    #[inline(always)]
+    pub(crate) fn has_few_ctors(&self) -> bool {
+        self.has_few_ctors
     }
     /// Whether this realm is recording a Gale profile.
     #[inline(always)]

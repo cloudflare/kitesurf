@@ -1228,13 +1228,17 @@ impl Vm {
                 }
             }
         }
-        // Compiled code writes registers without looking at their number, so they are all there
-        // from the start. The frames say which of them are in use.
-        let missing = REGS_CAP.saturating_sub(self.regs.len());
-        self.regs.reserve_exact(missing);
-        self.regs
-            .resize(REGS_CAP.max(self.regs.len()), Value::UNDEFINED);
-        self.frames.reserve(DEPTH_LIMIT + 64);
+        let has_compiled = meta.entries > 0;
+        let has_few_ctors = meta.fns.iter().any(|f| f.few);
+        if has_compiled {
+            // Compiled code writes registers without looking at their number, so they are all
+            // there from the start. The frames say which of them are in use.
+            let missing = REGS_CAP.saturating_sub(self.regs.len());
+            self.regs.reserve_exact(missing);
+            self.regs
+                .resize(REGS_CAP.max(self.regs.len()), Value::UNDEFINED);
+            self.frames.reserve(DEPTH_LIMIT + 64);
+        }
         let mut by_place: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
         for (i, f) in meta.fns.iter().enumerate() {
             // A live heap may hold old slots, so every function starts unbound again.
@@ -1342,6 +1346,21 @@ impl Vm {
             );
         }
         refresh_array_proto(self);
+        if !has_compiled {
+            if live {
+                MARKS_CODE.store(false, core::sync::atomic::Ordering::Relaxed);
+                for body in self.chunks.resident_mut() {
+                    super::mark(body, false);
+                }
+            }
+            self.gale = State {
+                mode: Mode::Off,
+                counts: real_stress == u32::MAX,
+                symbols: core::mem::take(&mut self.gale.symbols),
+                ..State::default()
+            };
+            return Ok(());
+        }
         RUNS_CODE.store(true, core::sync::atomic::Ordering::Relaxed);
         if live {
             self.gale_arm_live();
@@ -1351,6 +1370,7 @@ impl Vm {
                 counts: real_stress == u32::MAX,
                 symbols: core::mem::take(&mut self.gale.symbols),
                 reopens,
+                has_few_ctors,
                 ..State::default()
             };
         } else {
@@ -1358,6 +1378,7 @@ impl Vm {
                 mode: Mode::Run,
                 counts: real_stress == u32::MAX,
                 symbols: core::mem::take(&mut self.gale.symbols),
+                has_few_ctors,
                 ..State::default()
             };
         }

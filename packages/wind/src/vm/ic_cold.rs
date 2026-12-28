@@ -479,6 +479,9 @@ fn prop_ic_common(
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return missing_ic(vm, instr_pc);
     };
+    if vm.gale.learns() {
+        vm.gale_note_ic_miss(chunk, instr_pc, obj, cache.atom, None);
+    }
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         let private_dest = (dest < METHOD_GET_DST).then_some(dest as u8);
         return private_ops::read(vm, host, site, obj, private_dest);
@@ -773,6 +776,9 @@ pub(crate) fn set_prop_ic(
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
         return missing_ic(vm, instr_pc);
     };
+    if vm.gale.learns() {
+        vm.gale_note_ic_miss(chunk, instr_pc, target, cache.atom, Some(value));
+    }
     let defines = decode_op(word) == Opcode::DefinePropIc;
     if !defines
         && cache.atom == Atom::LENGTH
