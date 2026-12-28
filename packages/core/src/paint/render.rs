@@ -644,13 +644,14 @@ fn scroll_to_rows(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     let extent = keep.map_or(rows, |keep| (keep.0.min(rows.0), keep.1.max(rows.1)));
     layout.set_scroll_and_keep_extent(x, rows.0, Some(extent));
     let mut fragments_changed = false;
-    if layout.auto_visibility_changed() {
+    let relaid = layout.auto_visibility_changed();
+    if relaid {
         fragments_changed = true;
         layout.layout_document_incremental(dom, text);
     }
     fragments_changed |= layout.ensure_visible_inline_shaped(dom, text) > 0;
     layout.finish_scroll_frame(keep, fragments_changed);
-    if fragments_changed {
+    if relaid {
         doc.clear_plan_style_cache();
     }
 }

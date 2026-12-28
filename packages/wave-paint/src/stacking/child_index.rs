@@ -6,6 +6,7 @@
 use rustc_hash::FxHashMap;
 use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
+use wave_layout::FragmentId;
 use crate::box_styles::BoxStyles;
 use super::{
     compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
@@ -103,6 +104,7 @@ impl ChildIndex {
         styles: Option<BoxStyles<'_>>,
         cache: &mut PlanStyleCache,
     ) -> Self {
+        cache.index_builds += 1;
         let mut index = Self::default();
         let Some(root) = view.root_piece() else {
             return index;
@@ -116,7 +118,14 @@ impl ChildIndex {
         let Some(first) = Frame::new(&mut walk, root, root_y, false) else {
             return index;
         };
-        let mut stack = vec![first];
+        index.add_subtree(&mut walk, first);
+        index
+    }
+
+    /// Index `root` and everything below it, and return the band that they reach together.
+    fn add_subtree(&mut self, walk: &mut Walk, root: Frame) -> (f32, f32) {
+        let mut band = (root.top, root.bottom);
+        let mut stack = vec![root];
         // Collected first so the map is built with one exact reservation, not a rehash chain.
         let mut indexed: Vec<(Piece, ParentIndex)> = Vec::new();
         loop {
@@ -127,12 +136,13 @@ impl ChildIndex {
                 Some((child, y, top.transformed))
             });
             if let Some((child, y, transformed)) = next {
-                if let Some(frame) = Frame::new(&mut walk, child, y, transformed) {
+                if let Some(frame) = Frame::new(walk, child, y, transformed) {
                     stack.push(frame);
                 }
                 continue;
             }
             let Some(frame) = stack.pop() else { break };
+            band = (frame.top, frame.bottom);
             if let Some(parent) = stack.last_mut() {
                 parent
                     .spans
@@ -144,8 +154,44 @@ impl ChildIndex {
                 indexed.push((frame.id, ParentIndex::new(frame.spans)));
             }
         }
-        index.parents = indexed.into_iter().collect();
-        index
+        self.parents.extend(indexed);
+        band
+    }
+}
+
+impl PlanStyleCache {
+    /// Index the subtrees in `stale` again and keep the rest. The index goes when `stale` is `None`
+    /// or a subtree now reaches past its own box, since the bands above it are then too small.
+    pub fn repair(
+        &mut self,
+        view: LayoutView,
+        styles: Option<BoxStyles<'_>>,
+        stale: Option<Vec<FragmentId>>,
+    ) {
+        let (Some(mut index), Some(stale)) = (self.index.take(), stale) else {
+            return;
+        };
+        let mut walk = Walk {
+            view,
+            styles,
+            cache: self,
+        };
+        for piece in stale.into_iter().map(|id| view.piece(id)) {
+            index.parents.remove(&piece);
+            let is_transformed = std::iter::successors(view.parent(piece), |&id| view.parent(id))
+                .any(|id| {
+                    view.facts(id)
+                        .is_some_and(|facts| facts.transform.is_some())
+                });
+            let Some(root) = Frame::new(&mut walk, piece, 0.0, is_transformed) else {
+                continue;
+            };
+            let own_band = (root.top, root.bottom);
+            if index.add_subtree(&mut walk, root) != own_band {
+                return;
+            }
+        }
+        self.index = Some(index);
     }
 }
 

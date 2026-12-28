@@ -962,6 +962,9 @@ pub struct FragmentTree {
     dead_lines: std::cell::Cell<bool>,
     /// Bumped by line payload changes that leave the line and fragment counts as they were.
     line_epoch: u32,
+    /// Fragments whose insides changed since the screen was last painted. `None` means that any
+    /// fragment may have changed.
+    pub(crate) paint_stale: Option<Vec<FragmentId>>,
 }
 
 impl FragmentTree {
@@ -2347,6 +2350,14 @@ impl FragmentTree {
         }
         self.set_ink_overflow(old_id, ink);
         self.set_scroll_overflow(old_id, scroll);
+        let became_sticky = matches!(new.payload(), FragmentPayload::Sticky(_))
+            && !matches!(old.payload(), FragmentPayload::Sticky(_));
+        if became_sticky || ink.y != old_ink.y || ink.height != old_ink.height {
+            // The bands that paint keeps for its ancestors are wrong too.
+            self.paint_stale = None;
+        } else {
+            self.note_paint_stale([old_id].into_iter());
+        }
         // Only its own child spans went stale, unless its band grew and its ancestors' too.
         if had_children && ink == old_ink {
             if let Some(index) = self.child_index.get_mut() {
@@ -2724,6 +2735,34 @@ impl FragmentTree {
 
     pub(crate) fn invalidate_child_index(&mut self) {
         self.child_index = std::cell::OnceCell::new();
+        self.paint_stale = None;
+    }
+
+    /// Past this many changed fragments, paint indexes the whole page again.
+    const MAX_PAINT_STALE: usize = 256;
+
+    pub(crate) fn note_paint_stale(&mut self, ids: impl ExactSizeIterator<Item = FragmentId>) {
+        if let Some(stale) = &mut self.paint_stale {
+            if stale.len() + ids.len() > Self::MAX_PAINT_STALE {
+                self.paint_stale = None;
+            } else {
+                stale.extend(ids);
+            }
+        }
+    }
+
+    /// Write the rounded rect of `id`. A changed fragment that also moved gives its parent a new
+    /// band, so paint cannot keep its index.
+    pub(crate) fn place_rounded(&mut self, id: FragmentId, rect: PhysicalRect) -> bool {
+        let Some(fragment) = self.get_mut(id) else {
+            return false;
+        };
+        let old = std::mem::replace(&mut fragment.border_rect, rect);
+        let has_new_band = old.y != rect.y || old.height != rect.height;
+        if has_new_band && self.paint_stale.as_ref().is_some_and(|ids| ids.contains(&id)) {
+            self.paint_stale = None;
+        }
+        true
     }
 
     pub fn root(&self) -> Option<FragmentId> {

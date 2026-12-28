@@ -282,7 +282,7 @@ pub struct WaveDoc {
     pub layout: LayoutEngine,
     pub paint: DisplayListBuilder,
     /// Paint style facts and child bounds reused across frames until styles or layout change.
-    plan_style_cache: Option<wave_paint::stacking::PlanStyleCache>,
+    pub(crate) plan_style_cache: Option<wave_paint::stacking::PlanStyleCache>,
     pub images: FxHashMap<NodeId, CoreImageData>,
     /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
     /// must not matter whether an `<img>` or a CSS image asked for the URL first.
@@ -3653,9 +3653,16 @@ impl WaveDoc {
         clip: PhysicalRect,
         omit_bg: bool,
         is_page_part: bool,
-        cache: Option<&mut wave_paint::stacking::PlanStyleCache>,
+        mut cache: Option<&mut wave_paint::stacking::PlanStyleCache>,
     ) {
         self.layout.shape_visible_fields(&self.dom, &mut self.text);
+        if let Some(cache) = cache.as_deref_mut().filter(|_| !is_page_part) {
+            let stale = self.layout.take_paint_stale();
+            let provider = WaveResourceProvider { doc: self };
+            let styles = wave_paint::box_styles::BoxStyles::new(&self.dom, Some(&provider));
+            let view = LayoutView::for_paint(self.layout.fragments());
+            cache.repair(view, Some(styles), stale);
+        }
         let viewport = self.dom.viewport();
         let view = self.layout.view();
         let root_scroll = view

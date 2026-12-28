@@ -163,6 +163,8 @@ struct StyleCacheEntry {
 pub struct PlanStyleCache {
     entries: FxHashMap<Piece, StyleCacheEntry>,
     index: Option<ChildIndex>,
+    /// How often the whole page was indexed, so that tests can prove an index was kept.
+    pub index_builds: u32,
 }
 
 /// Test-only: build a plan for `tree` with square clip corners.

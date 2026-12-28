@@ -458,8 +458,7 @@ fn round_fragment(
         backup.cells.insert(id, cell);
         apply_cell_grid(tree, id, pos, far, steps, border, padding);
     }
-    if let Some(target) = tree.get_mut(id) {
-        target.border_rect = new_rect;
+    if tree.place_rounded(id, new_rect) {
         backup.save_rounded(id, rect, new_rect);
     } else {
         backup.forget(id);

@@ -38,6 +38,7 @@ mod marker_images;
 mod marker_restyle;
 mod negative_z_index_body_bg;
 mod page_box_pending_style;
+mod paint_child_index_reuse;
 mod paint_damage;
 mod paint_damage_layout_cache;
 mod pdf_glyph_text;

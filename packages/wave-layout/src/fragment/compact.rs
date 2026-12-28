@@ -272,6 +272,7 @@ impl FragmentTree {
         } else {
             // Moving the lines and the cold fields changes no child link or ink box, so the child
             // index stays right once the slots of the freed fragments are cleared.
+            self.note_paint_stale(replaced.keys().copied());
             let mut index = self.child_index.take();
             if let Some(index) = index.as_mut() {
                 index.forget(replaced.keys().copied());

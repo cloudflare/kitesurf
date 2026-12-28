@@ -3111,6 +3111,12 @@ impl LayoutEngine {
         &self.fragments
     }
 
+    /// Take the fragments whose insides changed since the last call, or `None` when any may have.
+    /// Only the screen's paint cache may call this, because a second reader would miss changes.
+    pub fn take_paint_stale(&mut self) -> Option<Vec<FragmentId>> {
+        self.fragments.paint_stale.replace(Vec::new())
+    }
+
     /// Current scroll state used for geometry queries and hit-testing.
     pub fn scroll(&self) -> &ScrollState {
         &self.scroll
