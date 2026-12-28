@@ -28,7 +28,7 @@ pub(in crate::vm) struct SavedState {
 }
 
 impl SavedState {
-    const EMPTY: Self = Self {
+    pub(in crate::vm) const EMPTY: Self = Self {
         vm_addr: 0,
         regs_ptr: 0,
         regs_len: 0,
@@ -85,6 +85,13 @@ pub(in crate::vm) fn restore(mut saved: SavedState) {
         saved.regs_ptr = current.regs_ptr;
         saved.regs_len = current.regs_len;
     }
+    store(saved);
+}
+
+/// Restores a captured snapshot verbatim, including its saved register buffer pointer.
+/// Used when a VM's register vector is swapped aside and restored intact across suspension.
+#[inline(never)]
+pub(in crate::vm) fn restore_exact(saved: SavedState) {
     store(saved);
 }
 

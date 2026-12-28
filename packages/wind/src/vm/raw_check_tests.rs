@@ -596,3 +596,119 @@ fn check_code_ptr_panics_on_oob_misaligned_evicted_stale_and_other_vm() {
         slot::set_active_frame(0, 0, 0, 0);
     });
 }
+
+#[test]
+fn with_suspended_exec_state_restores_raw_check_and_roots_across_inner_eval() {
+    fn suspend_eval(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, crate::error::JsError> {
+        vm.with_suspended_exec_state(|vm| {
+            assert!(vm.frames.is_empty());
+            assert!(vm.regs.is_empty());
+            assert_eq!(slot::active_body(), 0);
+            assert_eq!(slot::active_code(), 0);
+            let inner = vm
+                .eval_source(
+                    "const deep = (n) => { const a = n, b = n + 1, c = n + 2, d = n + 3; \
+                     return n === 0 ? 0 : deep(n - 1) + (a + b + c + d - 4 * n - 6) + 1; }; \
+                     deep(40)",
+                    host,
+                )
+                .expect("inner eval");
+            vm.collect_garbage(host);
+            Ok(inner)
+        })
+    }
+
+    let mut realm = Realm::new().expect("realm");
+    let roots_before = realm.vm.heap.roots.len();
+    let atom = realm.vm.atoms.intern("suspendEval");
+    let value = realm.vm.register_native(atom, suspend_eval);
+    realm.vm.declare_global(atom, value, true);
+    let result = realm
+        .vm
+        .eval_source(
+            r#"function outer() {
+                let captured = 10;
+                const readCaptured = () => captured;
+                const kept = { tag: 32 };
+                const inner = suspendEval();
+                captured += 1;
+                return kept.tag + readCaptured() + inner;
+            }
+            outer()"#,
+            &mut DefaultHost,
+        )
+        .expect("outer eval");
+    assert_eq!(result, Value::from_i32(83));
+    assert_eq!(realm.vm.heap.roots.len(), roots_before);
+    assert!(realm.vm.frames.is_empty());
+    assert_eq!(realm.vm.suspended_exec_depth, 0);
+}
+
+#[test]
+fn with_suspended_exec_state_pins_chunks_and_restores_state_on_panic() {
+    slot::with_active_frame_guard(|| {
+        let mut realm = Realm::new().expect("realm");
+        let value = realm
+            .vm
+            .eval_source(
+                "var __f = function f(a, b) { return a + b; }; __f(1, 2); __f",
+                &mut DefaultHost,
+            )
+            .expect("eval");
+        let closure = value.as_object().expect("closure");
+        let vm = &mut realm.vm;
+        let (chunk, ..) = closure_info(vm, closure);
+        let frame = make_frame(vm, closure, 0, 4);
+        vm.claim_registers(4);
+        vm.frames.push(frame);
+        let pin = Resume::at(vm, &frame).pin;
+        pin.set_reg(0, Value::from_i32(19));
+        let regs_ptr = vm.regs.as_ptr().addr();
+        let roots_before = vm.heap.roots.len();
+        let frames_before = vm.frames.len();
+        let active_before = (
+            slot::active_body(),
+            slot::active_code(),
+            slot::active_upvals(),
+            slot::active_upvals_len(),
+        );
+        let store = MemStore::default();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            vm.with_suspended_exec_state(|vm| {
+                assert!(
+                    !vm.evict_chunk(chunk, &store)
+                        .expect("evict while suspended")
+                );
+                assert!(vm.chunks.get(chunk).and_then(|c| c.as_resident()).is_some());
+                let _ = vm.eval_source(
+                    "const f = (n) => n ? f(n - 1) + 1 : 0; f(20)",
+                    &mut DefaultHost,
+                );
+                panic!("suspend unwind");
+            })
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(vm.suspended_exec_depth, 0);
+        assert_eq!(vm.frames.len(), frames_before);
+        assert_eq!(vm.regs.as_ptr().addr(), regs_ptr);
+        assert_eq!(vm.heap.roots.len(), roots_before);
+        assert_eq!(
+            (
+                slot::active_body(),
+                slot::active_code(),
+                slot::active_upvals(),
+                slot::active_upvals_len(),
+            ),
+            active_before
+        );
+        assert_eq!(pin.reg(0).as_i32(), Some(19));
+        vm.frames.pop();
+        vm.drop_unused_registers();
+        assert!(vm.evict_chunk(chunk, &store).expect("evict after resume"));
+    });
+}

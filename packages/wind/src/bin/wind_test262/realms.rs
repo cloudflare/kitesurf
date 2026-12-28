@@ -15,11 +15,11 @@ use wind::host::{HostHandle, HostHooks, PropDesc};
 use wind::module::runtime::{ModuleSource, ModuleSourceLoader};
 use wind::parser::parse_script_with_proposals;
 use wind::realm::{Intrinsics, Realm};
-use wind::value::{ObjectId, UpvalId, Value};
+use wind::value::{ObjectId, Value};
 use wind::vm::{
-    CallFrame, CallFrameCold, GlobalBinding, NativeFnPtr, OpenUpvalue, PendingCompletion, Vm,
-    define_own_property, delete_property, get_element, get_own_property_desc, get_property,
-    has_property, own_property_keys, set_element, set_property,
+    GlobalBinding, NativeFnPtr, Vm, define_own_property, delete_property, get_element,
+    get_own_property_desc, get_property, has_property, own_property_keys, set_element,
+    set_property,
 };
 use wind::{Atom, ShapeId, SlabClass};
 
@@ -348,47 +348,11 @@ fn sync_global_bindings(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: usize) ->
     }
     Ok(())
 }
-fn root_exec_state(vm: &mut Vm) {
-    let mut values: Vec<Value> = vm.regs.clone();
-    values.extend_from_slice(&vm.handle_stack);
-    values.extend(vm.frames.iter().map(|f| Value::from_object(f.closure())));
-    for cold in &vm.cold_frames {
-        values.push(cold.new_target);
-        if let Some(id) = cold.arguments_obj {
-            values.push(Value::from_object(id));
-        }
-        if let Some(id) = cold.dynamic_env {
-            values.push(Value::from_object(id));
-        }
-        if let Some(PendingCompletion::Throw(v) | PendingCompletion::Return(v)) =
-            &cold.pending_completion
-        {
-            values.push(*v);
-        }
-    }
-    for value in values {
-        vm.native_objects.push(value);
-    }
-}
-#[rustfmt::skip]
-pub(crate) struct ExecState { frames: Vec<CallFrame>, cold: Vec<CallFrameCold>, regs: Vec<Value>, handles: Vec<Value>, open_upvals: Vec<OpenUpvalue>, open_top: u32, open_for_slot: Vec<Option<UpvalId>>, pending_error: Option<JsError>, pending_throw: Option<Value> }
-#[rustfmt::skip]
-pub(crate) fn suspend_exec_state(vm: &mut Vm) -> ExecState {
-    vm.drop_unused_registers();
-    vm.regs_limit = 0;
-    root_exec_state(vm);
-    ExecState { frames: std::mem::take(&mut vm.frames), cold: std::mem::take(&mut vm.cold_frames), regs: std::mem::take(&mut vm.regs), handles: std::mem::take(&mut vm.handle_stack), open_upvals: std::mem::take(&mut vm.open_upvals), open_top: std::mem::replace(&mut vm.open_upvals_top, 0), open_for_slot: std::mem::take(&mut vm.open_for_slot), pending_error: vm.pending_error.take(), pending_throw: vm.pending_throw.take() }
-}
-#[rustfmt::skip]
-pub(crate) fn resume_exec_state(vm: &mut Vm, saved: ExecState) {
-    vm.frames = saved.frames; vm.cold_frames = saved.cold; vm.regs = saved.regs; vm.regs_limit = vm.regs.len(); vm.handle_stack = saved.handles; vm.open_upvals = saved.open_upvals; vm.open_upvals_top = saved.open_top; vm.open_for_slot = saved.open_for_slot; vm.pending_error = saved.pending_error; vm.pending_throw = saved.pending_throw;
-}
-#[rustfmt::skip]
-fn install_fresh_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Intrinsics, JsError> {
-    let saved = suspend_exec_state(vm);
-    let result = install_bootstrap_realm(vm, host);
-    resume_exec_state(vm, saved);
-    result
+fn install_fresh_builtins(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+) -> Result<Intrinsics, JsError> {
+    vm.with_suspended_exec_state(|vm| install_bootstrap_realm(vm, host))
 }
 #[rustfmt::skip]
 fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsError> {
