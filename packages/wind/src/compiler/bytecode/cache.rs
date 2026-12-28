@@ -6,7 +6,7 @@
 //! caches, so they are dropped and stored together with it.
 
 use crate::atom::Atom;
-use crate::value::ShapeId;
+use crate::value::{ShapeId, SymbolId};
 
 /// Parameterized CacheIR-style IC entry kinds, plus the packed inline-cache records
 /// that remember the shapes and slots a site has seen.
@@ -95,6 +95,21 @@ impl InlineCache {
     #[inline(always)]
     pub const fn pack_slot_aux(slot_or_pic: u32, aux: u32) -> u64 {
         (aux as u64) | ((slot_or_pic as u64) << 32)
+    }
+
+    /// Set in the name of a private member's cache. Each evaluation of a class makes a new key, so
+    /// the other bits name the captured variable that holds it, and above that how it is used.
+    pub(crate) const PRIVATE_NAME: u32 = 0x6800_0000;
+
+    /// Returns the place of the key if this is the cache of a private member.
+    #[inline]
+    pub(crate) const fn private_place(&self) -> Option<u32> {
+        match self.atom.symbol_id() {
+            Some(SymbolId(name)) if name & Self::PRIVATE_NAME == Self::PRIVATE_NAME => {
+                Some(name & !Self::PRIVATE_NAME)
+            }
+            _ => None,
+        }
     }
 
     /// Creates an uninitialized IC slot for `atom`, with no shape or cached kind yet.
