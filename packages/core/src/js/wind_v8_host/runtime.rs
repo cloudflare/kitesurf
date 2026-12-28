@@ -682,14 +682,14 @@ fn pressure_round() -> usize {
         return 0;
     };
     let vm = lease.vm();
-    let chunk_count = vm.chunks.len();
+    let chunk_count = vm.chunks().len();
     let mut freed = 0usize;
     for index in 1..=chunk_count {
         let Some(raw) = NonZeroU32::new(index as u32) else {
             break;
         };
         let id = ChunkId::new(raw);
-        let bytes = vm.chunks.get(id).map_or(0, |chunk| chunk.memory_bytes());
+        let bytes = vm.chunks().get(id).map_or(0, |chunk| chunk.memory_bytes());
         if let Ok(true) = vm.evict_chunk_round(id, store.as_ref()) {
             freed = freed.saturating_add(bytes);
         }

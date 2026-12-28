@@ -333,11 +333,11 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
 
     fn compile_direct(&mut self, source: &str, is_module: bool) -> Result<ChunkId, JsError> {
         let vm = &mut self.realm.vm;
-        let first = vm.chunks.mark();
+        let first = vm.chunks().mark();
         let chunk = if is_module {
             let program =
                 wind::parser::parse_module_with_proposals(source, &mut vm.atoms, vm.proposals)?;
-            wind::compiler::compile_module(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks)?
+            vm.compile_module(&program)?
         } else {
             let program = wind::parser::parse_script_with_proposals(
                 source,
@@ -345,13 +345,7 @@ impl<H: HostHooks<Vm>> WindEvalContext<H> {
                 false,
                 vm.proposals,
             )?;
-            wind::compiler::compile_script(
-                &program,
-                &mut vm.heap,
-                &mut vm.atoms,
-                &mut vm.chunks,
-                false,
-            )?
+            vm.compile_script(&program, false)?
         };
         vm.attach_source(first, source);
         Ok(chunk)
@@ -722,7 +716,7 @@ mod tests {
         let pad = "// filler line for lone-source threshold\n".repeat(1700);
         let url = "https://example.test/large.js";
         let src = format!("{pad}null.x;");
-        let before = ctx.vm().chunks.len();
+        let before = ctx.vm().chunks().len();
         let formatted = eval_owned_script(
             ctx.vm_mut(),
             &mut DefaultHost,
@@ -740,15 +734,15 @@ mod tests {
         .expect_err("null dereference");
         assert_eq!(formatted.name, "TypeError");
         assert!(formatted.stack.ends_with(&format!("\n    at {url}:1701:1")));
-        assert!(ctx.vm().chunks.len() > before);
-        for index in before..ctx.vm().chunks.len() {
+        assert!(ctx.vm().chunks().len() > before);
+        for index in before..ctx.vm().chunks().len() {
             let id = ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
             assert!(ctx.vm().chunk_script_source(id).is_none());
         }
         let mut src_fn = format!("function keep() {{ return 1; }}\n{pad}null.x;");
         src_fn.shrink_to_fit();
         let ptr = src_fn.as_ptr();
-        let before_fn = ctx.vm().chunks.len();
+        let before_fn = ctx.vm().chunks().len();
         let formatted = eval_owned_script(
             ctx.vm_mut(),
             &mut DefaultHost,
@@ -766,8 +760,8 @@ mod tests {
         .expect_err("null dereference with function");
         assert_eq!(formatted.name, "TypeError");
         assert!(formatted.stack.ends_with(&format!("\n    at {url}:1702:1")));
-        assert!(ctx.vm().chunks.len() > before_fn);
-        for index in before_fn..ctx.vm().chunks.len() {
+        assert!(ctx.vm().chunks().len() > before_fn);
+        for index in before_fn..ctx.vm().chunks().len() {
             let id = ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
             assert!(ctx
                 .vm()

@@ -683,8 +683,9 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
 
 /// Evicts a resident chunk into `store` when it is large enough and none of `frames` runs it.
 /// Those hold addresses into its code, and they are the only record of what is running.
+#[cfg(test)]
 #[optimize(size)]
-pub fn evict_chunk(
+pub(crate) fn evict_chunk(
     chunks: &mut ChunkArena,
     frames: &[CallFrame],
     id: ChunkId,
@@ -808,7 +809,7 @@ fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), Js
 
 /// Restores a swapped chunk from `store`, returning `InternalError` on missing or corrupt data.
 #[optimize(size)]
-pub fn restore_chunk(
+pub(crate) fn restore_chunk(
     chunks: &mut ChunkArena,
     id: ChunkId,
     store: &dyn CodeStore,
@@ -856,7 +857,8 @@ pub fn restore_chunk(
 }
 
 /// Evicts a chunk for a pressure round unless a recent restore still spares it.
-pub fn evict_chunk_round(
+#[cfg(test)]
+pub(crate) fn evict_chunk_round(
     chunks: &mut ChunkArena,
     frames: &[CallFrame],
     id: ChunkId,

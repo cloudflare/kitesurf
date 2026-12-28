@@ -419,6 +419,28 @@ fn an_evicted_global_read_works_after_resolve_globals_by_name() {
 }
 
 #[test]
+fn vm_restore_chunk_names_globals_after_resolve_globals_by_name() {
+    let (mut engine, store) = engine_with_store();
+    run(
+        &mut engine,
+        "var g = 5; function readG() { return g } readG(); readG(); 0",
+    );
+    let vm = &mut engine.realm_mut().vm;
+    let chunk = global_chunk(vm, "readG");
+    evict(vm, chunk, store.as_ref());
+    vm.resolve_globals_by_name();
+    vm.restore_chunk(chunk, store.as_ref()).expect("restore");
+    assert!(
+        vm.chunks
+            .get(chunk)
+            .and_then(|entry| entry.as_resident())
+            .is_some()
+    );
+    assert_eq!(run(&mut engine, "readG()"), "5");
+    assert_eq!(run(&mut engine, "readG()"), "5");
+}
+
+#[test]
 fn evicted_chunks_do_not_loop_through_pressure_rounds() {
     let (mut engine, store) = engine_with_store();
     run(&mut engine, "function steady() { return 1 } steady()");

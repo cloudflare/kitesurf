@@ -15,7 +15,6 @@ use wind::DefaultHost;
 use crate::js::wind_cc::CycleHost;
 use crate::js::wind_eval::{FormattedError, RealmKind, WindEvalContext};
 use wind::compiler::bytecode::{ChunkStorage, PicTable, UpvalueDesc};
-use wind::compiler::{evict_chunk, restore_chunk};
 use wind::error::{ErrorKind, JsError};
 use wind::host::{CodeStore, HostHooks, RejectionOp};
 use wind::value::{ChunkId, ObjectId, Value};
@@ -258,13 +257,12 @@ impl WindRuntime {
 
     pub fn evict_page_chunk(&mut self, id: ChunkId) -> Result<bool, JsError> {
         let store = &self.code_store;
-        let vm = self.page.vm_mut();
-        evict_chunk(&mut vm.chunks, &vm.frames, id, store)
+        self.page.vm_mut().evict_chunk(id, store)
     }
 
     pub fn restore_page_chunk(&mut self, id: ChunkId) -> Result<(), JsError> {
         let store = &self.code_store;
-        restore_chunk(&mut self.page.vm_mut().chunks, id, store)
+        self.page.vm_mut().restore_chunk(id, store)
     }
 
     pub fn flush_code_store(&self) {
@@ -280,11 +278,11 @@ impl WindRuntime {
             let (texts, bytes) = vm.source_stats();
             source_texts += texts as u64;
             source_bytes += bytes as u64;
-            for index in 1..=vm.chunks.len() {
+            for index in 1..=vm.chunks().len() {
                 let Some(raw) = NonZeroU32::new(index as u32) else {
                     break;
                 };
-                let Some(chunk) = vm.chunks.get(ChunkId::new(raw)) else {
+                let Some(chunk) = vm.chunks().get(ChunkId::new(raw)) else {
                     continue;
                 };
                 blocks += 1;
