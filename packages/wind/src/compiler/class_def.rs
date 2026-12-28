@@ -25,7 +25,7 @@ pub(super) fn set_chunk_inferred_name(
         return;
     };
     match &mut entry.storage {
-        ChunkStorage::Resident(body) => body.as_body_mut().inferred_name = name,
+        ChunkStorage::Resident(body) => body.set_inferred_name(name),
         ChunkStorage::Lazy(id) => {
             if let Some(entry) = lazy_store.as_mut().and_then(|s| s.entry_mut(*id)) {
                 entry.set_inferred_name(name);

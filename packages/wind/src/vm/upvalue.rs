@@ -563,14 +563,14 @@ pub(super) fn record_closure_name(vm: &mut Vm, id: ObjectId, name: Atom) -> bool
     let Some(body) = vm
         .chunks
         .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
+        .and_then(|entry| entry.as_verified_mut())
     else {
         return false;
     };
     if !body.property_name().is_invalid() {
         return false;
     }
-    body.inferred_name = name;
+    body.set_inferred_name(name);
     true
 }
 
@@ -870,9 +870,9 @@ pub(super) fn note_closure_overflow(vm: &mut Vm, id: ObjectId) {
         && let Some(body) = vm
             .chunks
             .get_mut(chunk)
-            .and_then(|entry| entry.as_resident_mut())
+            .and_then(|entry| entry.as_verified_mut())
     {
-        body.expected_slots = 4;
+        body.set_expected_slots(4);
     }
 }
 

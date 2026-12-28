@@ -465,8 +465,8 @@ fn create_key(vm: &mut Vm, instr_pc: u32) -> Result<Value, JsError> {
     let Declared { first, evaluations } = *declared;
     let repeats = evaluations == 2 && names.repeated.insert(first);
     if repeats && core::mem::take(&mut names.cached) {
-        for body in vm.chunks.resident_mut() {
-            body.ics.iter_mut().for_each(InlineCache::forget_private);
+        for body in vm.chunks.verified_mut() {
+            body.forget_private_ics();
         }
     }
     let marks = match evaluations {

@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::{
-    Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk,
-    UpvalueDesc, VerifiedChunkBody, WeakSourceText,
+    Chunk, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk, UpvalueDesc,
+    VerifiedChunkBody, WeakSourceText,
 };
 use super::source_text::{ChunkArenaCold, ChunkSource, is_function_text};
 use crate::atom::Atom;
@@ -590,8 +590,8 @@ impl ChunkArena {
             if let Some(stub) = self.get_mut(target) {
                 let inferred = stub.as_resident().map(|body| body.inferred_name);
                 stub.storage = storage;
-                if let (Some(name), Some(body)) = (inferred, stub.as_resident_mut()) {
-                    body.inferred_name = name;
+                if let (Some(name), Some(body)) = (inferred, stub.as_verified_mut()) {
+                    body.set_inferred_name(name);
                 }
                 // The stub had fewer registers.
                 // Whatever a call wants to know is worked out again.
@@ -601,8 +601,8 @@ impl ChunkArena {
             // Cached getter targets never name a stub, so replacing one keeps their bodies
             // and entries valid; only eviction and sweep invalidate cached code.
         }
-        if let Some(body) = self.get_mut(target).and_then(|c| c.as_resident_mut()) {
-            body.flags.0 |= ChunkFlags::HAS_RUN;
+        if let Some(body) = self.get_mut(target).and_then(|c| c.as_verified_mut()) {
+            body.mark_has_run();
         }
         true
     }
@@ -648,8 +648,8 @@ impl ChunkArena {
         self.chunks.len() - self.free.len()
     }
 
-    pub(crate) fn resident_mut(&mut self) -> impl Iterator<Item = &mut ChunkBody> {
-        self.chunks.iter_mut().filter_map(Chunk::as_resident_mut)
+    pub(crate) fn verified_mut(&mut self) -> impl Iterator<Item = &mut VerifiedChunkBody> {
+        self.chunks.iter_mut().filter_map(Chunk::as_verified_mut)
     }
 
     /// Visits the constants of all chunks, also of those that nothing can run any more. Only a

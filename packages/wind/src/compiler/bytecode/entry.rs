@@ -369,10 +369,10 @@ impl Chunk {
         if self.entry.has(Entry::RUNS) {
             return None;
         }
-        let body = self.as_resident_mut()?;
+        let body = self.as_verified_mut()?;
         let entry = Entry::of(body)?;
         body.warm_ics();
-        body.flags.0 |= ChunkFlags::HAS_RUN;
+        body.mark_has_run();
         self.entry = entry;
         entry.has(flags).then_some(())
     }

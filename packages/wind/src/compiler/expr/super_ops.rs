@@ -82,7 +82,7 @@ impl<'a> Compiler<'a> {
         let child = self.ctx().last_closure(value_reg);
         if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child)) {
             let inferred = match &mut chunk.storage {
-                ChunkStorage::Resident(body) => body.as_body_mut().infer_name(name),
+                ChunkStorage::Resident(body) => body.infer_name(name),
                 ChunkStorage::Lazy(id) => self
                     .lazy_store
                     .as_mut()
