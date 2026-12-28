@@ -231,9 +231,7 @@ pub(crate) fn fast_pic_set(
             }
             kind if kind == IcKind::Accessor as u32 || kind == IcKind::OwnAccessor as u32 => {}
             _ => {
-                let outside =
-                    InlineCache::with_fields(atom, ShapeId(shape_aux as u32), slot_or_target, aux);
-                if set_elsewhere(vm, &outside, id, value, defines) {
+                if set_elsewhere_pic(vm, atom, shape_aux, slot_or_target, id, value, defines) {
                     return true;
                 }
             }
@@ -348,15 +346,37 @@ pub(super) fn fast_set_prop(
 #[inline(never)]
 fn set_elsewhere_ic(vm: &mut Vm, ic_index: u8, id: ObjectId, value: Value, defines: bool) -> bool {
     let cache = *super::dispatch_cold::active_ic(vm, ic_index);
-    set_elsewhere(vm, &cache, id, value, defines)
+    set_elsewhere(vm, cache, id, value, defines)
 }
 
-/// Adds a property outside the cell of its object, or overwrites one by name. Inlined into
-/// `set_elsewhere_ic` and `fast_pic_set` so neither pays a second call frame.
+/// Handles polymorphic overflow, dictionary, and megamorphic writes out of `fast_pic_set`.
+/// Outlining keeps `fast_pic_set` small while letting `set_elsewhere_ic` inline `add_outside`.
+#[cold]
+#[inline(never)]
+fn set_elsewhere_pic(
+    vm: &mut Vm,
+    atom: Atom,
+    shape_aux: u64,
+    slot_or_target: u32,
+    id: ObjectId,
+    value: Value,
+    defines: bool,
+) -> bool {
+    let outside = InlineCache::with_fields(
+        atom,
+        ShapeId(shape_aux as u32),
+        slot_or_target,
+        (shape_aux >> 32) as u32,
+    );
+    set_elsewhere(vm, outside, id, value, defines)
+}
+
+/// Adds a property outside the cell of its object, or overwrites one by name.
+/// Inlined into `set_elsewhere_ic` and `set_elsewhere_pic` so `cache` stays in registers.
 #[inline(always)]
 fn set_elsewhere(
     vm: &mut Vm,
-    cache: &InlineCache,
+    cache: InlineCache,
     id: ObjectId,
     value: Value,
     defines: bool,
@@ -374,15 +394,10 @@ fn set_elsewhere(
     }
 }
 
-/// The new shape is stored last, when the value is already in its place. Objects whose kind
-/// has rules of its own for new properties are left to the slow path.
-fn add_outside(
-    vm: &mut Vm,
-    cache: &InlineCache,
-    id: ObjectId,
-    value: Value,
-    defines: bool,
-) -> bool {
+/// The new shape is stored last, when the value is already in its place.
+/// Objects whose kind has rules of its own for new properties are left to the slow path.
+#[inline(always)]
+fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
     let header = vm.heap.header(id);
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
     let plain =

@@ -197,6 +197,62 @@ fn local_symbol_shapes_are_bounded_by_max_shape_symbols() {
 }
 
 #[test]
+fn transition_bounded_reuses_table_and_caps_extra_symbols() {
+    let mut table = ShapeTable::new();
+    let flags = PropertyFlags::DEFAULT;
+    let mut created = Vec::new();
+    for i in 1..=8u32 {
+        let next = table.transition_bounded(ShapeId::EMPTY, atom(i), flags);
+        assert!(next.is_dynamic());
+        created.push(next);
+    }
+    let branches_after_table = table.computed_branches_in_use();
+    let shapes_after_table = table.len();
+    assert_eq!(branches_after_table, 8);
+    for (idx, &expected) in created.iter().enumerate() {
+        let reused = table.transition_bounded(ShapeId::EMPTY, atom(idx as u32 + 1), flags);
+        assert_eq!(reused, expected);
+    }
+    assert_eq!(table.computed_branches_in_use(), branches_after_table);
+    assert_eq!(table.len(), shapes_after_table);
+    for reserved in [
+        ShapeId::DICT,
+        ShapeId::HOST_OBJ,
+        ShapeId::HOST_FN,
+        ShapeId::PROXY,
+    ] {
+        assert_eq!(
+            table.transition_bounded(reserved, atom(99), flags),
+            ShapeId::DICT
+        );
+    }
+    assert_eq!(table.computed_branches_in_use(), branches_after_table);
+
+    let parent = created[0];
+    for i in 0..MAX_SHAPE_SYMBOLS as u32 {
+        let sym = Atom::from_symbol(SymbolId(100 + i));
+        assert!(table.transition(ShapeId::EMPTY, sym, flags).is_dynamic());
+    }
+    assert_eq!(table.symbol_count(), MAX_SHAPE_SYMBOLS);
+    let branches_before_extra = table.computed_branches_in_use();
+    let shapes_before_extra = table.len();
+    let extra = Atom::from_symbol(SymbolId(100 + MAX_SHAPE_SYMBOLS as u32));
+    assert_eq!(
+        table.transition_bounded(parent, extra, flags),
+        ShapeId::DICT
+    );
+    assert_eq!(table.computed_branches_in_use(), branches_before_extra);
+    assert_eq!(table.len(), shapes_before_extra);
+
+    let rooted = Atom::from_symbol(SymbolId(100));
+    let first = table.transition_bounded(parent, rooted, flags);
+    assert!(first.is_dynamic());
+    assert_eq!(table.computed_branches_in_use(), branches_before_extra + 1);
+    assert_eq!(table.transition_bounded(parent, rooted, flags), first);
+    assert_eq!(table.computed_branches_in_use(), branches_before_extra + 1);
+}
+
+#[test]
 fn property_limit_falls_back_to_dict_and_reserved_shapes_stay_sentinel() {
     let mut table = ShapeTable::new();
     let flags = PropertyFlags::DEFAULT;
