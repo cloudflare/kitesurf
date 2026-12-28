@@ -8,9 +8,13 @@
 use crate::compiler::bytecode::{SourceText, source_text_from_string};
 use crate::error::JsError;
 use crate::host::HostHooks;
-use crate::value::{ChunkId, Value};
+use crate::value::{ChunkId, UpvalId, Value};
 
-use super::{RunStep, Vm, call, exception, ext};
+use super::frame::{CallFrame, CallFrameCold, PendingCompletion};
+#[cfg(any(test, debug_assertions))]
+use super::raw_check;
+use super::upvalue::OpenUpvalue;
+use super::{RunStep, Vm, call, exception, ext, slot};
 
 /// Prepared classic script before execution: either evaluated as a data script or compiled
 /// into a chunk so callers owning the input text can drop it before running the chunk.
@@ -37,6 +41,87 @@ impl Vm {
         self.chunks.mark_builtins();
         self.installing_builtins = false;
         result
+    }
+
+    /// Suspends the current execution state while running `f`, keeping suspended values rooted.
+    /// Restores frames, registers, active-frame cells, and checked pointer state even on unwind.
+    pub fn with_suspended_exec_state<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.drop_unused_registers();
+        let root_len = self.heap.roots.len();
+        let root_frames = self.heap.roots.frame_len();
+        self.heap.roots.push_frame();
+        self.root_suspended_exec_state();
+        #[cfg(any(test, debug_assertions))]
+        let raw_saved = raw_check::capture();
+        #[cfg(any(test, debug_assertions))]
+        raw_check::restore_exact(raw_check::SavedState::EMPTY);
+        self.suspended_exec_depth = self
+            .suspended_exec_depth
+            .checked_add(1)
+            .expect("suspended execution depth overflow");
+        self.regs_limit = 0;
+        let frames = core::mem::take(&mut self.frames);
+        let cold_frames = core::mem::take(&mut self.cold_frames);
+        let regs = core::mem::take(&mut self.regs);
+        let handle_stack = core::mem::take(&mut self.handle_stack);
+        let open_upvals = core::mem::take(&mut self.open_upvals);
+        let open_upvals_top = core::mem::replace(&mut self.open_upvals_top, 0);
+        let open_for_slot = core::mem::take(&mut self.open_for_slot);
+        let pending_error = self.pending_error.take();
+        let pending_throw = self.pending_throw.take();
+        let pending_thrown_value = self.pending_thrown_value.take();
+        let pending_thrown_error = self.pending_thrown_error.take();
+        let guard = SuspendedExecGuard {
+            vm: self,
+            frames,
+            cold_frames,
+            regs,
+            handle_stack,
+            open_upvals,
+            open_upvals_top,
+            open_for_slot,
+            pending_error,
+            pending_throw,
+            pending_thrown_value,
+            pending_thrown_error,
+            root_len,
+            root_frames,
+            #[cfg(any(test, debug_assertions))]
+            raw_saved,
+        };
+        slot::with_active_frame_guard(|| {
+            slot::set_active_frame(0, 0, 0, 0);
+            f(guard.vm)
+        })
+    }
+
+    fn root_suspended_exec_state(&mut self) {
+        for &value in self.regs.iter().chain(&self.handle_stack) {
+            self.heap.roots.push(value);
+        }
+        for frame in &self.frames {
+            self.heap.roots.push(Value::from_object(frame.closure()));
+        }
+        for cold in &self.cold_frames {
+            self.heap.roots.push(cold.new_target);
+            if let Some(id) = cold.arguments_obj {
+                self.heap.roots.push(Value::from_object(id));
+            }
+            if let Some(id) = cold.dynamic_env {
+                self.heap.roots.push(Value::from_object(id));
+            }
+            if let Some(PendingCompletion::Throw(v) | PendingCompletion::Return(v)) =
+                &cold.pending_completion
+            {
+                self.heap.roots.push(*v);
+            }
+        }
+        if let Some(value) = self.pending_throw {
+            self.heap.roots.push(value);
+        }
+        if let Some(value) = self.pending_thrown_value {
+            self.heap.roots.push(value);
+        }
     }
 
     /// Collects if due and either fast-paths a data script or compiles `source` with `url`.
@@ -214,6 +299,46 @@ impl Vm {
             return error;
         }
         exception::thrown_to_error(self, host, thrown.unwrap_or(Value::UNDEFINED))
+    }
+}
+
+struct SuspendedExecGuard<'a> {
+    vm: &'a mut Vm,
+    frames: Vec<CallFrame>,
+    cold_frames: Vec<CallFrameCold>,
+    regs: Vec<Value>,
+    handle_stack: Vec<Value>,
+    open_upvals: Vec<OpenUpvalue>,
+    open_upvals_top: u32,
+    open_for_slot: Vec<Option<UpvalId>>,
+    pending_error: Option<JsError>,
+    pending_throw: Option<Value>,
+    pending_thrown_value: Option<Value>,
+    pending_thrown_error: Option<JsError>,
+    root_len: usize,
+    root_frames: usize,
+    #[cfg(any(test, debug_assertions))]
+    raw_saved: raw_check::SavedState,
+}
+
+impl Drop for SuspendedExecGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.frames = core::mem::take(&mut self.frames);
+        self.vm.cold_frames = core::mem::take(&mut self.cold_frames);
+        self.vm.regs = core::mem::take(&mut self.regs);
+        self.vm.regs_limit = self.vm.regs.len();
+        self.vm.handle_stack = core::mem::take(&mut self.handle_stack);
+        self.vm.open_upvals = core::mem::take(&mut self.open_upvals);
+        self.vm.open_upvals_top = self.open_upvals_top;
+        self.vm.open_for_slot = core::mem::take(&mut self.open_for_slot);
+        self.vm.pending_error = self.pending_error.take();
+        self.vm.pending_throw = self.pending_throw.take();
+        self.vm.pending_thrown_value = self.pending_thrown_value.take();
+        self.vm.pending_thrown_error = self.pending_thrown_error.take();
+        self.vm.suspended_exec_depth -= 1;
+        #[cfg(any(test, debug_assertions))]
+        raw_check::restore_exact(self.raw_saved);
+        self.vm.heap.roots.restore(self.root_len, self.root_frames);
     }
 }
 

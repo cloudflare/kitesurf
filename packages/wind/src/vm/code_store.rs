@@ -76,6 +76,9 @@ impl Vm {
 
     /// Evicts a chunk into `store`, naming its resolved globals in the stored bytes.
     pub fn evict_chunk(&mut self, id: ChunkId, store: &dyn CodeStore) -> Result<bool, JsError> {
+        if self.suspended_exec_depth > 0 {
+            return Ok(false);
+        }
         crate::compiler::swap::evict_chunk_named(
             &mut self.chunks,
             &self.frames,

@@ -15,7 +15,7 @@ use wind::DefaultHost;
 use crate::js::wind_cc::CycleHost;
 use crate::js::wind_eval::{FormattedError, RealmKind, WindEvalContext};
 use wind::compiler::bytecode::{ChunkStorage, PicTable, UpvalueDesc};
-use wind::compiler::{evict_chunk, restore_chunk};
+use wind::compiler::restore_chunk;
 use wind::error::{ErrorKind, JsError};
 use wind::host::{CodeStore, HostHooks, RejectionOp};
 use wind::value::{ChunkId, ObjectId, Value};
@@ -258,8 +258,7 @@ impl WindRuntime {
 
     pub fn evict_page_chunk(&mut self, id: ChunkId) -> Result<bool, JsError> {
         let store = &self.code_store;
-        let vm = self.page.vm_mut();
-        evict_chunk(&mut vm.chunks, &vm.frames, id, store)
+        self.page.vm_mut().evict_chunk(id, store)
     }
 
     pub fn restore_page_chunk(&mut self, id: ChunkId) -> Result<(), JsError> {

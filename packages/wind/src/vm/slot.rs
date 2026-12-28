@@ -253,6 +253,7 @@ fn empty_placeholder() -> Vm {
         proposals: false,
         can_block: true,
         has_dynamic_binding: false,
+        suspended_exec_depth: 0,
     }
 }
 

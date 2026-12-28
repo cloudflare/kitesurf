@@ -375,12 +375,12 @@ pub struct Vm {
     pub(crate) atom_then: Atom,
     pub(crate) intact_promise_protocol: Option<(u64, ObjectId)>,
     pub(crate) array_iteration: iter::KnownIteration,
-    pub regs: Vec<Value>,
-    pub regs_limit: usize,
+    pub(crate) regs: Vec<Value>,
+    pub(crate) regs_limit: usize,
     pub(crate) parked_gen: iter::ParkedSlot,
-    pub frames: Vec<CallFrame>,
-    pub cold_frames: Vec<CallFrameCold>,
-    pub handle_stack: Vec<Value>,
+    pub(crate) frames: Vec<CallFrame>,
+    pub(crate) cold_frames: Vec<CallFrameCold>,
+    pub(crate) handle_stack: Vec<Value>,
     // Module namespaces use the heap's longer-lived keep-alive list.
     // WeakRef and host cache roots expire together at a completed checkpoint.
     kept_targets: FxHashSet<Value>,
@@ -396,9 +396,9 @@ pub struct Vm {
     /// Mangled module binding atom -> (namespace global atom, export atom).
     pub live_globals: FxHashMap<Atom, (Atom, Atom)>,
     global_cache: global_cache::GlobalCache,
-    pub open_upvals: Vec<OpenUpvalue>,
-    pub open_upvals_top: u32,
-    pub open_for_slot: Vec<Option<UpvalId>>,
+    pub(crate) open_upvals: Vec<OpenUpvalue>,
+    pub(crate) open_upvals_top: u32,
+    pub(crate) open_for_slot: Vec<Option<UpvalId>>,
     pub natives: Vec<NativeFn>,
     pub native_objects: Vec<Value>,
     pub host_roots: HostRoots,
@@ -437,6 +437,7 @@ pub struct Vm {
     /// Whether `Atomics.wait` may stop this thread. A window must not, but a worker may.
     pub can_block: bool,
     pub(crate) has_dynamic_binding: bool,
+    pub(crate) suspended_exec_depth: u32,
 }
 
 const SCRATCH_KEEP_BYTES: usize = 64 * 1024;
@@ -586,6 +587,7 @@ impl Vm {
             proposals: false,
             can_block: true,
             has_dynamic_binding: false,
+            suspended_exec_depth: 0,
         }
     }
 

@@ -92,6 +92,7 @@ impl Clone for Vm {
             proposals: self.proposals,
             can_block: self.can_block,
             has_dynamic_binding: self.has_dynamic_binding,
+            suspended_exec_depth: 0,
         }
     }
 }
