@@ -27,6 +27,10 @@ pub(super) fn second_word(ipc: *const u32) -> u32 {
 /// Reads a word that belongs to the running instruction: its second one, or one of the jumps
 /// behind a `Switch`.
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads verifier-bounded bytecode word through raw pc pointer"
+)]
 pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
     #[cfg(any(test, debug_assertions))]
     super::raw_check::check_code_word(ipc, offset);

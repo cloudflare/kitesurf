@@ -93,6 +93,10 @@ impl Vm {
 
     /// Runs the loop, following plain calls and returns. `None` means restart in the top frame.
     #[inline(always)]
+    #[allow(
+        unsafe_code,
+        reason = "fetches verified bytecode words through raw pc/ipc pointers"
+    )]
     fn run_frames(
         &mut self,
         host: &mut dyn HostHooks<Vm>,

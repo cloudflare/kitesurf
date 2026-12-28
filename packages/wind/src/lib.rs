@@ -5,6 +5,7 @@
 //! Kitesurf-native pure-Rust ECMAScript engine.
 
 #![feature(optimize_attribute)]
+#![deny(unsafe_code)]
 
 pub mod atom;
 pub(crate) mod bigint;
@@ -118,6 +119,7 @@ impl<T> core::ops::DerefMut for Cold<T> {
 
 impl<T> Drop for Cold<T> {
     #[inline(never)]
+    #[allow(unsafe_code, reason = "drops private ManuallyDrop value out of line")]
     fn drop(&mut self) {
         // SAFETY: `self.0` is a private `ManuallyDrop` field dropped only here in `Drop::drop`,
         // and no code reads or drops `self.0` after this call.

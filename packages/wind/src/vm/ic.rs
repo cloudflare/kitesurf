@@ -77,6 +77,10 @@ pub(super) fn answer(value: Value) -> Option<Value> {
 }
 
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads live object header word through raw cells pointer"
+)]
 pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
     debug_assert!(word < 4);
     // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
@@ -87,6 +91,10 @@ pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
 /// Reads property number `slot` of an object with a shape that has it. `word3` is the last word
 /// of its header, which says how many properties are in the cell.
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads bounds-checked own property slot through raw cells pointer"
+)]
 pub(super) fn own_value(vm: &Vm, cells: *mut u64, id: ObjectId, word3: u64, slot: u32) -> Value {
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
     if slot >= inline_cap {
@@ -118,6 +126,10 @@ fn admits_write(vm: &mut Vm, cells: &mut *mut u64, id: ObjectId, word3: u64) -> 
 /// Overwrites property number `slot` of an object with a shape that has it. All overwrites of
 /// the fast path end here, in the cell or outside, after `admits_write` has allowed them.
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "writes bounds-checked own property slot through raw cells pointer"
+)]
 fn store_own(
     vm: &mut Vm,
     cells: *mut u64,
@@ -167,6 +179,10 @@ fn next_pic_match(
 
 /// Applies a cached inline PIC property write without re-entering the IC.
 #[inline(never)]
+#[allow(
+    unsafe_code,
+    reason = "writes inline transition shape and slot through reloaded cells pointer"
+)]
 pub(crate) fn fast_pic_set(
     vm: &mut Vm,
     cells: *mut u64,
@@ -248,6 +264,10 @@ fn view_cell_base(id: ObjectId) -> u32 {
 }
 
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads header and writes inline transition slot through cells pointer"
+)]
 fn fast_transition_set(
     vm: &mut Vm,
     cells: *mut u64,
@@ -508,6 +528,10 @@ pub(super) fn view_own(
 }
 
 #[inline(never)]
+#[allow(
+    unsafe_code,
+    reason = "reads live array header words through raw cells pointer"
+)]
 fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: `id` is a live object whose 4-word header fits in `cells`; `trim_pages` only
@@ -532,6 +556,10 @@ fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> 
 
 /// Reads a property of a dictionary object. `EMPTY` leaves the read to the general path.
 #[inline(never)]
+#[allow(
+    unsafe_code,
+    reason = "reads live dictionary header words through raw cells pointer"
+)]
 fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
@@ -589,6 +617,10 @@ fn view_proto_get(
 /// Checks the first two PIC slots for an own property without a loop or stack check.
 /// Non-own entries and slots beyond the first two fall back to `view_pic_rest`.
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "indexes verifier-bounded PIC table through raw pics pointer"
+)]
 fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: ObjectId) -> Value {
     let shape = header_word(view.cells, id, 0) as u32;
     let start_idx = 'scan: {
