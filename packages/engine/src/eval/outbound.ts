@@ -27,6 +27,7 @@ import { isTextLikeMime, headersToRecord } from "../cdp/network-events.ts";
 import { classifyRequest, getRequestBlocker, parseResourceType } from "../request-blocker.ts";
 import {
   type CredentialsMode,
+  type CorsPreflightVerdict,
   corsCheck,
   corsPreflight,
   corsUnsafeRequestHeaderNames,
@@ -39,6 +40,7 @@ import {
 } from "./cors.ts";
 import { wbaHeadersFor, type WbaEnv } from "./web-bot-auth.ts";
 import { directExternalFetch, type ExternalOutbound } from "./external-outbound.ts";
+import { FetchLanes, MAX_FETCH_LANES, type FetchVia, type LaneStub } from "./fetch-lanes.ts";
 import { looksLikeSvg, sniffImageDims } from "./image-dims.ts";
 import {
   getFontBytesForPage,
@@ -92,6 +94,9 @@ export interface OutboundProps {
   externalOutbound?: ExternalOutbound;
   // The host's egress transport; unlike externalOutbound, it keeps the engine's egress policy.
   egress?: ExternalOutbound;
+  // Only set in the session's own invocation; lane handles are RPC stubs and cannot enter
+  // a loaded worker's props.
+  fetchLanes?: FetchLanes;
   engineIsolateId?: string;
   localTraceParent?: import("../tracing.ts").SpanContext;
   mainFrameId?: string;
@@ -212,14 +217,17 @@ export type SandboxOutboundEnv = WbaEnv & {
   HOST_TRACER?: Tracer;
   /** "1" lets page-chosen requests reach loopback and private addresses. */
   KITESURF_ALLOW_PRIVATE_NETWORK?: string;
+  /** "0" disables fetch lanes and keeps every request on the session's six direct slots. */
+  KITESURF_FETCH_LANES?: string;
 };
 
 export type SandboxOutboundExports = {
   SandboxOutbound(opts: { props: OutboundProps }): Fetcher;
+  FetchLane?(opts: Record<string, never>): { open(): Promise<LaneStub> };
 };
 
 /** Outbound props a caller supplies; the override seals in the connection's outbound hooks. */
-export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress">;
+export type CallerOutboundProps = Omit<OutboundProps, "externalOutbound" | "egress" | "fetchLanes">;
 
 export interface SandboxOutboundOverride {
   readonly external: boolean;
@@ -375,12 +383,19 @@ export function createSandboxOutboundOverride(
   externalOutbound?: ExternalOutbound,
   egress?: ExternalOutbound,
 ): SandboxOutboundOverride {
-  const seal = (props: CallerOutboundProps): OutboundProps => ({
+  const fetchLaneExport = exports.FetchLane;
+  const openLane = fetchLaneExport ? () => fetchLaneExport({}).open() : undefined;
+  const fetchLanes =
+    externalOutbound === undefined && egress === undefined
+      ? new FetchLanes(openLane, env.KITESURF_FETCH_LANES === "0" ? 0 : MAX_FETCH_LANES)
+      : undefined;
+  const base = (props: CallerOutboundProps): OutboundProps => ({
     ...props,
     externalOutbound,
     egress: externalOutbound ? undefined : egress,
     engineIsolateId: engineIsolateId(),
   });
+  const seal = (props: CallerOutboundProps): OutboundProps => ({ ...base(props), fetchLanes });
   return {
     external: externalOutbound !== undefined,
     parent(props) {
@@ -390,7 +405,7 @@ export function createSandboxOutboundOverride(
       } as Fetcher;
     },
     loaded(props) {
-      return exports.SandboxOutbound({ props: { ...seal(props), pageRealm: true } });
+      return exports.SandboxOutbound({ props: { ...base(props), pageRealm: true } });
     },
     session(props) {
       const sealed = { ...seal(props), pageRealm: true };
@@ -399,6 +414,7 @@ export function createSandboxOutboundOverride(
       );
     },
     final(request) {
+      if (fetchLanes) return fetchLanes.run(request.signal, (via) => via(request));
       return directExternalFetch(externalOutbound ?? egress, request);
     },
   };
@@ -568,6 +584,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const externalOutbound = props?.externalOutbound;
     const hostEgress = externalOutbound !== undefined;
     const transport = externalOutbound ?? props?.egress;
+    const fetchLanes = props?.fetchLanes;
     const headerOrigin = request.headers.get("x-kitesurf-page-origin") ?? "";
     // "null" may narrow sealed identity to opaque; other header values cannot replace it.
     const pageOrigin =
@@ -1033,40 +1050,52 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           credentialsInclude,
         );
       if (!cached) {
-        const pfTimeout = new AbortController();
-        const pfTimer = setTimeout(
-          () => pfTimeout.abort(new Error("kitesurf: preflight headers timeout")),
-          EGRESS_HEADERS_TIMEOUT_MS,
-        );
-        const pfSignal =
-          typeof AbortSignal.any === "function" && forwardRequest.signal
-            ? AbortSignal.any([forwardRequest.signal, pfTimeout.signal])
-            : pfTimeout.signal;
-        let verdict;
-        try {
-          verdict = await corsPreflight(
-            {
-              partition: cookieKey,
-              url: forwardRequest.url,
-              method: forwardRequest.method,
-              unsafeNames: authorUnsafeHeaders,
-              requestOrigin: pageOrigin || "null",
-              credentialsInclude,
-              userAgent: forwardRequest.headers.get("user-agent") ?? BROWSER_UA,
-              referer: forwardRequest.headers.get("referer"),
-              signal: pfSignal,
-              cacheable: !hostEgress,
-            },
-            async (req) => {
-              const pfWba = hostEgress ? {} : await wbaHeadersFor(env, target.host);
-              for (const [k, v] of Object.entries(pfWba)) {
-                req.headers.set(k, v);
-              }
-              return directExternalFetch(transport, req);
-            },
+        const runPreflight = async (via: FetchVia): Promise<CorsPreflightVerdict> => {
+          const pfTimeout = new AbortController();
+          const pfTimer = setTimeout(
+            () => pfTimeout.abort(new Error("kitesurf: preflight headers timeout")),
+            EGRESS_HEADERS_TIMEOUT_MS,
           );
-        } finally {
-          clearTimeout(pfTimer);
+          const pfSignal =
+            typeof AbortSignal.any === "function" && forwardRequest.signal
+              ? AbortSignal.any([forwardRequest.signal, pfTimeout.signal])
+              : pfTimeout.signal;
+          try {
+            return await corsPreflight(
+              {
+                partition: cookieKey,
+                url: forwardRequest.url,
+                method: forwardRequest.method,
+                unsafeNames: authorUnsafeHeaders,
+                requestOrigin: pageOrigin || "null",
+                credentialsInclude,
+                userAgent: forwardRequest.headers.get("user-agent") ?? BROWSER_UA,
+                referer: forwardRequest.headers.get("referer"),
+                signal: pfSignal,
+                cacheable: !hostEgress,
+              },
+              async (req) => {
+                const pfWba = hostEgress ? {} : await wbaHeadersFor(env, target.host);
+                for (const [k, v] of Object.entries(pfWba)) {
+                  req.headers.set(k, v);
+                }
+                return via(req);
+              },
+            );
+          } finally {
+            clearTimeout(pfTimer);
+          }
+        };
+        let verdict: CorsPreflightVerdict;
+        if (fetchLanes) {
+          try {
+            verdict = await fetchLanes.run(forwardRequest.signal, runPreflight);
+          } catch (err) {
+            if (!forwardRequest.signal.aborted) throw err;
+            verdict = { reason: "cors-preflight-failed" };
+          }
+        } else {
+          verdict = await runPreflight((req) => directExternalFetch(transport, req));
         }
         if (verdict.reason) {
           clearPreflightGrants();
@@ -1083,26 +1112,27 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     }
 
     let resp: Response;
-    const __egressT0 = Date.now();
-    const egressAbortCtl = new AbortController();
     // Top-level documents get more time before PageScript exists; live-page egress keeps 10 s.
     const headersCapMs =
       resourceType === "Document" && props?.topLevelDocument === true
         ? DOCUMENT_HEADERS_TIMEOUT_MS
         : EGRESS_HEADERS_TIMEOUT_MS;
-    const egressAbortTimer = setTimeout(() => {
-      egressAbortCtl.abort(new Error(`kitesurf: egress headers timeout after ${headersCapMs}ms`));
-    }, headersCapMs);
-    const egressSignal =
-      typeof AbortSignal.any === "function" && forwardRequest.signal
-        ? AbortSignal.any([forwardRequest.signal, egressAbortCtl.signal])
-        : egressAbortCtl.signal;
-    try {
-      resp = await directExternalFetch(
-        transport,
-        new Request(forwardRequest, { signal: egressSignal }),
-      );
-      clearTimeout(egressAbortTimer);
+    let egressTimedOut = false;
+    let egressAbortTimer: ReturnType<typeof setTimeout> | undefined;
+    const fetchWithSlot = async (via: FetchVia): Promise<Response> => {
+      const __egressT0 = Date.now();
+      const egressAbortCtl = new AbortController();
+      const timer = setTimeout(() => {
+        egressTimedOut = true;
+        egressAbortCtl.abort(new Error(`kitesurf: egress headers timeout after ${headersCapMs}ms`));
+      }, headersCapMs);
+      egressAbortTimer = timer;
+      const egressSignal =
+        typeof AbortSignal.any === "function" && forwardRequest.signal
+          ? AbortSignal.any([forwardRequest.signal, egressAbortCtl.signal])
+          : egressAbortCtl.signal;
+      const response = await via(new Request(forwardRequest, { signal: egressSignal }));
+      clearTimeout(timer);
       const __egressMs = Date.now() - __egressT0;
       if (__egressMs > SLOW_EGRESS_HEADERS_THRESHOLD_MS) {
         console.warn(
@@ -1111,13 +1141,21 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
             `url=${forwardRequest.url.slice(0, MAX_SLOW_HEADER_URL_PREVIEW_CHARS)}`,
         );
       }
+      return response;
+    };
+    try {
+      if (fetchLanes) {
+        resp = await fetchLanes.run(forwardRequest.signal, fetchWithSlot);
+      } else {
+        resp = await fetchWithSlot((req) => directExternalFetch(transport, req));
+      }
     } catch (err) {
-      clearTimeout(egressAbortTimer);
+      if (egressAbortTimer !== undefined) clearTimeout(egressAbortTimer);
       clearPreflightGrants();
       if (requestId && tracker) {
         tracker.failRequest(requestId, err instanceof Error ? err.message : String(err));
       }
-      if (egressAbortCtl.signal.aborted) {
+      if (egressTimedOut) {
         const detail = `kitesurf: egress timeout after ${headersCapMs}ms`;
         logBlocked(request.url, detail);
         return blocked(detail, "egress-timeout");

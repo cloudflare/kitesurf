@@ -298,4 +298,12 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
 export default engineE2EConfig({
   wranglerConfig: resolve(HERE, process.env.KS_E2E_WRANGLER_CONFIG ?? "wrangler.jsonc"),
   engineDist: ENGINE_DIST,
+  extraEngines: [
+    {
+      name: "kitesurf-engine-no-fetch-lanes",
+      outboundService: "kitesurf-engine-no-fetch-lanes",
+      bindings: { KITESURF_FETCH_LANES: "0" },
+    },
+  ],
+  serviceBindings: { ENGINE_NO_FETCH_LANES: "kitesurf-engine-no-fetch-lanes" },
 });

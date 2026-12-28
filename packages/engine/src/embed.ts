@@ -12,6 +12,8 @@ export {
   // `ctx.exports.PageIsolateHost` hosts dynamic isolates in their own loopback IoContext.
   PageIsolateHost,
   DeniedOutbound,
+  // Wrapping Workers must re-export `FetchLane` to get more than 6 parallel page requests.
+  FetchLane,
   SpanSink,
 } from "./index.ts";
 export { DEFAULT_ENGINE_HOST } from "./host.ts";
