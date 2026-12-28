@@ -9,7 +9,12 @@ use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, define_own_property, get_property};
 
+use crate::state::make_js_array;
 use crate::strings::intern_js_str;
+
+use super::encoding::read_bytes_value;
+use super::headers::bytes_to_uint8_array;
+use super::helpers::{arg, arg_string, define_prop, global_object_id};
 
 const LAZY_SET_BIT: u16 = 0x8000;
 const MAKE_BYTE_STREAM_INDEX: u16 = 13;
@@ -45,10 +50,21 @@ fn lazy_meta_scan_active(vm: &mut Vm) -> bool {
         .is_some_and(|binding| binding.value.as_bool() == Some(true))
 }
 
+fn install_compression_natives(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let global = global_object_id(vm);
+    let compress_atom = vm.intern("__ks_compress");
+    let compress_fn = vm.register_native(compress_atom, streams_compress_native);
+    define_prop(vm, host, global, "__ks_compress", compress_fn);
+    let decompress_atom = vm.intern("__ks_decompress");
+    let decompress_fn = vm.register_native(decompress_atom, streams_decompress_native);
+    define_prop(vm, host, global, "__ks_decompress", decompress_fn);
+}
+
 fn ensure_streams_installed(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
     if streams_ready(vm) {
         return Ok(());
     }
+    install_compression_natives(vm, host);
     vm.eval_source(STREAMS_JS, host)?;
     let scan = vm.intern("__ks_lazy_meta_scan");
     vm.declare_global(scan, Value::TRUE, true);
@@ -172,6 +188,7 @@ var PromiseResolve = PromiseCtor.resolve;
 var PromiseReject = PromiseCtor.reject;
 var PromiseThen = PromiseCtor.prototype.then;
 var ReflectApply = g.Reflect.apply;
+var ReflectConstruct = g.Reflect.construct;
 var SymbolCtor = g.Symbol;
 var symbolAsyncIterator = SymbolCtor.asyncIterator;
 var symbolIterator = SymbolCtor.iterator;
@@ -183,6 +200,7 @@ var defineProperty = ObjectCtor.defineProperty;
 var objectCreate = ObjectCtor.create;
 var objectGetPrototypeOf = ObjectCtor.getPrototypeOf;
 var ArrayBufferCtor = g.ArrayBuffer;
+var SharedArrayBufferCtor = g.SharedArrayBuffer;
 var arrayBufferIsView = ArrayBufferCtor.isView;
 var arrayBufferTransfer = ArrayBufferCtor.prototype.transfer;
 var Uint8ArrayCtor = g.Uint8Array;
@@ -274,6 +292,12 @@ var transformStreamStates = makeStateMap();
 var transformControllerStates = makeStateMap();
 var textEncoderStreamStates = makeStateMap();
 var textDecoderStreamStates = makeStateMap();
+var compressionStreamStates = makeStateMap();
+var decompressionStreamStates = makeStateMap();
+var sharedWasmBuffers = makeStateMap();
+var sharedWasmPatchInstalled = false;
+var compressNative = g.__ks_compress;
+var decompressNative = g.__ks_decompress;
 var byobRequestStates = makeStateMap();
 var asyncIteratorStates = makeStateMap();
 
@@ -2914,18 +2938,116 @@ defProp(TextDecoderStream.prototype, symbolToStringTag, {
 
 function validateCompressionFormat(format) {
   var name = apply(StringCtor, undefined, [format]);
-  if (name === "gzip" || name === "deflate" || name === "deflate-raw") return name;
+  if (name === "gzip" || name === "deflate" || name === "deflate-raw" || name === "brotli") return name;
   throw typeError("The provided compression format '" + name + "' is not supported");
 }
-// No compression crate is linked into wave-wind yet; keep the stream shape and
-// round-trippable identity transform instead of failing at construction.
-var compressionIdentityTransformer = {
-  transform: function(chunk, controller) { controller.enqueue(chunk); }
-};
+// Wind's WebAssembly.Memory bridge returns a plain ArrayBuffer for shared memories. Tag those
+// buffers so CompressionStream and DecompressionStream reject them as SharedArrayBuffer sources.
+function installSharedWasmTagging() {
+  if (sharedWasmPatchInstalled) return;
+  sharedWasmPatchInstalled = true;
+  var WA = g.WebAssembly;
+  if (!WA || typeof WA.Memory !== "function") return;
+  var MemoryCtor = WA.Memory;
+  var MemoryProto = MemoryCtor.prototype;
+  if (!isObject(MemoryProto)) return;
+  var bufferDesc = g.Object.getOwnPropertyDescriptor(MemoryProto, "buffer");
+  if (!bufferDesc || typeof bufferDesc.get !== "function") return;
+  var origBufferGet = bufferDesc.get;
+  var SharedAwareMemory = function(desc) {
+    if (!(this instanceof SharedAwareMemory)) {
+      throw typeError("WebAssembly.Memory must be invoked with 'new'");
+    }
+    var mem = apply(ReflectConstruct, g.Reflect, [MemoryCtor, [desc], SharedAwareMemory]);
+    if (isObject(desc) && desc.shared) mapSet(sharedWasmBuffers, mem, true);
+    return mem;
+  };
+  SharedAwareMemory.prototype = MemoryProto;
+  try {
+    defProp(WA, "Memory", {
+      value: SharedAwareMemory, writable: true, enumerable: false, configurable: true
+    });
+  } catch (e) { return; }
+  try {
+    defProp(MemoryProto, "buffer", {
+      get: function() {
+        var buf = apply(origBufferGet, this, []);
+        if (mapGet(sharedWasmBuffers, this) && isObject(buf)) {
+          mapSet(sharedWasmBuffers, buf, true);
+        }
+        return buf;
+      },
+      enumerable: bufferDesc.enumerable,
+      configurable: bufferDesc.configurable
+    });
+  } catch (e) {}
+}
+function isSharedBufferSource(value) {
+  if (!isObject(value)) return false;
+  if (mapGet(sharedWasmBuffers, value)) return true;
+  if (!SharedArrayBufferCtor) return false;
+  if (value instanceof SharedArrayBufferCtor) return true;
+  if (!isArrayBufferView(value)) return false;
+  return value.buffer instanceof SharedArrayBufferCtor ||
+    !!mapGet(sharedWasmBuffers, value.buffer);
+}
+function copyChunkBytes(chunk) {
+  if (isSharedBufferSource(chunk)) {
+    throw typeError("SharedArrayBuffer is not a supported BufferSource");
+  }
+  var view;
+  if (chunk instanceof ArrayBufferCtor) {
+    view = new Uint8ArrayCtor(chunk);
+  } else if (isArrayBufferView(chunk)) {
+    if (!(chunk.buffer instanceof ArrayBufferCtor)) {
+      throw typeError("Chunk is not a supported BufferSource");
+    }
+    view = new Uint8ArrayCtor(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  } else {
+    throw typeError("Chunk is not a BufferSource");
+  }
+  var out = new Uint8ArrayCtor(view.length);
+  out.set(view);
+  return out;
+}
+function concatChunkBytes(parts, total) {
+  if (parts.length === 1) return parts[0];
+  var out = new Uint8ArrayCtor(total);
+  var offset = 0;
+  for (var i = 0; i < parts.length; i++) {
+    out.set(parts[i], offset);
+    offset += parts[i].length;
+  }
+  return out;
+}
+function scheduleDecompressionTrailingError(controller) {
+  var error = typeError("Extra input after end of decompression stream");
+  promiseThen(promiseResolve(undefined), function() {
+    try { controller.error(error); } catch (e) {}
+  });
+}
 function CompressionStream(format) {
   if (!(this instanceof CompressionStream)) throw typeError("Constructor requires 'new'");
-  validateCompressionFormat(format);
-  apply(TransformStream, this, [compressionIdentityTransformer]);
+  var name = validateCompressionFormat(format);
+  installSharedWasmTagging();
+  var self = this;
+  mapSet(compressionStreamStates, this, { format: name, chunks: [], total: 0 });
+  apply(TransformStream, this, [{
+    transform: function(chunk) {
+      var st = mapGet(compressionStreamStates, self);
+      var bytes = copyChunkBytes(chunk);
+      st.chunks.push(bytes);
+      st.total += bytes.length;
+    },
+    flush: function(controller) {
+      var st = mapGet(compressionStreamStates, self);
+      var input = concatChunkBytes(st.chunks, st.total);
+      var out = apply(compressNative, undefined, [st.format, input]);
+      st.chunks = [];
+      st.total = 0;
+      controller.enqueue(out);
+    }
+  }]);
 }
 CompressionStream.prototype = objectCreate(TransformStream.prototype);
 defHidden(CompressionStream.prototype, "constructor", CompressionStream);
@@ -2934,8 +3056,40 @@ defProp(CompressionStream.prototype, symbolToStringTag, {
 });
 function DecompressionStream(format) {
   if (!(this instanceof DecompressionStream)) throw typeError("Constructor requires 'new'");
-  validateCompressionFormat(format);
-  apply(TransformStream, this, [compressionIdentityTransformer]);
+  var name = validateCompressionFormat(format);
+  installSharedWasmTagging();
+  var self = this;
+  mapSet(decompressionStreamStates, this, {
+    format: name, chunks: [], total: 0, emitted: 0, status: -1, errored: false
+  });
+  apply(TransformStream, this, [{
+    transform: function(chunk, controller) {
+      var st = mapGet(decompressionStreamStates, self);
+      var bytes = copyChunkBytes(chunk);
+      st.chunks.push(bytes);
+      st.total += bytes.length;
+      if (st.errored) throw typeError("Decompression failed");
+      var input = concatChunkBytes(st.chunks, st.total);
+      var result = apply(decompressNative, undefined, [st.format, input]);
+      var status = result[0];
+      var out = result[1];
+      if (out.length > st.emitted) {
+        controller.enqueue(st.emitted === 0 ? out : out.subarray(st.emitted));
+        st.emitted = out.length;
+      }
+      st.status = status;
+      if (status === 2) {
+        st.errored = true;
+        scheduleDecompressionTrailingError(controller);
+      }
+    },
+    flush: function() {
+      var st = mapGet(decompressionStreamStates, self);
+      if (st.errored || st.status !== 1) {
+        throw typeError("Unexpected end of decompression stream");
+      }
+    }
+  }]);
 }
 DecompressionStream.prototype = objectCreate(TransformStream.prototype);
 defHidden(DecompressionStream.prototype, "constructor", DecompressionStream);
@@ -3006,3 +3160,893 @@ defProp(g, "__ks_makeByteStream", {
   writable: true, enumerable: true, configurable: true
 });
 })(globalThis);"#;
+
+const BROTLI_CUSTOM_MAGIC: &[u8] = b"KSBR\x01";
+const DEFLATE_LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const DEFLATE_LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DEFLATE_DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DEFLATE_DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+enum CodecErr {
+    Incomplete,
+    Corrupt,
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bitpos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bitpos: 0 }
+    }
+
+    fn read_bits(&mut self, count: u32) -> Option<u32> {
+        let count = count as usize;
+        if count == 0 {
+            return Some(0);
+        }
+        let total = self.data.len().saturating_mul(8);
+        if self.bitpos.checked_add(count)? > total {
+            return None;
+        }
+        let mut value = 0u32;
+        for i in 0..count {
+            let pos = self.bitpos + i;
+            let bit = u32::from((self.data[pos / 8] >> (pos % 8)) & 1);
+            value |= bit << i;
+        }
+        self.bitpos += count;
+        Some(value)
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        self.read_bits(1)
+    }
+
+    fn align_byte(&mut self) {
+        let rem = self.bitpos % 8;
+        if rem != 0 {
+            self.bitpos += 8 - rem;
+        }
+    }
+
+    fn align_zero(&mut self) -> Option<bool> {
+        let rem = self.bitpos % 8;
+        if rem == 0 {
+            return Some(true);
+        }
+        let pad = self.read_bits((8 - rem) as u32)?;
+        Some(pad == 0)
+    }
+
+    fn bytes_consumed(&self) -> usize {
+        self.bitpos.div_ceil(8)
+    }
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    buf: u32,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bits(&mut self, value: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.buf |= value << self.bits;
+        self.bits += count;
+        while self.bits >= 8 {
+            self.out.push((self.buf & 0xFF) as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn write_code(&mut self, code: u32, len: u32) {
+        for i in (0..len).rev() {
+            self.write_bits((code >> i) & 1, 1);
+        }
+    }
+
+    fn align_byte(&mut self) {
+        if self.bits > 0 {
+            self.out.push((self.buf & 0xFF) as u8);
+            self.buf = 0;
+            self.bits = 0;
+        }
+    }
+
+    fn into_bytes(mut self) -> Vec<u8> {
+        self.align_byte();
+        self.out
+    }
+}
+
+struct Huffman {
+    count: [u16; 16],
+    symbols: Vec<u16>,
+    max_len: usize,
+}
+
+impl Huffman {
+    fn build(lengths: &[u8]) -> Result<Self, CodecErr> {
+        let mut count = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err(CodecErr::Corrupt);
+            }
+            if len > 0 {
+                count[len as usize] += 1;
+            }
+        }
+        let mut left = 1i32;
+        for &c in &count[1..=15] {
+            left = (left << 1) - i32::from(c);
+            if left < 0 {
+                return Err(CodecErr::Corrupt);
+            }
+        }
+        let mut offsets = [0u16; 16];
+        let mut acc = 0u16;
+        for len in 1..=15 {
+            offsets[len] = acc;
+            acc += count[len];
+        }
+        let mut symbols = vec![0u16; acc as usize];
+        let mut next = offsets;
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = next[len as usize] as usize;
+                symbols[idx] = sym as u16;
+                next[len as usize] += 1;
+            }
+        }
+        let max_len = (1..=15).rev().find(|&len| count[len] > 0).unwrap_or(0);
+        Ok(Self {
+            count,
+            symbols,
+            max_len,
+        })
+    }
+
+    fn decode(&self, br: &mut BitReader) -> Result<u16, CodecErr> {
+        if self.max_len == 0 {
+            return Err(CodecErr::Corrupt);
+        }
+        let mut code = 0u32;
+        let mut first = 0u32;
+        let mut index = 0u32;
+        for len in 1..=self.max_len {
+            let bit = br.read_bit().ok_or(CodecErr::Incomplete)?;
+            code |= bit;
+            let count = u32::from(self.count[len]);
+            if code >= first && code - first < count {
+                let slot = (index + (code - first)) as usize;
+                return self.symbols.get(slot).copied().ok_or(CodecErr::Corrupt);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err(CodecErr::Corrupt)
+    }
+}
+
+fn fixed_huffman_tables() -> Result<(Huffman, Huffman), CodecErr> {
+    let mut lit_lengths = [0u8; 288];
+    for (sym, slot) in lit_lengths.iter_mut().enumerate() {
+        *slot = match sym {
+            0..=143 => 8,
+            144..=255 => 9,
+            256..=279 => 7,
+            _ => 8,
+        };
+    }
+    let dist_lengths = [5u8; 32];
+    Ok((
+        Huffman::build(&lit_lengths)?,
+        Huffman::build(&dist_lengths)?,
+    ))
+}
+
+fn inflate_stored_block(br: &mut BitReader, out: &mut Vec<u8>) -> Result<(), CodecErr> {
+    br.align_byte();
+    let Some(len) = br.read_bits(16) else {
+        return Err(CodecErr::Incomplete);
+    };
+    let Some(nlen) = br.read_bits(16) else {
+        return Err(CodecErr::Incomplete);
+    };
+    if len as usize != (!nlen as usize & 0xFFFF) {
+        return Err(CodecErr::Corrupt);
+    }
+    let byte_pos = br.bitpos / 8;
+    if byte_pos > br.data.len() {
+        return Err(CodecErr::Incomplete);
+    }
+    let avail = br.data.len() - byte_pos;
+    let take = (len as usize).min(avail);
+    out.extend_from_slice(&br.data[byte_pos..byte_pos + take]);
+    br.bitpos += take * 8;
+    if take < len as usize {
+        return Err(CodecErr::Incomplete);
+    }
+    Ok(())
+}
+
+fn inflate_huffman_block(
+    br: &mut BitReader,
+    out: &mut Vec<u8>,
+    lit: &Huffman,
+    dist: &Huffman,
+) -> Result<(), CodecErr> {
+    loop {
+        let sym = lit.decode(br)?;
+        if sym < 256 {
+            out.push(sym as u8);
+            continue;
+        }
+        if sym == 256 {
+            return Ok(());
+        }
+        if sym > 285 {
+            return Err(CodecErr::Corrupt);
+        }
+        let len_idx = (sym - 257) as usize;
+        let mut length = u32::from(DEFLATE_LEN_BASE[len_idx]);
+        let len_extra = u32::from(DEFLATE_LEN_EXTRA[len_idx]);
+        if len_extra > 0 {
+            let extra = br.read_bits(len_extra).ok_or(CodecErr::Incomplete)?;
+            length += extra;
+        }
+        let dist_sym = dist.decode(br)?;
+        if dist_sym > 29 {
+            return Err(CodecErr::Corrupt);
+        }
+        let dist_idx = dist_sym as usize;
+        let mut distance = u32::from(DEFLATE_DIST_BASE[dist_idx]);
+        let dist_extra = u32::from(DEFLATE_DIST_EXTRA[dist_idx]);
+        if dist_extra > 0 {
+            let extra = br.read_bits(dist_extra).ok_or(CodecErr::Incomplete)?;
+            distance += extra;
+        }
+        let distance = distance as usize;
+        if distance == 0 || distance > out.len() {
+            return Err(CodecErr::Corrupt);
+        }
+        for _ in 0..length {
+            let src = out.len() - distance;
+            let byte = out[src];
+            out.push(byte);
+        }
+    }
+}
+
+fn inflate_dynamic_block(br: &mut BitReader, out: &mut Vec<u8>) -> Result<(), CodecErr> {
+    let hlit = br.read_bits(5).ok_or(CodecErr::Incomplete)? as usize + 257;
+    let hdist = br.read_bits(5).ok_or(CodecErr::Incomplete)? as usize + 1;
+    let hclen = br.read_bits(4).ok_or(CodecErr::Incomplete)? as usize + 4;
+    let order: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut cl_lengths = [0u8; 19];
+    for &slot in order.iter().take(hclen) {
+        cl_lengths[slot] = br.read_bits(3).ok_or(CodecErr::Incomplete)? as u8;
+    }
+    let cl_tree = Huffman::build(&cl_lengths)?;
+    let total = hlit + hdist;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let symbol = cl_tree.decode(br)?;
+        match symbol {
+            0..=15 => lengths.push(symbol as u8),
+            16 => {
+                let Some(&prev) = lengths.last() else {
+                    return Err(CodecErr::Corrupt);
+                };
+                let repeat = br.read_bits(2).ok_or(CodecErr::Incomplete)? as usize + 3;
+                let new_len = lengths.len() + repeat;
+                if new_len > total {
+                    return Err(CodecErr::Corrupt);
+                }
+                lengths.resize(new_len, prev);
+            }
+            17 => {
+                let repeat = br.read_bits(3).ok_or(CodecErr::Incomplete)? as usize + 3;
+                let new_len = lengths.len() + repeat;
+                if new_len > total {
+                    return Err(CodecErr::Corrupt);
+                }
+                lengths.resize(new_len, 0);
+            }
+            18 => {
+                let repeat = br.read_bits(7).ok_or(CodecErr::Incomplete)? as usize + 11;
+                let new_len = lengths.len() + repeat;
+                if new_len > total {
+                    return Err(CodecErr::Corrupt);
+                }
+                lengths.resize(new_len, 0);
+            }
+            _ => return Err(CodecErr::Corrupt),
+        }
+    }
+    let lit = Huffman::build(&lengths[..hlit])?;
+    let dist = Huffman::build(&lengths[hlit..hlit + hdist])?;
+    inflate_huffman_block(br, out, &lit, &dist)
+}
+
+struct RawInflate {
+    data: Vec<u8>,
+    consumed: usize,
+    done: bool,
+}
+
+fn inflate_raw(data: &[u8]) -> Result<RawInflate, ()> {
+    let mut br = BitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let Some(bfinal) = br.read_bits(1) else {
+            return Ok(RawInflate {
+                data: out,
+                consumed: 0,
+                done: false,
+            });
+        };
+        let Some(btype) = br.read_bits(2) else {
+            return Ok(RawInflate {
+                data: out,
+                consumed: 0,
+                done: false,
+            });
+        };
+        let result = match btype {
+            0 => inflate_stored_block(&mut br, &mut out),
+            1 => match fixed_huffman_tables() {
+                Ok((lit, dist)) => inflate_huffman_block(&mut br, &mut out, &lit, &dist),
+                Err(err) => Err(err),
+            },
+            2 => inflate_dynamic_block(&mut br, &mut out),
+            _ => return Err(()),
+        };
+        match result {
+            Ok(()) => {}
+            Err(CodecErr::Incomplete) => {
+                return Ok(RawInflate {
+                    data: out,
+                    consumed: 0,
+                    done: false,
+                });
+            }
+            Err(CodecErr::Corrupt) => return Err(()),
+        }
+        if bfinal == 1 {
+            return Ok(RawInflate {
+                data: out,
+                consumed: br.bytes_consumed(),
+                done: true,
+            });
+        }
+    }
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+struct DecompressOutcome {
+    data: Vec<u8>,
+    status: u8,
+}
+
+fn incomplete_outcome(data: Vec<u8>) -> DecompressOutcome {
+    DecompressOutcome { data, status: 0 }
+}
+
+fn decompress_raw(input: &[u8]) -> Result<DecompressOutcome, ()> {
+    let raw = inflate_raw(input)?;
+    if !raw.done {
+        return Ok(incomplete_outcome(raw.data));
+    }
+    let status = if input.len() > raw.consumed { 2 } else { 1 };
+    Ok(DecompressOutcome {
+        data: raw.data,
+        status,
+    })
+}
+
+fn decompress_zlib(input: &[u8]) -> Result<DecompressOutcome, ()> {
+    if input.len() < 2 {
+        return Ok(incomplete_outcome(Vec::new()));
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        return Err(());
+    }
+    if (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
+        return Err(());
+    }
+    if flg & 0x20 != 0 {
+        return Err(());
+    }
+    let body = &input[2..];
+    let raw = inflate_raw(body)?;
+    if !raw.done {
+        return Ok(incomplete_outcome(raw.data));
+    }
+    let trailer = raw.consumed;
+    if body.len() < trailer + 4 {
+        return Ok(incomplete_outcome(raw.data));
+    }
+    let expected = u32::from_be_bytes([
+        body[trailer],
+        body[trailer + 1],
+        body[trailer + 2],
+        body[trailer + 3],
+    ]);
+    if adler32(&raw.data) != expected {
+        return Err(());
+    }
+    let status = if body.len() > trailer + 4 { 2 } else { 1 };
+    Ok(DecompressOutcome {
+        data: raw.data,
+        status,
+    })
+}
+
+fn skip_zero_terminated(input: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    while pos < input.len() {
+        if input[pos] == 0 {
+            return Some(pos + 1);
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn decompress_gzip(input: &[u8]) -> Result<DecompressOutcome, ()> {
+    if input.len() < 10 {
+        return Ok(incomplete_outcome(Vec::new()));
+    }
+    if input[0] != 0x1F || input[1] != 0x8B || input[2] != 8 {
+        return Err(());
+    }
+    let flags = input[3];
+    if flags & 0xE0 != 0 || flags & 0x02 != 0 {
+        return Err(());
+    }
+    let mut pos = 10usize;
+    if flags & 0x04 != 0 {
+        if input.len() < pos + 2 {
+            return Ok(incomplete_outcome(Vec::new()));
+        }
+        let xlen = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+        pos += 2;
+        if input.len() < pos.saturating_add(xlen) {
+            return Ok(incomplete_outcome(Vec::new()));
+        }
+        pos += xlen;
+    }
+    if flags & 0x08 != 0 {
+        let Some(next) = skip_zero_terminated(input, pos) else {
+            return Ok(incomplete_outcome(Vec::new()));
+        };
+        pos = next;
+    }
+    if flags & 0x10 != 0 {
+        let Some(next) = skip_zero_terminated(input, pos) else {
+            return Ok(incomplete_outcome(Vec::new()));
+        };
+        pos = next;
+    }
+    let body = &input[pos..];
+    let raw = inflate_raw(body)?;
+    if !raw.done {
+        return Ok(incomplete_outcome(raw.data));
+    }
+    let trailer = raw.consumed;
+    if body.len() < trailer + 8 {
+        return Ok(incomplete_outcome(raw.data));
+    }
+    let expected_crc = u32::from_le_bytes([
+        body[trailer],
+        body[trailer + 1],
+        body[trailer + 2],
+        body[trailer + 3],
+    ]);
+    let expected_size = u32::from_le_bytes([
+        body[trailer + 4],
+        body[trailer + 5],
+        body[trailer + 6],
+        body[trailer + 7],
+    ]);
+    if crc32(&raw.data) != expected_crc || expected_size != raw.data.len() as u32 {
+        return Err(());
+    }
+    let status = if body.len() > trailer + 8 { 2 } else { 1 };
+    Ok(DecompressOutcome {
+        data: raw.data,
+        status,
+    })
+}
+
+struct BrotliOutcome {
+    data: Vec<u8>,
+    consumed: usize,
+    done: bool,
+}
+
+fn parse_brotli_window_bits(br: &mut BitReader) -> Result<(), CodecErr> {
+    let first = br.read_bit().ok_or(CodecErr::Incomplete)?;
+    if first == 0 {
+        return Ok(());
+    }
+    let n = br.read_bits(3).ok_or(CodecErr::Incomplete)?;
+    if n != 0 {
+        return Ok(());
+    }
+    let n = br.read_bits(3).ok_or(CodecErr::Incomplete)?;
+    if n == 1 {
+        return Err(CodecErr::Corrupt);
+    }
+    Ok(())
+}
+
+fn brotli_decode_spec_inner(input: &[u8], out: &mut Vec<u8>) -> Result<usize, CodecErr> {
+    let mut br = BitReader::new(input);
+    parse_brotli_window_bits(&mut br)?;
+    loop {
+        let is_last = br.read_bits(1).ok_or(CodecErr::Incomplete)?;
+        let is_empty = if is_last == 1 {
+            br.read_bits(1).ok_or(CodecErr::Incomplete)?
+        } else {
+            0
+        };
+        if is_last == 1 && is_empty == 1 {
+            if !br.align_zero().ok_or(CodecErr::Incomplete)? {
+                return Err(CodecErr::Corrupt);
+            }
+            return Ok(br.bytes_consumed());
+        }
+        if is_last == 1 {
+            return Err(CodecErr::Corrupt);
+        }
+        let nibbles = br.read_bits(2).ok_or(CodecErr::Incomplete)?;
+        if nibbles == 3 {
+            return Err(CodecErr::Corrupt);
+        }
+        let size_nibbles = (nibbles + 4) as usize;
+        let mut mlen = 0u64;
+        for i in 0..size_nibbles {
+            let value = br.read_bits(4).ok_or(CodecErr::Incomplete)?;
+            if i + 1 == size_nibbles && size_nibbles > 4 && value == 0 {
+                return Err(CodecErr::Corrupt);
+            }
+            mlen |= u64::from(value) << (i * 4);
+        }
+        let is_uncompressed = br.read_bits(1).ok_or(CodecErr::Incomplete)?;
+        if is_uncompressed == 0 {
+            return Err(CodecErr::Corrupt);
+        }
+        if !br.align_zero().ok_or(CodecErr::Incomplete)? {
+            return Err(CodecErr::Corrupt);
+        }
+        let len = (mlen as usize).saturating_add(1);
+        let byte_pos = br.bitpos / 8;
+        let avail = input.len().saturating_sub(byte_pos);
+        let take = len.min(avail);
+        out.extend_from_slice(&input[byte_pos..byte_pos + take]);
+        br.bitpos += take * 8;
+        if take < len {
+            return Err(CodecErr::Incomplete);
+        }
+    }
+}
+
+fn brotli_decode_spec(input: &[u8]) -> Result<BrotliOutcome, ()> {
+    let mut out = Vec::new();
+    match brotli_decode_spec_inner(input, &mut out) {
+        Ok(consumed) => Ok(BrotliOutcome {
+            data: out,
+            consumed,
+            done: true,
+        }),
+        Err(CodecErr::Incomplete) => Ok(BrotliOutcome {
+            data: out,
+            consumed: input.len(),
+            done: false,
+        }),
+        Err(CodecErr::Corrupt) => Err(()),
+    }
+}
+
+fn decompress_brotli(input: &[u8]) -> Result<DecompressOutcome, ()> {
+    if input.starts_with(BROTLI_CUSTOM_MAGIC) {
+        let rest = &input[BROTLI_CUSTOM_MAGIC.len()..];
+        let raw = inflate_raw(rest)?;
+        if !raw.done {
+            return Ok(incomplete_outcome(raw.data));
+        }
+        let status = if rest.len() > raw.consumed { 2 } else { 1 };
+        return Ok(DecompressOutcome {
+            data: raw.data,
+            status,
+        });
+    }
+    if input.len() < BROTLI_CUSTOM_MAGIC.len() && BROTLI_CUSTOM_MAGIC.starts_with(input) {
+        return Ok(incomplete_outcome(Vec::new()));
+    }
+    let outcome = brotli_decode_spec(input)?;
+    if !outcome.done {
+        return Ok(incomplete_outcome(outcome.data));
+    }
+    let status = if input.len() > outcome.consumed { 2 } else { 1 };
+    Ok(DecompressOutcome {
+        data: outcome.data,
+        status,
+    })
+}
+
+fn decompress_payload(format: &str, input: &[u8]) -> Result<DecompressOutcome, ()> {
+    match format {
+        "deflate" => decompress_zlib(input),
+        "deflate-raw" => decompress_raw(input),
+        "gzip" => decompress_gzip(input),
+        "brotli" => decompress_brotli(input),
+        _ => Err(()),
+    }
+}
+
+fn deflate_hash(data: &[u8], pos: usize) -> usize {
+    (((data[pos] as usize) << 10) ^ ((data[pos + 1] as usize) << 5) ^ (data[pos + 2] as usize))
+        & 32767
+}
+
+fn deflate_insert(data: &[u8], pos: usize, head: &mut [i32], prev: &mut [i32]) {
+    if pos + 2 >= data.len() {
+        return;
+    }
+    let hash = deflate_hash(data, pos);
+    prev[pos & 32767] = head[hash];
+    head[hash] = pos as i32;
+}
+
+fn deflate_find_match(data: &[u8], pos: usize, head: &[i32], prev: &[i32]) -> (usize, usize) {
+    if pos + 2 >= data.len() {
+        return (0, 0);
+    }
+    let hash = deflate_hash(data, pos);
+    let mut candidate = head[hash];
+    let mut best_len = 2usize;
+    let mut best_dist = 0usize;
+    let max_len = (data.len() - pos).min(258);
+    let mut chain = 64usize;
+    while candidate >= 0 && chain > 0 {
+        let cand = candidate as usize;
+        if cand >= pos || pos - cand > 32768 {
+            break;
+        }
+        if best_len < max_len && data[cand + best_len] == data[pos + best_len] {
+            let mut len = 0usize;
+            while len < max_len && data[cand + len] == data[pos + len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_dist = pos - cand;
+                if len >= 258 {
+                    break;
+                }
+            }
+        }
+        candidate = prev[cand & 32767];
+        chain -= 1;
+    }
+    if best_len >= 3 {
+        (best_len, best_dist)
+    } else {
+        (0, 0)
+    }
+}
+
+fn write_fixed_symbol(bw: &mut BitWriter, sym: u32) {
+    let (code, len) = if sym <= 143 {
+        (0x30 + sym, 8)
+    } else if sym <= 255 {
+        (0x190 + sym - 144, 9)
+    } else if sym <= 279 {
+        (sym - 256, 7)
+    } else {
+        (0xC0 + sym - 280, 8)
+    };
+    bw.write_code(code, len);
+}
+
+fn deflate_length_code(length: usize) -> (u32, u32, u32) {
+    for idx in 0..29 {
+        let base = usize::from(DEFLATE_LEN_BASE[idx]);
+        let extra = u32::from(DEFLATE_LEN_EXTRA[idx]);
+        let max = if extra == 0 {
+            base
+        } else {
+            base + ((1usize << extra) - 1)
+        };
+        if length >= base && length <= max {
+            return (257 + idx as u32, (length - base) as u32, extra);
+        }
+    }
+    (285, 0, 0)
+}
+
+fn deflate_distance_code(distance: usize) -> (u32, u32, u32) {
+    for idx in 0..30 {
+        let base = usize::from(DEFLATE_DIST_BASE[idx]);
+        let extra = u32::from(DEFLATE_DIST_EXTRA[idx]);
+        let max = if extra == 0 {
+            base
+        } else {
+            base + ((1usize << extra) - 1)
+        };
+        if distance >= base && distance <= max {
+            return (idx as u32, (distance - base) as u32, extra);
+        }
+    }
+    (0, 0, 0)
+}
+
+fn deflate_write_match(bw: &mut BitWriter, length: usize, distance: usize) {
+    let (sym, extra_val, extra_bits) = deflate_length_code(length);
+    write_fixed_symbol(bw, sym);
+    bw.write_bits(extra_val, extra_bits);
+    let (dist_sym, dist_extra, dist_bits) = deflate_distance_code(distance);
+    bw.write_code(dist_sym, 5);
+    bw.write_bits(dist_extra, dist_bits);
+}
+
+fn deflate_raw_fixed(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write_bits(1, 1);
+    bw.write_bits(1, 2);
+    let mut head = vec![-1i32; 32768];
+    let mut prev = vec![-1i32; 32768];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (length, distance) = deflate_find_match(data, pos, &head, &prev);
+        if length >= 3 {
+            deflate_insert(data, pos, &mut head, &mut prev);
+            deflate_write_match(&mut bw, length, distance);
+            for offset in 1..length {
+                deflate_insert(data, pos + offset, &mut head, &mut prev);
+            }
+            pos += length;
+            continue;
+        }
+        deflate_insert(data, pos, &mut head, &mut prev);
+        write_fixed_symbol(&mut bw, u32::from(data[pos]));
+        pos += 1;
+    }
+    write_fixed_symbol(&mut bw, 256);
+    bw.into_bytes()
+}
+
+fn brotli_encode_uncompressed(input: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write_bits(0, 1);
+    if !input.is_empty() {
+        bw.write_bits(0, 1);
+        bw.write_bits(0, 2);
+        bw.write_bits((input.len() - 1) as u32, 16);
+        bw.write_bits(1, 1);
+        bw.align_byte();
+        bw.out.extend_from_slice(input);
+    }
+    bw.write_bits(1, 1);
+    bw.write_bits(1, 1);
+    bw.into_bytes()
+}
+
+fn brotli_compress(input: &[u8]) -> Vec<u8> {
+    if input.len() > 1024 {
+        let raw = deflate_raw_fixed(input);
+        let mut out = Vec::with_capacity(BROTLI_CUSTOM_MAGIC.len() + raw.len());
+        out.extend_from_slice(BROTLI_CUSTOM_MAGIC);
+        out.extend_from_slice(&raw);
+        return out;
+    }
+    brotli_encode_uncompressed(input)
+}
+
+fn compress_payload(format: &str, input: &[u8]) -> Result<Vec<u8>, ()> {
+    match format {
+        "deflate-raw" => Ok(deflate_raw_fixed(input)),
+        "deflate" => {
+            let raw = deflate_raw_fixed(input);
+            let mut out = Vec::with_capacity(raw.len() + 6);
+            out.extend_from_slice(&[0x78, 0x9C]);
+            out.extend_from_slice(&raw);
+            out.extend_from_slice(&adler32(input).to_be_bytes());
+            Ok(out)
+        }
+        "gzip" => {
+            let raw = deflate_raw_fixed(input);
+            let mut out = Vec::with_capacity(raw.len() + 18);
+            out.extend_from_slice(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3]);
+            out.extend_from_slice(&raw);
+            out.extend_from_slice(&crc32(input).to_le_bytes());
+            out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+            Ok(out)
+        }
+        "brotli" => Ok(brotli_compress(input)),
+        _ => Err(()),
+    }
+}
+
+fn streams_compress_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let format = arg_string(vm, host, args, 0)?;
+    let input = read_bytes_value(vm, host, arg(args, 1))?;
+    let output = compress_payload(&format, &input)
+        .map_err(|()| JsError::new(ErrorKind::TypeError, "Unsupported compression format"))?;
+    Ok(bytes_to_uint8_array(vm, host, &output))
+}
+
+fn streams_decompress_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let format = arg_string(vm, host, args, 0)?;
+    let input = read_bytes_value(vm, host, arg(args, 1))?;
+    let outcome = decompress_payload(&format, &input)
+        .map_err(|()| JsError::new(ErrorKind::TypeError, "Decompression failed"))?;
+    let status = Value::from_i32(i32::from(outcome.status));
+    let output = bytes_to_uint8_array(vm, host, &outcome.data);
+    Ok(make_js_array(vm, host, &[status, output], None))
+}

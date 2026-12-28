@@ -12,6 +12,7 @@ use crate::wind_interface;
 use super::form_elements::*;
 use super::forms::*;
 use super::helpers::*;
+use super::html_element::html_rel_list_get;
 use super::html_elements::*;
 use super::install::DomProtos;
 use super::select::*;
@@ -68,6 +69,9 @@ wind_interface! {
         readonly "validationMessage" => control_validation_message_get;
         method "reportValidity" => input_check_validity;
         prop "multiple" => (input_multiple_get, input_multiple_set);
+        reflect {
+            bool "switch" => "switch";
+        }
         prop "selectionStart" => (selection_start_get, selection_start_set);
         prop "selectionEnd" => (selection_end_get, selection_end_set);
         readonly "form" => input_form_get;
@@ -91,6 +95,11 @@ wind_interface! {
         prop "placeholder" => (textarea_placeholder_get, textarea_placeholder_set);
         prop "rows" => (textarea_rows_get, textarea_rows_set);
         prop "cols" => (textarea_cols_get, textarea_cols_set);
+        reflect {
+            string "autocomplete" => "autocomplete";
+            string "dirName" => "dirname";
+            string "wrap" => "wrap";
+        }
         prop "selectionStart" => (selection_start_get, selection_start_set);
         prop "selectionEnd" => (selection_end_get, selection_end_set);
         readonly "form" => input_form_get;
@@ -110,10 +119,12 @@ wind_interface! {
         ctor "HTMLSelectElement" => ctor_illegal;
         prop "value" => (select_value_get, select_value_set);
         prop "name" => (select_name_get, select_name_set);
+        prop "size" => (select_size_get, select_size_set);
         reflect {
             bool "disabled" => "disabled";
             bool "required" => "required";
             bool "multiple" => "multiple";
+            string "autocomplete" => "autocomplete";
         }
         readonly "options" => select_options_get;
         prop "selectedIndex" => (select_selected_index_get, select_selected_index_set);
@@ -158,9 +169,13 @@ wind_interface! {
         prop "name" => (button_name_get, button_name_set);
         reflect {
             bool "disabled" => "disabled";
+            bool "formNoValidate" => "formnovalidate";
+            string "formTarget" => "formtarget";
         }
         readonly "form" => button_form_get;
         prop "formAction" => (button_form_action_get, button_form_action_set);
+        prop "formMethod" => (button_form_method_get, button_form_method_set);
+        prop "formEnctype" => (button_form_enctype_get, button_form_enctype_set);
         readonly "willValidate" => control_will_validate_get;
         readonly "validity" => control_validity_get;
         readonly "validationMessage" => control_validation_message_get;
@@ -175,10 +190,16 @@ wind_interface! {
         ctor "HTMLFormElement" => ctor_illegal;
         prop "action" => (form_action_get, form_action_set);
         prop "method" => (form_method_get, form_method_set);
+        prop "enctype" => (form_enctype_get, form_enctype_set);
+        prop "encoding" => (form_enctype_get, form_enctype_set);
+        prop "autocomplete" => (form_autocomplete_get, form_autocomplete_set);
         prop "name" => (form_name_get, form_name_set);
         reflect {
             string "target" => "target";
+            string "rel" => "rel";
+            bool "noValidate" => "novalidate";
         }
+        readonly "relList" => html_rel_list_get;
         readonly "elements" => form_elements_get;
         method "submit" => form_submit;
         method "requestSubmit" => form_request_submit;

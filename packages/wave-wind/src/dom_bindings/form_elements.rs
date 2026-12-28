@@ -17,7 +17,7 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use super::event_target::dispatch_event_on;
 use super::forms::{control_check_validity, form_controls, form_validate, nearest_form};
 use super::helpers::{
-    arg, arg_str, arg_webidl_u32, attr_exists, attr_reflect_get, attr_string, element_tag,
+    arg, arg_i32, arg_str, arg_webidl_u32, attr_exists, attr_reflect_get, attr_string, element_tag,
     node_list_value, remove_attr_raw, resolve_url_attr, set_attr_raw, set_prop, str_of, str_value,
     this_node, throw_dom_exception, wrap_node, wrap_opt,
 };
@@ -167,6 +167,61 @@ fn nonneg_attr_value(vm: &Vm, node: NodeId, attr: &str) -> Option<i32> {
 
 pub(super) fn unsigned_long_attr_get(vm: &mut Vm, node: NodeId, attr: &str, def: i32) -> Value {
     Value::from_i32(nonneg_attr_value(vm, node, attr).unwrap_or(def))
+}
+
+fn positive_attr_value(vm: &Vm, node: NodeId, attr: &str) -> Option<i32> {
+    let raw = attr_string(vm, node, attr)?;
+    let n = parse_html_integer(&raw)?;
+    if n < 1 || n > i64::from(i32::MAX) {
+        return None;
+    }
+    Some(n as i32)
+}
+
+pub(super) fn limited_positive_fallback_u32_attr_get(
+    vm: &mut Vm,
+    node: NodeId,
+    attr: &str,
+    def: i32,
+) -> Value {
+    Value::from_i32(positive_attr_value(vm, node, attr).unwrap_or(def))
+}
+
+pub(super) fn limited_positive_fallback_u32_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    def: i32,
+    args: &[Value],
+) {
+    let u = arg_webidl_u32(vm, host, args, 0);
+    let n = if u >= 1 && u <= i32::MAX as u32 {
+        u as i32
+    } else {
+        def
+    };
+    set_attr_raw(vm, node, attr, &n.to_string());
+}
+
+pub(super) fn long_attr_get(vm: &mut Vm, node: NodeId, attr: &str, def: i32) -> Value {
+    let value = attr_string(vm, node, attr)
+        .and_then(|raw| parse_html_integer(&raw))
+        .filter(|n| *n >= i64::from(i32::MIN) && *n <= i64::from(i32::MAX))
+        .map(|n| n as i32)
+        .unwrap_or(def);
+    Value::from_i32(value)
+}
+
+pub(super) fn long_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    args: &[Value],
+) {
+    let n = arg_i32(vm, host, args, 0);
+    set_attr_raw(vm, node, attr, &n.to_string());
 }
 
 pub(super) fn unsigned_long_attr_set(
@@ -410,6 +465,31 @@ macro_rules! clamped_long_attr_pair {
 }
 pub(super) use clamped_long_attr_pair;
 
+macro_rules! long_attr_pair {
+    ($get:ident, $set:ident, $attr:literal, $def:expr) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::long_attr_get(vm, node, $attr, $def))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::long_attr_set(vm, host, node, $attr, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use long_attr_pair;
+
 macro_rules! limited_positive_u32_attr_pair {
     ($get:ident, $set:ident, $prop:literal, $attr:literal, $def:expr) => {
         pub(super) fn $get(
@@ -489,6 +569,22 @@ pub(super) fn button_type_set(
 attr_string_getter!(button_name_get, "name");
 attr_string_setter!(button_name_set, "name");
 attr_string_setter!(button_form_action_set, "formaction");
+enum_attr_pair!(
+    button_form_method_get,
+    button_form_method_set,
+    "formmethod",
+    FORM_METHOD_KEYWORDS,
+    "",
+    "get"
+);
+enum_attr_pair!(
+    button_form_enctype_get,
+    button_form_enctype_set,
+    "formenctype",
+    FORM_ENCTYPE_KEYWORDS,
+    "",
+    "application/x-www-form-urlencoded"
+);
 pub(super) fn button_form_action_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -554,30 +650,30 @@ pub(super) fn form_action_set(
     set_attr_raw(vm, node, "action", &value);
     Ok(Value::UNDEFINED)
 }
-pub(super) fn form_method_get(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let method = attr_string(vm, node, "method")
-        .map(|m| m.trim().to_ascii_lowercase())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| "get".to_owned());
-    Ok(str_value(vm, &method))
-}
-pub(super) fn form_method_set(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let node = this_node(vm, this)?;
-    let value = arg_str(vm, host, args, 0).to_ascii_lowercase();
-    set_attr_raw(vm, node, "method", &value);
-    Ok(Value::UNDEFINED)
-}
+enum_attr_pair!(
+    form_method_get,
+    form_method_set,
+    "method",
+    FORM_METHOD_KEYWORDS,
+    "get",
+    "get"
+);
+enum_attr_pair!(
+    form_enctype_get,
+    form_enctype_set,
+    "enctype",
+    FORM_ENCTYPE_KEYWORDS,
+    "application/x-www-form-urlencoded",
+    "application/x-www-form-urlencoded"
+);
+enum_attr_pair!(
+    form_autocomplete_get,
+    form_autocomplete_set,
+    "autocomplete",
+    &["on", "off"],
+    "on",
+    "on"
+);
 attr_string_getter!(form_name_get, "name");
 attr_string_setter!(form_name_set, "name");
 attr_string_getter!(form_accept_charset_get, "accept-charset");

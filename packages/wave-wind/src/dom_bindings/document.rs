@@ -439,10 +439,20 @@ pub(super) fn doc_embeds(
 }
 pub(super) fn doc_character_set(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(value) = get_internal(vm, host, this, "__ks_character_set")
+        && value.is_string()
+    {
+        return Ok(value);
+    }
+    if let Some(node) = WaveWindState::unwrap_node(vm, this)
+        && let Some((character_set, _)) = crate::cdp::frames::doc_metadata(node)
+    {
+        return Ok(str_value(vm, &character_set));
+    }
     let name = crate::web_apis::encoding::current_document_encoding().name();
     Ok(str_value(vm, name))
 }
@@ -465,10 +475,21 @@ pub(super) fn doc_compat_mode(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(value) = get_internal(vm, host, this, "__ks_compat_mode")
+        && value.is_string()
+    {
+        return Ok(value);
+    }
     if !is_main_doc_this(vm, this)
         && get_internal(vm, host, this, "__ks_detached_document").is_some()
     {
-        return Ok(str_value(vm, "CSS1Compat"));
+        let quirks = WaveWindState::unwrap_node(vm, this)
+            .and_then(crate::cdp::frames::doc_metadata)
+            .is_some_and(|(_, quirks)| quirks);
+        return Ok(str_value(
+            vm,
+            if quirks { "BackCompat" } else { "CSS1Compat" },
+        ));
     }
     let quirks = with_state(|s| s.page.doc.is_quirks_mode());
     Ok(str_value(
@@ -479,23 +500,30 @@ pub(super) fn doc_compat_mode(
 pub(super) fn doc_dir_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let dir = with_state(|s| s.page.document_element())
+    let root = doc_root_for_this(vm, this);
+    let raw = with_state(|s| s.page.document_element_of(root))
         .and_then(|el| attr_string(vm, el, "dir"))
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| "ltr".to_owned());
-    Ok(str_value(vm, &dir))
+        .map(|dir| dir.to_ascii_lowercase());
+    let dir = match raw.as_deref() {
+        Some("ltr") => "ltr",
+        Some("rtl") => "rtl",
+        Some("auto") => "auto",
+        _ => "",
+    };
+    Ok(str_value(vm, dir))
 }
 pub(super) fn doc_dir_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let dir = arg_str(vm, host, args, 0);
-    if let Some(el) = with_state(|s| s.page.document_element()) {
+    let root = doc_root_for_this(vm, this);
+    if let Some(el) = with_state(|s| s.page.document_element_of(root)) {
         set_attr_raw(vm, el, "dir", &dir);
     }
     Ok(Value::UNDEFINED)

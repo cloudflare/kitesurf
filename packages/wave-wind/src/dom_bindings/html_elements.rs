@@ -22,7 +22,7 @@ use super::document::script_supports;
 use super::form_elements::{
     DECODING_KEYWORDS, FETCH_PRIORITY_KEYWORDS, LINK_AS_KEYWORDS, LOADING_KEYWORDS,
     REFERRER_POLICY_KEYWORDS, cross_origin_attr_pair, enum_attr_pair, null_empty_attr_pair,
-    unsigned_long_attr_pair, url_attr_pair,
+    unsigned_long_attr_get, unsigned_long_attr_pair, url_attr_get, url_attr_pair,
 };
 use super::helpers::{
     arg, arg_bool, arg_str, arg_u32, arg_webidl_u32, attr_reflect_get, attr_string, ctor_illegal,
@@ -133,8 +133,7 @@ pub(super) fn link_href_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let href = resolve_url_attr(vm, node, "href");
-    Ok(str_value(vm, &href))
+    Ok(url_attr_get(vm, node, "href"))
 }
 pub(super) fn link_href_set(
     vm: &mut Vm,
@@ -201,8 +200,7 @@ pub(super) fn script_src_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let src = resolve_url_attr(vm, node, "src");
-    Ok(str_value(vm, &src))
+    Ok(url_attr_get(vm, node, "src"))
 }
 pub(super) fn script_src_set(
     vm: &mut Vm,
@@ -300,8 +298,7 @@ pub(super) fn image_src_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let src = resolve_url_attr(vm, node, "src");
-    Ok(str_value(vm, &src))
+    Ok(url_attr_get(vm, node, "src"))
 }
 pub(super) fn image_src_set(
     vm: &mut Vm,
@@ -470,6 +467,68 @@ pub(super) fn image_decode(
 ) -> Result<Value, JsError> {
     Ok(resolved_promise(vm, host, Value::UNDEFINED))
 }
+
+pub(super) fn canvas_width_attr_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(unsigned_long_attr_get(vm, node, "width", 300))
+}
+
+pub(super) fn canvas_height_attr_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    Ok(unsigned_long_attr_get(vm, node, "height", 150))
+}
+
+macro_rules! document_body_attr_pair {
+    ($get:ident, $set:ident, $attr:literal) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let doc = this_node(vm, this)?;
+            let body = with_state(|s| s.page.body_element_of(doc));
+            Ok(match body {
+                Some(body) => attr_reflect_get(vm, body, $attr),
+                None => str_value(vm, ""),
+            })
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let doc = this_node(vm, this)?;
+            let Some(body) = with_state(|s| s.page.body_element_of(doc)) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let value = if arg(args, 0).is_null() {
+                String::new()
+            } else {
+                str_of(vm, host, arg(args, 0))
+            };
+            set_attr_raw(vm, body, $attr, &value);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+
+document_body_attr_pair!(doc_fg_color_get, doc_fg_color_set, "text");
+document_body_attr_pair!(doc_link_color_get, doc_link_color_set, "link");
+document_body_attr_pair!(doc_vlink_color_get, doc_vlink_color_set, "vlink");
+document_body_attr_pair!(doc_alink_color_get, doc_alink_color_set, "alink");
+document_body_attr_pair!(doc_bg_color_get, doc_bg_color_set, "bgcolor");
 
 pub(super) fn image_ctor(
     vm: &mut Vm,
@@ -721,6 +780,7 @@ wind_interface! {
     pub(super) fn install_output_proto(vm, host, proto) {
         ctor "HTMLOutputElement" => ctor_illegal;
         prop "htmlFor" => (output_html_for_get, output_html_for_set);
+        prop "name" => (name_attr_get, name_attr_set);
     }
 }
 
@@ -734,6 +794,8 @@ wind_interface! {
             bool "noModule" => "nomodule";
             string "integrity" => "integrity";
             string "charset" => "charset";
+            string "event" => "event";
+            string "htmlFor" => "for";
         }
         prop "crossOrigin" => (script_cross_origin_get, script_cross_origin_set);
         prop "fetchPriority" => (
@@ -858,10 +920,19 @@ wind_interface! {
     }
 }
 
+url_attr_pair!(embed_src_get, embed_src_set, "src");
+
 wind_interface! {
     pub(super) fn install_embed_proto(vm, host, proto) {
         ctor "HTMLEmbedElement" => ctor_illegal;
         prop "name" => (name_attr_get, name_attr_set);
+        prop "src" => (embed_src_get, embed_src_set);
+        reflect {
+            string "type" => "type";
+            string "width" => "width";
+            string "height" => "height";
+            string "align" => "align";
+        }
     }
 }
 

@@ -19,7 +19,8 @@ use crate::traits::WaveNode;
 use super::helpers::{
     arg, get_hidden, get_hidden_node, get_prop_named, global_object_id, illegal_constructor,
     install_symbol_data, new_object_with_proto, proto_of_global, registry_set, set_hidden,
-    set_hidden_node, str_value, this_obj, to_bool, unwrap_node_arg, wrap_node_value,
+    set_hidden_node, str_value, this_obj, to_bool, unwrap_node_arg, value_to_number,
+    wrap_node_value,
 };
 use super::node_iterator::{
     ni_detach, ni_filter_getter, ni_next_node, ni_pointer_before_getter, ni_previous_node,
@@ -44,6 +45,13 @@ pub(super) fn node_filter_bit(node_type: u16) -> u32 {
     }
 }
 
+fn number_to_uint16(value: f64) -> u16 {
+    if !value.is_finite() || value == 0.0 {
+        return 0;
+    }
+    value.trunc().rem_euclid(65536.0) as u16
+}
+
 pub(super) fn tw_filter_node(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -51,7 +59,7 @@ pub(super) fn tw_filter_node(
     what: u32,
     filter: Value,
     active_obj: Option<ObjectId>,
-) -> Result<u8, JsError> {
+) -> Result<u16, JsError> {
     let node_type = with_state(|s| s.page.node_type(node));
     let bit = node_filter_bit(node_type);
     if what & bit == 0 {
@@ -102,18 +110,8 @@ pub(super) fn tw_filter_node(
     let result = vm.call_value(func, this_val, &[node_val], host);
     clear_active(vm, host);
     let result = result?;
-    let code = if let Some(i) = result.as_i32() {
-        i
-    } else if let Some(f) = result.as_f64() {
-        f as i32
-    } else {
-        1
-    };
-    Ok(match code {
-        2 => 2,
-        3 => 3,
-        _ => 1,
-    })
+    let number = value_to_number(vm, host, result)?;
+    Ok(number_to_uint16(number))
 }
 
 pub(super) fn tw_accept(
@@ -123,7 +121,7 @@ pub(super) fn tw_accept(
     node: NodeId,
     what: u32,
     filter: Value,
-) -> Result<u8, JsError> {
+) -> Result<u16, JsError> {
     tw_filter_node(vm, host, node, what, filter, Some(obj))
 }
 
@@ -426,7 +424,7 @@ pub(super) fn tw_next_node(
     let obj = this_obj(this)?;
     let (root, current, what, filter) = tw_parts(vm, host, obj)?;
     let mut node = current;
-    let mut result = 1u8;
+    let mut result = 1u16;
     loop {
         while result != 2 {
             let child = with_state(|s| s.page.first_child(node));

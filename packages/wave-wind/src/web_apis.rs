@@ -27,6 +27,7 @@ mod range_clone;
 mod range_mutate;
 mod range_overrides;
 mod selection;
+mod model_context;
 mod tree_walker;
 mod node_iterator;
 mod dom_parser;

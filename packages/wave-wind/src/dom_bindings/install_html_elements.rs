@@ -14,8 +14,9 @@ use crate::wind_interface;
 use super::canvas_media::*;
 use super::form_elements::{
     FETCH_PRIORITY_KEYWORDS, LOADING_KEYWORDS, REFERRER_POLICY_KEYWORDS, TABLE_SCOPE_KEYWORDS,
-    TRACK_KIND_KEYWORDS, clamped_long_attr_pair, enum_attr_pair, form_accept_charset_get,
-    form_accept_charset_set, null_empty_attr_pair, unsigned_long_attr_pair, url_attr_pair,
+    TRACK_KIND_KEYWORDS, clamped_long_attr_pair, cross_origin_attr_pair, enum_attr_pair,
+    form_accept_charset_get, form_accept_charset_set, long_attr_pair, null_empty_attr_pair,
+    unsigned_long_attr_pair, url_attr_pair,
 };
 use super::helpers::*;
 use super::html_element::{html_hide_popover, html_show_popover, html_toggle_popover};
@@ -58,6 +59,96 @@ null_empty_attr_pair!(
     "marginwidth"
 );
 url_attr_pair!(iframe_long_desc_get, iframe_long_desc_set, "longdesc");
+url_attr_pair!(iframe_src_url_get, iframe_src_url_set, "src");
+url_attr_pair!(media_src_url_get, media_src_url_set, "src");
+url_attr_pair!(video_poster_url_get, video_poster_url_set, "poster");
+url_attr_pair!(source_src_url_get, source_src_url_set, "src");
+url_attr_pair!(quote_cite_url_get, quote_cite_url_set, "cite");
+url_attr_pair!(mod_cite_url_get, mod_cite_url_set, "cite");
+url_attr_pair!(frame_src_url_get, frame_src_url_set, "src");
+url_attr_pair!(frame_long_desc_url_get, frame_long_desc_url_set, "longdesc");
+enum_attr_pair!(
+    media_preload_get,
+    media_preload_set,
+    "preload",
+    &["none", "metadata", "auto"],
+    "auto",
+    "auto"
+);
+enum_attr_pair!(
+    media_loading_get,
+    media_loading_set,
+    "loading",
+    LOADING_KEYWORDS,
+    "eager",
+    "eager"
+);
+cross_origin_attr_pair!(media_cross_origin_get, media_cross_origin_set);
+enum_attr_pair!(
+    marquee_behavior_get,
+    marquee_behavior_set,
+    "behavior",
+    &["scroll", "slide", "alternate"],
+    "scroll",
+    "scroll"
+);
+enum_attr_pair!(
+    marquee_direction_get,
+    marquee_direction_set,
+    "direction",
+    &["up", "right", "down", "left"],
+    "left",
+    "left"
+);
+unsigned_long_attr_pair!(video_width_attr_get, video_width_attr_set, "width", 0);
+unsigned_long_attr_pair!(video_height_attr_get, video_height_attr_set, "height", 0);
+unsigned_long_attr_pair!(source_width_attr_get, source_width_attr_set, "width", 0);
+unsigned_long_attr_pair!(source_height_attr_get, source_height_attr_set, "height", 0);
+unsigned_long_attr_pair!(marquee_hspace_get, marquee_hspace_set, "hspace", 0);
+unsigned_long_attr_pair!(marquee_vspace_get, marquee_vspace_set, "vspace", 0);
+unsigned_long_attr_pair!(
+    marquee_scroll_amount_get,
+    marquee_scroll_amount_set,
+    "scrollamount",
+    6
+);
+unsigned_long_attr_pair!(
+    marquee_scroll_delay_get,
+    marquee_scroll_delay_set,
+    "scrolldelay",
+    85
+);
+long_attr_pair!(pre_width_attr_get, pre_width_attr_set, "width", 0);
+long_attr_pair!(ol_start_attr_get, ol_start_attr_set, "start", 1);
+long_attr_pair!(li_value_attr_get, li_value_attr_set, "value", 0);
+null_empty_attr_pair!(table_bg_color_get, table_bg_color_set, "bgcolor");
+null_empty_attr_pair!(
+    table_cell_padding_get,
+    table_cell_padding_set,
+    "cellpadding"
+);
+null_empty_attr_pair!(
+    table_cell_spacing_get,
+    table_cell_spacing_set,
+    "cellspacing"
+);
+null_empty_attr_pair!(table_row_bg_color_get, table_row_bg_color_set, "bgcolor");
+null_empty_attr_pair!(body_text_get, body_text_set, "text");
+null_empty_attr_pair!(body_link_get, body_link_set, "link");
+null_empty_attr_pair!(body_v_link_get, body_v_link_set, "vlink");
+null_empty_attr_pair!(body_a_link_get, body_a_link_set, "alink");
+null_empty_attr_pair!(body_bg_color_get, body_bg_color_set, "bgcolor");
+null_empty_attr_pair!(font_color_get, font_color_set, "color");
+null_empty_attr_pair!(
+    frame_margin_height_get,
+    frame_margin_height_set,
+    "marginheight"
+);
+null_empty_attr_pair!(
+    frame_margin_width_get,
+    frame_margin_width_set,
+    "marginwidth"
+);
 
 wind_interface! {
     fn install_iframe_attrs(vm, host, proto) {
@@ -83,6 +174,7 @@ wind_interface! {
             iframe_margin_height_set
         );
         prop "marginWidth" => (iframe_margin_width_get, iframe_margin_width_set);
+        prop "src" => (iframe_src_url_get, iframe_src_url_set);
     }
 }
 
@@ -199,6 +291,358 @@ wind_interface! {
 }
 
 wind_interface! {
+    fn install_media_attrs(vm, host, proto) {
+        prop "src" => (media_src_url_get, media_src_url_set);
+        prop "preload" => (media_preload_get, media_preload_set);
+        prop "crossOrigin" => (media_cross_origin_get, media_cross_origin_set);
+        prop "loading" => (media_loading_get, media_loading_set);
+        reflect {
+            bool "autoplay" => "autoplay";
+            bool "loop" => "loop";
+            bool "controls" => "controls";
+            bool "defaultMuted" => "muted";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_video_attrs(vm, host, proto) {
+        prop "width" => (video_width_attr_get, video_width_attr_set);
+        prop "height" => (video_height_attr_get, video_height_attr_set);
+        prop "poster" => (video_poster_url_get, video_poster_url_set);
+        reflect {
+            bool "playsInline" => "playsinline";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_canvas_attr_overrides(vm, host, proto) {
+        prop "width" => (canvas_width_attr_get, canvas_width_set);
+        prop "height" => (canvas_height_attr_get, canvas_height_set);
+    }
+}
+
+wind_interface! {
+    fn install_table_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+            string "border" => "border";
+            string "frame" => "frame";
+            string "rules" => "rules";
+            string "summary" => "summary";
+            string "width" => "width";
+        }
+        prop "bgColor" => (table_bg_color_get, table_bg_color_set);
+        prop "cellPadding" => (table_cell_padding_get, table_cell_padding_set);
+        prop "cellSpacing" => (table_cell_spacing_get, table_cell_spacing_set);
+    }
+}
+
+wind_interface! {
+    fn install_table_section_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+            string "ch" => "char";
+            string "chOff" => "charoff";
+            string "vAlign" => "valign";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_table_row_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+            string "ch" => "char";
+            string "chOff" => "charoff";
+            string "vAlign" => "valign";
+        }
+        prop "bgColor" => (table_row_bg_color_get, table_row_bg_color_set);
+    }
+}
+
+wind_interface! {
+    fn install_caption_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_body_attrs(vm, host, proto) {
+        prop "text" => (body_text_get, body_text_set);
+        prop "link" => (body_link_get, body_link_set);
+        prop "vLink" => (body_v_link_get, body_v_link_set);
+        prop "aLink" => (body_a_link_get, body_a_link_set);
+        prop "bgColor" => (body_bg_color_get, body_bg_color_set);
+        reflect {
+            string "background" => "background";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_heading_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_p_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_div_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_hr_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+            string "color" => "color";
+            bool "noShade" => "noshade";
+            string "size" => "size";
+            string "width" => "width";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_ol_attrs(vm, host, proto) {
+        reflect {
+            bool "compact" => "compact";
+        }
+        prop "start" => (ol_start_attr_get, ol_start_attr_set);
+    }
+}
+
+wind_interface! {
+    fn install_li_attrs(vm, host, proto) {
+        reflect {
+            string "type" => "type";
+        }
+        prop "value" => (li_value_attr_get, li_value_attr_set);
+    }
+}
+
+wind_interface! {
+    fn install_ul_attrs(vm, host, proto) {
+        reflect {
+            bool "compact" => "compact";
+            string "type" => "type";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_dl_attrs(vm, host, proto) {
+        reflect {
+            bool "compact" => "compact";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_pre_attrs(vm, host, proto) {
+        prop "width" => (pre_width_attr_get, pre_width_attr_set);
+    }
+}
+
+wind_interface! {
+    fn install_quote_attrs(vm, host, proto) {
+        prop "cite" => (quote_cite_url_get, quote_cite_url_set);
+    }
+}
+
+wind_interface! {
+    fn install_mod_attrs(vm, host, proto) {
+        prop "cite" => (mod_cite_url_get, mod_cite_url_set);
+        reflect {
+            string "dateTime" => "datetime";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_data_attrs(vm, host, proto) {
+        reflect {
+            string "value" => "value";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_br_attrs(vm, host, proto) {
+        reflect {
+            string "clear" => "clear";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_meta_attrs(vm, host, proto) {
+        reflect {
+            string "media" => "media";
+            string "scheme" => "scheme";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_html_attrs(vm, host, proto) {
+        reflect {
+            string "version" => "version";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_dir_attrs(vm, host, proto) {
+        reflect {
+            bool "compact" => "compact";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_font_attrs(vm, host, proto) {
+        prop "color" => (font_color_get, font_color_set);
+        reflect {
+            string "face" => "face";
+            string "size" => "size";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_frame_attrs(vm, host, proto) {
+        prop "name" => (name_attr_get, name_attr_set);
+        reflect {
+            string "scrolling" => "scrolling";
+            string "frameBorder" => "frameborder";
+            bool "noResize" => "noresize";
+        }
+        prop "src" => (frame_src_url_get, frame_src_url_set);
+        prop "longDesc" => (frame_long_desc_url_get, frame_long_desc_url_set);
+        prop "marginHeight" => (frame_margin_height_get, frame_margin_height_set);
+        prop "marginWidth" => (frame_margin_width_get, frame_margin_width_set);
+    }
+}
+
+wind_interface! {
+    fn install_frameset_attrs(vm, host, proto) {
+        reflect {
+            string "cols" => "cols";
+            string "rows" => "rows";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_menu_attrs(vm, host, proto) {
+        reflect {
+            bool "compact" => "compact";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_marquee_attrs(vm, host, proto) {
+        prop "behavior" => (marquee_behavior_get, marquee_behavior_set);
+        prop "direction" => (
+            marquee_direction_get,
+            marquee_direction_set
+        );
+        prop "hspace" => (marquee_hspace_get, marquee_hspace_set);
+        prop "scrollAmount" => (
+            marquee_scroll_amount_get,
+            marquee_scroll_amount_set
+        );
+        prop "scrollDelay" => (
+            marquee_scroll_delay_get,
+            marquee_scroll_delay_set
+        );
+        prop "vspace" => (marquee_vspace_get, marquee_vspace_set);
+        reflect {
+            string "bgColor" => "bgcolor";
+            string "height" => "height";
+            bool "trueSpeed" => "truespeed";
+            string "width" => "width";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_param_attrs(vm, host, proto) {
+        prop "name" => (name_attr_get, name_attr_set);
+        reflect {
+            string "value" => "value";
+            string "type" => "type";
+            string "valueType" => "valuetype";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_map_attrs(vm, host, proto) {
+        prop "name" => (name_attr_get, name_attr_set);
+    }
+}
+
+wind_interface! {
+    fn install_optgroup_attrs(vm, host, proto) {
+        reflect {
+            bool "disabled" => "disabled";
+            string "label" => "label";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_legend_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_source_attrs(vm, host, proto) {
+        prop "src" => (source_src_url_get, source_src_url_set);
+        prop "width" => (source_width_attr_get, source_width_attr_set);
+        prop "height" => (source_height_attr_get, source_height_attr_set);
+        reflect {
+            string "type" => "type";
+            string "srcset" => "srcset";
+            string "sizes" => "sizes";
+            string "media" => "media";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_document_color_attrs(vm, host, proto) {
+        prop "fgColor" => (doc_fg_color_get, doc_fg_color_set);
+        prop "linkColor" => (doc_link_color_get, doc_link_color_set);
+        prop "vlinkColor" => (doc_vlink_color_get, doc_vlink_color_set);
+        prop "alinkColor" => (doc_alink_color_get, doc_alink_color_set);
+        prop "bgColor" => (doc_bg_color_get, doc_bg_color_set);
+    }
+}
+
+wind_interface! {
     fn install_html_element_popover(vm, host, proto) {
         method "showPopover" => html_show_popover;
         method "hidePopover" => html_hide_popover;
@@ -269,8 +713,11 @@ pub(super) fn install_html_elements_proto(
     install_label_proto(vm, host, protos.html_label);
     install_meta_proto(vm, host, protos.html_meta);
     install_canvas_proto(vm, host, protos.html_canvas);
+    install_canvas_attr_overrides(vm, host, protos.html_canvas);
     install_media_proto(vm, host, protos.html_media);
+    install_media_attrs(vm, host, protos.html_media);
     install_video_proto(vm, host, protos.video_proto);
+    install_video_attrs(vm, host, protos.video_proto);
     install_audio_proto(vm, host, protos.audio_proto);
     install_ctor_shared(vm, host, "Audio", protos.audio_proto, audio_ctor);
     install_dialog_proto(vm, host, protos.html_dialog);
@@ -351,8 +798,8 @@ pub(super) fn install_html_elements_proto(
     );
 
     let html_element = protos.html_element;
-    install_element_proto(vm, host, html_element, &["br"], "HTMLBRElement");
-    install_element_proto(
+    let br_proto = install_element_proto(vm, host, html_element, &["br"], "HTMLBRElement");
+    let caption_proto = install_element_proto(
         vm,
         host,
         html_element,
@@ -367,26 +814,73 @@ pub(super) fn install_html_elements_proto(
         "HTMLTableColElement",
     );
     install_table_col_attrs(vm, host, table_col);
-    install_element_proto(vm, host, html_element, &["data"], "HTMLDataElement");
+    let data_proto = install_element_proto(vm, host, html_element, &["data"], "HTMLDataElement");
     install_element_proto(vm, host, html_element, &["datalist"], "HTMLDataListElement");
-    install_element_proto(vm, host, html_element, &["del", "ins"], "HTMLModElement");
-    install_element_proto(vm, host, html_element, &["dir"], "HTMLDirectoryElement");
-    install_element_proto(vm, host, html_element, &["dl"], "HTMLDListElement");
+    let mod_proto =
+        install_element_proto(vm, host, html_element, &["del", "ins"], "HTMLModElement");
+    let dir_proto = install_element_proto(vm, host, html_element, &["dir"], "HTMLDirectoryElement");
+    let dl_proto = install_element_proto(vm, host, html_element, &["dl"], "HTMLDListElement");
     install_element_proto(vm, host, html_element, &["fieldset"], "HTMLFieldSetElement");
-    install_element_proto(vm, host, html_element, &["font"], "HTMLFontElement");
-    install_element_proto(vm, host, html_element, &["frame"], "HTMLFrameElement");
-    install_element_proto(vm, host, html_element, &["hr"], "HTMLHRElement");
-    install_element_proto(vm, host, html_element, &["legend"], "HTMLLegendElement");
-    install_element_proto(vm, host, html_element, &["map"], "HTMLMapElement");
+    let font_proto = install_element_proto(vm, host, html_element, &["font"], "HTMLFontElement");
+    let frame_proto = install_element_proto(vm, host, html_element, &["frame"], "HTMLFrameElement");
+    let hr_proto = install_element_proto(vm, host, html_element, &["hr"], "HTMLHRElement");
+    let legend_proto =
+        install_element_proto(vm, host, html_element, &["legend"], "HTMLLegendElement");
+    let map_proto = install_element_proto(vm, host, html_element, &["map"], "HTMLMapElement");
     install_element_proto(vm, host, html_element, &["meter"], "HTMLMeterElement");
-    install_element_proto(vm, host, html_element, &["optgroup"], "HTMLOptGroupElement");
-    install_element_proto(vm, host, html_element, &["param"], "HTMLParamElement");
-    install_element_proto(vm, host, html_element, &["pre"], "HTMLPreElement");
+    let optgroup_proto =
+        install_element_proto(vm, host, html_element, &["optgroup"], "HTMLOptGroupElement");
+    let param_proto = install_element_proto(vm, host, html_element, &["param"], "HTMLParamElement");
+    let pre_proto = install_element_proto(vm, host, html_element, &["pre"], "HTMLPreElement");
     install_element_proto(vm, host, html_element, &["progress"], "HTMLProgressElement");
-    install_element_proto(vm, host, html_element, &["q"], "HTMLQuoteElement");
-    install_element_proto(vm, host, html_element, &["source"], "HTMLSourceElement");
+    let quote_proto = install_element_proto(
+        vm,
+        host,
+        html_element,
+        &["blockquote", "q"],
+        "HTMLQuoteElement",
+    );
+    let source_proto =
+        install_element_proto(vm, host, html_element, &["source"], "HTMLSourceElement");
     install_element_proto(vm, host, html_element, &["time"], "HTMLTimeElement");
+    let marquee_proto =
+        install_element_proto(vm, host, html_element, &["marquee"], "HTMLMarqueeElement");
+    let frameset_proto =
+        install_element_proto(vm, host, html_element, &["frameset"], "HTMLFrameSetElement");
+    let menu_proto = install_element_proto(vm, host, html_element, &["menu"], "HTMLMenuElement");
     let track_proto = install_element_proto(vm, host, html_element, &["track"], "HTMLTrackElement");
     install_track_attrs(vm, host, track_proto);
+    install_document_color_attrs(vm, host, protos.html_document);
+    install_body_attrs(vm, host, protos.body_proto);
+    install_heading_attrs(vm, host, protos.heading_proto);
+    install_p_attrs(vm, host, protos.p_proto);
+    install_div_attrs(vm, host, protos.html_div);
+    install_table_attrs(vm, host, protos.table_proto);
+    install_table_section_attrs(vm, host, protos.table_section_proto);
+    install_table_row_attrs(vm, host, protos.table_row_proto);
+    install_ul_attrs(vm, host, protos.ul_proto);
+    install_ol_attrs(vm, host, protos.ol_proto);
+    install_li_attrs(vm, host, protos.li_proto);
+    install_br_attrs(vm, host, br_proto);
+    install_caption_attrs(vm, host, caption_proto);
+    install_data_attrs(vm, host, data_proto);
+    install_mod_attrs(vm, host, mod_proto);
+    install_dir_attrs(vm, host, dir_proto);
+    install_dl_attrs(vm, host, dl_proto);
+    install_font_attrs(vm, host, font_proto);
+    install_frame_attrs(vm, host, frame_proto);
+    install_hr_attrs(vm, host, hr_proto);
+    install_legend_attrs(vm, host, legend_proto);
+    install_map_attrs(vm, host, map_proto);
+    install_optgroup_attrs(vm, host, optgroup_proto);
+    install_param_attrs(vm, host, param_proto);
+    install_pre_attrs(vm, host, pre_proto);
+    install_quote_attrs(vm, host, quote_proto);
+    install_source_attrs(vm, host, source_proto);
+    install_marquee_attrs(vm, host, marquee_proto);
+    install_frameset_attrs(vm, host, frameset_proto);
+    install_menu_attrs(vm, host, menu_proto);
+    install_meta_attrs(vm, host, protos.html_meta);
+    install_html_attrs(vm, host, protos.html_proto);
     install_script_referrer_policy(vm, host, protos.html_script);
 }

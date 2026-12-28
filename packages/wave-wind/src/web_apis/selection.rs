@@ -1614,6 +1614,899 @@ wind_interface! {
     }
 }
 
+const SELECTION_PATCH_JS: &str = r##"(function(g) {
+"use strict";
+if (g.__ks_selection_patch_installed) return;
+try { Object.defineProperty(g, "__ks_selection_patch_installed", { value: true, writable: false, enumerable: false, configurable: false }); }
+catch (e) { g.__ks_selection_patch_installed = true; }
+var O = g.Object, defineProperty = O.defineProperty, gopd = O.getOwnPropertyDescriptor;
+var hasOwn = function(o, k) { return O.prototype.hasOwnProperty.call(o, k); };
+function setMeta(fn, name, len) {
+  try { defineProperty(fn, "length", { value: len, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+  try { defineProperty(fn, "name", { value: name, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+  return fn;
+}
+function isSelection(o) {
+  return o !== null && typeof o === "object" && hasOwn(o, "__ks_ranges");
+}
+function isShadowRoot(v) {
+  try { return v !== null && typeof v === "object" && v.nodeType === 11 && !!v.host; } catch (e) { return false; }
+}
+function nodeIndex(node) {
+  try {
+    var parent = node.parentNode;
+    if (!parent) return -1;
+    var list = parent.childNodes;
+    if (!list) return -1;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] === node) return i;
+    }
+  } catch (e) {}
+  return -1;
+}
+function composedRootOf(node) {
+  var cur = node, hops = 0;
+  while (cur && hops++ < 1000) {
+    var parent = null;
+    try { parent = cur.parentNode; } catch (e) { parent = null; }
+    if (!parent) return cur;
+    cur = parent;
+  }
+  return cur;
+}
+function isShadowIncludingAncestor(anc, of) {
+  var cur = of, hops = 0;
+  while (cur && hops++ < 1000) {
+    if (cur === anc) return true;
+    var parent = null;
+    try { parent = cur.parentNode; } catch (e) { parent = null; }
+    if (!parent && isShadowRoot(cur)) parent = cur.host;
+    cur = parent;
+  }
+  return false;
+}
+function composedPath(node) {
+  var path = [], cur = node, hops = 0;
+  while (cur && hops++ < 1000) {
+    path.push(cur);
+    var parent = null;
+    try { parent = cur.parentNode; } catch (e) { parent = null; }
+    if (!parent && isShadowRoot(cur)) parent = cur.host;
+    cur = parent || null;
+  }
+  path.reverse();
+  return path;
+}
+function compareComposed(aNode, aOff, bNode, bOff) {
+  if (aNode === bNode) return aOff < bOff ? -1 : aOff > bOff ? 1 : 0;
+  if (!aNode || !bNode) return NaN;
+  var pathA = composedPath(aNode), pathB = composedPath(bNode);
+  if (!pathA.length || !pathB.length || pathA[0] !== pathB[0]) return NaN;
+  var depth = -1;
+  for (var i = 0; i < pathA.length; i++) {
+    if (pathA[i] !== pathB[i]) { depth = i; break; }
+  }
+  var inA = depth < 0 ? undefined : pathA[depth];
+  var inB = pathB[depth < 0 ? pathA.length : depth];
+  if (inA && inB) {
+    if (isShadowRoot(inA)) return -1;
+    if (isShadowRoot(inB)) return 1;
+    return nodeIndex(inA) < nodeIndex(inB) ? -1 : 1;
+  }
+  var indexOf = function(n) { return isShadowRoot(n) ? -1 : nodeIndex(n); };
+  if (inB) return aOff <= indexOf(inB) ? -1 : 1;
+  if (inA && bOff <= indexOf(inA)) return 1;
+  return -1;
+}
+function rescopePoint(node, offset, roots, bias) {
+  var cur = node, off = offset, hops = 0;
+  while (cur && hops++ < 1000) {
+    var root = composedRootOf(cur);
+    if (!isShadowRoot(root)) break;
+    var opted = false;
+    for (var i = 0; i < roots.length; i++) {
+      if (isShadowIncludingAncestor(root, roots[i])) { opted = true; break; }
+    }
+    if (opted) break;
+    var host = root.host;
+    var parent = null;
+    try { parent = host ? host.parentNode : null; } catch (e) { parent = null; }
+    if (!parent) break;
+    off = nodeIndex(host) + bias;
+    cur = parent;
+  }
+  return cur ? [cur, off] : null;
+}
+function isTextNode(node) {
+  try { return node !== null && node !== undefined && node.nodeType === 3; } catch (e) { return false; }
+}
+function flatTreeRootOf(node) {
+  var cur = node, hops = 0;
+  while (cur && hops++ < 1000) {
+    var slot = null;
+    try { slot = cur.assignedSlot || null; } catch (e) { slot = null; }
+    if (!slot) break;
+    cur = slot;
+  }
+  return composedRootOf(cur);
+}
+function isInDocument(node) {
+  var cur = node, hops = 0;
+  while (cur && hops++ < 1000) {
+    if (cur === g.document) return true;
+    var parent = null;
+    try { parent = cur.parentNode; } catch (e) { parent = null; }
+    if (!parent && isShadowRoot(cur)) {
+      try { parent = cur.host; } catch (e) { parent = null; }
+    }
+    cur = parent || null;
+  }
+  return false;
+}
+function toULong(value) {
+  var n = Number(value);
+  if (n !== n || n === Infinity || n === -Infinity || n === 0) return 0;
+  n = Math.trunc(n);
+  n = n % 4294967296;
+  if (n < 0) n += 4294967296;
+  return n;
+}
+var selState = new WeakMap();
+function hasSelectionRange(sel) {
+  try {
+    var arr = sel && sel.__ks_ranges;
+    return !!(arr && arr.length > 0);
+  } catch (e) { return false; }
+}
+function activeState(sel) {
+  if (!hasSelectionRange(sel)) return null;
+  return selState.get(sel) || null;
+}
+function setBackward(sel, backward) {
+  try { sel.__ks_backward = backward ? true : false; } catch (e) {}
+}
+function legacyCollapsed(st) {
+  return st.legacyStartNode === st.legacyEndNode && st.legacyStartOffset === st.legacyEndOffset;
+}
+function applyLegacyForComposed(st) {
+  if (composedRootOf(st.startNode) === composedRootOf(st.endNode)) {
+    st.legacyStartNode = st.startNode;
+    st.legacyStartOffset = st.startOffset;
+    st.legacyEndNode = st.endNode;
+    st.legacyEndOffset = st.endOffset;
+  } else {
+    st.legacyStartNode = st.endNode;
+    st.legacyStartOffset = st.endOffset;
+    st.legacyEndNode = st.endNode;
+    st.legacyEndOffset = st.endOffset;
+  }
+}
+function readRangeEndpoints(range) {
+  return {
+    startNode: range.startContainer,
+    startOffset: range.startOffset,
+    endNode: range.endContainer,
+    endOffset: range.endOffset
+  };
+}
+function snapshotSelection(sel) {
+  if (!hasSelectionRange(sel)) return null;
+  try { return readRangeEndpoints(sel.__ks_ranges[0]); } catch (e) { return null; }
+}
+function samePoints(a, b) {
+  return !!a && !!b && a.startNode === b.startNode && a.startOffset === b.startOffset
+    && a.endNode === b.endNode && a.endOffset === b.endOffset;
+}
+function setLegacyFromRange(st, pts) {
+  st.legacyStartNode = pts.startNode;
+  st.legacyStartOffset = pts.startOffset;
+  st.legacyEndNode = pts.endNode;
+  st.legacyEndOffset = pts.endOffset;
+}
+function setAnchorFocusFromLegacy(st) {
+  st.anchorNode = st.backward ? st.legacyEndNode : st.legacyStartNode;
+  st.anchorOffset = st.backward ? st.legacyEndOffset : st.legacyStartOffset;
+  st.focusNode = st.backward ? st.legacyStartNode : st.legacyEndNode;
+  st.focusOffset = st.backward ? st.legacyStartOffset : st.legacyEndOffset;
+}
+function storeComposed(sel, anchorNode, anchorOffset, focusNode, focusOffset) {
+  var cmp = compareComposed(anchorNode, anchorOffset, focusNode, focusOffset);
+  var backward = cmp > 0;
+  var st = {
+    startNode: backward ? focusNode : anchorNode,
+    startOffset: backward ? focusOffset : anchorOffset,
+    endNode: backward ? anchorNode : focusNode,
+    endOffset: backward ? anchorOffset : focusOffset,
+    backward: backward,
+    anchorNode: anchorNode,
+    anchorOffset: anchorOffset,
+    focusNode: focusNode,
+    focusOffset: focusOffset,
+    legacyFromRange: false,
+    legacyStartNode: null,
+    legacyStartOffset: 0,
+    legacyEndNode: null,
+    legacyEndOffset: 0
+  };
+  applyLegacyForComposed(st);
+  selState.set(sel, st);
+  setBackward(sel, backward);
+  return st;
+}
+function storeFromRange(sel, range, backwardHint) {
+  var pts = readRangeEndpoints(range);
+  if (!pts.startNode || !pts.endNode) {
+    selState.delete(sel);
+    return null;
+  }
+  var backward = !!backwardHint;
+  var st = {
+    startNode: pts.startNode,
+    startOffset: pts.startOffset,
+    endNode: pts.endNode,
+    endOffset: pts.endOffset,
+    backward: backward,
+    anchorNode: backward ? pts.endNode : pts.startNode,
+    anchorOffset: backward ? pts.endOffset : pts.startOffset,
+    focusNode: backward ? pts.startNode : pts.endNode,
+    focusOffset: backward ? pts.startOffset : pts.endOffset,
+    legacyFromRange: true,
+    legacyStartNode: pts.startNode,
+    legacyStartOffset: pts.startOffset,
+    legacyEndNode: pts.endNode,
+    legacyEndOffset: pts.endOffset
+  };
+  selState.set(sel, st);
+  setBackward(sel, backward);
+  return st;
+}
+function clearRangeSelection(sel) {
+  try {
+    var arr = sel.__ks_ranges;
+    if (arr) arr.length = 0;
+  } catch (e) {}
+  selState.delete(sel);
+}
+function makeCollapsedRange(node, offset) {
+  var range = g.document.createRange();
+  range.setStart(node, offset);
+  range.setEnd(node, offset);
+  return range;
+}
+function maybeThrowNestedShadow(st) {
+  if (!legacyCollapsed(st) || !isTextNode(st.legacyStartNode)) return;
+  var flatRoot = flatTreeRootOf(st.legacyStartNode);
+  if (!isShadowRoot(flatRoot)) return;
+  var host = null;
+  try { host = flatRoot.host || null; } catch (e) { host = null; }
+  if (!host) return;
+  if (composedRootOf(host) === g.document) return;
+  if (composedRootOf(st.startNode) === g.document
+      && composedRootOf(st.endNode) !== g.document) {
+    throw new g.DOMException("Selection.getRangeAt: index out of range", "IndexSizeError");
+  }
+}
+function selectedSelectionForRange(range) {
+  var sel = null;
+  try { sel = typeof g.getSelection === "function" ? g.getSelection() : null; } catch (e) { return null; }
+  if (!sel || !isSelection(sel)) return null;
+  var arr = null;
+  try { arr = sel.__ks_ranges; } catch (e) { return null; }
+  if (!arr || arr.length === 0 || arr[0] !== range) return null;
+  return sel;
+}
+function syncRangeMutation(sel, range, kind) {
+  var pts = null;
+  try { pts = readRangeEndpoints(range); } catch (e) { return; }
+  if (!pts.startNode || !pts.endNode
+      || !isInDocument(pts.startNode) || !isInDocument(pts.endNode)) {
+    clearRangeSelection(sel);
+    return;
+  }
+  var st = selState.get(sel);
+  if (!st) {
+    var backward = false;
+    try { backward = !!sel.__ks_backward; } catch (e) { backward = false; }
+    st = {
+      startNode: pts.startNode,
+      startOffset: pts.startOffset,
+      endNode: pts.endNode,
+      endOffset: pts.endOffset,
+      backward: backward,
+      anchorNode: backward ? pts.endNode : pts.startNode,
+      anchorOffset: backward ? pts.endOffset : pts.startOffset,
+      focusNode: backward ? pts.startNode : pts.endNode,
+      focusOffset: backward ? pts.startOffset : pts.endOffset,
+      legacyFromRange: true,
+      legacyStartNode: pts.startNode,
+      legacyStartOffset: pts.startOffset,
+      legacyEndNode: pts.endNode,
+      legacyEndOffset: pts.endOffset
+    };
+    selState.set(sel, st);
+    return;
+  }
+  st.legacyFromRange = true;
+  setLegacyFromRange(st, pts);
+  if (kind === "both") {
+    st.startNode = pts.startNode;
+    st.startOffset = pts.startOffset;
+    st.endNode = pts.endNode;
+    st.endOffset = pts.endOffset;
+  } else if (kind === "start") {
+    st.startNode = pts.startNode;
+    st.startOffset = pts.startOffset;
+    if (compareComposed(st.startNode, st.startOffset, st.endNode, st.endOffset) > 0) {
+      st.endNode = st.startNode;
+      st.endOffset = st.startOffset;
+    }
+  } else {
+    st.endNode = pts.endNode;
+    st.endOffset = pts.endOffset;
+    if (compareComposed(st.startNode, st.startOffset, st.endNode, st.endOffset) > 0) {
+      st.startNode = st.endNode;
+      st.startOffset = st.endOffset;
+    }
+  }
+  setAnchorFocusFromLegacy(st);
+}
+function shadowRootsOption(options) {
+  var roots = [];
+  if (options === undefined || options === null) return roots;
+  if (typeof options !== "object" && typeof options !== "function") {
+    throw new g.TypeError("Failed to execute 'getComposedRanges' on 'Selection': options is not an object.");
+  }
+  var named = options.shadowRoots;
+  if (named === undefined || named === null) return roots;
+  if (!g.Array.isArray(named)) {
+    if (typeof named !== "object" || typeof named.length !== "number") {
+      throw new g.TypeError("Failed to execute 'getComposedRanges' on 'Selection': shadowRoots is not a sequence.");
+    }
+  }
+  for (var i = 0; i < named.length; i++) {
+    var candidate = named[i];
+    if (!isShadowRoot(candidate)) {
+      throw new g.TypeError("Failed to execute 'getComposedRanges' on 'Selection': parameter is not of type 'ShadowRoot'.");
+    }
+    roots.push(candidate);
+  }
+  return roots;
+}
+
+var selCtor = g.Selection;
+var selProto = selCtor && selCtor.prototype;
+function defineSelMethod(name, length, fn) {
+  setMeta(fn, name, length);
+  defineProperty(selProto, name, { value: fn, writable: true, enumerable: true, configurable: true });
+}
+if (selProto) {
+  var attrs = ["anchorNode", "anchorOffset", "focusNode", "focusOffset", "isCollapsed", "rangeCount", "type", "direction"];
+  for (var a = 0; a < attrs.length; a++) {
+    (function(name) {
+      var desc = gopd(selProto, name);
+      if (!desc || typeof desc.get !== "function") return;
+      var orig = desc.get;
+      var wrapped = function() {
+        if (!isSelection(this)) throw new g.TypeError("Illegal invocation");
+        var st = activeState(this);
+        if (st && (st.legacyFromRange
+            || composedRootOf(st.startNode) === composedRootOf(st.endNode))) {
+          return orig.call(this);
+        }
+        if (st) {
+          if (name === "anchorNode") return st.backward ? st.legacyEndNode : st.legacyStartNode;
+          if (name === "anchorOffset") return st.backward ? st.legacyEndOffset : st.legacyStartOffset;
+          if (name === "focusNode") return st.backward ? st.legacyStartNode : st.legacyEndNode;
+          if (name === "focusOffset") return st.backward ? st.legacyStartOffset : st.legacyEndOffset;
+          if (name === "isCollapsed") return legacyCollapsed(st);
+          if (name === "rangeCount") return 1;
+          if (name === "type") return legacyCollapsed(st) ? "Caret" : "Range";
+          if (name === "direction") return st.backward ? "backward" : "forward";
+        }
+        return orig.call(this);
+      };
+      setMeta(wrapped, "get " + name, 0);
+      defineProperty(selProto, name, { get: wrapped, enumerable: true, configurable: true });
+    })(attrs[a]);
+  }
+  var ops = [
+    ["addRange", 1], ["collapse", 1], ["collapseToEnd", 0], ["collapseToStart", 0],
+    ["containsNode", 1], ["deleteFromDocument", 0], ["empty", 0], ["extend", 1],
+    ["getComposedRanges", 0], ["getRangeAt", 1], ["modify", 0],
+    ["removeAllRanges", 0], ["removeRange", 1], ["selectAllChildren", 1],
+    ["setBaseAndExtent", 4], ["setPosition", 1], ["toString", 0]
+  ];
+  for (var p = 0; p < ops.length; p++) {
+    (function(name, length) {
+      var desc = gopd(selProto, name);
+      if (!desc || typeof desc.value !== "function") return;
+      var orig = desc.value;
+      var wrapped = function() {
+        if (!isSelection(this)) throw new g.TypeError("Illegal invocation");
+        return orig.apply(this, arguments);
+      };
+      setMeta(wrapped, name, length);
+      defineProperty(selProto, name, { value: wrapped, writable: true, enumerable: true, configurable: true });
+    })(ops[p][0], ops[p][1]);
+  }
+  var brandSetBaseAndExtent = selProto.setBaseAndExtent;
+  var brandRemoveAllRanges = selProto.removeAllRanges;
+  var brandEmpty = selProto.empty;
+  var brandAddRange = selProto.addRange;
+  var brandRemoveRange = selProto.removeRange;
+  var brandCollapse = selProto.collapse;
+  var brandSetPosition = selProto.setPosition;
+  var brandCollapseToStart = selProto.collapseToStart;
+  var brandCollapseToEnd = selProto.collapseToEnd;
+  var brandExtend = selProto.extend;
+  var brandSelectAllChildren = selProto.selectAllChildren;
+  var brandDeleteFromDocument = selProto.deleteFromDocument;
+  var nativeGetRangeAt = selProto.getRangeAt;
+  if (brandSetBaseAndExtent) {
+    defineSelMethod("setBaseAndExtent", 4, function setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      var result = brandSetBaseAndExtent.apply(this, arguments);
+      if (isInDocument(anchorNode) && isInDocument(focusNode)) {
+        storeComposed(this, anchorNode, toULong(anchorOffset), focusNode, toULong(focusOffset));
+      }
+      return result;
+    });
+  }
+  if (brandRemoveAllRanges) {
+    defineSelMethod("removeAllRanges", 0, function removeAllRanges() {
+      var result = brandRemoveAllRanges.apply(this, arguments);
+      selState.delete(this);
+      return result;
+    });
+  }
+  if (brandEmpty) {
+    defineSelMethod("empty", 0, function empty() {
+      var result = brandEmpty.apply(this, arguments);
+      selState.delete(this);
+      return result;
+    });
+  }
+  if (brandAddRange) {
+    defineSelMethod("addRange", 1, function addRange(range) {
+      var had = hasSelectionRange(this);
+      var result = brandAddRange.apply(this, arguments);
+      if (!had && this.__ks_ranges && this.__ks_ranges[0] === range) {
+        storeFromRange(this, range, false);
+      }
+      return result;
+    });
+  }
+  if (brandRemoveRange) {
+    defineSelMethod("removeRange", 1, function removeRange(range) {
+      var result = brandRemoveRange.apply(this, arguments);
+      if (!hasSelectionRange(this)) selState.delete(this);
+      return result;
+    });
+  }
+  if (brandCollapse) {
+    defineSelMethod("collapse", 1, function collapse(node, offset) {
+      var before = snapshotSelection(this);
+      var oldState = selState.get(this);
+      var result = brandCollapse.apply(this, arguments);
+      if (!hasSelectionRange(this)) {
+        selState.delete(this);
+        return result;
+      }
+      var after = snapshotSelection(this);
+      if (before && samePoints(before, after) && oldState) return result;
+      storeFromRange(this, this.__ks_ranges[0], false);
+      return result;
+    });
+  }
+  if (brandSetPosition) {
+    defineSelMethod("setPosition", 1, function setPosition(node, offset) {
+      var before = snapshotSelection(this);
+      var oldState = selState.get(this);
+      var result = brandSetPosition.apply(this, arguments);
+      if (!hasSelectionRange(this)) {
+        selState.delete(this);
+        return result;
+      }
+      var after = snapshotSelection(this);
+      if (before && samePoints(before, after) && oldState) return result;
+      storeFromRange(this, this.__ks_ranges[0], false);
+      return result;
+    });
+  }
+  if (brandCollapseToStart) {
+    defineSelMethod("collapseToStart", 0, function collapseToStart() {
+      var result = brandCollapseToStart.apply(this, arguments);
+      if (hasSelectionRange(this)) storeFromRange(this, this.__ks_ranges[0], false);
+      else selState.delete(this);
+      return result;
+    });
+  }
+  if (brandCollapseToEnd) {
+    defineSelMethod("collapseToEnd", 0, function collapseToEnd() {
+      var result = brandCollapseToEnd.apply(this, arguments);
+      if (hasSelectionRange(this)) storeFromRange(this, this.__ks_ranges[0], false);
+      else selState.delete(this);
+      return result;
+    });
+  }
+  if (brandExtend) {
+    defineSelMethod("extend", 1, function extend(node, offset) {
+      var before = snapshotSelection(this);
+      var oldState = selState.get(this);
+      var oldBackward = false;
+      try { oldBackward = !!this.__ks_backward; } catch (e) { oldBackward = false; }
+      var result = brandExtend.apply(this, arguments);
+      if (!hasSelectionRange(this)) {
+        selState.delete(this);
+        return result;
+      }
+      if (!isInDocument(node)) return result;
+      var after = snapshotSelection(this);
+      if (before && samePoints(before, after) && oldState) return result;
+      var anchorNode, anchorOffset;
+      if (oldState) {
+        anchorNode = oldState.anchorNode;
+        anchorOffset = oldState.anchorOffset;
+      } else if (before) {
+        anchorNode = oldBackward ? before.endNode : before.startNode;
+        anchorOffset = oldBackward ? before.endOffset : before.startOffset;
+      } else {
+        anchorNode = after.startNode;
+        anchorOffset = after.startOffset;
+      }
+      if (anchorNode && composedRootOf(anchorNode) !== composedRootOf(node)) {
+        try { if (brandCollapse) brandCollapse.apply(this, [node, toULong(offset)]); } catch (e) {}
+        storeComposed(this, node, toULong(offset), node, toULong(offset));
+        return result;
+      }
+      storeComposed(this, anchorNode, anchorOffset, node, toULong(offset));
+      return result;
+    });
+  }
+  if (brandSelectAllChildren) {
+    defineSelMethod("selectAllChildren", 1, function selectAllChildren(node) {
+      var result = brandSelectAllChildren.apply(this, arguments);
+      if (hasSelectionRange(this)) storeFromRange(this, this.__ks_ranges[0], false);
+      else selState.delete(this);
+      return result;
+    });
+  }
+  if (brandDeleteFromDocument) {
+    defineSelMethod("deleteFromDocument", 0, function deleteFromDocument() {
+      var oldState = selState.get(this);
+      var result = brandDeleteFromDocument.apply(this, arguments);
+      if (hasSelectionRange(this)) {
+        storeFromRange(this, this.__ks_ranges[0], oldState ? oldState.backward : false);
+      } else {
+        selState.delete(this);
+      }
+      return result;
+    });
+  }
+  if (nativeGetRangeAt) {
+    defineSelMethod("getRangeAt", 1, function getRangeAt(index) {
+      if (!isSelection(this)) throw new g.TypeError("Illegal invocation");
+      var st = activeState(this);
+      if (st && arguments.length >= 1) {
+        var idx = toULong(index);
+        if (idx === 0 && legacyCollapsed(st)) maybeThrowNestedShadow(st);
+        if (idx === 0 && !st.legacyFromRange
+            && composedRootOf(st.startNode) !== composedRootOf(st.endNode)) {
+          return makeCollapsedRange(st.legacyStartNode, st.legacyStartOffset);
+        }
+      }
+      return nativeGetRangeAt.apply(this, arguments);
+    });
+  }
+  defineSelMethod("getComposedRanges", 0, function getComposedRanges(options) {
+    if (!isSelection(this)) throw new g.TypeError("Illegal invocation");
+    var roots = shadowRootsOption(options);
+    var st = activeState(this);
+    if (!st && hasSelectionRange(this)) {
+      try {
+        storeFromRange(this, this.__ks_ranges[0], false);
+        st = selState.get(this);
+      } catch (e) { st = null; }
+    }
+    if (!st) return [];
+    if (!isInDocument(st.startNode) || !isInDocument(st.endNode)) return [];
+    var sp = rescopePoint(st.startNode, st.startOffset, roots, 0);
+    var ep = rescopePoint(st.endNode, st.endOffset, roots, 1);
+    if (!sp || !ep) return [];
+    if (typeof g.StaticRange === "function") {
+      try {
+        return [new g.StaticRange({
+          startContainer: sp[0], startOffset: sp[1],
+          endContainer: ep[0], endOffset: ep[1]
+        })];
+      } catch (e) {}
+    }
+    return [];
+  });
+  try {
+    var tagSymbol = g.Symbol && g.Symbol.toStringTag;
+    if (tagSymbol) defineProperty(selProto, tagSymbol, { value: "Selection", writable: false, enumerable: false, configurable: true });
+  } catch (e) {}
+  try { defineProperty(selCtor, "name", { value: "Selection", writable: false, enumerable: false, configurable: true }); } catch (e) {}
+  try { defineProperty(selCtor, "length", { value: 0, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+}
+
+var rangeProto = g.Range && g.Range.prototype;
+if (rangeProto) {
+  var rangeMethods = [
+    ["setStart", "start"], ["setEnd", "end"],
+    ["setStartBefore", "start"], ["setStartAfter", "start"],
+    ["setEndBefore", "end"], ["setEndAfter", "end"],
+    ["selectNode", "both"], ["selectNodeContents", "both"], ["collapse", "both"]
+  ];
+  for (var rm = 0; rm < rangeMethods.length; rm++) {
+    (function(name, kind) {
+      var desc = gopd(rangeProto, name);
+      if (!desc || typeof desc.value !== "function") return;
+      var orig = desc.value;
+      var origLength = typeof orig.length === "number" ? orig.length : 0;
+      var wrapped = function() {
+        var sel = selectedSelectionForRange(this);
+        var result = orig.apply(this, arguments);
+        if (sel) syncRangeMutation(sel, this, kind);
+        return result;
+      };
+      setMeta(wrapped, name, origLength);
+      defineProperty(rangeProto, name, {
+        value: wrapped,
+        writable: desc.writable !== false,
+        enumerable: !!desc.enumerable,
+        configurable: desc.configurable !== false
+      });
+    })(rangeMethods[rm][0], rangeMethods[rm][1]);
+  }
+  var rangeSetters = [
+    ["startContainer", "start"], ["startOffset", "start"],
+    ["endContainer", "end"], ["endOffset", "end"]
+  ];
+  for (var rs = 0; rs < rangeSetters.length; rs++) {
+    (function(name, kind) {
+      var desc = gopd(rangeProto, name);
+      if (!desc || typeof desc.set !== "function") return;
+      var origSet = desc.set;
+      var wrapped = function(value) {
+        var sel = selectedSelectionForRange(this);
+        var result = origSet.call(this, value);
+        if (sel) syncRangeMutation(sel, this, kind);
+        return result;
+      };
+      setMeta(wrapped, "set " + name, 1);
+      defineProperty(rangeProto, name, {
+        get: desc.get,
+        set: wrapped,
+        enumerable: !!desc.enumerable,
+        configurable: desc.configurable !== false
+      });
+    })(rangeSetters[rs][0], rangeSetters[rs][1]);
+  }
+}
+
+var docProto = g.Document && g.Document.prototype;
+if (docProto) {
+  (function() {
+    var desc = gopd(docProto, "getSelection");
+    if (!desc || typeof desc.value !== "function") return;
+    var orig = desc.value;
+    var wrapped = function getSelection() {
+      if (!(this instanceof g.Document)) throw new g.TypeError("Illegal invocation");
+      return orig.call(this);
+    };
+    setMeta(wrapped, "getSelection", 0);
+    defineProperty(docProto, "getSelection", { value: wrapped, writable: true, enumerable: true, configurable: true });
+  })();
+}
+if (typeof g.getSelection === "function") {
+  (function() {
+    var orig = g.getSelection;
+    var wrapped = function getSelection() {
+      if (this !== undefined && this !== null && this !== g && this !== g.window && this !== g.self) {
+        throw new g.TypeError("Illegal invocation");
+      }
+      return orig.call(g);
+    };
+    setMeta(wrapped, "getSelection", 0);
+    try { defineProperty(g, "getSelection", { value: wrapped, writable: true, enumerable: true, configurable: true }); } catch (e) {}
+  })();
+}
+
+var handlerAttrStore = new WeakMap();
+function checkBrand(receiver, ctor) {
+  if (!ctor || receiver === null || receiver === undefined) throw new g.TypeError("Illegal invocation");
+  var ok = false;
+  try { ok = receiver instanceof ctor; } catch (e) { ok = false; }
+  if (!ok) throw new g.TypeError("Illegal invocation");
+}
+function installEventHandlerAttr(proto, type, ctor, isGlobal) {
+  if (!proto) return;
+  var name = "on" + type;
+  var getter, setter;
+  var bindTarget = function(self) {
+    if (isGlobal) {
+      if (self === undefined || self === null || self === g || self === g.window || self === g.self) return g;
+      throw new g.TypeError("Illegal invocation");
+    }
+    checkBrand(self, ctor);
+    return self;
+  };
+  var existing = gopd(proto, name);
+  if (existing && typeof existing.get === "function") {
+    var origGet = existing.get;
+    var origSet = existing.set;
+    getter = function() {
+      var target = bindTarget(this);
+      return origGet.call(target);
+    };
+    setMeta(getter, "get " + name, 0);
+    if (typeof origSet === "function") {
+      setter = function(value) {
+        var target = bindTarget(this);
+        return origSet.call(target, value);
+      };
+      setMeta(setter, "set " + name, 1);
+    }
+  } else {
+    getter = function() {
+      var target = bindTarget(this);
+      var map = handlerAttrStore.get(target);
+      return map && map["h:" + type] !== undefined ? map["h:" + type] : null;
+    };
+    setter = function(value) {
+      var target = bindTarget(this);
+      var map = handlerAttrStore.get(target);
+      if (!map) { map = {}; handlerAttrStore.set(target, map); }
+      var key = "l:" + type;
+      if (map[key] && typeof target.removeEventListener === "function") {
+        try { target.removeEventListener(type, map[key]); } catch (e) {}
+      }
+      map[key] = null;
+      var handler = typeof value === "function" ? value : null;
+      map["h:" + type] = handler;
+      if (handler && typeof target.addEventListener === "function") {
+        var wrapper = function(ev) {
+          var current = map["h:" + type];
+          if (typeof current === "function") return current.call(target, ev);
+          return null;
+        };
+        map[key] = wrapper;
+        try { target.addEventListener(type, wrapper); } catch (e) {}
+      }
+    };
+    setMeta(getter, "get " + name, 0);
+    setMeta(setter, "set " + name, 1);
+  }
+  try { defineProperty(proto, name, { get: getter, set: setter, enumerable: true, configurable: true }); } catch (e) {}
+}
+installEventHandlerAttr(g.Document && g.Document.prototype, "selectionchange", g.Document, false);
+installEventHandlerAttr(g.Document && g.Document.prototype, "selectstart", g.Document, false);
+installEventHandlerAttr(g.HTMLElement && g.HTMLElement.prototype, "selectionchange", g.HTMLElement, false);
+installEventHandlerAttr(g.HTMLElement && g.HTMLElement.prototype, "selectstart", g.HTMLElement, false);
+installEventHandlerAttr(g, "selectionchange", null, true);
+installEventHandlerAttr(g, "selectstart", null, true);
+
+var pendingSelectionChange = new WeakMap();
+function scheduleControlSelectionChange(el) {
+  if (!el || (typeof el !== "object" && typeof el !== "function")) return;
+  if (pendingSelectionChange.get(el) === true) return;
+  pendingSelectionChange.set(el, true);
+  g.setTimeout(function() {
+    pendingSelectionChange["delete"](el);
+    var target = el;
+    try {
+      var root = el.getRootNode ? el.getRootNode() : null;
+      if (root && root.nodeType === 11 && root.host) target = g.document;
+    } catch (e) {}
+    try {
+      var ev = new g.Event("selectionchange", { bubbles: true, cancelable: false });
+      target.dispatchEvent(ev);
+    } catch (e) {}
+  }, 0);
+}
+function patchTextControl(proto) {
+  if (!proto) return;
+  var startDesc = gopd(proto, "selectionStart");
+  var endDesc = gopd(proto, "selectionEnd");
+  var dirDesc = gopd(proto, "selectionDirection");
+  var startGet = startDesc && startDesc.get;
+  var endGet = endDesc && endDesc.get;
+  var dirGet = dirDesc && dirDesc.get;
+  var startSet = startDesc && startDesc.set;
+  var endSet = endDesc && endDesc.set;
+  var dirSet = dirDesc && dirDesc.set;
+  function readState(el) {
+    try {
+      var s = startGet.call(el);
+      if (s === null || s === undefined) return null;
+      var e = endGet ? endGet.call(el) : null;
+      var d = dirGet ? dirGet.call(el) : null;
+      return [s, e, d];
+    } catch (err) { return null; }
+  }
+  function fireIfChanged(el, before) {
+    var after = readState(el);
+    if (!before || !after) return;
+    if (before[0] !== after[0] || before[1] !== after[1] || before[2] !== after[2]) {
+      scheduleControlSelectionChange(el);
+    }
+  }
+  if (startGet && startSet) {
+    var newStartSet = function selectionStart(value) {
+      var before = readState(this);
+      var result = startSet.call(this, value);
+      fireIfChanged(this, before);
+      return result;
+    };
+    setMeta(newStartSet, "set selectionStart", 1);
+    defineProperty(proto, "selectionStart", { get: startGet, set: newStartSet, enumerable: startDesc.enumerable !== false, configurable: true });
+  }
+  if (endGet && endSet) {
+    var newEndSet = function selectionEnd(value) {
+      var before = readState(this);
+      var result = endSet.call(this, value);
+      fireIfChanged(this, before);
+      return result;
+    };
+    setMeta(newEndSet, "set selectionEnd", 1);
+    defineProperty(proto, "selectionEnd", { get: endGet, set: newEndSet, enumerable: endDesc.enumerable !== false, configurable: true });
+  }
+  if (dirGet && dirSet) {
+    var newDirSet = function selectionDirection(value) {
+      var before = readState(this);
+      var result = dirSet.call(this, value);
+      fireIfChanged(this, before);
+      return result;
+    };
+    setMeta(newDirSet, "set selectionDirection", 1);
+    defineProperty(proto, "selectionDirection", { get: dirGet, set: newDirSet, enumerable: dirDesc.enumerable !== false, configurable: true });
+  }
+  var methodArity = { setSelectionRange: 2, select: 0, setRangeText: 1 };
+  var methodNames = ["setSelectionRange", "select", "setRangeText"];
+  for (var i = 0; i < methodNames.length; i++) {
+    (function(name) {
+      var desc = gopd(proto, name);
+      if (!desc || typeof desc.value !== "function") return;
+      var orig = desc.value;
+      var wrapped = function() {
+        var before = readState(this);
+        var result = orig.apply(this, arguments);
+        fireIfChanged(this, before);
+        return result;
+      };
+      setMeta(wrapped, name, methodArity[name]);
+      defineProperty(proto, name, {
+        value: wrapped,
+        writable: desc.writable !== false,
+        enumerable: !!desc.enumerable,
+        configurable: desc.configurable !== false
+      });
+    })(methodNames[i]);
+  }
+}
+patchTextControl(g.HTMLInputElement && g.HTMLInputElement.prototype);
+patchTextControl(g.HTMLTextAreaElement && g.HTMLTextAreaElement.prototype);
+try {
+  if (g.document && typeof g.document.addEventListener === "function") {
+    g.document.addEventListener("input", function(ev) {
+      var target = ev && ev.target;
+      if (!target || (typeof target !== "object" && typeof target !== "function")) return;
+      var tag = String(target.localName || "").toLowerCase();
+      if (tag !== "input" && tag !== "textarea") return;
+      var type = String(target.type || "").toLowerCase();
+      if (type === "checkbox" || type === "radio" || type === "file") return;
+      scheduleControlSelectionChange(target);
+    }, true);
+  }
+} catch (e) {}
+})(globalThis);
+"##;
+
+fn install_selection_patch(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let _ = vm.eval_source(SELECTION_PATCH_JS, host);
+}
+
 pub(super) fn install_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.selection = Some(proto));
@@ -1631,4 +2524,5 @@ pub(super) fn install_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             Some(document_onselectionchange_set),
         );
     }
+    crate::register_late_install(install_selection_patch);
 }

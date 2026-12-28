@@ -43,7 +43,35 @@ pub(super) fn js_prop_to_css(key: &str) -> Option<String> {
             out.push(ch);
         }
     }
+    let legacy_webkit =
+        key.starts_with("webkit") && key.chars().nth(6).is_some_and(|c| c.is_ascii_uppercase());
+    if legacy_webkit && out.starts_with("webkit") {
+        out.insert(0, '-');
+    }
     Some(out)
+}
+
+/// Vendor prefix filter: only WebKit aliases are exposed in this servo-backed build.
+pub(super) fn is_disallowed_prefixed_prop(prop: &str) -> bool {
+    let lower = prop.to_ascii_lowercase();
+    if lower.starts_with("--") {
+        return false;
+    }
+    lower.starts_with('-') && !lower.starts_with("-webkit-")
+}
+
+/// Whether Stylo accepts the property in a style-rule declaration block.
+pub(super) fn is_style_allowed(id: &PropertyId) -> bool {
+    matches!(id, PropertyId::Custom(_)) || id.allowed_in_rule(CssRuleType::Style.into())
+}
+
+fn style_property_id(prop: &str) -> Option<PropertyId> {
+    let id = PropertyId::parse_enabled_for_all_content(prop).ok()?;
+    is_style_allowed(&id).then_some(id)
+}
+
+pub(super) fn declarations_parse_empty(doc: &wave_dom::Document, text: &str) -> bool {
+    parse_inline_block(doc, text).is_empty()
 }
 
 pub(super) fn normalize_css_prop_name(prop: &str) -> String {
@@ -114,7 +142,7 @@ pub(super) fn decl_id_name(id: PropertyDeclarationId<'_>) -> String {
 }
 
 pub(super) fn inline_get_value(page: &mut WavePage, node: NodeId, prop: &str) -> String {
-    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
+    let Some(id) = style_property_id(prop) else {
         return String::new();
     };
     page.doc
@@ -127,7 +155,7 @@ pub(super) fn inline_get_value(page: &mut WavePage, node: NodeId, prop: &str) ->
 }
 
 pub(super) fn inline_get_priority(page: &mut WavePage, node: NodeId, prop: &str) -> String {
-    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
+    let Some(id) = style_property_id(prop) else {
         return String::new();
     };
     page.doc
@@ -148,7 +176,7 @@ pub(super) fn inline_set_property(
     value: &str,
     priority: &str,
 ) -> bool {
-    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
+    let Some(id) = style_property_id(prop) else {
         return false;
     };
     if value.is_empty() {
@@ -201,9 +229,7 @@ pub(super) fn inline_remove_property(
     node: NodeId,
     prop: &str,
 ) -> Option<String> {
-    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
-        return None;
-    };
+    let id = style_property_id(prop)?;
     let mut old = None;
     let changed = page.doc.change_inline_style(node, |current, _| {
         let mut next = current.clone();

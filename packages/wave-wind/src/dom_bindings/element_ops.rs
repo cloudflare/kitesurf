@@ -509,8 +509,8 @@ pub(super) fn element_scroll_left_set(
     Ok(Value::UNDEFINED)
 }
 
-pub(super) fn selector_error(msg: String) -> JsError {
-    JsError::new(ErrorKind::SyntaxError, msg)
+pub(super) fn selector_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, msg: String) -> JsError {
+    throw_dom_exception(vm, host, "SyntaxError", &msg)
 }
 
 pub(super) fn element_matches(
@@ -521,7 +521,8 @@ pub(super) fn element_matches(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let selector = arg_str(vm, host, args, 0);
-    let matched = with_state_mut(|s| s.page.matches(node, &selector)).map_err(selector_error)?;
+    let matched = with_state_mut(|s| s.page.matches(node, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(if matched { Value::TRUE } else { Value::FALSE })
 }
 
@@ -533,7 +534,8 @@ pub(super) fn element_closest(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let selector = arg_str(vm, host, args, 0);
-    let found = with_state_mut(|s| s.page.closest(node, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.closest(node, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(wrap_opt(vm, found))
 }
 
@@ -545,8 +547,8 @@ pub(super) fn element_query_selector(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let selector = arg_str(vm, host, args, 0);
-    let found =
-        with_state_mut(|s| s.page.query_selector(node, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.query_selector(node, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(wrap_opt(vm, found))
 }
 
@@ -558,8 +560,8 @@ pub(super) fn element_query_selector_all(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let selector = arg_str(vm, host, args, 0);
-    let found =
-        with_state_mut(|s| s.page.query_selector_all(node, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.query_selector_all(node, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(node_list_value(vm, host, found, false))
 }
 

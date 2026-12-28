@@ -16,6 +16,7 @@ use crate::strings::with_js_str;
 use crate::traits::{WaveElement, WavePage};
 
 use super::collections::bump_dom_epoch;
+use super::event_target::sync_shadowed_handler_attr;
 use super::helpers::{
     arg, arg_str, bool_of, ext_notify_attribute, global_proto, make_plain_object_with_proto,
     opt_str, str_of, str_value, this_node,
@@ -148,11 +149,9 @@ pub(super) fn element_set_attribute(
     let node = this_node(vm, this)?;
     let value = arg(args, 0);
     let local = resolve_local_name(vm, node, value);
+    let attr_name = local.to_string();
     let text = str_of(vm, host, arg(args, 1));
-    let sync_named = {
-        let name: &str = local.as_ref();
-        name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
-    };
+    let sync_named = attr_name.eq_ignore_ascii_case("id") || attr_name.eq_ignore_ascii_case("name");
     let outcome = with_state_mut(|s| {
         let notify = !s.observers.mutation_observers.is_empty();
         let wanted: &str = local.as_ref();
@@ -218,12 +217,14 @@ pub(super) fn element_set_attribute(
         Some((None, record_name))
     });
     let Some((old, record_name)) = outcome else {
+        sync_shadowed_handler_attr(vm, host, node, &attr_name, &text);
         return Ok(Value::UNDEFINED);
     };
     bump_dom_epoch();
     if let Some(record_name) = record_name {
         ext_notify_attribute(node, &record_name, old);
     }
+    sync_shadowed_handler_attr(vm, host, node, &attr_name, &text);
     if sync_named {
         sync_named_after_attr(vm, host, node);
     }
@@ -457,24 +458,13 @@ pub(super) fn element_get_attribute_node_ns(
     let local_raw = arg_str(vm, host, args, 1);
     let local = attr_local_name_for(vm, node, &local_raw);
     let ns_id = ns_id_from_uri(ns_uri.as_deref());
-    let is_html = with_state(|s| s.page.namespace(node).is_some_and(|ns| ns.is_html()));
     let found = with_state(|s| {
         let el = s.page.doc.element(node)?;
         let pool = s.page.doc.attr_pool();
         let strings = s.page.doc.strings();
         let attrs = el.attrs(pool);
         for (rel, entry) in attrs.iter().enumerate() {
-            if entry.ns != ns_id {
-                continue;
-            }
-            let local_matches = if is_html {
-                let entry_local: &str = entry.local.as_ref();
-                let wanted: &str = local.as_ref();
-                entry_local.eq_ignore_ascii_case(wanted)
-            } else {
-                entry.local == local
-            };
-            if !local_matches {
+            if entry.ns != ns_id || entry.local != local {
                 continue;
             }
             let slot = el.attr_start + rel as u32;

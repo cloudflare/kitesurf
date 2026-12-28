@@ -9,7 +9,9 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm};
 
-use crate::state::{install_accessor, install_ctor, install_data, install_method, type_error};
+use crate::state::{
+    install_accessor, install_ctor as install_ctor_raw, install_data, install_method, type_error,
+};
 use crate::strings::intern_js_str;
 
 use super::font_feature_values::{
@@ -19,8 +21,8 @@ use super::font_feature_values::{
     js_ffv_swash_get, js_namespace_prefix_get, js_namespace_uri_get,
 };
 use super::helpers::{
-    alloc_ordinary, arg_i32, get_prop_named, get_symbol_property, global_ctor_proto,
-    install_symbol_data, install_symbol_method,
+    alloc_ordinary, arg_i32, arg_str, get_prop_named, get_symbol_property, global_ctor_proto,
+    hidden_text, install_symbol_data, install_symbol_method, throw_dom_exception,
 };
 use super::rule_methods::{
     js_condition_text_get, js_condition_text_set, js_container_name_get, js_container_query_get,
@@ -29,8 +31,10 @@ use super::rule_methods::{
     js_keyframes_name_get, js_keyframes_name_set, js_rule_css_text_get, js_rule_parent_rule_get,
     js_rule_parent_style_sheet_get, js_rule_type_get, js_style_iterator,
     js_style_rule_selector_text_get, js_style_rule_selector_text_set, js_style_rule_style_get,
-    js_style_rule_style_set,
+    js_style_rule_style_set, update_sheet_rule_text,
 };
+use super::rule_text::{at_keyword, at_rule_prelude, normalize_css_text, rule_body};
+use super::rules::is_margin_rule_name;
 use super::style_sheet::{
     js_rule_list_item, js_style_sheet_add_rule, js_style_sheet_remove_rule, js_style_sheet_replace,
     js_style_sheet_replace_sync,
@@ -53,6 +57,129 @@ fn js_illegal_constructor(
     Err(type_error("Illegal constructor"))
 }
 
+fn install_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    proto: ObjectId,
+    ctor_fn: NativeFnPtr,
+) -> ObjectId {
+    let ctor = install_ctor_raw(vm, host, name, proto, ctor_fn);
+    let name_val = intern_js_str(vm, name);
+    install_data(vm, host, ctor, "name", name_val, false, false, true);
+    ctor
+}
+
+fn install_array_iteration(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: ObjectId) {
+    let Some(array_proto) = vm.intrinsics.array_proto else {
+        return;
+    };
+    for name in ["keys", "values", "entries", "forEach"] {
+        let atom = vm.intern(name);
+        if let Ok(func) = wind::vm::get_property(vm, host, Value::from_object(array_proto), atom)
+            && !func.is_undefined()
+        {
+            install_data(vm, host, proto, name, func, true, false, true);
+        }
+    }
+    if let Some(iter_func) = get_symbol_property(vm, host, array_proto, "iterator") {
+        install_symbol_data(vm, host, proto, "iterator", iter_func, true);
+    }
+}
+
+fn js_page_rule_selector_text_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let text = hidden_text(vm, host, obj, "__ks_text");
+    let selector = at_rule_prelude(&text);
+    Ok(intern_js_str(vm, &selector))
+}
+
+fn js_page_rule_selector_text_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let selector = arg_str(vm, args, 0);
+    let old = hidden_text(vm, host, obj, "__ks_text");
+    let body = rule_body(&old);
+    let trimmed = selector.trim();
+    let raw = if trimmed.is_empty() {
+        format!("@page {{ {body} }}")
+    } else {
+        format!("@page {trimmed} {{ {body} }}")
+    };
+    let new_text = normalize_css_text(&raw);
+    update_sheet_rule_text(vm, host, obj, &new_text)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn js_page_rule_insert_rule(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let rule_text = normalize_css_text(&arg_str(vm, args, 0));
+    let valid = at_keyword(&rule_text)
+        .as_deref()
+        .is_some_and(is_margin_rule_name);
+    if !valid {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "Failed to parse rule.",
+        ));
+    }
+    js_grouping_insert_rule(vm, host, this, args)
+}
+
+fn js_margin_rule_name_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let text = hidden_text(vm, host, obj, "__ks_text");
+    let name = at_keyword(&text).unwrap_or_default();
+    Ok(intern_js_str(vm, &name))
+}
+
+fn js_style_rule_insert_rule(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let rule_text = normalize_css_text(&arg_str(vm, args, 0));
+    let margin_rule = at_keyword(&rule_text)
+        .as_deref()
+        .is_some_and(is_margin_rule_name);
+    if margin_rule {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "Failed to parse rule.",
+        ));
+    }
+    js_grouping_insert_rule(vm, host, this, args)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_cssom_extensions(
     vm: &mut Vm,
@@ -73,22 +200,8 @@ pub(super) fn install_cssom_extensions(
     let decl_tag = intern_js_str(vm, "CSSStyleDeclaration");
     install_symbol_data(vm, host, style_decl_proto, "toStringTag", decl_tag, false);
 
-    // DOMTokenList: borrow Array.prototype's iteration methods (same function objects) and
-    // expose the class string.
-    if let Some(array_proto) = vm.intrinsics.array_proto {
-        for name in ["keys", "values", "entries", "forEach"] {
-            let atom = vm.intern(name);
-            if let Ok(func) =
-                wind::vm::get_property(vm, host, Value::from_object(array_proto), atom)
-                && !func.is_undefined()
-            {
-                install_data(vm, host, token_list_proto, name, func, true, false, true);
-            }
-        }
-        if let Some(iter_func) = get_symbol_property(vm, host, array_proto, "iterator") {
-            install_symbol_data(vm, host, token_list_proto, "iterator", iter_func, true);
-        }
-    }
+    // DOMTokenList borrows Array.prototype's iteration methods and class string.
+    install_array_iteration(vm, host, token_list_proto);
     let token_list_tag = intern_js_str(vm, "DOMTokenList");
     install_symbol_data(
         vm,
@@ -365,6 +478,20 @@ pub(super) fn install_cssom_extensions(
         "style",
         Some(js_style_rule_style_get),
         Some(js_style_rule_style_set),
+    );
+    install_method(
+        vm,
+        host,
+        style_rule_proto,
+        "insertRule",
+        js_style_rule_insert_rule,
+    );
+    install_method(
+        vm,
+        host,
+        style_rule_proto,
+        "deleteRule",
+        js_grouping_delete_rule,
     );
     let style_rule_tag = intern_js_str(vm, "CSSStyleRule");
     install_symbol_data(
@@ -679,15 +806,46 @@ pub(super) fn install_cssom_extensions(
     ];
     for (ctor_name, parent_proto) in rule_classes {
         let proto = alloc_ordinary(vm, Some(parent_proto));
-        if ctor_name == "CSSImportRule" {
-            install_accessor(
+        match ctor_name {
+            "CSSImportRule" => install_accessor(
                 vm,
                 host,
                 proto,
                 "styleSheet",
                 Some(js_import_rule_style_sheet_get),
                 None,
-            );
+            ),
+            "CSSPageRule" => {
+                install_accessor(
+                    vm,
+                    host,
+                    proto,
+                    "selectorText",
+                    Some(js_page_rule_selector_text_get),
+                    Some(js_page_rule_selector_text_set),
+                );
+                install_accessor(
+                    vm,
+                    host,
+                    proto,
+                    "style",
+                    Some(js_style_rule_style_get),
+                    Some(js_style_rule_style_set),
+                );
+                install_method(vm, host, proto, "insertRule", js_page_rule_insert_rule);
+            }
+            "CSSMarginRule" => {
+                install_accessor(vm, host, proto, "name", Some(js_margin_rule_name_get), None);
+                install_accessor(
+                    vm,
+                    host,
+                    proto,
+                    "style",
+                    Some(js_style_rule_style_get),
+                    Some(js_style_rule_style_set),
+                );
+            }
+            _ => {}
         }
         let ctor_tag = intern_js_str(vm, ctor_name);
         install_symbol_data(vm, host, proto, "toStringTag", ctor_tag, false);
@@ -697,6 +855,7 @@ pub(super) fn install_cssom_extensions(
     // CSSRuleList.
     let rule_list_proto = alloc_ordinary(vm, object_proto);
     install_method(vm, host, rule_list_proto, "item", js_rule_list_item);
+    install_array_iteration(vm, host, rule_list_proto);
     let rule_list_tag = intern_js_str(vm, "CSSRuleList");
     install_symbol_data(
         vm,
@@ -717,6 +876,7 @@ pub(super) fn install_cssom_extensions(
     // StyleSheetList.
     let sheet_list_proto = alloc_ordinary(vm, object_proto);
     install_method(vm, host, sheet_list_proto, "item", js_style_sheet_list_item);
+    install_array_iteration(vm, host, sheet_list_proto);
     let sheet_list_tag = intern_js_str(vm, "StyleSheetList");
     install_symbol_data(
         vm,

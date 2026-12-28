@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 use encoding_rs::{CoderResult, Decoder, DecoderResult, EncoderResult, Encoding, UTF_8};
 use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
+use wind::builtins::typed_array::view::{buffer_slice, view_parts};
+use wind::builtins::typed_array_ops::TypedArrayKind;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
@@ -268,7 +270,12 @@ pub(super) fn btoa_native(
     for c in input.chars() {
         let code = c as u32;
         if code > 255 {
-            return Err(JsError::new(ErrorKind::Error, "InvalidCharacterError"));
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "InvalidCharacterError",
+                "The string contains characters outside of the Latin1 range",
+            ));
         }
         bytes.push(code as u8);
     }
@@ -283,8 +290,14 @@ pub(super) fn atob_native(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let input = arg_string(vm, host, args, 0)?;
-    let bytes = base64_decode(&input)
-        .ok_or_else(|| JsError::new(ErrorKind::Error, "InvalidCharacterError"))?;
+    let Some(bytes) = base64_decode(&input) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The string is not correctly encoded",
+        ));
+    };
     let text: String = bytes.into_iter().map(|b| b as char).collect();
     Ok(str_value(vm, &text))
 }
@@ -313,6 +326,65 @@ pub(super) fn make_uint8_array(
     Ok(array)
 }
 
+fn raw_typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+    let parts = view_parts(vm, id)?;
+    let byte_len = match TypedArrayKind::from_code(parts.kind) {
+        Some(kind) => (parts.length as usize).checked_mul(kind.elem_size() as usize)?,
+        None if parts.kind == 0xFF => parts.length as usize,
+        None => return None,
+    };
+    let start = parts.byte_offset as usize;
+    let end = start.checked_add(byte_len)?;
+    buffer_slice(vm, parts.buffer)?
+        .get(start..end)
+        .map(|bytes| bytes.to_vec())
+}
+
+fn raw_source_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+    match vm.heap.kind_of(id) {
+        ObjectKind::ArrayBuffer => buffer_slice(vm, id).map(|bytes| bytes.to_vec()),
+        ObjectKind::TypedArray => raw_typed_array_bytes(vm, id),
+        _ => None,
+    }
+}
+
+fn read_byte_source_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    byte_len: usize,
+) -> Result<Vec<u8>, JsError> {
+    let ctor = global_value(vm, "Uint8Array");
+    if !ctor.is_object() {
+        return Ok(Vec::new());
+    }
+    let buffer = get_prop_named(vm, host, value, "buffer").unwrap_or(Value::UNDEFINED);
+    let args: Vec<Value> = if buffer.is_object() {
+        let offset = get_prop_named(vm, host, value, "byteOffset")
+            .ok()
+            .and_then(|v| value_to_number(vm, host, v).ok())
+            .unwrap_or(0.0)
+            .max(0.0);
+        vec![
+            buffer,
+            Value::from_number(offset),
+            Value::from_u32(byte_len as u32),
+        ]
+    } else {
+        vec![value]
+    };
+    let Ok(view) = vm.construct_value_with_target(host, ctor, &args, ctor) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(byte_len);
+    for i in 0..byte_len {
+        let item = get_element(vm, host, view, Value::from_i32(i as i32))?;
+        let n = value_to_number(vm, host, item).unwrap_or(0.0) as i32;
+        out.push(n as u8);
+    }
+    Ok(out)
+}
+
 pub(super) fn read_bytes_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -325,78 +397,29 @@ pub(super) fn read_bytes_value(
         let text = vm.heap.strings.to_rust_string_lossy(sid);
         return Ok(text.into_bytes());
     }
-    if !value.is_object() {
+    let Some(id) = value.as_object() else {
         return Ok(Vec::new());
+    };
+    if let Some(bytes) = raw_source_bytes(vm, id) {
+        return Ok(bytes);
     }
-    let length = get_prop_named(vm, host, value, "length").ok();
-    if let Some(len_val) = length
-        && !len_val.is_undefined()
-        && (len_val.is_number() || len_val.is_i32())
-    {
-        let len = value_to_number(vm, host, len_val).unwrap_or(0.0).max(0.0) as usize;
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let item = get_element(vm, host, value, Value::from_i32(i as i32))?;
-            let n = value_to_number(vm, host, item).unwrap_or(0.0) as i32;
-            out.push(n as u8);
-        }
-        return Ok(out);
+    let kind = vm.heap.kind_of(id);
+    if matches!(kind, ObjectKind::ArrayBuffer | ObjectKind::TypedArray) {
+        let byte_len = get_prop_named(vm, host, value, "byteLength")
+            .ok()
+            .and_then(|v| value_to_number(vm, host, v).ok())
+            .unwrap_or(0.0)
+            .max(0.0) as usize;
+        return read_byte_source_slow(vm, host, value, byte_len);
     }
-    let byte_len = get_prop_named(vm, host, value, "byteLength").ok();
-    if let Some(bl) = byte_len
-        && !bl.is_undefined()
-    {
-        let len = value_to_number(vm, host, bl).unwrap_or(0.0);
-        if let Some(bytes) = read_byte_view(vm, host, value, len) {
-            return Ok(bytes);
-        }
+    let len = array_len(vm, host, value);
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let item = get_element(vm, host, value, Value::from_i32(i as i32))?;
+        let n = value_to_number(vm, host, item).unwrap_or(0.0) as i32;
+        out.push(n as u8);
     }
-    Ok(Vec::new())
-}
-
-fn read_byte_view(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    byte_len: f64,
-) -> Option<Vec<u8>> {
-    let ctor = global_value(vm, "Uint8Array");
-    if !ctor.is_object() {
-        return None;
-    }
-    let buffer = get_prop_named(vm, host, value, "buffer").unwrap_or(Value::UNDEFINED);
-    if buffer.is_object() {
-        return read_data_view_bytes(vm, host, buffer, value, byte_len);
-    }
-    let view = vm
-        .construct_value_with_target(host, ctor, &[value], ctor)
-        .ok()?;
-    read_bytes_value(vm, host, view).ok()
-}
-
-fn read_data_view_bytes(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    buffer: Value,
-    value: Value,
-    byte_len: f64,
-) -> Option<Vec<u8>> {
-    let offset_val = get_prop_named(vm, host, value, "byteOffset").ok()?;
-    let offset = value_to_number(vm, host, offset_val).ok()?.max(0.0) as u32;
-    let len = byte_len.max(0.0) as u32;
-    let ctor = global_value(vm, "Uint8Array");
-    if !ctor.is_object() {
-        return None;
-    }
-    let view = vm
-        .construct_value_with_target(
-            host,
-            ctor,
-            &[buffer, Value::from_u32(offset), Value::from_u32(len)],
-            ctor,
-        )
-        .ok()?;
-    read_bytes_value(vm, host, view).ok()
+    Ok(out)
 }
 
 pub(super) fn text_encoder_ctor(

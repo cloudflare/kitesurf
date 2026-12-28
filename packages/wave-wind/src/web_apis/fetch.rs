@@ -16,11 +16,12 @@ use crate::state::{
     with_state, with_state_mut,
 };
 
+use super::encoding::base64_decode;
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
     define_str_prop, get_global_prop, get_hidden, get_prop_bool, get_prop_named, get_prop_str,
     global_object_id, global_value, json_parse, json_stringify, new_object_with_proto,
-    promise_reject, promise_resolve, proto_of_global, str_value, this_obj, to_bool,
+    promise_reject, promise_resolve, proto_of_global, set_hidden, str_value, this_obj, to_bool,
     value_to_number, value_to_string,
 };
 use super::headers::{
@@ -68,9 +69,9 @@ fn clean_url(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
 
-fn is_forbidden_request_header(name: &str, value: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let forbidden = matches!(
+pub(super) fn is_forbidden_request_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
         lower.as_str(),
         "accept-charset"
             | "accept-encoding"
@@ -94,8 +95,12 @@ fn is_forbidden_request_header(name: &str, value: &str) -> bool {
             | "upgrade"
             | "via"
     ) || lower.starts_with("proxy-")
-        || lower.starts_with("sec-");
-    if forbidden {
+        || lower.starts_with("sec-")
+}
+
+pub(super) fn is_forbidden_request_header(name: &str, value: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if is_forbidden_request_header_name(&lower) {
         return true;
     }
     if !matches!(
@@ -122,7 +127,9 @@ fn filter_request_headers(
         .into_iter()
         .filter(|(name, value)| !is_forbidden_request_header(name, value))
         .collect();
-    new_headers_object(vm, host, &filtered)
+    let obj = new_headers_object(vm, host, &filtered)?;
+    set_hidden(vm, host, obj, "__ks_request_guard", Value::TRUE)?;
+    Ok(obj)
 }
 
 fn buffer_view_bytes(
@@ -1736,23 +1743,187 @@ fn percent_decode_data_url(input: &str) -> Vec<u8> {
     out
 }
 
-pub(super) fn data_url_response(resolved: &str) -> Option<(String, Vec<u8>)> {
-    let rest = resolved.strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    let mut mime = meta.to_owned();
-    let base64 = mime.to_ascii_lowercase().ends_with(";base64");
-    if base64 {
-        mime.truncate(mime.len() - ";base64".len());
+fn is_http_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | b'\r' | b' ')
+}
+
+fn trim_http_whitespace(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii() && is_http_whitespace(c as u8))
+}
+
+fn trim_http_trailing(text: &str) -> &str {
+    text.trim_end_matches(|c: char| c.is_ascii() && is_http_whitespace(c as u8))
+}
+
+fn is_http_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn parse_quoted_mime_value(rest: &str) -> String {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if c == '"' {
+            break;
+        }
+        out.push(c);
     }
-    if mime.is_empty() {
-        mime = "text/plain;charset=US-ASCII".to_owned();
-    } else if mime.starts_with(';') {
+    out
+}
+
+fn skip_mime_parameter(input: &str, mut pos: usize) -> usize {
+    while pos < input.len() && input.as_bytes()[pos] != b';' {
+        pos += 1;
+    }
+    pos
+}
+
+fn serialize_mime_value(value: &str) -> String {
+    let is_token = !value.is_empty() && value.bytes().all(is_http_token_char);
+    if is_token {
+        return value.to_owned();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+fn parse_mime_type(input: &str) -> Option<String> {
+    let text = trim_http_whitespace(input);
+    let bytes = text.as_bytes();
+    let slash = text.find('/')?;
+    let type_part = &text[..slash];
+    if type_part.is_empty() || !type_part.bytes().all(is_http_token_char) {
+        return None;
+    }
+    let after = &text[slash + 1..];
+    let semi = after.find(';');
+    let subtype_raw = match semi {
+        Some(index) => &after[..index],
+        None => after,
+    };
+    let subtype = trim_http_trailing(subtype_raw);
+    if subtype.is_empty() || !subtype.bytes().all(is_http_token_char) {
+        return None;
+    }
+    let mut out = format!(
+        "{}/{}",
+        type_part.to_ascii_lowercase(),
+        subtype.to_ascii_lowercase()
+    );
+    let mut params: Vec<(String, String)> = Vec::new();
+    let mut pos = match semi {
+        Some(index) => slash + 1 + index,
+        None => bytes.len(),
+    };
+    while pos < bytes.len() {
+        pos += 1;
+        while pos < bytes.len() && is_http_whitespace(bytes[pos]) {
+            pos += 1;
+        }
+        let name_start = pos;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            if byte == b'=' || byte == b';' || is_http_whitespace(byte) {
+                break;
+            }
+            pos += 1;
+        }
+        let name = &text[name_start..pos];
+        if name.is_empty() || !name.bytes().all(is_http_token_char) {
+            pos = skip_mime_parameter(text, pos);
+            continue;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            pos = skip_mime_parameter(text, pos);
+            continue;
+        }
+        pos += 1;
+        let value_start = pos;
+        while pos < bytes.len() && bytes[pos] != b';' {
+            pos += 1;
+        }
+        let raw_value = trim_http_trailing(&text[value_start..pos]);
+        if raw_value.is_empty() {
+            continue;
+        }
+        let value = if let Some(quoted) = raw_value.strip_prefix('"') {
+            parse_quoted_mime_value(quoted)
+        } else {
+            raw_value.to_owned()
+        };
+        let lower_name = name.to_ascii_lowercase();
+        if !params.iter().any(|(existing, _)| existing == &lower_name) {
+            params.push((lower_name, value));
+        }
+    }
+    for (name, value) in params {
+        out.push(';');
+        out.push_str(&name);
+        out.push('=');
+        out.push_str(&serialize_mime_value(&value));
+    }
+    Some(out)
+}
+
+fn parse_data_url_mime(meta: &str) -> (String, bool) {
+    let trimmed = trim_http_whitespace(meta);
+    let mut base64 = false;
+    let mut mime_raw = trimmed;
+    if let Some(pos) = trimmed.rfind(';') {
+        let suffix = trim_http_whitespace(&trimmed[pos + 1..]);
+        if suffix.eq_ignore_ascii_case("base64") {
+            base64 = true;
+            mime_raw = &trimmed[..pos];
+        }
+    }
+    let mut mime = trim_http_whitespace(mime_raw).to_owned();
+    if mime.starts_with(';') {
         mime = format!("text/plain{mime}");
     }
+    let parsed = parse_mime_type(&mime).unwrap_or_else(|| "text/plain;charset=US-ASCII".to_owned());
+    (parsed, base64)
+}
+
+pub(super) fn data_url_response(resolved: &str) -> Option<(String, Vec<u8>)> {
+    let url = clean_url(resolved);
+    let rest = url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let (mime, base64) = parse_data_url_mime(meta);
     let decoded = percent_decode_data_url(payload);
     let body = if base64 {
         let text = String::from_utf8_lossy(&decoded);
-        crate::state::base64_decode(&text)
+        base64_decode(&text)?
     } else {
         decoded
     };
@@ -1899,11 +2070,21 @@ pub(super) fn fetch_native(
     if method.is_empty() {
         method = "GET".to_owned();
     }
-    let resolved = with_state(|s| {
-        s.resolve_url(&raw_url)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| raw_url.clone())
-    });
+    let resolved_url = with_state(|s| s.resolve_url(&raw_url).map(|u| u.to_string()));
+    let resolved = match resolved_url {
+        Some(url) => url,
+        None => {
+            if raw_url
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("data:")
+            {
+                let reason = type_error_value(vm, host, "Failed to parse URL")?;
+                return promise_reject(vm, host, reason);
+            }
+            raw_url.clone()
+        }
+    };
     let init_body_present = init.is_object()
         && get_prop_named(vm, host, init, "body")
             .map(|b| !b.is_nullish())

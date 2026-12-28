@@ -18,12 +18,13 @@ use crate::idl::types::HeadersIdl;
 use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
 use crate::wind_interface;
 
+use super::encoding::read_bytes_value;
+use super::fetch::{is_forbidden_request_header, is_forbidden_request_header_name};
 use super::helpers::{
     arg, arg_string, array_len, get_hidden, get_hidden_string, global_value, install_symbol_method,
     is_array_value, make_iterator, new_object_with_proto, proto_of_global, set_hidden, str_value,
-    this_obj, value_to_number, value_to_string,
+    this_obj, to_bool, value_to_number, value_to_string,
 };
-use super::encoding::read_bytes_value;
 
 pub(super) fn get_hidden_string_array(
     vm: &mut Vm,
@@ -120,12 +121,13 @@ fn object_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
 
 fn typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     let parts = view_parts(vm, id)?;
-    let kind = TypedArrayKind::from_code(parts.kind)?;
-    if kind.elem_size() != 1 {
-        return None;
-    }
+    let byte_len = match TypedArrayKind::from_code(parts.kind) {
+        Some(kind) => (parts.length as usize).checked_mul(kind.elem_size() as usize)?,
+        None if parts.kind == 0xFF => parts.length as usize,
+        None => return None,
+    };
     let start = parts.byte_offset as usize;
-    let end = start.checked_add(parts.length as usize)?;
+    let end = start.checked_add(byte_len)?;
     buffer_slice(vm, parts.buffer)?
         .get(start..end)
         .map(|b| b.to_vec())
@@ -296,6 +298,12 @@ impl<'a> HeadersBinding<'a> {
     }
 }
 
+fn is_request_guarded(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> bool {
+    get_hidden(vm, host, obj, "__ks_request_guard")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false)
+}
+
 fn set_header_entry(
     pairs: Vec<(String, String)>,
     name: &str,
@@ -325,6 +333,9 @@ impl HeadersIdl for HeadersBinding<'_> {
         let name = name.trim().to_ascii_lowercase();
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
+            if is_request_guarded(vm, host, obj) && is_forbidden_request_header(&name, &value) {
+                return Ok(());
+            }
             let mut pairs = headers_entries(vm, host, obj)?;
             pairs.push((name, value));
             headers_store(vm, host, obj, &pairs)
@@ -335,6 +346,9 @@ impl HeadersIdl for HeadersBinding<'_> {
         let name = name.trim().to_ascii_lowercase();
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
+            if is_request_guarded(vm, host, obj) && is_forbidden_request_header_name(&name) {
+                return Ok(());
+            }
             let mut pairs = headers_entries(vm, host, obj)?;
             pairs.retain(|(k, _)| *k != name);
             headers_store(vm, host, obj, &pairs)
@@ -384,6 +398,9 @@ impl HeadersIdl for HeadersBinding<'_> {
         let name = name.trim().to_ascii_lowercase();
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
+            if is_request_guarded(vm, host, obj) && is_forbidden_request_header(&name, &value) {
+                return Ok(());
+            }
             let pairs = headers_entries(vm, host, obj)?;
             let out = set_header_entry(pairs, &name, &value);
             headers_store(vm, host, obj, &out)

@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
 use url::Url;
 
 use markup5ever::LocalName;
@@ -38,6 +39,8 @@ pub(crate) struct FrameRecord {
     pub(crate) html: String,
     pub(crate) cross_origin: bool,
     pub(crate) content_doc_root: Option<NodeId>,
+    pub(crate) character_set: String,
+    pub(crate) quirks_mode: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -268,6 +271,8 @@ fn register_attached_iframe(page: &WavePage, node: NodeId, base_url: &Url) {
             html: String::new(),
             cross_origin: false,
             content_doc_root: None,
+            character_set: "UTF-8".to_owned(),
+            quirks_mode: false,
         });
         Some(frame_id)
     });
@@ -354,12 +359,13 @@ fn resolve_frame_doc(engine: &crate::WaveWindEngine, frame_id: &str) -> Result<N
         .ok_or_else(|| CdpError::new(-32000, "Execution context was destroyed."))
 }
 
-/// Parses a full HTML document into a detached `Document` node inside `page`.
-pub(crate) fn parse_html_into_detached_doc(
+/// Parses a detached document and returns `(root, character_set, quirks_mode)`.
+pub(crate) fn parse_html_into_detached_doc_meta(
     page: &mut WavePage,
     html: &str,
     base_url: &str,
-) -> NodeId {
+    content_type: Option<&str>,
+) -> (NodeId, String, bool) {
     let url = url::Url::parse(base_url)
         .unwrap_or_else(|_| url::Url::parse("about:blank").expect("valid about:blank"));
     let viewport = page.doc.viewport();
@@ -368,10 +374,149 @@ pub(crate) fn parse_html_into_detached_doc(
         scripting_enabled: false,
     };
     let parsed = parse_with_options(html, url, viewport, options);
+    let quirks = parsed.is_quirks_mode();
     let doc_node = page.doc.create_node(NodeKind::Document);
     copy_html_document(&mut page.doc, &parsed, doc_node);
     page.mark_mutated();
-    doc_node
+    let character_set = detect_character_set(page, doc_node, content_type);
+    (doc_node, character_set, quirks)
+}
+
+/// Replaces all children of an existing detached document and returns its quirks flag.
+pub(crate) fn reparse_detached_doc(
+    page: &mut WavePage,
+    doc_node: NodeId,
+    html: &str,
+    base_url: &str,
+) -> bool {
+    let url = url::Url::parse(base_url)
+        .unwrap_or_else(|_| url::Url::parse("about:blank").expect("valid about:blank"));
+    let viewport = page.doc.viewport();
+    let options = ParseOptions {
+        mode: ParseMode::Html,
+        scripting_enabled: false,
+    };
+    let parsed = parse_with_options(html, url, viewport, options);
+    let quirks = parsed.is_quirks_mode();
+    let existing = page.child_nodes(doc_node);
+    for child in existing {
+        page.remove_child(doc_node, child);
+    }
+    copy_html_document(&mut page.doc, &parsed, doc_node);
+    page.mark_mutated();
+    quirks
+}
+
+/// Extracts a `charset=...` label from a Content-Type header or meta content value.
+fn extract_charset_label(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let pos = lower.find("charset")?;
+    let rest = text[pos + "charset".len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = match rest.as_bytes().first() {
+        Some(b'"') => Some('"'),
+        Some(b'\'') => Some('\''),
+        _ => None,
+    };
+    let body = if quote.is_some() { &rest[1..] } else { rest };
+    let end = body
+        .find(|c: char| match quote {
+            Some(q) => c == q,
+            None => c == ';' || c == '>' || c.is_ascii_whitespace(),
+        })
+        .unwrap_or(body.len());
+    let label = body[..end].trim();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_owned())
+    }
+}
+
+/// Resolves a `<meta>` encoding label; UTF-16 maps to UTF-8 and x-user-defined to windows-1252.
+fn meta_label_encoding(label: &str) -> Option<&'static Encoding> {
+    let enc = Encoding::for_label(label.trim().as_bytes())?;
+    if enc == UTF_16LE || enc == UTF_16BE {
+        return Some(UTF_8);
+    }
+    if enc == X_USER_DEFINED {
+        return Some(WINDOWS_1252);
+    }
+    Some(enc)
+}
+
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    let label = extract_charset_label(content_type)?;
+    let enc = Encoding::for_label(label.trim().as_bytes())?;
+    Some(enc.name().to_owned())
+}
+
+fn meta_charset_in_doc(page: &WavePage, doc_root: NodeId) -> Option<String> {
+    let nodes = page.get_elements_by_tag_name(doc_root, "meta");
+    for node in nodes.into_iter().take(64) {
+        if let Some((_, value)) = page.get_attribute(node, &LocalName::from("charset"))
+            && let Some(enc) = meta_label_encoding(value)
+        {
+            return Some(enc.name().to_owned());
+        }
+        let is_content_type = page
+            .get_attribute(node, &LocalName::from("http-equiv"))
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("content-type"));
+        if is_content_type
+            && let Some((_, content)) = page.get_attribute(node, &LocalName::from("content"))
+            && let Some(label) = extract_charset_label(content)
+            && let Some(enc) = meta_label_encoding(&label)
+        {
+            return Some(enc.name().to_owned());
+        }
+    }
+    None
+}
+
+fn detect_character_set(page: &WavePage, doc_root: NodeId, content_type: Option<&str>) -> String {
+    if let Some(content_type) = content_type
+        && let Some(encoding) = charset_from_content_type(content_type)
+    {
+        return encoding;
+    }
+    meta_charset_in_doc(page, doc_root).unwrap_or_else(|| "UTF-8".to_owned())
+}
+
+/// Returns the preloaded response Content-Type for `url`, if any.
+pub(crate) fn preloaded_content_type(url: &str) -> Option<String> {
+    crate::state::with_state(|state| {
+        state
+            .preloaded_resources
+            .get(url)
+            .map(|response| response.content_type.clone())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// Looks up the character set and quirks flag stored for a detached frame document.
+pub(crate) fn doc_metadata(doc_node: NodeId) -> Option<(String, bool)> {
+    crate::state::with_state(|state| {
+        sync_main_url(state.url.as_str());
+        FRAME_REGISTRY.with(|cell| {
+            let reg = cell.borrow();
+            reg.frames
+                .iter()
+                .find(|record| record.content_doc_root == Some(doc_node))
+                .map(|record| (record.character_set.clone(), record.quirks_mode))
+        })
+    })
+}
+
+/// Updates the quirks flag stored for a detached frame document.
+pub(crate) fn set_doc_quirks(doc_node: NodeId, quirks: bool) {
+    FRAME_REGISTRY.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        for record in reg.frames.iter_mut() {
+            if record.content_doc_root == Some(doc_node) {
+                record.quirks_mode = quirks;
+            }
+        }
+    });
 }
 
 fn copy_html_document(dst: &mut Document, src: &Document, doc_node: NodeId) {
@@ -563,8 +708,9 @@ pub(super) fn cdp_install_iframe_content(
     if state.page.local_name(owner).map(|name| name.as_ref()) != Some("iframe") {
         return ok_bool(true);
     }
-    let content_doc_root = if cross_origin {
-        None
+    let content_type = iframe_content_type(params, &raw_url, &base_url, &state);
+    let (content_doc_root, character_set, quirks_mode) = if cross_origin {
+        (None, "UTF-8".to_owned(), false)
     } else {
         let source = if !failed && !html.is_empty() {
             html.as_str()
@@ -573,11 +719,13 @@ pub(super) fn cdp_install_iframe_content(
         } else {
             EMPTY_DOC_STANDARDS
         };
-        Some(parse_html_into_detached_doc(
+        let (doc_node, charset, quirks) = parse_html_into_detached_doc_meta(
             &mut state.page,
             source,
             &base_url,
-        ))
+            content_type.as_deref(),
+        );
+        (Some(doc_node), charset, quirks)
     };
     let url = if raw_url.is_empty() {
         "about:blank".to_owned()
@@ -591,8 +739,41 @@ pub(super) fn cdp_install_iframe_content(
         html,
         cross_origin,
         content_doc_root,
+        character_set,
+        quirks_mode,
     });
     ok_bool(true)
+}
+
+fn iframe_content_type(
+    params: &Json,
+    raw_url: &str,
+    base_url: &str,
+    state: &crate::state::WaveWindState,
+) -> Option<String> {
+    if let Some(value) = opt_str(params, "contentType").filter(|s| !s.is_empty()) {
+        return Some(value.to_owned());
+    }
+    if let Some(value) = opt_str(params, "mimeType")
+        && extract_charset_label(value).is_some()
+    {
+        return Some(value.to_owned());
+    }
+    if raw_url.is_empty() || raw_url == "about:blank" || raw_url == "about:srcdoc" {
+        return None;
+    }
+    let mut urls = vec![raw_url];
+    if base_url != raw_url {
+        urls.push(base_url);
+    }
+    for url in urls {
+        if let Some(response) = state.preloaded_resources.get(url)
+            && !response.content_type.is_empty()
+        {
+            return Some(response.content_type.clone());
+        }
+    }
+    None
 }
 
 fn frame_values(

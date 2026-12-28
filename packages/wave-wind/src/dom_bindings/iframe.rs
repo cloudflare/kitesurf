@@ -98,33 +98,54 @@ pub(super) fn iframe_content_document(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let owner_raw = node.raw();
-    let doc_node = match crate::cdp::frames::lookup_owner_dom(owner_raw) {
-        Some(record) if record.cross_origin => return Ok(Value::NULL),
-        Some(record) => match record.content_doc_root {
-            Some(doc) => doc,
-            None => return Ok(Value::NULL),
-        },
-        None => iframe_owner_doc_node(vm, node, owner_raw),
+    let (doc_node, character_set, quirks_mode) =
+        match crate::cdp::frames::lookup_owner_dom(owner_raw) {
+            Some(record) if record.cross_origin => return Ok(Value::NULL),
+            Some(record) => match record.content_doc_root {
+                Some(doc) => (doc, record.character_set, record.quirks_mode),
+                None => return Ok(Value::NULL),
+            },
+            None => iframe_owner_doc_node(vm, node, owner_raw),
+        };
+    let charset_val = str_value(vm, &character_set);
+    let mode = if quirks_mode {
+        "BackCompat"
+    } else {
+        "CSS1Compat"
     };
+    let mode_val = str_value(vm, mode);
     if let Some(cached) = get_internal(vm, host, this, "__ks_iframe_document")
         && WaveWindState::unwrap_node(vm, cached) == Some(doc_node)
     {
+        set_internal(vm, host, cached, "__ks_character_set", charset_val);
+        set_internal(vm, host, cached, "__ks_compat_mode", mode_val);
         return Ok(cached);
     }
     let doc_val = wrap_node(vm, doc_node);
     set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
     let ct = str_value(vm, "text/html");
     set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    set_internal(vm, host, doc_val, "__ks_character_set", charset_val);
+    set_internal(vm, host, doc_val, "__ks_compat_mode", mode_val);
     set_internal(vm, host, this, "__ks_iframe_document", doc_val);
     Ok(doc_val)
 }
 
-fn iframe_owner_doc_node(vm: &mut Vm, node: wave_dom::NodeId, owner_raw: u32) -> wave_dom::NodeId {
+fn iframe_owner_doc_node(
+    vm: &mut Vm,
+    node: wave_dom::NodeId,
+    owner_raw: u32,
+) -> (wave_dom::NodeId, String, bool) {
     let base_url = with_state(|s| s.url.to_string());
     let frame_id = format!("iframe:{owner_raw}");
     if let Some(html) = attr_string(vm, node, "srcdoc") {
-        let doc_node = with_state_mut(|s| {
-            crate::cdp::frames::parse_html_into_detached_doc(&mut s.page, &html, &base_url)
+        let (doc_node, charset, quirks) = with_state_mut(|s| {
+            crate::cdp::frames::parse_html_into_detached_doc_meta(
+                &mut s.page,
+                &html,
+                &base_url,
+                None,
+            )
         });
         crate::cdp::frames::register_frame(crate::cdp::frames::FrameRecord {
             frame_id,
@@ -133,17 +154,21 @@ fn iframe_owner_doc_node(vm: &mut Vm, node: wave_dom::NodeId, owner_raw: u32) ->
             html,
             cross_origin: false,
             content_doc_root: Some(doc_node),
+            character_set: charset.clone(),
+            quirks_mode: quirks,
         });
-        return doc_node;
+        return (doc_node, charset, quirks);
     }
     let resolved = attr_string(vm, node, "src")
         .and_then(|raw| with_state(|s| s.resolve_url(&raw).map(|url| url.to_string())))
         .unwrap_or_else(|| "about:blank".to_owned());
-    let doc_node = with_state_mut(|s| {
-        crate::cdp::frames::parse_html_into_detached_doc(
+    let content_type = crate::cdp::frames::preloaded_content_type(&resolved);
+    let (doc_node, charset, quirks) = with_state_mut(|s| {
+        crate::cdp::frames::parse_html_into_detached_doc_meta(
             &mut s.page,
             "<html><head></head><body></body></html>",
             &base_url,
+            content_type.as_deref(),
         )
     });
     crate::cdp::frames::register_frame(crate::cdp::frames::FrameRecord {
@@ -153,8 +178,10 @@ fn iframe_owner_doc_node(vm: &mut Vm, node: wave_dom::NodeId, owner_raw: u32) ->
         html: String::new(),
         cross_origin: false,
         content_doc_root: Some(doc_node),
+        character_set: charset.clone(),
+        quirks_mode: quirks,
     });
-    doc_node
+    (doc_node, charset, quirks)
 }
 
 pub(super) fn validate_iframe_url(

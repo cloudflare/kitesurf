@@ -32,7 +32,8 @@ use super::helpers::{
     this_node, throw_dom_exception, try_str_of, wrap_node, wrap_opt,
 };
 use super::mutation::{
-    dom_insert_before, dom_remove_child, parse_html_fragment_nodes, unwrap_body_document_nodes,
+    dom_insert_before, dom_remove_child, parse_html_fragment_nodes, remove_all_children,
+    unwrap_body_document_nodes,
 };
 use super::named_props::sync_named_properties;
 
@@ -298,8 +299,8 @@ pub(super) fn doc_query_selector(
 ) -> Result<Value, JsError> {
     let selector = arg_str(vm, host, args, 0);
     let root = doc_root_for_this(vm, this);
-    let found =
-        with_state_mut(|s| s.page.query_selector(root, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.query_selector(root, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(wrap_opt(vm, found))
 }
 pub(super) fn doc_query_selector_all(
@@ -310,8 +311,8 @@ pub(super) fn doc_query_selector_all(
 ) -> Result<Value, JsError> {
     let selector = arg_str(vm, host, args, 0);
     let root = doc_root_for_this(vm, this);
-    let found =
-        with_state_mut(|s| s.page.query_selector_all(root, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.query_selector_all(root, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(node_list_value(vm, host, found, false))
 }
 pub(super) fn doc_get_elements_by_tag_name(
@@ -737,6 +738,24 @@ pub(super) fn doc_is_main(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value
     }
 }
 
+fn has_complete_doctype_tag(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let Some(start) = lower.find("<!doctype") else {
+        return false;
+    };
+    let mut quote = 0u8;
+    for &byte in &lower.as_bytes()[start + 9..] {
+        if quote == 0 && (byte == b'"' || byte == b'\'') {
+            quote = byte;
+        } else if quote != 0 && byte == quote {
+            quote = 0;
+        } else if quote == 0 && byte == b'>' {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn doc_open(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -744,7 +763,17 @@ pub(super) fn doc_open(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     if !doc_is_main(vm, host, this) {
-        return Ok(Value::UNDEFINED);
+        let root = doc_root_for_this(vm, this);
+        let _ = remove_all_children(vm, host, root);
+        let css1 = str_value(vm, "CSS1Compat");
+        set_internal(vm, host, this, "__ks_compat_mode", css1);
+        crate::cdp::frames::set_doc_quirks(root, false);
+        bump_dom_epoch();
+        let empty_buf = str_value(vm, "");
+        set_internal(vm, host, this, "__ks_open_write", Value::TRUE);
+        set_internal(vm, host, this, "__ks_open_write_buf", empty_buf);
+        set_internal(vm, host, this, "__ks_open_write_flushed", Value::FALSE);
+        return Ok(this);
     }
     let url = with_state(|s| s.url.to_string());
     with_state_mut(|s| {
@@ -774,7 +803,7 @@ pub(super) fn doc_open(
     set_internal(vm, host, doc_val, "__ks_open_write", Value::TRUE);
     set_internal(vm, host, doc_val, "__ks_open_write_buf", empty_buf);
     set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::FALSE);
-    Ok(Value::UNDEFINED)
+    Ok(doc_val)
 }
 
 pub(super) fn doc_write_impl(
@@ -794,12 +823,13 @@ pub(super) fn doc_write_impl(
     if html.is_empty() {
         return Ok(Value::UNDEFINED);
     }
-    let doc_val = current_doc_value(vm);
+    let is_main = doc_is_main(vm, host, this);
+    let doc_val = if is_main { current_doc_value(vm) } else { this };
     let open_write =
         get_internal(vm, host, doc_val, "__ks_open_write").is_some_and(|v| bool_of(vm, v));
     let lower = html.to_ascii_lowercase();
     let full_doc = lower.contains("<html") || lower.contains("<!doctype");
-    if doc_is_main(vm, host, this) && (open_write || full_doc) {
+    if is_main && (open_write || full_doc) {
         let prev = if open_write {
             get_internal(vm, host, doc_val, "__ks_open_write_buf")
                 .filter(|v| v.is_string())
@@ -844,6 +874,55 @@ pub(super) fn doc_write_impl(
             "__ks_open_write_flushed",
             Value::TRUE,
         );
+        return Ok(Value::UNDEFINED);
+    }
+    if !is_main {
+        let mut current_quirks = get_internal(vm, host, doc_val, "__ks_compat_mode")
+            .filter(|v| v.is_string())
+            .map(|v| with_js_str(vm, v, |s| s == "BackCompat"))
+            .unwrap_or(false);
+        if !open_write {
+            let root = doc_root_for_this(vm, this);
+            let _ = remove_all_children(vm, host, root);
+            let css1 = str_value(vm, "CSS1Compat");
+            set_internal(vm, host, doc_val, "__ks_compat_mode", css1);
+            crate::cdp::frames::set_doc_quirks(root, false);
+            bump_dom_epoch();
+            current_quirks = false;
+        }
+        let prev = if open_write {
+            get_internal(vm, host, doc_val, "__ks_open_write_buf")
+                .filter(|v| v.is_string())
+                .map(|v| with_js_str(vm, v, |s| s.to_owned()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut buf = prev;
+        buf.push_str(&html);
+        let root = doc_root_for_this(vm, this);
+        let base_url = with_state(|s| s.url.to_string());
+        let quirks = with_state_mut(|s| {
+            crate::cdp::frames::reparse_detached_doc(&mut s.page, root, &buf, &base_url)
+        });
+        let next_quirks = if has_complete_doctype_tag(&buf) {
+            quirks
+        } else {
+            current_quirks
+        };
+        let mode = if next_quirks {
+            "BackCompat"
+        } else {
+            "CSS1Compat"
+        };
+        let mode_val = str_value(vm, mode);
+        set_internal(vm, host, doc_val, "__ks_compat_mode", mode_val);
+        crate::cdp::frames::set_doc_quirks(root, next_quirks);
+        bump_dom_epoch();
+        let buf_val = str_value(vm, &buf);
+        set_internal(vm, host, doc_val, "__ks_open_write", Value::TRUE);
+        set_internal(vm, host, doc_val, "__ks_open_write_buf", buf_val);
+        set_internal(vm, host, doc_val, "__ks_open_write_flushed", Value::TRUE);
         return Ok(Value::UNDEFINED);
     }
     let root = doc_root_for_this(vm, this);
@@ -999,6 +1078,28 @@ pub(super) fn doc_close(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     if !doc_is_main(vm, host, this) {
+        let open_write =
+            get_internal(vm, host, this, "__ks_open_write").is_some_and(|v| bool_of(vm, v));
+        if open_write {
+            let buf = get_internal(vm, host, this, "__ks_open_write_buf")
+                .filter(|v| v.is_string())
+                .map(|v| with_js_str(vm, v, |s| s.to_owned()))
+                .unwrap_or_default();
+            let root = doc_root_for_this(vm, this);
+            let base_url = with_state(|s| s.url.to_string());
+            let quirks = with_state_mut(|s| {
+                crate::cdp::frames::reparse_detached_doc(&mut s.page, root, &buf, &base_url)
+            });
+            let mode = if quirks { "BackCompat" } else { "CSS1Compat" };
+            let mode_val = str_value(vm, mode);
+            set_internal(vm, host, this, "__ks_compat_mode", mode_val);
+            crate::cdp::frames::set_doc_quirks(root, quirks);
+            bump_dom_epoch();
+            let empty_buf = str_value(vm, "");
+            set_internal(vm, host, this, "__ks_open_write", Value::FALSE);
+            set_internal(vm, host, this, "__ks_open_write_buf", empty_buf);
+            set_internal(vm, host, this, "__ks_open_write_flushed", Value::FALSE);
+        }
         return Ok(Value::UNDEFINED);
     }
     let doc_val = current_doc_value(vm);

@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use markup5ever::LocalName;
 use style::properties::PropertyId;
+use style::stylesheets::CssRuleType;
 use wave_dom::NodeId;
 use wave_dom::element::NamespaceId;
 use wind::HostHandle;
@@ -29,8 +30,8 @@ use super::helpers::{
     temp_host,
 };
 use super::inline_style::{
-    camel_to_kebab, decl_id_name, inline_get_value, inline_set_property, js_prop_to_css,
-    kebab_to_camel, style_attr_text,
+    camel_to_kebab, decl_id_name, inline_get_value, inline_set_property,
+    is_disallowed_prefixed_prop, js_prop_to_css, kebab_to_camel, style_attr_text,
 };
 use super::rules::{sync_adopted_style_sheets, sync_rule_from_style_node};
 use super::token_list::{token_list_set, token_list_tokens, validate_token};
@@ -338,6 +339,9 @@ pub fn host_get_prop(
             let Some(prop) = js_prop_to_css(&key_text) else {
                 return Ok(Value::UNDEFINED);
             };
+            if is_disallowed_prefixed_prop(&prop) {
+                return Ok(Value::UNDEFINED);
+            }
             let value = {
                 let mut s = state.borrow_mut();
                 if computed {
@@ -417,6 +421,9 @@ pub fn host_set_prop(
             let Some(prop) = js_prop_to_css(&key_text) else {
                 return Ok(true);
             };
+            if is_disallowed_prefixed_prop(&prop) {
+                return Ok(true);
+            }
             let value_text = with_js_str(vm, val, |s| s.to_owned());
             let old = {
                 let s = state.borrow();
@@ -660,25 +667,16 @@ fn proto_has_value_key(
     wind::vm::has_property(vm, &mut host, Value::from_object(proto), atom)
 }
 
-fn is_prefixed_css_name(key: &str, prop: &str) -> bool {
-    key.starts_with("Webkit")
-        || key.starts_with("Moz")
-        || key.starts_with("ms")
-        || (key.starts_with('O') && key.chars().nth(1).is_some_and(|c| c.is_ascii_uppercase()))
-        || prop.starts_with("-webkit-")
-        || prop.starts_with("-moz-")
-        || prop.starts_with("-ms-")
-        || prop.starts_with("-o-")
-}
-
 fn is_known_css_prop(key: &str, prop: &str) -> bool {
     if key.starts_with("--") {
         return true;
     }
-    if is_prefixed_css_name(key, prop) {
+    if is_disallowed_prefixed_prop(prop) {
         return false;
     }
-    PropertyId::parse_enabled_for_all_content(prop).is_ok()
+    PropertyId::parse_enabled_for_all_content(prop)
+        .ok()
+        .is_some_and(|id| id.allowed_in_rule(CssRuleType::Style.into()))
 }
 
 fn css_style_value(
@@ -707,13 +705,7 @@ fn css_style_has_own(
     let Some(prop) = js_prop_to_css(key_text) else {
         return false;
     };
-    if is_known_css_prop(key_text, &prop) {
-        return true;
-    }
-    if PropertyId::parse_enabled_for_all_content(&prop).is_err() {
-        return false;
-    }
-    !css_style_value(state, node, computed, &prop).is_empty()
+    is_known_css_prop(key_text, &prop)
 }
 
 pub fn host_has_prop(
@@ -878,21 +870,16 @@ pub fn host_get_own_prop_desc(
             let Some(prop) = js_prop_to_css(&key_text) else {
                 return Ok(None);
             };
-            if !is_known_css_prop(&key_text, &prop)
-                && PropertyId::parse_enabled_for_all_content(&prop).is_err()
-            {
+            if !is_known_css_prop(&key_text, &prop) {
                 return Ok(None);
             }
             let value = css_style_value(state, node, computed, &prop);
-            if is_known_css_prop(&key_text, &prop) || !value.is_empty() {
-                return Ok(Some(PropDesc::data(
-                    intern_js_str(vm, &value),
-                    true,
-                    true,
-                    true,
-                )));
-            }
-            Ok(None)
+            Ok(Some(PropDesc::data(
+                intern_js_str(vm, &value),
+                true,
+                true,
+                true,
+            )))
         }
         HostObjData::Dataset { node } => {
             let attr_name = format!("data-{}", camel_to_kebab(&key_text));

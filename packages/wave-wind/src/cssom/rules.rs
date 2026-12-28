@@ -22,18 +22,119 @@ use super::helpers::{
     host_handle_of, install_hidden, is_truthy, registry_get, registry_set,
 };
 use super::host_traps::get_or_create_style_decl;
-use super::inline_style::{inline_get_css_text, inline_set_css_text};
+use super::inline_style::{declarations_parse_empty, inline_get_css_text, inline_set_css_text};
 use super::rule_methods::update_sheet_rule_text;
 use super::rule_text::{
-    classify_rule, keyframes_name, normalize_css_text, parse_namespace_rule, proto_name_for_type,
-    rule_body, split_top_level_rules,
+    at_keyword, at_rule_prelude, classify_rule, keyframes_name, normalize_css_text,
+    parse_namespace_rule, proto_name_for_type, rule_body, rule_prelude, split_top_level_rules,
 };
+
+const PAGE_RULE_TYPE: i32 = 6;
+const MARGIN_RULE_TYPE: i32 = 9;
+const MARGIN_RULE_NAMES: [&str; 16] = [
+    "top-left-corner",
+    "top-left",
+    "top-center",
+    "top-right",
+    "top-right-corner",
+    "bottom-left-corner",
+    "bottom-left",
+    "bottom-center",
+    "bottom-right",
+    "bottom-right-corner",
+    "left-top",
+    "left-middle",
+    "left-bottom",
+    "right-top",
+    "right-middle",
+    "right-bottom",
+];
+
+pub(super) fn is_margin_rule_name(name: &str) -> bool {
+    MARGIN_RULE_NAMES.contains(&name)
+}
 
 #[derive(Clone, Copy)]
 struct RuleContext {
     parent_sheet: Value,
     parent_rule: Value,
     sheet_h: Option<u32>,
+}
+
+fn parent_rule_type(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, parent: Value) -> i32 {
+    let Some(obj) = parent.as_object() else {
+        return 0;
+    };
+    get_hidden_value(vm, host, obj, "__ks_type")
+        .as_i32()
+        .unwrap_or(0)
+}
+
+fn classify_with_context(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    text: &str,
+    in_keyframes: bool,
+    parent: Value,
+) -> (i32, &'static str) {
+    let rule_type = classify_rule(text, in_keyframes);
+    let Some(keyword) = at_keyword(text) else {
+        return (rule_type, proto_name_for_type(rule_type));
+    };
+    if rule_type == 0 && keyword.as_str() == "page" {
+        return (PAGE_RULE_TYPE, "CSSPageRule");
+    }
+    if rule_type == 0 && keyword.as_str() == "layer" {
+        let proto = if text.contains('{') {
+            "CSSLayerBlockRule"
+        } else {
+            "CSSLayerStatementRule"
+        };
+        return (0, proto);
+    }
+    if rule_type == 0
+        && is_margin_rule_name(&keyword)
+        && parent_rule_type(vm, host, parent) == PAGE_RULE_TYPE
+    {
+        return (MARGIN_RULE_TYPE, "CSSMarginRule");
+    }
+    (rule_type, proto_name_for_type(rule_type))
+}
+
+fn page_has_only_bad_children(text: &str) -> bool {
+    let segments = split_top_level_rules(rule_body(text));
+    if segments.is_empty() {
+        return false;
+    }
+    for segment in &segments {
+        let Some(keyword) = at_keyword(segment) else {
+            return false;
+        };
+        if is_margin_rule_name(&keyword) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_rule_text(text: &str, rule_type: i32) -> String {
+    if rule_type == 1 {
+        let body = rule_body(text);
+        if !body.trim().is_empty()
+            && !body.contains('{')
+            && with_state(|s| declarations_parse_empty(&s.page.doc, body))
+        {
+            return format!("{} {{}}", rule_prelude(text));
+        }
+    }
+    if rule_type == PAGE_RULE_TYPE && page_has_only_bad_children(text) {
+        let selector = at_rule_prelude(text);
+        if selector.is_empty() {
+            return "@page { }".to_owned();
+        }
+        return format!("@page {selector} {{ }}");
+    }
+    text.to_owned()
 }
 
 fn create_rule_object(
@@ -44,10 +145,11 @@ fn create_rule_object(
     sheet_index: Option<u32>,
     in_keyframes: bool,
 ) -> Value {
-    let text = normalize_css_text(raw_text);
-    let rule_type = classify_rule(&text, in_keyframes);
-    let proto =
-        global_ctor_proto(vm, host, proto_name_for_type(rule_type)).or(vm.intrinsics.object_proto);
+    let normalized = normalize_css_text(raw_text);
+    let (rule_type, proto_name) =
+        classify_with_context(vm, host, &normalized, in_keyframes, ctx.parent_rule);
+    let text = sanitize_rule_text(&normalized, rule_type);
+    let proto = global_ctor_proto(vm, host, proto_name).or(vm.intrinsics.object_proto);
     let obj = alloc_ordinary(vm, proto);
     let text_val = intern_js_str(vm, &text);
     install_hidden(vm, host, obj, "__ks_text", text_val);
@@ -665,7 +767,13 @@ pub(super) fn sync_rule_children(
     in_keyframes: bool,
 ) -> Result<Vec<Value>, JsError> {
     let text = hidden_text(vm, host, rule_obj, "__ks_text");
-    let texts = split_top_level_rules(rule_body(&text));
+    let parent_type = get_hidden_value(vm, host, rule_obj, "__ks_type")
+        .as_i32()
+        .unwrap_or(0);
+    let mut texts = split_top_level_rules(rule_body(&text));
+    if parent_type == PAGE_RULE_TYPE {
+        texts.retain(|segment| at_keyword(segment).is_some_and(|kw| is_margin_rule_name(&kw)));
+    }
     let existing = get_hidden_value(vm, host, rule_obj, "__ks_rules_list");
     let list_value = if existing.is_object() {
         existing
@@ -702,7 +810,19 @@ pub(super) fn style_decl_for_rule(
         return Ok(existing);
     }
     let text = hidden_text(vm, host, rule_obj, "__ks_text");
-    let body = rule_body(&text).to_owned();
+    let rule_type = get_hidden_value(vm, host, rule_obj, "__ks_type")
+        .as_i32()
+        .unwrap_or(0);
+    let raw_body = rule_body(&text);
+    let body = if rule_type == PAGE_RULE_TYPE {
+        let declarations: Vec<String> = split_top_level_rules(raw_body)
+            .into_iter()
+            .filter(|segment| at_keyword(segment).is_none())
+            .collect();
+        declarations.join(" ")
+    } else {
+        raw_body.to_owned()
+    };
     let node = with_state_mut(|s| s.page.create_element(LocalName::from("div")));
     with_state_mut(|s| {
         let _ = inline_set_css_text(&mut s.page, node, &body);
@@ -716,6 +836,50 @@ pub(super) fn style_decl_for_rule(
         Value::from_object(rule_obj),
     );
     Ok(style)
+}
+
+fn parent_rule_object(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    rule_obj: ObjectId,
+) -> Option<ObjectId> {
+    get_hidden_value(vm, host, rule_obj, "__ks_parent_rule").as_object()
+}
+
+fn propagate_nested_rule_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    rule_obj: ObjectId,
+    old_text: &str,
+    new_text: &str,
+) {
+    let mut old_child = old_text.to_owned();
+    let mut new_child = new_text.to_owned();
+    let mut current = rule_obj;
+    while let Some(parent) = parent_rule_object(vm, host, current) {
+        let parent_text = hidden_text(vm, host, parent, "__ks_text");
+        let mut found = false;
+        let replaced: Vec<String> = split_top_level_rules(rule_body(&parent_text))
+            .into_iter()
+            .map(|segment| {
+                if segment == old_child {
+                    found = true;
+                    new_child.clone()
+                } else {
+                    segment
+                }
+            })
+            .collect();
+        if !found {
+            break;
+        }
+        let prelude = rule_prelude(&parent_text);
+        let next_text = normalize_css_text(&format!("{prelude} {{ {} }}", replaced.join(" ")));
+        let _ = update_sheet_rule_text(vm, host, parent, &next_text);
+        old_child = parent_text;
+        new_child = next_text;
+        current = parent;
+    }
 }
 
 pub(super) fn sync_rule_from_style_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
@@ -732,5 +896,6 @@ pub(super) fn sync_rule_from_style_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm
     let new_text = normalize_css_text(&format!("{prelude} {{ {body} }}"));
     if new_text != old_text {
         let _ = update_sheet_rule_text(vm, host, rule_obj, &new_text);
+        propagate_nested_rule_text(vm, host, rule_obj, &old_text, &new_text);
     }
 }

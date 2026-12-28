@@ -1902,7 +1902,9 @@ mod tests {
                     if (!('display' in s)) return 'display missing';
                     if (!('color' in s)) return 'color missing';
                     if (!('cssText' in s)) return 'cssText missing';
-                    if ('WebkitAnimation' in s) return 'prefixed should be absent';
+                    if (!('WebkitAnimation' in s)) return 'WebkitAnimation missing';
+                    if (!('webkitAnimation' in s)) return 'webkitAnimation missing';
+                    if ('MozAnimation' in s) return 'moz prefixed should be absent';
                     return 'ok';
                 })()"#,
             )

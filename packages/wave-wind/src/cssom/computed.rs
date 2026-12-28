@@ -22,7 +22,7 @@ use crate::traits::{WaveElement, WaveNode, WavePage};
 
 use super::helpers::{COMPUTED_CORE_PROPS, arg_str};
 use super::host_traps::create_computed_style_decl;
-use super::inline_style::inline_get_value;
+use super::inline_style::{inline_get_value, is_disallowed_prefixed_prop, is_style_allowed};
 
 const PSEUDO_BEFORE: u8 = 1;
 const PSEUDO_AFTER: u8 = 2;
@@ -99,10 +99,77 @@ fn pseudo_style_value(page: &mut WavePage, node: NodeId, pseudo: u8, prop: &str)
     }
 }
 
+fn font_width_keyword(raw: &str) -> Option<&'static str> {
+    let value: f64 = raw.strip_suffix('%')?.parse().ok()?;
+    let keyword = if (value - 50.0).abs() < 0.01 {
+        "ultra-condensed"
+    } else if (value - 62.5).abs() < 0.01 {
+        "extra-condensed"
+    } else if (value - 75.0).abs() < 0.01 {
+        "condensed"
+    } else if (value - 87.5).abs() < 0.01 {
+        "semi-condensed"
+    } else if (value - 112.5).abs() < 0.01 {
+        "semi-expanded"
+    } else if (value - 125.0).abs() < 0.01 {
+        "expanded"
+    } else if (value - 150.0).abs() < 0.01 {
+        "extra-expanded"
+    } else if (value - 200.0).abs() < 0.01 {
+        "ultra-expanded"
+    } else {
+        return None;
+    };
+    Some(keyword)
+}
+
+fn computed_font_shorthand(cv: &style::properties::ComputedValues) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let style = computed_value_for_cv(cv, "font-style");
+    if !style.is_empty() && style != "normal" {
+        parts.push(style);
+    }
+    let variant = computed_value_for_cv(cv, "font-variant-caps");
+    if !variant.is_empty() && variant != "normal" {
+        parts.push(variant);
+    }
+    let weight = computed_value_for_cv(cv, "font-weight");
+    if !weight.is_empty() && weight != "normal" && weight != "400" {
+        parts.push(weight);
+    }
+    let stretch = computed_value_for_cv(cv, "font-width");
+    if !stretch.is_empty() && stretch != "normal" && stretch != "100%" {
+        let width = match font_width_keyword(&stretch) {
+            Some(keyword) => keyword.to_owned(),
+            None => stretch,
+        };
+        parts.push(width);
+    }
+    let size = computed_value_for_cv(cv, "font-size");
+    let family = computed_value_for_cv(cv, "font-family");
+    if size.is_empty() || family.is_empty() {
+        return String::new();
+    }
+    let line_height = computed_value_for_cv(cv, "line-height");
+    if line_height.is_empty() || line_height == "normal" {
+        parts.push(size);
+    } else {
+        parts.push(format!("{size} / {line_height}"));
+    }
+    parts.push(family);
+    parts.join(" ")
+}
+
 fn computed_value_for_cv(cv: &style::properties::ComputedValues, prop: &str) -> String {
+    if prop == "font" {
+        return computed_font_shorthand(cv);
+    }
     let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
         return String::new();
     };
+    if !is_style_allowed(&id) {
+        return String::new();
+    }
     match id.longhand_id() {
         Some(longhand) => cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand)),
         None => match &id {
@@ -325,7 +392,7 @@ pub(super) fn js_css_escape(
 fn supports_declaration(prop: &str, value: &str) -> bool {
     let prop = prop.trim();
     let value = value.trim();
-    if prop.is_empty() || value.is_empty() {
+    if prop.is_empty() || value.is_empty() || is_disallowed_prefixed_prop(prop) {
         return false;
     }
     let Ok(url) = Url::parse("about:blank") else {

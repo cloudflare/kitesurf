@@ -22,9 +22,9 @@ use super::form_elements::{ENTER_KEY_HINT_KEYWORDS, INPUT_MODE_KEYWORDS, enum_at
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string,
     element_tag, ext_dataset, ext_notify_character_data, ext_notify_child_list, ext_rel_list,
-    ext_style_decl, next_sibling_of, parent_of, prev_sibling_of, remove_attr_raw, set_attr_raw,
-    set_bool_attr, set_prop, str_of, str_value, this_node, throw_dom_exception, wrap_node,
-    wrap_opt,
+    ext_style_decl, get_internal, next_sibling_of, parent_of, prev_sibling_of, remove_attr_raw,
+    set_attr_raw, set_bool_attr, set_internal, set_prop, str_of, str_value, this_node,
+    throw_dom_exception, wrap_node, wrap_opt,
 };
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
 use super::mutation::{dom_insert_before, dom_remove_child};
@@ -101,8 +101,30 @@ bool_attr_getter!(html_autofocus_get, "autofocus");
 bool_attr_setter!(html_autofocus_set, "autofocus");
 bool_attr_getter!(html_inert_get, "inert");
 bool_attr_setter!(html_inert_set, "inert");
-attr_string_getter!(html_nonce_get, "nonce");
-attr_string_setter!(html_nonce_set, "nonce");
+pub(super) fn html_nonce_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    if let Some(slot) = get_internal(vm, host, this, "__ks_nonce") {
+        return Ok(slot);
+    }
+    Ok(attr_reflect_get(vm, node, "nonce"))
+}
+pub(super) fn html_nonce_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let _node = this_node(vm, this)?;
+    let text = str_of(vm, host, arg(args, 0));
+    let val = str_value(vm, &text);
+    set_internal(vm, host, this, "__ks_nonce", val);
+    Ok(Value::UNDEFINED)
+}
 attr_string_getter!(html_access_key_get, "accesskey");
 attr_string_setter!(html_access_key_set, "accesskey");
 

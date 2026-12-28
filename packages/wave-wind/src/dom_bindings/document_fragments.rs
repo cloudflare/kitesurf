@@ -195,8 +195,8 @@ pub(super) fn fragment_query_selector(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let selector = arg_str(vm, host, args, 0);
-    let found =
-        with_state_mut(|s| s.page.query_selector(node, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.query_selector(node, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(wrap_opt(vm, found))
 }
 pub(super) fn fragment_query_selector_all(
@@ -207,8 +207,8 @@ pub(super) fn fragment_query_selector_all(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let selector = arg_str(vm, host, args, 0);
-    let found =
-        with_state_mut(|s| s.page.query_selector_all(node, &selector)).map_err(selector_error)?;
+    let found = with_state_mut(|s| s.page.query_selector_all(node, &selector))
+        .map_err(|msg| selector_error(vm, host, msg))?;
     Ok(node_list_value(vm, host, found, false))
 }
 pub(super) fn fragment_get_element_by_id(

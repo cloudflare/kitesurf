@@ -28,6 +28,7 @@ use super::storage::install_storage;
 use super::match_media::install_match_media;
 use super::range_overrides::install_range;
 use super::selection::install_selection;
+use super::model_context::install_model_context;
 use super::tree_walker::install_tree_walker;
 use super::dom_parser::{install_dom_parser, install_xml_serializer};
 use super::dom_exception::{install_abort, install_dom_exception, install_iframe_abort};
@@ -217,6 +218,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_network(vm, host);
     install_worker(vm, host);
     install_window(vm, host);
+    install_model_context(vm, host);
     let global = global_object_value(vm);
     install_audio(vm, host, global);
     install_indexed_db(vm, host, global);

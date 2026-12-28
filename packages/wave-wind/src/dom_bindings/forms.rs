@@ -19,8 +19,9 @@ use crate::wind_interface;
 use super::collections::{make_collection_object, refresh_collection};
 use super::event_target::dispatch_simple_event;
 use super::form_elements::{
-    FORM_ENCTYPE_KEYWORDS, FORM_METHOD_KEYWORDS, enum_attr_pair, limited_positive_u32_attr_pair,
-    unsigned_long_attr_pair, url_attr_pair,
+    FORM_ENCTYPE_KEYWORDS, FORM_METHOD_KEYWORDS, enum_attr_pair,
+    limited_positive_fallback_u32_attr_get, limited_positive_fallback_u32_attr_set,
+    limited_positive_u32_attr_pair, unsigned_long_attr_pair, url_attr_pair,
 };
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, arg_webidl_u32, attr_bool, attr_exists,
@@ -30,7 +31,7 @@ use super::helpers::{
     remove_attr_raw, resolve_url_attr, set_attr_raw, set_bool_attr, set_internal, str_of,
     str_value, this_node, throw_dom_exception, wrap_node, wrap_opt,
 };
-use super::html_element::input_type_kind;
+use super::html_element::{input_type_kind, parse_html_integer};
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
 use super::mutation::{dom_insert_before, dom_remove_child};
 use super::named_props::sync_named_after_attr;
@@ -530,6 +531,52 @@ fn parse_html_float(raw: &str) -> Option<f64> {
         return None;
     }
     let n: f64 = raw.parse().ok()?;
+    n.is_finite().then_some(n)
+}
+
+fn parse_html_float_prefix(raw: &str) -> Option<f64> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[i] == b'-' {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        let frac_start = i + 1;
+        let mut j = frac_start;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if int_digits == 0 && j == frac_start {
+            return None;
+        }
+        frac_digits = j - frac_start;
+        i = j;
+    }
+    if int_digits + frac_digits == 0 {
+        return None;
+    }
+    let exp_pos = i;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        i = if j > exp_start { j } else { exp_pos };
+    }
+    let n: f64 = raw[..i].parse().ok()?;
     n.is_finite().then_some(n)
 }
 
@@ -2418,10 +2465,7 @@ pub(super) fn textarea_rows_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let rows = attr_string(vm, node, "rows")
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(2);
-    Ok(Value::from_i32(rows))
+    Ok(limited_positive_fallback_u32_attr_get(vm, node, "rows", 2))
 }
 pub(super) fn textarea_rows_set(
     vm: &mut Vm,
@@ -2430,8 +2474,7 @@ pub(super) fn textarea_rows_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let n = arg_u32(vm, host, args, 0);
-    set_attr_raw(vm, node, "rows", &n.to_string());
+    limited_positive_fallback_u32_attr_set(vm, host, node, "rows", 2, args);
     Ok(Value::UNDEFINED)
 }
 pub(super) fn textarea_cols_get(
@@ -2441,10 +2484,7 @@ pub(super) fn textarea_cols_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let cols = attr_string(vm, node, "cols")
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(20);
-    Ok(Value::from_i32(cols))
+    Ok(limited_positive_fallback_u32_attr_get(vm, node, "cols", 20))
 }
 pub(super) fn textarea_cols_set(
     vm: &mut Vm,
@@ -2453,8 +2493,7 @@ pub(super) fn textarea_cols_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let n = arg_u32(vm, host, args, 0);
-    set_attr_raw(vm, node, "cols", &n.to_string());
+    limited_positive_fallback_u32_attr_set(vm, host, node, "cols", 20, args);
     Ok(Value::UNDEFINED)
 }
 
@@ -2748,8 +2787,10 @@ pub(super) fn input_step_down(
 }
 
 fn length_attr_get(vm: &mut Vm, node: NodeId, attr: &str) -> Value {
-    let value = parse_non_negative_length(attr_string(vm, node, attr))
-        .map(|n| n.min(i32::MAX as usize) as i32)
+    let value = attr_string(vm, node, attr)
+        .and_then(|raw| parse_html_integer(&raw))
+        .filter(|n| *n >= 0 && *n <= i64::from(i32::MAX))
+        .map(|n| n as i32)
         .unwrap_or(-1);
     Value::from_i32(value)
 }
@@ -2969,9 +3010,9 @@ fn parse_html_float_public(raw: &str) -> Option<f64> {
         if rest.starts_with('+') || rest.starts_with('-') {
             return None;
         }
-        return parse_html_float(rest);
+        return parse_html_float_prefix(rest);
     }
-    parse_html_float(text)
+    parse_html_float_prefix(text)
 }
 
 fn f64_idl_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> Result<f64, JsError> {
@@ -3803,6 +3844,8 @@ pub(super) fn option_text_set_ext(
 fn select_option_value(vm: &mut Vm, option: NodeId) -> String {
     super::select::option_value_string(vm, option)
 }
+
+unsigned_long_attr_pair!(select_size_get, select_size_set, "size", 0);
 
 pub(super) fn select_value_get_ext(
     vm: &mut Vm,

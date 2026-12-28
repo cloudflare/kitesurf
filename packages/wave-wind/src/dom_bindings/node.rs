@@ -3551,6 +3551,13 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             vm,
             host,
             element,
+            "setAttributeNS",
+            super::element_attrs::element_set_attribute_ns,
+        );
+        install_method(
+            vm,
+            host,
+            element,
             "webkitMatchesSelector",
             super::element_ops::element_matches,
         );
