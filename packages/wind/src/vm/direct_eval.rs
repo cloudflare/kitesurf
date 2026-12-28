@@ -827,29 +827,33 @@ pub(super) fn direct_eval(
     args: ExtArgs,
     instr_pc: u32,
 ) -> Step {
+    let window = usize::from(args.reg0());
     let spread = args.b1() & 2 != 0;
-    let spread_values = if spread {
-        Some(iter::spread_arguments(
-            vm,
-            host,
-            base,
-            args.reg0() + 2,
-            args.b0(),
-        )?)
-    } else {
+    // Verified direct eval allows a == 254 with b0 == 0 (end == 256), where a + 2 overflows u8.
+    // Widen to usize and skip empty spreads so boundary windows never wrap or panic.
+    let spread_values = if !spread {
         None
+    } else if args.b0() == 0 {
+        Some(Vec::new())
+    } else if let Ok(start) = u8::try_from(window + 2) {
+        Some(iter::spread_arguments(vm, host, base, start, args.b0())?)
+    } else {
+        Some(Vec::new())
     };
     let callee = read_reg(vm, base, args.reg0());
     if !is_intrinsic_eval(vm, callee) {
         if let Some(values) = spread_values {
-            let receiver = read_reg(vm, base, args.reg0().saturating_add(1));
+            let receiver = vm
+                .regs
+                .get(base + window + 1)
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
             let value = vm.call_value(callee, receiver, &values, host)?;
-            set_dest(vm, base + usize::from(args.reg0()), value);
+            set_dest(vm, base + window, value);
             return Ok(ExtOutcome::Continue);
         }
         return Ok(call::call_ic(vm, host, args.reg0(), args.b0(), instr_pc, instr_pc + 2).into());
     }
-    let window = usize::from(args.reg0());
     let source_reg = (args.arg0 >> 8) as u8;
     let arg = if spread {
         spread_values
