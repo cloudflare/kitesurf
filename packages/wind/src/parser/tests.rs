@@ -11,6 +11,7 @@ mod early_errors;
 mod import_scripts;
 mod lazy_metadata;
 mod lexer_cases;
+mod slice_boundaries;
 
 use super::*;
 use crate::atom::AtomTable;
