@@ -179,9 +179,13 @@ fn try_handoff_to_await(
     }
     let pc = pc as usize;
     let body = vm.chunks.get(chunk).and_then(|chunk| chunk.as_resident())?;
-    let max_regs = usize::from(body.max_regs);
     let Some(&[word, payload]) = body.code.get(pc..pc + 2) else {
         return None;
+    };
+    let max_regs = if caller_flags & FRAME_IS_INVOKE == 0 && (payload >> 8) as u8 == 0 {
+        usize::from(body.max_regs)
+    } else {
+        0
     };
     let source_reg = payload as u8;
     if decode_op(word) != Opcode::Ext
@@ -702,10 +706,12 @@ pub(crate) fn resume_async_fn(
     host: &mut dyn HostHooks<Vm>,
     record: ObjectId,
     promise: ObjectId,
-    outcome: Result<Value, Value>,
+    rejected: bool,
+    result: Value,
     guarded: bool,
 ) {
     if !guarded {
+        let outcome = if rejected { Err(result) } else { Ok(result) };
         resume_async_fn_unguarded(vm, host, record, promise, outcome);
         return;
     }
@@ -723,20 +729,17 @@ pub(crate) fn resume_async_fn(
             return;
         }
     };
-    match outcome {
-        Ok(value) => {
-            let end = vm.regs.len();
-            write_resume_value(&mut vm.regs, base, end, reg, value);
-        }
-        Err(reason) => {
-            if !inject_throw(vm, reason) {
-                settle_failure(vm, host, Some(task), callers);
-                return;
-            }
-        }
+    if !rejected {
+        let end = vm.regs.len();
+        write_resume_value(&mut vm.regs, base, end, reg, result);
+    } else if !inject_throw(vm, result) {
+        settle_failure(vm, host, Some(task), callers);
+        return;
     }
+    // Guarded resumes run inside `with_microtask_drain`, which already holds
+    // `with_active_frame_guard`, so skipping `ActiveFrameGuard` here is sound.
     let value = loop {
-        if let RunStep::Return(v) = vm.run_bytecode(host) {
+        if let RunStep::Return(v) = vm.run_bytecode_unguarded(host) {
             break v;
         }
     };

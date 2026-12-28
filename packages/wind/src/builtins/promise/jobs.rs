@@ -483,8 +483,7 @@ fn run_await_job(
     if result.is_gc_managed() {
         vm.root_temp(result);
     }
-    let outcome = if rejected { Err(result) } else { Ok(result) };
-    crate::vm::resume_async_fn(vm, host, frame, promise, outcome, true);
+    crate::vm::resume_async_fn(vm, host, frame, promise, rejected, result, true);
     vm.heap.roots.truncate(root_base);
 }
 
