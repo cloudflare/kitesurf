@@ -15,9 +15,8 @@ use crate::compiler::bytecode::{
 };
 use crate::heap::{CompiledHandle, FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
-use crate::vm::dispatch_cold::{Pin, bool_value, compare_fast, ext_ordered_opcode, ext_strict_not_eq};
-use crate::vm::fast_ops::{loose_eq_fast, loose_eq_prim};
-use crate::vm::{Vm, instance_of, iter, keyed, ops, upvalue};
+use crate::vm::dispatch_cold::Pin;
+use crate::vm::{Vm, iter, keyed, ops, upvalue};
 
 use super::{ExtArgs, skip_empty_scope_step};
 
@@ -95,13 +94,7 @@ pub(super) fn fast_step(
             };
             put_reg(vm, base, decode_bx(word) as u8, Value::from_i32(!int))
         }
-        ExtOp::FindScope => {
-            if !vm.has_dynamic_binding {
-                pin.set_reg(usize::from(decode_bx(word) as u8), Value::UNDEFINED);
-                return Some(2 + (payload >> 24) as i32);
-            }
-            skip_empty_scope_step(vm, base, word, payload).map(NonZeroI32::get)
-        }
+        ExtOp::FindScope => skip_empty_scope_step(vm, base, word, payload).map(NonZeroI32::get),
         ExtOp::ToAddPrim => {
             let val = vm
                 .regs
@@ -123,36 +116,6 @@ pub(super) fn fast_step(
             let value = ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED));
             put_reg(vm, base, decode_bx(word) as u8, value)
         }
-        ExtOp::Gt | ExtOp::Ge => {
-            let left = pin.reg(usize::from(payload as u8));
-            let right = pin.reg(usize::from((payload >> 8) as u8));
-            compare_fast(ext_ordered_opcode(op as u8), right, left)
-                .map(|result| bool_reg(pin, decode_bx(word) as u8, result))
-        }
-        ExtOp::StrictNotEq => {
-            let left = pin.reg(usize::from(payload as u8));
-            let right = pin.reg(usize::from((payload >> 8) as u8));
-            ext_strict_not_eq(left, right)
-                .map(|result| bool_reg(pin, decode_bx(word) as u8, result))
-        }
-        ExtOp::Eq | ExtOp::NotEq => {
-            let left = pin.reg(usize::from(payload as u8));
-            let right = pin.reg(usize::from((payload >> 8) as u8));
-            loose_eq_fast(vm, left, right)
-                .or_else(|| loose_eq_prim(vm, left, right))
-                .map(|equal| equal == (op == ExtOp::Eq))
-                .map(|result| bool_reg(pin, decode_bx(word) as u8, result))
-        }
-        ExtOp::InstanceOf => {
-            let left = pin.reg(usize::from(payload as u8));
-            let right = pin.reg(usize::from((payload >> 8) as u8));
-            instance_of::instance_of_function(vm, left, right)
-                .map(|result| bool_reg(pin, decode_bx(word) as u8, result))
-        }
-        ExtOp::CheckObject => pin
-            .reg(usize::from(decode_bx(word) as u8))
-            .is_object()
-            .then_some(2),
         _ => None,
     }
 }
@@ -164,13 +127,6 @@ fn put_reg(vm: &mut Vm, base: usize, dst: u8, value: Value) -> Option<i32> {
         *slot = value;
     }
     Some(2)
-}
-
-/// Writes a comparison result and reports the two-word instruction length.
-#[inline(always)]
-fn bool_reg(pin: Pin, dst: u8, result: bool) -> i32 {
-    pin.set_reg(usize::from(dst), bool_value(result));
-    2
 }
 
 /// Resolves `super.prop` from the running closure's home prototype through `ProtoCache`.
