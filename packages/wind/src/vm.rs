@@ -12,8 +12,8 @@ mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
     collect_js_iterator, fast_prototype, find_plain, is_bound_value, mark_shortcuts,
-    raise_regexp_error, replace_in_loop, sort_in_loop, unwind_bound_chain, with_callback_dyn,
-    with_microtask_drain,
+    raise_regexp_error, replace_in_loop, sort_in_loop, trivial_sub_comparator, unwind_bound_chain,
+    with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use call::{
     call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,

@@ -67,6 +67,17 @@ impl Entry {
         (self.0 >> TRIVIAL_ARG_SHIFT) as u16
     }
 
+    /// Returns `Some(descending)` when the function only returns `a - b` (`false`) or `b - a`
+    /// (`true`), and `None` for any other function.
+    #[inline(always)]
+    pub(crate) const fn trivial_sub_descending(self) -> Option<bool> {
+        if self.trivial_tag() == TRIVIAL_SUB_ARGS {
+            Some(self.trivial_arg() != 0)
+        } else {
+            None
+        }
+    }
+
     /// Returns `None` for code that could run past its end. The interpreter loop relies on the
     /// last instruction, as comparing the position with the length each time would cost more.
     fn of(body: &ChunkBody) -> Option<Self> {
@@ -121,8 +132,20 @@ impl Entry {
         ] {
             word |= if applies { bit } else { 0 };
         }
-        if body.param_count == 0 && !is_lazy && !flags.has(UNUSUAL) {
-            word |= trivial_bits_of(body);
+        if !is_lazy && !flags.has(UNUSUAL) {
+            if body.param_count == 0 {
+                word |= trivial_bits_of(body);
+            } else if body.param_count == 2
+                && !flags.has(
+                    ChunkFlags::CONSTRUCTOR
+                        | ChunkFlags::DERIVED_CTOR
+                        | ChunkFlags::NEEDS_ARGUMENTS
+                        | ChunkFlags::HAS_DYNAMIC_ENV,
+                )
+                && body.handlers().is_empty()
+            {
+                word |= trivial_sub_bits_of(body);
+            }
         }
         Some(Self(word))
     }
@@ -189,6 +212,9 @@ impl TrivialTag {
 
 const TRIVIAL_TAG_SHIFT: u32 = 45;
 const TRIVIAL_ARG_SHIFT: u32 = 48;
+// Reserves tag 6 for `(a, b) => a - b` and `b - a` so getter binding still sees `None`.
+// Leaves tag 7 free while keeping `Entry` within one 64-bit word.
+const TRIVIAL_SUB_ARGS: u8 = 6;
 
 /// Whether a constant can stand in for running a getter: no object, and not the empty sentinel.
 #[inline(always)]
@@ -270,6 +296,28 @@ fn trivial_load(body: &ChunkBody, first: u32) -> Option<u64> {
             u16::from(decode_c(first)),
         )),
         _ => None,
+    }
+}
+
+/// Matches a two-parameter comparator whose entry is `Sub dst, 1, 2; Return dst, 0` (or `2, 1`).
+/// Default, rest, and destructured parameters emit prologue code before `Sub` and never match.
+fn trivial_sub_bits_of(body: &ChunkBody) -> u64 {
+    let code = &body.code[..];
+    if code.len() < 2 {
+        return 0;
+    }
+    let (first, second) = (code[0], code[1]);
+    if decode_op(first) != Opcode::Sub
+        || decode_op(second) != Opcode::Return
+        || decode_bx(second) != 0
+        || decode_a(second) != decode_a(first)
+    {
+        return 0;
+    }
+    match (decode_b(first), decode_c(first)) {
+        (1, 2) => u64::from(TRIVIAL_SUB_ARGS) << TRIVIAL_TAG_SHIFT,
+        (2, 1) => (u64::from(TRIVIAL_SUB_ARGS) << TRIVIAL_TAG_SHIFT) | (1u64 << TRIVIAL_ARG_SHIFT),
+        _ => 0,
     }
 }
 
@@ -712,5 +760,86 @@ mod tests {
         assert_eq!(make(0, 1, vec![ret(0, 0)], Vec::new()).trivial_tag(), none);
         let generator = make(ChunkFlags::GENERATOR, 0, vec![ret(0, 0)], Vec::new());
         assert_eq!(generator.trivial_tag(), none);
+    }
+
+    #[test]
+    fn trivial_sub_comparator_patterns_are_classified_with_the_entry() {
+        let make =
+            |flags: u16,
+             param_count: u16,
+             code: Vec<u32>,
+             handlers: Box<[crate::compiler::bytecode::ExceptionHandler]>| {
+                let mut body = ChunkBody {
+                    flags: ChunkFlags(flags),
+                    max_regs: 8,
+                    param_count,
+                    code: code.into_boxed_slice(),
+                    ..ChunkBody::default()
+                };
+                body.set_handlers(handlers);
+                let mut chunk = Chunk::resident(VerifiedChunkBody::verified_for_test(body));
+                chunk.enter(Entry::RUNS).expect("code that ends").0
+            };
+        let sub = |a: u8, b: u8, c: u8| encode_abc(Opcode::Sub, a, b, c);
+        let ret = |a: u8, bx: u16| encode_abx(Opcode::Return, a, bx);
+        let asc = vec![sub(3, 1, 2), ret(3, 0)];
+        let desc = vec![sub(3, 2, 1), ret(3, 0)];
+        let trailing = |mut code: Vec<u32>| {
+            code.push(ret(0, RETURN_UNDEFINED));
+            code
+        };
+        for flags in [0, ChunkFlags::STRICT, ChunkFlags::ARROW, ChunkFlags::METHOD] {
+            for (code, expected) in [
+                (asc.clone(), Some(false)),
+                (desc.clone(), Some(true)),
+                (trailing(asc.clone()), Some(false)),
+                (trailing(desc.clone()), Some(true)),
+            ] {
+                let entry = make(flags, 2, code, Box::default());
+                assert_eq!(entry.trivial_sub_descending(), expected, "{flags:#x}");
+                assert_eq!(
+                    TrivialTag::from_raw(entry.trivial_tag()),
+                    TrivialTag::None,
+                    "{flags:#x}"
+                );
+            }
+        }
+        let handler = crate::compiler::bytecode::ExceptionHandler {
+            try_start: 0,
+            try_end: 2,
+            handler_pc: 0,
+            catch_reg: 0,
+            is_finally: false,
+        };
+        type Handlers = Box<[crate::compiler::bytecode::ExceptionHandler]>;
+        let rejected: [(u16, u16, Vec<u32>, Handlers); 14] = [
+            (0, 2, vec![sub(3, 1, 1), ret(3, 0)], Box::default()),
+            (0, 2, vec![sub(3, 2, 2), ret(3, 0)], Box::default()),
+            (0, 2, vec![sub(3, 1, 2), ret(2, 0)], Box::default()),
+            (
+                0,
+                2,
+                vec![sub(3, 1, 2), ret(3, RETURN_UNDEFINED)],
+                Box::default(),
+            ),
+            (0, 1, asc.clone(), Box::default()),
+            (0, 3, asc.clone(), Box::default()),
+            (ChunkFlags::GENERATOR, 2, asc.clone(), Box::default()),
+            (ChunkFlags::ASYNC, 2, asc.clone(), Box::default()),
+            (ChunkFlags::BOUND, 2, asc.clone(), Box::default()),
+            (ChunkFlags::CONSTRUCTOR, 2, asc.clone(), Box::default()),
+            (ChunkFlags::DERIVED_CTOR, 2, asc.clone(), Box::default()),
+            (ChunkFlags::NEEDS_ARGUMENTS, 2, asc.clone(), Box::default()),
+            (ChunkFlags::HAS_DYNAMIC_ENV, 2, asc.clone(), Box::default()),
+            (0, 2, asc.clone(), vec![handler].into_boxed_slice()),
+        ];
+        for (flags, param_count, code, handlers) in rejected {
+            let entry = make(flags, param_count, code, handlers);
+            assert_eq!(
+                entry.trivial_sub_descending(),
+                None,
+                "{flags:#x} {param_count}"
+            );
+        }
     }
 }

@@ -342,6 +342,47 @@ pub(super) fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
     ))
 }
 
+/// Sorts dense unboxed `i32` or finite `f64` arrays in place after verifying mutability and
+/// charging O(n log n) fuel, returning `Ok(false)` untouched on any fallback condition.
+fn try_sort_numeric_dense(vm: &mut Vm, target: Value, len: u64, descending: bool) -> R<bool> {
+    let Some(id) = charged_dense(vm, target, 0)? else {
+        return Ok(false);
+    };
+    let Some(elements) = vm.heap.elements_of(id) else {
+        return Ok(false);
+    };
+    let is_numeric = match vm.heap.elements.get(elements) {
+        Some(ElementsKind::PackedI32(data)) => data.len() as u64 == len,
+        Some(ElementsKind::InlineI32 { len: n, .. }) => u64::from(*n) == len && *n <= 3,
+        Some(ElementsKind::PackedF64(data)) => {
+            data.len() as u64 == len && data.iter().all(|value| value.is_finite())
+        }
+        _ => false,
+    };
+    if !is_numeric {
+        return Ok(false);
+    }
+    vm.charge_work(len.saturating_mul(u64::from(64 - len.leading_zeros())))?;
+    let Some(mut kind) = vm.heap.elements.get_mut_same_bytes(elements) else {
+        return Ok(false);
+    };
+    match &mut *kind {
+        ElementsKind::PackedI32(data) => {
+            crate::builtins::sort::sort_i32_numeric(data, descending);
+            Ok(true)
+        }
+        ElementsKind::InlineI32 { len: n, data } => {
+            crate::builtins::sort::sort_i32_numeric(&mut data[..usize::from(*n)], descending);
+            Ok(true)
+        }
+        ElementsKind::PackedF64(data) => {
+            crate::builtins::sort::sort_f64_numeric(data, descending);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[optimize(size)]
 pub(super) fn sort_array_like(
     vm: &mut Vm,
@@ -353,20 +394,25 @@ pub(super) fn sort_array_like(
     if len < 2 {
         return Ok(());
     }
-    if comparator.is_undefined()
-        && let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
-        && let Some((elements, mut kind)) = take_kind(vm, id)
-    {
-        if matches!(kind, ElementsKind::Sparse(_)) {
-            restore_kind(vm, elements, kind);
-        } else {
-            root_kind_values(vm, &kind);
-            let outcome = array_ops::sort_default_lex(&mut kind, vm);
-            restore_kind(vm, elements, kind);
-            if outcome? {
-                return Ok(());
+    if comparator.is_undefined() {
+        if let Some(id) = charged_dense(vm, target, len * u64::from(64 - len.leading_zeros()))?
+            && let Some((elements, mut kind)) = take_kind(vm, id)
+        {
+            if matches!(kind, ElementsKind::Sparse(_)) {
+                restore_kind(vm, elements, kind);
+            } else {
+                root_kind_values(vm, &kind);
+                let outcome = array_ops::sort_default_lex(&mut kind, vm);
+                restore_kind(vm, elements, kind);
+                if outcome? {
+                    return Ok(());
+                }
             }
         }
+    } else if let Some(descending) = crate::vm::trivial_sub_comparator(vm, comparator)
+        && try_sort_numeric_dense(vm, target, len, descending)?
+    {
+        return Ok(());
     }
     sort_generic(vm, host, target, comparator, len)
 }

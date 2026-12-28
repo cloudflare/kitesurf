@@ -180,6 +180,37 @@ fn node_power(s1: usize, n1: usize, n2: usize, n: usize) -> u32 {
     (scaled_a ^ scaled_b).leading_zeros()
 }
 
+/// Sorts unboxed `i32` elements for `(a, b) => a - b` or `b - a` without JS frame overhead.
+/// Uses `i32` order (matching exact `f64` difference) so `i32::MIN - i32::MAX` never overflows.
+#[inline(never)]
+pub(crate) fn sort_i32_numeric(data: &mut [i32], descending: bool) {
+    data.sort_unstable();
+    if descending {
+        data.reverse();
+    }
+}
+
+/// Stably sorts finite `f64` elements for `(a, b) => a - b` or `b - a`, preserving `-0`/`+0`.
+/// Caller guarantees all values are finite so `NaN` and infinity stay on PowerSort like V8.
+#[inline(never)]
+pub(crate) fn sort_f64_numeric(data: &mut [f64], descending: bool) {
+    debug_assert!(data.iter().all(|value| value.is_finite()));
+    data.sort_by(|&left, &right| {
+        let (a, b) = if descending {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        if a < b {
+            Ordering::Less
+        } else if a > b {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

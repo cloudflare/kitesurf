@@ -444,7 +444,7 @@ mod tests {
         engine.realm_mut().vm.reset_fuel(100);
         assert_eq!(
             engine
-                .eval_script("var out = [5, 3, 1, 4, 2].sort((a, b) => a - b); out[0]")
+                .eval_script("var out = [5, 3, 1, 4, 2].sort((a, b) => (a - b) * 1); out[0]")
                 .expect("fuel 100"),
             "1"
         );
@@ -458,7 +458,7 @@ mod tests {
         engine.realm_mut().vm.reset_fuel(5);
         assert_eq!(
             engine
-                .eval_script("out = [5, 3, 1, 4, 2].sort((a, b) => a - b); out[4]")
+                .eval_script("out = [5, 3, 1, 4, 2].sort((a, b) => (a - b) * 1); out[4]")
                 .expect("fuel 5"),
             "5"
         );
@@ -471,7 +471,7 @@ mod tests {
 
         engine.realm_mut().vm.reset_fuel(4);
         let error = engine
-            .eval_script("[5, 3, 1, 4, 2].sort((a, b) => a - b)")
+            .eval_script("[5, 3, 1, 4, 2].sort((a, b) => (a - b) * 1)")
             .expect_err("fuel 4");
         assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
         assert_eq!(engine.realm().vm.fuel, 0);
@@ -642,5 +642,353 @@ mod tests {
             };
             assert_eq!(run_one("plain"), run_one("bound"), "fuel {fuel}");
         }
+    }
+
+    #[test]
+    fn trivial_numeric_comparator_matches_v8_across_edge_cases() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "(() => {
+                    const forms = [
+                        [(a, b) => a - b, (a, b) => b - a],
+                        [function (a, b) { return a - b },
+                         function (a, b) { return b - a }],
+                        [function (a, b) { 'use strict'; return a - b },
+                         function (a, b) { 'use strict'; return b - a }],
+                        [({ m(a, b) { return a - b } }).m,
+                         ({ m(a, b) { return b - a } }).m],
+                    ];
+                    const fmt = (a) => a.map((v) =>
+                        Object.is(v, -0) ? '-0' : String(v)).join(',');
+                    const out = [];
+                    for (const [asc, desc] of forms) {
+                        out.push(fmt([2, 1].sort(asc)));
+                        out.push(fmt([1, 2].sort(desc)));
+                        out.push(fmt([3, 1, 2].sort(asc)));
+                        out.push(fmt([3, 1, 2].sort(desc)));
+                        out.push(fmt([-2147483648, 2147483647].sort(asc)));
+                        out.push(fmt([-2147483648, 2147483647].sort(desc)));
+                    }
+                    return out.join('|');
+                })()",
+                concat!(
+                    "1,2|2,1|1,2,3|3,2,1|-2147483648,2147483647|",
+                    "2147483647,-2147483648|",
+                    "1,2|2,1|1,2,3|3,2,1|-2147483648,2147483647|",
+                    "2147483647,-2147483648|",
+                    "1,2|2,1|1,2,3|3,2,1|-2147483648,2147483647|",
+                    "2147483647,-2147483648|",
+                    "1,2|2,1|1,2,3|3,2,1|-2147483648,2147483647|",
+                    "2147483647,-2147483648",
+                ),
+            ),
+            (
+                "(() => {
+                    const fmt = (a) => a.map((v) =>
+                        Object.is(v, -0) ? '-0' : String(v)).join(',');
+                    const packed = [0, -1, 1, 2147483647, -2147483648];
+                    const big = [];
+                    for (let i = 0; i < 100; i++) big.push(((i * 37) % 100) - 50);
+                    const asc = packed.slice().sort((x, y) => x - y);
+                    const desc = packed.slice().sort((x, y) => y - x);
+                    const bigAsc = big.slice().sort((x, y) => x - y);
+                    const bigDesc = big.slice().sort((x, y) => y - x);
+                    return [fmt(asc), fmt(desc), bigAsc.every((v, i) => v === i - 50),
+                            bigDesc.every((v, i) => v === 49 - i)].join('|');
+                })()",
+                "-2147483648,-1,0,1,2147483647|2147483647,1,0,-1,-2147483648|true|true",
+            ),
+            (
+                "(() => {
+                    const fmt = (a) => a.map((v) =>
+                        Object.is(v, -0) ? '-0' : String(v)).join(',');
+                    const floats = [3.5, -1.25, 0.5, 2.5,
+                        5e-324, -5e-324, 1e308, -1e308];
+                    const zeros = [0, -0, 1, -0, 0, -1];
+                    return [fmt(floats.slice().sort((a, b) => a - b)),
+                            fmt(floats.slice().sort((a, b) => b - a)),
+                            fmt(zeros.slice().sort((a, b) => a - b)),
+                            fmt(zeros.slice().sort((a, b) => b - a))].join('|');
+                })()",
+                concat!(
+                    "-1e+308,-1.25,-5e-324,5e-324,0.5,2.5,3.5,1e+308|",
+                    "1e+308,3.5,2.5,0.5,5e-324,-5e-324,-1.25,-1e+308|",
+                    "-1,0,-0,-0,0,1|1,0,-0,-0,0,-1",
+                ),
+            ),
+            (
+                "(() => {
+                    const fmt = (a) => a.map((v) =>
+                        Object.is(v, -0) ? '-0' : String(v)).join(',');
+                    const nan = [3, NaN, 1, NaN, 2];
+                    const inf = [3, Infinity, -Infinity, 1, 0, -0, 2];
+                    return [fmt(nan.slice().sort((a, b) => a - b)),
+                            fmt(nan.slice().sort((a, b) => b - a)),
+                            fmt(inf.slice().sort((a, b) => a - b)),
+                            fmt(inf.slice().sort((a, b) => b - a))].join('|');
+                })()",
+                concat!(
+                    "3,NaN,1,NaN,2|3,NaN,2,1,NaN|",
+                    "-Infinity,0,-0,1,2,3,Infinity|",
+                    "Infinity,3,2,1,0,-0,-Infinity",
+                ),
+            ),
+            (
+                "(() => {
+                    const a = [3, , 1];
+                    a.sort((x, y) => x - y);
+                    return [a.length, 0 in a, 1 in a, 2 in a, a[0], a[1]].join(',');
+                })()",
+                "3,true,true,false,1,3",
+            ),
+            (
+                "(() => {
+                    let gets = 0, sets = 0;
+                    const a = [3, 1, 2];
+                    Object.defineProperty(a, 1, {
+                        configurable: true,
+                        get() { gets++; return 1; },
+                        set(v) { sets++; },
+                    });
+                    a.sort((x, y) => x - y);
+                    return [gets > 0, sets > 0].join(',');
+                })()",
+                "true,true",
+            ),
+            (
+                "(() => {
+                    let hits = 0;
+                    const p = new Proxy([3, 1, 2], {
+                        get(t, k, r) {
+                            if (k === '0' || k === '1' || k === '2') hits++;
+                            return Reflect.get(t, k, r);
+                        },
+                    });
+                    const r = Array.prototype.sort.call(p, (a, b) => a - b);
+                    return [r === p, p[0], p[1], p[2], hits > 0].join(',');
+                })()",
+                "true,1,2,3,true",
+            ),
+            (
+                "(() => {
+                    let hits = 0;
+                    const cmp = new Proxy((a, b) => a - b, {
+                        apply(t, th, args) { hits++; return Reflect.apply(t, th, args); },
+                    });
+                    const a = [3, 1, 2].sort(cmp);
+                    return [a.join(','), hits > 0].join('|');
+                })()",
+                "1,2,3|true",
+            ),
+            (
+                "(() => {
+                    let hits = 0;
+                    const cmp = (a, b, c = (hits++, 0)) => a - b;
+                    const a = [3, 1, 2].sort(cmp);
+                    return [a.join(','), hits > 0].join('|');
+                })()",
+                "1,2,3|true",
+            ),
+            (
+                "(() => {
+                    const a = [3, 1, 2].sort(function (a, a) { return a - a; });
+                    return a.join(',');
+                })()",
+                "3,1,2",
+            ),
+            (
+                "(() => {
+                    const a = [3, 1, 2].sort(((a, b) => a - b).bind(null));
+                    return a.join(',');
+                })()",
+                "1,2,3",
+            ),
+            (
+                "(() => {
+                    let cmp = (a, b) => a - b;
+                    const a = [3, 1, 2];
+                    a.sort(cmp);
+                    const first = a.join(',');
+                    cmp = (a, b) => b - a;
+                    a.sort(cmp);
+                    return [first, a.join(',')].join('|');
+                })()",
+                "1,2,3|3,2,1",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(eval_fresh(source).expect(source), *expected, "{source}");
+        }
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var ints = [0, -1, 1, 2147483647, -2147483648]; \
+                 var big = []; for (let i = 0; i < 100; i++) big.push(((i * 37) % 100) - 50); \
+                 var inline2 = [2, 1]; var inline3 = [3, 1, 2]; 0",
+            )
+            .expect("setup");
+        let ints_id = engine
+            .eval_value("ints")
+            .expect("ints")
+            .as_object()
+            .expect("array");
+        let ints_before = engine.realm().vm.heap.elements_of(ints_id);
+        assert_eq!(
+            engine
+                .eval_script("ints.sort((a, b) => a - b).join()")
+                .expect("ints asc"),
+            "-2147483648,-1,0,1,2147483647"
+        );
+        let ints_after = engine.realm().vm.heap.elements_of(ints_id);
+        assert_eq!(ints_before, ints_after);
+        let ints_kind = engine
+            .realm()
+            .vm
+            .heap
+            .elements
+            .get(ints_after.expect("elements"))
+            .expect("kind");
+        assert!(matches!(
+            ints_kind,
+            ElementsKind::PackedI32(data)
+                if data == &[-2147483648, -1, 0, 1, 2147483647]
+        ));
+        assert_eq!(
+            engine
+                .eval_script("ints.sort((a, b) => b - a).join()")
+                .expect("ints desc"),
+            "2147483647,1,0,-1,-2147483648"
+        );
+        let ints_after = engine
+            .realm()
+            .vm
+            .heap
+            .elements_of(ints_id)
+            .expect("elements");
+        let ints_kind = engine
+            .realm()
+            .vm
+            .heap
+            .elements
+            .get(ints_after)
+            .expect("kind");
+        assert!(matches!(
+            ints_kind,
+            ElementsKind::PackedI32(data)
+                if data == &[2147483647, 1, 0, -1, -2147483648]
+        ));
+        assert_eq!(
+            engine
+                .eval_script("big.sort((a, b) => a - b); big.every((v, i) => v === i - 50)")
+                .expect("big"),
+            "true"
+        );
+        let big_id = engine
+            .eval_value("big")
+            .expect("big")
+            .as_object()
+            .expect("array");
+        let big_elements = engine
+            .realm()
+            .vm
+            .heap
+            .elements_of(big_id)
+            .expect("elements");
+        let big_kind = engine
+            .realm()
+            .vm
+            .heap
+            .elements
+            .get(big_elements)
+            .expect("kind");
+        assert!(matches!(big_kind, ElementsKind::PackedI32(data) if data.len() == 100));
+        assert_eq!(
+            engine
+                .eval_script("inline2.sort((a, b) => a - b).join()")
+                .expect("inline2"),
+            "1,2"
+        );
+        assert_eq!(
+            engine
+                .eval_script("inline3.sort((a, b) => b - a).join()")
+                .expect("inline3"),
+            "3,2,1"
+        );
+        assert_eq!(engine.realm().vm.heap.miscounted(), []);
+
+        engine
+            .eval_script(
+                "var big = []; var bigFail = []; \
+                 for (let i = 0; i < 200; i++) { \
+                     big.push((i * 73) % 200); bigFail.push((i * 73) % 200); \
+                 } \
+                 var cmpAsc = (a, b) => a - b; \
+                 var nanArr = [3, NaN, 1, 2]; \
+                 var nanCmp = (a, b) => a - b; 0",
+            )
+            .expect("fuel setup");
+        engine.realm_mut().vm.reset_fuel(100);
+        assert_eq!(
+            engine
+                .eval_script("big.sort(cmpAsc)[199]")
+                .expect("numeric fuel 100"),
+            "199"
+        );
+        assert_eq!(engine.realm().vm.fuel, 50);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine
+                .eval_script("big.every((v, i) => v === i)")
+                .expect("sorted 100"),
+            "true"
+        );
+
+        engine.realm_mut().vm.reset_fuel(50);
+        let error = engine
+            .eval_script("bigFail.sort(cmpAsc)")
+            .expect_err("numeric fuel 50");
+        assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(engine.realm().vm.fuel, 0);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine
+                .eval_script("bigFail[0] + ',' + bigFail[1]")
+                .expect("unsorted 50"),
+            "0,73"
+        );
+
+        engine.realm_mut().vm.reset_fuel(100);
+        assert_eq!(
+            engine
+                .eval_script("nanArr.sort(nanCmp)[0]")
+                .expect("nan fuel 100"),
+            "3"
+        );
+        assert_eq!(engine.realm().vm.fuel, 97);
+        assert_eq!(engine.realm().vm.work_remainder, 0);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(
+            engine.eval_script("nanArr.join()").expect("nan order"),
+            "3,NaN,1,2"
+        );
+
+        let lazy_source = "(() => {
+            const cmp = (a, b) => a - b;
+            const a = [3, 1, 2];
+            a.sort(cmp);
+            a.sort(cmp);
+            return a.join();
+        })()";
+        let options = RealmOptions {
+            lazy: LazyPolicy {
+                min_bytes: 0,
+                force: true,
+            },
+            ..RealmOptions::default()
+        };
+        assert_eq!(
+            crate::eval_fresh_with_options(lazy_source, options).expect(lazy_source),
+            "1,2,3"
+        );
     }
 }
