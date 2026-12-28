@@ -118,6 +118,22 @@ pub struct LayoutCtx<'a> {
     pub(crate) reads_room: bool,
 }
 
+/// Whether too little stack is left to lay out one more level of boxes. The linker puts the stack
+/// at the start of the memory and it grows down, so an address in it is the number of bytes left.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn stack_is_low() -> bool {
+    const RESERVE: usize = 64 * 1024;
+    let marker = 0u8;
+    (std::hint::black_box(&raw const marker) as usize) < RESERVE
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn stack_is_low() -> bool {
+    false
+}
+
 /// Resolve a deferred transform and store the transform and perspective of a fragment.
 #[cold]
 #[inline(never)]
@@ -389,6 +405,9 @@ impl<'a> LayoutCtx<'a> {
         cell: bool,
         measure: fn(&mut Self, BoxId, &ConstraintSpace) -> IntrinsicSizes,
     ) -> IntrinsicSizes {
+        if stack_is_low() {
+            return IntrinsicSizes::default();
+        }
         let Some(style_id) = self.boxes.get(id).map(|node| node.style_id) else {
             return IntrinsicSizes::default();
         };
@@ -515,6 +534,9 @@ impl<'a> LayoutCtx<'a> {
         space: &ConstraintSpace,
         exclusions: &mut ExclusionSpace,
     ) -> FragmentId {
+        if stack_is_low() {
+            return self.alloc_empty_fragment(box_id);
+        }
         let Some(node) = self.boxes.get(box_id) else {
             return self.alloc_empty_fragment(box_id);
         };

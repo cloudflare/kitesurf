@@ -41,6 +41,8 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 mod base_select;
 mod children;
+#[cfg(test)]
+mod deep_nesting;
 mod fieldset;
 mod first_letter;
 mod inline_split;
@@ -55,7 +57,8 @@ const SELECT_SIZE: (f32, f32) = (120.0, 21.0);
 const BUTTON_SIZE: (f32, f32) = (60.0, 21.0);
 const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
 pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
-const MAX_BOX_DEPTH: usize = 256;
+/// The parser keeps 512 levels of elements, as Chrome does, and the last one can hold text.
+const MAX_BOX_DEPTH: usize = 514;
 pub(crate) const PRESCAN_BUDGET: usize = 100_000;
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};

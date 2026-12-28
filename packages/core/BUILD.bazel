@@ -60,7 +60,13 @@ platform(
         rustc_env_files = [":cargo_env"],
         # The catch_unwind wrappers are #[inline(never)] so -O3 keeps each EH region in its
         # own fn; merging them made LLVM WebAssemblyCFGStackify::placeMarkers SIGSEGV.
-        rustc_flags = ["--crate-type=rlib", "-Copt-level=3"] + (["--cfg=" + cfg] if cfg else []),
+        # Layout of 512 nested grids needs more than the default 1 MiB of stack. With 4 MiB, nested
+        # tables overflow the call stack of V8 before `stack_is_low` in wave-layout stops them.
+        rustc_flags = [
+            "--crate-type=rlib",
+            "-Copt-level=3",
+            "-Clink-arg=-zstack-size=2097152",
+        ] + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
         visibility = ["//packages/core/pkg:__pkg__"],
         deps = all_crate_deps(normal = True) + _WAVE_DEPS + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),
