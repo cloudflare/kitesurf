@@ -69,7 +69,7 @@ use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
 use style::computed_value_flags::ComputedValueFlags;
 use style::context::QuirksMode;
-use style::data::ElementDataWrapper;
+use style::data::{ElementDataFlags, ElementDataWrapper};
 use style::device::Device;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::{MediaList, MediaType};
@@ -1339,6 +1339,19 @@ impl Document {
         let Some(root) = self.document_element() else {
             return;
         };
+        let uses_units = self.stylo_data(root).is_some_and(|data| {
+            data.borrow()
+                .flags
+                .contains(ElementDataFlags::HAS_VIEWPORT_UNIT_DESCENDANT)
+        });
+        if !uses_units {
+            return;
+        }
+        // Stylo recurses here once per level and has no limit.
+        if stylo_bridge::is_too_deep_to_invalidate(self) {
+            self.full_restyle_needed = true;
+            return;
+        }
         let invalidated = stylo_bridge::with_doc(self, |scope| {
             style::invalidation::viewport_units::invalidate(scope.node(root))
         });

@@ -2633,6 +2633,11 @@ fn tree_exceeds_depth(doc: &Document, limit: usize) -> bool {
     false
 }
 
+/// Whether Stylo's recursive walks over the whole tree could overflow the stack.
+pub(crate) fn is_too_deep_to_invalidate(doc: &Document) -> bool {
+    tree_exceeds_depth(doc, MAX_INVALIDATION_WALK_DEPTH)
+}
+
 /// Find what the changed elements restyle before the traversal starts. That goes from slot to slot,
 /// so by the time it meets a change it may be past the slot of a sibling that depends on it.
 fn handle_snapshots(shared: &SharedStyleContext<'_>, doc: &Document) {
@@ -2943,9 +2948,8 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
         let style_snapshots = doc.take_style_snapshots();
         // Only the walk for changed rules has no stack guard of its own. It reads the whole page,
         // so the depth check adds no walk to a change that has none.
-        let deep_tree = !full_restyle
-            && !invalidations.is_empty()
-            && tree_exceeds_depth(doc, MAX_INVALIDATION_WALK_DEPTH);
+        let deep_tree =
+            !full_restyle && !invalidations.is_empty() && is_too_deep_to_invalidate(doc);
         if deep_tree {
             full_restyle = true;
             doc.full_restyle_needed = true;
