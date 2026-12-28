@@ -78,11 +78,6 @@ impl LayoutCtx<'_> {
         self.reads_free_height(space) || self.reads_own_height_impl(id, None)
     }
 
-    /// The space-free part of `reads_own_height`, kept per box in `memo`.
-    pub(crate) fn reads_own_height_memo(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
-        self.reads_own_height_impl(id, Some(memo))
-    }
-
     fn reads_own_height_impl(&self, id: BoxId, mut memo: Option<&mut Vec<u8>>) -> bool {
         #[cfg(test)]
         {
@@ -168,11 +163,6 @@ impl LayoutCtx<'_> {
             _ => is_column,
         };
         reads_own || (is_column && basis.has_percentage()) || self.reads_outer_height_impl(id, memo)
-    }
-
-    /// `reads_outer_height`, kept per box in `memo`.
-    pub(crate) fn reads_outer_height_memo(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
-        self.reads_outer_height_impl(id, Some(memo))
     }
 
     fn reads_outer_height_impl(&self, id: BoxId, mut memo: Option<&mut Vec<u8>>) -> bool {

@@ -450,67 +450,6 @@ pub(crate) fn measure_replaced_of(
     }
 }
 
-/// First baseline of a control from its border box top. `inline::control_baseline` reads only the
-/// document, the node id and the fonts from its context, so one box stands in for it.
-pub(crate) fn control_baseline_of(
-    doc: Option<&Document>,
-    node_id: Option<NodeId>,
-    text: &mut wave_text::TextContext,
-    content_top: f32,
-    content_height: f32,
-    style: &BoxStyle,
-) -> Option<f32> {
-    let node_id = node_id?;
-    let mut boxes = crate::box_tree::BoxTree::new();
-    let style_id = boxes.push_style(style.clone());
-    let id = boxes.alloc_box(crate::box_tree::BoxNode::new(
-        BoxKind::Replaced,
-        Some(node_id),
-        style_id,
-    ));
-    let mut fragments = crate::fragment::FragmentTree::new();
-    let mut cache = crate::fragment::LayoutCache::new();
-    let ctx = LayoutCtx::new(doc, &boxes, text, &mut fragments, &mut cache);
-    super::inline::control_baseline(&ctx, id, content_top, content_height, style)
-}
-
-/// First and last baseline of a replaced box from its border box top, as `layout_replaced` writes
-/// them. Only controls have a baseline of their own; another replaced box sits on its end.
-pub(crate) fn replaced_baselines(
-    doc: Option<&Document>,
-    node_id: Option<NodeId>,
-    style: &BoxStyle,
-    meta: &BoxMetadata,
-    space: &ConstraintSpace,
-    text: &mut wave_text::TextContext,
-) -> (Option<f32>, Option<f32>) {
-    let size = if space.used_inline.is_some() || space.used_block.is_some() {
-        used_replaced_size(style, meta, space)
-    } else {
-        resolve_replaced_size(style, meta, space)
-    };
-    replaced_baselines_at(doc, node_id, style, space.pct_inline, size, text)
-}
-
-/// First and last baseline of a replaced box with the border box `size`, as `layout_replaced`
-/// writes them.
-pub(crate) fn replaced_baselines_at(
-    doc: Option<&Document>,
-    node_id: Option<NodeId>,
-    style: &BoxStyle,
-    basis: Option<f32>,
-    size: PhysicalSize,
-    text: &mut wave_text::TextContext,
-) -> (Option<f32>, Option<f32>) {
-    let (_, extra_h) = padding_border_extents(style, basis);
-    let height = (size.height - extra_h).max(0.0);
-    let edge = resolved_border(style);
-    let pad = resolved_padding(style, basis);
-    let baseline = control_baseline_of(doc, node_id, text, edge.top + pad.top, height, style)
-        .map_or(size.height, |baseline| baseline.min(size.height));
-    (Some(baseline), Some(size.height))
-}
-
 /// Inner wrapper padding of 2px and swatch border of 1px on each side of a color input.
 const COLOR_CONTROL_MIN_WIDTH: f32 = 6.0;
 
@@ -2068,16 +2007,6 @@ pub(super) fn shrink_inline_size(
         padding[1] + padding[3] + border[1] + border[3]
     };
     preferred.calc_size_auto(size, extra, style.box_sizing, Some(inline_cb))
-}
-
-/// Fit an automatic inline size into its limits.
-pub(crate) fn shrink_to_fit(min: f32, max: f32, preferred: LengthPctAuto, available: f32) -> f32 {
-    let size = match preferred {
-        LengthPctAuto::MinContent => min,
-        LengthPctAuto::MaxContent => max,
-        _ => max.min(available),
-    };
-    size.max(min).max(0.0)
 }
 
 pub(crate) fn child_constraint_space(

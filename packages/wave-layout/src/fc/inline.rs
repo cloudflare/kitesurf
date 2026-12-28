@@ -4360,39 +4360,6 @@ fn meets_ruby_edge(items: &[Item], edges: &[Edge], pool: &[Part], index: usize) 
             .take_while(|item| matches!(item, Item::Edge(_)) || item.is_bidi_marker(pool))
             .any(|item| matches!(item, Item::Edge(index) if edges.get(*index as usize).is_some_and(|edge| edge.is_ruby)))
 }
-/// An atomic item whose margin box is `min` to `max` wide.
-pub(super) fn atomic_item(pool: &mut Vec<Atomic>, min: f32, max: f32, break_after: bool) -> Item {
-    let index = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-    pool.push(Atomic {
-        saved: (max - min).max(0.0),
-        fragment: None,
-        size: PhysicalSize::default(),
-        padding: PhysicalEdges::default(),
-        border: PhysicalEdges::default(),
-        margin: PhysicalEdges::default(),
-        inline: max,
-        block: 0.0,
-        margin_start: 0.0,
-        margin_end: 0.0,
-        margin_before: 0.0,
-        margin_after: 0.0,
-        baseline: 0.0,
-        level: 0,
-        bidi_offset: 0,
-        break_after,
-        valign: VerticalAlign::Baseline,
-        line_height: 0.0,
-        offset_x: 0.0,
-        offset_y: 0.0,
-        span_owner: None,
-        parent: ParentMetrics::default(),
-        base: BaselineShift::default(),
-        ruby: None,
-        over_end: 0.0,
-        grows: false,
-    });
-    Item::Atomic(index)
-}
 /// The min-content and max-content size of the margin box of a float.
 fn float_contribution(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace, mode: WritingMode) -> IntrinsicSizes {
     let boxes = ctx.boxes;
@@ -5041,39 +5008,6 @@ fn extend_scroll_for_plan(scroll: &mut PhysicalSize, plan: Plan, style: &BoxStyl
     let rect = logical_rect(origin, block, used, line_height, container, style.writing_mode, line_direction);
     scroll.width = scroll.width.max(rect.x + rect.width);
     scroll.height = scroll.height.max(rect.y + rect.height);
-}
-
-/// Overflow of one line, relative to the content box of its block.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LineOverflow {
-    pub(crate) scroll: PhysicalRect,
-    pub(crate) ink: PhysicalRect,
-}
-
-pub(crate) fn plan_overflow(style: &BoxStyle, inline: f32, plan: Plan) -> LineOverflow {
-    let container = PhysicalSize { width: inline, height: 0.0 };
-    let direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
-    let origin = plan.band.0 + plan.indent + align(style, plan);
-    let used = (plan.used - plan.trailing).max(0.0);
-    LineOverflow {
-        scroll: logical_rect(origin, plan.block, used, plan.height, container, style.writing_mode, direction),
-        ink: logical_rect(plan.band.0, plan.block, plan.band.1 - plan.band.0, plan.height, container, style.writing_mode, direction),
-    }
-}
-
-pub(crate) fn lines_overflow(plans: &[Plan], style: &BoxStyle, inline: f32) -> LineOverflow {
-    let mut scroll: Option<PhysicalRect> = None;
-    let mut ink: Option<PhysicalRect> = None;
-    for plan in plans {
-        if plan.hidden { continue; }
-        let one = plan_overflow(style, inline, *plan);
-        scroll = Some(scroll.map_or(one.scroll, |a| union_rect(a, one.scroll)));
-        if plan.visible {
-            ink = Some(ink.map_or(one.ink, |a| union_rect(a, one.ink)));
-        }
-    }
-    let zero = PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
-    LineOverflow { scroll: scroll.unwrap_or(zero), ink: ink.unwrap_or(zero) }
 }
 
 #[derive(Clone, Copy)]

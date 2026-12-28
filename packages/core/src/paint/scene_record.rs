@@ -585,37 +585,24 @@ impl RecordingScene {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn op_stream(&self) -> &[u8] {
         &self.buf
     }
 
-    pub fn op_count(&self) -> u32 {
-        self.op_count
-    }
+    #[cfg(test)]
     pub fn fill_count(&self) -> u32 {
         self.op_counts[OP_FILL]
     }
-    pub fn stroke_count(&self) -> u32 {
-        self.op_counts[OP_STROKE]
-    }
-    pub fn push_layer_count(&self) -> u32 {
-        self.op_counts[OP_PUSH_LAYER]
-    }
-    pub fn push_clip_layer_count(&self) -> u32 {
-        self.op_counts[OP_PUSH_CLIP_LAYER]
-    }
-    pub fn pop_layer_count(&self) -> u32 {
-        self.op_counts[OP_POP_LAYER]
-    }
+    #[cfg(test)]
     pub fn glyph_run_count(&self) -> u32 {
         self.glyph_run_count
     }
+    #[cfg(test)]
     pub fn glyph_count(&self) -> u64 {
         self.glyph_count
     }
-    pub fn font_count(&self) -> usize {
-        self.fonts.len()
-    }
+    #[cfg(test)]
     pub fn image_count(&self) -> usize {
         self.images.len()
     }

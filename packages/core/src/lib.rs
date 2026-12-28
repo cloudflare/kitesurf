@@ -831,9 +831,6 @@ pub struct DomHandle {
     sticky_collected: Cell<bool>,
     /// True when `set_page_scroll` deferred sticky pin updates while layout was dirty.
     sticky_scroll_dirty: Cell<bool>,
-    /// Sticky nodes from the previous layout, so a node that stops being sticky has its pin
-    /// offset cleared.
-    pinned_nodes: RefCell<Vec<NodeId>>,
     /// Page scroll position that sticky offsets are computed against.
     page_scroll: Cell<layout::sticky::PageScroll>,
     /// Resolved top, right, bottom, and left sticky insets per node, for computed style.
@@ -1233,7 +1230,6 @@ impl DomHandle {
             sticky_nodes: RefCell::new(Vec::new()),
             sticky_collected: Cell::new(false),
             sticky_scroll_dirty: Cell::new(false),
-            pinned_nodes: RefCell::new(Vec::new()),
             page_scroll: Cell::new(Default::default()),
             sticky_insets: RefCell::new(HashMap::new()),
             template_contents: RefCell::new(HashMap::new()),
@@ -1677,22 +1673,6 @@ impl DomHandle {
         let slot = usize::from(animation_only);
         counts[slot] = counts[slot].saturating_add(1);
         self.resolve_counts.set(counts);
-    }
-
-    fn connected_node_id(&self, node_id: u32) -> Option<NodeId> {
-        let internal_id = self.resolve_node_id(node_id)?;
-        let Ok(doc) = self.doc.try_borrow() else {
-            return None;
-        };
-        let root_id = doc.root();
-        let mut current = Some(internal_id);
-        while let Some(id) = current {
-            if id == root_id {
-                return Some(internal_id);
-            }
-            current = doc.links(id).and_then(|links| links.parent);
-        }
-        None
     }
 
     /// Restyles without layout when styles are dirty, starting any pending `@font-face` fetches.

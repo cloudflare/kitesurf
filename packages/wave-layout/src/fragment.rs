@@ -570,11 +570,6 @@ impl Fragment {
     }
 
     #[inline]
-    pub(crate) fn has_custom_scroll(&self) -> bool {
-        self.flags & FLAG_CUSTOM_SCROLL != 0
-    }
-
-    #[inline]
     pub fn ink_overflow(&self, tree: &FragmentTree) -> PhysicalRect {
         if self.flags & FLAG_CUSTOM_INK == 0 {
             return self.border_local();
@@ -850,8 +845,6 @@ pub(crate) struct EvictedLayout {
     pub(crate) lines_end: f32,
     pub(crate) shift: (f32, f32),
     pub(crate) partial: Option<PartialLines>,
-    /// The element whose box lays this text out again, when the fragment has no node of its own.
-    pub(crate) node: Option<NodeId>,
 }
 
 /// A record of cold data that new fragments are compared with. Its owner may still change it, until
@@ -1034,14 +1027,6 @@ impl FragmentTree {
             .reserve(other.node_first_fragment.len());
         self.inline_node_fragment
             .reserve(other.inline_node_fragment.len());
-    }
-    /// Make room for `count` fragments before a fresh layout writes them, so the tree's
-    /// vectors and per-fragment maps do not grow in steps.
-    pub(crate) fn reserve_fragments(&mut self, count: usize) {
-        self.rare.reserve(count);
-        self.alloc_order.reserve(count);
-        self.node_first_fragment.reserve(count);
-        self.evicted_layouts.reserve(count);
     }
     /// The number of fragment ids given out so far, with those of dropped fragments. Every id is
     /// below it, so it is the length of a table by fragment.
@@ -1481,16 +1466,8 @@ impl FragmentTree {
             lines_end,
             shift: (0.0, 0.0),
             partial: None,
-            node: None,
         };
         self.evicted_layouts.insert(id, layout);
-    }
-
-    /// Name the node whose box lays the text of `id` out again, for a leaf-only box tree.
-    pub(crate) fn set_evicted_node(&mut self, id: FragmentId, node: NodeId) {
-        if let Some(layout) = self.evicted_layouts.get_mut(&id) {
-            layout.node = Some(node);
-        }
     }
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {

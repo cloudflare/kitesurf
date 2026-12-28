@@ -271,25 +271,6 @@ pub(crate) fn composed_transform_for_node(doc: &WaveDoc, node_id: NodeId) -> Opt
     })
 }
 
-pub(crate) fn doc_position(doc: &WaveDoc, node: NodeId) -> PhysicalPoint {
-    let page = page_scroll(doc);
-    let scroll = doc.layout.scroll();
-    doc.layout
-        .with_view(&doc.dom, |view| {
-            let piece = view.first_piece(node)?;
-            let rect = view.absolute_border_rect(piece, scroll)?;
-            Some(PhysicalPoint {
-                x: rect.x + page.x,
-                y: rect.y + page.y,
-            })
-        })
-        .unwrap_or_default()
-}
-
-pub(crate) fn text_node_rect(doc: &WaveDoc, node: NodeId) -> Option<Rect> {
-    text_node_rect_with_scroll(doc, node, doc.layout.scroll())
-}
-
 fn text_node_rect_with_scroll(doc: &WaveDoc, node: NodeId, scroll: &ScrollState) -> Option<Rect> {
     let page = page_scroll(doc);
     let rect = doc
@@ -305,10 +286,6 @@ pub(crate) fn client_rects(doc: &WaveDoc, node: NodeId) -> Vec<Rect> {
         .into_iter()
         .map(|rect| rect_from_viewport(rect, page))
         .collect()
-}
-
-pub(crate) fn node_y_ranges(doc: &WaveDoc) -> Vec<(NodeId, f32, f32)> {
-    doc.layout.with_view(&doc.dom, |view| view.node_y_ranges())
 }
 
 pub(crate) fn physical_rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {

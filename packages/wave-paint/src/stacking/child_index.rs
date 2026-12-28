@@ -8,7 +8,7 @@ use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use crate::box_styles::BoxStyles;
 use super::{
-    compute_style_facts, dense_slot, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
+    compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
 };
 
 const INDEX_CHILD_THRESHOLD: usize = 4;

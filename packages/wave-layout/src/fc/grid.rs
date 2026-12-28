@@ -3760,51 +3760,6 @@ fn def_at<'d>(
         .unwrap_or_else(|| auto_def(auto, i, offset, defs.len()))
 }
 
-/// Where each run of equal tracks starts. Item edges split runs, so an item covers whole runs.
-pub(crate) fn run_starts(
-    defs: &[TrackSize],
-    auto: &[TrackSize],
-    count: usize,
-    offset: usize,
-    items: &[Item],
-    axis: Axis,
-) -> Vec<usize> {
-    let count = count.min(MAX_TRACKS);
-    let mut edges = vec![false; count + 1];
-    for item in items {
-        let start = start_of(item, axis);
-        for line in [start, start.saturating_add(span_of(item, axis))] {
-            if let Some(edge) = edges.get_mut(line) {
-                *edge = true;
-            }
-        }
-    }
-    let def = |i| def_at(defs, auto, offset, i);
-    (0..count)
-        .filter(|&i| i == 0 || edges[i] || def(i) != def(i - 1))
-        .collect()
-}
-
-/// The tracks of an axis with one entry for each run.
-pub(crate) fn tracks_of_runs(
-    defs: &[TrackSize],
-    auto: &[TrackSize],
-    count: usize,
-    offset: usize,
-    basis: Option<f32>,
-    starts: &[usize],
-) -> Vec<Track> {
-    let ends = starts.iter().skip(1).copied();
-    starts
-        .iter()
-        .zip(ends.chain([count.min(MAX_TRACKS)]))
-        .map(|(&start, end)| Track {
-            count: end - start,
-            ..Track::new(def_at(defs, auto, offset, start), basis, start)
-        })
-        .collect()
-}
-
 pub(crate) fn tracks_from_defs(
     defs: &[TrackSize],
     auto: &[TrackSize],

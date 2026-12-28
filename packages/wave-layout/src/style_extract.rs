@@ -3053,15 +3053,6 @@ fn font_feature_settings(
         .collect()
 }
 
-/// Whether a computed style is inline, and whether its position is static.
-pub(crate) fn inline_position(cv: &ComputedValues) -> (bool, bool) {
-    let b = cv.get_box();
-    (
-        display_mode(b.display) == DisplayMode::Inline,
-        position_kind(b.position) == PositionKind::Static,
-    )
-}
-
 fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> VerticalAlign {
     match shift {
         BaselineShift::Keyword(keyword) => match keyword {
@@ -3677,9 +3668,6 @@ fn read_calcs<R>(f: impl FnOnce(&CalcTables) -> R) -> Option<R> {
     Some(f(&tables))
 }
 
-/// Tables live with each layout engine now; nothing process-global remains to clear.
-pub fn clear_interned_calcs() {}
-
 /// The bucket of an interned `calc()`: its `(px, pct)` line, which `calc_parts` derives from it.
 fn calc_fingerprint(px: f32, pct: f32) -> u64 {
     (u64::from(hash_f32_bits(px)) << 32) | u64::from(hash_f32_bits(pct))
@@ -4005,23 +3993,6 @@ fn anchor_side_value(side: &StyloAnchorSide) -> AnchorSide {
         StyloAnchorSide::Keyword(AnchorSideKeyword::SelfStart) => AnchorSide::SelfStart,
         StyloAnchorSide::Keyword(AnchorSideKeyword::SelfEnd) => AnchorSide::SelfEnd,
         StyloAnchorSide::Keyword(AnchorSideKeyword::Center) => AnchorSide::Center,
-    }
-}
-
-fn anchor_side_tag(side: AnchorSide) -> u8 {
-    match side {
-        AnchorSide::Inside => 0,
-        AnchorSide::Outside => 1,
-        AnchorSide::Top => 2,
-        AnchorSide::Right => 3,
-        AnchorSide::Bottom => 4,
-        AnchorSide::Left => 5,
-        AnchorSide::Start => 6,
-        AnchorSide::End => 7,
-        AnchorSide::SelfStart => 8,
-        AnchorSide::SelfEnd => 9,
-        AnchorSide::Center => 10,
-        AnchorSide::Percent(_) => 11,
     }
 }
 

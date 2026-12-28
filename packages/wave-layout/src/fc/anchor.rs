@@ -791,7 +791,7 @@ mod tests {
         assert!(bits.contains(first.index()));
         assert!(bits.contains(far.index()));
         assert!(!bits.contains(missing.index()));
-        assert!(!bits.contains(BoxId::NONE.index()));
+        assert!(!bits.contains(u32::MAX - 1));
         bits.clear();
         assert!(!bits.contains(first.index()));
         assert!(!bits.contains(far.index()));

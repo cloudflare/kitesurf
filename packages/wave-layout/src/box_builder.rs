@@ -18,7 +18,6 @@ use wave_dom::flat_tree::{flat_parent, for_each_flat_child, light_children};
 use wave_dom::{Document, NaturalSize, NodeId, NodeKind};
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::fonts::FontRegistry;
-use wave_text::TextContext;
 use markup5ever::{local_name, LocalName};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;

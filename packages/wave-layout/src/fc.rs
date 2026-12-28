@@ -362,21 +362,6 @@ impl<'a> LayoutCtx<'a> {
         combine_cache_hash(hash, bits)
     }
 
-    /// The room-free and room-reading keys of an intrinsic width answer.
-    pub(crate) fn intrinsic_keys(
-        &self,
-        box_id: BoxId,
-        style_id: StyleId,
-        space: &ConstraintSpace,
-        cell: bool,
-    ) -> (u64, u64) {
-        let free_salt = if cell { FREE_CELL_SIZES } else { FREE_SIZES };
-        let full_salt = if cell { CELL_SIZES } else { 0 };
-        let free = self.room_free_hash(box_id, style_id, space) ^ free_salt;
-        let full = self.cache_hash(box_id, style_id, space) ^ full_salt;
-        (free, full)
-    }
-
     /// Compute intrinsic min/max-content inline sizes for `box_id`.
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn measure_intrinsic(&mut self, box_id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
@@ -521,12 +506,6 @@ impl<'a> LayoutCtx<'a> {
             BoxKind::TableColumn | BoxKind::TableColumnGroup => IntrinsicSizes::default(),
             BoxKind::Replaced => replaced_oof::measure_replaced(self, box_id, space),
         }
-    }
-
-    /// Lay out one box in its own space, with no floats from outside.
-    pub(crate) fn layout(&mut self, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
-        let mut exclusions = ExclusionSpace::new();
-        self.layout_child(box_id, space, &mut exclusions)
     }
 
     /// Lay out `box_id` within `space` and return its allocated fragment id.
@@ -887,13 +866,6 @@ impl<'a> LayoutCtx<'a> {
         self.last_block_is_solid = entry.flags & CACHE_FLAG_SOLID != 0;
         self.cache_hits += 1;
         Some(root)
-    }
-
-    pub(crate) fn apply_style_flags(&mut self, box_id: BoxId, frag_id: FragmentId) {
-        let Some(node) = self.boxes.get(box_id) else {
-            return;
-        };
-        self.apply_style_flags_of(node.style_id, node.node_id, node.kind, frag_id);
     }
 
     #[inline(never)]

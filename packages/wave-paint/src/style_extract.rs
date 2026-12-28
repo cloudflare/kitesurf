@@ -16,7 +16,7 @@ use style::values::computed::{
     BackgroundClip, BackgroundOrigin, BackgroundRepeat, BackgroundSize, Blend, BoxShadow, Color,
     ColorOrAuto, Filter, FontStyle as StyloFontStyle, Image, Isolation, Length, LengthPercentage,
     ImageLayerAttachment, Margin, NonNegativeLengthPercentage, ObjectFit, OutlineStyle, Position,
-    PositionOrAuto, TextDecorationLine, TextDecorationStyle,
+    PositionOrAuto, TextDecorationLine,
 };
 use style::values::generics::basic_shape::{
     ArcSize, ArcSweep, AxisEndPoint, CommandEndPoint, ControlPoint, ControlReference,
@@ -2798,7 +2798,6 @@ pub fn extract_text_decoration(cv: &ComputedValues, font_size: f32) -> Option<Te
         }
         _ => (font_size * 0.1).max(1.0),
     };
-    let _ = TextDecorationStyle::Solid;
     Some(TextDecorationSpec {
         flags,
         color,

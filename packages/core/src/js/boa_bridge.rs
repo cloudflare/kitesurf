@@ -1779,14 +1779,6 @@ fn v8_intrinsic_ctor_name_fn(v: &JsValue) -> Option<&'static str> {
     INTRINSIC_CTOR_NAMES.get(i as usize).copied()
 }
 
-fn v8_intrinsic_ctor_name(v: &JsValue) -> Option<&'static str> {
-    // Every name is a constructor, so only a function can match.
-    if !v.is_function() {
-        return None;
-    }
-    v8_intrinsic_ctor_name_fn(v)
-}
-
 // Page-supplied keys must not hash into a predictable bucket order, but foldhash's
 // 128-bit folded multiply is software `__ashlti3` on wasm32. A seeded FxHasher is one
 // multiply per word, and the seed keeps the order per isolate; a `usize` seed is one

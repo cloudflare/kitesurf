@@ -97,10 +97,6 @@ pub(crate) struct SvgMeasurements {
 }
 
 impl SvgMeasurements {
-    pub(crate) fn len(&self) -> usize {
-        self.svgs.len()
-    }
-
     pub(crate) fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.svgs.keys().copied()
     }

@@ -659,13 +659,6 @@ struct FragmentState {
 /// The innermost frame around a fragment, as an index into `frame_nodes`.
 type FrameHead = Option<u32>;
 
-fn dense_slot<T: Clone + Default>(vec: &mut Vec<T>, index: usize) -> &mut T {
-    if vec.len() <= index {
-        vec.resize(index + 1, T::default());
-    }
-    &mut vec[index]
-}
-
 impl FragmentState {
     fn begin(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);

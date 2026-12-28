@@ -78,9 +78,6 @@ const PREPARED_CACHE_BOXES: usize = 2048;
 pub struct BoxId(NonZeroU32);
 
 impl BoxId {
-    /// The id of a fragment whose block has no box in the box tree.
-    pub(crate) const NONE: Self = Self(NonZeroU32::MAX);
-
     /// Build an id from a zero-based arena index.
     pub fn from_index(index: u32) -> Option<Self> {
         index.checked_add(1).and_then(NonZeroU32::new).map(Self)
@@ -1836,23 +1833,13 @@ impl LayoutEngine {
         doc: &Document,
         text: &mut TextContext,
     ) -> usize {
-        self.ensure_visible_inline_shaped_inner(doc, text, false)
-    }
-
-    /// Shape visible text after a layout, deferring a giant paragraph to its first paint or read.
-    fn ensure_visible_inline_shaped_after_layout(
-        &mut self,
-        doc: &Document,
-        text: &mut TextContext,
-    ) -> usize {
-        self.ensure_visible_inline_shaped_inner(doc, text, true)
+        self.ensure_visible_inline_shaped_inner(doc, text)
     }
 
     fn ensure_visible_inline_shaped_inner(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
-        skip_giant: bool,
     ) -> usize {
         let _calcs = self.calcs.enter();
         let view = TextView {
@@ -1870,12 +1857,9 @@ impl LayoutEngine {
             let mut candidates = Vec::new();
             let mut cut_columns = FxHashSet::default();
             self.collect_cached_candidates(&mut cache, &mut cut_columns, &mut candidates);
-            let skipped = skip_giant && self.defer_giant_candidates(&mut candidates);
             if candidates.is_empty() {
                 self.evicted_inlines = Some(cache);
-                if !skipped {
-                    self.shaped_view = Some(view);
-                }
+                self.shaped_view = Some(view);
                 return 0;
             }
             self.shaped_view = None;
@@ -1883,9 +1867,7 @@ impl LayoutEngine {
                 self.reshape_candidates(doc, text, candidates, &mut cache);
             if is_valid && !pending {
                 self.evicted_inlines = Some(cache);
-                if !skipped {
-                    self.shaped_view = Some(view);
-                }
+                self.shaped_view = Some(view);
                 return reshaped;
             }
             if reshaped == 0 {
@@ -1897,12 +1879,9 @@ impl LayoutEngine {
         let mut cut_columns = FxHashSet::default();
         let mut candidates = Vec::new();
         let mut cache = self.collect_tree_evicted(reuse, &mut cut_columns, &mut candidates);
-        let skipped = skip_giant && self.defer_giant_candidates(&mut candidates);
         if candidates.is_empty() {
             self.evicted_inlines = Some(cache);
-            if !skipped {
-                self.shaped_view = Some(view);
-            }
+            self.shaped_view = Some(view);
             return total_reshaped;
         }
         self.shaped_view = None;
@@ -1910,43 +1889,9 @@ impl LayoutEngine {
             self.reshape_candidates(doc, text, candidates, &mut cache);
         if is_valid && !pending {
             self.evicted_inlines = Some(cache);
-            if !skipped {
-                self.shaped_view = Some(view);
-            }
+            self.shaped_view = Some(view);
         }
         total_reshaped + reshaped
-    }
-
-    /// Drop giant reshapes from `candidates`, telling whether one was dropped.
-    fn defer_giant_candidates(&self, candidates: &mut Vec<ReshapeCandidate>) -> bool {
-        let before = candidates.len();
-        candidates.retain(|candidate| !self.is_giant_inline(candidate.id));
-        candidates.len() != before
-    }
-
-    /// Whether `id` is a horizontal inline root tall enough to cost more than its band.
-    fn is_giant_inline(&self, id: FragmentId) -> bool {
-        let Some(fragment) = self.fragments.get(id) else {
-            return false;
-        };
-        let Some(layout) = self.fragments.evicted_layout(id) else {
-            return false;
-        };
-        if layout.space.writing_mode.is_vertical() || self.outermost_columns(id).is_some() {
-            return false;
-        }
-        let height = self.height_with_overflow(fragment);
-        if height <= GIANT_MIN_VIEWPORTS * self.last_viewport.1.max(1.0) {
-            return false;
-        }
-        let lines = match fragment.payload() {
-            FragmentPayload::EvictedInline { line_count } => line_count as usize,
-            FragmentPayload::LineRange { len, .. } => layout
-                .partial
-                .map_or(len as usize, |partial| partial.line_count as usize),
-            _ => return false,
-        };
-        lines > GIANT_MIN_LINES
     }
 
     /// Reshape the candidates of one view, updating `cache` when the reshapes only changed their

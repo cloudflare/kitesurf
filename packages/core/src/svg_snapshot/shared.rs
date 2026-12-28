@@ -89,10 +89,6 @@ pub(crate) struct InlineSvgs {
 }
 
 impl InlineSvgs {
-    pub(crate) fn len(&self) -> usize {
-        self.shown.len() + self.outdated.len()
-    }
-
     pub(crate) fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.shown
             .keys()

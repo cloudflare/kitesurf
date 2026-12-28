@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use url::Url;
@@ -159,20 +159,8 @@ pub struct KitesurfNetProvider {
     deliveries: Mutex<Vec<Delivery>>,
 }
 
-static LIVE_PROVIDERS: AtomicUsize = AtomicUsize::new(0);
-
-impl Drop for KitesurfNetProvider {
-    fn drop(&mut self) {
-        if LIVE_PROVIDERS.fetch_sub(1, Ordering::Relaxed) == 1 {
-            #[cfg(target_arch = "wasm32")]
-            wave_layout::style_extract::clear_interned_calcs();
-        }
-    }
-}
-
 impl Default for KitesurfNetProvider {
     fn default() -> Self {
-        LIVE_PROVIDERS.fetch_add(1, Ordering::Relaxed);
         Self {
             next_id: Mutex::new(1),
             pending: Mutex::new(HashMap::new()),

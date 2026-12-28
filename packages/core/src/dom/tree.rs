@@ -223,26 +223,13 @@ fn collect_preorder(
     start: NodeId,
     out: &mut Vec<u32>,
     node_handles: &mut NodeHandleMap,
-    with_pseudos: bool,
 ) {
     let mut stack: Vec<NodeId> = Vec::new();
     let push_children = |id: NodeId, stack: &mut Vec<NodeId>| {
         if doc.links(id).is_none() {
             return;
         }
-        let after = if with_pseudos {
-            doc.pe_by_index(id, 0)
-        } else {
-            None
-        };
-        let before = if with_pseudos {
-            doc.pe_by_index(id, 1)
-        } else {
-            None
-        };
-        stack.extend(after);
         push_children_rev(doc, id, stack);
-        stack.extend(before);
     };
     push_children(start, &mut stack);
     while let Some(id) = stack.pop() {
@@ -257,16 +244,7 @@ pub(crate) fn collect_descendants(
     out: &mut Vec<u32>,
     node_handles: &mut NodeHandleMap,
 ) {
-    collect_preorder(doc, start, out, node_handles, false);
-}
-
-pub(crate) fn collect_descendants_with_pseudos(
-    doc: &Document,
-    start: NodeId,
-    out: &mut Vec<u32>,
-    node_handles: &mut NodeHandleMap,
-) {
-    collect_preorder(doc, start, out, node_handles, true);
+    collect_preorder(doc, start, out, node_handles);
 }
 
 pub(crate) use wave_dom::serialize::{

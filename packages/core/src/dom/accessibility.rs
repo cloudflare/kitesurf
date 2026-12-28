@@ -837,7 +837,6 @@ enum ChildStage {
     Start,
     Shadow,
     Light,
-    Done,
 }
 
 /// A sibling cursor over a node's buildable children: shadow children first, then light ones.
@@ -948,7 +947,6 @@ impl<'a> Context<'a> {
                         return Some(AxNode::Dom(child));
                     }
                 }
-                ChildStage::Done => return None,
             }
         }
     }
