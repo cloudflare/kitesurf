@@ -68,7 +68,7 @@ miri_wind_test(
 
 miri_wind_test(
     name = "wind_dispatch_jumps",
-    expect_output = "test miri_tests::miri_dispatch_arithmetic_and_jumps ... ok",
+    expect_output = "test result: ok. 1 passed; 0 failed",
     test_args = [
         "miri_tests::miri_dispatch_arithmetic_and_jumps",
         "--exact",
@@ -77,7 +77,7 @@ miri_wind_test(
 
 miri_wind_test(
     name = "wind_globals_upvalues",
-    expect_output = "test miri_tests::miri_globals_and_upvalues ... ok",
+    expect_output = "test result: ok. 1 passed; 0 failed",
     test_args = [
         "miri_tests::miri_globals_and_upvalues",
         "--exact",
@@ -86,7 +86,7 @@ miri_wind_test(
 
 miri_wind_test(
     name = "wind_elements",
-    expect_output = "test miri_tests::miri_elements_and_typed_arrays ... ok",
+    expect_output = "test result: ok. 1 passed; 0 failed",
     test_args = [
         "miri_tests::miri_elements_and_typed_arrays",
         "--exact",
@@ -95,7 +95,7 @@ miri_wind_test(
 
 miri_wind_test(
     name = "wind_ic",
-    expect_output = "test miri_tests::miri_ic_monomorphic_and_pic ... ok",
+    expect_output = "test result: ok. 1 passed; 0 failed",
     test_args = [
         "miri_tests::miri_ic_monomorphic_and_pic",
         "--exact",
