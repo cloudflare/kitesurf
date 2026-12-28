@@ -12891,7 +12891,7 @@ a:link { color: rgb(2, 3, 4); }
             .expect("query")
             .expect("use");
         let custom_ns = Namespace::from("urn:custom");
-        assert!(doc.set_attr_with_custom_ns_public(
+        assert!(doc.set_attr_with_custom_ns(
             svg_use,
             LocalName::from("mark"),
             NamespaceId::Custom,
