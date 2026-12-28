@@ -245,6 +245,7 @@ it("strips remote x-kitesurf-* headers on cross-origin SVG image passthrough", a
   expect(response.headers.get("x-kitesurf-resource-key")).toBeNull();
   expect(response.headers.get("x-kitesurf-image-width")).toBeNull();
   expect(response.headers.get("x-kitesurf-image-height")).toBeNull();
+  expect(response.headers.get("x-kitesurf-cors")).toBe("opaque");
 });
 
 it("hides forbidden response headers from a page-realm response", async () => {

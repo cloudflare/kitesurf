@@ -1768,6 +1768,12 @@ function isCandidateClean(url: string, baseHref: string, docOrigin: string): boo
 }
 /** Whether the `<img>` node `id` has only same-origin, data: or blob: sources. */
 export function isImageOriginClean(id: number, src: string): boolean {
+  // Outside the cache below: a load finishes without a DOM mutation.
+  try {
+    if (!dom.imageBytesAreOriginClean(id)) return false;
+  } catch {
+    return false;
+  }
   const seq = getInternalState().mutationSeq | 0;
   const base = documentBase();
   const loaderHref = getDocumentUrl();
@@ -3004,7 +3010,7 @@ function buildContextImpl(canvas: CanvasHost) {
       // propagates its taint, and copying would paint a clean empty tile.
       let patternSrc: CanvasImageSource = src;
       let snapshotCanvas: CanvasElementLike | null = null;
-      let clean = true;
+      let clean = false;
       if (src.kind === "canvas") {
         try {
           clean = !!dom.canvasIsOriginClean(src.id);
@@ -3389,7 +3395,7 @@ export function isImageBitmapOriginClean(bitmap: object): boolean {
   try {
     return Reflect.get(bitmap, "originClean") !== false;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -3618,14 +3624,16 @@ function sourceOriginClean(source: unknown): boolean {
     try {
       return dom.canvasIsOriginClean(source._id) !== false;
     } catch {
-      return true;
+      return false;
     }
   }
   if (isImageElementLike(source)) {
     try {
       const info = dom.canvasSourceInfo(source._id);
       if (info && info.kind === "img") return isImageOriginClean(source._id, info.src);
-    } catch {}
+    } catch {
+      return false;
+    }
   }
   return true;
 }

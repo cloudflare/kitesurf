@@ -575,6 +575,7 @@ type FetchResult =
       bytes: Uint8Array;
       opaqueImage: OpaqueImage | null;
       cors: "clean" | "opaque";
+      crossOrigin: boolean;
       fontKey: string;
     }
   | { ok: false };
@@ -649,10 +650,9 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
     }
     // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
     // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
+    const corsVerdict = responseHeaderGet(response, "x-kitesurf-cors");
     const cors =
-      url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
-        ? ("clean" as const)
-        : ("opaque" as const);
+      url.startsWith("data:") || corsVerdict === "clean" ? ("clean" as const) : ("opaque" as const);
     const bytes = new NativeUint8Array(await responseArrayBuffer(response));
     const slotMs = slotStartedAt - queuedAt;
     const fetchMs = Date.now() - slotStartedAt;
@@ -672,6 +672,7 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
       bytes,
       opaqueImage: readOpaqueImage(response),
       cors,
+      crossOrigin: corsVerdict === "opaque",
       fontKey: readFontKey(response),
     };
   } catch {
@@ -961,7 +962,7 @@ export async function fetchResource(
     }
 
     const dom = state.dom as {
-      deliverResource?: (id: number, bytes: Uint8Array) => boolean;
+      deliverResource?: (id: number, bytes: Uint8Array, crossOrigin: boolean) => boolean;
       deliverFontResource?: (id: number, bytes: Uint8Array, key: string) => boolean;
       deliverResourceMeta?: (id: number, key: string, w: number, h: number) => boolean;
       deliverResourceError?: (id: number) => void;
@@ -980,7 +981,7 @@ export async function fetchResource(
             result.fontKey,
           ]) as boolean;
         }
-        return nativeApply(nativeDeliverResource, dom, [id, bytes]) as boolean;
+        return nativeApply(nativeDeliverResource, dom, [id, bytes, result.crossOrigin]) as boolean;
       };
       const pending = runPageTaskWhenUnpaused(() => {
         const imageNodes = snapshotImageNodes();

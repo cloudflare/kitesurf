@@ -73,12 +73,10 @@ function canvasPngBytes(canvas: HTMLCanvasElement): Uint8Array | null {
 // canvas before this check. Readback from a tainted canvas throws SecurityError.
 // https://html.spec.whatwg.org/#concept-canvas-origin-clean
 function ensureCanvasOriginClean(canvas: HTMLCanvasElement): void {
-  let clean = true;
+  let clean = false;
   try {
     clean = !!dom.canvasIsOriginClean(canvas._id);
-  } catch {
-    clean = true;
-  }
+  } catch {}
   if (!clean) {
     throw new (ksGlobal.DOMException || Error)(
       "The canvas has been tainted by cross-origin data.",

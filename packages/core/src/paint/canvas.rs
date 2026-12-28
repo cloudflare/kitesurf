@@ -374,6 +374,21 @@ impl DomHandle {
             .unwrap_or_default()
     }
 
+    /// False when the `<img>` holds an SVG whose bytes came from another origin, which a redirect
+    /// can cause whatever its URL says. Other images from another origin keep no pixels.
+    #[wasm_bindgen(js_name = "imageBytesAreOriginClean")]
+    pub fn image_bytes_are_origin_clean(&self, node_id: u32) -> bool {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let Ok(doc) = self.doc.try_borrow() else {
+            return false;
+        };
+        doc.get_node(internal_id)
+            .and_then(|node| node.element_data())
+            .is_some_and(|element| element.svg_image_data().is_none_or(|svg| svg.origin_clean))
+    }
+
     #[wasm_bindgen(js_name = "canvasIsOriginClean")]
     pub fn canvas_is_origin_clean(&self, node_id: u32) -> bool {
         let clean_2d = match self.canvas2d.try_borrow() {

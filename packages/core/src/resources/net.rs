@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use blitz_dom::net::kitesurf_set_pending_image;
+use blitz_dom::net::{kitesurf_set_pending_cross_origin, kitesurf_set_pending_image};
 use blitz_traits::net::{http, Bytes, NetHandler, NetProvider, Request};
 
 use wasm_bindgen::prelude::*;
@@ -347,6 +347,7 @@ pub fn deliver_bytes(
     bytes: Vec<u8>,
     resource_key: u64,
     dims: Option<(u32, u32)>,
+    cross_origin: bool,
 ) -> bool {
     let Some(req) = provider.take_pending(request_id) else {
         return false;
@@ -358,8 +359,10 @@ pub fn deliver_bytes(
     };
     let (w, h) = dims.unwrap_or((0, 0));
     kitesurf_set_pending_image(resource_key, w, h);
+    kitesurf_set_pending_cross_origin(cross_origin);
     req.handler.bytes(req.url, Bytes::from(bytes));
     kitesurf_set_pending_image(0, 0, 0);
+    kitesurf_set_pending_cross_origin(false);
     true
 }
 

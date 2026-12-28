@@ -77,9 +77,11 @@ impl DomHandle {
             .is_ok_and(|mut d| d.as_mut().text_uses_codepoints(&pairs))
     }
 
+    /// `cross_origin` marks image bytes from another origin: they paint, but script must not read
+    /// their pixels back through a canvas.
     #[wasm_bindgen(js_name = "deliverResource")]
-    pub fn deliver_resource(&self, request_id: u32, bytes: Vec<u8>) -> bool {
-        self.deliver_inner(request_id, bytes, 0, None)
+    pub fn deliver_resource(&self, request_id: u32, bytes: Vec<u8>, cross_origin: bool) -> bool {
+        self.deliver_inner(request_id, bytes, 0, None, cross_origin)
     }
 
     #[wasm_bindgen(js_name = "deliverResourceMeta")]
@@ -96,7 +98,7 @@ impl DomHandle {
         if key == 0 || width == 0 || height == 0 {
             return false;
         }
-        self.deliver_inner(request_id, Vec::new(), key, Some((width, height)))
+        self.deliver_inner(request_id, Vec::new(), key, Some((width, height)), true)
     }
 
     #[wasm_bindgen(js_name = "deliverFontResource")]
@@ -107,7 +109,7 @@ impl DomHandle {
         resource_key: &str,
     ) -> bool {
         let key = resource_key.parse::<u64>().unwrap_or(0);
-        self.deliver_inner(request_id, bytes, key, None)
+        self.deliver_inner(request_id, bytes, key, None, false)
     }
 
     fn deliver_inner(
@@ -116,9 +118,16 @@ impl DomHandle {
         bytes: Vec<u8>,
         key: u64,
         dims: Option<(u32, u32)>,
+        cross_origin: bool,
     ) -> bool {
-        let dispatched =
-            crate::resources::net::deliver_bytes(&self.net_provider, request_id, bytes, key, dims);
+        let dispatched = crate::resources::net::deliver_bytes(
+            &self.net_provider,
+            request_id,
+            bytes,
+            key,
+            dims,
+            cross_origin,
+        );
         if dispatched {
             if let Ok(mut d) = self.doc.try_borrow_mut() {
                 self.drain_document_messages(d.as_mut());

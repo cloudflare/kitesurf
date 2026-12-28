@@ -3525,12 +3525,10 @@ class WebGlContextBase {
     }
     if (!info) return;
     if (info.kind === "canvas") {
-      let clean = true;
+      let clean = false;
       try {
         clean = handle.canvasIsOriginClean?.(id) !== false;
-      } catch {
-        clean = true;
-      }
+      } catch {}
       if (!clean) {
         throw securityError();
       }

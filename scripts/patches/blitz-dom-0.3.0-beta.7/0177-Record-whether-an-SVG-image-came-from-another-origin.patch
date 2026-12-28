@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 16:17:50 +0000
+Subject: [PATCH] Record whether an SVG image came from another origin
+
+Blitz parses a cross-origin SVG from its bytes, unlike a raster image, which arrives as dimensions only. The embedder stages the origin around the delivery and SvgImageData carries it, so a canvas upload can refuse the pixels whatever URL the element names.
+---
+ src/net.rs      | 14 +++++++++++++-
+ src/node/svg.rs |  3 +++
+ src/util.rs     |  2 ++
+ 3 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/net.rs b/src/net.rs
+index 20381bf..3bc99ec 100644
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -939,6 +939,15 @@ thread_local! {
+     /// no trait signature has to change.
+     static KITESURF_PENDING_IMAGE: std::cell::Cell<(u64, u32, u32)> =
+         const { std::cell::Cell::new((0, 0, 0)) };
++    /// Whether the delivery currently being parsed came from another origin.
++    static KITESURF_PENDING_CROSS_ORIGIN: std::cell::Cell<bool> =
++        const { std::cell::Cell::new(false) };
++}
++
++/// Stage whether the next image parse holds bytes from another origin. Clear it after the
++/// delivery, like [`kitesurf_set_pending_image`].
++pub fn kitesurf_set_pending_cross_origin(cross_origin: bool) {
++    KITESURF_PENDING_CROSS_ORIGIN.with(|flag| flag.set(cross_origin));
+ }
+
+ /// Stage the key + dimensions the next dims-only image parse
+@@ -1094,7 +1103,10 @@ impl ImageHandler {
+                 })
+                 .map(String::into_bytes);
+             match parse_svg(rewritten.as_deref().unwrap_or(&bytes), &self.font_ctx, None) {
+-                Ok(svg) => return Ok(Resource::Svg(self.kind, svg)),
++                Ok(mut svg) => {
++                    svg.origin_clean = !KITESURF_PENDING_CROSS_ORIGIN.with(|flag| flag.get());
++                    return Ok(Resource::Svg(self.kind, svg));
++                }
+                 Err(e) => e.to_string(),
+             }
+         };
+diff --git a/src/node/svg.rs b/src/node/svg.rs
+index 4c3823e..bf1fd32 100644
+--- a/src/node/svg.rs
++++ b/src/node/svg.rs
+@@ -94,6 +94,8 @@ pub struct SvgImageData {
+     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+     /// The `ks-svg-internal-<k>-` prefix number of an inline SVG snapshot.
+     pub(crate) snapshot_prefix: Option<u32>,
++    /// False when the bytes came from another origin, so script must not read the pixels.
++    pub origin_clean: bool,
+ }
+
+ impl SvgImageData {
+@@ -151,6 +153,7 @@ impl SvgImageData {
+             tree: Arc::new(tree),
+             intrinsic_dimensions,
+             snapshot_prefix: None,
++            origin_clean: true,
+         };
+
+         // Keep usvg's viewport aligned with the CSS natural dimensions. usvg
+diff --git a/src/util.rs b/src/util.rs
+index 67a8157..6af053e 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -79,6 +79,8 @@ impl WeakSvg {
+             tree: self.tree.upgrade()?,
+             intrinsic_dimensions: self.intrinsic_dimensions,
+             snapshot_prefix: self.snapshot_prefix,
++            // The cache is keyed by content; each load states the origin of its own bytes.
++            origin_clean: true,
+         })
+     }
+ }

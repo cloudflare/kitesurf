@@ -961,6 +961,13 @@ fn img_origin_clean(handle: &DomHandle, internal_id: NodeId) -> bool {
     let Some(element) = node.element_data() else {
         return false;
     };
+    // A same-origin URL can redirect elsewhere, so the loaded bytes decide before the URLs do.
+    if element
+        .svg_image_data()
+        .is_some_and(|svg| !svg.origin_clean)
+    {
+        return false;
+    }
     let mut clean = true;
     let mut visit = |url: &str| {
         if !candidate_origin_clean(url, &loader_href, &doc_origin) {

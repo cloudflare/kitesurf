@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import type { Page } from "@cloudflare/puppeteer";
+
 import { expect, test } from "./harness";
 import { decodePng } from "./png";
 import { setContent } from "./set-content";
@@ -527,3 +529,60 @@ void main() {
   expect(out.p2).toEqual([0, 255, 0, 255]);
   expect(out.proxyReads).toBeGreaterThan(0);
 }, 120_000);
+
+type UploadPath = "image" | "bitmap" | "canvas";
+
+// Reads the texel an <img> uploads, directly or through a copy, or null when it is refused.
+async function uploadedTexel(page: Page, src: string, path: UploadPath): Promise<number[] | null> {
+  const readTexel = async (url: string, path: UploadPath): Promise<number[] | null> => {
+    const image = document.createElement("img");
+    document.body.append(image);
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("the image did not load"));
+      image.src = url;
+    });
+    const gl = document.createElement("canvas").getContext("webgl");
+    if (!gl) throw new Error("WebGL 1 context is unavailable");
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    try {
+      let source: TexImageSource = image;
+      if (path === "bitmap") source = await createImageBitmap(image);
+      if (path === "canvas") {
+        source = document.createElement("canvas");
+        source.getContext("2d")?.drawImage(image, 0, 0);
+      }
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    } catch {
+      return null;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_2D,
+      gl.getParameter(gl.TEXTURE_BINDING_2D),
+      0,
+    );
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return null;
+    const texel = new Uint8Array(4);
+    gl.readPixels(10, 10, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, texel);
+    return Array.from(texel);
+  };
+  return await page.evaluate(readTexel, src, path);
+}
+
+test.for(["image", "bitmap", "canvas"] as const)(
+  "a redirect to another origin's SVG stays unreadable through %s",
+  async (path, { page }) => {
+    await page.goto("https://ks.invalid/__fixtures/image-paint.html", { waitUntil: "load" });
+    const svg = "/__fixtures/svg-document.svg?case=sized";
+    const redirect = (origin: string): string =>
+      `/__fixtures/loud-redirect?to=${encodeURIComponent(origin + svg)}`;
+
+    const sameOrigin = await uploadedTexel(page, redirect("https://ks.invalid"), path);
+    // A 2D canvas accepts an SVG image but paints nothing for it yet.
+    expect(sameOrigin).toEqual(path === "image" ? [0, 81, 195, 255] : [0, 0, 0, 0]);
+    expect(await uploadedTexel(page, redirect("https://ks-other.invalid"), path)).toBeNull();
+  },
+);

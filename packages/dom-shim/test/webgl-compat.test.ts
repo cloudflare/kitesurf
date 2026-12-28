@@ -239,6 +239,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
         canvasGetImageData: () => bridge.canvasPixels,
         canvasSourceInfo: () => bridge.canvasSource ?? null,
         canvasIsOriginClean: () => bridge.canvasOriginClean,
+        imageBytesAreOriginClean: () => true,
         webglMarkTainted: (nodeId: number) => {
           bridge.taintedIds.push(nodeId);
         },

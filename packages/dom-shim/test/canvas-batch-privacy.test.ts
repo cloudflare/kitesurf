@@ -23,6 +23,7 @@ vi.mock("../src/state.js", async (original) => ({
   getDocumentUrl: () => page.documentUrl,
   dom: {
     canvasSourceInfo: () => ({ kind: "img", src: image.src }),
+    imageBytesAreOriginClean: () => true,
     canvasApplyOps: (_id: number, json: string) => (batches.push(json), 1),
     querySelector: () => shimDom.baseId,
     nodeInfo: (id: number) => ({
