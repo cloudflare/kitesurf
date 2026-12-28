@@ -274,12 +274,12 @@ fn trailing_space(bytes: &[u8], from: usize) -> Option<Range<u32>> {
 
 impl FastAsciiClass {
     #[inline(always)]
-    pub(super) fn supports_capture_free(self) -> bool {
+    pub(super) fn supports_capture_free(&self) -> bool {
         !matches!(self, Self::Thousands)
     }
 
     #[inline(always)]
-    pub(super) fn supports_latin1(self) -> bool {
+    pub(super) fn supports_latin1(&self) -> bool {
         matches!(
             self,
             Self::LeadingByte(_) | Self::EdgeByte(_) | Self::AsciiClass { .. }
@@ -399,8 +399,8 @@ impl FastAsciiClass {
         }
     }
 
-    pub(super) fn find_first(self, bytes: &[u8], from: usize) -> Option<Range<u32>> {
-        match self {
+    pub(super) fn find_first(&self, bytes: &[u8], from: usize) -> Option<Range<u32>> {
+        match *self {
             Self::WordRun => find_first_run(bytes, from, is_word),
             Self::WordRunBounded => {
                 let mut i = from;

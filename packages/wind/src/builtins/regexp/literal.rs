@@ -236,6 +236,19 @@ fn replace_literal_core(
             last: last_start as u32..(last_start + 1) as u32,
         }));
     }
+    replace_literal_general(vm, pat_id, input, template, global)
+}
+
+/// Outlines the `LiteralBuf` and `find_lit` path so short single-byte ASCII replaces avoid
+/// the 64-byte stack array, 32-byte pattern buffer, and `Vec` drop `try_table`.
+#[inline(never)]
+fn replace_literal_general(
+    vm: &mut Vm,
+    pat_id: Sid,
+    input: Sid,
+    template: Sid,
+    global: bool,
+) -> Option<R<LiteralOutcome>> {
     let (Some(Text::Latin1(pat)), Some(Text::Latin1(with)), Some(Text::Latin1(haystack))) = (
         vm.heap.strings.text(pat_id),
         vm.heap.strings.text(template),

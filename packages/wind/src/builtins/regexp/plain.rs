@@ -301,12 +301,7 @@ pub(super) fn exec_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<Option<Re
         store_last_index_direct(vm, plain.id, plain.place, plain.last_index_raw, next)?;
     }
     if let Some(matched) = &matched {
-        legacy::record_captures(
-            vm,
-            input,
-            (matched.range.start, matched.range.end),
-            legacy::CaptureSpans::U32(&matched.captures),
-        );
+        legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
     }
     Ok(matched)
 }
@@ -330,15 +325,8 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
             let next = matched.as_ref().map_or(0, |matched| matched.range.end);
             store_last_index_direct(vm, id, place, raw_li, next)?;
         }
-        if let Some(matched) = &matched
-            && vm.heap.proto_of(id) == vm.intrinsics.regexp_proto
-        {
-            legacy::record_captures(
-                vm,
-                input,
-                (matched.range.start, matched.range.end),
-                legacy::CaptureSpans::U32(&matched.captures),
-            );
+        if let Some(matched) = &matched {
+            legacy::record_match_id(vm, id, input, matched);
         }
         return Ok(matched);
     }
@@ -364,15 +352,8 @@ pub(super) fn exec_raw(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<Option<
             let next = matched.as_ref().map_or(0, |matched| matched.range.end);
             set_li(vm, host, rx, next)?;
         }
-        if let Some(matched) = &matched
-            && vm.heap.proto_of(id) == vm.intrinsics.regexp_proto
-        {
-            legacy::record_captures(
-                vm,
-                input,
-                (matched.range.start, matched.range.end),
-                legacy::CaptureSpans::U32(&matched.captures),
-            );
+        if let Some(matched) = &matched {
+            legacy::record_match_id(vm, id, input, matched);
         }
         Ok(matched)
     })
@@ -524,14 +505,7 @@ fn exec_simple_array(
             if tracked {
                 store_last_index_direct(vm, id, place, raw_li, range.end as u32)?;
             }
-            if vm.heap.proto_of(id) == vm.intrinsics.regexp_proto {
-                legacy::record_captures(
-                    vm,
-                    input,
-                    (range.start as u32, range.end as u32),
-                    legacy::CaptureSpans::Usize(captures),
-                );
-            }
+            legacy::record_scratch_id(vm, id, input, &range, captures);
             let packed = (range.start as u64) | ((range.end as u64) << 32);
             Ok(build_simple_match_array(vm, input, packed, captures))
         },

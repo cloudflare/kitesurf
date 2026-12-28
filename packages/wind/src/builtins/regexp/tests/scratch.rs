@@ -386,3 +386,168 @@ fn buffered_legacy_statics_survive_gc() {
         "custom|y|a|b"
     );
 }
+
+#[test]
+fn legacy_statics_across_operations_and_fast_paths() {
+    let source = r#"(() => {
+  const snap = () => [
+    RegExp.lastMatch, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext,
+    RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+    RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9,
+  ].join(",");
+  const out = [];
+  "xacdefghijy".replace(/(a)(b)?(c)(d)(e)(f)(g)(h)(i)(j)/g, "$1$3");
+  out.push("d10opt:" + snap());
+  "xabcdefghijy".replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g, "$9-$1");
+  out.push("d10full:" + snap());
+  "1234567".replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  out.push("thou:" + snap());
+  "  value  ".replace(/^\s+|\s+$/g, "");
+  out.push("trim:" + snap());
+  "xabcdefghijy".replace(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/g, "$1");
+  "zzz".replace(/^\s+|\s+$/g, "");
+  out.push("trimMiss:" + snap());
+  "a-b-c".replace(/-/g, "+");
+  out.push("litShortG:" + snap());
+  "a-b-c".replace(/-/, "+");
+  out.push("litShort1:" + snap());
+  "0123456789abcdef--tail".replace(/--/g, ":");
+  out.push("litGen:" + snap());
+  "x(1)".replace(/(\d)/, "X");
+  "abcdef".replace(/-/g, "+");
+  "0123456789abcdef".replace(/--/g, ":");
+  out.push("litMiss:" + snap());
+  "pre1234567890post".split(/(1)(2)(3)(4)(5)(6)(7)(8)(9)(0)/);
+  out.push("split10:" + snap());
+  "p:q:r".split(/:/);
+  out.push("split0:" + snap());
+  const rWord = /\w+/;
+  rWord.test("a");
+  /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/.test("preabcdefghijpost");
+  out.push("test10:" + snap());
+  rWord.test("  hi  ");
+  out.push("testFast:" + snap());
+  rWord.test("   ");
+  out.push("testFastMiss:" + snap());
+  /(a)(b)?(c)(d)(e)(f)(g)(h)(i)(j)/.exec("L_acdefghij_R");
+  out.push("exec10:" + snap());
+  /hi/.exec("..hi!!");
+  out.push("exec0:" + snap());
+  Array.from("p1a2b q3c4d".matchAll(/(\d)([a-z])(\d)([a-z])/g));
+  out.push("matchAllCap:" + snap());
+  Array.from("  a  b  ".matchAll(/[a-z]+/g));
+  out.push("matchAll0:" + snap());
+  return out.join("\n");
+})()"#;
+    let expected = concat!(
+        "d10opt:acdefghij,j,x,y,a,,c,d,e,f,g,h,i\n",
+        "d10full:abcdefghij,j,x,y,a,b,c,d,e,f,g,h,i\n",
+        "thou:,567,1234,567,567,,,,,,,,\n",
+        "trim:  ,,  value,,,,,,,,,,\n",
+        "trimMiss:abcdefghij,j,x,y,a,b,c,d,e,f,g,h,i\n",
+        "litShortG:-,,a-b,c,,,,,,,,,\n",
+        "litShort1:-,,a,b-c,,,,,,,,,\n",
+        "litGen:--,,0123456789abcdef,tail,,,,,,,,,\n",
+        "litMiss:1,1,x(,),1,,,,,,,,\n",
+        "split10:1234567890,0,pre,post,1,2,3,4,5,6,7,8,9\n",
+        "split0::,,p:q,r,,,,,,,,,\n",
+        "test10:abcdefghij,j,pre,post,a,b,c,d,e,f,g,h,i\n",
+        "testFast:hi,,  ,  ,,,,,,,,,\n",
+        "testFastMiss:hi,,  ,  ,,,,,,,,,\n",
+        "exec10:acdefghij,j,L_,_R,a,,c,d,e,f,g,h,i\n",
+        "exec0:hi,,..,!!,,,,,,,,,\n",
+        "matchAllCap:3c4d,d,p1a2b q,,3,c,4,d,,,,,\n",
+        "matchAll0:b,,  a  ,  ,,,,,,,,,"
+    );
+    check(source, expected);
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1 << 60);
+    assert_eq!(engine.eval_script(source).expect("fueled"), expected);
+}
+
+#[test]
+fn legacy_statics_nested_callbacks_exceptions_and_fuel() {
+    let source = r#"(() => {
+  const snap = () => [
+    RegExp.lastMatch, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext,
+    RegExp.$1, RegExp.$2, RegExp.$3, RegExp.$4, RegExp.$5,
+    RegExp.$6, RegExp.$7, RegExp.$8, RegExp.$9,
+  ].join(",");
+  const out = [];
+  const cbLog = [];
+  "a1 b2".replace(/([a-z])(\d)/g, (m, a, b) => {
+    cbLog.push("before:" + snap());
+    /(Z)(9)/.exec("pZ9q");
+    cbLog.push("after:" + snap());
+    return b + a;
+  });
+  out.push("nestedG:" + cbLog.join(" | ") + " || final:" + snap());
+  const cb1 = [];
+  "a1 b2".replace(/([a-z])(\d)/, (m, a, b) => {
+    cb1.push("before:" + snap());
+    /(Q)/.test("xQy");
+    cb1.push("after:" + snap());
+    return "X";
+  });
+  out.push("nested1:" + cb1.join(" | ") + " || final:" + snap());
+  /(S)(E)/.exec("0SE1");
+  try {
+    "a1 b2".replace(/([a-z])(\d)/g, () => { throw new Error("cb"); });
+  } catch (_) {}
+  out.push("errCb:" + snap());
+  try {
+    "a1 b2".replace(/([a-z])(\d)/g, () => {
+      /(N)/.exec("kNm");
+      throw new Error("nested");
+    });
+  } catch (_) {}
+  out.push("errNested:" + snap());
+  /(K)(L)/.exec("uKLv");
+  try {
+    "ab".replace(/(a)/, { toString() { throw new Error("tpl"); } });
+  } catch (_) {}
+  out.push("errTpl:" + snap());
+  /(K)(L)/.exec("uKLv");
+  try {
+    const r = /(a)/g;
+    r.lastIndex = Symbol();
+    r.exec("a");
+  } catch (_) {}
+  out.push("errLi:" + snap());
+  return out.join("\n");
+})()"#;
+    let expected = concat!(
+        "nestedG:before:b2,2,a1 ,,b,2,,,,,,, | after:Z9,9,p,q,Z,9,,,,,,,",
+        " | before:Z9,9,p,q,Z,9,,,,,,, | after:Z9,9,p,q,Z,9,,,,,,,",
+        " || final:Z9,9,p,q,Z,9,,,,,,,\n",
+        "nested1:before:a1,1,, b2,a,1,,,,,,, | after:Q,Q,x,y,Q,,,,,,,,",
+        " || final:Q,Q,x,y,Q,,,,,,,,\n",
+        "errCb:b2,2,a1 ,,b,2,,,,,,,\n",
+        "errNested:N,N,k,m,N,,,,,,,,\n",
+        "errTpl:KL,L,u,v,K,L,,,,,,,\n",
+        "errLi:KL,L,u,v,K,L,,,,,,,"
+    );
+    check(source, expected);
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1 << 60);
+    assert_eq!(engine.eval_script(source).expect("fueled"), expected);
+    engine
+        .eval_script(concat!(
+            "var big = 'a'.repeat(80000); var rw = /\\w+/; rw.test('x');",
+            "/(P)(Q)/.exec('1PQ2');"
+        ))
+        .expect("warmup");
+    engine.realm_mut().vm.reset_fuel(1_000);
+    let error = engine.eval_script("rw.test(big)").expect_err("exhaust");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    engine.realm_mut().vm.reset_fuel(u64::MAX);
+    assert_eq!(
+        engine
+            .eval_script(concat!(
+                "[RegExp.lastMatch,RegExp.$1,RegExp.$2,",
+                "RegExp.leftContext,RegExp.rightContext].join(',')"
+            ))
+            .expect("after exhaust"),
+        "PQ,P,Q,1,2"
+    );
+}

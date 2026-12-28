@@ -221,7 +221,7 @@ fn run_thousands(
 }
 
 fn run_fast_class(
-    fast: FastAsciiClass,
+    fast: &FastAsciiClass,
     in_bytes: &[u8],
     tpl: &[u8],
     global: bool,
@@ -440,7 +440,7 @@ fn replace_cached(
             let input_ascii = heap.strings.is_ascii(input);
             let tpl_ascii = heap.strings.is_ascii(template);
             let tpl_has_dollar = tpl_bytes.contains(&b'$');
-            if !tpl_has_dollar && let Some(fast) = pat.fast_ascii() {
+            if !tpl_has_dollar && let Some(fast) = pat.fast_ascii_ref() {
                 run_fast_class(
                     fast,
                     in_bytes,
@@ -492,15 +492,13 @@ fn replace_cached(
         plain::store_inline_li(vm, id, raw_li, 0);
     }
     let result = buf.finish(&mut vm.heap.strings, known_ascii);
-    legacy::record_captures(
+    legacy::record_direct_captures(
         vm,
         input,
         last.whole,
-        legacy::CaptureSpans::Direct {
-            count: last.count,
-            last_paren: last.last_paren,
-            caps: &last.caps[..last.count.min(9)],
-        },
+        last.last_paren,
+        last.count,
+        &last.caps[..last.count.min(9)],
     );
     sv(result)
 }
