@@ -124,6 +124,245 @@ fn compilable(body: &ChunkBody, children: &[Vec<UpvalueDesc>]) -> Result<Code, S
     }
     Ok(code)
 }
+/// Profile-driven opt-out for functions where Wind's interpreter beats compiled Gale.
+fn leave_to_interpreter(
+    funs: &[Fun],
+    idx: usize,
+    slow_natives: &FxHashSet<u32>,
+) -> Option<&'static str> {
+    let f = &funs[idx];
+    let code = f.code.as_ref()?;
+    let weight = f.profile.weight;
+    if weight == 0 {
+        return None;
+    }
+    let site_n = |pc: usize| -> u64 {
+        f.profile
+            .sites
+            .get(&(pc as u32))
+            .map_or(0, |s| u64::from(s.n))
+    };
+    let hot_catch = !code.loops.is_empty()
+        && f.body
+            .handlers()
+            .iter()
+            .any(|h| site_n(h.handler_pc as usize).saturating_mul(30) >= weight);
+    if hot_catch {
+        return Some("hot catch handler");
+    }
+    let hot_throw = code
+        .ins
+        .values()
+        .any(|ins| ins.is(ExtOp::Throw) && site_n(ins.pc).saturating_mul(30) >= weight);
+    if hot_throw {
+        return Some("hot throw");
+    }
+    if calls_generator_for_of(funs, f, code, &site_n, weight) {
+        return Some("for...of over generator");
+    }
+    let hot_derived_new = code.ins.values().any(|ins| {
+        ins.op == Opcode::Construct
+            && site_n(ins.pc).saturating_mul(12) >= weight
+            && targets_derived_ctor(funs, f, ins.pc)
+    });
+    if hot_derived_new {
+        return Some("derived class construct");
+    }
+    let hot_delete = code.ins.values().any(|ins| {
+        (ins.is(ExtOp::DeleteProp) || ins.is(ExtOp::DeleteElem))
+            && site_n(ins.pc).saturating_mul(30) >= weight
+    });
+    if hot_delete {
+        return Some("hot delete");
+    }
+    let bigint_work: u64 = code
+        .ins
+        .values()
+        .filter(|ins| {
+            matches!(
+                ins.op,
+                Opcode::Add
+                    | Opcode::Sub
+                    | Opcode::Mul
+                    | Opcode::Div
+                    | Opcode::Mod
+                    | Opcode::Neg
+                    | Opcode::BitAnd
+                    | Opcode::BitOr
+                    | Opcode::BitXor
+                    | Opcode::Shl
+                    | Opcode::Shr
+                    | Opcode::Ushr
+                    | Opcode::BinaryConst
+            )
+        })
+        .filter_map(|ins| f.profile.sites.get(&(ins.pc as u32)))
+        .filter(|s| (s.a | s.b) & T_BIG != 0)
+        .map(|s| u64::from(s.n))
+        .sum();
+    if bigint_work.saturating_mul(10) >= weight {
+        return Some("hot bigint");
+    }
+    let spread_work: u64 = code
+        .ins
+        .values()
+        .filter(|ins| ins.is(ExtOp::CopyDataProps))
+        .map(|ins| site_n(ins.pc))
+        .sum();
+    if spread_work.saturating_mul(12) >= weight {
+        return Some("hot object spread");
+    }
+    let native_work: u64 = code
+        .ins
+        .values()
+        .filter(|ins| {
+            matches!(
+                ins.op,
+                Opcode::Call | Opcode::CallMethodIc | Opcode::Construct
+            )
+        })
+        .filter(|ins| is_slow_native_site(f, ins.pc, slow_natives))
+        .map(|ins| site_n(ins.pc))
+        .sum();
+    if native_work.saturating_mul(20) >= weight {
+        return Some("hot engine native call");
+    }
+    if is_proxy_only(f, code, weight) {
+        return Some("proxy accesses");
+    }
+    None
+}
+fn calls_generator_for_of(
+    funs: &[Fun],
+    f: &Fun,
+    code: &Code,
+    site_n: &impl Fn(usize) -> u64,
+    weight: u64,
+) -> bool {
+    let calls_gen = f.profile.sites.values().any(|s| {
+        s.targets.iter().any(|t| {
+            t.function()
+                .and_then(|g| funs.get(g as usize))
+                .is_some_and(|g| g.body.flags.has(ChunkFlags::GENERATOR))
+        })
+    });
+    calls_gen
+        && code
+            .ins
+            .values()
+            .any(|ins| ins.is(ExtOp::IterStep) && site_n(ins.pc).saturating_mul(10) >= weight)
+}
+fn targets_derived_ctor(funs: &[Fun], f: &Fun, pc: usize) -> bool {
+    f.profile.sites.get(&(pc as u32)).is_some_and(|s| {
+        s.targets.iter().any(|t| {
+            t.function()
+                .and_then(|g| funs.get(g as usize))
+                .is_some_and(|g| g.body.flags.has(ChunkFlags::DERIVED_CTOR))
+        })
+    })
+}
+fn is_slow_native_site(f: &Fun, pc: usize, slow_natives: &FxHashSet<u32>) -> bool {
+    let Some(site) = f.profile.sites.get(&(pc as u32)) else {
+        return false;
+    };
+    !site.targets.is_empty()
+        && site.targets.iter().all(|t| match *t {
+            Target::Native(n) => slow_natives.contains(&n),
+            _ => false,
+        })
+}
+/// Drops remaining small or `super`-property helpers when no compiled function has a loop
+/// (meaning every hot loop was already left to the interpreter).
+fn drop_uncompiled_callees(funs: &mut [Fun], lost: &mut Vec<String>) {
+    let any_compiled_loop = funs
+        .iter()
+        .any(|f| f.code.as_ref().is_some_and(|c| !c.loops.is_empty()));
+    if any_compiled_loop {
+        return;
+    }
+    let has_uncompiled_hot = funs
+        .iter()
+        .any(|f| f.code.is_none() && f.profile.weight > 0);
+    if !has_uncompiled_hot {
+        return;
+    }
+    for fun in funs.iter_mut() {
+        let Some(code) = fun.code.as_ref() else {
+            continue;
+        };
+        let p = &fun.profile;
+        let hot_super = p.weight > 0
+            && code.ins.values().any(|ins| {
+                ins.is(ExtOp::GetSuperProp)
+                    && p.sites
+                        .get(&(ins.pc as u32))
+                        .is_some_and(|s| u64::from(s.n).saturating_mul(12) >= p.weight)
+            });
+        let tiny_leaf = p.entries > 0 && p.weight <= u64::from(p.entries).saturating_mul(4);
+        if hot_super || tiny_leaf {
+            let why = if hot_super {
+                "super property"
+            } else {
+                "called only by interpreter"
+            };
+            lost.push(format!(
+                "left to the interpreter: {} [{}..{}] weight {}: {why}",
+                p.name, p.start, p.end, p.weight
+            ));
+            fun.code = None;
+        }
+    }
+}
+/// Collects native functions that re-enter JS/generators/promises or run bulk engine work.
+fn collect_slow_natives(vm: &mut Vm) -> FxHashSet<u32> {
+    let mut set = FxHashSet::default();
+    for path in [
+        "Reflect.construct",
+        "Reflect.get",
+        "Reflect.set",
+        "Reflect.apply",
+        "Promise.prototype.then",
+        "String.prototype.localeCompare",
+    ] {
+        if let Some(n) = native_index(vm, path) {
+            set.insert(n);
+        }
+    }
+    if let Some(next) = vm.intrinsics.generator.next
+        && let Target::Native(n) = target_of(vm, Value::from_object(next))
+    {
+        set.insert(n);
+    }
+    let set_atom = vm.atoms.intern("set");
+    if let Some(proto) = vm.intrinsics.typed_array_proto
+        && let Some(func) = engine::peek_property(vm, Value::from_object(proto), set_atom)
+        && let Target::Native(n) = target_of(vm, func)
+    {
+        set.insert(n);
+    }
+    set
+}
+fn is_proxy_only(f: &Fun, code: &Code, weight: u64) -> bool {
+    let mut proxy_work = 0u64;
+    let mut has_plain_prop = false;
+    for ins in code.ins.values() {
+        if !matches!(ins.op, Opcode::GetPropIc | Opcode::SetPropIc) {
+            continue;
+        }
+        let Some(site) = f.profile.sites.get(&(ins.pc as u32)) else {
+            continue;
+        };
+        if site.maps.is_empty() {
+            continue;
+        }
+        if site.maps.iter().all(|m| m.0 == ShapeId::PROXY.0) {
+            proxy_work = proxy_work.saturating_add(u64::from(site.n));
+        } else {
+            has_plain_prop = true;
+        }
+    }
+    !has_plain_prop && proxy_work.saturating_mul(6) >= weight
+}
 
 /// Compiles the hot functions of `sources`, as `profile` describes them. The realm must be fresh:
 /// nothing ran in it.
@@ -281,21 +520,6 @@ fn compile_profile_inner(
     let twice = made_again(vm, &profile, &chunks);
     for (fun, twice) in funs.iter_mut().zip(twice) {
         fun.profile.multi |= twice;
-    }
-    // The heaviest functions first, and only those that are worth their size.
-    let total: u64 = funs.iter().map(|f| f.profile.weight).sum();
-    let mut order: Vec<usize> = (0..funs.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(funs[i].profile.weight));
-    let mut chosen = Vec::new();
-    let worth = worth(&funs, &opt);
-    order.retain(|&i| funs[i].code.is_some() && pays(&worth[i], &opt));
-    for i in order.into_iter().skip(opt.only.0).take(if opt.only.1 == 0 {
-        usize::MAX
-    } else {
-        opt.only.1
-    }) {
-        funs[i].index = Some(chosen.len());
-        chosen.push(i);
     }
     let mut intrinsics = FxHashMap::default();
     for (path, k) in [
@@ -544,6 +768,34 @@ fn compile_profile_inner(
         && let Target::Native(n) = target_of(vm, next)
     {
         intrinsics.insert(n, Intrinsic::CollIterNext(false));
+    }
+    let slow_natives = collect_slow_natives(vm);
+    let skips: Vec<(usize, &'static str)> = (0..funs.len())
+        .filter_map(|i| leave_to_interpreter(&funs, i, &slow_natives).map(|why| (i, why)))
+        .collect();
+    for (i, why) in skips {
+        let p = &funs[i].profile;
+        lost.push(format!(
+            "left to the interpreter: {} [{}..{}] weight {}: {why}",
+            p.name, p.start, p.end, p.weight
+        ));
+        funs[i].code = None;
+    }
+    drop_uncompiled_callees(&mut funs, &mut lost);
+    // The heaviest functions first, and only those that are worth their size.
+    let total: u64 = funs.iter().map(|f| f.profile.weight).sum();
+    let mut order: Vec<usize> = (0..funs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(funs[i].profile.weight));
+    let mut chosen = Vec::new();
+    let worth = worth(&funs, &opt);
+    order.retain(|&i| funs[i].code.is_some() && pays(&worth[i], &opt));
+    for i in order.into_iter().skip(opt.only.0).take(if opt.only.1 == 0 {
+        usize::MAX
+    } else {
+        opt.only.1
+    }) {
+        funs[i].index = Some(chosen.len());
+        chosen.push(i);
     }
     let writes = writes_to_globals(&funs);
     let quiet = engine::quiet_natives(vm);

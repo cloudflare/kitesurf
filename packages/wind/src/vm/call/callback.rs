@@ -22,7 +22,7 @@ use super::super::frame::{
     FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
 use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, Vm};
-use super::start::{Place, closure_parts, find_plain, pass, push, target_cached};
+use super::start::{Place, closure_parts, find_direct, pass, push, target_cached};
 use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
 
 #[path = "driver.rs"]
@@ -82,7 +82,7 @@ impl Direct {
             this = function.this;
             bound = function.args;
         }
-        let target = find_plain(vm, closure)?;
+        let target = find_direct(vm, closure)?;
         let this = constant_receiver(vm, target.entry, this)?;
         let gale = if bound.is_empty() {
             vm.gale_prepare_callback(closure, this)
@@ -106,7 +106,7 @@ impl Direct {
         if vm.frames.len() >= MAX_CALL_DEPTH {
             return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
         }
-        let Some(target) = find_plain(vm, self.closure) else {
+        let Some(target) = find_direct(vm, self.closure) else {
             return Err(missing_code(vm, Value::from_object(self.closure)));
         };
         let base = vm.register_top();

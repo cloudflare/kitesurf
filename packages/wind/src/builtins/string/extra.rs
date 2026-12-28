@@ -539,6 +539,15 @@ fn split_shortcut_miss(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) ->
     split_single_byte_inner(vm, input, sep, needle, lim)
 }
 
+/// Direct entry for `String.prototype.split(sep)`, sharing Wind's split cache.
+pub(crate) fn split_shortcut_pair(vm: &mut Vm, input: StringId, sep: StringId) -> Value {
+    let cached = split_cached(vm, input, sep, u32::MAX);
+    if !cached.is_empty() {
+        return cached;
+    }
+    split_shortcut_miss(vm, input, sep, u32::MAX)
+}
+
 /// Shared by `split_strings_fast` and `call_known_slot` so `wasm-opt` keeps it out of line.
 /// Returns `Value::EMPTY` on miss so callers avoid an `sret` shadow-stack frame.
 #[inline(never)]

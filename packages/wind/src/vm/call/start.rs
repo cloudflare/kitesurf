@@ -314,6 +314,26 @@ pub(crate) fn find_plain(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
     find(vm, callee, index, chunk, marks, Entry::CALLS)
 }
 
+/// Like `find_plain`, but also accepts Gale-compiled plain closures for direct callback drivers.
+#[inline(always)]
+pub(crate) fn find_direct(vm: &mut Vm, callee: ObjectId) -> Option<Target> {
+    let (index, chunk, marks) = closure_parts(vm, callee)?;
+    if marks & (FLAG_CTOR | FLAG_BOUND) != 0 {
+        return None;
+    }
+    if let Some(target) = target_cached(vm, callee, index, chunk, marks) {
+        return (!target.entry.has(Entry::ASYNC_SYNC)).then_some(target);
+    }
+    if let Some(target) = find(vm, callee, index, chunk, marks, Entry::CALLS) {
+        return Some(target);
+    }
+    if vm.chunks.get(chunk).is_some_and(|c| c.asks_gale()) {
+        return find(vm, callee, index, chunk, marks, Entry::RUNS)
+            .filter(|t| !t.entry.has(Entry::ASYNC_SYNC));
+    }
+    None
+}
+
 /// Pushes an async closure frame on the caller window without a nested run loop.
 /// Clears registers past the passed arguments so the first await saves no stale values.
 pub(crate) fn push_async_inline(

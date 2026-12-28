@@ -2172,6 +2172,10 @@ pub extern "C" fn h_str_split(this: u64, sep: u64) -> u64 {
     {
         return SENTINEL;
     }
+    let cached = crate::builtins::string::extra::split_shortcut_pair(vm, input, pat_id);
+    if !cached.is_empty() {
+        return cached.to_bits();
+    }
     enum Fast {
         Parts(Vec<Value>),
         Two(u32, u32),
