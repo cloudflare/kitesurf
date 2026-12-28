@@ -140,12 +140,37 @@ fn store_own(
     true
 }
 
+/// Extracts one matching PIC entry so the chunk borrow ends before the VM is mutated.
+/// Out-of-range table indices return `None`, leaving the caller to fall back to the slow path.
+#[inline(always)]
+fn next_pic_match(
+    vm: &Vm,
+    pic_index: u32,
+    shape: u32,
+    mut index: usize,
+) -> Option<(usize, u64, u32)> {
+    let table = super::dispatch_cold::active_chunk_body(vm)
+        .pics
+        .get(pic_index as usize)?;
+    while index < table.shape_aux.len() {
+        let shape_aux = table.shape_aux[index];
+        if shape_aux as u32 == shape {
+            return Some((index, shape_aux, table.slot_or_target[index]));
+        }
+        if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+            break;
+        }
+        index += 1;
+    }
+    None
+}
+
 /// Applies a cached inline PIC property write without re-entering the IC.
 #[inline(never)]
 pub(crate) fn fast_pic_set(
     vm: &mut Vm,
     cells: *mut u64,
-    table: &PicTable,
+    pic_index: u32,
     atom: Atom,
     id_and_defines: u32,
     value: Value,
@@ -163,17 +188,15 @@ pub(crate) fn fast_pic_set(
     let shape = shape_word as u32;
     let proto = ObjectId::from_raw((shape_word >> 32) as u32);
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
-    for (index, &shape_aux) in table.shape_aux.iter().enumerate() {
-        if shape_aux as u32 != shape {
-            if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
-                break;
-            }
-            continue;
-        }
+    let mut index = 0usize;
+    while let Some((hit_index, shape_aux, slot_or_target)) =
+        next_pic_match(vm, pic_index, shape, index)
+    {
+        index = hit_index + 1;
         let aux = (shape_aux >> 32) as u32;
         match aux & 0xFF {
             kind if is_own(kind) => {
-                let slot = table.slot_or_target[index] & 0x7FFF;
+                let slot = slot_or_target & 0x7FFF;
                 if (aux >> 8) & 1 != 0 && store_own(vm, cells, id, word3, slot, value) {
                     return true;
                 }
@@ -196,7 +219,7 @@ pub(crate) fn fast_pic_set(
                     return false;
                 }
                 let word_index = base + 4 + offset;
-                let next_shape = u64::from(table.slot_or_target[index]);
+                let next_shape = u64::from(slot_or_target);
                 cells = vm.heap.cells.as_mut_ptr() as *mut u64;
                 // SAFETY: the shape matched and inline_cap bounds the slot. may_add can move
                 // the table, so its address was read again after it.
@@ -208,12 +231,8 @@ pub(crate) fn fast_pic_set(
             }
             kind if kind == IcKind::Accessor as u32 || kind == IcKind::OwnAccessor as u32 => {}
             _ => {
-                let outside = InlineCache::with_fields(
-                    atom,
-                    ShapeId(shape_aux as u32),
-                    table.slot_or_target[index],
-                    aux,
-                );
+                let outside =
+                    InlineCache::with_fields(atom, ShapeId(shape_aux as u32), slot_or_target, aux);
                 if set_elsewhere(vm, &outside, id, value, defines) {
                     return true;
                 }
@@ -311,14 +330,11 @@ pub(super) fn fast_set_prop(
     } else if kind == IcKind::TransitionInline as u32 {
         fast_transition_set(vm, view.cells, ic_index, slot_aux, id, value, defines)
     } else if kind == IcKind::Polymorphic as u32 {
-        let slot_or_pic = (slot_aux >> 32) as u32;
-        // SAFETY: slot_or_pic < pics.len per verify_chunk and alloc_pic ordering.
-        // The active frame pins the chunk body while its PIC table stays resident.
-        let table = unsafe { &*view.pics.add(slot_or_pic as usize) };
+        let pic_index = (slot_aux >> 32) as u32;
         debug_assert!(id.raw() < (1 << 31));
         let id_and_defines = id.raw() | (u32::from(defines) << 31);
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
-        fast_pic_set(vm, view.cells, table, atom, id_and_defines, value)
+        fast_pic_set(vm, view.cells, pic_index, atom, id_and_defines, value)
     } else if kind == IcKind::TransitionOverflow as u32
         || kind == IcKind::Dictionary as u32
         || kind == IcKind::Megamorphic as u32
