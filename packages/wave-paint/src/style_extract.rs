@@ -8,14 +8,13 @@ use style::color::AbsoluteColor;
 use style::properties::style_structs::{Background, Border};
 use style::properties::ComputedValues;
 use style::values::computed::basic_shape::{
-    BasicShape, ClipPath, FillRule, PathOrShapeFunction, Shape as ComputedShape,
-    ShapeCommand as ComputedShapeCommand, ShapeRadius,
+    BasicShape, ClipPath, FillRule, PathOrShapeFunction, Shape as ComputedShape, ShapeRadius,
 };
 use style::values::computed::image::LineDirection;
 use style::values::computed::{
     BackgroundClip, BackgroundOrigin, BackgroundRepeat, BackgroundSize, Blend, BoxShadow, Color,
     ColorOrAuto, Filter, FontStyle as StyloFontStyle, Image, Isolation, Length, LengthPercentage,
-    ImageLayerAttachment, Margin, NonNegativeLengthPercentage, ObjectFit, OutlineStyle, Position,
+    ImageLayerAttachment, Margin, NonNegativeLengthPercentage, ObjectFit, OutlineStyle,
     PositionOrAuto, TextDecorationLine,
 };
 use style::values::generics::basic_shape::{
@@ -820,57 +819,6 @@ fn resolve_lp_f64(lp: &LengthPercentage, basis: f32) -> f64 {
     f64::from(lp.resolve(Length::new(basis.max(0.0))).px())
 }
 
-fn resolve_position_xy(pos: &Position, rect: PhysicalRect) -> (f64, f64) {
-    (
-        f64::from(rect.x) + resolve_lp_f64(&pos.horizontal, rect.width),
-        f64::from(rect.y) + resolve_lp_f64(&pos.vertical, rect.height),
-    )
-}
-
-type SvgPathPos = style::values::generics::position::Position<f32, f32>;
-
-fn svg_path_endpoint(
-    point: &CommandEndPoint<SvgPathPos, f32>,
-    rect: PhysicalRect,
-    current: (f64, f64),
-) -> (f64, f64) {
-    match point {
-        CommandEndPoint::ToPosition(pos) => (
-            f64::from(rect.x) + f64::from(pos.horizontal),
-            f64::from(rect.y) + f64::from(pos.vertical),
-        ),
-        CommandEndPoint::ByCoordinate(coord) => (
-            current.0 + f64::from(coord.x),
-            current.1 + f64::from(coord.y),
-        ),
-    }
-}
-
-fn svg_path_control(
-    point: &ControlPoint<SvgPathPos, f32>,
-    rect: PhysicalRect,
-    current: (f64, f64),
-    end: (f64, f64),
-) -> (f64, f64) {
-    match point {
-        ControlPoint::Absolute(pos) => (
-            f64::from(rect.x) + f64::from(pos.horizontal),
-            f64::from(rect.y) + f64::from(pos.vertical),
-        ),
-        ControlPoint::Relative(rel) => {
-            let base = match rel.reference {
-                ControlReference::Start => current,
-                ControlReference::End => end,
-                ControlReference::Origin => (f64::from(rect.x), f64::from(rect.y)),
-            };
-            (
-                base.0 + f64::from(rel.coord.x),
-                base.1 + f64::from(rel.coord.y),
-            )
-        }
-    }
-}
-
 fn append_svg_arc(
     path: &mut BezPath,
     from: (f64, f64),
@@ -1121,119 +1069,82 @@ fn normalize_evenodd_uncached(path: &mut BezPath) {
     *path = out;
 }
 
-fn path_shape_to_clip(
-    path: &style::values::generics::basic_shape::Path,
-    rect: PhysicalRect,
-) -> Option<BezPath> {
-    let normalized = path.path.normalize(true);
-    let mut out = BezPath::new();
-    let mut current = (0.0, 0.0);
-    let mut start = (0.0, 0.0);
-    for command in normalized.commands() {
-        match command {
-            GenericShapeCommand::Move { point } => {
-                let point = svg_path_endpoint(point, rect, current);
-                out.move_to(point);
-                current = point;
-                start = point;
-            }
-            GenericShapeCommand::Line { point } => {
-                let point = svg_path_endpoint(point, rect, current);
-                out.line_to(point);
-                current = point;
-            }
-            GenericShapeCommand::CubicCurve {
-                point,
-                control1,
-                control2,
-            } => {
-                let end = svg_path_endpoint(point, rect, current);
-                let c1 = svg_path_control(control1, rect, current, end);
-                let c2 = svg_path_control(control2, rect, current, end);
-                out.curve_to(c1, c2, end);
-                current = end;
-            }
-            GenericShapeCommand::Arc {
-                point,
-                radii,
-                arc_sweep,
-                arc_size,
-                rotate,
-            } => {
-                let end = svg_path_endpoint(point, rect, current);
-                let rx = f64::from(radii.rx).abs();
-                let ry = radii.ry.as_ref().map_or(rx, |v| f64::from(*v).abs());
-                append_svg_arc(
-                    &mut out,
-                    current,
-                    end,
-                    rx,
-                    ry,
-                    f64::from(*rotate).to_radians(),
-                    matches!(arc_size, ArcSize::Large),
-                    matches!(arc_sweep, ArcSweep::Cw),
-                );
-                current = end;
-            }
-            GenericShapeCommand::Close => {
-                out.close_path();
-                current = start;
-            }
-            _ => {}
-        }
-    }
-    if path.fill == FillRule::Evenodd {
-        normalize_evenodd(&mut out);
-    }
-    (!out.elements().is_empty()).then_some(out)
+/// A coordinate of `path()`, in pixels, or of `shape()`, which can be a percentage.
+trait PathLength {
+    fn px(&self, basis: f32) -> f64;
 }
 
-fn resolve_shape_endpoint(
-    point: &CommandEndPoint<Position, LengthPercentage>,
+impl PathLength for f32 {
+    fn px(&self, _basis: f32) -> f64 {
+        f64::from(*self)
+    }
+}
+
+impl PathLength for LengthPercentage {
+    fn px(&self, basis: f32) -> f64 {
+        resolve_lp_f64(self, basis)
+    }
+}
+
+type PathPosition<L> = style::values::generics::position::Position<L, L>;
+
+fn path_position<L: PathLength>(position: &PathPosition<L>, rect: PhysicalRect) -> (f64, f64) {
+    (
+        f64::from(rect.x) + position.horizontal.px(rect.width),
+        f64::from(rect.y) + position.vertical.px(rect.height),
+    )
+}
+
+fn path_endpoint<L: PathLength>(
+    point: &CommandEndPoint<PathPosition<L>, L>,
     rect: PhysicalRect,
     current: (f64, f64),
 ) -> (f64, f64) {
     match point {
-        CommandEndPoint::ToPosition(pos) => resolve_position_xy(pos, rect),
-        CommandEndPoint::ByCoordinate(coord) => (
-            current.0 + resolve_lp_f64(&coord.x, rect.width),
-            current.1 + resolve_lp_f64(&coord.y, rect.height),
+        CommandEndPoint::ToPosition(position) => path_position(position, rect),
+        CommandEndPoint::ByCoordinate(by) => (
+            current.0 + by.x.px(rect.width),
+            current.1 + by.y.px(rect.height),
         ),
     }
 }
 
-fn resolve_shape_control(
-    point: &ControlPoint<Position, LengthPercentage>,
+fn path_control<L: PathLength>(
+    point: &ControlPoint<PathPosition<L>, L>,
     rect: PhysicalRect,
     current: (f64, f64),
     end: (f64, f64),
 ) -> (f64, f64) {
     match point {
-        ControlPoint::Absolute(pos) => resolve_position_xy(pos, rect),
-        ControlPoint::Relative(rel) => {
-            let base = match rel.reference {
+        ControlPoint::Absolute(position) => path_position(position, rect),
+        ControlPoint::Relative(relative) => {
+            let base = match relative.reference {
                 ControlReference::Start => current,
                 ControlReference::End => end,
                 ControlReference::Origin => (f64::from(rect.x), f64::from(rect.y)),
             };
             (
-                base.0 + resolve_lp_f64(&rel.coord.x, rect.width),
-                base.1 + resolve_lp_f64(&rel.coord.y, rect.height),
+                base.0 + relative.coord.x.px(rect.width),
+                base.1 + relative.coord.y.px(rect.height),
             )
         }
     }
 }
 
-fn resolve_shape_axis(
-    axis: &AxisEndPoint<LengthPercentage, LengthPercentage>,
+fn path_axis<L: PathLength>(
+    axis: &AxisEndPoint<L, L>,
     origin: f32,
     basis: f32,
     current: f64,
 ) -> f64 {
     match axis {
-        AxisEndPoint::ToPosition(lp) => f64::from(origin) + resolve_lp_f64(lp, basis),
-        AxisEndPoint::ByCoordinate(lp) => current + resolve_lp_f64(lp, basis),
+        AxisEndPoint::ToPosition(value) => f64::from(origin) + value.px(basis),
+        AxisEndPoint::ByCoordinate(value) => current + value.px(basis),
     }
+}
+
+fn mirrored(control: (f64, f64), about: (f64, f64)) -> (f64, f64) {
+    (2.0 * about.0 - control.0, 2.0 * about.1 - control.1)
 }
 
 fn quad_controls(
@@ -1252,122 +1163,129 @@ fn quad_controls(
     (c1, c2)
 }
 
-fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<BezPath> {
+/// The outline that the commands of `path()` or `shape()` draw in `rect`.
+/// `abs_radii` keeps `path()`'s absolute-value rule for arc radii.
+fn commands_to_clip<A, L: PathLength>(
+    commands: &[GenericShapeCommand<A, L, PathPosition<L>, L>],
+    fill: FillRule,
+    rect: PhysicalRect,
+    degrees: impl Fn(&A) -> f32,
+    abs_radii: bool,
+) -> Option<BezPath> {
     let mut out = BezPath::new();
     let mut current = (0.0, 0.0);
     let mut start = (0.0, 0.0);
     let mut last = LastCurve::None;
-    for command in shape.commands() {
+    for command in commands {
+        let mut curve = LastCurve::None;
         match command {
-            ComputedShapeCommand::Move { point } => {
-                let point = resolve_shape_endpoint(point, rect, current);
-                out.move_to(point);
-                current = point;
-                start = point;
-                last = LastCurve::None;
+            GenericShapeCommand::Move { point } => {
+                current = path_endpoint(point, rect, current);
+                start = current;
+                out.move_to(current);
             }
-            ComputedShapeCommand::Line { point } => {
-                let point = resolve_shape_endpoint(point, rect, current);
-                out.line_to(point);
-                current = point;
-                last = LastCurve::None;
+            GenericShapeCommand::Line { point } => {
+                current = path_endpoint(point, rect, current);
+                out.line_to(current);
             }
-            ComputedShapeCommand::HLine { x } => {
-                let x = resolve_shape_axis(x, rect.x, rect.width, current.0);
-                out.line_to((x, current.1));
-                current.0 = x;
-                last = LastCurve::None;
+            GenericShapeCommand::HLine { x } => {
+                current.0 = path_axis(x, rect.x, rect.width, current.0);
+                out.line_to(current);
             }
-            ComputedShapeCommand::VLine { y } => {
-                let y = resolve_shape_axis(y, rect.y, rect.height, current.1);
-                out.line_to((current.0, y));
-                current.1 = y;
-                last = LastCurve::None;
+            GenericShapeCommand::VLine { y } => {
+                current.1 = path_axis(y, rect.y, rect.height, current.1);
+                out.line_to(current);
             }
-            ComputedShapeCommand::CubicCurve {
+            GenericShapeCommand::CubicCurve {
                 point,
                 control1,
                 control2,
             } => {
-                let end = resolve_shape_endpoint(point, rect, current);
-                let c1 = resolve_shape_control(control1, rect, current, end);
-                let c2 = resolve_shape_control(control2, rect, current, end);
+                let end = path_endpoint(point, rect, current);
+                let c1 = path_control(control1, rect, current, end);
+                let c2 = path_control(control2, rect, current, end);
                 out.curve_to(c1, c2, end);
                 current = end;
-                last = LastCurve::Cubic(c2);
+                curve = LastCurve::Cubic(c2);
             }
-            ComputedShapeCommand::QuadCurve { point, control1 } => {
-                let end = resolve_shape_endpoint(point, rect, current);
-                let control = resolve_shape_control(control1, rect, current, end);
+            GenericShapeCommand::QuadCurve { point, control1 } => {
+                let end = path_endpoint(point, rect, current);
+                let control = path_control(control1, rect, current, end);
                 let (c1, c2) = quad_controls(current, control, end);
                 out.curve_to(c1, c2, end);
                 current = end;
-                last = LastCurve::Quad(control);
+                curve = LastCurve::Quad(control);
             }
-            ComputedShapeCommand::SmoothCubic { point, control2 } => {
-                let end = resolve_shape_endpoint(point, rect, current);
+            GenericShapeCommand::SmoothCubic { point, control2 } => {
+                let end = path_endpoint(point, rect, current);
                 let c1 = match last {
-                    LastCurve::Cubic(control) => {
-                        (2.0 * current.0 - control.0, 2.0 * current.1 - control.1)
-                    }
+                    LastCurve::Cubic(control) => mirrored(control, current),
                     _ => current,
                 };
-                let c2 = resolve_shape_control(control2, rect, current, end);
+                let c2 = path_control(control2, rect, current, end);
                 out.curve_to(c1, c2, end);
                 current = end;
-                last = LastCurve::Cubic(c2);
+                curve = LastCurve::Cubic(c2);
             }
-            ComputedShapeCommand::SmoothQuad { point } => {
-                let end = resolve_shape_endpoint(point, rect, current);
+            GenericShapeCommand::SmoothQuad { point } => {
+                let end = path_endpoint(point, rect, current);
                 let control = match last {
-                    LastCurve::Quad(control) => {
-                        (2.0 * current.0 - control.0, 2.0 * current.1 - control.1)
-                    }
+                    LastCurve::Quad(control) => mirrored(control, current),
                     _ => current,
                 };
                 let (c1, c2) = quad_controls(current, control, end);
                 out.curve_to(c1, c2, end);
                 current = end;
-                last = LastCurve::Quad(control);
+                curve = LastCurve::Quad(control);
             }
-            ComputedShapeCommand::Arc {
+            GenericShapeCommand::Arc {
                 point,
                 radii,
                 arc_sweep,
                 arc_size,
                 rotate,
             } => {
-                let end = resolve_shape_endpoint(point, rect, current);
+                let end = path_endpoint(point, rect, current);
                 let diagonal = ((rect.width * rect.width + rect.height * rect.height) * 0.5).sqrt();
-                let rx = resolve_lp_f64(&radii.rx, diagonal);
-                let ry = radii
-                    .ry
-                    .as_ref()
-                    .map_or(rx, |v| resolve_lp_f64(v, diagonal));
+                let rx = radii.rx.px(diagonal);
+                let rx = if abs_radii { rx.abs() } else { rx };
+                let ry = radii.ry.as_ref().map_or(rx, |ry| ry.px(diagonal));
+                let ry = if abs_radii { ry.abs() } else { ry };
                 append_svg_arc(
                     &mut out,
                     current,
                     end,
                     rx,
                     ry,
-                    f64::from(rotate.degrees()).to_radians(),
+                    f64::from(degrees(rotate)).to_radians(),
                     matches!(arc_size, ArcSize::Large),
                     matches!(arc_sweep, ArcSweep::Cw),
                 );
                 current = end;
-                last = LastCurve::None;
             }
-            ComputedShapeCommand::Close => {
+            GenericShapeCommand::Close => {
                 out.close_path();
                 current = start;
-                last = LastCurve::None;
             }
         }
+        last = curve;
     }
-    if shape.fill == FillRule::Evenodd {
+    if fill == FillRule::Evenodd {
         normalize_evenodd(&mut out);
     }
     (!out.elements().is_empty()).then_some(out)
+}
+
+fn path_shape_to_clip(
+    path: &style::values::generics::basic_shape::Path,
+    rect: PhysicalRect,
+) -> Option<BezPath> {
+    let normalized = path.path.normalize(true);
+    commands_to_clip(normalized.commands(), path.fill, rect, |a| *a, true)
+}
+
+fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<BezPath> {
+    commands_to_clip(shape.commands(), shape.fill, rect, |a| a.degrees(), false)
 }
 
 enum LastCurve {

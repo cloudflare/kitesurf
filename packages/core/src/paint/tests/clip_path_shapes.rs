@@ -61,3 +61,57 @@ fn ellipse_closest_side_resolves_each_axis_independently() {
         "(180, 50) must be inside ellipse(closest-side closest-side) with rx=100"
     );
 }
+
+#[test]
+fn path_and_shape_relative_outlines_clip_identically() {
+    // One outline with a relative smooth curve and an arc, written as `path()` and `shape()`.
+    let clips = [
+        r##"path("M 20 20 l 120 0 c 30 0 30 40 0 40 s -30 40 -120 40 a 40 40 0 0 0 0 -40 z")"##,
+        "shape(from 20px 20px, line by 120px 0px, curve by 0px 40px with 30px 0px / 30px 40px, smooth by -120px 40px with -30px 40px, arc by 0px -40px of 40px 40px ccw small, close)",
+    ];
+    let mut renders = Vec::new();
+    let mut line_size = 0;
+    for clip in clips {
+        let html = format!(
+            r##"<!doctype html><html><head><style>
+      html, body {{ margin: 0; background: white; }}
+      #box {{ width: 160px; height: 160px; background: rgb(255, 0, 0); clip-path: {clip}; }}
+    </style></head><body><div id="box"></div></body></html>"##
+        );
+        let (pixels, size) = render_rgba(&html, 160, 160);
+        renders.push(pixels);
+        line_size = size;
+    }
+    assert!(
+        !pixel_is_red(&renders[0], line_size, 2, 2),
+        "the outline must clip the box corner"
+    );
+    let differing = renders[0]
+        .iter()
+        .zip(&renders[1])
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "path() and shape() must clip to the same pixels"
+    );
+}
+
+#[test]
+fn shape_percentage_coordinate_resolves_against_box() {
+    // 200x100 box: the outline covers 0%..50% horizontally, so only the left half is red.
+    let html = r##"<!doctype html><html><head><style>
+      html, body { margin: 0; background: white; }
+      #box { width: 200px; height: 100px; background: rgb(255, 0, 0);
+        clip-path: shape(from 0% 0%, line to 50% 0%, line to 50% 100%, line to 0% 100%, close); }
+    </style></head><body><div id="box"></div></body></html>"##;
+    let (pixels, line_size) = render_rgba(html, 200, 100);
+    assert!(
+        pixel_is_red(&pixels, line_size, 50, 50),
+        "(50, 50) must be inside the clipped left half"
+    );
+    assert!(
+        !pixel_is_red(&pixels, line_size, 150, 50),
+        "(150, 50) must be outside the clipped left half"
+    );
+}
