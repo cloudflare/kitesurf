@@ -241,6 +241,18 @@ fn describe_get(
         && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
         && slot.flags.is_accessor()
     {
+        let raw = property::read_own_slot(vm, id, header, slot.offset);
+        let (getter, _) = property::read_shaped_accessor(vm, slot.flags, raw);
+        if getter
+            .as_object()
+            .is_some_and(|g| vm.heap.kind_of(g) == ObjectKind::NativeFn)
+        {
+            return Some(make_entry(
+                header.shape,
+                u32::MAX,
+                pack_kind(IcKind::Accessor),
+            ));
+        }
         let aux = pack_kind(IcKind::OwnAccessor)
             | if slot.flags.is_accessor_pair() {
                 super::ic::OWN_ACCESSOR_PAIR_BIT

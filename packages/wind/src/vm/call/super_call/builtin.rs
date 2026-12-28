@@ -280,11 +280,27 @@ fn construct_error(
         }
     };
     set_caller_pc(vm, resume_pc);
-    let root_base = vm.enter_roots();
-    vm.root_temp(Value::from_object(proto_id));
-    let id = crate::builtins::error::stack::alloc_error(vm, proto_id, msg);
-    vm.exit_roots(root_base);
-    id.map(Value::from_object)
+    crate::builtins::error::stack::alloc_error_unrooted(vm, proto_id, msg).map(Value::from_object)
+}
+
+pub(in crate::vm::call) fn construct_direct_error(
+    vm: &mut Vm,
+    callee_id: ObjectId,
+    slot: usize,
+    argc: u8,
+    resume_pc: u32,
+) -> Option<Value> {
+    if vm.proposals || argc > 1 {
+        return None;
+    }
+    let proto = if Some(callee_id) == vm.intrinsics.error_ctor {
+        vm.intrinsics.error_proto?
+    } else if Some(callee_id) == vm.intrinsics.type_error_ctor {
+        vm.intrinsics.type_error_proto?
+    } else {
+        return None;
+    };
+    construct_error(vm, Some(proto), slot + 1, usize::from(argc), resume_pc)
 }
 
 #[inline(never)]
