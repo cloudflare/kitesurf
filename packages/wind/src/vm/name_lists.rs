@@ -641,6 +641,7 @@ impl Vm {
         (&mut self.heap, &mut self.atoms, cache)
     }
 
+    #[inline]
     pub(crate) fn json_stringify_parts(
         &mut self,
     ) -> (
@@ -649,13 +650,14 @@ impl Vm {
         &mut [JsonLayoutEntry; JSON_LAYOUTS],
         Vec<u8>,
     ) {
-        let buf = self.scratch.take_bytes();
+        let buf = self.scratch.take_json_bytes();
         let layouts = self.name_lists.json_layouts_mut();
         (&mut self.heap, &mut self.atoms, layouts, buf)
     }
 
+    #[inline]
     pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
-        self.scratch.put_bytes(buf);
+        self.scratch.put_json_bytes(buf);
     }
 }
 
