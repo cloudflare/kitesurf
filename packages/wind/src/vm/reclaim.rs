@@ -43,6 +43,7 @@ impl Vm {
         }
         self.proto_cache.clear();
         self.name_lists.clear_root_shape_cache();
+        self.heap.strings.text_places.clear();
         self.heap.key_strings.clear();
         self.heap.shapes.clear_pending_computed();
         let mut live = vec![false; self.atoms.len()];
