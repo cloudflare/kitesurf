@@ -192,22 +192,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(crate) fn compile_child_empty_constructor(
-        &mut self,
-        parent: usize,
-        derived: bool,
-        fields: &[(PropKey, ExprId)],
-        span: Span,
-    ) -> Result<ChunkId, JsError> {
-        let result = self.compile_empty_constructor(parent, derived, fields, span);
-        if result.is_err() {
-            self.funcs.truncate(parent + 1);
-            self.snapshot_cache.truncate(self.funcs.len());
-            self.cur = parent;
-        }
-        result
-    }
-
     pub(crate) fn push_child_chunk(&mut self, chunk_id: ChunkId) -> Result<u16, JsError> {
         let f = self.ctx_mut();
         if f.child_chunks.len() >= u16::MAX as usize {
@@ -228,12 +212,23 @@ impl<'a> Compiler<'a> {
         extra_flags: u16,
     ) -> Result<ChunkId, JsError> {
         let _guard = crate::nesting::guard()?;
-        self.compile_function_chunk_inner(fn_id, Some(parent), extra_flags)
+        self.compile_function_chunk_inner(fn_id, Some(parent), extra_flags, false)
+    }
+
+    pub(crate) fn compile_function_chunk_with_fields(
+        &mut self,
+        fn_id: FnId,
+        parent: usize,
+        extra_flags: u16,
+        init_fields: bool,
+    ) -> Result<ChunkId, JsError> {
+        let _guard = crate::nesting::guard()?;
+        self.compile_function_chunk_inner(fn_id, Some(parent), extra_flags, init_fields)
     }
 
     pub(crate) fn compile_root_function(&mut self, fn_id: FnId) -> Result<ChunkId, JsError> {
         let _guard = crate::nesting::guard()?;
-        self.compile_function_chunk_inner(fn_id, None, 0)
+        self.compile_function_chunk_inner(fn_id, None, 0, false)
     }
 
     #[inline(never)]
@@ -242,13 +237,14 @@ impl<'a> Compiler<'a> {
         fn_id: FnId,
         parent: Option<usize>,
         extra_flags: u16,
+        init_fields: bool,
     ) -> Result<ChunkId, JsError> {
         let func = &self.arena.functions[fn_id.0 as usize];
         let params_range = func.params;
         let body = func.body(self.arena);
         let is_generator = func.is_generator;
         let span = func.span;
-        if let Err(err) = self.setup_function_body(fn_id, parent, extra_flags) {
+        if let Err(err) = self.setup_function_body(fn_id, parent, extra_flags, init_fields) {
             self.facts.remove(&fn_id);
             return Err(err);
         }
@@ -275,6 +271,7 @@ impl<'a> Compiler<'a> {
         fn_id: FnId,
         parent: Option<usize>,
         extra_flags: u16,
+        init_fields: bool,
     ) -> Result<(), JsError> {
         let parent_strict = parent.is_some_and(|p| self.funcs[p].strict);
         let h = decode_function_header(self.arena, fn_id, parent_strict);
@@ -285,10 +282,11 @@ impl<'a> Compiler<'a> {
             && !h.func_has_direct_eval
             && !h.is_generator
             && extra_flags & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) == 0
+            && !init_fields
             && (h.is_expr_body
                 || (!h.func_has_var && !has_block_lexical_decls(self.arena, h.body_stmts)));
         if !fast {
-            return self.setup_function_body_full(fn_id, parent, extra_flags, h);
+            return self.setup_function_body_full(fn_id, parent, extra_flags, init_fields, h);
         }
         let arena = self.arena;
         self.push_func(parent, h.strict, h.is_arrow, h.name);
@@ -342,6 +340,7 @@ impl<'a> Compiler<'a> {
         fn_id: FnId,
         parent: Option<usize>,
         extra_flags: u16,
+        init_fields: bool,
         h: FunctionHeader<'_>,
     ) -> Result<(), JsError> {
         let arena = self.arena;
@@ -364,10 +363,17 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().checks_uninitialized_this = checks_uninitialized_this;
         self.ctx_mut().super_call |= flags & ChunkFlags::DERIVED_CTOR != 0;
         self.ctx_mut().this_initialized = inherited_initialized;
+        self.ctx_mut().flags = flags;
+        self.ctx_mut().init_fields = init_fields;
         let scope_idx = self.init_root_scope(0);
         self.ctx_mut().func_scope = scope_idx;
         if !h.is_arrow {
             self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
+        }
+        // Base constructors initialize instance fields before parameter defaults run.
+        // Emitting at pc 0 keeps the code ahead of jump resolution and verification.
+        if init_fields && flags & ChunkFlags::CONSTRUCTOR != 0 {
+            self.emit_ext(ExtOp::InitFields, 0, 0, h.span);
         }
         let param_count = h.param_count;
         let spill_params = h.simple_params
@@ -518,12 +524,6 @@ impl<'a> Compiler<'a> {
             let label = self.new_label();
             self.bind_label(label);
             self.ctx_mut().body_label = Some(label);
-        }
-        if self.ctx().flags & ChunkFlags::CONSTRUCTOR != 0
-            && !self.pending_instance_fields.is_empty()
-        {
-            let fields = std::mem::take(&mut self.pending_instance_fields);
-            self.emit_instance_fields(&fields, h.span)?;
         }
         if checks_uninitialized_this
             && flags & ChunkFlags::DERIVED_CTOR != 0
@@ -769,6 +769,7 @@ impl<'a> Compiler<'a> {
         fn_id: FnId,
         parent: usize,
         extra_flags: u16,
+        init_fields: bool,
         pre_ptrs: (usize, usize, usize),
     ) -> Result<Box<PendingChunk>, JsError> {
         let _guard = crate::nesting::guard()?;
@@ -778,7 +779,7 @@ impl<'a> Compiler<'a> {
         let body = func.body(arena);
         let is_generator = func.is_generator;
         let span = func.span;
-        if let Err(err) = self.setup_function_body(fn_id, Some(parent), extra_flags) {
+        if let Err(err) = self.setup_function_body(fn_id, Some(parent), extra_flags, init_fields) {
             self.facts.remove(&fn_id);
             return Err(err);
         }
@@ -873,82 +874,78 @@ impl<'a> Compiler<'a> {
             .push(DynamicScope { reg, frame: 0 });
     }
 
-    /// Builds a minimal constructor chunk for classes without an explicit ctor.
+    /// Builds a minimal constructor chunk for classes without an explicit constructor.
+    /// Emits SuperConstruct and InitFields up front so verification checks final code.
     #[optimize(size)]
     pub(crate) fn compile_empty_constructor(
         &mut self,
         parent: usize,
         derived: bool,
-        fields: &[(PropKey, ExprId)],
+        has_fields: bool,
         span: Span,
     ) -> Result<ChunkId, JsError> {
-        if fields.is_empty() {
-            let kind = if derived {
-                ChunkFlags::DERIVED_CTOR
-            } else {
-                ChunkFlags::CONSTRUCTOR
-            };
-            let flags = kind
-                | chunk_flag(ChunkFlags::STRICT, self.funcs[parent].strict)
-                | crate::compiler::bytecode::entry::flags_from_scan(0);
-            let code = Box::from([
-                encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16),
-                encode_abx(Opcode::Return, 1, 0),
-            ]);
-            let (spans, span_index) = SpanTable::pack_indexed(&[span, span]);
-            let cold = ChunkBody::pack_cold(
-                Vec::new(),
-                Box::default(),
-                Vec::new(),
-                Box::default(),
-                span_index,
-                0,
-            );
-            let body = ChunkBody {
-                name: Atom::INVALID,
-                inferred_name: Atom::INVALID,
-                flags: ChunkFlags(flags),
-                param_count: 0,
-                length: 0,
-                max_regs: 2,
-                code,
-                consts: Vec::new(),
-                ics: Box::default(),
-                ic_atoms: Box::default(),
-                pics: Box::default(),
-                upvalues: Vec::new(),
-                spans,
-                source_span: span,
-                cold,
-                expected_slots: 0,
-                ctor_samples: 0,
-                source_id: 0,
-            };
-            crate::compiler::verify::verify_chunk_inner(&body)?;
-            return Ok(self.chunks.push(body));
-        }
-        self.push_func(
-            Some(parent),
-            self.funcs[parent].strict,
-            false,
-            Atom::INVALID,
-        );
-        self.ctx_mut().source_span = span;
         let kind = if derived {
             ChunkFlags::DERIVED_CTOR
         } else {
             ChunkFlags::CONSTRUCTOR
         };
-        let flags = kind | chunk_flag(ChunkFlags::STRICT, self.funcs[parent].strict);
-        self.ctx_mut().flags = flags;
-        let scope_idx = self.init_root_scope(0);
-        self.ctx_mut().func_scope = scope_idx;
-        self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
-        if !derived && !fields.is_empty() {
-            self.emit_instance_fields(fields, span)?;
-        }
-        self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
-        self.finalize_current()
+        let load_undef = encode_abx(Opcode::LoadPrim, 1, PrimKind::Undefined as u16);
+        let ret = encode_abx(Opcode::Return, 1, 0);
+        let init = encode_abx(Opcode::Ext, ExtOp::InitFields as u8, 0);
+        let (code, scan_bits): (Box<[u32]>, u8) = match (derived, has_fields) {
+            (true, true) => (
+                Box::from([
+                    encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0),
+                    0,
+                    init,
+                    0,
+                    load_undef,
+                    ret,
+                ]),
+                crate::compiler::bytecode::entry::SCAN_NEW_TARGET,
+            ),
+            (false, true) => (Box::from([init, 0, load_undef, ret]), 0),
+            (_, false) => (Box::from([load_undef, ret]), 0),
+        };
+        let flags = kind
+            | chunk_flag(ChunkFlags::STRICT, self.funcs[parent].strict)
+            | crate::compiler::bytecode::entry::flags_from_scan(scan_bits);
+        let span_buf = [span; 6];
+        let (spans, span_index) = SpanTable::pack_indexed(&span_buf[..code.len()]);
+        let cold = ChunkBody::pack_cold(
+            Vec::new(),
+            Box::default(),
+            Vec::new(),
+            Box::default(),
+            span_index,
+            0,
+        );
+        let body = ChunkBody {
+            name: Atom::INVALID,
+            inferred_name: Atom::INVALID,
+            flags: ChunkFlags(flags),
+            param_count: 0,
+            length: 0,
+            max_regs: 2,
+            code,
+            consts: Vec::new(),
+            ics: Box::default(),
+            ic_atoms: Box::default(),
+            pics: Box::default(),
+            upvalues: Vec::new(),
+            spans,
+            source_span: span,
+            cold,
+            expected_slots: 0,
+            ctor_samples: 0,
+            source_id: 0,
+        };
+        crate::compiler::verify::verify_chunk_inner(&body)?;
+        debug_assert_eq!(
+            crate::compiler::bytecode::entry::scan_code(&body.code),
+            Some(scan_bits)
+        );
+        Ok(self.chunks.push(body))
     }
 
     pub(crate) fn emit_hoisted_function(

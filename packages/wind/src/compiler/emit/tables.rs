@@ -164,6 +164,7 @@ impl FuncCtx {
             const_scan_done,
             class_init,
             super_call,
+            init_fields,
             checks_uninitialized_this,
             this_initialized,
             prove_this_initialized,
@@ -227,6 +228,7 @@ impl FuncCtx {
         *const_scan_done = false;
         *class_init = false;
         *super_call = false;
+        *init_fields = false;
         *checks_uninitialized_this = false;
         *this_initialized = false;
         *prove_this_initialized = false;

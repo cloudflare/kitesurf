@@ -9,7 +9,9 @@ use crate::atom::Atom;
 use crate::error::Span;
 use crate::value::ChunkId;
 
-use super::{Checkpoint, ChunkBody, ConstArray, ExceptionHandler, InlineCache, SpanTable};
+use super::{Checkpoint, ChunkBody, ConstArray, ExceptionHandler, InlineCache};
+#[cfg(test)]
+use super::SpanTable;
 
 #[path = "class_def.rs"]
 mod class_def;
@@ -114,6 +116,7 @@ impl ChunkBody {
         self.cold.as_deref().map_or(&[], |cold| &cold.handlers)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn handlers_mut(&mut self) -> &mut [ExceptionHandler] {
         self.cold
@@ -183,6 +186,7 @@ impl ChunkBody {
         self.spans.bytes() + core::mem::size_of_val(self.span_index())
     }
 
+    #[cfg(test)]
     pub(crate) fn set_spans(&mut self, spans: &[Span]) {
         let (table, index) = SpanTable::pack_indexed(spans);
         self.spans = table;
