@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 18:35:42 +0000
+Subject: [PATCH] Bound the recursion of ::part() invalidation
+
+Nested shadow roots recursed once per level and overflowed the stack. Past the recursion limit, restyle the descendants instead.
+---
+ invalidation/element/invalidator.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/invalidation/element/invalidator.rs b/invalidation/element/invalidator.rs
+index 3189b4e..9171666 100644
+--- a/invalidation/element/invalidator.rs
++++ b/invalidation/element/invalidator.rs
+@@ -848,5 +848,12 @@ where
+     ) -> bool {
+         debug_assert!(!invalidations.is_empty());
+
++        if let Some(checker) = self.stack_limit_checker
++            && checker.limit_exceeded()
++        {
++            self.processor.recursion_limit_exceeded(self.element);
++            return true;
++        }
++
+         let mut any = false;
+         let mut sibling_invalidations = InvalidationVector::new();

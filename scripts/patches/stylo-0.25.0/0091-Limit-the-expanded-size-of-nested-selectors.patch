@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 18:35:42 +0000
+Subject: [PATCH] Limit the expanded size of nested selectors
+
+Each & holds the whole parent selector list, so nested rules that repeat it double the work of every selector walk at each level. Skip a rule whose expanded selector has more than 65,536 components.
+---
+ stylist.rs | 65 ++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/stylist.rs b/stylist.rs
+index 4f8919a..8f7a832 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -825,6 +825,34 @@ struct SavedContainingScopeRuleState {
+     inner_dependencies_len: usize,
+ }
+
++/// Most components one rule may have once `&` is replaced. Each `&` holds the whole parent list,
++/// so nested rules that repeat it double what every walk of the selector visits at each level.
++const MAX_EXPANDED_COMPONENTS: usize = 65_536;
++
++/// The number of components in `selector` when each `&` stands for `parent` components.
++fn expanded_components(selector: &Selector<SelectorImpl>, parent: usize) -> usize {
++    let list = |selectors: &[Selector<SelectorImpl>]| {
++        selectors.iter().fold(0usize, |total, s| {
++            total.saturating_add(expanded_components(s, parent))
++        })
++    };
++    selector.iter_raw_match_order().fold(0usize, |total, component| {
++        let inner = match component {
++            Component::ParentSelector => parent,
++            Component::Is(l) | Component::Where(l) | Component::Negation(l) => list(l.slice()),
++            Component::Has(relative) => relative.iter().fold(0usize, |total, r| {
++                total.saturating_add(expanded_components(&r.selector, parent))
++            }),
++            Component::NthOf(data) => list(data.selectors()),
++            Component::Slotted(inner) | Component::Host(Some(inner)) => {
++                expanded_components(inner, parent)
++            },
++            _ => 0,
++        };
++        total.saturating_add(inner).saturating_add(1)
++    })
++}
++
+ /// A struct containing state from ancestor rules like @layer / @import /
+ /// @container / nesting / @scope.
+ struct ContainingRuleState {
+@@ -834,6 +862,8 @@ struct ContainingRuleState {
+     cascade_flags: RuleCascadeFlags,
+     containing_scope_rule_state: ContainingScopeRuleState,
+     ancestor_selector_lists: SmallVec<[SelectorList<SelectorImpl>; 2]>,
++    /// The `expanded_components` of each of `ancestor_selector_lists`.
++    ancestor_components: SmallVec<[usize; 2]>,
+     nested_declarations_context: NestedDeclarationsContext,
+     /// Set by an `@scope` rule with no start selector, whose root belongs to the
+     /// sheet rather than to its shared contents. Latches for the whole sheet, so
+@@ -849,6 +879,7 @@ impl Default for ContainingRuleState {
+             container_condition_id: ContainerConditionId::none(),
+             cascade_flags: RuleCascadeFlags::empty(),
+             ancestor_selector_lists: Default::default(),
++            ancestor_components: Default::default(),
+             containing_scope_rule_state: Default::default(),
+             nested_declarations_context: NestedDeclarationsContext::Style,
+             saw_implicit_scope_root: false,
+@@ -888,6 +919,8 @@ impl ContainingRuleState {
+
+         self.ancestor_selector_lists
+             .truncate(saved.ancestor_selector_lists_len);
++        self.ancestor_components
++            .truncate(saved.ancestor_selector_lists_len);
+         self.layer_name.0.truncate(saved.layer_name_len);
+         self.layer_id = saved.layer_id;
+         self.container_condition_id = saved.container_condition_id;
+@@ -898,6 +931,15 @@ impl ContainingRuleState {
+             .restore(&saved.saved_containing_scope_rule_state)
+     }
+
++    /// The `expanded_components` of `selectors` inside this rule, or `None` past the limit.
++    fn components_within_limit(&self, selectors: &SelectorList<SelectorImpl>) -> Option<usize> {
++        let parent = self.ancestor_components.last().copied().unwrap_or(1);
++        let components = selectors.slice().iter().fold(0usize, |total, s| {
++            total.saturating_add(expanded_components(s, parent))
++        });
++        (components <= MAX_EXPANDED_COMPONENTS).then_some(components)
++    }
++
+     fn scope_is_effective(&self) -> bool {
+         self.containing_scope_rule_state.id != ScopeConditionId::none()
+     }
+@@ -4595,9 +4637,21 @@ impl CascadeData {
+             let mut handled = true;
+             let mut list_for_nested_rules = None;
+             match *rule {
++                CssRule::Scope(ref rule)
++                    if rule.bounds.start.as_ref().is_some_and(|start| {
++                        containing_rule_state.components_within_limit(start).is_none()
++                    }) =>
++                {
++                    continue;
++                },
+                 CssRule::Style(ref locked) => {
+                     let style_rule = locked.read_with(guard);
+                     let has_nested_rules = style_rule.rules.is_some();
++                    let Some(components) =
++                        containing_rule_state.components_within_limit(&style_rule.selectors)
++                    else {
++                        continue;
++                    };
+                     let mut replaced_selectors = ReplacedSelectors::new();
+                     let ancestor_selectors = containing_rule_state.ancestor_selector_lists.last();
+                     let collect_replaced_selectors =
+@@ -4628,11 +4682,12 @@ impl CascadeData {
+                     }
+                     if has_nested_rules {
+                         handled = false;
+-                        list_for_nested_rules = Some(if collect_replaced_selectors {
++                        let list = if collect_replaced_selectors {
+                             SelectorList::from_iter(replaced_selectors.drain(..))
+                         } else {
+                             style_rule.selectors.clone()
+-                        });
++                        };
++                        list_for_nested_rules = Some((list, components));
+                     }
+                 },
+                 CssRule::NestedDeclarations(ref rule) => {
+@@ -4875,8 +4930,9 @@ impl CascadeData {
+                 CssRule::Style(..) => {
+                     containing_rule_state.nested_declarations_context =
+                         NestedDeclarationsContext::Style;
+-                    if let Some(s) = list_for_nested_rules {
+-                        containing_rule_state.ancestor_selector_lists.push(s);
++                    if let Some((list, components)) = list_for_nested_rules {
++                        containing_rule_state.ancestor_selector_lists.push(list);
++                        containing_rule_state.ancestor_components.push(components);
+                     }
+                 },
+                 CssRule::Container(ref rule) => {
+@@ -4981,5 +5037,6 @@ impl CascadeData {
+                             containing_rule_state
+                                 .ancestor_selector_lists
+                                 .push(implicit_scope_selector.clone());
++                            containing_rule_state.ancestor_components.push(1);
+                             ScopeBoundsWithHashes::new(quirks_mode, start, end)
+                         };

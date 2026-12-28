@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 18:32:57 +0000
+Subject: [PATCH] Limit conversion nesting and expanded nodes
+
+A chain of clip-path, mask, pattern, marker or feImage links without a cycle recursed once per link and overflowed the wasm stack, and so did groups nested inside the linked elements. Count both against one limit of 1,024 levels. Lower the limit of expanded nodes from 1,000,000 to 200,000, because 1.5 KB of nested use elements reached about 250 MB.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/parser/clippath.rs      |  2 +-
+ src/parser/converter.rs     | 43 ++++++++++++++++++++++++++++++++++---
+ src/parser/filter.rs        |  9 +++++++-
+ src/parser/marker.rs        |  9 +++++++-
+ src/parser/mask.rs          |  2 +-
+ src/parser/mod.rs           |  2 +-
+ src/parser/paint_server.rs  |  9 ++++++++
+ src/parser/svgtree/parse.rs |  4 +++-
+ src/parser/use_node.rs      |  9 ++++++++
+ 9 files changed, 80 insertions(+), 9 deletions(-)
+
+diff --git a/src/parser/clippath.rs b/src/parser/clippath.rs
+index 1dc1b43..e3fb3a4 100644
+--- a/src/parser/clippath.rs
++++ b/src/parser/clippath.rs
+@@ -52,7 +52,7 @@ pub(crate) fn convert(
+         .attribute::<SvgNode>(AId::ClipPath)
+         .filter(|link| link.tag_name() == Some(EId::ClipPath))
+     {
+-        clip_path = convert(link, state, object_bbox, cache);
++        clip_path = cache.enter_reference(|cache| convert(link, state, object_bbox, cache))?;
+
+         // Linked `clipPath` must be valid.
+         if clip_path.is_none() {
+diff --git a/src/parser/converter.rs b/src/parser/converter.rs
+index 998cbdf..ae5b381 100644
+--- a/src/parser/converter.rs
++++ b/src/parser/converter.rs
+@@ -14,6 +14,13 @@ use super::{Error, Options, Resolvers, marker};
+ use crate::parser::paint_server::process_paint;
+ use crate::*;
+
++/// Limits how deep conversions nest, so that a long chain cannot overflow the stack. Elements inside
++/// a referenced element add to the depth of the element that refers to it.
++const MAX_CONVERSION_DEPTH: u32 = 1024;
++
++/// How many nested elements one reference counts as, because it uses more stack.
++const REFERENCE_DEPTH: u32 = 16;
++
+ #[derive(Clone)]
+ pub struct State<'a> {
+     pub(crate) parent_clip_path: Option<SvgNode<'a, 'a>>,
+@@ -46,6 +53,7 @@ pub struct Cache<'a> {
+
+     /// Generated IDs must not collide with the IDs of this document's elements.
+     svg_doc: &'a svgtree::Document<'a>,
++    depth: u32,
+
+     // used for ID generation
+     linear_gradient_index: usize,
+@@ -70,6 +78,7 @@ impl<'a> Cache<'a> {
+             paint: HashMap::new(),
+
+             svg_doc,
++            depth: 0,
+             linear_gradient_index: 0,
+             radial_gradient_index: 0,
+             pattern_index: 0,
+@@ -81,6 +90,23 @@ impl<'a> Cache<'a> {
+         }
+     }
+
++    /// Runs `f` one reference deeper. Returns `None` at the depth limit.
++    pub(crate) fn enter_reference<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
++        self.enter(REFERENCE_DEPTH, f)
++    }
++
++    fn enter<T>(&mut self, levels: u32, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
++        if self.depth + levels > MAX_CONVERSION_DEPTH {
++            log::warn!("Conversion nesting limit reached. Skipped.");
++            return None;
++        }
++
++        self.depth += levels;
++        let result = f(self);
++        self.depth -= levels;
++        Some(result)
++    }
++
+     fn gen_id(&mut self, kind: GenId) -> NonEmptyString {
+         let doc = self.svg_doc;
+         let (index, prefix) = match kind {
+@@ -543,6 +569,11 @@ pub(crate) fn convert_children(
+
+ #[inline(never)]
+ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, parent: &mut Group) {
++    let _ = cache.enter(1, |cache| convert_element_inner(node, state, cache, parent));
++}
++
++#[inline(always)]
++fn convert_element_inner(node: SvgNode, state: &State, cache: &mut Cache, parent: &mut Group) {
+     let tag_name = match node.tag_name() {
+         Some(v) => v,
+         None => return,
+@@ -780,7 +811,9 @@ pub(crate) fn convert_group(
+         .attribute::<SvgNode>(AId::ClipPath)
+         .filter(|link| link.tag_name() == Some(EId::ClipPath))
+     {
+-        clip_path = super::clippath::convert(link, state, &object_bbox, cache);
++        clip_path = cache.enter_reference(|cache| {
++            super::clippath::convert(link, state, &object_bbox, cache)
++        })?;
+         if clip_path.is_none() {
+             return None;
+         }
+@@ -789,7 +822,9 @@ pub(crate) fn convert_group(
+     let mut mask = None;
+     if state.parent_clip_path.is_none() {
+         if let Some(link) = node.attribute::<SvgNode>(AId::Mask) {
+-            mask = super::mask::convert(link, state, &object_bbox, cache);
++            mask = cache.enter_reference(|cache| {
++                super::mask::convert(link, state, &object_bbox, cache)
++            })?;
+             if mask.is_none() {
+                 return None;
+             }
+@@ -802,7 +837,9 @@ pub(crate) fn convert_group(
+             if node.attribute(AId::Filter) == Some("none") {
+                 // Do nothing.
+             } else if node.has_attribute(AId::Filter) {
+-                if let Ok(f) = super::filter::convert(node, state, object_bbox(), cache) {
++                if let Some(Ok(f)) = cache.enter_reference(|cache| {
++                    super::filter::convert(node, state, object_bbox(), cache)
++                }) {
+                     filters = f;
+                 } else {
+                     // A filter that not a link or a filter with a link to a non existing element.
+diff --git a/src/parser/filter.rs b/src/parser/filter.rs
+index 87ae155..608dd11 100644
+--- a/src/parser/filter.rs
++++ b/src/parser/filter.rs
+@@ -671,7 +671,14 @@ fn convert_image_inner(
+         let mut state = state.clone();
+         state.fe_image_link = true;
+         let mut root = Group::empty();
+-        super::converter::convert_element(node, &state, cache, &mut root);
++        if cache
++            .enter_reference(|cache| {
++                super::converter::convert_element(node, &state, cache, &mut root)
++            })
++            .is_none()
++        {
++            return None;
++        }
+         return if root.has_children() {
+             super::paint_server::update_paint_servers(
+                 &mut root,
+diff --git a/src/parser/marker.rs b/src/parser/marker.rs
+index e3d43fc..2384341 100644
+--- a/src/parser/marker.rs
++++ b/src/parser/marker.rs
+@@ -207,7 +207,14 @@ fn resolve(
+
+         let mut marker_state = state.clone();
+         marker_state.inside_marker = true;
+-        converter::convert_children(marker_node, &marker_state, cache, &mut g);
++        if cache
++            .enter_reference(|cache| {
++                converter::convert_children(marker_node, &marker_state, cache, &mut g)
++            })
++            .is_none()
++        {
++            return;
++        }
+
+         if g.has_children() {
+             parent.children.push(Node::Group(Box::new(g)));
+diff --git a/src/parser/mask.rs b/src/parser/mask.rs
+index ab11e6c..f1998c0 100644
+--- a/src/parser/mask.rs
++++ b/src/parser/mask.rs
+@@ -87,7 +87,7 @@ pub(crate) fn convert(
+     // Resolve linked mask.
+     let mut mask = None;
+     if let Some(link) = node.attribute::<SvgNode>(AId::Mask) {
+-        mask = convert(link, state, object_bbox, cache);
++        mask = cache.enter_reference(|cache| convert(link, state, object_bbox, cache))?;
+
+         // Linked `mask` must be valid.
+         if mask.is_none() {
+diff --git a/src/parser/mod.rs b/src/parser/mod.rs
+index e15b4ba..9c44992 100644
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -38,7 +38,7 @@ pub enum Error {
+     /// Compressed SVG must use the GZip algorithm.
+     MalformedGZip,
+
+-    /// We do not allow SVG with more than 1_000_000 elements for security reasons.
++    /// We do not allow SVG with more than 200_000 elements for security reasons.
+     ElementsLimitReached,
+
+     /// SVG doesn't have a valid size.
+diff --git a/src/parser/paint_server.rs b/src/parser/paint_server.rs
+index e4c02b2..9b46377 100644
+--- a/src/parser/paint_server.rs
++++ b/src/parser/paint_server.rs
+@@ -154,6 +154,15 @@ fn convert_pattern(
+     node: SvgNode,
+     state: &converter::State,
+     cache: &mut converter::Cache,
++) -> Option<ServerOrColor> {
++    cache.enter_reference(|cache| convert_pattern_inner(node, state, cache))?
++}
++
++#[inline(never)]
++fn convert_pattern_inner(
++    node: SvgNode,
++    state: &converter::State,
++    cache: &mut converter::Cache,
+ ) -> Option<ServerOrColor> {
+     let node_with_children = find_pattern_with_children(node)?;
+
+diff --git a/src/parser/svgtree/parse.rs b/src/parser/svgtree/parse.rs
+index a7a6c07..3b34186 100644
+--- a/src/parser/svgtree/parse.rs
++++ b/src/parser/svgtree/parse.rs
+@@ -12,6 +12,8 @@ use super::{AId, Attribute, Document, EId, NodeData, NodeId, NodeKind, ShortRang
+ const SVG_NS: &str = "http://www.w3.org/2000/svg";
+ const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+ const XML_NAMESPACE_NS: &str = "http://www.w3.org/XML/1998/namespace";
++/// Upper bound on the number of expanded nodes in a document.
++const MAX_NODES: usize = 200_000;
+
+ impl<'input> Document<'input> {
+     /// Parses a [`Document`] from a [`roxmltree::Document`].
+@@ -376,7 +378,7 @@ pub(crate) fn parse_svg_element<'input>(
+         }
+     }
+
+-    if doc.nodes.len() > 1_000_000 {
++    if doc.nodes.len() > MAX_NODES {
+         return Err(Error::NodesLimitReached);
+     }
+
+diff --git a/src/parser/use_node.rs b/src/parser/use_node.rs
+index 43e4246..121274c 100644
+--- a/src/parser/use_node.rs
++++ b/src/parser/use_node.rs
+@@ -15,6 +15,15 @@ pub(crate) fn convert(
+     state: &converter::State,
+     cache: &mut converter::Cache,
+     parent: &mut Group,
++) {
++    let _ = cache.enter_reference(|cache| convert_inner(node, state, cache, parent));
++}
++
++fn convert_inner(
++    node: SvgNode,
++    state: &converter::State,
++    cache: &mut converter::Cache,
++    parent: &mut Group,
+ ) {
+     let child = match node.first_child() {
+         Some(v) => v,

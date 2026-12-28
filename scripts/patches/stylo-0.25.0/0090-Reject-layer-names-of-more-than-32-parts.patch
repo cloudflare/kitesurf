@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 18:35:42 +0000
+Subject: [PATCH] Reject @layer names of more than 32 parts
+
+Registering a dotted name copies every prefix, which is quadratic in the number of parts.
+---
+ stylesheets/layer_rule.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/stylesheets/layer_rule.rs b/stylesheets/layer_rule.rs
+index 8a4d70b..62c82af 100644
+--- a/stylesheets/layer_rule.rs
++++ b/stylesheets/layer_rule.rs
+@@ -121,7 +121,13 @@ impl Parse for LayerName {
+             });
+
+             match next_name {
+-                Ok(name) => result.push(name),
++                Ok(name) => {
++                    result.push(name);
++                    // Bound layer depth: every prefix stores a distinct layer name.
++                    if result.len() > 32 {
++                        return Err(ParseError::unexpected_token());
++                    }
++                },
+                 Err(..) => break,
+             }
+         }

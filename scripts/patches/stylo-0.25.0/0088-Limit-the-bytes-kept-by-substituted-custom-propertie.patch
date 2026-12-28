@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 18:35:42 +0000
+Subject: [PATCH] Limit the bytes kept by substituted custom properties
+
+Each element can keep its own copy of an expanded value, so many elements reached gigabytes from a small sheet. Count the bytes that substituted values hold on the thread and treat a value past 64 MiB as invalid at computed-value time.
+---
+ custom_properties.rs | 77 ++++++++++++++++++++++++++++++++++++++++++--
+ substitution/mod.rs  | 14 ++++----
+ 2 files changed, 82 insertions(+), 9 deletions(-)
+
+diff --git a/custom_properties.rs b/custom_properties.rs
+index 7223996..f61fc00 100644
+--- a/custom_properties.rs
++++ b/custom_properties.rs
+@@ -32,6 +32,7 @@ use crate::values::computed;
+ use crate::{Atom, derives::*};
+ use cssparser::{CowRcStr, Delimiter, Parser, Token, TokenSerializationType};
+ use servo_arc::Arc;
++use std::cell::Cell;
+ use std::fmt::{self, Write};
+ use std::ops::{Index, IndexMut};
+ use style_traits::{CssString, CssWriter, ParseError, ToCss};
+@@ -53,6 +54,43 @@ pub fn parse_name(s: &str) -> Result<&str, ()> {
+     }
+ }
+
++thread_local! {
++    static SUBSTITUTED_BYTES_LIVE: Cell<usize> = const { Cell::new(0) };
++}
++
++const MAX_SUBSTITUTED_BYTES: usize = 64 * 1024 * 1024;
++
++/// Counts live bytes of a large substituted custom property value against a
++/// thread-local budget so many elements cannot retain unbounded copies.
++#[derive(Debug, ToShmem)]
++pub(crate) struct SubstitutedBytes(usize);
++
++impl SubstitutedBytes {
++    pub(crate) fn try_new(len: usize) -> Result<Self, ()> {
++        SUBSTITUTED_BYTES_LIVE.with(|live| {
++            let current = live.get();
++            if current.saturating_add(len) > MAX_SUBSTITUTED_BYTES {
++                return Err(());
++            }
++            live.set(current + len);
++            Ok(SubstitutedBytes(len))
++        })
++    }
++}
++
++impl Clone for SubstitutedBytes {
++    fn clone(&self) -> Self {
++        SUBSTITUTED_BYTES_LIVE.with(|live| live.set(live.get().saturating_add(self.0)));
++        SubstitutedBytes(self.0)
++    }
++}
++
++impl Drop for SubstitutedBytes {
++    fn drop(&mut self) {
++        SUBSTITUTED_BYTES_LIVE.with(|live| live.set(live.get().saturating_sub(self.0)));
++    }
++}
++
+ /// A value for a custom property is just a set of tokens.
+ ///
+ /// We preserve the original CSS for serialization, and also the variable
+@@ -62,6 +100,10 @@ pub struct VariableValue {
+     /// The raw CSS string.
+     pub css: String,
+
++    /// Live byte accounting for large substituted values; ignored for equality.
++    #[ignore_malloc_size_of = "counted in a thread-local live byte counter"]
++    substituted_bytes: Option<SubstitutedBytes>,
++
+     /// The url data of the stylesheet where this value came from.
+     pub url_data: UrlExtraData,
+
+@@ -463,6 +505,7 @@ impl VariableValue {
+             url_data: url_data.clone(),
+             references: Default::default(),
+             explicitly_attr_tainted: false,
++            substituted_bytes: None,
+         }
+     }
+
+@@ -482,9 +525,27 @@ impl VariableValue {
+             synthetic_suffix_len: 0,
+             references: References::default(),
+             explicitly_attr_tainted: false,
++            substituted_bytes: None,
+         }
+     }
+
++    /// Creates a value whose substituted CSS counts against the live byte budget.
++    pub(crate) fn new_substituted(
++        css: String,
++        url_data: &UrlExtraData,
++        first_token_type: TokenSerializationType,
++        last_token_type: TokenSerializationType,
++    ) -> Result<Self, ()> {
++        let substituted_bytes = if css.len() >= 1024 {
++            Some(SubstitutedBytes::try_new(css.len())?)
++        } else {
++            None
++        };
++        let mut value = Self::new(css, url_data, first_token_type, last_token_type);
++        value.substituted_bytes = substituted_bytes;
++        Ok(value)
++    }
++
+     /// Appends `css` to the value, inserting a comment where needed to keep tokens separate.
+     pub(crate) fn push(
+         &mut self,
+@@ -499,7 +560,8 @@ impl VariableValue {
+         /// This number (2MB) is somewhat arbitrary, but silly enough that no
+         /// reasonable page should hit it. We could limit by number of total
+         /// substitutions, but that was very easy to work around in practice
+-        /// (just choose a larger initial value and boom).
++        /// (just choose a larger initial value and boom). `SubstitutedBytes`
++        /// limits what all elements keep together.
+         const MAX_VALUE_LENGTH_IN_BYTES: usize = 2 * 1024 * 1024;
+
+         if self.css.len() + css.len() > MAX_VALUE_LENGTH_IN_BYTES {
+@@ -570,6 +632,7 @@ impl VariableValue {
+             synthetic_suffix_len,
+             references,
+             explicitly_attr_tainted: false,
++            substituted_bytes: None,
+         })
+     }
+
+@@ -664,6 +727,7 @@ impl VariableValue {
+             synthetic_suffix_len: 0,
+             references: Default::default(),
+             explicitly_attr_tainted: false,
++            substituted_bytes: None,
+         }
+     }
+
+@@ -870,12 +934,19 @@ pub fn substitute_references_if_needed_and_apply(
+                 .insert_var(registration, name, value);
+         },
+         SubstitutionFunctionKind::Attr => {
+-            let mut value = ComputedRegisteredValue::universal(Arc::new(VariableValue::new(
++            let value = match VariableValue::new_substituted(
+                 substitution.css.into_owned(),
+                 url_data,
+                 substitution.first_token_type,
+                 substitution.last_token_type,
+-            )));
++            ) {
++                Ok(v) => v,
++                Err(()) => {
++                    context.builder.substitution_functions.remove_attr(name);
++                    return;
++                },
++            };
++            let mut value = ComputedRegisteredValue::universal(Arc::new(value));
+             value.attr_tainted |= substitution.attr_tainted;
+             context
+                 .builder
+diff --git a/substitution/mod.rs b/substitution/mod.rs
+index 0b20f63..8d70947 100644
+--- a/substitution/mod.rs
++++ b/substitution/mod.rs
+@@ -692,12 +692,14 @@ impl<'a> Substitution<'a> {
+         property_id: Option<PropertyIdRef>,
+     ) -> Result<ComputedRegisteredValue, ()> {
+         if registration.is_universal() {
+-            let mut value = ComputedRegisteredValue::universal(Arc::new(VariableValue::new(
+-                self.css.into_owned(),
+-                url_data,
+-                self.first_token_type,
+-                self.last_token_type,
+-            )));
++            let mut value = ComputedRegisteredValue::universal(Arc::new(
++                VariableValue::new_substituted(
++                    self.css.into_owned(),
++                    url_data,
++                    self.first_token_type,
++                    self.last_token_type,
++                )?,
++            ));
+             value.attr_tainted |= self.attr_tainted;
+             return Ok(value);
+         }
