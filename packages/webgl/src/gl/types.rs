@@ -170,7 +170,7 @@ impl<'a, V> Iterator for IdMapIter<'a, V> {
             .by_ref()
             .flatten()
             .next()
-            .map(|(id, value)| (&*id, &*value))
+            .map(|(id, value)| (id, value))
             .or_else(|| self.overflow.as_mut().and_then(Iterator::next))
     }
 }
