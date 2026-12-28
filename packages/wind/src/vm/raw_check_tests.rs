@@ -9,6 +9,7 @@ use crate::host::{CodeStore, HostHooks};
 use crate::realm::Realm;
 use crate::value::{ChunkId, ObjectId, Value};
 use crate::vm::Vm;
+use crate::vm::compare_jumps::{second_word, word_after};
 use crate::vm::dispatch_cold::{Pin, Resume, active_chunk_body, fast_read_upval, fast_write_upval};
 use crate::vm::frame::CallFrame;
 use crate::vm::raw_check;
@@ -426,5 +427,77 @@ fn raw_checks_pass_across_nested_grow_replace_cross_realm_and_parked_gen() {
         let result = realm.vm.eval_source(source, &mut host).expect("outer eval");
         assert_eq!(value_text(&mut realm.vm, result), "91|a90c|11|11|0.5!50");
         assert!(host.calls > 0);
+    });
+}
+
+#[test]
+fn word_after_panics_on_stale_misaligned_oob_and_inactive() {
+    slot::with_active_frame_guard(|| {
+        let mut realm = Realm::new().expect("realm");
+        realm
+            .vm
+            .eval_source(
+                "var __a = function a(x) { return x + 1; }; \
+                 var __b = function b(x) { return x + 2; }; __a(1); __b(1); 0",
+                &mut DefaultHost,
+            )
+            .expect("eval");
+        let closure_a = global_object(&mut realm.vm, "__a");
+        let closure_b = global_object(&mut realm.vm, "__b");
+        let (chunk_a, body_a, code_a, upvals_a, len_a) = closure_info(&mut realm.vm, closure_a);
+        let (_, _, code_b, _, _) = closure_info(&mut realm.vm, closure_b);
+        assert_ne!(code_a, code_b);
+        let vm = &mut realm.vm;
+        let code_a_len = vm.chunk_body(chunk_a).expect("resident").code.len();
+        assert!(code_a_len >= 2);
+        let first_words = {
+            let code = &vm.chunk_body(chunk_a).expect("resident").code;
+            [code[0], code[1]]
+        };
+        vm.claim_registers(4);
+        let frame_a = CallFrame::new(
+            chunk_a,
+            closure_a,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u16::MAX,
+            4,
+            len_a,
+            upvals_a,
+            body_a,
+        );
+        vm.frames.push(frame_a);
+        let pc_a = Resume::at(vm, &frame_a).pc;
+        assert_eq!(word_after(pc_a, 0), first_words[0]);
+        assert_eq!(second_word(pc_a), first_words[1]);
+
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(pc_a, code_a_len as u32))).is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| second_word(
+                pc_a.wrapping_add(code_a_len - 1)
+            )))
+            .is_err()
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(pc_a, u32::MAX))).is_err());
+
+        let pc_b = core::ptr::with_exposed_provenance::<u32>(code_b);
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(pc_b, 0))).is_err());
+
+        slot::set_active_frame(body_a, code_b, upvals_a, len_a);
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(pc_b, 0))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(pc_a, 0))).is_err());
+        slot::set_active_frame(body_a, code_a, upvals_a, len_a);
+
+        let unaligned = core::ptr::with_exposed_provenance::<u32>(code_a + 1);
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(unaligned, 0))).is_err());
+
+        raw_check::restore(raw_check::SavedState::EMPTY);
+        assert!(catch_unwind(AssertUnwindSafe(|| word_after(pc_a, 0))).is_err());
+
+        vm.frames.pop();
+        slot::set_active_frame(0, 0, 0, 0);
     });
 }
