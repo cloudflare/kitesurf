@@ -25,6 +25,8 @@ mod extra_tests;
 mod host_tests;
 #[cfg(test)]
 mod ops_tests;
+#[cfg(test)]
+mod sort_tests;
 
 use super::array_ops;
 use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
