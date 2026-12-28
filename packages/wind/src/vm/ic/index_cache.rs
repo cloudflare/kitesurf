@@ -141,13 +141,18 @@ fn names_index(vm: &Vm, start: ObjectId, index: u32) -> bool {
 fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
     let shift = u32::BITS - INDEX_CHAINS.trailing_zeros();
     let base = ((start.raw().wrapping_mul(0x9E37_79B1) >> shift) as usize) & !1;
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     let raw = start.raw();
-    let indices = &mut vm.proto_cache.indices;
-    let hit = [base, base + 1]
-        .into_iter()
-        .find(|&w| indices[w].start == raw && indices[w].epoch == epoch);
+    let hit = {
+        let indices = &vm.proto_cache.indices;
+        [base, base + 1]
+            .into_iter()
+            .find(|&w| indices[w].start == raw && indices[w].epoch == epoch)
+    };
     let Some(way) = hit else {
+        let epoch = vm.fresh_global_proto_epoch_u32();
+        debug_assert_ne!(epoch, u32::MAX);
+        let indices = &mut vm.proto_cache.indices;
         if indices[base].epoch == epoch && indices[base].start != 0 {
             indices[base + 1] = indices[base];
         }
@@ -156,9 +161,9 @@ fn names_no_index(vm: &mut Vm, start: ObjectId) -> bool {
         indices[base].names = Names::Unknown;
         return false;
     };
-    let names = indices[way].names;
+    let names = vm.proto_cache.indices[way].names;
     if way != base {
-        indices.swap(base, way);
+        vm.proto_cache.indices.swap(base, way);
     }
     if !matches!(names, Names::Unknown) {
         return matches!(names, Names::Clear);

@@ -134,6 +134,71 @@ impl Vm {
         self.name_lists.clear_root_shape_cache();
     }
 
+    /// Clears every cache guarded by a 32-bit shape epoch, then resets those epochs to `1`.
+    /// Runs only when a counter saturates at `u32::MAX`, keeping hot lookups unchanged.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_saturated_proto_epochs(&mut self) {
+        self.proto_cache.clear();
+        super::name_lists::clear_cached(self);
+        super::instance_of::clear_proto_caches(self);
+        self.heap.regexp_lookups.protocol = None;
+        for body in self.chunks.verified_mut() {
+            body.clear_proto_ics();
+        }
+        self.heap.shapes.reset_saturated_proto_epochs();
+    }
+
+    #[inline(always)]
+    pub(crate) fn fresh_global_proto_epoch_u32(&mut self) -> u32 {
+        let epoch = self.heap.shapes.global_proto_epoch_u32();
+        if epoch == u32::MAX {
+            self.clear_saturated_proto_epochs();
+            return self.heap.shapes.global_proto_epoch_u32();
+        }
+        epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn fresh_proto_epoch_for(&mut self, object: crate::value::ObjectId) -> u32 {
+        let epoch = self.heap.shapes.proto_epoch_for(object);
+        if epoch == u32::MAX {
+            self.clear_saturated_proto_epochs();
+            return self.heap.shapes.proto_epoch_for(object);
+        }
+        epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn fresh_proto_write_epoch(&mut self) -> u32 {
+        let epoch = self.heap.shapes.proto_write_epoch();
+        if epoch == u32::MAX {
+            self.clear_saturated_proto_epochs();
+            return self.heap.shapes.proto_write_epoch();
+        }
+        epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn fresh_own_accessor_epoch(&mut self) -> u32 {
+        let epoch = self.heap.shapes.own_accessor_epoch();
+        if epoch == u32::MAX {
+            self.clear_saturated_proto_epochs();
+            return self.heap.shapes.own_accessor_epoch();
+        }
+        epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn fresh_gc_object_epoch(&mut self) -> u32 {
+        let epoch = self.heap.shapes.gc_object_epoch();
+        if epoch == u32::MAX {
+            self.clear_saturated_proto_epochs();
+            return self.heap.shapes.gc_object_epoch();
+        }
+        epoch
+    }
+
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         host.before_gc(self);
         self.drop_unused_registers();

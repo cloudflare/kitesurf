@@ -488,6 +488,7 @@ impl NameLists {
         list_elems: ElementsId,
         first: u8,
     ) {
+        debug_assert_ne!(epoch, u32::MAX);
         self.tables_mut().for_in[Self::for_in_slot(shape, proto)] = Entry {
             shape,
             proto,
@@ -567,6 +568,7 @@ impl NameLists {
         list: ObjectId,
         list_elems: ElementsId,
     ) {
+        debug_assert_ne!(proto_epoch, u32::MAX);
         let slot = Self::obj_for_in_slot(kind, id, aux);
         self.tables_mut().obj_for_in[slot] = ObjForInEntry {
             id,
@@ -891,7 +893,7 @@ pub(crate) fn plain_assign_count(
     if !shape.is_dynamic() {
         return None;
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     let slot = NameLists::slot(shape, dest_proto);
     let entry = vm.name_lists.tables().map(|t| t.assign_shapes[slot]);
     if let Some(entry) = entry
@@ -905,7 +907,8 @@ pub(crate) fn plain_assign_count(
     if let Some(proto) = dest_proto {
         watch(vm, proto, None);
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     vm.name_lists.tables_mut().assign_shapes[slot] = AssignEntry {
         shape,
         proto: dest_proto,

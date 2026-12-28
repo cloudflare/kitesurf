@@ -12,6 +12,7 @@ mod accessors;
 mod invalidation;
 mod missing;
 mod outside;
+mod proto_epoch_wrap;
 mod receivers;
 mod wide;
 

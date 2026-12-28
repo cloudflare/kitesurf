@@ -589,7 +589,9 @@ fn fill_primitive_member(
         && own_val.to_bits() == value.to_bits()
     {
         watch(vm, start, Some(start));
-        next.shape = ShapeId(vm.heap.shapes.global_proto_epoch() as u32);
+        let epoch = vm.fresh_global_proto_epoch_u32();
+        debug_assert_ne!(epoch, u32::MAX);
+        next.shape = ShapeId(epoch);
         let sc = super::call::native_shortcut_id(vm, callee);
         let sc_byte = if (2..=255).contains(&sc) { sc } else { 0 };
         let aux = pack_kind(kind) | (1 << 8) | (sc_byte << 16);
@@ -645,7 +647,8 @@ fn cache_method_shortcut(
         }
         watch(vm, proto, None);
         let aux = pack_kind(IcKind::ProtoShortcut) | (sc << 8) | (proto.raw() << 16);
-        let epoch = vm.heap.shapes.proto_write_epoch();
+        let epoch = vm.fresh_proto_write_epoch();
+        debug_assert_ne!(epoch, u32::MAX);
         return Some(InlineCache::with_fields(
             fresh.atom,
             header.shape,
@@ -664,7 +667,8 @@ fn cache_method_shortcut(
     }
     watch(vm, id, None);
     let aux = pack_kind(IcKind::OwnShortcut) | (sc << 8);
-    let epoch = vm.heap.shapes.proto_write_epoch();
+    let epoch = vm.fresh_proto_write_epoch();
+    debug_assert_ne!(epoch, u32::MAX);
     Some(InlineCache::with_fields(
         fresh.atom,
         ShapeId(id.raw()),

@@ -16,7 +16,7 @@ pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom
     if let Some(additions) = vm.proto_cache.additions.as_deref() {
         let entry = &additions[index];
         if entry.subject == subject(start.raw(), atom)
-            && entry.epoch == vm.heap.shapes.global_proto_epoch() as u32
+            && entry.epoch == vm.heap.shapes.global_proto_epoch_u32()
         {
             return true;
         }
@@ -46,7 +46,8 @@ fn check_root_addition(
         if header.flags & FLAG_IS_PROTO == 0 {
             watch(vm, start, None);
         }
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        let epoch = vm.fresh_global_proto_epoch_u32();
+        debug_assert_ne!(epoch, u32::MAX);
         let additions =
             table::<Addition, ADDITION_ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
         additions[main_index] = Addition {
@@ -66,13 +67,15 @@ fn check_root_addition(
     if header.flags & FLAG_IS_PROTO == 0 {
         watch(vm, start, None);
     }
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
+    let root_epoch = vm.proto_cache.root_addition_epoch;
     let root_additions =
         table::<Addition, ROOT_ADDITIONS>(&mut vm.proto_cache.root_additions, Addition::EMPTY);
     root_additions[slot] = Addition {
         subject: subj,
         epoch: root_epoch,
     };
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     let additions =
         table::<Addition, ADDITION_ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
     additions[main_index] = Addition {
@@ -121,7 +124,8 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         current = header.proto;
     }
     watch(vm, start, owner);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     let additions =
         table::<Addition, ADDITION_ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
     additions[index] = Addition {

@@ -57,7 +57,7 @@ pub(super) fn start_elements_regs(
     header: ObjHeader,
 ) -> Option<(Value, i32, Value)> {
     let elems_id = header.elements?;
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     match inspect_elements(vm, elems_id) {
         StartElements::Empty => Some((Value::NULL, FIRST_ITEM as i32, Value::UNDEFINED)),
         StartElements::Fallback => None,
@@ -90,7 +90,8 @@ pub(super) fn start_elements_regs(
             let list_id = list.as_object()?;
             let list_elems = vm.heap.elements_of(list_id)?;
             if len <= 1024 {
-                let current_epoch = vm.heap.shapes.global_proto_epoch() as u32;
+                let current_epoch = vm.fresh_global_proto_epoch_u32();
+                debug_assert_ne!(current_epoch, u32::MAX);
                 vm.name_lists.insert_obj_for_in(
                     crate::vm::name_lists::OBJ_FOR_IN_DENSE_LEN,
                     None,
@@ -121,7 +122,8 @@ pub(super) fn start_elements_regs(
             let list = new_array(vm, ElementsKind::PackedValues(items));
             let list_id = list.as_object()?;
             let list_elems = vm.heap.elements_of(list_id)?;
-            let current_epoch = vm.heap.shapes.global_proto_epoch() as u32;
+            let current_epoch = vm.fresh_global_proto_epoch_u32();
+            debug_assert_ne!(current_epoch, u32::MAX);
             let layout_epoch = vm.heap.elements.layout_epoch();
             vm.name_lists.insert_obj_for_in(
                 crate::vm::name_lists::OBJ_FOR_IN_ELEM,
@@ -177,7 +179,8 @@ pub(super) fn start_dict_regs(
     let list = new_array(vm, ElementsKind::PackedValues(items));
     let list_id = list.as_object()?;
     let list_elems = vm.heap.elements_of(list_id)?;
-    let current_epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let current_epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(current_epoch, u32::MAX);
     vm.name_lists.insert_obj_for_in(
         crate::vm::name_lists::OBJ_FOR_IN_DICT,
         Some(id),
@@ -215,7 +218,7 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
             return true;
         }
         let dict_epoch = dict.layout_epoch();
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        let epoch = vm.heap.shapes.global_proto_epoch_u32();
         let Some((list, list_elems)) = vm.name_lists.find_obj_for_in(
             crate::vm::name_lists::OBJ_FOR_IN_DICT,
             Some(id),
@@ -238,7 +241,7 @@ pub(super) fn for_in_start_other_fast(vm: &mut Vm, pin: Pin, d: usize, source: V
     {
         return false;
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     let Some(kind_ref) = vm.heap.elements.get(elems_id) else {
         return false;
     };

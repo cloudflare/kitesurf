@@ -314,7 +314,7 @@ pub(super) fn cached_ctor_slot(vm: &Vm, callee: ObjectId) -> Option<(usize, u64,
             return None;
         }
         if slot_class & CTOR_MULTI_HOP_BIT != 0
-            && vm.heap.shapes.global_proto_epoch() as u32 != entry.chunk_dict as u32
+            && vm.heap.shapes.global_proto_epoch_u32() != entry.chunk_dict as u32
         {
             return None;
         }
@@ -392,6 +392,15 @@ pub(crate) fn clear_ctor_cache(vm: &mut Vm) {
     if let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() {
         table.fill(CtorEntry::EMPTY);
     }
+}
+
+/// Clears prototype-epoch-guarded `instanceof` and constructor entries on epoch reset.
+/// Both tables refill lazily on the next lookup miss with fresh epoch stamps.
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_proto_caches(vm: &mut Vm) {
+    vm.constructor_shapes.instance_of = [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES];
+    clear_ctor_cache(vm);
 }
 
 fn ctor_proto_slot(vm: &Vm, callee: ObjectId, proto: ObjectId) -> Option<(u32, u32, u32, u64)> {
@@ -530,10 +539,9 @@ pub(super) fn cache_builtin_ctor_entry(
     };
     let (multi_bit, epoch) = if direct_parent != native_ctor {
         super::ic::watch(vm, direct_parent, Some(native_ctor));
-        (
-            CTOR_MULTI_HOP_BIT,
-            vm.heap.shapes.global_proto_epoch() as u32,
-        )
+        let epoch = vm.fresh_global_proto_epoch_u32();
+        debug_assert_ne!(epoch, u32::MAX);
+        (CTOR_MULTI_HOP_BIT, epoch)
     } else {
         (0, 0)
     };
@@ -562,7 +570,7 @@ pub(super) fn cache_builtin_ctor_entry(
 pub(super) fn instance_of_function(vm: &mut Vm, value: Value, constructor: Value) -> Option<bool> {
     let key = constructor.0 ^ TAG_OBJECT;
     let slot = instance_of_slot(key);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     let entry = &vm.constructor_shapes.instance_of[slot];
     let epoch_aux = entry.epoch_aux;
     let mut prototype = RESOLVED_MISS;
@@ -740,7 +748,8 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
     }
     if let Some(aux) = cache_aux {
         let word0 = vm.heap.get_word(id.raw(), 0);
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        let epoch = vm.fresh_global_proto_epoch_u32();
+        debug_assert_ne!(epoch, u32::MAX);
         vm.constructor_shapes.instance_of[slot] = InstanceOfEntry {
             key: constructor.0 ^ TAG_OBJECT,
             word0,

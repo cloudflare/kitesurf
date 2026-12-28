@@ -870,7 +870,7 @@ fn fast_get_primitive_rest(
     };
     if kind == member_kind && slot_aux as u32 > 0xFF {
         let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
-        if vm.heap.shapes.global_proto_epoch() as u32 != shape.0 {
+        if vm.heap.shapes.global_proto_epoch_u32() != shape.0 {
             return Value::EMPTY;
         }
         return ObjectId::from_raw((slot_aux >> 32) as u32)
@@ -983,7 +983,7 @@ pub(crate) fn fast_method_get(
     };
     if kind == member_kind && slot_aux as u32 > 0xFF {
         let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
-        if vm.heap.shapes.global_proto_epoch() as u32 != shape.0 {
+        if vm.heap.shapes.global_proto_epoch_u32() != shape.0 {
             return MethodHit::Miss;
         }
         let Some(id) = ObjectId::from_raw((slot_aux >> 32) as u32) else {
