@@ -7,7 +7,8 @@
 
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_HAS_INSTANCE;
-use crate::compiler::bytecode::Entry;
+use crate::compiler::bytecode::entry::TrivialTag;
+use crate::compiler::bytecode::{Entry, Opcode, RETURN_UNDEFINED, decode_a, decode_bx, decode_op};
 use crate::heap::{ObjHeader, ObjectKind, SlabClass};
 use crate::value::{ChunkId, ObjectId, ShapeId, TAG_OBJECT, Value};
 
@@ -36,6 +37,7 @@ pub(super) const CTOR_KIND_SET: u8 = 7;
 pub(super) const CTOR_KIND_ERROR: u8 = 8;
 pub(super) const CTOR_KIND_OBJECT: u8 = 9;
 pub(super) const CTOR_MULTI_HOP_BIT: u32 = 1 << 23;
+pub(super) const CTOR_TRIVIAL_BIT: u32 = 1 << 21;
 
 /// Cached constructor layout for plain `instanceof` without setting `FLAG_IS_PROTO` on it.
 /// Dynamic shapes read the inline slot; dict constructors check `DictObject::layout_epoch`.
@@ -439,6 +441,29 @@ fn ctor_proto_slot(vm: &Vm, callee: ObjectId, proto: ObjectId) -> Option<(u32, u
     }
 }
 
+// True when a settled non-derived constructor always returns `this` without side effects,
+// so `new` can hand back the allocated instance directly without pushing a call frame.
+fn is_trivial_ctor(vm: &Vm, chunk: ChunkId, entry: Entry) -> bool {
+    if entry.has(Entry::CONSTRUCTS_DERIVED) {
+        return false;
+    }
+    if matches!(
+        TrivialTag::from_raw(entry.trivial_tag()),
+        TrivialTag::Prim | TrivialTag::Smi | TrivialTag::ConstIdx
+    ) {
+        return true;
+    }
+    vm.chunks
+        .get(chunk)
+        .and_then(|c| c.as_resident())
+        .and_then(|body| body.code.first().copied())
+        .is_some_and(|word| {
+            decode_op(word) == Opcode::Return
+                && (decode_bx(word) == RETURN_UNDEFINED
+                    || (decode_bx(word) == 0 && decode_a(word) == 0))
+        })
+}
+
 /// Caches a settled constructor layout after the miss path resolved its prototype and class.
 /// Returns without caching when the prototype does not live in a plain inline slot or dict.
 #[cold]
@@ -461,7 +486,12 @@ pub(super) fn cache_ctor_entry(
     else {
         return;
     };
-    let slot_class = slot_bits | (u32::from(class as u8) << 24);
+    let trivial_bit = if is_trivial_ctor(vm, chunk, entry) {
+        CTOR_TRIVIAL_BIT
+    } else {
+        0
+    };
+    let slot_class = slot_bits | trivial_bit | (u32::from(class as u8) << 24);
     let gc_count = vm.heap.gc_count();
     let key = u64::from(callee.raw()) | (u64::from(vm.chunks.evictions()) << 32);
     let table = vm

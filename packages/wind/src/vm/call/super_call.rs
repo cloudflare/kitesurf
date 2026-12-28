@@ -19,9 +19,9 @@ use super::super::frame::{
 };
 use super::super::instance_of::{
     CTOR_KIND_ARRAY, CTOR_KIND_ERROR, CTOR_KIND_MAP, CTOR_KIND_NATIVE_BASE, CTOR_KIND_OBJECT,
-    CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, cache_ctor_entry, cache_field_init_target, cached_ctor_slot,
-    cached_field_init_target, constructor_prototype, constructor_prototype_with_header,
-    ctor_cache_hops, ctor_cache_target,
+    CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, CTOR_TRIVIAL_BIT, cache_ctor_entry, cache_field_init_target,
+    cached_ctor_slot, cached_field_init_target, constructor_prototype,
+    constructor_prototype_with_header, ctor_cache_hops, ctor_cache_target,
 };
 use super::leave::PackedResume;
 use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
@@ -195,6 +195,10 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
         #[cfg(feature = "gc_zeal")]
         let inst = vm.alloc_ordinary_empty(class, proto);
+        if slot_class & CTOR_TRIVIAL_BIT != 0 {
+            store_reg(vm, base, Value::from_object(inst));
+            return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
+        }
         let Some((chunk, entry, body, code, upvals, upvals_len)) =
             ctor_cache_target(vm, cache_slot)
         else {
