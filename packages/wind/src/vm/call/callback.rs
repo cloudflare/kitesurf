@@ -20,7 +20,7 @@ use super::super::frame::{
     FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
     FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
 };
-use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, Vm};
+use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm};
 use super::start::{Place, closure_parts, find_plain, pass, push, target_cached};
 use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
 
@@ -511,32 +511,26 @@ crate::vm::slot::slot_dispatch!(
 fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let base = reg_base as usize;
     let frames_len = vm.frames.len();
-    let sort_matches = vm
+    let Some(sort) = vm
         .active_sort
-        .as_deref()
-        .is_some_and(|sort| ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) == 0);
-    if !sort_matches {
-        if vm.active_replace.is_some() && replace::step_replace_fast(vm, reg_base, value) {
-            return true;
-        }
-        return false;
-    }
+        .as_deref_mut()
+        .filter(|sort| ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) == 0)
+    else {
+        return vm.active_replace.is_some() && replace::step_replace_fast(vm, reg_base, value);
+    };
     let Some(less) = negative_fast(value) else {
         return false;
     };
-    let Some(rounds) = super::rounds::enter_fast_round(vm) else {
+    let rounds = vm.tier_up.rounds.wrapping_add(1);
+    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
         return false;
-    };
+    }
     let fuel = vm.fuel;
     if fuel <= 1 {
         return false;
     }
-    let regs_len = vm.regs.len();
-    let Some(sort) = vm.active_sort.as_deref_mut() else {
-        return false;
-    };
     let extra = usize::from(sort.extra_params);
-    if base + 3 + extra > regs_len {
+    if base + 3 + extra > vm.regs.len() {
         return false;
     }
     let Some(slice) = vm.regs.get_mut(base + 1..base + 3) else {
@@ -686,6 +680,13 @@ pub(crate) fn sort_in_loop(
         run_sort_driver(vm, host, direct, values, callers).map(|()| Value::UNDEFINED)
     };
     driver::with_direct_loop(vm, host, comparator, &[], &mut run).map(|result| result.is_some())
+}
+
+/// Returns `Some(descending)` when `comparator` is a plain JS function returning `a - b` or
+/// `b - a`. Re-checks via `find_plain` each call so evicted or replaced chunks stay safe.
+pub(crate) fn trivial_sub_comparator(vm: &mut Vm, comparator: Value) -> Option<bool> {
+    let id = comparator.as_object()?;
+    find_plain(vm, id)?.entry.trivial_sub_descending()
 }
 
 fn range_error() -> JsError {
