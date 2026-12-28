@@ -796,7 +796,6 @@ pub(super) fn call_unusual(
     store_pc(vm, site.resume_pc);
     let this = vm.regs.get(site.window() + 1).copied().unwrap_or_default();
     let args = read_call_args(vm, site.window() + 2, site.argc);
-    let before_by_name = vm.globals_by_name();
     let result = match header.kind {
         ObjectKind::Host if is_host_callable(&header) => {
             host.host_call(vm, header.host_handle(), this, &args)
@@ -810,13 +809,7 @@ pub(super) fn call_unusual(
         }
     };
     match result {
-        Ok(value) => {
-            if !before_by_name && vm.globals_by_name() {
-                settle_code(vm, site.window(), CallOutcome::Value(value));
-                return 1;
-            }
-            settle_code(vm, site.window(), CallOutcome::Value(value))
-        }
+        Ok(value) => settle_code(vm, site.window(), CallOutcome::Value(value)),
         Err(error) => {
             let outcome = fail_call(vm, site.instr_pc, error);
             settle_code(vm, site.window(), outcome)

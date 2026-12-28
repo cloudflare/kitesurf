@@ -715,22 +715,8 @@ fn get_prop_ic_with(
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Host {
             ic.once(vm, header.shape, 0, pack_kind(IcKind::HostDirect));
-            let before_by_name = vm.globals_by_name();
             return match host.host_get_prop(vm, header.host_handle(), obj, cache.atom) {
-                Ok(value) => {
-                    if before_by_name || !vm.globals_by_name() {
-                        return OpResult::Value(value);
-                    }
-                    let Some(d) = dest.filter(|&d| d < METHOD_GET_DST) else {
-                        return OpResult::Value(value);
-                    };
-                    let dest_slot = vm.top_reg_base() + usize::from(d);
-                    if let Some(reg) = vm.regs.get_mut(dest_slot) {
-                        *reg = value;
-                    }
-                    crate::vm::call::store_pc(vm, instr_pc + 1);
-                    return OpResult::Caught;
-                }
+                Ok(value) => OpResult::Value(value),
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }

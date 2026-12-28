@@ -137,3 +137,22 @@ miri_wind_test(
         "--exact",
     ],
 )
+
+miri_wind_test(
+    name = "wind_stress_resolve_globals",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress::resolve_globals_nested",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_resolve_globals_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress::resolve_globals_nested",
+        "--exact",
+    ],
+)

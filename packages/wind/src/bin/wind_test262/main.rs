@@ -302,6 +302,33 @@ fn entry_url_for(path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Detects Test262 cases that create extra realms so they switch to name-based globals
+/// while the VM is idle, keeping global quickening active for single-realm tests.
+fn uses_create_realm(prefix: &str, source: &str, path: &Path) -> bool {
+    if prefix.contains("createRealm") || source.contains("createRealm") {
+        return true;
+    }
+    if !source.contains("_FIXTURE") {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().contains("_FIXTURE") {
+            continue;
+        }
+        if std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains("createRealm")) {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_script_variant(
     prefix: &str,
@@ -320,6 +347,9 @@ fn run_script_variant(
     };
     if install_host(&mut realm, &mut host, use_agent, is_async).is_err() {
         return 'F';
+    }
+    if uses_create_realm(prefix, source, path) {
+        realm.vm.resolve_globals_by_name();
     }
     realm.vm.fuel = FUEL_PER_TEST;
     realm.vm.can_block = !meta.flags.iter().any(|flag| flag == "CanBlockIsFalse");
@@ -405,6 +435,9 @@ fn run_module_variant(
     };
     if install_host(&mut realm, &mut host, false, is_async).is_err() {
         return 'F';
+    }
+    if uses_create_realm(prefix, source, path) {
+        realm.vm.resolve_globals_by_name();
     }
     realm.vm.fuel = FUEL_PER_TEST;
     let entry_url = entry_url_for(path);
