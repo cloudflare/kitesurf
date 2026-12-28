@@ -157,6 +157,7 @@ pub struct ShapeTable {
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
+    global_proto_epoch_u32: u32,
     proto_write_epoch: u32,
     plain_array_word0: u64,
     own_accessor_epoch: u32,
@@ -199,6 +200,7 @@ impl ShapeTable {
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            global_proto_epoch_u32: 0,
             proto_write_epoch: 0,
             plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
             own_accessor_epoch: 0,
@@ -931,11 +933,25 @@ impl ShapeTable {
         self.gc_object_epoch
     }
 
+    #[inline(always)]
+    fn bump_sat(slot: &mut u32) -> u32 {
+        let next = slot.saturating_add(1);
+        *slot = next;
+        next
+    }
+
+    /// Returns the saturating 32-bit prototype epoch read by 32-bit caches.
+    /// Saturating at `u32::MAX` makes cached entries miss until the VM resets them.
+    #[inline(always)]
+    pub(crate) fn global_proto_epoch_u32(&self) -> u32 {
+        self.global_proto_epoch_u32
+    }
+
     /// Invalidates cached own-dictionary accessors after a dictionary accessor changes or drops.
     /// Leaves prototype epochs untouched so unrelated prototype caches survive.
     #[inline]
     pub(crate) fn bump_own_accessor_epoch(&mut self) {
-        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        Self::bump_sat(&mut self.own_accessor_epoch);
     }
 
     /// Returns the prototype epoch for bucket `bucket & 15`.
@@ -952,12 +968,15 @@ impl ShapeTable {
 
     /// Bumps one prototype epoch bucket and the global epoch.
     pub fn bump_proto_epoch(&mut self, bucket: usize) -> u32 {
-        let slot = &mut self.proto_epochs[bucket & (PROTO_EPOCH_BUCKETS - 1)];
-        *slot = slot.wrapping_add(1);
+        let next = {
+            let slot = &mut self.proto_epochs[bucket & (PROTO_EPOCH_BUCKETS - 1)];
+            Self::bump_sat(slot)
+        };
+        Self::bump_sat(&mut self.global_proto_epoch_u32);
+        Self::bump_sat(&mut self.proto_write_epoch);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
-        self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
-        *slot
+        next
     }
 
     /// Bumps the prototype epoch bucket guarding `object`.
@@ -968,25 +987,72 @@ impl ShapeTable {
     /// Bumps every prototype epoch bucket and the global epoch.
     pub fn bump_all_proto_epochs(&mut self) {
         for epoch in &mut self.proto_epochs {
-            *epoch = epoch.wrapping_add(1);
+            Self::bump_sat(epoch);
         }
+        Self::bump_sat(&mut self.global_proto_epoch_u32);
+        Self::bump_sat(&mut self.proto_write_epoch);
+        Self::bump_sat(&mut self.own_accessor_epoch);
+        Self::bump_sat(&mut self.gc_object_epoch);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
-        self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
-        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
-        self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
     }
 
     /// Invalidates object-id prototype caches after GC freed objects without bumping
     /// `proto_write_epoch`, which guards only permanent realm-rooted prototypes.
     pub fn bump_gc_proto_epochs(&mut self) {
         for epoch in &mut self.proto_epochs {
-            *epoch = epoch.wrapping_add(1);
+            Self::bump_sat(epoch);
         }
+        Self::bump_sat(&mut self.global_proto_epoch_u32);
+        Self::bump_sat(&mut self.own_accessor_epoch);
+        Self::bump_sat(&mut self.gc_object_epoch);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
-        self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
-        self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
+    }
+
+    /// Resets every 32-bit epoch to `1` after the VM clears all caches that read them.
+    /// Keeps 64-bit `global_proto_epoch` strictly monotonic for 64-bit guards.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reset_saturated_proto_epochs(&mut self) {
+        self.proto_epochs.fill(1);
+        self.global_proto_epoch_u32 = 1;
+        self.proto_write_epoch = 1;
+        self.own_accessor_epoch = 1;
+        self.gc_object_epoch = 1;
+        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proto_epoch_for_test(&mut self, object: ObjectId, epoch: u32) {
+        let bucket = object.raw() as usize & (PROTO_EPOCH_BUCKETS - 1);
+        self.proto_epochs[bucket] = epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_global_proto_epoch_for_test(&mut self, epoch: u64) {
+        self.global_proto_epoch = epoch;
+        self.global_proto_epoch_u32 = epoch as u32;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_global_proto_epoch_u32_for_test(&mut self, epoch: u32) {
+        self.global_proto_epoch_u32 = epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_proto_write_epoch_for_test(&mut self, epoch: u32) {
+        self.proto_write_epoch = epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_own_accessor_epoch_for_test(&mut self, epoch: u32) {
+        self.own_accessor_epoch = epoch;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_gc_object_epoch_for_test(&mut self, epoch: u32) {
+        self.gc_object_epoch = epoch;
     }
 }
 

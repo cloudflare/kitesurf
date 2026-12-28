@@ -95,6 +95,7 @@ impl AccessorEntry {
         trivial_data: u64,
         target: FastTarget,
     ) -> Self {
+        debug_assert_ne!(epoch, u32::MAX);
         let code_epoch_flags = ((code_epoch & proto_cache::CODE_EPOCH_MASK) << 8)
             | u32::from(flags)
             | u32::from((tag & proto_cache::TRIVIAL_MASK) << proto_cache::TRIVIAL_SHIFT);
@@ -189,9 +190,10 @@ pub(crate) fn record_shape_getter(
     let (tag, data) = trivial.pack();
     let bits = getter.to_bits();
     let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
+    let gc_epoch = vm.fresh_gc_object_epoch();
     proto_cache::getters_mut(vm)[idx] = AccessorEntry::new(
         bits,
-        vm.heap.shapes.gc_object_epoch(),
+        gc_epoch,
         vm.chunks.evictions(),
         proto_cache::ACCESSOR_SHAPE,
         tag,

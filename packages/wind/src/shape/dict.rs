@@ -61,6 +61,7 @@ impl super::ShapeTable {
             symbols: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
             proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
+            global_proto_epoch_u32: 0,
             proto_write_epoch: 0,
             own_accessor_epoch: 0,
             gc_object_epoch: 0,

@@ -395,7 +395,7 @@ pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<
 #[inline(always)]
 pub(super) fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {
     if above {
-        vm.heap.shapes.global_proto_epoch() as u32
+        vm.heap.shapes.global_proto_epoch_u32()
     } else {
         vm.heap.shapes.proto_epoch_for(start)
     }
@@ -601,12 +601,16 @@ pub(crate) fn record_accessor(
             return None;
         }
         let flags = ACCESSOR_OWN | if is_setter { ACCESSOR_SETTER } else { 0 };
-        (id, vm.heap.shapes.own_accessor_epoch(), flags)
+        let own_epoch = vm.fresh_own_accessor_epoch();
+        (id, own_epoch, flags)
     } else if header.shape.is_dynamic() && vm.heap.shapes.lookup(header.shape, atom).is_some() {
         return None;
     } else {
         let start = header.proto?;
         let (key, payload) = probe_entry(vm, start, atom, false)?;
+        if key.epoch == u32::MAX {
+            return None;
+        }
         let ProtoPayload::Accessor(found) = payload else {
             return None;
         };
@@ -664,8 +668,12 @@ pub(crate) fn record_native_accessor(
 ) {
     let flags = if above { ACCESSOR_ABOVE } else { 0 };
     let subj = subject(proto.raw(), atom);
+    let entry_epoch = if above {
+        vm.fresh_global_proto_epoch_u32()
+    } else {
+        vm.fresh_proto_epoch_for(proto)
+    };
     let pair_base = choose_getter_pair(vm, getter_set(proto.raw(), atom), subj);
-    let entry_epoch = epoch(vm, proto, above);
     let getters =
         table::<AccessorEntry, GETTERS>(&mut vm.proto_cache.getters, AccessorEntry::EMPTY);
     if getters[pair_base ^ 1].subject != subj {
@@ -713,6 +721,7 @@ pub(crate) fn probe_native_accessor(
 /// Inserts one way of the 2-way prototype set, keeping the answer and the typed-length marker
 /// for one `(start, atom)` in separate ways.
 fn insert_proto(entries: &mut [ProtoEntry; PROTO_ENTRIES], key: Key, value: ProtoPayload) {
+    debug_assert_ne!(key.epoch, u32::MAX);
     let index = set_base(
         (key.subject >> 32) as u32,
         Atom(key.subject as u32),
@@ -785,9 +794,14 @@ fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option
     let (owner, found) = resolve(vm, start, atom)?;
     watch(vm, start, owner);
     let above = owner != Some(start);
+    let entry_epoch = if above {
+        vm.fresh_global_proto_epoch_u32()
+    } else {
+        vm.fresh_proto_epoch_for(start)
+    };
     let key = Key {
         subject: subject(start.raw(), atom),
-        epoch: epoch(vm, start, above),
+        epoch: entry_epoch,
         above,
         missing: owner.is_none(),
         typed: false,
@@ -826,9 +840,10 @@ fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Fo
 /// The whole chain up to `owner` is watched so any mutation invalidates this entry.
 pub(crate) fn remember_typed_length(vm: &mut Vm, proto: ObjectId, owner: ObjectId) {
     watch(vm, proto, Some(owner));
+    let epoch = vm.fresh_global_proto_epoch_u32();
     let key = Key {
         subject: subject(proto.raw(), Atom::LENGTH),
-        epoch: vm.heap.shapes.global_proto_epoch() as u32,
+        epoch,
         above: true,
         missing: false,
         typed: true,
@@ -850,7 +865,9 @@ pub(crate) fn typed_length_valid(vm: &Vm, proto: Option<ObjectId>) -> bool {
 /// Watching `proto` ensures any mutation or freeing GC sweep bumps the epoch and misses.
 pub(crate) fn remember_dv_byte_length(vm: &mut Vm, proto: ObjectId) {
     watch(vm, proto, Some(proto));
-    vm.proto_cache.dv_byte_length_epoch = u64::from(vm.heap.shapes.proto_epoch_for(proto));
+    let epoch = vm.fresh_proto_epoch_for(proto);
+    debug_assert_ne!(epoch, u32::MAX);
+    vm.proto_cache.dv_byte_length_epoch = u64::from(epoch);
 }
 /// Whether `proto` is `DataView.prototype` and still at the epoch where `byteLength` was valid.
 /// Any write to `DataView.prototype` or freeing GC sweep bumps the epoch and misses here.

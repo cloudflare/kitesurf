@@ -22,6 +22,8 @@ use super::{
     finish_step_test, next, pack_state, state, write_argc_of, write_args,
 };
 
+const ARRAY_FROM_EPOCH_MASK: u64 = (1u64 << 47) - 1;
+
 pub(super) enum EntryStart {
     Empty,
     Fallback,
@@ -252,7 +254,7 @@ pub(super) fn array_like_undef(
 ) -> Option<Value> {
     let id = source.as_object()?;
     let header = heap.header(id);
-    let expected_proto = if (saved_pos >> 32) != 0 {
+    let expected_proto = if (saved_pos >> 47) != 0 {
         object_proto
     } else {
         None
@@ -260,7 +262,8 @@ pub(super) fn array_like_undef(
     (header.shape.0 == saved_shape
         && header.elements.is_none()
         && header.proto == expected_proto
-        && heap.shapes.proto_write_epoch() == saved_pos as u32)
+        && (heap.shapes.global_proto_epoch() & ARRAY_FROM_EPOCH_MASK)
+            == (saved_pos & ARRAY_FROM_EPOCH_MASK))
         .then_some(Value::UNDEFINED)
 }
 
@@ -396,10 +399,11 @@ pub(super) fn start_array_from(
     }
     let saved_shape = header.shape.0;
     let has_proto = u64::from(header.proto.is_some());
-    let saved_pos = u64::from(vm.heap.shapes.proto_write_epoch()) | (has_proto << 32);
     let Ok(result) = array_with_len(vm, length) else {
         return Value::EMPTY.to_bits();
     };
+    let saved_pos =
+        (vm.heap.shapes.global_proto_epoch() & ARRAY_FROM_EPOCH_MASK) | (has_proto << 47);
     let params = entry.parameters();
     let write_argc = if entry.has(Entry::READS_EXTRA_ARGS) {
         2

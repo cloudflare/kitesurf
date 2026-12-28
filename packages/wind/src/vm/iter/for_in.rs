@@ -36,7 +36,7 @@ const DICT_TAG: Value = Value::from_i32(DICT_TAG_I32);
 const ELEM_TAG: Value = Value::from_i32(ELEM_TAG_I32);
 const PROTO_TAG: Value = Value::from_i32(PROTO_TAG_I32);
 const FIRST_DICT_ITEM: u32 = 2;
-const FIRST_PROTO_ITEM: u32 = 4;
+const FIRST_PROTO_ITEM: u32 = 5;
 
 /// Starts a for-in enumerator over own and inherited enumerable keys.
 pub(crate) fn for_in_start_register(
@@ -234,7 +234,7 @@ fn stored_elements(vm: &Vm, elements: Option<ElementsId>) -> u64 {
 /// its prototype.
 fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
     let (shape, proto) = (header.shape, header.proto);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     if let Some(list) = vm
         .name_lists
         .find_for_in(shape, proto, epoch)
@@ -255,6 +255,7 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
         items.push(PROTO_TAG);
         items.push(Value::from_i32(shape.0 as i32));
         items.push(Value::from_i32(proto_id.raw() as i32));
+        items.push(Value::from_i32(0));
         items.push(Value::from_i32(0));
         for name in names {
             let key = property::atom_key_value(vm, name);
@@ -288,18 +289,23 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
     if proto_fast {
         let list_id = list.as_object()?;
         let list_elems = vm.heap.elements_of(list_id)?;
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        let gepoch = vm.heap.shapes.global_proto_epoch();
         let _ = vm
             .heap
             .elements
-            .overwrite(list_elems, 3, Value::from_i32(epoch as i32));
+            .overwrite(list_elems, 3, Value::from_i32(gepoch as i32));
+        let _ = vm
+            .heap
+            .elements
+            .overwrite(list_elems, 4, Value::from_i32((gepoch >> 32) as i32));
         let first = if vm.heap.elements.len(list_elems) <= FIRST_PROTO_ITEM {
             0
         } else {
             FIRST_PROTO_ITEM as u8
         };
+        let epoch_u32 = vm.fresh_global_proto_epoch_u32();
         vm.name_lists
-            .insert(shape, proto, epoch, list_id, list_elems, first);
+            .insert(shape, proto, epoch_u32, list_id, list_elems, first);
         return Some(list);
     }
     if shape != ShapeId::DICT {
@@ -308,7 +314,8 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
         }
         // The allocation can have started a new epoch, and only a page changes prototypes.
         // So what was collected is still true in the current one.
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        let epoch = vm.fresh_global_proto_epoch_u32();
+        debug_assert_ne!(epoch, u32::MAX);
         let list_id = list.as_object()?;
         let list_elems = vm.heap.elements_of(list_id)?;
         let first = if vm.heap.elements.len(list_elems) <= FIRST_ITEM {
@@ -384,7 +391,7 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
     };
     let (shape, names) = names.split_first()?;
     let (shape, names) = if *shape == PROTO_TAG {
-        (&NO_SHAPE, names.get(3..)?)
+        (&NO_SHAPE, names.get((FIRST_PROTO_ITEM as usize - 1)..)?)
     } else {
         (shape, names)
     };
@@ -491,7 +498,7 @@ fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
             && ((word3 as u16) & crate::builtins::object::CLOSURE_META_FLAG != 0
                 || shape == ShapeId::EMPTY));
     if elements.is_none() && plain_kind && shape.is_dynamic() {
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+        let epoch = vm.heap.shapes.global_proto_epoch_u32();
         let Some((list, elems_id, first)) = vm.name_lists.find_for_in(shape, proto, epoch) else {
             return false;
         };
@@ -716,9 +723,11 @@ fn for_in_next_other(
             return None;
         };
         let (word0, _, _) = vm.heap.array_header_words(target_id)?;
+        let gepoch = vm.heap.shapes.global_proto_epoch();
         if items.get(1)?.as_i32()? != shape.0 as i32
             || (word0 >> 32) as i32 != items.get(2)?.as_i32()?
-            || vm.heap.shapes.global_proto_epoch() as i32 != items.get(3)?.as_i32()?
+            || items.get(3)?.as_i32()? != gepoch as i32
+            || items.get(4)?.as_i32()? != (gepoch >> 32) as i32
         {
             return None;
         }

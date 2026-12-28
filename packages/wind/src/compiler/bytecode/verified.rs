@@ -168,6 +168,26 @@ impl VerifiedChunkBody {
         self.mutate(|body| body.ics.iter_mut().for_each(InlineCache::forget_private));
     }
 
+    /// Resets inline caches stamped with 32-bit prototype epochs while keeping atoms intact.
+    /// Prevents primitive member and shortcut slots from matching again after an epoch reset.
+    #[cold]
+    #[optimize(size)]
+    pub(crate) fn clear_proto_ics(&mut self) {
+        self.mutate(|body| {
+            for cache in &mut body.ics {
+                if matches!(
+                    cache.kind(),
+                    IcKind::StringMember
+                        | IcKind::NumberMember
+                        | IcKind::ProtoShortcut
+                        | IcKind::OwnShortcut
+                ) {
+                    *cache = InlineCache::new(cache.atom);
+                }
+            }
+        });
+    }
+
     /// Updates one warmed inline cache slot without changing its atom or breaking PIC bounds.
     /// Preserves private-member upvalue indices and guarantees polymorphic indices stay in range.
     #[optimize(size)]
@@ -416,6 +436,44 @@ mod tests {
         assert_eq!(body.alloc_pic(&valid), Some(0));
         assert!(body.store_ic(0, poly));
         assert!(verify_chunk(&body).is_ok());
+    }
+
+    #[test]
+    fn clear_proto_ics_resets_epoch_guarded_kinds_only() {
+        let atoms: Box<[Atom]> = (1..=6).map(Atom).collect();
+        let mut body = VerifiedChunkBody::verified_for_test(ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ic_atoms: atoms.clone(),
+            ..ChunkBody::default()
+        });
+        body.warm_ics();
+        let kinds = [
+            IcKind::StringMember,
+            IcKind::NumberMember,
+            IcKind::ProtoShortcut,
+            IcKind::OwnShortcut,
+            IcKind::OwnInline,
+            IcKind::ProtoConst,
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let cache =
+                InlineCache::with_fields(Atom(index as u32 + 1), ShapeId(7), 3, kind as u32);
+            assert!(body.store_ic(index, cache));
+        }
+        body.clear_proto_ics();
+        for (index, &atom) in atoms.iter().enumerate() {
+            let cache = body.ics[index];
+            assert_eq!(cache.atom, atom);
+            if index < 4 {
+                assert_eq!(cache.kind(), IcKind::Uninitialized);
+                assert_eq!(cache.shape, ShapeId::EMPTY);
+                assert_eq!(cache.slot_aux, 0);
+            } else {
+                assert_eq!(cache.kind(), kinds[index]);
+                assert_eq!(cache.shape, ShapeId(7));
+                assert_eq!(cache.slot_or_pic(), 3);
+            }
+        }
     }
 
     #[test]

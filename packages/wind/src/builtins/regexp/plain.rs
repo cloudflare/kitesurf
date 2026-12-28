@@ -63,12 +63,12 @@ pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
     {
         return verdict;
     }
-    protocol_slow(vm, proto, epoch)
+    protocol_slow(vm, proto)
 }
 
 #[cold]
 #[inline(never)]
-fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
+fn protocol_slow(vm: &mut Vm, proto: Oid) -> RegExpProtocol {
     // The lookups behind `exec`, `flags` and the flag getters that scripts can replace or
     // observe. While all of them are built in, skipping them changes nothing a script can see.
     let exec = [
@@ -114,6 +114,8 @@ fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
         bits |= RegExpProtocol::MATCH_ALL;
     }
     let verdict = RegExpProtocol::from_bits(bits);
+    let epoch = vm.fresh_proto_epoch_for(proto);
+    debug_assert_ne!(epoch, u32::MAX);
     vm.heap.regexp_lookups.protocol = Some((epoch, proto, verdict));
     verdict
 }

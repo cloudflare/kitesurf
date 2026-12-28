@@ -16,7 +16,7 @@ use crate::vm::property::own_private;
 pub(crate) fn json_plain_protos(vm: &mut Vm) -> (bool, bool, bool) {
     let object_proto = vm.intrinsics.object_proto;
     let array_proto = vm.intrinsics.array_proto;
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     if let Some((op, ap, ep, bits)) = vm.name_lists.json.as_deref().and_then(|j| j.protos)
         && op == object_proto
         && ap == array_proto
@@ -45,7 +45,8 @@ fn json_plain_protos_slow(vm: &mut Vm) -> (bool, bool, bool) {
     if let Some(id) = vm.intrinsics.date_proto {
         watch(vm, id, None);
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     let bits = u8::from(o_plain) | (u8::from(a_plain) << 1) | (u8::from(d_plain) << 2);
     vm.name_lists.json_mut().protos = Some((object_proto, array_proto, epoch, bits));
     (o_plain, a_plain, d_plain)
@@ -71,7 +72,7 @@ pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
     if vm.heap.elements_of(proto).is_some() {
         return false;
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     let Some(t) = vm.name_lists.tables() else {
         return false;
     };
@@ -131,7 +132,8 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
         return false;
     }
     watch(vm, proto_id, None);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     let tables = vm.name_lists.tables_mut();
     if is_obj {
         tables.empty_enum_proto = Some((proto_id, epoch));
@@ -144,7 +146,7 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
 }
 
 pub(crate) fn clean_to_string_protos(vm: &mut Vm) -> bool {
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     if vm
         .name_lists
         .tables()
@@ -191,7 +193,8 @@ pub(crate) fn clean_to_string_protos(vm: &mut Vm) -> bool {
     for p in protos.into_iter().flatten() {
         watch(vm, p, None);
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     vm.name_lists.tables_mut().clean_to_string_protos = Some(epoch);
     true
 }
@@ -204,7 +207,7 @@ fn has_data_object(vm: &Vm, id: ObjectId, atom: Atom, expected: ObjectId) -> boo
 /// Reports whether `Object.prototype` and `Array.prototype` keep their default conversion hooks.
 /// Watching both prototypes invalidates the cached epoch on any mutation or prototype change.
 pub(crate) fn clean_to_primitive_protos(vm: &mut Vm) -> bool {
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     if vm
         .name_lists
         .tables()
@@ -259,7 +262,8 @@ fn clean_to_primitive_protos_slow(vm: &mut Vm) -> bool {
     }
     watch(vm, obj_proto, None);
     watch(vm, arr_proto, None);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     vm.name_lists.tables_mut().clean_to_primitive_protos = Some(epoch);
     true
 }
@@ -300,7 +304,8 @@ fn clean_date_to_primitive_proto_slow(vm: &mut Vm) -> bool {
         return false;
     }
     watch(vm, date_proto, Some(date_proto));
-    let epoch = vm.heap.shapes.proto_write_epoch();
+    let epoch = vm.fresh_proto_write_epoch();
+    debug_assert_ne!(epoch, u32::MAX);
     vm.name_lists.tables_mut().clean_date_to_primitive_proto = Some(epoch);
     true
 }
@@ -326,7 +331,7 @@ pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &
         vm.name_lists.tables_mut().plain_desc_root_shape = Some(header.shape);
         return true;
     }
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
     if vm.name_lists.tables().and_then(|t| t.plain_desc_proto) == Some((proto, epoch)) {
         return true;
     }
@@ -334,7 +339,8 @@ pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &
         return false;
     }
     watch(vm, proto, None);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    let epoch = vm.fresh_global_proto_epoch_u32();
+    debug_assert_ne!(epoch, u32::MAX);
     vm.name_lists.tables_mut().plain_desc_proto = Some((proto, epoch));
     true
 }
