@@ -287,6 +287,12 @@ crate.annotation(
     patches = ["//scripts/hotpath:external-timing.patch"],
     repositories = ["crates_hotpath"],
 )
+# No logger is ever installed in the engine, so release builds drop every log call.
+crate.annotation(
+    crate = "log",
+    crate_features = ["release_max_level_off"],
+    repositories = ["crates"],
+)
 crate.annotation(
     crate = "write-fonts",
     repositories = [
