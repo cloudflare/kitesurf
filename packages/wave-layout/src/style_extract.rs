@@ -4698,11 +4698,6 @@ fn grid_rare_is_plain(pos: &Position) -> bool {
 fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
     let box_style = cv.get_box();
     let pos = cv.get_position();
-    if grid_rare_is_plain(pos) {
-        return None;
-    }
-    let auto_columns = implicit_tracks(&pos.grid_auto_columns);
-    let auto_rows = implicit_tracks(&pos.grid_auto_rows);
     let subgrid_allowed = !matches!(
         position_kind(box_style.position),
         PositionKind::Absolute | PositionKind::Fixed
@@ -4710,122 +4705,66 @@ fn extract_grid_rare(cv: &ComputedValues) -> Option<Box<GridRareStyle>> {
         .contain
         .intersects(Contain::LAYOUT | Contain::PAINT)
         && !box_style.get_container_type().is_size_container_type();
-    let template_columns = track_list(&pos.grid_template_columns, subgrid_allowed);
-    let template_rows = track_list(&pos.grid_template_rows, subgrid_allowed);
-    build_grid_rare(
-        &pos.grid_template_columns,
-        &pos.grid_template_rows,
-        &pos.grid_template_areas,
-        auto_columns.clone(),
-        auto_rows.clone(),
-        &pos.grid_column_start,
-        &pos.grid_column_end,
-        &pos.grid_row_start,
-        &pos.grid_row_end,
-        template_columns,
-        template_rows,
-        auto_columns.first().cloned().unwrap_or(TrackSize::Auto),
-        auto_rows.first().cloned().unwrap_or(TrackSize::Auto),
-        (
+    let line_names = |template: &GridTemplateComponent| match template {
+        GridTemplateComponent::TrackList(list) => flatten_line_names(list),
+        GridTemplateComponent::Subgrid(list) => flatten_subgrid_line_names(list),
+        _ => GridLineNameList::default(),
+    };
+    let mut auto_columns = implicit_tracks(&pos.grid_auto_columns);
+    let mut auto_rows = implicit_tracks(&pos.grid_auto_rows);
+    let auto_column = auto_columns.first().cloned().unwrap_or(TrackSize::Auto);
+    let auto_row = auto_rows.first().cloned().unwrap_or(TrackSize::Auto);
+    // One implicit track is `auto_column` or `auto_row`; the lists are for repeating patterns.
+    for tracks in [&mut auto_columns, &mut auto_rows] {
+        if tracks.len() <= 1 {
+            tracks.clear();
+        }
+    }
+    let mut grid = GridRareStyle {
+        template_columns: track_list(&pos.grid_template_columns, subgrid_allowed),
+        template_rows: track_list(&pos.grid_template_rows, subgrid_allowed),
+        auto_column,
+        auto_row,
+        column_line: (
             grid_line(&pos.grid_column_start),
             grid_line(&pos.grid_column_end),
         ),
-        (grid_line(&pos.grid_row_start), grid_line(&pos.grid_row_end)),
-    )
-}
-
-#[cold]
-fn build_grid_rare(
-    columns: &GridTemplateComponent,
-    rows: &GridTemplateComponent,
-    areas: &GridTemplateAreas,
-    auto_columns: Vec<TrackSize>,
-    auto_rows: Vec<TrackSize>,
-    col_start: &StyloGridLine,
-    col_end: &StyloGridLine,
-    row_start: &StyloGridLine,
-    row_end: &StyloGridLine,
-    template_columns: GridTrackList,
-    template_rows: GridTrackList,
-    auto_column: TrackSize,
-    auto_row: TrackSize,
-    column_line: (GridLine, GridLine),
-    row_line: (GridLine, GridLine),
-) -> Option<Box<GridRareStyle>> {
-    let col_names = match columns {
-        GridTemplateComponent::TrackList(list) => flatten_line_names(list),
-        GridTemplateComponent::Subgrid(list) => flatten_subgrid_line_names(list),
-        _ => GridLineNameList::default(),
+        row_line: (grid_line(&pos.grid_row_start), grid_line(&pos.grid_row_end)),
+        col_names: line_names(&pos.grid_template_columns),
+        row_names: line_names(&pos.grid_template_rows),
+        auto_columns,
+        auto_rows,
+        col_start: named_line(&pos.grid_column_start),
+        col_end: named_line(&pos.grid_column_end),
+        row_start: named_line(&pos.grid_row_start),
+        row_end: named_line(&pos.grid_row_end),
+        ..GridRareStyle::default()
     };
-    let row_names = match rows {
-        GridTemplateComponent::TrackList(list) => flatten_line_names(list),
-        GridTemplateComponent::Subgrid(list) => flatten_subgrid_line_names(list),
-        _ => GridLineNameList::default(),
+    if let GridTemplateAreas::Areas(template) = &pos.grid_template_areas {
+        let extent = |tracks: usize| u16::try_from(tracks).unwrap_or(u16::MAX);
+        grid.area_extent = (
+            u16::try_from(template.0.width).unwrap_or(u16::MAX),
+            extent(template.0.strings.len()),
+        );
+        let areas = template.0.areas.iter().map(|area| GridArea {
+            name: area.name.to_string(),
+            col_start: area.columns.start,
+            col_end: area.columns.end,
+            row_start: area.rows.start,
+            row_end: area.rows.end,
+        });
+        grid.areas = areas.collect();
+    }
+    let unnamed_default = GridRareStyle {
+        col_names: grid.col_names.clone(),
+        row_names: grid.row_names.clone(),
+        ..GridRareStyle::default()
     };
-    let area_list = match areas {
-        GridTemplateAreas::Areas(arc) => arc
-            .0
-            .areas
-            .iter()
-            .map(|area| GridArea {
-                name: area.name.to_string(),
-                col_start: area.columns.start,
-                col_end: area.columns.end,
-                row_start: area.rows.start,
-                row_end: area.rows.end,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let area_extent = match areas {
-        GridTemplateAreas::Areas(arc) => (
-            u16::try_from(arc.0.width).unwrap_or(u16::MAX),
-            u16::try_from(arc.0.strings.len()).unwrap_or(u16::MAX),
-        ),
-        _ => (0, 0),
-    };
-    let c_start = named_line(col_start);
-    let c_end = named_line(col_end);
-    let r_start = named_line(row_start);
-    let r_end = named_line(row_end);
-    let multi_auto = auto_columns.len() > 1 || auto_rows.len() > 1;
-    let has_names = line_names_present(&col_names) || line_names_present(&row_names);
-    let has_named = c_start.is_some() || c_end.is_some() || r_start.is_some() || r_end.is_some();
-    let grid_default = template_columns == GridTrackList::default()
-        && template_rows == GridTrackList::default()
-        && auto_column == TrackSize::Auto
-        && auto_row == TrackSize::Auto
-        && column_line == (GridLine::Auto, GridLine::Auto)
-        && row_line == (GridLine::Auto, GridLine::Auto);
-    if grid_default && !has_names && area_extent == (0, 0) && !multi_auto && !has_named {
+    let has_names = line_names_present(&grid.col_names) || line_names_present(&grid.row_names);
+    if !has_names && grid == unnamed_default {
         return None;
     }
-    Some(Box::new(GridRareStyle {
-        template_columns,
-        template_rows,
-        auto_column,
-        auto_row,
-        column_line,
-        row_line,
-        col_names,
-        row_names,
-        areas: area_list,
-        area_extent,
-        auto_columns: if auto_columns.len() > 1 {
-            auto_columns
-        } else {
-            Vec::new()
-        },
-        auto_rows: if auto_rows.len() > 1 {
-            auto_rows
-        } else {
-            Vec::new()
-        },
-        col_start: c_start,
-        col_end: c_end,
-        row_start: r_start,
-        row_end: r_end,
-    }))
+    Some(Box::new(grid))
 }
 
 #[cold]
