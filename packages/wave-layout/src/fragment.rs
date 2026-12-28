@@ -2252,7 +2252,8 @@ impl FragmentTree {
                     let item_end = item_start
                         .saturating_add(line.item_len as usize)
                         .min(self.line_items.len());
-                    for item in &mut self.line_items[item_start..item_end] {
+                    let items = self.line_items.get_mut(item_start..item_end);
+                    for item in items.into_iter().flatten() {
                         shift_line_item(item, dx, dy);
                     }
                 }
