@@ -54,10 +54,8 @@ fn prove_c3_call_spread_instructions() {
     let b3 = (payload >> 24) as u8;
     let obj_reg = (arg0 >> 8) as u8;
     let extra = usize::from(b2 == SPREAD_TAIL_MODE);
-    let end = usize::from(b0) + usize::from(b1) + extra;
+    let end = usize::from(b0) + (usize::from(b1) + extra).max(1);
 
-    // b2 == 1 && b1 == 0 permits b0 == max_regs and dst + 1 is unchecked by verify_ext.
-    // Both are guarded by bounds-checked read_reg in vm/ext/call_spread.rs.
     kani::cover!(
         b2 == SPREAD_REST_MODE && usize::from(obj_reg) + 1 == limit,
         "CallSpread SPREAD_REST_MODE hits obj_reg bound"
@@ -72,8 +70,16 @@ fn prove_c3_call_spread_instructions() {
     );
 
     assert!(
-        usize::from(dst) < limit,
+        usize::from(dst) < limit && usize::from(dst) <= 254,
         "CallSpread dst register out of bounds"
+    );
+    assert!(
+        usize::from(dst) + 1 < limit && usize::from(dst) + 1 <= 255,
+        "CallSpread receiver register out of bounds"
+    );
+    assert!(
+        usize::from(b0) < limit,
+        "CallSpread base register out of bounds"
     );
     assert!(
         usize::from(b3) < limit,
@@ -147,7 +153,7 @@ fn prove_c3_construct_spread_instructions() {
     let b3 = (payload >> 24) as u8;
     let obj_reg = (arg0 >> 8) as u8;
     let extra = usize::from(b2 == SPREAD_TAIL_MODE);
-    let end = usize::from(b0) + usize::from(b1) + extra;
+    let end = usize::from(b0) + (usize::from(b1) + extra).max(1);
 
     kani::cover!(
         b2 == SPREAD_REST_MODE && usize::from(obj_reg) + 1 == limit,
@@ -161,6 +167,10 @@ fn prove_c3_construct_spread_instructions() {
     assert!(
         usize::from(dst) < limit,
         "ConstructSpread dst register out of bounds"
+    );
+    assert!(
+        usize::from(b0) < limit,
+        "ConstructSpread base register out of bounds"
     );
     assert!(
         usize::from(b3) < limit,
@@ -235,22 +245,24 @@ fn prove_c3_super_construct_instructions() {
     let b1 = (payload >> 8) as u8;
     let b2 = (payload >> 16) as u8;
     let b3 = (payload >> 24) as u8;
-    let end = usize::from(b0) + usize::from(b1);
+    let end = usize::from(b0) + usize::from(b1).max(1);
 
-    // b2 == 1 && b1 == 0 accepts b0 == max_regs without checking that slot here.
-    // The VM guards the read with bounds-checked read_reg in vm/ext.rs.
     kani::cover!(
         b1 > 0 && end == limit && usize::from(b3) + 1 == limit,
         "SuperConstruct hits window and new_target bounds"
     );
     kani::cover!(
-        b2 == 1 && b1 == 0 && usize::from(b0) == limit && limit <= 256,
-        "SuperConstruct witnesses b1 == 0 accepting b0 == max_regs"
+        b2 == 1 && b1 == 0 && usize::from(b0) + 1 == limit && limit <= 256,
+        "SuperConstruct with b1 == 0 hits max_regs at b0"
     );
 
     assert!(
         usize::from(dst) < limit,
         "SuperConstruct dst register out of bounds"
+    );
+    assert!(
+        usize::from(b0) < limit,
+        "SuperConstruct base register out of bounds"
     );
     assert!(
         usize::from(b3) < limit,
@@ -309,22 +321,24 @@ fn prove_c3_dynamic_import_instructions() {
     let b0 = payload as u8;
     let b1 = (payload >> 8) as u8;
     let b3 = (payload >> 24) as u8;
-    let end = usize::from(b0) + usize::from(b1);
+    let end = usize::from(b0) + usize::from(b1).max(1);
 
-    // b1 == 0 accepts b0 == max_regs even though the spec register is not in the window.
-    // The VM guards that read with bounds-checked read_reg in vm/ext.rs.
     kani::cover!(
         b1 > 1 && end == limit,
         "DynamicImport covers spec and opts within max_regs"
     );
     kani::cover!(
-        b1 == 0 && usize::from(b0) == limit && limit <= 256,
-        "DynamicImport witnesses b1 == 0 accepting b0 == max_regs"
+        b1 == 0 && usize::from(b0) + 1 == limit && limit <= 256,
+        "DynamicImport with b1 == 0 hits max_regs at b0"
     );
 
     assert!(
         usize::from(dst) < limit,
         "DynamicImport dst register out of bounds"
+    );
+    assert!(
+        usize::from(b0) < limit,
+        "DynamicImport spec register out of bounds"
     );
     assert!(
         usize::from(b3) < limit,

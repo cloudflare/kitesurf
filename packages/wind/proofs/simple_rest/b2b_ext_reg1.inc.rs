@@ -56,11 +56,15 @@ verify_ext_proof!(
         let mut jumps = smallvec::SmallVec::new();
         kani::assume(super::verify_ext(&body, word, payload, 0, &mut jumps).is_ok());
         check_ext_reg1(word, max_regs);
-        // verify.rs does not check b1 when payload & (1 << 31) != 0 selects the arguments object;
-        // VM dispatch uses bounds-checked read_reg, so the proof records this accepted quirk.
+        let b1 = usize::from(payload_b1(payload));
+        let limit = usize::from(max_regs);
+        assert!(
+            (payload & (1 << 31)) == 0 || b1 < limit,
+            "RestParams b1 register out of bounds when high bit is set"
+        );
         kani::cover!(
-            (payload & (1 << 31)) != 0 && usize::from(payload_b1(payload)) >= usize::from(max_regs),
-            "RestParams accepts unchecked b1 when high bit is set"
+            (payload & (1 << 31)) != 0 && b1 + 1 == limit,
+            "RestParams accepts highest b1 register when high bit is set"
         );
     }
 );

@@ -20,12 +20,31 @@ fn prove_base_reg3(op: Opcode) {
         ..ChunkBody::default()
     };
     let mut jumps = smallvec::SmallVec::new();
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
     assert!(
-        super::verify_instruction_slow(&truncated, 0, word, &mut jumps).is_err(),
+        super::verify_instruction_slow(
+            &truncated,
+            0,
+            word,
+            &mut jumps,
+            &mut scan_bits,
+            &mut last_iter_step,
+        )
+        .is_err(),
         "truncated computed-operand opcode must fail verification"
     );
     let mut jumps = smallvec::SmallVec::new();
-    let result = super::verify_instruction_slow(&body, 0, word, &mut jumps);
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
+    let result = super::verify_instruction_slow(
+        &body,
+        0,
+        word,
+        &mut jumps,
+        &mut scan_bits,
+        &mut last_iter_step,
+    );
     kani::assume(result.is_ok());
     assert!(
         matches!(result, Ok(2)),
@@ -109,12 +128,31 @@ verify_slow_proof!(
             ..ChunkBody::default()
         };
         let mut jumps = smallvec::SmallVec::new();
+        let mut scan_bits = 0u8;
+        let mut last_iter_step = usize::MAX;
         assert!(
-            super::verify_instruction_slow(&truncated, 0, word, &mut jumps).is_err(),
+            super::verify_instruction_slow(
+                &truncated,
+                0,
+                word,
+                &mut jumps,
+                &mut scan_bits,
+                &mut last_iter_step,
+            )
+            .is_err(),
             "truncated SetGlobalSlot must fail verification"
         );
         let mut jumps = smallvec::SmallVec::new();
-        let result = super::verify_instruction_slow(&body, 0, word, &mut jumps);
+        let mut scan_bits = 0u8;
+        let mut last_iter_step = usize::MAX;
+        let result = super::verify_instruction_slow(
+            &body,
+            0,
+            word,
+            &mut jumps,
+            &mut scan_bits,
+            &mut last_iter_step,
+        );
         kani::assume(result.is_ok());
         assert!(matches!(result, Ok(2)), "SetGlobalSlot must step two words");
         let op = Reg1Bx::decode(word);
@@ -150,8 +188,18 @@ verify_slow_proof!(
             ..ChunkBody::default()
         };
         let mut jumps = smallvec::SmallVec::new();
+        let mut scan_bits = 0u8;
+        let mut last_iter_step = usize::MAX;
         assert!(
-            super::verify_instruction_slow(&truncated, 0, word, &mut jumps).is_err(),
+            super::verify_instruction_slow(
+                &truncated,
+                0,
+                word,
+                &mut jumps,
+                &mut scan_bits,
+                &mut last_iter_step,
+            )
+            .is_err(),
             "truncated CompileLazy must fail verification"
         );
         kani::cover!(
@@ -165,7 +213,16 @@ verify_slow_proof!(
             ..ChunkBody::default()
         };
         let mut jumps = smallvec::SmallVec::new();
-        let result = super::verify_instruction_slow(&body, 0, word, &mut jumps);
+        let mut scan_bits = 0u8;
+        let mut last_iter_step = usize::MAX;
+        let result = super::verify_instruction_slow(
+            &body,
+            0,
+            word,
+            &mut jumps,
+            &mut scan_bits,
+            &mut last_iter_step,
+        );
         assert!(
             matches!(result, Ok(2)),
             "CompileLazy must accept and step two words"
@@ -197,8 +254,18 @@ verify_slow_ext_bridge_proof!(prove_ext_slow_bridge, unwind = 3, {
         EXT_CALLS = 0;
     }
     let mut jumps = smallvec::SmallVec::new();
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
     assert!(
-        super::verify_instruction_slow(&truncated, 0, word, &mut jumps).is_err(),
+        super::verify_instruction_slow(
+            &truncated,
+            0,
+            word,
+            &mut jumps,
+            &mut scan_bits,
+            &mut last_iter_step,
+        )
+        .is_err(),
         "truncated Ext must fail verification"
     );
     assert!(
@@ -222,7 +289,16 @@ verify_slow_ext_bridge_proof!(prove_ext_slow_bridge, unwind = 3, {
         EXT_RESULT_OK = ext_ok;
     }
     let mut jumps = smallvec::SmallVec::new();
-    let result = super::verify_instruction_slow(&body, 0, word, &mut jumps);
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
+    let result = super::verify_instruction_slow(
+        &body,
+        0,
+        word,
+        &mut jumps,
+        &mut scan_bits,
+        &mut last_iter_step,
+    );
     let (calls, pc, seen_word, seen_payload) =
         unsafe { (EXT_CALLS, EXT_PC, EXT_WORD, EXT_PAYLOAD) };
     assert!(calls == 1, "verify_ext must be called exactly once");

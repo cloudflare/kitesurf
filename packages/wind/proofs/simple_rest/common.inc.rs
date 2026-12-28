@@ -158,6 +158,8 @@ fn spy_verify_instruction_slow(
     pc: usize,
     word: u32,
     _jumps: &mut smallvec::SmallVec<[(usize, i64); 8]>,
+    _scan_bits: &mut u8,
+    _last_iter_step: &mut usize,
 ) -> Result<usize, super::JsError> {
     unsafe {
         SLOW_CALLS = SLOW_CALLS.wrapping_add(1);
@@ -719,8 +721,6 @@ fn prove_ext_global_atom(op: ExtOp, has_reg: bool) {
     }
 }
 
-// verify.rs checks the 24-bit payload >> 8 atom index while VM dispatch casts it to u16,
-// which is safe whenever atoms.len() <= u16::MAX as in this bounded proof table.
 fn prove_ext_prop_atom_shift8(op: ExtOp) {
     let (word, payload, max_regs, body) = build_ext_body_with_atoms(op);
     let mut jumps = smallvec::SmallVec::new();
@@ -733,6 +733,10 @@ fn prove_ext_prop_atom_shift8(op: ExtOp) {
     let atom_u16 = usize::from((payload >> 8) as u16);
     assert!(r0 < limit, "Ext destination register out of bounds");
     assert!(r1 < limit, "Ext operand register out of bounds");
+    assert!(
+        atom_idx <= usize::from(u16::MAX),
+        "Ext atom index exceeds 16-bit operand"
+    );
     assert!(
         atom_idx < body.atoms().len(),
         "Ext atom index out of bounds"

@@ -116,6 +116,8 @@ fn stub_verify_instruction_slow(
     _pc: usize,
     _word: u32,
     _jumps: &mut smallvec::SmallVec<[(usize, i64); 8]>,
+    _scan_bits: &mut u8,
+    _last_iter_step: &mut usize,
 ) -> Result<usize, super::JsError> {
     kani::assert(false, "verify_instruction_slow reached for Add");
     Err(crate::parser::PError::stub())

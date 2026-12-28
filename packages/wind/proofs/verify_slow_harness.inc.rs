@@ -171,7 +171,16 @@ fn prove_reg3_indexed_slow() {
         ..ChunkBody::default()
     };
     let mut jumps = smallvec::SmallVec::new();
-    let result = super::verify_instruction_slow(&body, 0, word, &mut jumps);
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
+    let result = super::verify_instruction_slow(
+        &body,
+        0,
+        word,
+        &mut jumps,
+        &mut scan_bits,
+        &mut last_iter_step,
+    );
     kani::assume(result.is_ok());
     let pc = result.ok().unwrap();
     assert!(pc == 2, "slow path pc advance mismatch");
@@ -255,7 +264,16 @@ fn prove_set_global_slot_slow() {
     };
     body.cold = make_cold_atoms(atoms_len);
     let mut jumps = smallvec::SmallVec::new();
-    let result = super::verify_instruction_slow(&body, 0, word, &mut jumps);
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
+    let result = super::verify_instruction_slow(
+        &body,
+        0,
+        word,
+        &mut jumps,
+        &mut scan_bits,
+        &mut last_iter_step,
+    );
     kani::assume(result.is_ok());
     let pc = result.ok().unwrap();
     assert!(pc == 2, "slow path pc advance mismatch");
@@ -303,6 +321,8 @@ fn stub_slow_reject_checked(
     pc: usize,
     word: u32,
     _jumps: &mut smallvec::SmallVec<[(usize, i64); 8]>,
+    _scan_bits: &mut u8,
+    _last_iter_step: &mut usize,
 ) -> Result<usize, super::JsError> {
     assert!(pc == 0, "slow path reached at unexpected pc");
     assert!(word == body.code[0], "slow path saw wrong instruction word");
