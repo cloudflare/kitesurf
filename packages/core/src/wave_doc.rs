@@ -31,6 +31,7 @@ use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PS
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
+use wave_layout::style_extract::{BoxStyle, FontFamilyEntry};
 use wave_layout::view::{LayoutView, Rounded};
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};

@@ -32,6 +32,7 @@ mod shape;
 mod text;
 
 use shape::MeasuredPath;
+use text::{bounds_of, length_of, unit_at, TextLayout, Unit};
 #[cfg(test)]
 pub(crate) fn ellipse_outline(center: Point, radii: Vec2) -> kurbo::BezPath {
     shape::ellipse_outline(center, radii)

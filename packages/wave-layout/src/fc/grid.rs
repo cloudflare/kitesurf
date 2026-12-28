@@ -5571,8 +5571,8 @@ fn slice_line_names(
     out
 }
 
-/// Append the parent's line names to a subgrid's own lists, clamping overflow onto the last line.
-/// A name may sit on a line twice: lookups test presence only, and per-name scans are quadratic.
+/// Adds a subgrid's own line names to those it inherits; lines past the end join the last one.
+/// A name may be on a line twice: lookups only ask whether a line has it.
 fn merge_subgrid_names(mut inherited: Vec<Vec<String>>, own: Vec<Vec<String>>) -> Vec<Vec<String>> {
     let Some(last) = inherited.len().checked_sub(1) else {
         return inherited;

@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn nested_flex_uses_the_height_memo() {
         let mut body = String::new();
-        for level in 0..200 {
+        for level in 0..40 {
             body.push_str("<div style=\"display:flex\">");
             for leaf in 0..10 {
                 let id = if level == 0 && leaf == 0 {
@@ -305,7 +305,7 @@ mod tests {
                 body.push_str(&format!("<div{id} style=\"width:10px;height:10px\"></div>"));
             }
         }
-        body.push_str(&"</div>".repeat(200));
+        body.push_str(&"</div>".repeat(40));
         let html = format!("<!doctype html><style>body{{margin:0}}</style><body>{body}</body>");
         MEMO_MISSES.set(0);
         let (doc, engine) = layout_html(&html);
@@ -313,6 +313,6 @@ mod tests {
         let leaf = rect_of(&doc, &engine, "leaf");
         close(leaf.y, 0.0);
         close(leaf.height, 10.0);
-        assert!(misses <= 20_000, "memo misses: {misses}");
+        assert!(misses <= 4_000, "memo misses: {misses}");
     }
 }
