@@ -5,7 +5,7 @@
 //! How much room a new instance gets. Its first properties fit in the object itself, and later
 //! ones need a second allocation, so the right size saves memory without costing speed.
 
-use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::heap::{ObjHeader, ObjectKind, SlabClass, literal_sites};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 use crate::vm::frame::FRAME_IS_SAMPLED;
@@ -194,6 +194,55 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
         return (late, settled);
     }
     (known, first && settled && count <= need)
+}
+
+fn alloc_plain_id(vm: &mut Vm, class: SlabClass) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = ShapeId::EMPTY;
+    header.proto = vm.intrinsics.object_proto;
+    vm.rooted_alloc_object(class, header)
+}
+
+/// Allocates a 0–2 property literal directly in its learned slab class once settled.
+/// Unsettled or evicted sites fall through to cold sampling without mutating bytecode.
+#[inline(never)]
+pub(crate) fn new_object_learn(vm: &mut Vm, bx: u16, pc_addr: usize) -> Value {
+    if let Some(class) = literal_sites::settled_class(&vm.heap, pc_addr, vm.chunks.evictions()) {
+        #[cfg(not(feature = "gc_zeal"))]
+        let id = vm
+            .heap
+            .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto);
+        #[cfg(feature = "gc_zeal")]
+        let id = vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto);
+        return Value::from_object(id);
+    }
+    new_object_learn_slow(vm, bx, pc_addr)
+}
+
+#[cold]
+#[inline(never)]
+fn new_object_learn_slow(vm: &mut Vm, bx: u16, pc_addr: usize) -> Value {
+    let init_class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
+    let Some(frame) = vm.frames.last().copied() else {
+        return crate::vm::new_object(vm, (init_class as u16) << 13);
+    };
+    let chunk = frame.chunk();
+    let ipc =
+        (pc_addr.wrapping_sub(crate::vm::slot::active_code()) / core::mem::size_of::<u32>()) as u32;
+    let depth = vm.frames.len().min(usize::from(u16::MAX)) as u16;
+    let key = (chunk, ipc);
+    let outcome = literal_sites::observe_site(&mut vm.heap, &vm.frames, key, init_class, depth);
+    if let literal_sites::SiteOutcome::Nested = outcome {
+        return crate::vm::new_object(vm, (init_class as u16) << 13);
+    }
+    if let literal_sites::SiteOutcome::Settled(best) = outcome {
+        literal_sites::remove_site(&mut vm.heap, key);
+        literal_sites::record_settled(&mut vm.heap, pc_addr, vm.chunks.evictions(), best);
+        return crate::vm::new_object(vm, (best as u16) << 13);
+    }
+    let id = alloc_plain_id(vm, init_class);
+    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base());
+    Value::from_object(id)
 }
 
 #[cfg(test)]

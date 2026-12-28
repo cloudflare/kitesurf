@@ -419,6 +419,9 @@ pub(crate) const DEFINE_FUNCTION_NAME: u16 = 1;
 /// High flag of Opcode::NewObject's operand: the low bits presize the property store.
 pub(crate) const NEW_OBJECT_PRESIZE: u16 = 1 << 12;
 pub(crate) const NEW_OBJECT_LOW_MASK: u16 = 0x0FFF;
+/// Shares bit 12 with `NEW_OBJECT_PRESIZE`: zero low bits mark a learning literal site,
+/// while non-zero low bits presize the overflow buffer for literals with 9+ keys.
+pub(crate) const NEW_OBJECT_LEARN: u16 = NEW_OBJECT_PRESIZE;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]
