@@ -1427,6 +1427,7 @@ fn shadow_elements_with_id<'a, 'b>(
 
 #[allow(unsafe_code)]
 fn elements_with_id_in_scope<'a, 'b>(
+    doc: &Document,
     id: &AtomIdent,
     in_scope: impl Fn(NodeId) -> bool,
 ) -> Result<&'b [WaveNode<'a>], ()> {
@@ -3292,6 +3293,7 @@ impl Drop for QueryIdScratchGuard {
 // SAFETY: Caller must be inside an active `QueryIdScratchGuard` that outlives `'a`.
 #[allow(unsafe_code)]
 unsafe fn store_query_id_slice<'a>(nodes: &[WaveNode<'static>]) -> &'a [WaveNode<'static>] {
+    if nodes.is_empty() {
         return &[];
     }
     let ptr: *const [WaveNode<'static>] = QUERY_ID_SCRATCH.with(|scratch| {
