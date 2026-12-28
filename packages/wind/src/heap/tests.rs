@@ -958,32 +958,44 @@ fn imminent_growth_stays_quiet_right_after_doubling_and_quarter_growth() {
 #[path = "empty_array_tests.rs"]
 mod empty_array_tests;
 
+#[path = "room_tests.rs"]
+mod room_tests;
+
 #[test]
 fn packed_f64_push_steps_capacity_4_to_16_to_64_with_exact_bytes() {
-    let mut arena = ElementsArena::new();
+    let mut heap = Heap::new();
     let mut init_f64 = Vec::with_capacity(4);
     init_f64.extend_from_slice(&[0.5, 1.5, 2.5, 3.5]);
-    let floats = arena.alloc(ElementsKind::PackedF64(init_f64));
+    let floats = heap.alloc_elements(ElementsKind::PackedF64(init_f64));
     let mut init_i32 = Vec::with_capacity(4);
     init_i32.extend_from_slice(&[1, 2, 3, 4]);
-    let ints = arena.alloc(ElementsKind::PackedI32(init_i32));
+    let ints = heap.alloc_elements(ElementsKind::PackedI32(init_i32));
     for (target_len, want_cap) in [(5, 16), (16, 16), (17, 64), (64, 64), (65, 128)] {
-        while arena.len(floats) < target_len {
-            let n = arena.len(floats);
-            let next = arena.push_one(floats, Value::from_f64(f64::from(n) + 0.5));
+        while heap.elements.len(floats) < target_len {
+            let n = heap.elements.len(floats);
+            let next = heap.push_element(floats, Value::from_f64(f64::from(n) + 0.5));
             assert_eq!(next, Value::from_i32((n + 1) as i32));
         }
-        let Some(ElementsKind::PackedF64(data)) = arena.get(floats) else {
+        let Some(ElementsKind::PackedF64(data)) = heap.elements.get(floats) else {
             panic!("expected PackedF64");
         };
         assert_eq!(data.len(), target_len as usize);
         assert_eq!(data.capacity(), want_cap);
-        assert_eq!(arena.buffer_bytes(), arena.recompute_bytes());
+        assert_eq!(
+            heap.elements.buffer_bytes(),
+            heap.elements.recompute_bytes()
+        );
     }
-    assert_eq!(arena.push_one(ints, Value::from_i32(5)), Value::from_i32(5));
-    let Some(ElementsKind::PackedI32(data)) = arena.get(ints) else {
+    assert_eq!(
+        heap.push_element(ints, Value::from_i32(5)),
+        Value::from_i32(5)
+    );
+    let Some(ElementsKind::PackedI32(data)) = heap.elements.get(ints) else {
         panic!("expected PackedI32");
     };
     assert_eq!(data.capacity(), 8);
-    assert_eq!(arena.buffer_bytes(), arena.recompute_bytes());
+    assert_eq!(
+        heap.elements.buffer_bytes(),
+        heap.elements.recompute_bytes()
+    );
 }
