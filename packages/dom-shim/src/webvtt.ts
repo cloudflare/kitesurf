@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Minimal WebVTT cue parser for <track> resources. It ignores regions, styling, and
-// nested cue markup, and caps the work so a malformed or huge file stays bounded.
+// nested cue markup.
 
 export interface ParsedWebVttCue {
   readonly id: string;
@@ -12,9 +12,6 @@ export interface ParsedWebVttCue {
   readonly text: string;
 }
 
-const MAX_VTT_BYTES = 2 * 1024 * 1024;
-const MAX_VTT_LINES = 100_000;
-const MAX_VTT_CUES = 10_000;
 const TIMESTAMP = /^(?:(\d+):)?(\d{1,2}):(\d{2})\.(\d{3})$/;
 
 function parseTimestamp(raw: string): number | null {
@@ -50,7 +47,6 @@ function parseTiming(line: string): CueTiming | null {
 
 /** Returns the cues in a WebVTT file, or null when the header is missing. */
 export function parseWebVtt(source: string): ParsedWebVttCue[] | null {
-  if (source.length > MAX_VTT_BYTES) return null;
   let body = source;
   if (body.charCodeAt(0) === 0xfeff) body = body.slice(1);
   const lines = body.replace(/\r\n?/g, "\n").split("\n");
@@ -58,11 +54,9 @@ export function parseWebVtt(source: string): ParsedWebVttCue[] | null {
 
   const cues: ParsedWebVttCue[] = [];
   let index = 1;
-  let scanned = 0;
-  while (index < lines.length && cues.length < MAX_VTT_CUES && scanned < MAX_VTT_LINES) {
+  while (index < lines.length) {
     if (lines[index].trim() === "") {
       index++;
-      scanned++;
       continue;
     }
     let id = "";
@@ -75,21 +69,19 @@ export function parseWebVtt(source: string): ParsedWebVttCue[] | null {
     const timing = parseTiming(lines[timingIndex]);
     if (timing === null) {
       index = timingIndex + 1;
-      while (index < lines.length && lines[index].trim() !== "" && scanned < MAX_VTT_LINES) {
+      while (index < lines.length && lines[index].trim() !== "") {
         index++;
-        scanned++;
       }
       continue;
     }
     const text: string[] = [];
     let cursor = timingIndex + 1;
-    while (cursor < lines.length && scanned < MAX_VTT_LINES) {
+    while (cursor < lines.length) {
       // Only an empty line ends a cue; a whitespace-only line is payload text. A missing
       // blank line between cues ends this cue where the next timing line starts.
       if (lines[cursor] === "" || lines[cursor].includes("-->")) break;
       text.push(lines[cursor]);
       cursor++;
-      scanned++;
     }
     cues.push({ id, startTime: timing.start, endTime: timing.end, text: text.join("\n") });
     index = cursor;
