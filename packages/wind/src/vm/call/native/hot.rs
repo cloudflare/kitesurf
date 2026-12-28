@@ -425,6 +425,10 @@ fn call_forward_hot(vm: &mut Vm, window: usize, argc: u8) -> Option<Packed> {
         let found = plain_object::has_own(vm, this, first)?;
         return Some(Packed::from_bits(bool_value(found).to_bits()));
     }
+    if target_sc == Shortcut::OBJ_TO_STRING.0 {
+        let val = super::to_string::object_to_string(vm, this);
+        return (!val.is_empty()).then(|| Packed::from_bits(val.to_bits()));
+    }
     if Shortcut::is_leaf(target_sc) {
         let packed_sc = u32::from(argc - 1) | (target_sc << 8);
         let val = super::super::call_leaf_slot(vm, (window + 1) as u32, packed_sc);

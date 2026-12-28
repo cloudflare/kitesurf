@@ -440,6 +440,11 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
         return has_own_other(vm, id, key);
     }
     let shape = ShapeId(word0 as u32);
+    let cacheable = shape.0.wrapping_sub(ShapeId::FIRST_DYNAMIC)
+        < crate::string::MAX_CACHED_SHAPE - ShapeId::FIRST_DYNAMIC;
+    if cacheable && vm.heap.strings.text_places.find(shape, str_id).is_some() {
+        return Some(true);
+    }
     if shape == ShapeId::EMPTY {
         return Some(false);
     }
@@ -458,10 +463,20 @@ pub(crate) fn has_own(vm: &mut Vm, target: Value, key: Value) -> Option<bool> {
                 .is_some(),
         );
     }
-    if let Some(found) = probe_place(vm, shape, atom) {
-        return Some(found.is_some());
+    let slot = match probe_place(vm, shape, atom) {
+        Some(found) => found,
+        None => place(vm, shape, atom),
+    };
+    let Some(slot) = slot else {
+        return Some(false);
+    };
+    if cacheable && !slot.flags.is_accessor() {
+        vm.heap
+            .strings
+            .text_places
+            .insert(shape, str_id, slot.offset);
     }
-    Some(place(vm, shape, atom).is_some())
+    Some(true)
 }
 
 #[inline(never)]
