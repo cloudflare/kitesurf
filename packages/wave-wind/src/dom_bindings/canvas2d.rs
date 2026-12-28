@@ -6619,6 +6619,99 @@ fn make_blob_value(
     blob
 }
 
+fn normalize_canvas_mime(raw: &str) -> &'static str {
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        _ => "image/png",
+    }
+}
+
+fn canvas_quality(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> f64 {
+    if value.is_undefined() {
+        return 0.92;
+    }
+    let q = f64_of(vm, host, value);
+    if q.is_finite() && (0.0..=1.0).contains(&q) {
+        q
+    } else {
+        0.92
+    }
+}
+
+pub(super) fn canvas_to_data_url(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let mime = if args.first().is_some_and(|v| !v.is_undefined()) {
+        normalize_canvas_mime(&str_of(vm, host, arg(args, 0)))
+    } else {
+        "image/png"
+    };
+    let quality = canvas_quality(vm, host, arg(args, 1));
+    let (width, height, pixels) = canvas_snapshot_pixels(vm, host, this, node);
+    if width == 0 || height == 0 {
+        return Ok(str_value(vm, "data:,"));
+    }
+    let bytes = encode_blob_bytes(width, height, &pixels, mime, quality);
+    if bytes.is_empty() {
+        return Ok(str_value(vm, "data:,"));
+    }
+    let b64 = crate::web_apis::encoding::base64_encode(&bytes);
+    let url = format!("data:{mime};base64,{b64}");
+    Ok(str_value(vm, &url))
+}
+
+pub(super) fn canvas_to_blob(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let callback = arg(args, 0);
+    if !wind::vm::is_callable(vm, callback) {
+        return Err(type_error(
+            "Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'Function'.",
+        ));
+    }
+    let mime = if args.get(1).is_some_and(|v| !v.is_undefined()) {
+        normalize_canvas_mime(&str_of(vm, host, arg(args, 1)))
+    } else {
+        "image/png"
+    };
+    let quality = canvas_quality(vm, host, arg(args, 2));
+    let (width, height, pixels) = canvas_snapshot_pixels(vm, host, this, node);
+    let blob = if width == 0 || height == 0 {
+        Value::NULL
+    } else {
+        let bytes = encode_blob_bytes(width, height, &pixels, mime, quality);
+        if bytes.is_empty() {
+            Value::NULL
+        } else {
+            make_blob_value(vm, host, &bytes, mime)
+        }
+    };
+    let promise = resolved_promise(vm, host, blob);
+    if let Ok(then_fn) = get_prop(vm, host, promise, "then")
+        && wind::vm::is_callable(vm, then_fn)
+    {
+        let _ = vm.call_value(then_fn, promise, &[callback], host);
+    } else {
+        let _ = vm.call_value(callback, Value::UNDEFINED, &[blob], host);
+    }
+    Ok(Value::UNDEFINED)
+}
+
 fn offscreen_convert_to_blob(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -10704,5 +10797,51 @@ mod tests {
         assert_eq!(started, "ok");
         let info = engine.eval_js("window.__offscreenBlob").expect("eval");
         assert_eq!(info, "image/png:true");
+    }
+
+    #[test]
+    fn html_canvas_to_data_url_and_to_blob_and_fetch_headers_signal() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        let metrics = engine.load_page(
+            "https://example.test/",
+            "<!doctype html><html><body><canvas id=c width=4 height=4></canvas></body></html>",
+            &[],
+            false,
+            false,
+        );
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let res = engine
+            .eval_js(
+                r#"(function(){
+                    var c = document.getElementById('c');
+                    var ctx = c.getContext('2d');
+                    ctx.fillStyle = '#00ff00';
+                    ctx.fillRect(0, 0, 4, 4);
+                    var dataUrl = c.toDataURL('image/png');
+                    var h = new Headers(new Headers());
+                    var keys = [];
+                    h.forEach(function(_, k){ keys.push(k); });
+                    var ac = new AbortController();
+                    var req = new Request('https://example.test/x', { signal: ac.signal });
+                    var beforeAbort = req.signal.aborted;
+                    ac.abort();
+                    var afterAbort = req.signal.aborted;
+                    window.__canvasBlob = '';
+                    c.toBlob(function(blob){
+                        window.__canvasBlob = blob ? (blob.type + ':' + (blob.size > 0)) : 'null';
+                    }, 'image/png');
+                    return [
+                        dataUrl.indexOf('data:image/png;base64,') === 0,
+                        keys.length === 0,
+                        atob('Y2xlcmsudGxkcmF3LmNvbSQ') === 'clerk.tldraw.com$',
+                        beforeAbort === false,
+                        afterAbort === true
+                    ].join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(res, "true,true,true,true,true");
+        let blob_info = engine.eval_js("window.__canvasBlob").expect("eval");
+        assert_eq!(blob_info, "image/png:true");
     }
 }

@@ -623,11 +623,18 @@ function finishTransaction(tx) {
 }
 
 function scheduleComplete(tx) {
-  if (!tx._active || tx._pending > 0) return;
-  enqueue(function() {
+  if (!tx._active || tx._pending > 0 || tx._completeScheduled) return;
+  tx._completeScheduled = true;
+  var finish = function() {
+    tx._completeScheduled = false;
     if (!tx._active || tx._pending > 0) return;
     finishTransaction(tx);
-  });
+  };
+  if (typeof g.setTimeout === "function") {
+    g.setTimeout(finish, 0);
+  } else {
+    enqueue(function() { enqueue(finish); });
+  }
 }
 
 function abortTransaction(tx, error, fireError) {

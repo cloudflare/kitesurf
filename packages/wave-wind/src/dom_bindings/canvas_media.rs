@@ -313,6 +313,8 @@ wind_interface! {
         prop "width" => (canvas_width_get, canvas_width_set);
         prop "height" => (canvas_height_get, canvas_height_set);
         method "getContext" => canvas_get_context;
+        method "toDataURL" => canvas2d::canvas_to_data_url;
+        method "toBlob" => canvas2d::canvas_to_blob;
     }
 }
 

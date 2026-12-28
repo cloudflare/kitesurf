@@ -28,6 +28,7 @@ use super::headers::{
     value_to_bytes,
 };
 use super::blob::{blob_url_lookup, new_blob_object};
+use super::dom_exception::new_abort_signal;
 
 struct ResponseMeta<'a> {
     url: &'a str,
@@ -476,7 +477,10 @@ pub(super) fn request_ctor(
     let mut redirect = "follow".to_owned();
     let mut referrer = "about:client".to_owned();
     let mut referrer_policy = String::new();
+    let mut cache = "default".to_owned();
+    let mut integrity = String::new();
     let mut keepalive = false;
+    let mut signal_val: Option<Value> = None;
     if let Some(input_id) = input.as_object() {
         let is_req = get_hidden(vm, host, input_id, "__ks_req")
             .map(|v| to_bool(vm, v))
@@ -516,7 +520,20 @@ pub(super) fn request_ctor(
             if !ref_policy.is_empty() {
                 referrer_policy = ref_policy;
             }
+            let c_mode = get_prop_str(vm, host, input, "cache");
+            if !c_mode.is_empty() {
+                cache = c_mode.to_lowercase();
+            }
+            let integ = get_prop_str(vm, host, input, "integrity");
+            if !integ.is_empty() {
+                integrity = integ;
+            }
             keepalive = get_prop_bool(vm, host, input, "keepalive");
+            if let Ok(sig) = get_prop_named(vm, host, input, "signal")
+                && sig.is_object()
+            {
+                signal_val = Some(sig);
+            }
         } else {
             url = value_to_string(vm, host, input)?;
         }
@@ -559,10 +576,27 @@ pub(super) fn request_ctor(
         {
             referrer_policy = value_to_string(vm, host, v)?;
         }
+        if let Ok(v) = get_prop_named(vm, host, init, "cache")
+            && !v.is_undefined()
+        {
+            cache = value_to_string(vm, host, v)?.to_lowercase();
+        }
+        if let Ok(v) = get_prop_named(vm, host, init, "integrity")
+            && !v.is_undefined()
+        {
+            integrity = value_to_string(vm, host, v)?;
+        }
         if let Ok(v) = get_prop_named(vm, host, init, "keepalive")
             && !v.is_undefined()
         {
             keepalive = to_bool(vm, v);
+        }
+        if let Ok(sig) = get_prop_named(vm, host, init, "signal") {
+            if sig.is_null() {
+                signal_val = None;
+            } else if sig.is_object() {
+                signal_val = Some(sig);
+            }
         }
         if let Ok(b) = get_prop_named(vm, host, init, "body")
             && !b.is_nullish()
@@ -589,12 +623,18 @@ pub(super) fn request_ctor(
     define_prop(vm, host, obj, "headers", Value::from_object(headers));
     define_str_prop(vm, host, obj, "mode", &mode);
     define_str_prop(vm, host, obj, "credentials", &credentials);
-    define_str_prop(vm, host, obj, "cache", "default");
+    define_str_prop(vm, host, obj, "cache", &cache);
     define_str_prop(vm, host, obj, "redirect", &redirect);
     define_str_prop(vm, host, obj, "referrer", &referrer);
     define_str_prop(vm, host, obj, "referrerPolicy", &referrer_policy);
-    define_str_prop(vm, host, obj, "integrity", "");
+    define_str_prop(vm, host, obj, "integrity", &integrity);
+    define_str_prop(vm, host, obj, "destination", "");
     define_prop(vm, host, obj, "keepalive", bool_val(keepalive));
+    let signal = match signal_val {
+        Some(sig) => sig,
+        None => Value::from_object(new_abort_signal(vm, host)?),
+    };
+    define_prop(vm, host, obj, "signal", signal);
     define_hidden(vm, host, obj, "__ks_req", Value::TRUE);
     define_hidden_str(vm, host, obj, "__ks_url", &resolved);
     let body_arr = bytes_to_uint8_array(vm, host, &body_bytes);

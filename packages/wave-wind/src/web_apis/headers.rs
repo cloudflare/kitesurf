@@ -10,7 +10,7 @@ use wind::error::JsError;
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element, get_property, is_callable, own_property_keys};
+use wind::vm::{Vm, get_element, get_property, is_callable, own_enumerable_keys};
 
 use crate::binding_macros::IntoJs;
 use crate::idl::BindingContext;
@@ -213,9 +213,9 @@ pub(super) fn headers_from_init(
     let mut pairs: Vec<(String, String)> = Vec::new();
     if init.is_object() {
         if let Some(id) = init.as_object()
-            && let Ok(existing) = get_hidden_string_array(vm, host, id, "__ks_entries")
-            && !existing.is_empty()
+            && get_hidden(vm, host, id, "__ks_entries").is_ok_and(|v| v.is_object())
         {
+            let existing = get_hidden_string_array(vm, host, id, "__ks_entries")?;
             let mut i = 0;
             while i + 1 < existing.len() {
                 pairs.push((existing[i].clone(), existing[i + 1].clone()));
@@ -246,7 +246,7 @@ pub(super) fn headers_from_init(
                 }
             }
         } else {
-            let keys = own_property_keys(vm, host, init)?;
+            let keys = own_enumerable_keys(vm, host, init)?;
             for key in keys {
                 let Some(sid) = key.as_string() else {
                     continue;

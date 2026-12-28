@@ -178,7 +178,7 @@ pub(crate) fn encode_with_encoding_and_percent(
 pub(super) const B64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub(super) fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -212,35 +212,47 @@ pub(super) fn base64_decode_char(c: u8) -> Option<u8> {
     }
 }
 
+// WHATWG Infra forgiving-base64 decode: strips ASCII whitespace, strips 1-2 trailing '=' when
+// length is divisible by 4, rejects remainder 1 or interior '=', and accepts unpadded inputs.
 pub(super) fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let cleaned: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !cleaned.len().is_multiple_of(4) {
+    let mut cleaned: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.len().is_multiple_of(4) {
+        if cleaned.ends_with(b"==") {
+            cleaned.truncate(cleaned.len() - 2);
+        } else if cleaned.ends_with(b"=") {
+            cleaned.pop();
+        }
+    }
+    if cleaned.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
-    for chunk in cleaned.chunks(4) {
+    let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
+    let mut chunks = cleaned.chunks_exact(4);
+    for chunk in &mut chunks {
         let c0 = base64_decode_char(chunk[0])?;
         let c1 = base64_decode_char(chunk[1])?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        let c2 = if pad2 {
-            0
-        } else {
-            base64_decode_char(chunk[2])?
-        };
-        let c3 = if pad3 {
-            0
-        } else {
-            base64_decode_char(chunk[3])?
-        };
+        let c2 = base64_decode_char(chunk[2])?;
+        let c3 = base64_decode_char(chunk[3])?;
         let n = ((c0 as u32) << 18) | ((c1 as u32) << 12) | ((c2 as u32) << 6) | (c3 as u32);
         out.push(((n >> 16) & 0xFF) as u8);
-        if !pad2 {
-            out.push(((n >> 8) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [b0, b1] => {
+            let c0 = base64_decode_char(*b0)?;
+            let c1 = base64_decode_char(*b1)?;
+            out.push((c0 << 2) | (c1 >> 4));
         }
-        if !pad3 {
-            out.push((n & 0xFF) as u8);
+        [b0, b1, b2] => {
+            let c0 = base64_decode_char(*b0)?;
+            let c1 = base64_decode_char(*b1)?;
+            let c2 = base64_decode_char(*b2)?;
+            out.push((c0 << 2) | (c1 >> 4));
+            out.push(((c1 & 0x0F) << 4) | (c2 >> 2));
         }
+        _ => return None,
     }
     Some(out)
 }
@@ -1326,5 +1338,24 @@ mod tests {
             Some("euc-jp")
         );
         assert_eq!(extract_charset_label("text/html"), None);
+    }
+
+    #[test]
+    fn forgiving_base64_decode_accepts_unpadded_and_rejects_invalid() {
+        // Clerk publishable key payload ("clerk.tldraw.com$" = 17 bytes -> 23 unpadded chars).
+        assert_eq!(
+            base64_decode("Y2xlcmsudGxkcmF3LmNvbSQ").as_deref(),
+            Some(b"clerk.tldraw.com$".as_slice())
+        );
+        assert_eq!(
+            base64_decode("Y2xlcmsudGxkcmF3LmNvbSQ=").as_deref(),
+            Some(b"clerk.tldraw.com$".as_slice())
+        );
+        assert_eq!(base64_decode("YQ").as_deref(), Some(b"a".as_slice()));
+        assert_eq!(base64_decode("YQ==").as_deref(), Some(b"a".as_slice()));
+        assert_eq!(base64_decode(" Y Q \n ").as_deref(), Some(b"a".as_slice()));
+        assert_eq!(base64_decode("Y"), None);
+        assert_eq!(base64_decode("YQ="), None);
+        assert_eq!(base64_decode("Y=Q="), None);
     }
 }
