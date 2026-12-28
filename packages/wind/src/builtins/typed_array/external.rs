@@ -480,7 +480,6 @@ pub(crate) fn external_atomic_write(
 }
 
 /// Adds a view id to its external buffer's view list when the buffer is external.
-#[inline(never)]
 pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId) {
     if !vm.heap.external.has_host_objects() {
         return;
