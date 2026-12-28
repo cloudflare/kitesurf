@@ -109,6 +109,7 @@ boa_string = { path = "packages/core/target/vendor-patched/boa_string-0.22.0" }
 usvg = { path = "packages/core/target/vendor-patched/usvg-0.51.0" }
 jpeg-encoder = { path = "packages/core/target/vendor-patched/jpeg-encoder-0.7.0" }
 html5ever = { path = "packages/core/target/vendor-patched/html5ever-0.40.1" }
+xml5ever = { path = "packages/core/target/vendor-patched/xml5ever-0.40.0" }
 cssparser = { path = "packages/core/target/vendor-patched/cssparser-0.38.0" }
 icu_segmenter = { path = "packages/core/target/vendor-patched/icu_segmenter-2.4.0" }
 # Patched so a `&self` method can return `&[T]` or `&str` borrowed from `self`, and so strings

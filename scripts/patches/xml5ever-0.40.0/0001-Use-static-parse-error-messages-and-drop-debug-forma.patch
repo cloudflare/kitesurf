@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 09:29:22 +0000
+Subject: [PATCH] Use static parse-error messages and drop debug formatting
+
+Every parse error emitted by the tokenizer, character-reference parser and tree builder now uses one short Cow::Borrowed string. The exact_errors branches formatted token and state details with format!, which no sink reads and which kept formatting code and strings in the wasm. Also drop the debug_step format! allocation and the close_tag debug log. Keep every parse_error call and its control flow.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/tokenizer/char_ref/mod.rs | 17 ++---------------
+ src/tokenizer/mod.rs          | 19 +++----------------
+ src/tree_builder/mod.rs       | 16 ----------------
+ 3 files changed, 5 insertions(+), 47 deletions(-)
+
+diff --git a/src/tokenizer/char_ref/mod.rs b/src/tokenizer/char_ref/mod.rs
+index 4728a76..1849f1f 100644
+--- a/src/tokenizer/char_ref/mod.rs
++++ b/src/tokenizer/char_ref/mod.rs
+@@ -258,15 +258,7 @@ impl CharRefTokenizer {
+         };
+
+         if error {
+-            let msg = if tokenizer.opts.exact_errors {
+-                Cow::from(format!(
+-                    "Invalid numeric character reference value 0x{:06X}",
+-                    self.num
+-                ))
+-            } else {
+-                Cow::from("Invalid numeric character reference")
+-            };
+-            tokenizer.emit_error(msg);
++            tokenizer.emit_error(Cow::Borrowed("Invalid numeric character reference"));
+         }
+
+         self.finish_one(c)
+@@ -299,12 +291,7 @@ impl CharRefTokenizer {
+     }
+
+     fn emit_name_error<Sink: TokenSink>(&mut self, tokenizer: &XmlTokenizer<Sink>) {
+-        let msg = if tokenizer.opts.exact_errors {
+-            Cow::from(format!("Invalid character reference &{}", self.name_buf()))
+-        } else {
+-            Cow::from("Invalid character reference")
+-        };
+-        tokenizer.emit_error(msg);
++        tokenizer.emit_error(Cow::Borrowed("Invalid character reference"));
+     }
+
+     fn unconsume_name<Sink: TokenSink>(
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index 9f7afea..405c569 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -254,8 +254,7 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+                 _ => false,
+             }
+         {
+-            let msg = format!("Bad character {c}");
+-            self.emit_error(Cow::Owned(msg));
++            self.emit_error(Cow::Borrowed("Bad character"));
+         }
+
+         debug!("got character {c}");
+@@ -264,12 +263,7 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+     }
+
+     fn bad_eof_error(&self) {
+-        let msg = if self.opts.exact_errors {
+-            Cow::from(format!("Saw EOF in state {:?}", self.state))
+-        } else {
+-            Cow::from("Unexpected EOF")
+-        };
+-        self.emit_error(msg);
++        self.emit_error(Cow::Borrowed("Unexpected EOF"));
+     }
+
+     fn pop_except_from(&self, input: &BufferQueue, set: SmallCharSet) -> Option<SetResult> {
+@@ -363,14 +357,7 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+     }
+
+     fn bad_char_error(&self) {
+-        let msg = if self.opts.exact_errors {
+-            let c = self.current_char.get();
+-            let state = self.state.get();
+-            Cow::from(format!("Saw {c} in state {state:?}"))
+-        } else {
+-            Cow::from("Bad character")
+-        };
+-        self.emit_error(msg);
++        self.emit_error(Cow::Borrowed("Bad character"));
+     }
+
+     fn discard_tag(&self) {
+diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
+index 72c1ac0..bb0f5cd 100644
+--- a/src/tree_builder/mod.rs
++++ b/src/tree_builder/mod.rs
+@@ -235,18 +235,8 @@ where
+         debug!("");
+     }
+
+-    #[cfg(for_c)]
+     fn debug_step(&self, _mode: XmlPhase, _token: &Token) {}
+
+-    #[cfg(not(for_c))]
+-    fn debug_step(&self, mode: XmlPhase, token: &Token) {
+-        debug!(
+-            "processing {:?} in insertion mode {:?}",
+-            format!("{:?}", token),
+-            mode
+-        );
+-    }
+-
+     fn declare_ns(&self, attr: &mut Attribute) {
+         if let Err(msg) = self.current_namespace.borrow_mut().insert_ns(attr) {
+             self.sink.parse_error(msg);
+@@ -555,12 +545,6 @@ where
+     }
+
+     fn close_tag(&self, tag: Tag) -> XmlProcessResult<Handle> {
+-        debug!(
+-            "Close tag: current_node.name {:?} \n Current tag {:?}",
+-            self.sink.elem_name(&self.current_node()),
+-            tag.name
+-        );
+-
+         if *self.sink.elem_name(&self.current_node()).local_name() != tag.name.local {
+             self.sink
+                 .parse_error(Borrowed("Current node doesn't match tag"));
