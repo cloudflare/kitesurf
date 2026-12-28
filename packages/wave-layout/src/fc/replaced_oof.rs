@@ -1123,6 +1123,9 @@ pub(crate) fn place_oof_candidates(
             fragment.set_fixed_position(viewport_fixed);
             fragment.set_anchor_zero_axes(anchors.zero_axes());
         }
+        if let Some((anchor, axes)) = anchors.link() {
+            ctx.fragments.set_anchor_link(frag_id, anchor, axes);
+        }
         ctx.fragments
             .set_margin(frag_id, edges(vm_start, hm_end, vm_end, hm_start));
         ctx.fragments.set_padding(frag_id, padding);

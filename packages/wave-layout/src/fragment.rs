@@ -210,6 +210,8 @@ const FLAG_CONTENT_MOVED: u32 = 1 << 20;
 const FLAG_OWNS_RARE: u32 = 1 << 21;
 /// Behind the ellipsis of its line, so neither it nor anything in it shows.
 const FLAG_CUT_OFF: u32 = 1 << 22;
+/// Placed by an anchor, which the record of cold fields names.
+const FLAG_ANCHORED: u32 = 1 << 23;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -467,6 +469,12 @@ impl Fragment {
     #[inline]
     pub fn set_fixed_position(&mut self, value: bool) {
         self.set_flag(FLAG_IS_FIXED_POSITION, value);
+    }
+
+    /// Whether the box moves when its default anchor scrolls.
+    #[inline]
+    pub fn is_anchored(&self) -> bool {
+        self.flags & FLAG_ANCHORED != 0
     }
 
     /// Record the axes whose auto insets and margins resolve to zero: bit 0 horizontal.
@@ -884,6 +892,8 @@ struct FragmentExtras {
     /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
     /// because a long text would cost more to copy than the page around it.
     field_text: Option<Rc<FieldText>>,
+    /// The default anchor and the axes that it places the box in: bit 0 horizontal.
+    anchor_link: Option<(FragmentId, u8)>,
     /// Columns whose text was already looked at since the last layout.
     columns_checked: bool,
 }
@@ -896,6 +906,7 @@ impl FragmentExtras {
             && self.ruby_extents.is_none()
             && self.inline_bottom_gap.is_none()
             && self.field_text.is_none()
+            && self.anchor_link.is_none()
             && !self.columns_checked
     }
 }
@@ -1337,6 +1348,17 @@ impl FragmentTree {
         self.transforms
             .get(&id)
             .map_or([0.5, 0.5], |transform| transform.origin_pct)
+    }
+
+    pub(crate) fn set_anchor_link(&mut self, id: FragmentId, anchor: FragmentId, axes: u8) {
+        self.extras_entry(id).anchor_link = Some((anchor, axes));
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_flag(FLAG_ANCHORED, true);
+        }
+    }
+
+    pub(crate) fn anchor_link(&self, id: FragmentId) -> Option<(FragmentId, u8)> {
+        self.extras_of(id).and_then(|record| record.anchor_link)
     }
 
     pub fn set_perspective_transform(
@@ -2026,6 +2048,9 @@ impl FragmentTree {
                 perspective: record.perspective,
                 collapsed_margin: record.collapsed_margin,
                 field_text: record.field_text.clone(),
+                anchor_link: record
+                    .anchor_link
+                    .and_then(|(anchor, axes)| Some((map_fragment(mapping, anchor)?, axes))),
                 ..FragmentExtras::default()
             };
             self.has_perspective |= copy.perspective.is_some();

@@ -159,6 +159,7 @@ fn scope_of(scopes: &[(BoxId, bool, &[Atom])], name: &Atom) -> Option<BoxId> {
 struct AnchorBox {
     rect: PhysicalRect,
     mode: WritingMode,
+    fragment: FragmentId,
 }
 
 /// An out-of-flow box's anchor functions, resolved against the anchors laid out so far.
@@ -170,6 +171,9 @@ pub(crate) struct Anchors {
     area: Option<AreaPlacement>,
     center: [Option<f32>; 2],
     fallback_center: [bool; 2],
+    /// The default anchor's fragment and the axes it placed the box in: bit 0 horizontal.
+    anchor: Option<FragmentId>,
+    axes: u8,
 }
 
 impl Anchors {
@@ -183,6 +187,8 @@ impl Anchors {
             area: None,
             center: [None; 2],
             fallback_center: [false; 2],
+            anchor: None,
+            axes: 0,
         }
     }
 
@@ -221,6 +227,7 @@ impl Anchors {
             )
         };
         let default = rare.default_anchor.as_ref().and_then(&find);
+        let default_frag = default.map(|anchor| anchor.fragment);
         let anchor_for = |f: &AnchorFn| match f.name.as_ref() {
             Some(name) => find(name),
             None => default,
@@ -228,6 +235,9 @@ impl Anchors {
         for index in 0..4 {
             if let Some(f) = rare.insets[index].as_ref() {
                 let anchor = anchor_for(f);
+                if default_frag.is_some() && anchor.map(|a| a.fragment) == default_frag {
+                    out.axes |= if index == 1 || index == 3 { 1 } else { 2 };
+                }
                 out.insets[index] = Some(inset_value(&anchor, f, index, cb_size, cb_dir));
             }
         }
@@ -258,21 +268,24 @@ impl Anchors {
                 out.height = Some(value);
             }
         }
-        let default_box = default;
-        if let Some(anchor) = default_box {
+        if let Some(anchor) = default {
             let center = [
                 anchor.rect.x + anchor.rect.width * 0.5,
                 anchor.rect.y + anchor.rect.height * 0.5,
             ];
             if rare.justify_anchor_center {
                 out.center[0] = Some(center[0]);
+                out.axes |= 1;
             }
             if rare.align_anchor_center {
                 out.center[1] = Some(center[1]);
+                out.axes |= 2;
             }
             if let Some(area) = rare.area {
                 out.area = Some(area_placement(area, &anchor, cb_size, style, rare, center));
+                out.axes |= 3;
             }
+            out.anchor = Some(anchor.fragment);
         } else {
             out.fallback_center = [rare.justify_anchor_center, rare.align_anchor_center];
         }
@@ -361,6 +374,11 @@ impl Anchors {
             axes |= 0b10;
         }
         axes
+    }
+
+    /// The default anchor's fragment and the axes it placed the box in, when any.
+    pub(crate) fn link(&self) -> Option<(FragmentId, u8)> {
+        self.anchor.filter(|_| self.axes != 0).map(|a| (a, self.axes))
     }
 }
 
@@ -453,6 +471,7 @@ fn find_anchor(
                 height: rect.height,
             },
             mode,
+            fragment: frag,
         });
     }
     None

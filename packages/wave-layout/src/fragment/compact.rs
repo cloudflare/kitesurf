@@ -329,6 +329,11 @@ impl FragmentTree {
             sticky.containing_block_fragment = around(sticky.containing_block_fragment);
             sticky.scroll_container_fragment = around(sticky.scroll_container_fragment);
         }
+        for record in self.extras.values_mut() {
+            if let Some((anchor, _)) = &mut record.anchor_link {
+                *anchor = around(Some(*anchor)).unwrap_or(*anchor);
+            }
+        }
     }
 
     /// The maps must not keep anything for the id, because another fragment gets it next.

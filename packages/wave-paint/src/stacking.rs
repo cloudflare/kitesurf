@@ -2470,7 +2470,7 @@ impl<'a> PlanBuilder<'a> {
         child: Piece,
         facts: PieceFacts,
     ) -> (PhysicalPoint, Option<ClipInfo>, bool) {
-        let sticky = if facts.is_sticky {
+        let sticky = if facts.is_sticky || facts.is_anchored {
             self.view.sticky_offset(child, self.scroll)
         } else {
             PhysicalPoint::default()
@@ -2569,7 +2569,7 @@ fn sort_z_index(items: &mut Vec<ContextItem>, buffer: &mut Vec<ContextItem>) {
 }
 
 fn sticky_offset_for(view: LayoutView, id: Piece, scroll: &ScrollState) -> PhysicalPoint {
-    if view.is_sticky(id) {
+    if view.facts(id).is_some_and(|f| f.is_sticky || f.is_anchored) {
         view.sticky_offset(id, scroll)
     } else {
         PhysicalPoint::default()

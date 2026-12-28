@@ -344,9 +344,11 @@ fn band(
         extent(ink, border)
     };
     // Positioned and clipped boxes stay at their layout offset on scroll; their children
-    // follow the query shift. Only fixed, sticky and transformed subtrees move on their own.
+    // follow the query shift. Only fixed, sticky, anchored and transformed subtrees move on their
+    // own.
     let moving = transformed
         || fragment.is_fixed_position()
+        || fragment.is_anchored()
         || matches!(fragment.payload(), FragmentPayload::Sticky(_));
     if moving || !dy.is_finite() || !height.is_finite() {
         (f32::NEG_INFINITY, f32::INFINITY, transformed)

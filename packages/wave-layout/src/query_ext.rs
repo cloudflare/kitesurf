@@ -182,9 +182,10 @@ impl HitWalk<'_> {
         };
         let is_root = self.tree.root() == Some(id);
         let sticky = crate::query::own_sticky_shift(self.tree, id, fragment, self.scroll);
+        let anchor = crate::query::anchor_scroll_shift(self.tree, id, self.scroll);
         let border = fragment.border_rect;
-        let dx = f64::from(border.x) + f64::from(sticky.x);
-        let dy = f64::from(border.y) + f64::from(sticky.y);
+        let dx = f64::from(border.x) + f64::from(sticky.x) + f64::from(anchor.x);
+        let dy = f64::from(border.y) + f64::from(sticky.y) + f64::from(anchor.y);
         let unscrolled = (parent.unscrolled.0 + dx, parent.unscrolled.1 + dy);
         let Some((x, y)) = base.filter(|_| self.tree.transform(id).is_none()) else {
             let offset = HitOffset {

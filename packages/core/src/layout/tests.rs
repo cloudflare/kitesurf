@@ -6,6 +6,7 @@
 mod abs_filters_width;
 mod abspos_containing_block;
 mod anchor_position;
+mod anchor_scroll;
 mod attribute_changes;
 mod attribute_sizes;
 mod base_select;

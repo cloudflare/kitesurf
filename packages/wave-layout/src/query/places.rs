@@ -176,7 +176,8 @@ impl Places {
     ) -> Option<(FragmentId, usize, f32)> {
         let fragment = tree.get(child)?;
         let is_unclipped = ignores_clips(fragment);
-        if is_unclipped || is_sticky(fragment) || tree.transform(child).is_some() {
+        let moves = is_sticky(fragment) || fragment.is_anchored();
+        if is_unclipped || moves || tree.transform(child).is_some() {
             let own = self.add_layer(Some(child));
             let siblings = if is_unclipped {
                 &mut self.unclipped

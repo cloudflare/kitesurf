@@ -51,6 +51,7 @@ pub struct PieceFacts {
     pub clips_overflow: bool,
     pub skips_contents: bool,
     pub is_sticky: bool,
+    pub is_anchored: bool,
     pub transform: Option<[f32; 6]>,
 }
 
@@ -490,6 +491,7 @@ impl<'a> LayoutView<'a> {
             clips_overflow: fragment.clips_overflow(),
             skips_contents: fragment.skips_contents(),
             is_sticky: matches!(fragment.payload(), FragmentPayload::Sticky(_)),
+            is_anchored: fragment.is_anchored(),
             transform: self.fragments.transform(id),
         })
     }
@@ -886,6 +888,9 @@ impl<'a> LayoutView<'a> {
             shift.x += offset.x;
             shift.y += offset.y;
         }
+        let anchor = query::anchor_scroll_shift(self.fragments, id, scroll);
+        shift.x += anchor.x;
+        shift.y += anchor.y;
         shift
     }
 
@@ -895,6 +900,10 @@ impl<'a> LayoutView<'a> {
         piece: Piece,
         scroll: &ScrollState,
     ) -> impl Iterator<Item = PhysicalPoint> {
+        let anchor = self.fragment_id(piece).map(|id| {
+            query::anchor_scroll_shift(self.fragments, id, scroll)
+        });
+        let anchor = anchor.filter(|s| s.x != 0.0 || s.y != 0.0).into_iter();
         self.fragment_id(piece)
             .map_or_else(Vec::new, |id| {
                 query::sticky_chain(self.fragments, id, scroll)
@@ -904,6 +913,7 @@ impl<'a> LayoutView<'a> {
                     .collect()
             })
             .into_iter()
+            .chain(anchor)
     }
 
     #[inline]

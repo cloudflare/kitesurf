@@ -2273,6 +2273,9 @@ impl LayoutEngine {
         if matches!(fragment.payload(), FragmentPayload::Sticky(_)) {
             self.apply_sticky_scroll(id, fragment, &mut frame);
         }
+        if fragment.is_anchored() {
+            frame.scroll -= query::anchor_scroll_shift(&self.fragments, id, &self.scroll).y;
+        }
         frame
     }
 
@@ -2349,6 +2352,7 @@ impl LayoutEngine {
     ) -> (BandFrame, bool, BandFrame) {
         let complex = parent_complex
             || fragment.is_fixed_position()
+            || fragment.is_anchored()
             || matches!(fragment.payload(), FragmentPayload::Sticky(_))
             || (has_transforms && self.fragments.transform(id).is_some())
             || (!is_root && fragment.clips_overflow());
@@ -2392,7 +2396,7 @@ impl LayoutEngine {
                 break;
             };
             let sticky = matches!(fragment.payload(), FragmentPayload::Sticky(_));
-            if sticky || fragment.is_fixed_position() {
+            if sticky || fragment.is_anchored() || fragment.is_fixed_position() {
                 return true;
             }
             current = fragment.parent;

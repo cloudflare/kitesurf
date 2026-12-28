@@ -273,6 +273,7 @@ fn viewport_walk(
             Some(scroll) if apply_sticky && is_sticky(fragment) => {
                 next_sticky_shift(tree, id, scroll, &mut sticky)
             }
+            Some(scroll) if apply_sticky => anchor_scroll_shift(tree, id, scroll),
             _ => PhysicalPoint::default(),
         };
         let x = fragment.border_rect.x + shift.x;
@@ -325,6 +326,41 @@ fn fragment_to_viewport_inner(
 
 fn is_sticky(fragment: &crate::fragment::Fragment) -> bool {
     matches!(fragment.payload(), FragmentPayload::Sticky(_))
+}
+
+/// Shift of an anchored fragment by the scroll between its anchor and its containing block.
+/// Scroll containers that move both are left out, and a fixed box also counts the root.
+pub(crate) fn anchor_scroll_shift(
+    tree: &FragmentTree,
+    frag_id: FragmentId,
+    scroll: &ScrollState,
+) -> PhysicalPoint {
+    let mut shift = PhysicalPoint::default();
+    let Some(fragment) = tree.get(frag_id).filter(|f| f.is_anchored()) else {
+        return shift;
+    };
+    let Some((anchor, axes)) = tree.anchor_link(frag_id) else {
+        return shift;
+    };
+    let Some(anchor) = tree.get(anchor).filter(|a| !a.is_fixed_position()) else {
+        return shift;
+    };
+    let fixed = fragment.is_fixed_position();
+    let mut current = anchor.parent;
+    while let Some((id, step)) = current.and_then(|id| Some((id, tree.get(id)?))) {
+        if !fixed && Some(id) == fragment.parent {
+            break;
+        }
+        if step.clips_overflow() || (fixed && tree.root() == Some(id)) {
+            let offset = scroll.get(id);
+            shift.x -= offset.x;
+            shift.y -= offset.y;
+        }
+        current = (!step.is_fixed_position()).then_some(step.parent).flatten();
+    }
+    shift.x *= f32::from(axes & 1);
+    shift.y *= f32::from((axes >> 1) & 1);
+    shift
 }
 
 /// Offset of a sticky fragment itself, without the sticky boxes around it.
@@ -600,7 +636,9 @@ pub fn compute_sticky_offset(
     frag_id: FragmentId,
     scroll: &ScrollState,
 ) -> PhysicalPoint {
-    sticky_offset(tree, frag_id, scroll).unwrap_or_default()
+    let sticky = sticky_offset(tree, frag_id, scroll).unwrap_or_default();
+    let anchor = anchor_scroll_shift(tree, frag_id, scroll);
+    PhysicalPoint { x: sticky.x + anchor.x, y: sticky.y + anchor.y }
 }
 
 fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {

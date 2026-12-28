@@ -163,7 +163,7 @@ impl Frame {
     fn new(walk: &mut Walk, id: Piece, y: f32, ancestor_transformed: bool) -> Option<Self> {
         let facts = walk.view.facts(id)?;
         let transformed = ancestor_transformed || facts.transform.is_some();
-        let moving = transformed || facts.is_fixed_position || facts.is_sticky;
+        let moving = transformed || facts.is_fixed_position || facts.is_sticky || facts.is_anchored;
         let reach = style_facts(walk, id).is_some_and(|f| f & FACT_REACHES_OUT != 0);
         let Rounded(border) = walk.view.border_box(id)?;
         let ink = walk.view.ink_overflow(id)?;
