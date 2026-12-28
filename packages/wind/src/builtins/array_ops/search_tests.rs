@@ -262,6 +262,9 @@ fn packed_values_shortcut_matches_mixed_boxes_and_holes_across_chunks() {
         ],
     );
     vm.root_temp(holed);
+    // The first search with a hole after a collection only notes the prototype and declines, so
+    // that names are read for repeated searches alone. The answer is due from the second on.
+    let _ = search_shortcut_fwd(vm, holed, Value::UNDEFINED, strict);
     assert_eq!(
         search_shortcut_fwd(vm, holed, Value::UNDEFINED, strict),
         Value::from_i32(5)
