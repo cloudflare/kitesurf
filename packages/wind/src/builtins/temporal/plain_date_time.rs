@@ -120,89 +120,6 @@ fn datetime_compare(
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
 
-macro_rules! int_getter {
-    ($name:ident, $body:expr) => {
-        fn $name(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-            let dt = read_datetime(vm, this)?;
-            let f: fn(&temporal_rs::PlainDateTime) -> i64 = $body;
-            Ok(Value::from_i32(f(&dt) as i32))
-        }
-    };
-}
-
-int_getter!(get_year, |dt| i64::from(dt.year()));
-int_getter!(get_month, |dt| i64::from(dt.month()));
-int_getter!(get_day, |dt| i64::from(dt.day()));
-int_getter!(get_hour, |dt| i64::from(dt.hour()));
-int_getter!(get_minute, |dt| i64::from(dt.minute()));
-int_getter!(get_second, |dt| i64::from(dt.second()));
-int_getter!(get_millisecond, |dt| i64::from(dt.millisecond()));
-int_getter!(get_microsecond, |dt| i64::from(dt.microsecond()));
-int_getter!(get_nanosecond, |dt| i64::from(dt.nanosecond()));
-int_getter!(get_day_of_week, |dt| i64::from(dt.day_of_week()));
-int_getter!(get_day_of_year, |dt| i64::from(dt.day_of_year()));
-int_getter!(get_days_in_week, |dt| i64::from(dt.days_in_week()));
-int_getter!(get_days_in_month, |dt| i64::from(dt.days_in_month()));
-int_getter!(get_days_in_year, |dt| i64::from(dt.days_in_year()));
-int_getter!(get_months_in_year, |dt| i64::from(dt.months_in_year()));
-
-fn get_month_code(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let code = read_datetime(vm, this)?.month_code();
-    Ok(text_value(vm, code.as_str()))
-}
-
-fn get_week_of_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.week_of_year() {
-        Some(value) => Value::from_i32(i32::from(value)),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_year_of_week(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.year_of_week() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_in_leap_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(bool_value(read_datetime(vm, this)?.in_leap_year()))
-}
-
-fn get_era(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.era() {
-        Some(value) => text_value(vm, value.as_str()),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_era_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_datetime(vm, this)?.era_year() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_calendar_id(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let dt = read_datetime(vm, this)?;
-    Ok(text_value(vm, dt.calendar().identifier()))
-}
-
 fn datetime_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -409,19 +326,6 @@ fn datetime_to_string(
     Ok(text_value(vm, &string))
 }
 
-fn datetime_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let dt = read_datetime(vm, this)?;
-    let string = dt
-        .to_ixdtf_string(Default::default(), DisplayCalendar::Auto)
-        .map_err(temporal_error)?;
-    Ok(text_value(vm, &string))
-}
-
 fn datetime_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -435,6 +339,7 @@ fn datetime_to_json(
     Ok(text_value(vm, &string))
 }
 
+#[inline(never)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -456,34 +361,11 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toPlainTime", datetime_to_plain_time, 0),
             ("toZonedDateTime", datetime_to_zoned_date_time, 1),
             ("toString", datetime_to_string, 0),
-            ("toLocaleString", datetime_to_locale_string, 0),
+            ("toLocaleString", datetime_to_json, 0),
             ("toJSON", datetime_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("calendarId", get_calendar_id),
-            ("era", get_era),
-            ("eraYear", get_era_year),
-            ("year", get_year),
-            ("month", get_month),
-            ("monthCode", get_month_code),
-            ("day", get_day),
-            ("dayOfWeek", get_day_of_week),
-            ("dayOfYear", get_day_of_year),
-            ("weekOfYear", get_week_of_year),
-            ("yearOfWeek", get_year_of_week),
-            ("daysInWeek", get_days_in_week),
-            ("daysInMonth", get_days_in_month),
-            ("daysInYear", get_days_in_year),
-            ("monthsInYear", get_months_in_year),
-            ("inLeapYear", get_in_leap_year),
-            ("hour", get_hour),
-            ("minute", get_minute),
-            ("second", get_second),
-            ("millisecond", get_millisecond),
-            ("microsecond", get_microsecond),
-            ("nanosecond", get_nanosecond),
-        ],
+        super::dispatch::DATETIME_GETTERS,
     );
     vm.exit_roots(base);
 }

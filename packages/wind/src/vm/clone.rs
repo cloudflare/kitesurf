@@ -7,9 +7,15 @@
 use super::Vm;
 
 impl Clone for Vm {
+    #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn clone(&self) -> Self {
+        assert!(self.frames.is_empty(), "cannot clone Vm with active frames");
+        assert!(
+            self.parked_gen.is_none(),
+            "cannot clone Vm with a parked generator"
+        );
         Self {
             call_cache: self.call_cache.clone(),
             heap: self.heap.clone(),
@@ -24,9 +30,9 @@ impl Clone for Vm {
             lazy_compiled: self.lazy_compiled,
             lazy_compiled_bytes: self.lazy_compiled_bytes,
             bigint_scratch: self.bigint_scratch.clone(),
+            scratch: super::ScratchPool::default(),
             active_sort: None,
             active_replace: None,
-            active_revive: None,
             active_joins: smallvec::SmallVec::new(),
             intrinsics: self.intrinsics,
             atom_prototype: self.atom_prototype,
@@ -36,9 +42,9 @@ impl Clone for Vm {
             array_iteration: self.array_iteration,
             regs: self.regs.clone(),
             regs_limit: self.regs_limit,
-            parked_gen: self.parked_gen,
-            frames: self.frames.clone(),
-            cold_frames: self.cold_frames.clone(),
+            parked_gen: super::iter::ParkedSlot::empty(),
+            frames: Vec::new(),
+            cold_frames: Vec::new(),
             handle_stack: self.handle_stack.clone(),
             kept_targets: self.kept_targets.clone(),
             job_epoch: self.job_epoch,
@@ -62,6 +68,7 @@ impl Clone for Vm {
             microtasks: self.microtasks.clone(),
             host_microtasks: self.host_microtasks.clone(),
             active_job: self.active_job,
+            skip_host_microtask: false,
             await_suspend: 0,
             pending_error: self.pending_error.clone(),
             pending_throw: self.pending_throw,
@@ -76,7 +83,6 @@ impl Clone for Vm {
             stack_base: self.stack_base,
             stack_weight: self.stack_weight,
             tier_up_yields: self.tier_up_yields,
-            iterators: self.iterators.clone(),
             proto_cache: self.proto_cache.clone(),
             name_lists: self.name_lists.clone(),
             constructor_shapes: self.constructor_shapes.clone(),

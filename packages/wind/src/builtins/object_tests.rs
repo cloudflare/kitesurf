@@ -1010,3 +1010,33 @@ fn object_tags_follow_the_value_and_its_prototype() {
         "[object Boolean],[object Number],[object String],[object Object],[object Function]"
     );
 }
+
+#[test]
+fn huge_rope_string_key_lists_fail_with_range_error() {
+    let make = "const s = 'a'.repeat(600000) + 'b'.repeat(500000); ";
+    for body in [
+        "Object.keys(s)",
+        "Object.getOwnPropertyNames(s)",
+        "(() => { for (const k in s) return k; })()",
+    ] {
+        let source = format!("(() => {{ {make} return {body}; }})()");
+        let error = crate::eval_fresh(&source).expect_err(&source);
+        assert_eq!(error.kind, crate::error::ErrorKind::RangeError, "{source}");
+        assert_eq!(error.message, "Invalid array length", "{source}");
+    }
+    assert_eq!(
+        crate::eval_fresh("Object.keys('ab').join()").expect("small keys"),
+        "0,1"
+    );
+    assert_eq!(
+        crate::eval_fresh("Object.getOwnPropertyNames('ab').join()").expect("small names"),
+        "0,1,length"
+    );
+    assert_eq!(
+        crate::eval_fresh(
+            "(() => { let out = ''; for (const k in 'ab') out += k; return out; })()"
+        )
+        .expect("small for-in"),
+        "01"
+    );
+}

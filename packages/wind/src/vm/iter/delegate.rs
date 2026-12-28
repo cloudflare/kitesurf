@@ -247,10 +247,6 @@ fn process_result(
     step_result(vm, host, result, true)
 }
 
-fn internal_error(message: &str) -> JsError {
-    JsError::new(ErrorKind::InternalError, message)
-}
-
 fn fail_generator(vm: &mut Vm, payload: u32, message: &str) -> JsError {
     complete_generator(vm, payload);
     internal_error(message)

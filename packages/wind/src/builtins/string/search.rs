@@ -74,37 +74,17 @@ fn pick_rare_offsets(pat: &[u8]) -> (usize, usize) {
     (best, second)
 }
 
+/// The first occurrence of `pat`, from the same rare-byte scan that collects every start.
 pub(crate) fn find_bytes_rare(hay: &[u8], pat: &[u8]) -> Option<usize> {
-    let m = pat.len();
-    if m == 0 {
+    if pat.is_empty() {
         return Some(0);
     }
-    if m > hay.len() {
-        return None;
-    }
-    if m == 1 {
+    if pat.len() == 1 {
         return find_byte(hay, pat[0]);
     }
-    let (r1, r2) = pick_rare_offsets(pat);
-    let (b1, b2) = (pat[r1], pat[r2]);
-    let max_start = hay.len() - m;
-    let (mut pos, mut hops, mut false_verifies) = (0usize, 0u32, 0u32);
-    while pos <= max_start {
-        let rel = find_byte(&hay[pos + r1..=max_start + r1], b1)?;
-        let start = pos + rel;
-        if hay[start + r2] == b2 {
-            if &hay[start..start + m] == pat {
-                return Some(start);
-            }
-            false_verifies += 1;
-        }
-        hops += 1;
-        if hops >= MAX_HOPS || false_verifies >= MAX_FALSE_VERIFIES {
-            return memmem::find(&hay[start + 1..], pat).map(|r| start + 1 + r);
-        }
-        pos = start + 1;
-    }
-    None
+    find_bytes_rare_starts(hay, pat, 1)
+        .first()
+        .map(|&i| i as usize)
 }
 
 pub(crate) fn find_bytes_rare_starts(hay: &[u8], pat: &[u8], limit: usize) -> Starts {

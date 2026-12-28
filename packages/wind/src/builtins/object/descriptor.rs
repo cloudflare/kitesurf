@@ -41,7 +41,96 @@ pub(super) const FIELDS: [Atom; 6] = [
     Atom::SET,
 ];
 
-#[optimize(size)]
+pub(super) struct ScannedDesc {
+    pub(super) value: Value,
+    pub(super) get: Value,
+    pub(super) set: Value,
+    pub(super) flags: PropertyFlags,
+    pub(super) has_data: bool,
+    pub(super) has_accessor: bool,
+}
+
+#[inline(always)]
+pub(super) fn scan_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<ScannedDesc> {
+    if vm.global_object == Some(desc_id) {
+        return None;
+    }
+    let desc_hdr = vm.heap.header(desc_id);
+    if desc_hdr.kind != ObjectKind::Ordinary
+        || desc_hdr.elements.is_some()
+        || matches!(desc_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
+        || !has_no_desc_fields(vm, desc_hdr.proto, &FIELDS)
+    {
+        return None;
+    }
+    let mut out = ScannedDesc {
+        value: Value::UNDEFINED,
+        get: Value::UNDEFINED,
+        set: Value::UNDEFINED,
+        flags: PropertyFlags::NONE,
+        has_data: false,
+        has_accessor: false,
+    };
+    let mut cursor = desc_hdr.shape;
+    while cursor.is_dynamic() {
+        let shape = vm.heap.shapes.shape(cursor)?;
+        let atom = shape.last_atom();
+        if matches!(
+            atom,
+            Atom::VALUE
+                | Atom::WRITABLE
+                | Atom::ENUMERABLE
+                | Atom::CONFIGURABLE
+                | Atom::GET
+                | Atom::SET
+        ) {
+            let slot = shape.last_slot();
+            if slot.flags.is_accessor() {
+                return None;
+            }
+            let found = read_own_slot(vm, desc_id, desc_hdr, slot.offset);
+            if found.is_empty() {
+                return None;
+            }
+            match atom {
+                Atom::VALUE => {
+                    out.value = found;
+                    out.has_data = true;
+                }
+                Atom::WRITABLE => {
+                    out.has_data = true;
+                    if to_bool(vm, found) {
+                        out.flags = out.flags.union(PropertyFlags::WRITABLE);
+                    }
+                }
+                Atom::ENUMERABLE => {
+                    if to_bool(vm, found) {
+                        out.flags = out.flags.union(PropertyFlags::ENUMERABLE);
+                    }
+                }
+                Atom::CONFIGURABLE => {
+                    if to_bool(vm, found) {
+                        out.flags = out.flags.union(PropertyFlags::CONFIGURABLE);
+                    }
+                }
+                Atom::GET => {
+                    out.get = found;
+                    out.has_accessor = true;
+                }
+                _ => {
+                    out.set = found;
+                    out.has_accessor = true;
+                }
+            }
+        }
+        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    if out.has_data && out.has_accessor {
+        return None;
+    }
+    Some(out)
+}
+
 fn descriptor_from_object(
     vm: &mut Vm,
     host: Host<'_>,
@@ -110,7 +199,6 @@ fn descriptor_from_object(
     Ok(desc)
 }
 
-#[optimize(size)]
 fn read_plain_desc(vm: &mut Vm, id: ObjectId, detailed: bool) -> Option<R<Desc>> {
     if vm.global_object == Some(id) {
         return None;
@@ -138,7 +226,6 @@ fn read_plain_desc(vm: &mut Vm, id: ObjectId, detailed: bool) -> Option<R<Desc>>
     Some(validate_desc(vm, id, desc, detailed))
 }
 
-#[optimize(size)]
 fn apply_plain_field(
     vm: &Vm,
     id: ObjectId,
@@ -176,7 +263,6 @@ fn apply_plain_field(
     true
 }
 
-#[optimize(size)]
 fn validate_desc(vm: &Vm, id: ObjectId, desc: Desc, detailed: bool) -> R<Desc> {
     for (value, label) in [(desc.get, "Getter"), (desc.set, "Setter")] {
         let Some(found) = value else {
@@ -215,7 +301,6 @@ fn validate_desc(vm: &Vm, id: ObjectId, desc: Desc, detailed: bool) -> R<Desc> {
 
 /// Defines a new non-index property directly in a plain ordinary object's shape.
 /// Everything else falls back to `define_own` so exotic and existing properties stay exact.
-#[optimize(size)]
 pub(super) fn define_fast(
     vm: &mut Vm,
     host: Host<'_>,
@@ -229,7 +314,6 @@ pub(super) fn define_fast(
     define_own(vm, host, id, key, desc)
 }
 
-#[optimize(size)]
 fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Option<R<bool>> {
     let KeyKind::Atom(atom) = key else {
         return None;
@@ -265,6 +349,9 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
         flags = flags.union(PropertyFlags::WRITABLE);
     }
     let value = desc.value.unwrap_or(Value::UNDEFINED);
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
+    }
     let next = vm.heap.shapes.transition_bounded(header.shape, atom, flags);
     if next == ShapeId::DICT {
         return None;
@@ -289,7 +376,6 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
 
 /// Stores or updates an accessor in a shape slot on an ordinary object or materialized closure.
 /// Shapes that cannot describe the result return false for the caller to use a dictionary.
-#[optimize(size)]
 pub(crate) fn store_accessor_in_shape(
     vm: &mut Vm,
     id: ObjectId,
@@ -328,6 +414,9 @@ pub(crate) fn store_accessor_in_shape(
     } else {
         flags.union(PropertyFlags::ACCESSOR_PAIR)
     };
+    if vm.heap.shapes.at_capacity_for_room() {
+        vm.heap.ensure_shapes_room();
+    }
     let next = vm
         .heap
         .shapes
@@ -372,7 +461,6 @@ pub(crate) fn store_accessor_in_shape(
 
 /// Updates an existing accessor or data slot in place, upgrading it to a pair when needed.
 /// Keeping the slot avoids a dictionary conversion when a getter and setter are defined apart.
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn update_existing_accessor_in_shape(
     vm: &mut Vm,
@@ -567,7 +655,6 @@ pub(crate) fn to_property_descriptor(vm: &mut Vm, host: Host<'_>, value: Value) 
     descriptor_from_object(vm, host, value, false)
 }
 
-#[optimize(size)]
 fn read_field(vm: &mut Vm, host: Host<'_>, id: ObjectId, field: Atom) -> R<Option<Value>> {
     if let Some(found) = plain_object::read(vm, id, field) {
         return Ok(found);
@@ -597,7 +684,6 @@ fn entry_to_prop(entry: OwnEntry) -> PropDesc {
         PropDesc::data(entry.value, flags.is_writable(), enumerable, configurable)
     }
 }
-#[optimize(size)]
 pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
     let mut flags = PropertyFlags::NONE;
     if desc.enumerable == Some(true) {
@@ -622,7 +708,6 @@ pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
         setter: Value::UNDEFINED,
     }
 }
-#[optimize(size)]
 pub(crate) fn merge_desc(vm: &Vm, cur: OwnEntry, desc: &Desc) -> Option<OwnEntry> {
     let current = entry_to_prop(cur);
     let incoming = PropDesc::from(desc);
@@ -638,7 +723,6 @@ pub(super) fn fresh_entry(desc: &Desc) -> OwnEntry {
 }
 /// Creates the object that describes `entry`. It defines its properties instead of assigning
 /// them, so a setter that a page adds to `Object.prototype` does not see them.
-#[optimize(size)]
 pub(super) fn entry_object(vm: &mut Vm, entry: OwnEntry) -> Value {
     let flag = |bit| {
         if entry.flags.contains(bit) {
@@ -747,7 +831,7 @@ mod tests {
         if !cfg!(feature = "gc_zeal") {
             let mut engine = crate::Engine::new().expect("engine");
             engine
-                .eval_script("var dpSym = Symbol('s');")
+                .eval_script("var dpSym = Symbol.toStringTag;")
                 .expect("init symbol");
             let before = crate::counters::total(crate::counters::Event::BuiltinCall);
             let sum = engine

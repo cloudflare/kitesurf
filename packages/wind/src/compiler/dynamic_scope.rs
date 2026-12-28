@@ -284,7 +284,8 @@ impl<'a> Compiler<'a> {
         dst: u8,
     ) -> Result<(), JsError> {
         if matches!(self.resolve_static(atom)?, Resolved::Global) {
-            let atom_idx = self.chunk_atom_idx(atom)?;
+            let target = self.global_atom(atom);
+            let atom_idx = self.chunk_atom_idx(target)?;
             self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
             return Ok(());
         }
@@ -347,7 +348,8 @@ impl<'a> Compiler<'a> {
             self.emit_bool(false, dst, span);
             return Ok(());
         }
-        let idx = self.chunk_atom_idx(atom)?;
+        let target = self.global_atom(atom);
+        let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::GlobalDelete, dst as u16, u32::from(idx), span);
         Ok(())
     }
@@ -612,7 +614,8 @@ impl<'a> Compiler<'a> {
                 self.emit_abx(Opcode::SetUpval, value_reg, index, span);
             }
             Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
+                let target = self.global_atom(atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_ext(ExtOp::SetGlobalIc, value_reg as u16, u32::from(idx), span);
             }
             Resolved::Dynamic { .. } => return Err(dynamic_error()),

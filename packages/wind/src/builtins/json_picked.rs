@@ -2,15 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! Direct serializer for a `JSON.stringify` replacer array (the property list).
+
 use smallvec::SmallVec;
 
 use super::buf::JsonBuf;
-use super::members::read_plain_property_fast;
+use super::members::{push_key_latin1, read_plain_property_fast};
 use super::stringify::{
-    DirectResult, FastError, Mode, Serializer, has_own, is_exotic, is_latin1_key, write_json_key,
-    write_string,
+    DirectResult, FastError, Indent, Serializer, has_own, is_latin1_key, write_json_key,
 };
-use super::{Ctx, is_callable};
+use super::{Ctx, JsonWork, is_callable};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
@@ -26,27 +27,22 @@ pub(super) struct PickedKey {
 }
 
 pub(super) struct PickedList {
-    pub(super) keys: SmallVec<[PickedKey; 8]>,
-    pub(super) bytes: SmallVec<[u8; 64]>,
+    pub(super) keys: Vec<PickedKey>,
+    pub(super) bytes: Vec<u8>,
 }
 
+/// Per-shape slot cache for the property list. `last_shape` is `ShapeId::DICT`
+/// when the cache is cold, so a taken `last_slots` never looks fresh.
 pub(super) struct PickedState<'a> {
-    pub(super) object_proto: Option<ObjectId>,
-    pub(super) array_proto: Option<ObjectId>,
-    pub(super) date_proto: Option<ObjectId>,
-    pub(super) object_proto_plain: bool,
-    pub(super) array_proto_plain: bool,
-    pub(super) date_proto_plain: bool,
     pub(super) picked: &'a PickedList,
     pub(super) last_shape: ShapeId,
-    pub(super) last_slots: SmallVec<[u16; 8]>,
-    pub(super) other_plain_protos: SmallVec<[ObjectId; 8]>,
+    pub(super) last_slots: SmallVec<[u16; 32]>,
 }
 
 fn empty_picked() -> PickedList {
     PickedList {
-        keys: SmallVec::new(),
-        bytes: SmallVec::new(),
+        keys: Vec::new(),
+        bytes: Vec::new(),
     }
 }
 
@@ -85,45 +81,6 @@ fn intern_picked_item(vm: &mut Vm, item: Value) -> Option<Option<Atom>> {
     Some(None)
 }
 
-fn push_picked_key_byte(bytes: &mut SmallVec<[u8; 64]>, byte: u8) {
-    match byte {
-        b'"' => bytes.extend_from_slice(b"\\\""),
-        b'\\' => bytes.extend_from_slice(b"\\\\"),
-        0..=0x1F => {
-            let (escape, len) = super::stringify::control_escape(byte);
-            bytes.extend_from_slice(&escape[..len]);
-        }
-        _ => bytes.push(byte),
-    }
-}
-
-fn push_picked_key_latin1(bytes: &mut SmallVec<[u8; 64]>, key: &str) {
-    bytes.push(b',');
-    bytes.push(b'"');
-    if key.is_ascii() {
-        let mut index = 0;
-        let raw = key.as_bytes();
-        while index < raw.len() {
-            let run = super::scan_ascii_stop::<false>(&raw[index..]);
-            if run > 0 {
-                bytes.extend_from_slice(&raw[index..index + run]);
-                index += run;
-            }
-            if index >= raw.len() {
-                break;
-            }
-            push_picked_key_byte(bytes, raw[index]);
-            index += 1;
-        }
-    } else {
-        for character in key.chars() {
-            push_picked_key_byte(bytes, character as u8);
-        }
-    }
-    bytes.push(b'"');
-    bytes.push(b':');
-}
-
 fn push_picked_key(
     vm: &mut Vm,
     object_proto: Option<ObjectId>,
@@ -140,7 +97,7 @@ fn push_picked_key(
     let (start, end, ascii) = match vm.atoms.resolve(atom) {
         Some(key) if is_latin1_key(key) => {
             let start = list.bytes.len() as u32;
-            push_picked_key_latin1(&mut list.bytes, key);
+            push_key_latin1(&mut list.bytes, key);
             let end = list.bytes.len() as u32;
             (start, end, key.is_ascii())
         }
@@ -213,67 +170,113 @@ pub(crate) fn json_stringify_picked_direct(
     } else {
         (true, true, true)
     };
-    let mut picked_state = PickedState {
+    let work = JsonWork::from_vm(vm);
+    let (heap, atoms, _layouts, scratch) = vm.json_stringify_parts();
+    let mut serializer = Serializer {
+        out: JsonBuf::from_scratch(scratch),
+        indent: Indent::new(gap),
+        stack: SmallVec::new(),
         object_proto,
         array_proto,
         date_proto,
         object_proto_plain,
         array_proto_plain,
         date_proto_plain,
-        picked: &picked,
-        last_shape: ShapeId::DICT,
-        last_slots: SmallVec::new(),
         other_plain_protos: SmallVec::new(),
-    };
-    let (heap, atoms, _layouts, scratch) = vm.json_stringify_parts();
-    let mut serializer = Serializer {
-        out: JsonBuf::from_scratch(scratch),
-        gap,
-        indent: None,
-        stack: SmallVec::new(),
-        mode: Mode::Picked(&mut picked_state),
+        picked: Some(PickedState {
+            picked: &picked,
+            last_shape: ShapeId::DICT,
+            last_slots: SmallVec::new(),
+        }),
     };
     let result = {
         let ctx = Ctx {
             heap: &*heap,
             atoms: &*atoms,
+            work: Some(&work),
         };
         serializer.write_value(value, &ctx, 0, None)
     };
     let out = serializer.out;
-    match result {
-        Ok(true) => {
-            let (id, scratch) = out.finish(&mut heap.strings);
-            vm.return_json_buf(scratch);
-            Ok(DirectResult::Value(id))
-        }
-        Ok(false) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Ok(DirectResult::Omitted)
-        }
-        Err(FastError::Fallback) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Ok(DirectResult::Fallback)
-        }
-        Err(FastError::Error(error)) => {
-            if let Some(buf) = out.into_reusable_buf() {
-                vm.return_json_buf(buf);
-            }
-            Err(error)
-        }
-    }
+    let outcome = out.finish_direct(vm, result);
+    work.restore(vm);
+    outcome
 }
 
 impl Serializer<'_> {
+    /// Entry for every object seen while a property list is active: the list
+    /// applies at all depths, so the plain and array fast paths are bypassed.
+    pub(super) fn write_picked_entry(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+        depth: usize,
+    ) -> Result<bool, FastError> {
+        if header.kind == ObjectKind::Date
+            && header.shape == ShapeId::EMPTY
+            && header.proto == self.date_proto
+            && self.date_proto_plain
+        {
+            self.write_date_iso(f64::from_bits(header.payload));
+            return Ok(true);
+        }
+        if header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && header.proto == self.array_proto
+            && self.array_proto_plain
+        {
+            self.push_stack(id)?;
+            let result = self.write_array(header, ctx, depth, None);
+            self.pop_stack();
+            return result.map(|()| true);
+        }
+        let plain = header.kind == ObjectKind::Ordinary
+            && header.aux_u32 == 0
+            && (header.flags & FLAG_CALLABLE) == 0
+            && header.shape != ShapeId::DICT
+            && header.elements.is_none()
+            && header.proto == self.object_proto
+            && self.object_proto_plain;
+        if !plain {
+            return Err(FastError::Fallback);
+        }
+        self.resolve_picked_slots(header, ctx)?;
+        let (picked, slots) = match self.picked.as_mut() {
+            Some(state) => {
+                state.last_shape = ShapeId::DICT;
+                (state.picked, core::mem::take(&mut state.last_slots))
+            }
+            None => return Err(FastError::Fallback),
+        };
+        self.out.push_ascii_byte(b'{');
+        let mut first = true;
+        let mut stacked = false;
+        let result = self.write_picked_members(
+            id,
+            header,
+            ctx,
+            depth,
+            picked,
+            &slots,
+            &mut first,
+            &mut stacked,
+        );
+        if stacked {
+            self.pop_stack();
+        }
+        result?;
+        if !first && !self.indent.is_empty() {
+            self.indent.newline(&mut self.out, depth);
+        }
+        self.out.push_ascii_byte(b'}');
+        Ok(true)
+    }
+
     fn resolve_picked_slots(&mut self, header: &ObjHeader, ctx: &Ctx<'_>) -> Result<(), FastError> {
-        let Mode::Picked(state) = &mut self.mode else {
+        let Some(state) = self.picked.as_mut() else {
             return Err(FastError::Fallback);
         };
-        let state = &mut **state;
         if state.last_shape == header.shape {
             return Ok(());
         }
@@ -304,7 +307,7 @@ impl Serializer<'_> {
         depth: usize,
         ctx: &Ctx<'_>,
     ) {
-        if self.gap.is_empty() && key.end > 0 {
+        if self.indent.is_empty() && key.end > 0 {
             let start = key.start as usize + usize::from(first);
             let raw = &picked.bytes[start..key.end as usize];
             if key.ascii {
@@ -337,30 +340,15 @@ impl Serializer<'_> {
         depth: usize,
         stacked: &mut bool,
     ) -> Result<(), FastError> {
-        if let Some(obj_id) = val.as_object() {
-            if !*stacked {
-                self.push_stack(id)?;
-                *stacked = true;
-            }
-            let obj_header = ctx.heap.header(obj_id);
-            self.write_object_with_header(obj_id, &obj_header, ctx, depth + 1, None)?;
-            return Ok(());
+        let Some(obj_id) = val.as_object() else {
+            return self.write_scalar_fast(val, ctx, depth);
+        };
+        if !*stacked {
+            self.push_stack(id)?;
+            *stacked = true;
         }
-        if val.is_i32() {
-            self.push_i32(val.as_i32_unchecked());
-        } else if let Some(text) = val.as_string() {
-            write_string(&mut self.out, text, ctx.heap);
-        } else if val.is_f64() {
-            self.push_f64(val.as_f64_unchecked());
-        } else if let Some(flag) = val.as_bool() {
-            self.out.push_ascii(if flag { b"true" } else { b"false" });
-        } else if val.is_null() {
-            self.out.push_ascii(b"null");
-        } else if val.is_bigint() {
-            self.bigint_error::<()>()?;
-        } else {
-            self.write_value(val, ctx, depth + 1, None)?;
-        }
+        let obj_header = ctx.heap.header(obj_id);
+        self.write_object_with_header(obj_id, &obj_header, ctx, depth + 1, None)?;
         Ok(())
     }
 
@@ -388,14 +376,8 @@ impl Serializer<'_> {
             if let Some(obj_id) = val.as_object() {
                 let obj_header = ctx.heap.header(obj_id);
                 if is_callable(&obj_header) {
-                    if self.mode.is_direct()
-                        && (is_exotic(&obj_header)
-                            || has_own(ctx.heap, &obj_header, Atom::TO_JSON)
-                            || !self.is_plain_proto(ctx.heap, obj_header.proto))
-                    {
-                        return Err(FastError::Fallback);
-                    }
-                    continue;
+                    // A callable may carry toJSON or a non-plain prototype.
+                    return Err(FastError::Fallback);
                 }
             }
             self.emit_picked_key(picked, key, *first, depth, ctx);
@@ -403,70 +385,5 @@ impl Serializer<'_> {
             self.write_picked_value(val, id, ctx, depth, stacked)?;
         }
         Ok(())
-    }
-
-    pub(super) fn write_picked_object_entry(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-    ) -> Result<bool, FastError> {
-        let (object_proto, array_proto, object_proto_plain, array_proto_plain) = match &self.mode {
-            Mode::Picked(state) => (
-                state.object_proto,
-                state.array_proto,
-                state.object_proto_plain,
-                state.array_proto_plain,
-            ),
-            _ => return Err(FastError::Fallback),
-        };
-        if header.kind == ObjectKind::Array
-            && header.shape == ShapeId::DENSE_ARRAY
-            && header.proto == array_proto
-            && array_proto_plain
-        {
-            self.push_stack(id)?;
-            let result = self.write_array(header, ctx, depth, None);
-            self.pop_stack();
-            return result.map(|()| true);
-        }
-        let plain = header.kind == ObjectKind::Ordinary
-            && header.aux_u32 == 0
-            && (header.flags & FLAG_CALLABLE) == 0
-            && header.shape != ShapeId::DICT
-            && header.elements.is_none()
-            && header.proto == object_proto
-            && object_proto_plain;
-        if !plain {
-            return Err(FastError::Fallback);
-        }
-        self.resolve_picked_slots(header, ctx)?;
-        let (picked, slots) = match &self.mode {
-            Mode::Picked(state) => (state.picked, state.last_slots.clone()),
-            _ => return Err(FastError::Fallback),
-        };
-        self.out.push_ascii_byte(b'{');
-        let mut first = true;
-        let mut stacked = false;
-        let result = self.write_picked_members(
-            id,
-            header,
-            ctx,
-            depth,
-            picked,
-            &slots,
-            &mut first,
-            &mut stacked,
-        );
-        if stacked {
-            self.pop_stack();
-        }
-        result?;
-        if !first && !self.gap.is_empty() {
-            self.newline_indent(depth);
-        }
-        self.out.push_ascii_byte(b'}');
-        Ok(true)
     }
 }

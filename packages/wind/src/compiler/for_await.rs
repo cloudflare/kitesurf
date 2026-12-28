@@ -18,7 +18,7 @@ use crate::parser::ast::{
 use crate::value::Value;
 
 use super::stmt_using::collect_using_range_entries;
-use super::{BlockExit, Ctx, R, STATE_NORMAL, STATE_THROW, lexical_binding_kind, lexical_for_head};
+use super::{BlockExit, Ctx, R, STATE_THROW, lexical_binding_kind, lexical_for_head};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IterKind {
@@ -196,13 +196,8 @@ impl<'a> Compiler<'a> {
         let state_reg = self.alloc_hidden_local(span)?;
         let value_reg = self.alloc_hidden_local(span)?;
         let throw_reg = self.alloc_hidden_local(span)?;
-        self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
-        let try_start = self.new_label();
-        let try_end = self.new_label();
-        let trap_label = self.new_label();
-        let finally_label = self.new_label();
-        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
-        self.push_handler(try_start, try_end, trap_label, throw_reg);
+        let (try_start, try_end, trap_label, finally_label) =
+            self.open_finalizer_trap(ctx, state_reg, value_reg, throw_reg, span)?;
 
         let pair_target = (kind == IterKind::Sync)
             .then(|| self.simple_pair_target(left))

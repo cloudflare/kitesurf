@@ -7,7 +7,7 @@ use crate::builtins::regexp;
 use crate::builtins::{date_math, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
-use crate::string::{BUFFER_PARENT, JsStringData};
+use crate::string::{BUFFER_PARENT, JsStringData, SHORT_ASCII};
 use crate::value::{ObjectId, StringId, Value};
 use crate::vm::exception;
 use crate::vm::packed::Packed;
@@ -66,11 +66,22 @@ pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
     if (m0 | m1) == 0 {
         return this;
     }
-    let out = vm
-        .heap
-        .strings
-        .alloc_short_words(w0 ^ (m0 >> 2), w1 ^ (m1 >> 2), len);
+    let bytes = short_ascii_words(w0 ^ (m0 >> 2), w1 ^ (m1 >> 2), len);
+    let out = vm.heap.strings.alloc_short_ascii(bytes, len);
     Value::from_string(out)
+}
+
+#[inline(never)]
+fn short_ascii_words(w0: u64, w1: u64, len: u8) -> [u8; SHORT_ASCII] {
+    let mut bytes = [0u8; SHORT_ASCII];
+    let r0 = w0.to_le_bytes();
+    let r1 = w1.to_le_bytes();
+    let words = [
+        r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
+    ];
+    let n = usize::from(len).min(SHORT_ASCII);
+    bytes[..n].copy_from_slice(&words[..n]);
+    bytes
 }
 /// Flat text is read in place. Everything else, such as a rope that has to be joined first,
 /// takes the way that knows all kinds of strings.
@@ -221,28 +232,6 @@ pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
         return Value::EMPTY;
     };
     Value::from_string(vm.heap.strings.intern_ascii(text))
-}
-
-#[inline(always)]
-pub(super) fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Value) -> Value {
-    let Some(input) = this.as_string() else {
-        return Value::EMPTY;
-    };
-    let Some(sep) = first.as_string() else {
-        return Value::EMPTY;
-    };
-    let lim = if second.is_undefined() {
-        u32::MAX
-    } else {
-        let Some(int) = second.as_i32() else {
-            return Value::EMPTY;
-        };
-        int as u32
-    };
-    if lim == 0 {
-        return Value::EMPTY;
-    }
-    crate::builtins::string::extra::split_shortcut_fast(vm, input, sep, lim)
 }
 
 #[inline(always)]
@@ -473,16 +462,6 @@ pub(super) fn extended_shortcut(
     first: Value,
     second: Value,
 ) -> u64 {
-    if shortcut.0 >= Shortcut::PROMISE_THEN.0 && shortcut.0 <= Shortcut::PROMISE_RESOLVE.0 {
-        return crate::builtins::promise::call_shortcut(
-            vm,
-            host,
-            shortcut.0 - Shortcut::PROMISE_THEN.0,
-            this,
-            first,
-            second,
-        );
-    }
     if shortcut == Shortcut::PROMISE_RESOLVING_RESOLVE
         || shortcut == Shortcut::PROMISE_RESOLVING_REJECT
     {
@@ -494,27 +473,14 @@ pub(super) fn extended_shortcut(
             shortcut == Shortcut::PROMISE_RESOLVING_REJECT,
         );
     }
-    if shortcut.0 >= Shortcut::JSON_PARSE.0 && shortcut.0 <= Shortcut::JSON_STRINGIFY.0 {
-        return crate::builtins::json::json_shortcut(
-            vm,
-            shortcut == Shortcut::JSON_PARSE,
-            argc,
-            first,
-            second,
-        );
+    if shortcut == Shortcut::JSON_STRINGIFY {
+        return crate::builtins::json::json_stringify_shortcut(vm, argc, first, second);
     }
     if shortcut == Shortcut::BIND {
         return crate::builtins::function::bind_plain_closure(
             vm, window, argc, this, first, second,
         )
         .to_bits();
-    }
-    if shortcut == Shortcut::OBJECT_ENTRIES {
-        return first
-            .as_object()
-            .and_then(|id| crate::builtins::object::copy::entries_fast(vm, id))
-            .unwrap_or(Value::EMPTY)
-            .to_bits();
     }
     if shortcut == Shortcut::OBJECT_DEFINE_PROPERTY {
         if argc >= 3
@@ -572,25 +538,26 @@ pub(crate) fn raise_regexp_error(vm: &mut Vm, pcs: u64, error: crate::error::JsE
     Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
 }
 
+/// The magic of a stateless native getter that reads only its receiver's header or payload.
 #[inline]
-pub(crate) fn fast_getter_kind(vm: &Vm, callee: ObjectId) -> u8 {
+pub(crate) fn native_getter_magic(vm: &Vm, callee: ObjectId) -> Option<u16> {
     match Native::find(vm, callee).map(|native| native.shortcut) {
-        Some(Shortcut::DV_BYTE_LENGTH) => 2,
-        Some(Shortcut::AB_BYTE_LENGTH | Shortcut::MAP_SIZE | Shortcut::SET_SIZE) => 1,
-        _ => 0,
+        Some(Shortcut::DV_BYTE_LENGTH) => Some(crate::vm::ic::NATIVE_DV_BYTE_LENGTH),
+        Some(Shortcut::AB_BYTE_LENGTH) => Some(crate::vm::ic::NATIVE_AB_BYTE_LENGTH),
+        Some(Shortcut::MAP_SIZE) => Some(crate::vm::ic::NATIVE_MAP_SIZE),
+        Some(Shortcut::SET_SIZE) => Some(crate::vm::ic::NATIVE_SET_SIZE),
+        _ => None,
     }
 }
 
+/// Runs a cached stateless native getter by the magic recorded with it.
 #[inline(never)]
-pub(crate) fn run_fast_getter(vm: &Vm, callee: ObjectId, id: ObjectId) -> Value {
-    let Some(native) = Native::find(vm, callee) else {
-        return Value::EMPTY;
-    };
-    match native.shortcut {
-        Shortcut::DV_BYTE_LENGTH => super::data_view::dv_byte_length_id(vm, id),
-        Shortcut::AB_BYTE_LENGTH => super::data_view::ab_byte_length_id(vm, id),
-        Shortcut::MAP_SIZE => map_size_id(vm, id),
-        Shortcut::SET_SIZE => set_size_id(vm, id),
+pub(crate) fn run_fast_getter(vm: &Vm, magic: u16, id: ObjectId) -> Value {
+    match magic {
+        crate::vm::ic::NATIVE_DV_BYTE_LENGTH => super::data_view::dv_byte_length_id(vm, id),
+        crate::vm::ic::NATIVE_AB_BYTE_LENGTH => super::data_view::ab_byte_length_id(vm, id),
+        crate::vm::ic::NATIVE_MAP_SIZE => map_size_id(vm, id),
+        crate::vm::ic::NATIVE_SET_SIZE => set_size_id(vm, id),
         _ => Value::EMPTY,
     }
 }

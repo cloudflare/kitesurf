@@ -13,14 +13,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::branchless::branchless_lower_bound;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::bytecode::entry;
-use crate::compiler::scope::analysis::Facts;
+use crate::compiler::analyze::walk::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
+use crate::small_map::SmallMap;
 
 pub use crate::compiler::verify::verify_chunk;
 use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
@@ -30,6 +32,26 @@ mod scope_ops;
 mod shared;
 mod tables;
 pub(crate) use tables::{CompilerScratch, FuncStack, ScratchSlot};
+
+/// Returns the constant value in `regs` for register `reg`.
+pub(crate) fn const_reg(regs: &[(u8, Value)], reg: u8) -> Option<Value> {
+    let index = branchless_lower_bound(regs, reg, |&(r, _)| r);
+    match regs.get(index) {
+        Some(&(r, value)) if r == reg => Some(value),
+        _ => None,
+    }
+}
+
+/// Stores `value` as the constant in `regs` for register `reg`, keeping `regs` sorted.
+pub(crate) fn set_const_reg(regs: &mut Vec<(u8, Value)>, reg: u8, value: Value) {
+    let index = branchless_lower_bound(regs, reg, |&(r, _)| r);
+    let present = matches!(regs.get(index), Some(&(r, _)) if r == reg);
+    if present {
+        regs[index].1 = value;
+    } else {
+        regs.insert(index, (reg, value));
+    }
+}
 
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
@@ -111,7 +133,7 @@ pub(crate) struct FuncCtx {
     pub has_shared_scopes: bool,
     pub upvalues: Vec<UpvalueDesc>,
     pub upvalue_cache: UpvalueCache,
-    pub dynamic_scopes: SmallVec<[crate::compiler::dynamic_scope::DynamicScope; 1]>,
+    pub dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub handlers_pending: Vec<PendingHandler>,
     pub(super) yield_cleanups: Vec<super::stmt::YieldCleanup>,
     pub child_chunks: Vec<ChunkId>,
@@ -125,9 +147,9 @@ pub(crate) struct FuncCtx {
     pub wide_locals_next: u16,
     pub temp_live: u16,
     pub max_regs: u16,
-    pub scopes: SmallVec<[ScopeFrame; 1]>,
+    pub scopes: Vec<ScopeFrame>,
     pub func_scope: usize,
-    pub locals: crate::compiler::local_facts::LocalFacts,
+    pub locals: crate::compiler::analyze::value_facts::LocalFacts,
     pub name: Atom,
     pub flags: u16,
     pub scan_bits: u8,
@@ -149,11 +171,11 @@ pub(crate) struct FuncCtx {
     /// `(label atom, break label, continue label)` for enclosing breakable statements.
     pub break_stack: SmallVec<[(Option<Atom>, usize, usize); 4]>,
     /// `scopes.len()` at each entry of `break_stack`.
-    pub break_depths: SmallVec<[usize; 4]>,
+    pub break_depths: SmallVec<[usize; 8]>,
     /// Incremented each time a binding of this function is captured by a child chunk.
     pub capture_events: u32,
     /// Leading immutable primitive constants keyed by local register.
-    pub const_regs: FxHashMap<u8, Value>,
+    pub const_regs: Vec<(u8, Value)>,
     pub const_scan_done: bool,
     /// Compiles a class field initializer or static block, or an arrow inside one.
     pub class_init: bool,
@@ -200,7 +222,7 @@ impl FuncCtx {
             has_shared_scopes: false,
             upvalues: Vec::new(),
             upvalue_cache: UpvalueCache::default(),
-            dynamic_scopes: SmallVec::new(),
+            dynamic_scopes: Vec::new(),
             handlers_pending: Vec::new(),
             yield_cleanups: Vec::new(),
             child_chunks: Vec::new(),
@@ -214,7 +236,7 @@ impl FuncCtx {
             wide_locals_next: WIDE_SLOT_BASE,
             temp_live: 0,
             max_regs: 1,
-            scopes: SmallVec::new(),
+            scopes: Vec::new(),
             func_scope: 0,
             locals: Default::default(),
             name,
@@ -233,7 +255,7 @@ impl FuncCtx {
             break_stack: SmallVec::new(),
             break_depths: SmallVec::new(),
             capture_events: 0,
-            const_regs: FxHashMap::default(),
+            const_regs: Vec::new(),
             const_scan_done: false,
             class_init: false,
             super_call: false,
@@ -299,6 +321,13 @@ pub(crate) struct FuncSnapshotCache {
     pub(crate) restored_origin: Option<i64>,
 }
 
+/// Module link facts the compiler needs to emit live bindings and `import.meta` directly.
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleEmit<'a> {
+    pub(crate) rename: &'a FxHashMap<Atom, Atom>,
+    pub(crate) meta: Atom,
+}
+
 /// Whole-program compiler state shared across nested function chunks.
 pub(crate) struct Compiler<'a> {
     pub arena: &'a AstArena,
@@ -333,7 +362,9 @@ pub(crate) struct Compiler<'a> {
     pub(crate) private_epoch: u32,
     pub(crate) snapshot_cache: Vec<FuncSnapshotCache>,
     /// Facts about each function, computed at most once per source.
-    pub(crate) facts: FxHashMap<FnId, Rc<Facts>>,
+    pub(crate) facts: SmallMap<FnId, Rc<Facts>>,
+    /// Link-time rename and `import.meta` atoms when compiling an ES module.
+    pub(crate) module: Option<ModuleEmit<'a>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -383,8 +414,17 @@ impl<'a> Compiler<'a> {
             pending_lazy_plan: None,
             private_epoch: 0,
             snapshot_cache: Vec::new(),
-            facts: FxHashMap::default(),
+            facts: SmallMap::default(),
+            module: None,
         }
+    }
+
+    /// Maps a module root binding to its mangled global name; other atoms pass through.
+    #[inline]
+    pub(crate) fn global_atom(&self, atom: Atom) -> Atom {
+        self.module
+            .and_then(|module| module.rename.get(&atom).copied())
+            .unwrap_or(atom)
     }
 
     #[inline]

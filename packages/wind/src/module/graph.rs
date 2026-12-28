@@ -7,7 +7,6 @@
 //! behind [`ModuleHost`], so the graph never depends on the VM.
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError};
-use crate::module::tla::contains_module_top_level_await;
 use crate::parser::ast::{
     AstArena, ExportDecl as Ed, ImportDecl, ImportSpecifier, ModuleExportName as Men,
     ModuleItem as Mi, PatId, PatKind as Pk, PatProp, Program, Range, StmtId, StmtKind as Sk, StrId,
@@ -671,8 +670,22 @@ impl ModuleGraph {
         self.mark_evaluated(m, None);
         let mut ready = Vec::new();
         self.gather_available_ancestors(m, &mut ready);
-        ready.sort_by_key(|id| self.record(*id).async_eval_order.unwrap_or(u32::MAX));
-        for next in ready {
+        let mut keyed: Vec<(u32, u32)> = ready
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    self.record(*id).async_eval_order.unwrap_or(u32::MAX),
+                    index as u32,
+                )
+            })
+            .collect();
+        crate::cold_sort::cold_sort_u32_pairs(&mut keyed);
+        let mut ordered = Vec::with_capacity(ready.len());
+        for &(_, index) in &keyed {
+            ordered.push(ready[index as usize]);
+        }
+        for next in ordered {
             self.run_available_ancestor(next, host);
         }
     }
@@ -743,7 +756,7 @@ impl CyclicModuleRecord {
 
 pub fn extract_module_info(program: &Program, atoms: &mut AtomTable) -> Res<ModuleStaticInfo> {
     let info = ModuleStaticInfo {
-        has_tla: contains_module_top_level_await(program)?,
+        has_tla: program.has_top_level_await,
         ..ModuleStaticInfo::default()
     };
     let mut ex = Extractor(&program.arena, atoms, info);

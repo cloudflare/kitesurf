@@ -8,7 +8,7 @@ use crate::builtins::number_ops::to_int32;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::typed_array_ops::{TypedArrayKind as Kind, number_bits, write_le};
 use crate::builtins::{R, arg, with_roots};
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::{DenseView, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, Value};
 use crate::vm::property::current_array_length;
@@ -25,7 +25,7 @@ use super::view::{
     buffer_ref, buffer_state, ctor_proto, re, resolve_ta, sync_external_buffer, sync_view_buffer,
     te, to_index, to_typed_array_length,
 };
-use super::{DETACHED, kind_name};
+use super::DETACHED;
 
 #[derive(Clone, Copy)]
 enum ProtoSource {
@@ -34,20 +34,24 @@ enum ProtoSource {
 }
 
 impl ProtoSource {
+    /// Resolves and roots the prototype for `kind`.
     #[optimize(size)]
     fn resolve(self, vm: &mut Vm, host: HostRef<'_>, kind: Kind) -> R<ObjectId> {
-        match self {
+        let proto = match self {
             Self::Ctor(ctor) => {
                 let i = usize::from(kind.code());
                 if vm.intrinsics.typed_array_ctors[i] == Some(ctor)
                     && let Some(proto) = vm.intrinsics.typed_array_protos[i]
                 {
-                    return Ok(proto);
+                    proto
+                } else {
+                    ctor_proto(vm, host, ctor)?
                 }
-                ctor_proto(vm, host, ctor)
             }
-            Self::Proto(proto) => Ok(proto),
-        }
+            Self::Proto(proto) => proto,
+        };
+        vm.root_temp(Value::from_object(proto));
+        Ok(proto)
     }
 }
 
@@ -83,97 +87,28 @@ fn f64_le_bytes(value: f64) -> [u8; 8] {
     bits.to_le_bytes()
 }
 
-fn encode_f64_into(kind: Kind, items: &[f64], bytes: &mut [u8]) {
+#[optimize(size)]
+fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl Fn(T) -> f64) {
     match kind {
         Kind::Float32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                chunk.copy_from_slice(&(value as f32).to_bits().to_le_bytes());
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&(to_f64(item) as f32).to_bits().to_le_bytes());
             }
         }
         Kind::Float64 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
-                chunk.copy_from_slice(&f64_le_bytes(value));
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
+                chunk.copy_from_slice(&f64_le_bytes(to_f64(item)));
             }
         }
         Kind::Uint16 | Kind::Int16 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
-                chunk.copy_from_slice(&(to_int32(value) as u16).to_le_bytes());
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
+                chunk.copy_from_slice(&(to_int32(to_f64(item)) as u16).to_le_bytes());
             }
         }
         _ => {
             let size = kind.elem_size() as usize;
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
-                write_le(chunk, number_bits(kind, value).unwrap_or(0));
-            }
-        }
-    }
-}
-
-fn encode_i32_into(kind: Kind, items: &[i32], bytes: &mut [u8]) {
-    match kind {
-        Kind::Float32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                chunk.copy_from_slice(&(f64::from(value) as f32).to_bits().to_le_bytes());
-            }
-        }
-        Kind::Uint16 | Kind::Int16 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
-                chunk.copy_from_slice(&(value as u16).to_le_bytes());
-            }
-        }
-        Kind::Int32 | Kind::Uint32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                chunk.copy_from_slice(&(value as u32).to_le_bytes());
-            }
-        }
-        Kind::Int8 | Kind::Uint8 => {
-            for (&value, slot) in items.iter().zip(bytes.iter_mut()) {
-                *slot = value as u8;
-            }
-        }
-        Kind::Uint8Clamped => {
-            for (&value, slot) in items.iter().zip(bytes.iter_mut()) {
-                *slot = value.clamp(0, 255) as u8;
-            }
-        }
-        Kind::Float64 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
-                chunk.copy_from_slice(&f64::from(value).to_bits().to_le_bytes());
-            }
-        }
-        _ => {
-            let size = kind.elem_size() as usize;
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
-                write_le(chunk, number_bits(kind, f64::from(value)).unwrap_or(0));
-            }
-        }
-    }
-}
-
-fn encode_values_into(kind: Kind, items: &[Value], bytes: &mut [u8]) {
-    match kind {
-        Kind::Float32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                let raw = (value.as_number_unchecked() as f32).to_bits();
-                chunk.copy_from_slice(&raw.to_le_bytes());
-            }
-        }
-        Kind::Float64 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
-                chunk.copy_from_slice(&f64_le_bytes(value.as_number_unchecked()));
-            }
-        }
-        Kind::Uint16 | Kind::Int16 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
-                let raw = to_int32(value.as_number_unchecked()) as u16;
-                chunk.copy_from_slice(&raw.to_le_bytes());
-            }
-        }
-        _ => {
-            let size = kind.elem_size() as usize;
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
-                let raw = number_bits(kind, value.as_number_unchecked()).unwrap_or(0);
-                write_le(chunk, raw);
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
+                write_le(chunk, number_bits(kind, to_f64(item)).unwrap_or(0));
             }
         }
     }
@@ -188,16 +123,13 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
     let Some(elem_id) = vm.heap.elements_of(id) else {
         return (length.as_f64() == Some(0.0)).then_some(Ok(Vec::new()));
     };
-    let elems = vm.heap.elements.get(elem_id)?;
-    let len = match elems {
-        ElementsKind::Empty => 0,
-        ElementsKind::PackedI32(items) => items.len(),
-        ElementsKind::PackedF64(items) => items.len(),
-        ElementsKind::InlineI32 { len, .. } => usize::from(*len),
-        ElementsKind::InlineValue(value) if value.is_number() => 1,
-        ElementsKind::PackedValues(items) if items.iter().all(|v| v.is_number()) => items.len(),
-        _ => return None,
-    };
+    let dense = vm.heap.elements.get(elem_id)?.as_dense()?;
+    if let DenseView::Values(items) = dense
+        && !items.iter().all(|v| v.is_number())
+    {
+        return None;
+    }
+    let len = dense.len();
     if length.as_f64() != Some(len as f64) {
         return None;
     }
@@ -207,22 +139,18 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
         return Some(Err(re("ArrayBuffer allocation failed")));
     }
     bytes.resize(byte_len, 0);
-    match elems {
-        ElementsKind::Empty => {}
-        ElementsKind::PackedI32(items) => encode_i32_into(kind, items, &mut bytes),
-        ElementsKind::PackedF64(items) => encode_f64_into(kind, items, &mut bytes),
-        ElementsKind::InlineI32 { len, data } => {
-            encode_i32_into(kind, ElementsKind::inline_i32_slice(*len, data), &mut bytes);
+    match dense {
+        DenseView::Empty => {}
+        DenseView::I32(items) => encode_into(kind, items, &mut bytes, f64::from),
+        DenseView::F64(items) => encode_into(kind, items, &mut bytes, |value| value),
+        DenseView::Values(items) => {
+            encode_into(kind, items, &mut bytes, |value| value.as_number_unchecked());
         }
-        ElementsKind::InlineValue(value) => {
-            encode_f64_into(kind, &[value.as_number_unchecked()], &mut bytes);
-        }
-        ElementsKind::PackedValues(items) => encode_values_into(kind, items, &mut bytes),
-        ElementsKind::Sparse(_) => unreachable!(),
     }
     Some(Ok(bytes))
 }
 
+#[inline(never)]
 fn make_from_iterable(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -238,7 +166,6 @@ fn make_from_iterable(
     if let Some(bytes) = plain_numeric_array_bytes(vm, id, kind) {
         let bytes = bytes?;
         let proto = proto_source.resolve(vm, host, kind)?;
-        vm.root_temp(Value::from_object(proto));
         return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
     }
     let values = match plain_array_values(vm, source) {
@@ -251,9 +178,101 @@ fn make_from_iterable(
         vm.root_temp(value);
     }
     let proto = proto_source.resolve(vm, host, kind)?;
-    vm.root_temp(Value::from_object(proto));
     let elems = convert_values(vm, host, kind, &values)?;
     alloc_ta_filled(vm, kind, Some(proto), &elems)
+}
+
+/// Builds a view over an ArrayBuffer source, resolving the prototype first.
+#[optimize(size)]
+fn view_from_buffer(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    args: &[Value],
+    id: ObjectId,
+    kind: Kind,
+    proto_source: ProtoSource,
+) -> R<Value> {
+    let proto = proto_source.resolve(vm, host, kind)?;
+    let offset = if arg(args, 1).is_undefined() {
+        0
+    } else {
+        to_index(vm, host, arg(args, 1))?
+    };
+    let size = kind.elem_size();
+    if offset % size != 0 {
+        return Err(re(&format!(
+            "start offset of {} should be a multiple of {}",
+            kind.name(),
+            size
+        )));
+    }
+    let explicit_length = if arg(args, 2).is_undefined() {
+        None
+    } else {
+        Some(to_typed_array_length(vm, host, arg(args, 2))?)
+    };
+    sync_external_buffer(vm, host, id);
+    let (total, detached) = buffer_state(vm, id)?;
+    if detached {
+        return Err(te(DETACHED));
+    }
+    let (resizable, _, growable, _) = buffer_meta(vm, id);
+    let tracking = explicit_length.is_none() && (resizable || growable);
+    let total = total as u32;
+    let length = match explicit_length {
+        Some(length) => {
+            let span = length
+                .checked_mul(size)
+                .and_then(|span| offset.checked_add(span))
+                .ok_or_else(|| re("byte length is out of bounds"))?;
+            if span > total {
+                return Err(re("byte length is out of bounds"));
+            }
+            length
+        }
+        None => {
+            if !tracking && !total.is_multiple_of(size) {
+                return Err(re(&format!(
+                    "byte length of {} should be a multiple of {}",
+                    kind.name(),
+                    size
+                )));
+            }
+            if offset > total {
+                return Err(re("byte offset is out of bounds"));
+            }
+            (total - offset) / size
+        }
+    };
+    with_roots(vm, |vm| {
+        vm.root_temp(Value::from_object(id));
+        let flags = if tracking { VIEW_TRACKING } else { 0 };
+        let view = alloc_view_flags(vm, id, offset, length, kind.code(), Some(proto), flags);
+        Ok(Value::from_object(view))
+    })
+}
+
+/// Copies a TypedArray source, converting between BigInt and Number kinds only if equal.
+#[optimize(size)]
+fn copy_typed_source(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    source: Value,
+    id: ObjectId,
+    kind: Kind,
+    proto_source: ProtoSource,
+) -> R<Value> {
+    let proto = proto_source.resolve(vm, host, kind)?;
+    sync_view_buffer(vm, host, id);
+    let parts = resolve_ta(vm, source)?;
+    if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
+        return Err(te(DETACHED));
+    }
+    if parts.kind.is_bigint() != kind.is_bigint() {
+        return Err(te("cannot convert between BigInt and Number TypedArrays"));
+    }
+    let bytes = copy_view_as(vm, host, &parts, kind)?;
+    alloc_ta_from_bytes(vm, kind, Some(proto), bytes)
 }
 
 #[optimize(size)]
@@ -274,80 +293,10 @@ fn make_typed_array_with(
         if let Some(id) = source.as_object() {
             let source_kind = vm.heap.kind_of(id);
             if source_kind == ObjectKind::ArrayBuffer {
-                let proto = proto_source.resolve(vm, host, kind)?;
-                vm.root_temp(Value::from_object(proto));
-                let offset = if arg(args, 1).is_undefined() {
-                    0
-                } else {
-                    to_index(vm, host, arg(args, 1))?
-                };
-                let size = kind.elem_size();
-                if offset % size != 0 {
-                    return Err(re(&format!(
-                        "start offset of {} should be a multiple of {}",
-                        kind_name(kind),
-                        size
-                    )));
-                }
-                let explicit_length = if arg(args, 2).is_undefined() {
-                    None
-                } else {
-                    Some(to_typed_array_length(vm, host, arg(args, 2))?)
-                };
-                sync_external_buffer(vm, host, id);
-                let (total, detached) = buffer_state(vm, id)?;
-                if detached {
-                    return Err(te(DETACHED));
-                }
-                let (resizable, _, growable, _) = buffer_meta(vm, id);
-                let tracking = explicit_length.is_none() && (resizable || growable);
-                let total = total as u32;
-                let length = match explicit_length {
-                    Some(length) => {
-                        let span = length
-                            .checked_mul(size)
-                            .and_then(|span| offset.checked_add(span))
-                            .ok_or_else(|| re("byte length is out of bounds"))?;
-                        if span > total {
-                            return Err(re("byte length is out of bounds"));
-                        }
-                        length
-                    }
-                    None => {
-                        if !tracking && !total.is_multiple_of(size) {
-                            return Err(re(&format!(
-                                "byte length of {} should be a multiple of {}",
-                                kind_name(kind),
-                                size
-                            )));
-                        }
-                        if offset > total {
-                            return Err(re("byte offset is out of bounds"));
-                        }
-                        (total - offset) / size
-                    }
-                };
-                return with_roots(vm, |vm| {
-                    vm.root_temp(Value::from_object(id));
-                    let flags = if tracking { VIEW_TRACKING } else { 0 };
-                    let view =
-                        alloc_view_flags(vm, id, offset, length, kind.code(), Some(proto), flags);
-                    Ok(Value::from_object(view))
-                });
+                return view_from_buffer(vm, host, args, id, kind, proto_source);
             }
             if source_kind == ObjectKind::TypedArray && resolve_ta(vm, source).is_ok() {
-                let proto = proto_source.resolve(vm, host, kind)?;
-                vm.root_temp(Value::from_object(proto));
-                sync_view_buffer(vm, host, id);
-                let parts = resolve_ta(vm, source)?;
-                if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
-                    return Err(te(DETACHED));
-                }
-                if parts.kind.is_bigint() != kind.is_bigint() {
-                    return Err(te("cannot convert between BigInt and Number TypedArrays"));
-                }
-                let bytes = copy_view_as(vm, host, &parts, kind)?;
-                return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
+                return copy_typed_source(vm, host, source, id, kind, proto_source);
             }
             let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
             let method = get_property(vm, host, source, iter_atom)?;
@@ -358,7 +307,6 @@ fn make_typed_array_with(
             len.checked_mul(kind.elem_size())
                 .ok_or_else(|| re("byte length is out of bounds"))?;
             let proto = proto_source.resolve(vm, host, kind)?;
-            vm.root_temp(Value::from_object(proto));
             let elems = collect_source(vm, host, source, kind, len)?;
             return alloc_ta_filled(vm, kind, Some(proto), &elems);
         }
@@ -371,7 +319,6 @@ fn make_typed_array_with(
             .checked_mul(kind.elem_size())
             .ok_or_else(|| re("byte length is out of bounds"))?;
         let proto = proto_source.resolve(vm, host, kind)?;
-        vm.root_temp(Value::from_object(proto));
         with_roots(vm, |vm| {
             let ab_proto = vm.intrinsics.array_buffer_proto;
             let buf = alloc_buffer(vm, byte_len, byte_len, false, false, false, ab_proto)?;

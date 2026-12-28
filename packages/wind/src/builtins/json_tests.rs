@@ -615,3 +615,55 @@ fn bench_double_parse_json() {
         nested.len()
     );
 }
+#[test]
+fn stringify_large_sparse_and_dag_use_fuel() {
+    for source in [
+        "JSON.stringify(new Array(4294967295))",
+        "let a=[]; for(let i=0;i<30;i++) a=[a,a]; JSON.stringify(a)",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine.eval_script(source).expect_err(source);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{source}");
+    }
+}
+#[test]
+fn reviver_respects_property_attribute_changes() {
+    let helper = "function d(o,k){var x=Object.getOwnPropertyDescriptor(o,k);return x?[x.value,x.writable,x.enumerable,x.configurable]:'none';}";
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{configurable:false}}); if(k==='b') return 22; return v; }}); JSON.stringify([o.a, d(o,'b')])"
+        )),
+        "[1,[2,true,true,false]]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{enumerable:false}}); if(k==='b') return 22; return v; }}); JSON.stringify(d(o,'b'))"
+        )),
+        "[22,true,true,true]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{writable:false}}); if(k==='b') return 22; return v; }}); JSON.stringify(d(o,'b'))"
+        )),
+        "[22,true,true,true]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.seal(this); return typeof v==='number'?v+10:v; }}); JSON.stringify([d(o,'a'), d(o,'b')])"
+        )),
+        "[[1,true,true,false],[2,true,true,false]]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var a = JSON.parse('[1,2,3,4,5,6]', function(k,v){{ if(k==='0') Object.seal(this); return typeof v==='number'?v+10:v; }}); var b = JSON.parse('[1,2,3,4,5,6]', function(k,v){{ if(k==='0') Object.freeze(this); return typeof v==='number'?v+10:v; }}); JSON.stringify([a, d(a,'1'), b, d(b,'1')])"
+        )),
+        "[[1,2,3,4,5,6],[2,true,true,false],[1,2,3,4,5,6],[2,false,true,false]]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{configurable:false}}); if(k==='b') return; return v; }}); var a = JSON.parse('[1,2,3,4,5,6]', function(k,v){{ if(k==='0') Object.seal(this); if(k==='1') return; return v; }}); JSON.stringify([d(o,'b'), a])"
+        )),
+        "[[2,true,true,false],[1,2,3,4,5,6]]"
+    );
+}

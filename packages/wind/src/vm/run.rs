@@ -10,7 +10,7 @@ use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, Value};
 
-use super::{RunStep, Vm, call, cold_ops, exception};
+use super::{RunStep, Vm, call, exception, ext};
 
 /// Prepared classic script before execution: either evaluated as a data script or compiled
 /// into a chunk so callers owning the input text can drop it before running the chunk.
@@ -48,7 +48,7 @@ impl Vm {
         url: Option<&str>,
     ) -> Result<PreparedScript, JsError> {
         self.collect_if_due(host, source.len());
-        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+        if let Some(result) = ext::data_script::try_eval_data_script(self, host, source) {
             return result.map(PreparedScript::Value);
         }
         let first = self.chunks.mark();
@@ -68,7 +68,7 @@ impl Vm {
         url: Option<&str>,
     ) -> Result<PreparedScript, JsError> {
         self.collect_if_due(host, source.len());
-        if let Some(result) = cold_ops::data_script::try_eval_data_script(self, host, source) {
+        if let Some(result) = ext::data_script::try_eval_data_script(self, host, source) {
             return result.map(PreparedScript::Value);
         }
         let first = self.chunks.mark();

@@ -2,8 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use smallvec::SmallVec;
-
 use super::{Find, MatchStarts, SIMD_THRESHOLD, Starts, find_byte, find_bytes, find_units};
 use crate::heap::Heap;
 use crate::string::{SHORT_ASCII, Text};
@@ -78,6 +76,8 @@ pub fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: us
     parts
 }
 
+const SHORT_CACHE_MAX: u8 = 7;
+
 enum SplitPiece {
     Static(StringId),
     Short([u8; SHORT_ASCII], u8),
@@ -86,7 +86,7 @@ enum SplitPiece {
 
 #[inline(always)]
 fn stage_flat_piece(
-    staged: &mut SmallVec<[SplitPiece; 8]>,
+    staged: &mut Vec<SplitPiece>,
     hay: &[u8],
     ascii: bool,
     start: usize,
@@ -114,7 +114,7 @@ fn scan_flat_byte(
     ascii: bool,
     needle: u8,
     limit: usize,
-    staged: &mut SmallVec<[SplitPiece; 8]>,
+    staged: &mut Vec<SplitPiece>,
 ) -> bool {
     let mut start = 0usize;
     if hay.len() >= SIMD_THRESHOLD {
@@ -155,7 +155,7 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
     if limit == 0 {
         return Vec::new();
     }
-    let mut staged: SmallVec<[SplitPiece; 8]> = SmallVec::new();
+    let mut staged: Vec<SplitPiece> = Vec::new();
     let single = {
         let Some(Text::Latin1(hay)) = heap.strings.text(id) else {
             return Vec::new();
@@ -169,7 +169,16 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
     for piece in staged {
         let part = match piece {
             SplitPiece::Static(static_id) => static_id,
-            SplitPiece::Short(buf, len) => heap.strings.alloc_short_ascii(buf, len),
+            SplitPiece::Short(buf, len) => {
+                if len <= SHORT_CACHE_MAX {
+                    let key = u64::from_le_bytes([
+                        len, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6],
+                    ]);
+                    heap.strings.intern_short_key(key)
+                } else {
+                    heap.strings.alloc_short_ascii(buf, len)
+                }
+            }
             SplitPiece::Slice(start, len) => heap.strings.slice(id, start, len),
         };
         parts.push(Value::from_string(part));

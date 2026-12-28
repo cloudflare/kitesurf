@@ -28,7 +28,7 @@ pub(super) fn global_eval(
     let Some(string) = value.as_string() else {
         return Ok(value);
     };
-    crate::vm::cold_ops::indirect_eval(vm, host, string)
+    crate::vm::ext::indirect_eval(vm, host, string)
 }
 
 #[optimize(size)]
@@ -42,6 +42,7 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
     let chunk = if lazy {
         crate::compiler::lazy_store::compile_script_source(vm, source)?
     } else {
+        vm.heap.ensure_parse_room(source.len());
         let (arena, mut lazy_refs) = (vm.chunks.take_ast_arena(source.len()), None);
         let rules = crate::parser::EvalRules {
             proposals: vm.proposals,
@@ -59,14 +60,15 @@ fn evaluate(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str, is_late: bo
         );
         vm.chunks.return_lazy_refs(lazy_refs);
         let program = parsed?;
-        let chunk = crate::compiler::compile_script(
+        let compiled = crate::compiler::compile_script(
             &program,
             &mut vm.heap,
             &mut vm.atoms,
             &mut vm.chunks,
             false,
-        )?;
+        );
         vm.chunks.return_ast_arena(program.arena);
+        let chunk = compiled?;
         vm.attach_source(first, source);
         chunk
     };

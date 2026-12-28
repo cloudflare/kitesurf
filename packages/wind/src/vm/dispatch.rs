@@ -13,23 +13,21 @@ use crate::compiler::case_table::case_hash;
 use crate::host::HostHooks;
 use crate::value::Value;
 use super::dispatch_cold::{
-    BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast,
-    ext_ordered_opcode, ext_strict_not_eq, fast_add, fast_add_imm, fast_binary_const, fast_bit_imm,
-    fast_bit_op, fast_div, fast_get_elem, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem,
-    fast_sub, fast_write_upval, mod_numbers, strict_eq_fast,
+    BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast, fast_add,
+    fast_add_imm, fast_binary_const, fast_bit_imm, fast_bit_op, fast_div, fast_get_elem,
+    fast_mod_value, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub,
+    fast_write_upval, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::{
     FastCall, FastReturn, call_known_hint, call_leaf_hint, call_map_hint, fast_return,
     pack_call_one,
 };
-use super::cold_ops;
 use super::frame::METHOD_GET_DST;
 use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
 };
-use super::fast_ops::loose_eq_fast;
 use super::ic::{MethodHit, fast_get_other, fast_method_get, fast_set_prop, is_own, view_own};
 use super::indexed_ops::{
     Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,
@@ -204,7 +202,7 @@ impl Vm {
                 }
                 number::LoadConst => {
                     let a = decode_a(word);
-                    let value = pin.const_at(usize::from(decode_bx(word)));
+                    let value = pin.const_at(self, usize::from(decode_bx(word)));
                     pin.set_reg(usize::from(a), value);
                 }
                 number::LoadSmi => {
@@ -294,16 +292,15 @@ impl Vm {
                     let a = decode_a(word);
                     let left = pin.reg(usize::from(decode_b(word)));
                     let right = pin.reg(usize::from(decode_c(word)));
-                    let value = mod_numbers(left, right);
-                    if value.is_empty() {
+                    if let Some(value) = fast_mod_value(left, right) {
+                        pin.set_reg(usize::from(a), value);
+                    } else {
                         apply_op_result!(
                             self,
                             pin,
                             packed::mod_slow(self, host, left, right, pin.index(ipc)),
                             a
                         );
-                    } else {
-                        pin.set_reg(usize::from(a), value);
                     }
                 }
                 number::AddIntImm | number::UpdateNumeric => {
@@ -410,11 +407,11 @@ impl Vm {
                     let a = decode_a(word);
                     let c = decode_c(word);
                     let obj = pin.reg(usize::from(decode_b(word)));
-                    let cache = pin.ic_at(c);
-                    let slot_aux = cache.slot_aux;
+                    let slot_aux = pin.ic_at(self, c).slot_aux;
                     if is_own(slot_aux as u32) {
+                        let shape = pin.ic_at(self, c).shape;
                         let view = pin.raw(self);
-                        let value = view_own(self, view.cells, cache.shape, slot_aux, obj);
+                        let value = view_own(self, view.cells, shape, slot_aux, obj);
                         if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             pc = follow_get_prop(self, pin, view, pc);
@@ -422,7 +419,7 @@ impl Vm {
                         }
                     } else {
                         let view = pin.raw(self);
-                        let value = fast_get_other(self, view, cache, slot_aux, obj);
+                        let value = fast_get_other(self, view, c, slot_aux, obj);
                         if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             continue;
@@ -435,7 +432,8 @@ impl Vm {
                         super::call::enter_prop_get_fast(
                             self,
                             host,
-                            cache,
+                            c,
+                            slot_aux,
                             obj,
                             u16::from(a),
                             pin.index(pc),
@@ -454,10 +452,10 @@ impl Vm {
                     let c = decode_c(word);
                     let target = pin.reg(usize::from(a));
                     let value = pin.reg(usize::from(decode_b(word)));
-                    let cache = pin.ic_at(c);
+                    let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
                     let defines = word as u8 == number::DefinePropIc;
-                    if fast_set_prop(self, view, cache, target, value, defines) {
+                    if fast_set_prop(self, view, c, slot_aux, target, value, defines) {
                         continue;
                     }
                     if !defines {
@@ -468,7 +466,8 @@ impl Vm {
                             super::call::enter_prop_set_fast(
                                 self,
                                 host,
-                                cache,
+                                c,
+                                slot_aux,
                                 target,
                                 value,
                                 pin.index(pc),
@@ -511,7 +510,7 @@ impl Vm {
                     let target = pin.reg(usize::from(a));
                     let key = pin.reg(usize::from(decode_b(word)));
                     let value = pin.reg(usize::from(decode_c(word)));
-                    let stored = fast_set_elem(self, target, key, value) == Some(true)
+                    let stored = fast_set_elem(self, target, key, value)
                         || super::ic::set_elem_by_name(self, target, key, value);
                     if !stored {
                         apply_void_result!(
@@ -654,11 +653,11 @@ impl Vm {
                     let argc = decode_b(word);
                     let c = decode_c(word);
                     let receiver = pin.reg(usize::from(a) + 1);
-                    let cache = pin.ic_at(c);
+                    let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
                     let next = pin.index(pc);
                     let (callee, shortcut) =
-                        match fast_method_get(self, view, cache, cache.slot_aux, receiver) {
+                        match fast_method_get(self, view, c, slot_aux, receiver) {
                             MethodHit::Direct(callee, shortcut) => {
                                 if let Some(value) = leaf_direct(self, &pin, a, argc, shortcut) {
                                     pin.set_reg(usize::from(a), value);
@@ -688,7 +687,8 @@ impl Vm {
                                     super::call::enter_prop_get_fast(
                                         self,
                                         host,
-                                        cache,
+                                        c,
+                                        slot_aux,
                                         receiver,
                                         METHOD_GET_DST | u16::from(a),
                                         next,
@@ -813,12 +813,7 @@ impl Vm {
                 number::NewObject => {
                     // An allocation can collect garbage, but only calls make room for registers. So
                     // these are still where they were, and there is no need to look.
-                    let bx = decode_bx(word);
-                    let object = if bx & crate::heap::NEW_OBJECT_LEARN == 0 {
-                        super::new_object(self, bx)
-                    } else {
-                        super::call::instance::new_object_learn(self, word, pin.index(ipc))
-                    };
+                    let object = super::new_object(self, decode_bx(word));
                     pin.set_reg(usize::from(decode_a(word)), object);
                 }
                 number::BitAndImm => bit_imm!(BitAnd, self, host, pin, word, ipc, pc),
@@ -853,7 +848,7 @@ impl Vm {
                     let b = decode_b(word);
                     let sub = decode_c(word);
                     let payload = second_word(ipc);
-                    let constant = pin.const_at(payload as usize);
+                    let constant = pin.const_at(self, payload as usize);
                     let operand = pin.reg(usize::from(b));
                     let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
                         (constant, operand)
@@ -984,7 +979,7 @@ impl Vm {
                 }
                 number::CmpConstJmp => {
                     let left = pin.reg(usize::from(decode_a(word)));
-                    let right = pin.const_at(usize::from(decode_bx(word)));
+                    let right = pin.const_at(self, usize::from(decode_bx(word)));
                     let payload = second_word(ipc);
                     pc = ipc.wrapping_add(2);
                     let equal = left.to_bits() == right.to_bits()
@@ -1008,7 +1003,7 @@ impl Vm {
                         case_hash(&self.heap.strings, value) & mask
                     };
                     if first != TYPEOF_SWITCH_TABLE
-                        && pin.const_at((first + slot) as usize).to_bits() != value.to_bits()
+                        && pin.const_at(self, (first + slot) as usize).to_bits() != value.to_bits()
                     {
                         slot = find_clause(self, first, mask, value);
                         if slot == u32::MAX {

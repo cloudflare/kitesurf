@@ -6,7 +6,7 @@
 //! the property protocol or temporary heap strings.
 
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
-use crate::heap::{ElementsKind, Heap, ObjectKind, SparseElements};
+use crate::heap::{DenseView, ElementsKind, Heap, ObjectKind, SparseElements};
 use crate::string::{StringArena, Text, TextBuilder};
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::{ELEMENT_ACCESS_WORK, Vm};
@@ -209,22 +209,17 @@ pub(super) fn push_dense_run(
         return (start, 0);
     }
     let sep = Separator::new(sep);
-    match kind {
-        ElementsKind::PackedValues(items) => {
-            push_values_run(&heap.strings, items, start, end, sep, out)
-        }
-        ElementsKind::PackedI32(items) => push_i32_run(items, start, end, sep, out),
-        ElementsKind::PackedF64(items) => push_f64_run(&heap.strings, items, start, end, sep, out),
-        ElementsKind::InlineI32 { len: count, data } => {
-            let items = ElementsKind::inline_i32_slice(*count, data);
-            push_i32_run(items, start, end, sep, out)
-        }
-        ElementsKind::InlineValue(value) => {
-            let items = core::slice::from_ref(value);
-            push_values_run(&heap.strings, items, start, end, sep, out)
-        }
-        ElementsKind::Sparse(map) => push_sparse_run(&heap.strings, map, start, end, sep, out),
-        ElementsKind::Empty => (start, 0),
+    let Some(dense) = kind.as_dense() else {
+        let ElementsKind::Sparse(map) = kind else {
+            return (start, 0);
+        };
+        return push_sparse_run(&heap.strings, map, start, end, sep, out);
+    };
+    match dense {
+        DenseView::I32(items) => push_i32_run(items, start, end, sep, out),
+        DenseView::F64(items) => push_f64_run(&heap.strings, items, start, end, sep, out),
+        DenseView::Values(items) => push_values_run(&heap.strings, items, start, end, sep, out),
+        DenseView::Empty => (start, 0),
     }
 }
 
@@ -283,7 +278,7 @@ fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> 
         text
     };
     let len = u64::from(len);
-    let mut out = TextBuilder::default();
+    let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
     let (end, work) = push_dense_run(&vm.heap, id, 0, len, separator, &mut out);
     if end != len {
         return Value::EMPTY;
@@ -291,7 +286,9 @@ fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> 
     if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
         return Value::EMPTY;
     }
-    Value::from_string(out.finish(&mut vm.heap.strings))
+    let (id, buf) = out.finish_pooled(&mut vm.heap.strings);
+    vm.scratch.put_bytes(buf);
+    Value::from_string(id)
 }
 
 #[cfg(test)]
@@ -410,6 +407,44 @@ mod tests {
         assert_eq!(eval(fallback), "9");
         let locale = "[1,,'a',{toLocaleString:function(){return 'L'}}].toLocaleString()";
         assert_eq!(eval(locale), "1,,a,L");
+    }
+
+    #[test]
+    fn reentrant_join_and_json_reuse_scratch_safely() {
+        let source = r#"(function(){
+            const inner = ['x'.repeat(70), 'y'.repeat(70)].join('-');
+            const outer = [
+                'L'.repeat(80),
+                { toString: function(){ return ['m'.repeat(70), 'n'.repeat(70)].join(':'); } },
+                'R'.repeat(80)
+            ].join('|');
+            const jinner = JSON.stringify({ pad: 'p'.repeat(120), list: [1,2,3] });
+            const jouter = JSON.stringify({
+                head: 'h'.repeat(90),
+                mid: { toJSON: function(){
+                    return JSON.parse(JSON.stringify({ pad: 'q'.repeat(120), nested: { k: 'v' } }));
+                } },
+                tail: 't'.repeat(90)
+            });
+            return [inner, outer, jinner, jouter].join('\n');
+        })()"#;
+        let inner = format!("{}-{}", "x".repeat(70), "y".repeat(70));
+        let outer = format!(
+            "{}|{}:{}|{}",
+            "L".repeat(80),
+            "m".repeat(70),
+            "n".repeat(70),
+            "R".repeat(80)
+        );
+        let jinner = format!(r#"{{"pad":"{}","list":[1,2,3]}}"#, "p".repeat(120));
+        let jouter = format!(
+            r#"{{"head":"{}","mid":{{"pad":"{}","nested":{{"k":"v"}}}},"tail":"{}"}}"#,
+            "h".repeat(90),
+            "q".repeat(120),
+            "t".repeat(90)
+        );
+        let expected = [inner, outer, jinner, jouter].join("\n");
+        assert_eq!(eval(source), expected);
     }
 
     #[test]

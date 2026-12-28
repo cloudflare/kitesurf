@@ -11,7 +11,7 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
 use super::convert::finite_f64;
-use super::{add_constructor, add_getter, add_method_len};
+use super::{add_constructor, add_method_len};
 
 /// Converts a constructor argument with `ToIntegerWithTruncation`.
 pub(crate) fn integer_arg(
@@ -128,13 +128,14 @@ fn add_proto_metadata(vm: &mut Vm, proto: ObjectId, name: &str) {
 }
 
 /// Installs a type's constructor, prototype methods, and accessors.
+#[inline(never)]
 pub(crate) fn install_type(
     vm: &mut Vm,
     temporal: ObjectId,
     spec: (&str, NativeFnPtr, u32),
     statics: &[(&str, NativeFnPtr, u32)],
     methods: &[(&str, NativeFnPtr, u32)],
-    getters: &[(&str, NativeFnPtr)],
+    getters: &[(&str, u16)],
 ) {
     let Ok((proto, ctor_id)) = add_constructor(vm, temporal, spec.0, spec.1, spec.2) else {
         return;
@@ -145,13 +146,17 @@ pub(crate) fn install_type(
     for &(method_name, func, len) in methods {
         add_method_len(vm, proto, method_name, func, len);
     }
-    for &(getter_name, func) in getters {
-        add_getter(vm, proto, getter_name, func);
-    }
+    let _ = crate::builtins::meta::install_magic_getters(
+        vm,
+        proto,
+        super::dispatch::temporal_getter,
+        getters,
+    );
     add_proto_metadata(vm, proto, spec.0);
 }
 
 /// Installs all five plain Temporal types.
+#[inline(never)]
 pub(crate) fn install_plain_temporal(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     super::plain_date::install(vm, temporal);

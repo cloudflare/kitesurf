@@ -6,13 +6,15 @@
 
 use super::array::is_array_value;
 use super::json_codec::{
-    JsonSources, json_parse_string_with_sources, json_stringify_value, member_separator,
-    newline_indent, push_json_string, type_error, validate_json_primitive, write_number_json,
+    JsonSources, json_parse_string_with_sources, member_separator, newline_indent,
+    push_json_string, push_json_string_full, type_error, validate_json_primitive,
+    write_number_json,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
 use crate::atom::{Atom, format_u64};
 use crate::cold_sort::cold_sort_indices;
+use crate::compiler::bytecode::Entry;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -22,6 +24,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
+
+#[path = "json_revive.rs"]
+mod revive;
 
 pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
@@ -155,11 +160,6 @@ pub(crate) fn delete_json_property(
 }
 
 #[optimize(size)]
-fn validate_raw_json(text: &str) -> R<()> {
-    validate_json_primitive(text)
-}
-
-#[optimize(size)]
 fn raw_json_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -167,7 +167,7 @@ fn raw_json_native(
     args: &[Value],
 ) -> R<Value> {
     let text_id = to_str(vm, host, arg(args, 0))?;
-    validate_raw_json(&vm.heap.strings.to_rust_string_lossy(text_id))?;
+    validate_json_primitive(&vm.heap.strings.to_rust_string_lossy(text_id))?;
     let text_value = Value::from_string(text_id);
     with_roots(vm, |vm| {
         vm.root_temp(text_value);
@@ -263,6 +263,16 @@ pub(crate) fn ordered_object_keys(
     Ok(keys)
 }
 
+fn reviver_needs_no_context(vm: &mut Vm, reviver: Value) -> bool {
+    let Some(id) = reviver.as_object() else {
+        return false;
+    };
+    let Some(target) = crate::vm::find_plain(vm, id) else {
+        return false;
+    };
+    !target.entry.has(Entry::READS_EXTRA_ARGS) && target.entry.parameters() <= 2
+}
+
 /// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
 #[optimize(size)]
 fn internalize(
@@ -272,6 +282,7 @@ fn internalize(
     name: Value,
     reviver: Value,
     sources: &JsonSources,
+    needs_context: bool,
 ) -> R<Value> {
     let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
         return Err(err(
@@ -280,10 +291,40 @@ fn internalize(
         ));
     };
     let vm = &mut *guard.vm;
-    internalize_value(vm, host, holder, name, reviver, sources)
+    internalize_value(vm, host, holder, name, reviver, sources, needs_context)
 }
 
-#[optimize(size)]
+/// Same as `internalize`, for a value the caller already read from the holder.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn internalize_known(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<Value> {
+    let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
+    };
+    let vm = &mut *guard.vm;
+    internalize_read(
+        vm,
+        host,
+        holder,
+        name,
+        value,
+        reviver,
+        sources,
+        needs_context,
+    )
+}
+
 fn internalize_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -291,45 +332,114 @@ fn internalize_value(
     name: Value,
     reviver: Value,
     sources: &JsonSources,
+    needs_context: bool,
 ) -> R<Value> {
     let value = holder_get(vm, host, holder, name)?;
+    internalize_read(
+        vm,
+        host,
+        holder,
+        name,
+        value,
+        reviver,
+        sources,
+        needs_context,
+    )
+}
+
+/// Walks `value`'s children through the reviver, then calls the reviver on `value`.
+#[allow(clippy::too_many_arguments)]
+fn internalize_read(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<Value> {
     vm.root_temp(value);
-    if value.is_object() {
-        if is_array_value(vm, host, value)? {
-            let length = length_of(vm, host, value)?;
-            let mut index = 0u64;
-            while index < length {
-                let roots = vm.heap.roots.len();
-                let mut buf = [0u8; 20];
-                let key = sval(vm, format_u64(index, &mut buf));
-                vm.root_temp(key);
-                let updated = internalize(vm, host, value, key, reviver, sources)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                vm.heap.roots.truncate(roots);
-                index += 1;
+    if value.is_object()
+        && !revive::walk_children(vm, host, value, reviver, sources, needs_context)?
+    {
+        walk_children_generic(vm, host, value, reviver, sources, needs_context)?;
+    }
+    call_reviver(
+        vm,
+        host,
+        holder,
+        name,
+        value,
+        reviver,
+        sources,
+        needs_context,
+    )
+}
+
+/// Walks `value`'s children with the generic property path.
+#[optimize(size)]
+fn walk_children_generic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<()> {
+    if is_array_value(vm, host, value)? {
+        let length = length_of(vm, host, value)?;
+        let mut index = 0u64;
+        while index < length {
+            let roots = vm.heap.roots.len();
+            let mut buf = [0u8; 20];
+            let key = sval(vm, format_u64(index, &mut buf));
+            vm.root_temp(key);
+            let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
+            vm.root_temp(updated);
+            if updated.is_undefined() {
+                delete_json_property(vm, host, value, key)?;
+            } else {
+                create_json_property(vm, host, value, key, updated)?;
             }
-        } else {
-            let keys = ordered_object_keys(vm, host, value)?;
-            for &key in &keys {
-                vm.root_temp(key);
-            }
-            for key in keys {
-                let roots = vm.heap.roots.len();
-                let updated = internalize(vm, host, value, key, reviver, sources)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                vm.heap.roots.truncate(roots);
-            }
+            vm.heap.roots.truncate(roots);
+            index += 1;
         }
+        return Ok(());
+    }
+    let keys = ordered_object_keys(vm, host, value)?;
+    for &key in &keys {
+        vm.root_temp(key);
+    }
+    for key in keys {
+        let roots = vm.heap.roots.len();
+        let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
+        vm.root_temp(updated);
+        if updated.is_undefined() {
+            delete_json_property(vm, host, value, key)?;
+        } else {
+            create_json_property(vm, host, value, key, updated)?;
+        }
+        vm.heap.roots.truncate(roots);
+    }
+    Ok(())
+}
+
+/// Calls the reviver on `value` with the `this` and arguments JSON.parse specifies.
+#[optimize(size)]
+#[allow(clippy::too_many_arguments)]
+fn call_reviver(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<Value> {
+    if !needs_context {
+        return vm.call_value(reviver, holder, &[name, value], host);
     }
     let context_id = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
     let context = Value::from_object(context_id);
@@ -383,15 +493,12 @@ fn parse_native(
         if !is_callable(vm, reviver) {
             return super::json_codec::json_parse_string_vm(vm, text);
         }
-        if crate::vm::reviver_needs_no_context(vm, reviver) {
+        if reviver_needs_no_context(vm, reviver) {
             let parsed = super::json_codec::json_parse_string_vm(vm, text)?;
             vm.root_temp(parsed);
-            if let Some(result) = crate::vm::revive_in_loop(vm, host, parsed, reviver)? {
-                return Ok(result);
-            }
             let (_, holder, empty) = root_holder(vm, parsed)?;
             let sources = JsonSources::default();
-            return internalize(vm, host, holder, empty, reviver, &sources);
+            return internalize(vm, host, holder, empty, reviver, &sources, false);
         }
         let (parsed, mut sources) = json_parse_string_with_sources(
             text,
@@ -406,7 +513,7 @@ fn parse_native(
         }
         let (root, holder, empty) = root_holder(vm, parsed)?;
         sources.attach_root(root, String::new());
-        internalize(vm, host, holder, empty, reviver, &sources)
+        internalize(vm, host, holder, empty, reviver, &sources, true)
     })
 }
 
@@ -500,10 +607,8 @@ impl StringifyState {
             return Ok(());
         }
         if value.is_string() {
-            if !push_json_string(&mut self.out, value, &vm.heap)
-                && let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)?
-            {
-                self.out.push_str(&text);
+            if !push_json_string(&mut self.out, value, &vm.heap) {
+                push_json_string_full(&mut self.out, value, &vm.heap);
             }
             return Ok(());
         }
@@ -547,6 +652,7 @@ impl StringifyState {
         let length = length_of(vm, host, value)?;
         self.out.push('[');
         for index in 0..length {
+            vm.charge_work(1)?;
             member_separator(&mut self.out, &self.gap, index == 0, depth);
             let mut buf = [0u8; 20];
             let key = sval(vm, format_u64(index, &mut buf));
@@ -673,10 +779,9 @@ fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: V
     if push_json_string(out, value, &vm.heap) {
         return Ok(());
     }
-    let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? else {
+    if !push_json_string_full(out, value, &vm.heap) {
         return Err(type_error("invalid JSON key"));
-    };
-    out.push_str(&text);
+    }
     Ok(())
 }
 
@@ -742,30 +847,23 @@ fn stringify_native(
     })
 }
 
-/// Fast path for 1-argument `JSON.parse` and `JSON.stringify` native shortcuts.
-/// Returns `Value::EMPTY` on fallback or error so native entrypoints handle coercion and throws.
+/// Direct `run_map` entry for 1-argument `JSON.parse` on a string input.
+/// Returns `Value::EMPTY` on syntax error so `json_parse` handles throwing.
 #[inline(never)]
-pub(crate) fn json_shortcut(
-    vm: &mut Vm,
-    is_parse: bool,
-    argc: u8,
-    first: Value,
-    second: Value,
-) -> u64 {
-    if argc != 1 {
-        if argc == 2 && !is_parse {
-            return json_stringify_2_shortcut(vm, first, second);
-        }
-        return Value::EMPTY.to_bits();
+pub(crate) fn json_parse_shortcut(vm: &mut Vm, id: crate::value::StringId) -> Value {
+    match super::json_codec::json_parse_string_vm(vm, id) {
+        Ok(value) => value,
+        Err(_) => Value::EMPTY,
     }
-    if is_parse {
-        let Some(id) = first.as_string() else {
-            return Value::EMPTY.to_bits();
-        };
-        return match super::json_codec::json_parse_string_vm(vm, id) {
-            Ok(value) => value.to_bits(),
-            Err(_) => Value::EMPTY.to_bits(),
-        };
+}
+
+/// Fast path for 1- and 2-argument `JSON.stringify` native shortcuts.
+/// Returns `Value::EMPTY` on fallback or error so `stringify_native` handles throws.
+#[inline(never)]
+pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> u64 {
+    let plain_call = argc == 1 || (argc == 2 && !second.is_object());
+    if !plain_call {
+        return Value::EMPTY.to_bits();
     }
     match super::json_codec::json_stringify_direct(vm, first, "") {
         Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
@@ -774,22 +872,9 @@ pub(crate) fn json_shortcut(
     }
 }
 
-#[inline(never)]
-fn json_stringify_2_shortcut(vm: &mut Vm, value: Value, replacer: Value) -> u64 {
-    let result = if replacer.is_object() {
-        super::json_codec::json_stringify_picked_direct(vm, value, replacer, "")
-    } else {
-        super::json_codec::json_stringify_direct(vm, value, "")
-    };
-    match result {
-        Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
-        Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
-        Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
-    }
-}
-
 /// Installs the `JSON` namespace and its methods into the realm.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;

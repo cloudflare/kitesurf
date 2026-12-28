@@ -15,7 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
 
-use super::object::{define_data, own_entry, set_function_meta};
+use super::object::{define_accessor, define_data, own_entry, set_function_meta};
 use super::symbol::{
     SYMBOL_ASYNC_DISPOSE, SYMBOL_ASYNC_ITERATOR, SYMBOL_DISPOSE, SYMBOL_HAS_INSTANCE,
     SYMBOL_ITERATOR, SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
@@ -320,7 +320,7 @@ pub(crate) fn install_methods(
     }
 }
 
-/// Registers a getter accessor under `atom` on a dictionary object.
+/// Registers a getter accessor under `atom` on a shaped or dictionary object.
 #[inline(never)]
 #[optimize(size)]
 pub(crate) fn install_getter_atom(
@@ -335,17 +335,68 @@ pub(crate) fn install_getter_atom(
         MethodImpl::Magic(magic_fn, magic) => vm.register_magic_native(atom, magic_fn, magic),
     };
     set_function_meta(vm, native, display, 0);
-    let header = vm.heap.header(obj);
-    let replaced = if let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) {
-        let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
-        dict.insert(atom, flags, native, Value::UNDEFINED)
-    } else {
-        None
-    };
-    if replaced.is_some_and(|old| old.flags.is_accessor()) {
-        vm.heap.shapes.bump_own_accessor_epoch();
-    }
+    install_accessor_values(vm, obj, atom, native, Value::UNDEFINED);
     native
+}
+
+/// Installs a magic getter and optional magic setter under `name`.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn install_magic_accessor(
+    vm: &mut Vm,
+    obj: ObjectId,
+    name: &str,
+    get: Option<(MagicNativeFnPtr, u16)>,
+    set: Option<(MagicNativeFnPtr, u16)>,
+) -> Value {
+    let atom = vm.atoms.intern(name);
+    let get_value = match get {
+        Some((func, magic)) => {
+            let display = format!("get {name}");
+            accessor_native(vm, atom, &display, func, magic, 0)
+        }
+        None => Value::UNDEFINED,
+    };
+    let set_value = match set {
+        Some((func, magic)) => {
+            let display = format!("set {name}");
+            accessor_native(vm, atom, &display, func, magic, 1)
+        }
+        None => Value::UNDEFINED,
+    };
+    install_accessor_values(vm, obj, atom, get_value, set_value);
+    get_value
+}
+
+#[optimize(size)]
+fn accessor_native(
+    vm: &mut Vm,
+    atom: Atom,
+    display: &str,
+    func: MagicNativeFnPtr,
+    magic: u16,
+    length: u32,
+) -> Value {
+    define_method_native(vm, atom, display, MethodImpl::Magic(func, magic), length)
+        .map_or(Value::UNDEFINED, Value::from_object)
+}
+
+#[optimize(size)]
+fn install_accessor_values(vm: &mut Vm, obj: ObjectId, atom: Atom, get: Value, set: Value) {
+    let header = vm.heap.header(obj);
+    if header.shape == ShapeId::DICT {
+        let Some(mut dict) = vm.heap.dicts.get_raw_mut(header.aux) else {
+            return;
+        };
+        let flags = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
+        let replaced = dict.insert(atom, flags, get, set);
+        drop(dict);
+        if replaced.is_some_and(|old| old.flags.is_accessor()) {
+            vm.heap.shapes.bump_own_accessor_epoch();
+        }
+        return;
+    }
+    let _ = define_accessor(vm, obj, atom, get, set, false, true);
 }
 
 /// Installs magic getters from `(name, magic)` entries and returns the last one.
@@ -462,6 +513,7 @@ pub(crate) fn install_builtin_ctor(
 
 /// Registers a builtin constructor and declares its global binding.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_ctor(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -478,6 +530,7 @@ pub(crate) fn install_ctor(
 
 /// Registers a non-constructor global function binding.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_global_fn(vm: &mut Vm, name: &str, func: NativeFnPtr) -> Value {
     let atom = vm.atoms.intern(name);
     let length = length_by_name(name).unwrap_or(0);

@@ -13,7 +13,7 @@ use crate::heap::Arena;
 use crate::value::StringId;
 
 pub(crate) use build::{TextBuilder, copy_slice_no_bulk, copy_up_to_8};
-pub(crate) use text::EvalSource;
+pub(crate) use text::{ChunkCursor, EvalSource};
 pub(crate) use text::Text;
 pub use ascii::JsStringData;
 pub(crate) use ascii::SHORT as SHORT_ASCII;
@@ -27,7 +27,7 @@ mod text;
 mod view;
 mod wide;
 pub(crate) use wide::{WIDE_PARENT, WideSlice};
-pub(crate) use view::{AsciiSlice, TextView};
+pub(crate) use view::{AsciiSlice, TextView, VIEW_CACHED_LEN};
 
 /// Maximum combined UTF-16 length of one rope allocation.
 pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
@@ -620,17 +620,26 @@ impl StringArena {
     /// Flattens a slice or rope in place, narrowing to Latin-1 whenever possible. Only `id` gets
     /// a flat copy: one for each inner rope takes quadratic memory when text grows by appending.
     pub fn flatten(&mut self, id: StringId) {
+        let _ = self.try_flatten(id);
+    }
+
+    /// Flattens in place, returning a `RangeError` when the flat copy cannot be reserved.
+    pub fn try_flatten(&mut self, id: StringId) -> Result<(), JsError> {
         if matches!(self.pending_of(id), Pending::None) {
-            return;
+            return Ok(());
         }
-        let kind = match self.latin1_bytes(id) {
+        if self.len(id) >= MAX_STRING_UNITS {
+            return Err(invalid_string_length());
+        }
+        let kind = match self.try_latin1_bytes(id)? {
             Some(bytes) => build::latin1_kind(bytes),
             None => {
-                let units = self.code_units(id);
+                let units = self.try_code_units(id)?;
                 self.flat_wide_or_utf16(&units)
             }
         };
         self.replace_kind(id, kind);
+        Ok(())
     }
 
     fn replace_kind(&mut self, id: StringId, mut next: JsStringData) {
@@ -650,7 +659,15 @@ impl StringArena {
 
     /// Resolves `id` into UTF-16 code units without mutating the arena.
     pub fn code_units(&self, id: StringId) -> Vec<u16> {
-        let mut out = Vec::with_capacity(self.len(id) as usize);
+        self.try_code_units(id).unwrap_or_default()
+    }
+
+    /// Resolves `id` into UTF-16 code units without mutating the arena or aborting on OOM.
+    pub fn try_code_units(&self, id: StringId) -> Result<Vec<u16>, JsError> {
+        let mut out = Vec::new();
+        if out.try_reserve_exact(self.len(id) as usize).is_err() {
+            return Err(invalid_string_length());
+        }
         let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
         while let Some(piece) = stack.pop() {
             let current = match piece {
@@ -703,7 +720,7 @@ impl StringArena {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn append_slice(&self, out: &mut Vec<u16>, parent: StringId, start: u32, len: u32) {

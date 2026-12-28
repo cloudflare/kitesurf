@@ -270,6 +270,7 @@ pub fn alloc_external_typed_array(
 }
 
 /// Allocates an external DataView over `buffer`.
+#[inline(never)]
 pub fn alloc_external_data_view(
     vm: &mut Vm,
     buffer: ObjectId,
@@ -335,6 +336,7 @@ pub fn buffer_info(vm: &Vm, id: ObjectId) -> Option<BufferInfo> {
 }
 
 /// Turns an internal buffer into an external one, releasing its Wind bytes.
+#[inline(never)]
 pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u32) {
     let Some(payload) = buffer_payload(vm, id) else {
         return;
@@ -357,6 +359,7 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
 }
 
 /// Stores the V8 wrapper handle of a Wind view.
+#[inline(never)]
 pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
     let Some((payload, data)) = view_slot(vm, view) else {
         return;
@@ -483,6 +486,7 @@ pub(crate) fn external_atomic_write(
 }
 
 /// Adds a view id to its external buffer's view list when the buffer is external.
+#[inline(never)]
 pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId) {
     if !vm.heap.external.has_host_objects() {
         return;
@@ -494,6 +498,7 @@ pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId
 }
 
 /// Calls `visit` for every allocated object id in the heap slabs.
+#[inline(never)]
 fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
     let cells_len = vm.heap.cells.len() as u32;
     for page in 0..vm.heap.page_class.len() {
@@ -518,6 +523,7 @@ fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
     }
 }
 
+#[inline(never)]
 fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
     let mut views = Vec::new();
     visit_heap_cells(vm, |id| {
@@ -530,6 +536,7 @@ fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
     views
 }
 
+#[inline(never)]
 fn buffer_view_targets(vm: &Vm, buf: ObjectId) -> Vec<(ObjectId, u32, u32, bool, TypedArrayData)> {
     let mut targets = Vec::new();
     if let Some(ids) = vm
@@ -547,6 +554,7 @@ fn buffer_view_targets(vm: &Vm, buf: ObjectId) -> Vec<(ObjectId, u32, u32, bool,
     targets
 }
 
+#[inline(never)]
 fn collect_view_target(
     vm: &Vm,
     buf: ObjectId,

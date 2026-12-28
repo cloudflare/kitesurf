@@ -158,7 +158,7 @@ impl Compiler<'_> {
             .iter()
             .map(|case| (case.test, case.consequent))
             .collect();
-        let mut flat: SmallVec<[StmtId; 16]> = SmallVec::new();
+        let mut flat: SmallVec<[StmtId; 8]> = SmallVec::new();
         for &(_, consequent) in &case_items {
             flat.extend(arena.stmt_items(consequent).iter().copied());
         }
@@ -180,6 +180,25 @@ impl Compiler<'_> {
         result
     }
 
+    /// Allocates one label per case item and the label for the end of the switch.
+    #[optimize(size)]
+    fn switch_labels(&mut self, case_items: &[(ExprId, Range)]) -> (Vec<usize>, usize) {
+        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
+        let end = self.new_label();
+        (labels, end)
+    }
+
+    /// The label of the `default` case, which carries no test expression.
+    fn default_case_label(case_items: &[(ExprId, Range)], labels: &[usize]) -> Option<usize> {
+        let mut default = None;
+        for (&(test, _), &label) in case_items.iter().zip(labels) {
+            if test.is_none() {
+                default = Some(label);
+            }
+        }
+        default
+    }
+
     #[optimize(size)]
     fn compile_switch_cases(
         &mut self,
@@ -188,14 +207,8 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
-        let end = self.new_label();
-        let mut default_label = None;
-        for ((test, _), &label) in case_items.iter().zip(labels.iter()) {
-            if test.is_none() {
-                default_label = Some(label);
-            }
-        }
+        let (labels, end) = self.switch_labels(case_items);
+        let default_label = Self::default_case_label(case_items, &labels);
         // Constants run no code, so a row of them can be tested at once. Any other test has to
         // wait until all the cases above it have failed.
         let mut constants: Vec<(Value, usize)> = Vec::new();
@@ -233,14 +246,8 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
-        let labels: Vec<usize> = case_items.iter().map(|_| self.new_label()).collect();
-        let end = self.new_label();
-        let mut default_label = None;
-        for (&(test, _), &label) in case_items.iter().zip(&labels) {
-            if test.is_none() {
-                default_label = Some(label);
-            }
-        }
+        let (labels, end) = self.switch_labels(case_items);
+        let default_label = Self::default_case_label(case_items, &labels);
         let otherwise = default_label.unwrap_or(end);
         let mut targets = [otherwise; 8];
         let mut seen = 0u8;

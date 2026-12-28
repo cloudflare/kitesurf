@@ -262,3 +262,68 @@ fn array_from_subclass_species_setter_proxy_getter_and_errors() {
         "10,21|TypeError|RangeError:stop",
     );
 }
+
+#[test]
+fn array_from_plain_iterables_and_mapped_set_shortcut() {
+    check(
+        r#"
+        (() => {
+            const bytes = new Uint8Array([3, 1, 4]);
+            const set = new Set(["a", "b", "c"]);
+            const map = new Map([["k1", 10], ["k2", 20]]);
+            const list = [7, 8];
+            function* gen() { yield "g1"; yield "g2"; }
+            function* badGen() { yield "x"; throw new RangeError("gen-boom"); }
+            class Sub extends Array {}
+            const err = (f) => { try { f(); return "no"; } catch (e) { return e.name; } };
+            const text = "a😀b";
+            const parts = [
+                Array.from(bytes).join(","),
+                Array.from(set).join(","),
+                Array.from(set.values()).join(","),
+                Array.from(text).length + ":" + Array.from(text).join("|"),
+                Array.from(list).join(","),
+                Array.from(list.keys()).join(","),
+                Array.from(map, ([k, v]) => k + "=" + v).join(","),
+                Array.from(map.keys()).join(","),
+                Array.from(map.values()).join(","),
+                Array.from(gen()).join(","),
+                Array.from(bytes, undefined).join(","),
+                Array.from(set, function (v, i) { return this.p + v + i; }, { p: "!" }).join(","),
+                (Sub.from(set) instanceof Sub) + ":" + Sub.from(set).join(","),
+                (() => { try { Array.from(badGen()); return "no"; }
+                    catch (e) { return e.name + ":" + e.message; } })(),
+                (() => { try { Array.from(set, () => { throw new RangeError("map-boom"); }); return "no"; }
+                    catch (e) { return e.name + ":" + e.message; } })(),
+                err(() => Array.from(null)),
+                err(() => Array.from()),
+                err(() => Array.from(set, 123)),
+            ];
+            return parts.join(" / ");
+        })()
+        "#,
+        "3,1,4 / a,b,c / a,b,c / 3:a|😀|b / 7,8 / 0,1 / k1=10,k2=20 / k1,k2 / 10,20 / g1,g2 / 3,1,4 / !a0,!b1,!c2 / true:a,b,c / RangeError:gen-boom / RangeError:map-boom / TypeError / TypeError / TypeError",
+    );
+}
+
+#[test]
+fn array_from_mutated_set_iterator_bypasses_shortcut() {
+    check(
+        r#"
+        (() => {
+            const set = new Set([1, 2, 3]);
+            const saved = Set.prototype[Symbol.iterator];
+            let result;
+            try {
+                Set.prototype[Symbol.iterator] = function* () { yield 99; };
+                result = Array.from(set).join(",") + "|" +
+                    Array.from(set, (x) => x + 1).join(",");
+            } finally {
+                Set.prototype[Symbol.iterator] = saved;
+            }
+            return result;
+        })()
+        "#,
+        "99|100",
+    );
+}

@@ -240,6 +240,19 @@ impl<'a> Compiler<'a> {
         self.indexed_arguments_reg(object).is_some()
     }
 
+    fn argument_key_reg(&mut self, key_expr: ExprId, span: Span) -> Result<(u16, u8), JsError> {
+        let mark = self.temp_mark();
+        let key_reg = match self.try_direct_local(key_expr)? {
+            Some(reg) => reg,
+            None => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(key_expr, tmp)?;
+                tmp
+            }
+        };
+        Ok((mark, key_reg))
+    }
+
     pub(crate) fn emit_get_argument(
         &mut self,
         dst: u8,
@@ -256,15 +269,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::GetArgument, header, payload, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key_reg = match self.try_direct_local(key_expr)? {
-            Some(reg) => reg,
-            None => {
-                let tmp = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, tmp)?;
-                tmp
-            }
-        };
+        let (mark, key_reg) = self.argument_key_reg(key_expr, span)?;
         self.emit_ext(ExtOp::GetArgument, header, u32::from(key_reg), span);
         self.free_temps(mark);
         Ok(())
@@ -307,9 +312,12 @@ impl<'a> Compiler<'a> {
         if func.name == Some(rest_atom) {
             return Ok(());
         }
-        match self.rest_param_use(fn_id, rest_atom) {
-            super::rest_use::RestUse::Array => Ok(()),
-            super::rest_use::RestUse::LengthOnly => {
+        match crate::compiler::analyze::analyze_function(self, fn_id, None, Some(rest_atom))?
+            .rest
+            .unwrap_or(crate::compiler::analyze::RestUse::Array)
+        {
+            crate::compiler::analyze::RestUse::Array => Ok(()),
+            crate::compiler::analyze::RestUse::LengthOnly => {
                 self.ctx_mut().virtual_rest = Some(VirtualRest {
                     atom: rest_atom,
                     leading: leading as u8,
@@ -318,7 +326,7 @@ impl<'a> Compiler<'a> {
                 });
                 Ok(())
             }
-            super::rest_use::RestUse::Kept => {
+            crate::compiler::analyze::RestUse::Kept => {
                 self.alloc_hidden_locals(KEPT_ARGUMENTS - 1, span)?;
                 let obj_reg = self.alloc_hidden_local(span)?;
                 self.bind_param_name(rest_atom, obj_reg)?;
@@ -420,15 +428,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::GetArgument, header, payload, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key_reg = match self.try_direct_local(key_expr)? {
-            Some(reg) => reg,
-            None => {
-                let tmp = self.alloc_temp(span)?;
-                self.compile_expr_to(key_expr, tmp)?;
-                tmp
-            }
-        };
+        let (mark, key_reg) = self.argument_key_reg(key_expr, span)?;
         self.emit_ext(
             ExtOp::GetArgument,
             header,

@@ -17,7 +17,8 @@ use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 use super::Vm;
 use super::call::closure_payload;
-use super::property_cold::{atom_index, closure_has_prototype};
+use super::prop_policy::creates_on_first_use;
+use super::property_cold::closure_has_prototype;
 
 mod create;
 pub(crate) use create::{create_closure, create_closure_with};
@@ -575,10 +576,11 @@ pub(super) fn record_closure_name(vm: &mut Vm, id: ObjectId, name: Atom) -> bool
 
 /// Creates a closure's own `length`, `name` and `prototype` once something observes one of them,
 /// or the characters of a boxed string. Most of these objects are never asked for any.
-pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
-    if !materialize_named_closure(vm, id, None) {
-        crate::builtins::boxed_string::store_characters(vm, id);
+pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
+    if materialize_named_closure(vm, id, None) {
+        return Ok(());
     }
+    crate::builtins::boxed_string::store_characters(vm, id)
 }
 
 /// Gives a function the name of its binding. Creating the pair with it keeps the closure on
@@ -781,43 +783,12 @@ pub(crate) fn observe_closure_meta(
     id: ObjectId,
     header: ObjHeader,
     atom: Atom,
-) -> ObjHeader {
+) -> Result<ObjHeader, JsError> {
     if !creates_on_first_use(vm, header, atom) {
-        return header;
+        return Ok(header);
     }
-    materialize_closure_meta(vm, id);
-    vm.heap.header(id)
-}
-
-/// Until something looks for one of these names, the object only seems to lack it. An answer
-/// cached for its shape would then come from a prototype instead.
-#[inline(always)]
-pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
-    creates_on_first_use_flags(vm, header.kind, header.flags, atom)
-}
-
-/// The same check for a header whose kind and flags were read without a full `ObjHeader`.
-#[inline(always)]
-pub(super) fn creates_on_first_use_flags(
-    vm: &Vm,
-    kind: ObjectKind,
-    flags: u16,
-    atom: Atom,
-) -> bool {
-    match kind {
-        ObjectKind::Closure => {
-            flags & CLOSURE_META_FLAG == 0
-                && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
-        }
-        ObjectKind::BoxedString => creates_boxed_string_index(vm, atom),
-        _ => false,
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn creates_boxed_string_index(vm: &Vm, atom: Atom) -> bool {
-    atom_index(vm, atom).is_some()
+    materialize_closure_meta(vm, id)?;
+    Ok(vm.heap.header(id))
 }
 
 fn define_plain_property(

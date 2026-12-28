@@ -144,19 +144,17 @@ pub(super) fn resume_async_fn_turn(
     let (base, reg) = match unpark(vm, record) {
         Some(packed) => ((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as u16),
         None => {
-            let error = vm
-                .pending_error
-                .take()
-                .unwrap_or_else(|| internal_error("async function is not waiting"));
+            let error = unpark_error(vm);
             return Turn::Throw(caught_value(vm, &error));
         }
     };
     match outcome {
-        Ok(value) => write_resume_value(vm, base, reg, value),
+        Ok(value) => {
+            let end = vm.regs.len();
+            write_resume_value(&mut vm.regs, base, end, reg, value);
+        }
         Err(reason) => {
-            let after = vm.frames.last().map_or(0, |frame| frame.pc());
-            let thrown = raise_throw(vm, after.saturating_sub(2), reason);
-            if matches!(thrown, OpResult::Unhandled) {
+            if !inject_throw(vm, reason) {
                 return failure(vm, callers);
             }
         }

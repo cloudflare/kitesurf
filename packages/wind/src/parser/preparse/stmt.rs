@@ -25,7 +25,7 @@ impl Parser<'_> {
     ) -> PResult<Option<bool>> {
         let var_start = pp.vars.len();
         let mut lex: SmallVec<[BoundName; 8]> = SmallVec::new();
-        let mut dirs: SmallVec<[Span; 4]> = SmallVec::new();
+        let mut dirs: Vec<Span> = Vec::new();
         let (mut in_prologue, mut had_use_strict) = (true, false);
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
             if in_prologue && matches!(self.cur.kind, TokenKind::String) {

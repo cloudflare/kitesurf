@@ -17,12 +17,13 @@ pub mod plain_date_time;
 pub mod plain_month_day;
 pub mod plain_time;
 pub mod plain_year_month;
+mod dispatch;
 pub(crate) mod state;
 pub mod zoned;
 
 use crate::atom::Atom;
 use crate::builtins::meta::{MethodImpl, define_method_native, set_flags};
-use crate::builtins::object::{add_accessor, define_data, own_entry, set_function_meta};
+use crate::builtins::object::{define_data, own_entry, set_function_meta};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, err, fresh_object, sval};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
@@ -80,11 +81,6 @@ pub(crate) fn add_method_len(
         return;
     };
     let _ = define_data(vm, target, atom, Value::from_object(native), METHOD_FLAGS);
-}
-
-/// Registers and defines a prototype getter accessor.
-pub(crate) fn add_getter(vm: &mut Vm, target: ObjectId, name: &str, func: NativeFnPtr) {
-    add_accessor(vm, Value::from_object(target), name, Some(func), None);
 }
 
 fn proto_atom(vm: &mut Vm, name: &str) -> Atom {
@@ -298,6 +294,7 @@ pub(crate) fn make_temporal(vm: &mut Vm, name: &str, tag: u32, state: &str) -> R
 }
 
 /// Installs the full `Temporal` namespace.
+#[inline(never)]
 pub fn install_temporal_builtins(vm: &mut Vm) {
     let base = vm.enter_roots();
     let object_proto = vm.intrinsics.object_proto;
@@ -361,5 +358,12 @@ mod tests {
             eval_err("Temporal.PlainDate(2020, 1, 1)"),
             ErrorKind::TypeError
         );
+    }
+
+    #[test]
+    fn plain_date_from_rejects_out_of_range_bc_era_year() {
+        let source = "Temporal.PlainDate.from({calendar:\"gregory\", era:\"bc\", \
+                      eraYear:-2147483648, month:1, day:1})";
+        assert_eq!(eval_err(source), ErrorKind::RangeError);
     }
 }

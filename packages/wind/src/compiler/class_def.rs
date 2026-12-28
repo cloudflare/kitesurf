@@ -2,8 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use smallvec::SmallVec;
-
 use crate::atom::Atom;
 use crate::builtins::object::parse_index_string;
 use crate::compiler::bytecode::*;
@@ -64,7 +62,7 @@ fn chunk_needs_home(chunks: &ChunkArena, chunk: ChunkId) -> bool {
         {
             return true;
         }
-        pc += crate::compiler::verify::instruction_words(word).max(1);
+        pc += crate::compiler::bytecode::decode::instruction_words(word).max(1);
     }
     for &child in body.child_chunks() {
         let Some(entry) = chunks.get(child) else {
@@ -84,7 +82,7 @@ fn chunk_needs_home(chunks: &ChunkArena, chunk: ChunkId) -> bool {
 }
 
 fn insert_class_member(
-    members: &mut SmallVec<[ClassMember; 8]>,
+    members: &mut Vec<ClassMember>,
     atom: Atom,
     kind: MethodKind,
     child_idx: u16,
@@ -153,7 +151,7 @@ impl<'a> Compiler<'a> {
             return false;
         }
         let arena = self.arena;
-        let mut seen: SmallVec<[(Atom, bool, u8); 16]> = SmallVec::new();
+        let mut seen: Vec<(Atom, bool, u8)> = Vec::new();
         let mut proto_unique = 0usize;
         let mut static_unique = 0usize;
         for elem in arena.class_elems(elems).iter() {
@@ -295,7 +293,7 @@ impl<'a> Compiler<'a> {
     fn fold_static_members(
         &mut self,
         entries: &[StaticEntry],
-        static_members: &mut SmallVec<[ClassMember; 8]>,
+        static_members: &mut Vec<ClassMember>,
     ) -> usize {
         let mut folded = 0usize;
         for entry in entries {
@@ -400,7 +398,9 @@ impl<'a> Compiler<'a> {
             ctor_samples: 0,
             source_id: 0,
         };
-        debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
+        if crate::compiler::verify::verify_chunk_inner(&body).is_err() {
+            return None;
+        }
         Some(self.chunks.push(body))
     }
 
@@ -443,8 +443,8 @@ impl<'a> Compiler<'a> {
             Some(chunk) => self.push_child_chunk(chunk)?,
             None => u16::MAX,
         };
-        let mut proto_members: SmallVec<[ClassMember; 8]> = SmallVec::new();
-        let mut static_members: SmallVec<[ClassMember; 8]> = SmallVec::new();
+        let mut proto_members: Vec<ClassMember> = Vec::new();
+        let mut static_members: Vec<ClassMember> = Vec::new();
         let arena = self.arena;
         for elem in arena.class_elems(elems).iter() {
             let ClassElementAst::Method {

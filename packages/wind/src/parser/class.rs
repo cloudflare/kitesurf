@@ -4,8 +4,6 @@
 
 //! Class declarations, class expressions, private names, and static blocks.
 
-use smallvec::SmallVec;
-
 use super::ast::{
     ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, Range, StmtId,
     StmtKind,
@@ -87,8 +85,8 @@ impl Parser<'_> {
         &mut self,
         derived: bool,
         priv_mark: usize,
-    ) -> Result<SmallVec<[ClassElementAst; 4]>, JsError> {
-        let mut elems: SmallVec<[ClassElementAst; 4]> = SmallVec::new();
+    ) -> Result<Vec<ClassElementAst>, JsError> {
+        let mut elems: Vec<ClassElementAst> = Vec::new();
         let mut state = ClassElementState {
             derived,
             ..ClassElementState::default()
@@ -278,6 +276,8 @@ impl Parser<'_> {
         }
         let value = if self.eat_punct(Punct::Assign)? {
             let outer = self.ctx;
+            let saved_top_level_code = self.top_level_code;
+            self.top_level_code = false;
             self.ctx.allow_super = true;
             self.ctx.allow_super_call = false;
             self.ctx.in_function = true;
@@ -289,6 +289,7 @@ impl Parser<'_> {
             let scope = self.push_lazy_scope();
             self.declare_lazy_specials(false);
             let value = self.with_in_allowed(|p| p.parse_assignment_expression());
+            self.top_level_code = saved_top_level_code;
             self.pop_lazy_scope(scope);
             self.ctx = outer;
             value?
@@ -415,5 +416,5 @@ impl Parser<'_> {
 struct ClassElementState {
     derived: bool,
     has_constructor: bool,
-    private_names: SmallVec<[PrivateEntry; 8]>,
+    private_names: Vec<PrivateEntry>,
 }

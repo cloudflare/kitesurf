@@ -96,7 +96,8 @@ impl<'a> Compiler<'a> {
             Resolved::WideLocal { slot, .. } => self.emit_get_wide_local(dst, slot, span),
             Resolved::Upval { index, .. } => self.emit_abx(Opcode::GetUpval, dst, index, span),
             Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
+                let target = self.global_atom(atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
             }
             Resolved::Dynamic { .. } => {

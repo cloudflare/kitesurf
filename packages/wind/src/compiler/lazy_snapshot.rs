@@ -12,7 +12,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::emit::{Compiler, FuncCtx, FuncSnapshotCache};
+use crate::compiler::emit::{Compiler, FuncCtx, FuncSnapshotCache, const_reg, set_const_reg};
 use crate::compiler::lazy::{LazyCompilerSnapshot, LazyParentSnapshot};
 use crate::compiler::scope::{BindingKind, ScopeFrame, ScopeSnapshot, retains_binding};
 
@@ -24,15 +24,15 @@ impl<'a> Compiler<'a> {
         origin_shift: i64,
     ) -> LazyParentSnapshot {
         let ctx = &self.funcs[index];
-        let mut const_regs: rustc_hash::FxHashMap<u8, crate::value::Value> = Default::default();
-        let mut const_atoms: SmallVec<[Atom; 4]> = SmallVec::new();
+        let mut const_regs: Vec<(u8, crate::value::Value)> = Vec::new();
+        let mut const_atoms: SmallVec<[Atom; 8]> = SmallVec::new();
         if !ctx.const_regs.is_empty() {
             for scope in &scopes {
                 for binding in scope.bindings.iter() {
-                    let Some(&value) = ctx.const_regs.get(&binding.reg) else {
+                    let Some(value) = const_reg(&ctx.const_regs, binding.reg) else {
                         continue;
                     };
-                    const_regs.insert(binding.reg, value);
+                    set_const_reg(&mut const_regs, binding.reg, value);
                     if matches!(binding.kind, BindingKind::Const | BindingKind::FunctionName) {
                         const_atoms.push(binding.atom);
                     }
@@ -234,8 +234,8 @@ impl<'a> Compiler<'a> {
                     ScopeFrame::from_shared(Arc::clone(frame), index, parent.origin_shift, origin)
                 })
                 .collect();
-            ctx.scopes = scopes.into();
-            ctx.dynamic_scopes = parent.dynamic_scopes.iter().copied().collect();
+            ctx.scopes = scopes;
+            ctx.dynamic_scopes = parent.dynamic_scopes.to_vec();
             ctx.eval = parent.eval.clone();
             if !parent.const_regs.is_empty() {
                 ctx.const_regs = parent.const_regs.clone();

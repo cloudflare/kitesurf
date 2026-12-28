@@ -10,27 +10,19 @@ use temporal_rs::fields::{CalendarFields, YearMonthCalendarFields};
 use temporal_rs::partial::PartialTime;
 use temporal_rs::{Calendar, MonthCode, TinyAsciiStr, UtcOffset};
 
-use crate::builtins::{R, err, to_num};
+use crate::builtins::{R, err};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
 
+use super::convert::finite_f64;
 use super::error::temporal_error;
 use super::options::property;
 use super::{TAG_DATE, TAG_DATETIME, TAG_MONTH_DAY, TAG_YEAR_MONTH, TAG_ZONED, value_tag};
 
-/// Converts a JavaScript value into a `FiniteF64`-checked number.
-fn finite(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
-    let number = to_num(vm, host, value)?;
-    if !number.is_finite() {
-        return Err(err(ErrorKind::RangeError, "value must be finite"));
-    }
-    Ok(number)
-}
-
 fn to_positive_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u8> {
-    let number = finite(vm, host, value)?;
+    let number = finite_f64(vm, host, value)?;
     let truncated = number.trunc();
     let clamped = truncated.clamp(0.0, 255.0) as u8;
     if clamped == 0 {
@@ -40,7 +32,7 @@ fn to_positive_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<
 }
 
 fn to_i32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i32> {
-    let number = finite(vm, host, value)?;
+    let number = finite_f64(vm, host, value)?;
     Ok(number
         .trunc()
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
@@ -52,7 +44,7 @@ fn to_time_component(
     value: Value,
     max: u16,
 ) -> R<(u16, bool)> {
-    let number = finite(vm, host, value)?;
+    let number = finite_f64(vm, host, value)?;
     let negative = number < 0.0;
     Ok((number.trunc().clamp(0.0, f64::from(max)) as u16, negative))
 }
@@ -267,11 +259,7 @@ pub(crate) fn read_day_field(
     host: &mut dyn HostHooks<Vm>,
     object: Value,
 ) -> R<Option<u8>> {
-    let value = property(vm, host, Some(object), "day")?;
-    if value.is_undefined() {
-        return Ok(None);
-    }
-    Ok(Some(to_positive_u8(vm, host, value)?))
+    read_u8_field(vm, host, object, "day")
 }
 
 /// Reads a single optional `year` field value, falling back to `era`/`eraYear`.
@@ -293,7 +281,10 @@ pub(crate) fn read_year_field(
     let era_text = to_primitive_string(vm, host, era)?;
     let lower = era_text.to_ascii_lowercase();
     if matches!(lower.as_str(), "bc" | "bce") {
-        return Ok(Some(1 - year));
+        let iso_year = 1i32
+            .checked_sub(year)
+            .ok_or_else(|| err(ErrorKind::RangeError, "year is out of range"))?;
+        return Ok(Some(iso_year));
     }
     Ok(Some(year))
 }
@@ -379,20 +370,7 @@ pub(crate) fn read_time_field_values(
         "nanosecond",
         "second",
     ] {
-        let value = property(vm, host, Some(object), name)?;
-        if value.is_undefined() {
-            continue;
-        }
-        let (component, is_negative) = to_time_component(vm, host, value, 65535)?;
-        negative |= is_negative;
-        match name {
-            "hour" => time.hour = Some(component as u8),
-            "minute" => time.minute = Some(component as u8),
-            "second" => time.second = Some(component as u8),
-            "millisecond" => time.millisecond = Some(component),
-            "microsecond" => time.microsecond = Some(component),
-            _ => time.nanosecond = Some(component),
-        }
+        read_time_field_value(vm, host, object, name, &mut time, &mut negative)?;
     }
     Ok((time, negative))
 }
@@ -404,27 +382,8 @@ pub(crate) fn read_datetime_field_values(
     object: Value,
     calendar: &Calendar,
 ) -> R<(CalendarFields, PartialTime, bool)> {
-    let mut fields = CalendarFields::new();
-    let mut time = PartialTime::new();
-    let mut negative = false;
-    let eras = has_era_fields(calendar);
-    // Alphabetical: day, era, eraYear, hour, microsecond, millisecond,
-    // minute, month, monthCode, nanosecond, second, year.
-    fields.day = read_u8_field(vm, host, object, "day")?;
-    if eras {
-        fields.era = read_era(vm, host, object)?;
-        fields.era_year = read_i32_field(vm, host, object, "eraYear")?;
-    }
-    read_time_field_value(vm, host, object, "hour", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "microsecond", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "millisecond", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "minute", &mut time, &mut negative)?;
-    fields.month = read_u8_field(vm, host, object, "month")?;
-    fields.month_code = read_month_code(vm, host, object)?;
-    read_time_field_value(vm, host, object, "nanosecond", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "second", &mut time, &mut negative)?;
-    fields.year = read_i32_field(vm, host, object, "year")?;
-    Ok((fields, time, negative))
+    let values = read_zoned_fields(vm, host, object, calendar, false, false)?;
+    Ok((values.fields, values.time, values.negative))
 }
 
 fn read_time_field_value(
@@ -491,26 +450,8 @@ pub(crate) fn read_zoned_local_field_values(
     object: Value,
     calendar: &Calendar,
 ) -> R<(CalendarFields, PartialTime, Option<UtcOffset>, bool)> {
-    let mut fields = CalendarFields::new();
-    let mut time = PartialTime::new();
-    let mut negative = false;
-    let eras = has_era_fields(calendar);
-    fields.day = read_u8_field(vm, host, object, "day")?;
-    if eras {
-        fields.era = read_era(vm, host, object)?;
-        fields.era_year = read_i32_field(vm, host, object, "eraYear")?;
-    }
-    read_time_field_value(vm, host, object, "hour", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "microsecond", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "millisecond", &mut time, &mut negative)?;
-    read_time_field_value(vm, host, object, "minute", &mut time, &mut negative)?;
-    fields.month = read_u8_field(vm, host, object, "month")?;
-    fields.month_code = read_month_code(vm, host, object)?;
-    read_time_field_value(vm, host, object, "nanosecond", &mut time, &mut negative)?;
-    let offset = read_offset_field(vm, host, object)?;
-    read_time_field_value(vm, host, object, "second", &mut time, &mut negative)?;
-    fields.year = read_i32_field(vm, host, object, "year")?;
-    Ok((fields, time, offset, negative))
+    let values = read_zoned_fields(vm, host, object, calendar, true, false)?;
+    Ok((values.fields, values.time, values.offset, values.negative))
 }
 
 /// Reads every zoned date-time field in alphabetical order.
@@ -520,14 +461,23 @@ pub(crate) fn read_zoned_field_values(
     object: Value,
     calendar: &Calendar,
 ) -> R<ZonedFieldValues> {
+    read_zoned_fields(vm, host, object, calendar, true, true)
+}
+
+#[optimize(size)]
+fn read_zoned_fields(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    object: Value,
+    calendar: &Calendar,
+    read_offset: bool,
+    read_time_zone: bool,
+) -> R<ZonedFieldValues> {
     let mut fields = CalendarFields::new();
     let mut time = PartialTime::new();
     let mut negative = false;
-    let eras = has_era_fields(calendar);
-    // Alphabetical: day, era, eraYear, hour, microsecond, millisecond, minute,
-    // month, monthCode, nanosecond, offset, second, timeZone, year.
     fields.day = read_u8_field(vm, host, object, "day")?;
-    if eras {
+    if has_era_fields(calendar) {
         fields.era = read_era(vm, host, object)?;
         fields.era_year = read_i32_field(vm, host, object, "eraYear")?;
     }
@@ -538,9 +488,17 @@ pub(crate) fn read_zoned_field_values(
     fields.month = read_u8_field(vm, host, object, "month")?;
     fields.month_code = read_month_code(vm, host, object)?;
     read_time_field_value(vm, host, object, "nanosecond", &mut time, &mut negative)?;
-    let offset = read_offset_field(vm, host, object)?;
+    let offset = if read_offset {
+        read_offset_field(vm, host, object)?
+    } else {
+        None
+    };
     read_time_field_value(vm, host, object, "second", &mut time, &mut negative)?;
-    let time_zone = read_time_zone_field(vm, host, object)?;
+    let time_zone = if read_time_zone {
+        read_time_zone_field(vm, host, object)?
+    } else {
+        Value::UNDEFINED
+    };
     fields.year = read_i32_field(vm, host, object, "year")?;
     Ok(ZonedFieldValues {
         fields,

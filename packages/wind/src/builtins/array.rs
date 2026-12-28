@@ -7,8 +7,8 @@
 pub(crate) mod concat;
 mod extra;
 mod format;
-mod from;
-mod from_async;
+pub(crate) mod from;
+mod cold_prelude;
 mod generic;
 mod iter_slots;
 pub(crate) mod join;
@@ -30,9 +30,9 @@ use super::array_ops;
 use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
 use super::object::{define_accessor, define_data};
 use super::{
-    FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg,
-    array_len, ctor, ensure_elements, err, fresh_object, make_array_owned, method, to_bool, to_num,
-    with_roots,
+    FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_dense_values,
+    alloc_proto, arg, array_len, charge_dense_growth, ctor, ensure_elements, err, fresh_object,
+    grow_dense_values, make_array_owned, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -46,9 +46,9 @@ use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{
-    Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback,
+    Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback_dyn,
 };
-use from::{array_from, array_of};
+use from::array_from;
 pub(crate) use generic::{
     array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at, value_at,
 };
@@ -68,7 +68,6 @@ const MAX_ARRAY_LENGTH: u64 = u32::MAX as u64;
 const ARRAY_CTOR_METHODS: &[MethodSpec] = &[
     MethodSpec::direct("isArray", array_is_array),
     MethodSpec::direct("from", array_from),
-    MethodSpec::direct("of", array_of),
 ];
 
 const ARRAY_PROTO_METHODS: &[MethodSpec] = &[
@@ -89,6 +88,7 @@ impl HostHooks<Vm> for InstallHost {}
 
 /// Installs all `Array` and `Array.prototype` builtins into the realm.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = InstallHost;
     let object_proto = intrinsics.object_proto.or(vm.intrinsics.object_proto);
@@ -135,6 +135,7 @@ fn reset_array_proto(vm: &mut Vm, array_proto: ObjectId) {
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_array(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -158,7 +159,6 @@ fn install_array(
     }
     install_species_getter(vm, host, ctor_value);
     install_methods(vm, host, ctor_value, ARRAY_CTOR_METHODS);
-    from_async::install(vm, host, ctor_value);
 
     let proto_value = Value::from_object(array_proto);
     let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
@@ -171,6 +171,7 @@ fn install_array(
     );
     install_unscopables(vm, host, array_proto);
     install_methods(vm, host, proto_value, ARRAY_PROTO_METHODS);
+    cold_prelude::install(vm, host, ctor_value, proto_value);
 
     let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     extra::install_extra(vm, host, array_proto, object_proto, iterator_atom);
@@ -194,6 +195,7 @@ pub(crate) fn is_default_species_getter(vm: &Vm, value: Value) -> bool {
 
 /// Installs the built-in `[Symbol.species]` getter on a constructor.
 #[optimize(size)]
+#[inline(never)]
 pub(super) fn install_species_getter(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -214,6 +216,7 @@ pub(super) fn install_species_getter(
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_unscopables(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, array_proto: ObjectId) {
     let unscopables = fresh_object(
         vm,
@@ -438,19 +441,26 @@ pub(super) fn write_length(
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let length = length as u32;
+        let existing = vm
+            .heap
+            .own_elements(id)
+            .map_or(0, |e| vm.heap.elements.len(e));
+        if length <= MAX_DENSE_ARRAY_LEN && length > existing {
+            charge_dense_growth(vm, u64::from(length - existing))?;
+        }
         let needs_elements = match vm
             .heap
             .own_elements(id)
             .and_then(|elements| vm.heap.elements.get_mut(elements))
         {
-            Some(mut kind) => resize_array_kind(&mut kind, length),
+            Some(mut kind) => resize_array_kind(&mut kind, length)?,
             None => length > 0,
         };
         if needs_elements {
             let kind = if length > MAX_DENSE_ARRAY_LEN {
                 ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
             } else {
-                ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
+                ElementsKind::PackedValues(alloc_dense_values(length as usize)?)
             };
             let holes = vm.heap.alloc_elements(kind);
             let mut header = vm.heap.header(id);
@@ -474,10 +484,10 @@ pub(super) fn write_length(
     Err(err(ErrorKind::TypeError, "cannot set array length"))
 }
 
-fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
+fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> R<bool> {
     if length > MAX_DENSE_ARRAY_LEN {
         kind.make_sparse(length);
-        return false;
+        return Ok(false);
     }
     let len = length as usize;
     if matches!(
@@ -491,36 +501,37 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
             if len <= data.len() {
                 data.truncate(len);
             } else {
-                grow_dense(kind, len);
+                grow_dense(kind, len)?;
             }
-            false
+            Ok(false)
         }
         ElementsKind::PackedF64(data) => {
             if len <= data.len() {
                 data.truncate(len);
             } else {
-                grow_dense(kind, len);
+                grow_dense(kind, len)?;
             }
-            false
+            Ok(false)
         }
         ElementsKind::PackedValues(data) => {
-            data.resize(len, Value::EMPTY);
-            false
+            grow_dense_values(data, len)?;
+            Ok(false)
         }
         ElementsKind::Sparse(map) => {
             map.shrink(length);
-            false
+            Ok(false)
         }
-        ElementsKind::Empty => length > 0,
+        ElementsKind::Empty => Ok(length > 0),
         ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
-fn grow_dense(kind: &mut ElementsKind, len: usize) {
+fn grow_dense(kind: &mut ElementsKind, len: usize) -> R<()> {
     kind.promote_to_values();
     if let ElementsKind::PackedValues(values) = kind {
-        values.resize(len, Value::EMPTY);
+        grow_dense_values(values, len)?;
     }
+    Ok(())
 }
 
 pub(super) fn get_at(

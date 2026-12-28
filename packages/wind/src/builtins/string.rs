@@ -103,19 +103,23 @@ pub(crate) fn clamp_len(index: f64, len: usize) -> usize {
         index as usize
     }
 }
-fn relative_index(index: f64, len: usize) -> f64 {
-    if index < 0.0 {
+/// Reads the `(start, end)` arguments of `slice` and `substring` as saturating integers.
+/// The kernels clamp them to the receiver length.
+fn range_args(vm: &mut Vm, host: Host<'_>, args: &[Value], len: usize) -> R<(i64, i64)> {
+    let start = to_integer_or_infinity(vm, host, arg(args, 0))?;
+    let end = if arg(args, 1).is_undefined() {
+        len as f64
+    } else {
+        to_integer_or_infinity(vm, host, arg(args, 1))?
+    };
+    Ok((start as i64, end as i64))
+}
+fn resolve_index(index: f64, len: usize) -> Option<usize> {
+    let shifted = if index < 0.0 {
         len as f64 + index
     } else {
         index
-    }
-}
-
-fn clamp_relative(index: f64, len: usize) -> usize {
-    clamp_len(relative_index(index, len), len)
-}
-fn resolve_index(index: f64, len: usize) -> Option<usize> {
-    let shifted = relative_index(index, len);
+    };
     resolve_unit_index(shifted, len)
 }
 fn resolve_unit_index(index: f64, len: usize) -> Option<usize> {
@@ -127,7 +131,7 @@ fn unit_index(this: Value, args: &[Value]) -> Option<(StringId, u32)> {
     Some((this.as_string()?, arg(args, 0).as_i32()? as u32))
 }
 fn reject_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<()> {
-    if extra::is_regexp(vm, host, value)? {
+    if super::regexp::is_regexp(vm, host, value)? {
         return Err(err(ErrorKind::TypeError, "argument must not be a RegExp"));
     }
     Ok(())
@@ -137,14 +141,14 @@ fn s_from_chars(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
         let unit = to_i32(vm, host, value)? as u16;
         return Ok(Value::from_string(vm.heap.strings.unit_text(unit)));
     }
-    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         units.push(to_i32(vm, host, value)? as u16);
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
 fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
-    let mut units: SmallVec<[u16; 16]> = SmallVec::with_capacity(args.len());
+    let mut units: SmallVec<[u16; 32]> = SmallVec::with_capacity(args.len());
     for &value in args {
         let number = to_num(vm, host, value)?;
         let valid =
@@ -215,8 +219,7 @@ fn s_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
         let Some(at) = resolve_index(index, len) else {
             return Ok(Value::UNDEFINED);
         };
-        let piece = vm.heap.strings.slice(id, at as u32, 1);
-        Ok(Value::from_string(piece))
+        Ok(Value::from_string(vm.heap.strings.slice(id, at as u32, 1)))
     })
 }
 
@@ -230,12 +233,11 @@ fn s_char_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
         let Some(at) = resolve_unit_index(index, len) else {
             return Ok(Value::from_string(StringId::EMPTY));
         };
-        let piece = vm.heap.strings.slice(id, at as u32, 1);
-        Ok(Value::from_string(piece))
+        Ok(Value::from_string(vm.heap.strings.slice(id, at as u32, 1)))
     })
 }
 fn char_code(vm: &mut Vm, id: StringId, index: u32) -> Value {
-    match vm.heap.strings.unit_at(id, index) {
+    match vm.heap.string_unit_at(id, index) {
         Some(unit) => Value::from_i32(i32::from(unit)),
         None => Value::from_f64(f64::NAN),
     }
@@ -261,12 +263,12 @@ fn s_cp_at(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         let Some(at) = resolve_unit_index(index, len) else {
             return Ok(Value::UNDEFINED);
         };
-        let Some(first) = vm.heap.strings.unit_at(id, at as u32) else {
+        let Some(first) = vm.heap.string_unit_at(id, at as u32) else {
             return Ok(Value::UNDEFINED);
         };
         if is_lead(first)
             && at + 1 < len
-            && let Some(second) = vm.heap.strings.unit_at(id, at as u32 + 1)
+            && let Some(second) = vm.heap.string_unit_at(id, at as u32 + 1)
             && is_trail(second)
         {
             let code =
@@ -299,11 +301,10 @@ fn string_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic
             } else {
                 to_integer_or_infinity(vm, host, arg(args, 1))?
             };
-            let position = clamp_len(position, len);
             let found = match magic {
                 1 => string_ops::starts_with(&mut vm.heap, id, search, position as i64),
                 2 => string_ops::ends_with(&mut vm.heap, id, search, position as i64),
-                _ => search_forward(vm, id, search, position)?.is_some(),
+                _ => search_forward(vm, id, search, clamp_len(position, len))?.is_some(),
             };
             Ok(if found { TRUE } else { FALSE })
         })
@@ -341,8 +342,6 @@ fn s_last_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
                 let number = to_num(vm, host, args[1])?;
                 if number.is_nan() {
                     len as f64
-                } else if number.is_infinite() {
-                    if number > 0.0 { len as f64 } else { 0.0 }
                 } else {
                     clamp_len(number.trunc(), len) as f64
                 }
@@ -360,15 +359,8 @@ fn s_last_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
 fn s_slice(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
-        let start = to_integer_or_infinity(vm, host, arg(args, 0))?;
-        let end = if arg(args, 1).is_undefined() {
-            len as f64
-        } else {
-            to_integer_or_infinity(vm, host, arg(args, 1))?
-        };
-        let start = clamp_relative(start, len);
-        let end = clamp_relative(end, len);
-        let piece = string_ops::slice(&mut vm.heap, id, start as i64, Some(end as i64));
+        let (start, end) = range_args(vm, host, args, len)?;
+        let piece = string_ops::slice(&mut vm.heap, id, start, Some(end));
         Ok(Value::from_string(piece))
     })
 }
@@ -376,41 +368,21 @@ fn s_slice(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
 fn s_substring(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let len = vm.heap.strings.len(id) as usize;
-        let start = to_integer_or_infinity(vm, host, arg(args, 0))?;
-        let end = if arg(args, 1).is_undefined() {
-            len as f64
-        } else {
-            to_integer_or_infinity(vm, host, arg(args, 1))?
-        };
-        let start = clamp_len(start, len);
-        let end = clamp_len(end, len);
-        let piece = string_ops::substring(&mut vm.heap, id, start as i64, Some(end as i64));
+        let (start, end) = range_args(vm, host, args, len)?;
+        let piece = string_ops::substring(&mut vm.heap, id, start, Some(end));
         Ok(Value::from_string(piece))
     })
 }
 #[cfg(feature = "annex-b")]
 fn s_substr(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
-        let len = vm.heap.strings.len(id) as usize;
-        let raw_start = to_integer_or_infinity(vm, host, arg(args, 0))?;
-        let start = if raw_start < 0.0 {
-            (len as f64 + raw_start).clamp(0.0, len as f64)
-        } else {
-            raw_start.min(len as f64)
-        };
-        let start = start as usize;
-        let remaining = len.saturating_sub(start);
+        let start = to_integer_or_infinity(vm, host, arg(args, 0))? as i64;
         let length = if args.len() > 1 && !arg(args, 1).is_undefined() {
-            let raw_length = to_integer_or_infinity(vm, host, args[1])?;
-            if raw_length <= 0.0 {
-                0
-            } else {
-                raw_length.min(remaining as f64) as usize
-            }
+            Some(to_integer_or_infinity(vm, host, args[1])? as i64)
         } else {
-            remaining
+            None
         };
-        let piece = string_ops::substr(&mut vm.heap, id, start as i64, Some(length as i64));
+        let piece = string_ops::substr(&mut vm.heap, id, start, length);
         Ok(Value::from_string(piece))
     })
 }
@@ -430,16 +402,8 @@ fn local_locale_order(vm: &mut Vm, left: StringId, right: StringId) -> R<i32> {
     if left == right {
         return Ok(0);
     }
-    let left_id = if vm.heap.strings.is_ascii(left) {
-        left
-    } else {
-        string_ops::normalize(&mut vm.heap, left, NormalizationForm::Nfc)?
-    };
-    let right_id = if vm.heap.strings.is_ascii(right) {
-        right
-    } else {
-        string_ops::normalize(&mut vm.heap, right, NormalizationForm::Nfc)?
-    };
+    let left_id = string_ops::normalize(&mut vm.heap, left, NormalizationForm::Nfc)?;
+    let right_id = string_ops::normalize(&mut vm.heap, right, NormalizationForm::Nfc)?;
     Ok(match vm.heap.strings.compare(left_id, right_id) {
         core::cmp::Ordering::Less => -1,
         core::cmp::Ordering::Equal => 0,
@@ -489,10 +453,8 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
             "NFKC" => NormalizationForm::Nfkc,
             "NFKD" => NormalizationForm::Nfkd,
             _ => {
-                return Err(err(
-                    ErrorKind::RangeError,
-                    "The normalization form should be one of NFC, NFD, NFKC, NFKD.",
-                ));
+                let message = "The normalization form should be one of NFC, NFD, NFKC, NFKD.";
+                return Err(err(ErrorKind::RangeError, message));
             }
         };
         if vm.heap.strings.is_ascii(id) {
@@ -509,6 +471,7 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
         #[cfg(not(feature = "local-unicode-normalize"))]
         {
             let _ = form;
+            let message = "String.prototype.normalize requires a host";
             let call_args = [Value::from_string(form_id)];
             with_roots(vm, |vm| {
                 vm.root_temp(call_args[0]);
@@ -519,12 +482,7 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
                     Value::from_string(id),
                     &call_args,
                 )
-                .unwrap_or_else(|| {
-                    Err(err(
-                        ErrorKind::TypeError,
-                        "String.prototype.normalize requires a host",
-                    ))
-                })
+                .unwrap_or_else(|| Err(err(ErrorKind::TypeError, message)))
             })
         }
     })
@@ -547,11 +505,7 @@ fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: boo
         if target <= i64::from(u32::MAX) && !vm.heap.strings.is_empty(fill) {
             vm.charge_work(target as u64)?;
         }
-        let result = if at_start {
-            string_ops::pad_start(&mut vm.heap, id, target, fill)?
-        } else {
-            string_ops::pad_end(&mut vm.heap, id, target, fill)?
-        };
+        let result = string_ops::pad_to(&mut vm.heap, id, target, fill, at_start)?;
         Ok(Value::from_string(result))
     })
 }
@@ -568,13 +522,9 @@ fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     with_string(vm, host, this, true, |vm, host, id| {
         let count = to_integer_or_infinity(vm, host, arg(args, 0))?;
         if count < 0.0 || count == f64::INFINITY {
-            return Err(err(
-                ErrorKind::RangeError,
-                &format!(
-                    "Invalid count value: {}",
-                    number_ops::number_to_string(count, 10)
-                ),
-            ));
+            let value = number_ops::number_to_string(count, 10);
+            let message = format!("Invalid count value: {value}");
+            return Err(err(ErrorKind::RangeError, &message));
         }
         let size = u64::from(vm.heap.strings.len(id)).saturating_mul(count as u64);
         if size <= u64::from(u32::MAX) {
@@ -616,10 +566,8 @@ fn string_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
         return make_string_wrapper(vm, proto, StringId::EMPTY);
     }
     if args[0].as_symbol().is_some() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Cannot convert a Symbol value to a string",
-        ));
+        let message = "Cannot convert a Symbol value to a string";
+        return Err(err(ErrorKind::TypeError, message));
     }
     with_string(vm, host, args[0], false, |vm, host, id| {
         let proto = new_target_prototype(vm, host, this, vm.intrinsics.string_proto)?;
@@ -630,12 +578,8 @@ fn s_string(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<Value>
     if let Some(id) = this.as_string() {
         return Ok(Value::from_string(id));
     }
-    let id = boxed_string_id(vm, this).ok_or_else(|| {
-        err(
-            ErrorKind::TypeError,
-            "String.prototype.toString requires a String",
-        )
-    })?;
+    let message = "String.prototype.toString requires a String";
+    let id = boxed_string_id(vm, this).ok_or_else(|| err(ErrorKind::TypeError, message))?;
     Ok(Value::from_string(id))
 }
 
@@ -687,6 +631,7 @@ const PROTO_METHODS: &[MethodSpec] = &[
 ];
 /// Installs ECMA-262 `String`, Annex B HTML, and global URI builtins.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let Some(string_proto) = intrinsics.string_proto.or(vm.intrinsics.string_proto) else {
         return;
@@ -745,7 +690,7 @@ pub fn install_string_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }
 #[cfg(feature = "annex-b")]
 mod annex;
-pub(crate) type Starts = SmallVec<[u32; 16]>;
+pub(crate) type Starts = SmallVec<[u32; 8]>;
 
 /// The positions of non-overlapping matches; an empty pattern yields every position lazily.
 pub(crate) struct MatchStarts {
@@ -915,7 +860,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "local-unicode-normalize")]
     #[cfg(feature = "local-unicode-normalize")]
     #[test]
     fn locale_compare_orders_ascii_and_normalizes_non_ascii() {

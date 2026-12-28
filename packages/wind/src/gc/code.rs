@@ -50,23 +50,19 @@ impl Code<'_> {
         }
         // Unreached named chunks lose their span tables during sweep, so resolve any live stack
         // frames pointing into them before their bodies are stripped.
+        let is_live = |chunk: ChunkId| reached.is_live(chunk);
         heap.stack_traces.for_each_marked_mut(|trace| {
             let StackTraceData::Frames(frames, _) = trace else {
                 return;
             };
             for frame in frames.iter_mut() {
-                if !frame.resolved && !reached.is_live(frame.chunk) {
+                if !frame.resolved && !is_live(frame.chunk) {
                     frame.offset = source_offset_at(chunks, frame.chunk, frame.offset);
                     frame.resolved = true;
                 }
             }
         });
         let freed = chunks.sweep(&reached, lazy);
-        if freed > 0 {
-            crate::heap::literal_sites::drop_dead_literal_chunks(heap, |chunk| {
-                reached.is_live(chunk)
-            });
-        }
         heap.external.set_code_bytes(chunks.page_bytes());
         freed
     }

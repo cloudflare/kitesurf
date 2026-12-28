@@ -185,9 +185,9 @@ fn empty_placeholder() -> Vm {
         lazy_compiled: 0,
         lazy_compiled_bytes: 0,
         bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
+        scratch: super::ScratchPool::default(),
         active_sort: None,
         active_replace: None,
-        active_revive: None,
         active_joins: smallvec::SmallVec::new(),
         intrinsics: Intrinsics::default(),
         atom_prototype: Atom::PROTOTYPE,
@@ -206,7 +206,7 @@ fn empty_placeholder() -> Vm {
         global_object: None,
         symbol_registry: None,
         globals: Vec::new(),
-        global_index: FxHashMap::default(),
+        global_index: super::GlobalIndex::default(),
         hidden_globals: FxHashMap::default(),
         source_tables: Default::default(),
         installing_builtins: false,
@@ -223,6 +223,7 @@ fn empty_placeholder() -> Vm {
         microtasks: std::collections::VecDeque::new(),
         host_microtasks: std::collections::VecDeque::new(),
         active_job: None,
+        skip_host_microtask: false,
         await_suspend: 0,
         pending_error: None,
         pending_throw: None,
@@ -237,7 +238,6 @@ fn empty_placeholder() -> Vm {
         stack_base: 0,
         stack_weight: 0,
         tier_up_yields: 0,
-        iterators: Vec::new(),
         proto_cache: super::ic::ProtoCache::empty(),
         name_lists: super::name_lists::NameLists::empty_placeholder(),
         constructor_shapes: super::instance_of::ConstructorShapes::default(),
@@ -260,18 +260,35 @@ pub(crate) fn with_slot<R>(vm: &mut Vm, body: impl FnOnce(&mut Vm) -> R) -> R {
     with_slot_outer(vm, body)
 }
 
-/// Outlined outer swap path for `with_slot` so nested `ptr::eq` hits add no guard frame.
-/// Falls back to running directly on `vm` if another realm currently holds the slot.
+/// Non-generic outer swap path so `with_slot` callers share one `SwapGuard` frame.
 #[inline(never)]
-fn with_slot_outer<R>(vm: &mut Vm, body: impl FnOnce(&mut Vm) -> R) -> R {
+fn with_slot_outer_dyn(vm: &mut Vm, body: &mut dyn FnMut(&mut Vm)) {
     SLOT.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             let slot_vm = guard.get_or_insert_with(empty_placeholder);
             let lease = SwapGuard::enter(vm, slot_vm);
-            return body(lease.slot);
+            body(lease.slot);
+            return;
         }
-        body(vm)
-    })
+        body(vm);
+    });
+}
+
+/// Outlined outer swap path for `with_slot` so nested `ptr::eq` hits add no guard frame.
+/// Falls back to running directly on `vm` if another realm currently holds the slot.
+#[inline(always)]
+fn with_slot_outer<R>(vm: &mut Vm, body: impl FnOnce(&mut Vm) -> R) -> R {
+    let mut body = Some(body);
+    let mut out = None;
+    with_slot_outer_dyn(vm, &mut |vm| {
+        if let Some(f) = body.take() {
+            out = Some(f(vm));
+        }
+    });
+    match out {
+        Some(value) => value,
+        None => unreachable!(),
+    }
 }
 
 /// Swaps `vm` into the static slot for the outermost run, or falls back when busy.
@@ -314,8 +331,14 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use super::{SLOT, Vm, active_body, active_code, empty_placeholder};
-    use crate::host::HostHooks;
+    use super::{
+        SLOT, Vm, active_body, active_code, active_upvals, active_upvals_len, empty_placeholder,
+    };
+    use std::sync::{Arc, Mutex};
+
+    use crate::error::JsError;
+    use crate::host::{CodeStore, HostHandle, HostHooks};
+    use crate::value::{ChunkId, Value};
     use crate::{DefaultHost, Engine, Realm};
 
     #[test]
@@ -388,6 +411,7 @@ mod tests {
         inner_sum: Option<i32>,
         slot_was_busy: bool,
         body_preserved: bool,
+        upvals_preserved: bool,
     }
 
     impl HostHooks<Vm> for CrossRealmHost {
@@ -395,6 +419,8 @@ mod tests {
             self.slot_was_busy = SLOT.with(|cell| cell.try_borrow_mut().is_err());
             let saved_body = active_body();
             let saved_code = active_code();
+            let saved_upvals = active_upvals();
+            let saved_upvals_len = active_upvals_len();
             let value = self
                 .other
                 .eval_value(
@@ -404,6 +430,8 @@ mod tests {
                 .expect("inner");
             self.inner_sum = value.as_i32();
             self.body_preserved = active_body() == saved_body && active_code() == saved_code;
+            self.upvals_preserved =
+                active_upvals() == saved_upvals && active_upvals_len() == saved_upvals_len;
             0.5
         }
     }
@@ -417,6 +445,7 @@ mod tests {
             inner_sum: None,
             slot_was_busy: false,
             body_preserved: false,
+            upvals_preserved: false,
         };
         let value = realm_a
             .eval_value(
@@ -424,8 +453,8 @@ mod tests {
                    let x = 7;
                    const tag = 'outer';
                    const r = Math.random();
-                   x += 3;
-                   return tag + ':' + (r * 2) + ':' + x;
+                   const box = { get n() { return x + 3; } };
+                   return tag + ':' + (r * 2) + ':' + box.n;
                  })()",
                 &mut host,
             )
@@ -437,6 +466,7 @@ mod tests {
         );
         assert!(host.slot_was_busy);
         assert!(host.body_preserved);
+        assert!(host.upvals_preserved);
         assert_eq!(host.inner_sum, Some(55));
         let result = host
             .other
@@ -463,11 +493,210 @@ mod tests {
             realm.eval_value("Math.random()", &mut PanicHost)
         }));
         assert!(outcome.is_err());
+        assert!(
+            active_body() == 0
+                && active_code() == 0
+                && active_upvals() == 0
+                && active_upvals_len() == 0
+        );
         assert!(SLOT.with(|cell| cell.try_borrow_mut().is_ok()));
         let value = realm
             .eval_value("keep + 1", &mut DefaultHost)
             .expect("keep");
         assert_eq!(value.as_i32(), Some(42));
+    }
+
+    struct MemStore(Mutex<Vec<Vec<u8>>>);
+
+    impl CodeStore for MemStore {
+        fn min_bytes(&self) -> usize {
+            1
+        }
+
+        fn put(&self, bytes: &[u8]) -> Option<u32> {
+            let mut entries = self.0.lock().expect("entries");
+            entries.push(bytes.to_vec());
+            Some(entries.len() as u32 - 1)
+        }
+
+        fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+            let entries = self.0.lock().expect("entries");
+            let Some(bytes) = entries.get(key as usize) else {
+                return false;
+            };
+            let Some(slice) = bytes.get(offset..offset.saturating_add(len)) else {
+                return false;
+            };
+            out.clear();
+            out.extend_from_slice(slice);
+            true
+        }
+
+        fn release(&self, key: u32, _len: usize) {
+            let mut entries = self.0.lock().expect("entries");
+            if let Some(entry) = entries.get_mut(key as usize) {
+                entry.clear();
+            }
+        }
+    }
+
+    struct EvictHost {
+        active: bool,
+        store: Arc<MemStore>,
+        read_chunk: ChunkId,
+        helper_chunk: ChunkId,
+        evictions: usize,
+    }
+
+    impl HostHooks<Vm> for EvictHost {
+        fn host_call(
+            &mut self,
+            vm: &mut Vm,
+            _handle: HostHandle,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            if self.active {
+                assert!(
+                    !vm.evict_chunk(self.read_chunk, self.store.as_ref())
+                        .expect("active")
+                );
+                assert!(
+                    vm.evict_chunk(self.helper_chunk, self.store.as_ref())
+                        .expect("helper")
+                );
+                assert!(
+                    vm.chunks
+                        .get(self.helper_chunk)
+                        .and_then(|c| c.as_resident())
+                        .is_none()
+                );
+                self.evictions += 1;
+            }
+            Ok(Value::UNDEFINED)
+        }
+    }
+
+    #[test]
+    fn getter_evicts_and_reloads_chunk_while_active_chunk_stays_pinned() {
+        let mut realm = Realm::new().expect("realm");
+        let store = Arc::new(MemStore(Mutex::new(Vec::new())));
+        let shared: Arc<dyn CodeStore + Send + Sync> = store.clone();
+        realm.vm.set_code_store(shared);
+        let first_index = realm.vm.chunks.len();
+        let callable = realm.vm.alloc_host_object(HostHandle::new(1), true);
+        realm.vm.root_temp(callable);
+        let atom = realm.vm.intern("hostEvict");
+        realm.vm.declare_global(atom, callable, true);
+        let read_atom = realm.vm.intern("read");
+        let helper_atom = realm.vm.intern("helper");
+        let mut host = EvictHost {
+            active: false,
+            store: store.clone(),
+            read_chunk: ChunkId::new(core::num::NonZeroU32::MIN),
+            helper_chunk: ChunkId::new(core::num::NonZeroU32::MIN),
+            evictions: 0,
+        };
+        let warm = realm
+            .eval_value(
+                "function helper(x) { return x * 3 + 1; }
+                 var a = { k: 1, get v() { hostEvict(); return helper(this.k); } };
+                 var b = { m: 2, k: 4, get v() { hostEvict(); return helper(this.k) + this.m; } };
+                 function read(o) { return o.v; }
+                 read(a) + read(b)",
+                &mut host,
+            )
+            .expect("warm");
+        assert_eq!(warm.as_i32(), Some(19));
+        let (mut read_chunk, mut helper_chunk) = (None, None);
+        for raw in (first_index + 1)..=realm.vm.chunks.len() {
+            let id = ChunkId::new(core::num::NonZeroU32::new(raw as u32).expect("nonzero"));
+            let Some(body) = realm.vm.chunks.get(id).and_then(|c| c.as_resident()) else {
+                continue;
+            };
+            if body.name == read_atom {
+                read_chunk = Some(id);
+            } else if body.name == helper_atom {
+                helper_chunk = Some(id);
+            }
+        }
+        let read_chunk = read_chunk.expect("read chunk");
+        let helper_chunk = helper_chunk.expect("helper chunk");
+        host.read_chunk = read_chunk;
+        host.helper_chunk = helper_chunk;
+        host.active = true;
+        let value = realm
+            .eval_value("read(a) + read(b)", &mut host)
+            .expect("evicting");
+        assert_eq!(value.as_i32(), Some(19));
+        assert_eq!(host.evictions, 2);
+        assert!(
+            realm
+                .vm
+                .chunks
+                .get(helper_chunk)
+                .and_then(|c| c.as_resident())
+                .is_some()
+        );
+    }
+
+    struct CloneHost {
+        saw_frames: bool,
+        saw_parked: bool,
+        clone_panicked: bool,
+    }
+
+    impl HostHooks<Vm> for CloneHost {
+        fn host_call(
+            &mut self,
+            vm: &mut Vm,
+            _handle: HostHandle,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            self.saw_frames = !vm.frames.is_empty();
+            self.saw_parked = vm.parked_gen.is_some();
+            self.clone_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = vm.clone();
+            }))
+            .is_err();
+            Ok(Value::UNDEFINED)
+        }
+    }
+
+    #[test]
+    fn clone_refuses_active_run_and_parked_generator() {
+        let mut realm = Realm::new().expect("realm");
+        let callable = realm.vm.alloc_host_object(HostHandle::new(1), true);
+        realm.vm.root_temp(callable);
+        let atom = realm.vm.intern("hostClone");
+        realm.vm.declare_global(atom, callable, true);
+        let mut host = CloneHost {
+            saw_frames: false,
+            saw_parked: false,
+            clone_panicked: false,
+        };
+        let value = realm
+            .eval_value(
+                "(() => {
+                   function* seq() { yield 1; yield 2; yield 3; }
+                   let sum = 0;
+                   for (const x of seq()) {
+                     if (x === 1) hostClone();
+                     sum += x;
+                   }
+                   return sum;
+                 })()",
+                &mut host,
+            )
+            .expect("generator");
+        assert_eq!(value.as_i32(), Some(6));
+        assert!(host.saw_frames);
+        assert!(host.saw_parked);
+        assert!(host.clone_panicked);
+        assert!(realm.vm.frames.is_empty() && realm.vm.parked_gen.is_none());
+        let cloned = realm.vm.clone();
+        assert!(cloned.frames.is_empty() && cloned.parked_gen.is_none());
     }
 
     struct BusySlotHost<'a> {

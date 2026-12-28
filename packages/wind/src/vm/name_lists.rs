@@ -292,7 +292,6 @@ impl JsonLayoutEntry {
 struct JsonCaches {
     layouts: [JsonLayoutEntry; JSON_LAYOUTS],
     protos: Option<(Option<ObjectId>, Option<ObjectId>, u32, u8)>,
-    buf: Vec<u8>,
     parse_shapes: Option<Box<crate::builtins::json_codec::JsonShapeCache>>,
 }
 
@@ -301,7 +300,6 @@ impl JsonCaches {
         Self {
             layouts: core::array::from_fn(|_| JsonLayoutEntry::EMPTY),
             protos: None,
-            buf: Vec::new(),
             parse_shapes: None,
         }
     }
@@ -619,33 +617,8 @@ impl NameLists {
     pub(crate) fn json_layout_slot(shape: ShapeId) -> usize {
         (shape.0.wrapping_mul(0x9E37_79B1) >> (u32::BITS - 9)) as usize
     }
-    pub(crate) fn json_stringify_parts(
-        &mut self,
-    ) -> (&mut [JsonLayoutEntry; JSON_LAYOUTS], Vec<u8>) {
-        let json = self.json_mut();
-        let buf = core::mem::take(&mut json.buf);
-        (&mut json.layouts, buf)
-    }
-    pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
-        if buf.capacity() > 0 && buf.capacity() <= 4096 {
-            self.json_mut().buf = buf;
-        }
-    }
-    /// Probes cached enumerable string keys for `shape` without mutating cache tables.
-    /// Returns `None` on a miss or when the shape requires general property enumeration.
-    #[inline]
-    pub(crate) fn probe_shape_keys(&self, shape: ShapeId) -> Option<Arc<[ShapeKey]>> {
-        if !shape.is_dynamic() {
-            return None;
-        }
-        let entry = &self.tables()?.shape_keys[Self::shape_slot(shape)];
-        if entry.shape != shape {
-            return None;
-        }
-        match &entry.keys {
-            ShapeKeys::Plain(keys) => Some(Arc::clone(keys)),
-            ShapeKeys::Unsuitable | ShapeKeys::Empty => None,
-        }
+    pub(crate) fn json_layouts_mut(&mut self) -> &mut [JsonLayoutEntry; JSON_LAYOUTS] {
+        &mut self.json_mut().layouts
     }
     pub(crate) fn json_parse_shapes_mut(
         &mut self,
@@ -676,16 +649,17 @@ impl Vm {
         &mut [JsonLayoutEntry; JSON_LAYOUTS],
         Vec<u8>,
     ) {
-        let (layouts, buf) = self.name_lists.json_stringify_parts();
+        let buf = self.scratch.take_bytes();
+        let layouts = self.name_lists.json_layouts_mut();
         (&mut self.heap, &mut self.atoms, layouts, buf)
     }
 
     pub(crate) fn return_json_buf(&mut self, buf: Vec<u8>) {
-        self.name_lists.return_json_buf(buf);
+        self.scratch.put_bytes(buf);
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn find_own_keys(vm: &Vm, shape: ShapeId) -> Option<(ObjectId, ElementsId)> {
     let tables = vm.name_lists.tables()?;
     let entry = tables.own_keys[NameLists::shape_slot(shape)];
@@ -710,6 +684,7 @@ pub(crate) fn insert_own_keys(vm: &mut Vm, shape: ShapeId, list: ObjectId, eleme
 
 /// Returns a cached split array when the input, separator, limit and GC count still match.
 /// A collection bumps `gc_count`, so stale `StringId` reuse cannot false-hit here.
+#[inline]
 pub(crate) fn find_split(
     vm: &Vm,
     input: StringId,

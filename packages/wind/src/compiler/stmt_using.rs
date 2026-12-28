@@ -183,6 +183,28 @@ impl<'a> Compiler<'a> {
         self.enter_prepared_using_scope(ctx, span)
     }
 
+    /// Opens the finalizer trap shared by a `using` scope and an async iterator loop. The state
+    /// register starts normal and the handler runs the finalizer on a throw. Returns the try
+    /// start, try end, trap and finally labels.
+    #[optimize(size)]
+    pub(super) fn open_finalizer_trap(
+        &mut self,
+        ctx: &mut Ctx,
+        state_reg: u8,
+        value_reg: u8,
+        throw_reg: u8,
+        span: Span,
+    ) -> Result<(usize, usize, usize, usize), JsError> {
+        self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
+        let try_start = self.new_label();
+        let try_end = self.new_label();
+        let trap_label = self.new_label();
+        let finally_label = self.new_label();
+        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
+        self.push_handler(try_start, try_end, trap_label, throw_reg);
+        Ok((try_start, try_end, trap_label, finally_label))
+    }
+
     #[optimize(size)]
     pub(super) fn enter_prepared_using_scope(
         &mut self,
@@ -194,13 +216,8 @@ impl<'a> Compiler<'a> {
         let capture_base = self.ctx().capture_events;
         let base = self.alloc_hidden_locals(4, span)?;
         let (state_reg, value_reg, throw_reg, error_reg) = (base, base + 1, base + 2, base + 3);
-        self.emit_number(state_reg, f64::from(STATE_NORMAL), span)?;
-        let try_start = self.new_label();
-        let try_end = self.new_label();
-        let trap_label = self.new_label();
-        let finally_label = self.new_label();
-        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
-        self.push_handler(try_start, try_end, trap_label, throw_reg);
+        let (try_start, try_end, trap_label, _) =
+            self.open_finalizer_trap(ctx, state_reg, value_reg, throw_reg, span)?;
         self.bind_label(try_start);
         Ok(UsingEnter {
             throw_reg,
@@ -387,7 +404,8 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(8, span)?;
         let (key, flag, name_reg) = (base + 5, base + 6, base + 7);
-        let object_atom = self.atoms.intern("Object");
+        let raw = self.atoms.intern("Object");
+        let object_atom = self.global_atom(raw);
         let object_idx = self.chunk_atom_idx(object_atom)?;
         self.emit_abx(Opcode::GetGlobalIc, base + 1, object_idx, span);
         let define_atom = self.atoms.intern("defineProperty");
@@ -498,7 +516,8 @@ impl<'a> Compiler<'a> {
             self.emit_jmp_label(done, span);
             self.bind_label(is_throw);
             let base = self.alloc_temps(3, span)?;
-            let atom = self.atoms.intern("SuppressedError");
+            let raw = self.atoms.intern("SuppressedError");
+            let atom = self.global_atom(raw);
             let idx = self.chunk_atom_idx(atom)?;
             self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
             self.emit_mov(base + 1, error_reg, span);

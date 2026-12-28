@@ -381,7 +381,7 @@ fn large_maps_keep_their_order_while_keys_come_and_go() {
 fn has_own_answers_for_shapes_dicts_elements_and_accessors() {
     let mut engine = Engine::new().expect("engine");
     let setup = "
-        const sym = Symbol('s'), missSym = Symbol('m');
+        const sym = Symbol.toStringTag, missSym = Symbol('m');
         const proto = { inh: 9 };
         const shaped = Object.create(proto);
         shaped.a = 1; shaped.u = undefined; shaped[sym] = 2;

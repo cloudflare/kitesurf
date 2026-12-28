@@ -15,7 +15,6 @@ mod elements;
 mod entry_arrays;
 pub(crate) mod external;
 pub(crate) mod header;
-pub(crate) mod literal_sites;
 mod ordered;
 mod outside;
 mod own_elements;
@@ -24,6 +23,7 @@ mod pages;
 mod parts;
 pub mod promise;
 pub(crate) mod room;
+mod spare_elements;
 mod trace;
 mod trim;
 mod unswept;
@@ -39,11 +39,11 @@ pub use data::{
 };
 pub use upval_slab::UpvalListId;
 pub(crate) use data::{RegExpLookups, RegExpProtocol};
-pub use elements::{ElementsArena, ElementsKind, SparseElements};
+pub use elements::{DenseView, ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
 pub(crate) use promise::{
-    AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
-    NativeSlots, Phase, Reaction, ReactionTarget,
+    AsyncQueue, AsyncRequest, AsyncStage, AsyncState, Completion, NativeSlots, Phase, Reaction,
+    ReactionTarget,
 };
 pub use promise::{PromiseData, PromiseState};
 pub use room::{
@@ -53,7 +53,6 @@ pub use room::{
 pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
-pub(crate) use literal_sites::NEW_OBJECT_LEARN;
 pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
@@ -172,7 +171,7 @@ pub struct Heap {
     pub strings: StringArena,
     /// Strings made from property names. This does not keep them alive, so a collection drops
     /// the ones that nothing else refers to.
-    pub(crate) key_strings: FxHashMap<Atom, StringId>,
+    pub(crate) key_strings: Vec<StringId>,
     pub shapes: ShapeTable,
     pub(crate) symbols: Arena<SymbolData>,
     pub(crate) bigints: Arena<BigInt>,
@@ -209,8 +208,31 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
-    pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
+}
+
+/// Sentinel for an atom without a cached property-name string.
+pub(crate) const NO_KEY_STRING: StringId = StringId(u32::MAX);
+
+/// Returns the cached property-name string of `atom`, if one is alive.
+pub(crate) fn key_string(key_strings: &[StringId], atom: Atom) -> Option<StringId> {
+    if atom.is_symbol() {
+        return None;
+    }
+    let id = *key_strings.get(atom.as_u32() as usize)?;
+    (id != NO_KEY_STRING).then_some(id)
+}
+
+/// Caches the property-name string `id` for `atom`.
+pub(crate) fn set_key_string(key_strings: &mut Vec<StringId>, atom: Atom, id: StringId) {
+    if atom.is_symbol() {
+        return;
+    }
+    let index = atom.as_u32() as usize;
+    if key_strings.len() <= index {
+        key_strings.resize(index + 1, NO_KEY_STRING);
+    }
+    key_strings[index] = id;
 }
 
 impl Default for Heap {
@@ -235,7 +257,7 @@ impl Heap {
             pages: pages::Pages::default(),
             allocs_since_gc: [0; SLAB_CLASSES],
             strings: StringArena::new(),
-            key_strings: FxHashMap::default(),
+            key_strings: Vec::new(),
             shapes: ShapeTable::new(),
             symbols: Arena::new(),
             bigints: Arena::new(),
@@ -272,7 +294,6 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
-            literal_sites: None,
             unswept: None,
         }
     }
@@ -744,6 +765,7 @@ impl Heap {
 
     /// Allocates an empty ordinary instance without passing a 32-byte header on the stack.
     /// Inlining this into slot-specialized constructors removes VM bounds checks and sret spills.
+    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     #[cfg_attr(feature = "gc_zeal", allow(dead_code))]
     pub(crate) fn alloc_ordinary_empty(
@@ -751,51 +773,41 @@ impl Heap {
         class: SlabClass,
         proto: Option<ObjectId>,
     ) -> ObjectId {
-        #[cfg(feature = "gc_zeal")]
-        {
-            let mut header = ObjHeader::new(ObjectKind::Ordinary);
-            header.shape = ShapeId::EMPTY;
-            header.proto = proto;
-            self.alloc_object(class, header)
-        }
-        #[cfg(not(feature = "gc_zeal"))]
-        {
-            let granule = self.take_granule(class);
-            let proto_raw = proto.map_or(0, ObjectId::raw);
-            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
-            let word3 = u64::from(FLAG_EXTENSIBLE)
-                | (u64::from(ObjectKind::Ordinary as u8) << 16)
-                | (u64::from(class.inline_slots()) << 24);
-            let start = granule as usize;
-            let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
-            cells[0] = [word0, 0];
-            cells[1] = [0, word3];
-            let undef = [Value::UNDEFINED.to_bits(); 2];
-            match class {
-                SlabClass::Class0 => {}
-                SlabClass::Class1 => cells[2] = undef,
-                SlabClass::Class2 => {
-                    cells[2] = undef;
-                    cells[3] = undef;
-                }
-                SlabClass::Class3 => {
-                    cells[2] = undef;
-                    cells[3] = undef;
-                    cells[4] = undef;
-                }
-                SlabClass::Class4 => {
-                    cells[2] = undef;
-                    cells[3] = undef;
-                    cells[4] = undef;
-                    cells[5] = undef;
-                }
+        let granule = self.take_granule(class);
+        let proto_raw = proto.map_or(0, ObjectId::raw);
+        let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+        let word3 = u64::from(FLAG_EXTENSIBLE)
+            | (u64::from(ObjectKind::Ordinary as u8) << 16)
+            | (u64::from(class.inline_slots()) << 24);
+        let start = granule as usize;
+        let cells = &mut self.cells[start..start + class.granules_per_cell() as usize];
+        cells[0] = [word0, 0];
+        cells[1] = [0, word3];
+        let undef = [Value::UNDEFINED.to_bits(); 2];
+        match class {
+            SlabClass::Class0 => {}
+            SlabClass::Class1 => cells[2] = undef,
+            SlabClass::Class2 => {
+                cells[2] = undef;
+                cells[3] = undef;
             }
-            self.live_bytes += class.cell_bytes() as usize;
-            self.alloc_count += 1;
-            let index = class.index();
-            self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
-            ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+            SlabClass::Class3 => {
+                cells[2] = undef;
+                cells[3] = undef;
+                cells[4] = undef;
+            }
+            SlabClass::Class4 => {
+                cells[2] = undef;
+                cells[3] = undef;
+                cells[4] = undef;
+                cells[5] = undef;
+            }
         }
+        self.live_bytes += class.cell_bytes() as usize;
+        self.alloc_count += 1;
+        let index = class.index();
+        self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
     }
 
     /// Allocates a dictionary object.

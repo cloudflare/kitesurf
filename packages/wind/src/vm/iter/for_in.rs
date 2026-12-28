@@ -361,7 +361,7 @@ fn collect_names(vm: &Vm, id: ObjectId) -> Option<(Names, bool)> {
         current = vm.heap.proto_of(id);
     }
     let all_own = own == names.len();
-    indices.sort_unstable();
+    crate::cold_sort::cold_sort_u64(&mut indices);
     names.insert_many(0, indices.into_iter().map(|packed| Atom(packed as u32)));
     Some((names, all_own))
 }
@@ -399,7 +399,7 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
         kind => (0..kind.len()).filter(present).collect(),
     };
     if matches!(stored, ElementsKind::Sparse(_)) {
-        indices.sort_unstable();
+        crate::cold_sort::cold_sort_u32(&mut indices, &mut |left, right| left.cmp(&right));
     }
     let fast = *shape != NO_SHAPE;
     let mut items = Vec::with_capacity(1 + indices.len() * if fast { 2 } else { 1 } + names.len());
@@ -544,7 +544,7 @@ fn write_fast_list(
     pin.set_reg(d + 3, Value::from_i32(list_elems.raw() as i32));
 }
 
-/// Steps an unchanged dynamic-shape `for-in` loop in `loop_ops::run`, returning the word
+/// Steps an unchanged dynamic-shape `for-in` loop in `ext::fast_step`, returning the word
 /// offset from `ipc` (2 to continue, `2 + delta` on exit) or `None` to fall back.
 pub(crate) fn for_in_next_fast(
     vm: &mut Vm,
@@ -765,25 +765,20 @@ pub(crate) fn for_in_next_register(
 ) -> Result<(), JsError> {
     let slot = site.base + usize::from(site.iter_reg);
     let cursor = vm.regs.get(slot + 1).copied().unwrap_or(Value::UNDEFINED);
-    let (value, done) = if let Some(pos) = cursor.as_i32() {
-        let target = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-        let list = vm.regs.get(slot + 2).copied().unwrap_or(Value::UNDEFINED);
-        let (value, done, next) = for_in_next_parts(vm, host, target, pos, list)?;
-        if done {
-            clear_for_in_regs(vm, slot);
-        } else if let Some(reg) = vm.regs.get_mut(slot + 1) {
-            *reg = Value::from_i32(next);
+    let (value, done) = match cursor.as_i32() {
+        Some(pos) => {
+            let target = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+            let list = vm.regs.get(slot + 2).copied().unwrap_or(Value::UNDEFINED);
+            let (value, done, next) = for_in_next_parts(vm, host, target, pos, list)?;
+            if !done && let Some(reg) = vm.regs.get_mut(slot + 1) {
+                *reg = Value::from_i32(next);
+            }
+            (value, done)
         }
-        (value, done)
-    } else {
-        let token = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-        let (value, done) = iter_next(vm, host, token)?;
-        if done {
-            clear_for_in_regs(vm, slot);
-        }
-        (value, done)
+        None => (Value::UNDEFINED, true),
     };
     if done {
+        clear_for_in_regs(vm, slot);
         *pc = (i64::from(site.instr_pc) + 2 + super::super::sign_extend_24(site.payload)) as u32;
     } else if let Some(reg) = vm.regs.get_mut(site.base + usize::from(site.val_reg)) {
         *reg = value;

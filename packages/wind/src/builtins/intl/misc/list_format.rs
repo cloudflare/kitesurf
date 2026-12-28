@@ -4,18 +4,16 @@
 
 //! `Intl.ListFormat` formatting, parts, and resolved options.
 
-use super::super::formatter::{choice, fields};
+use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::parts::Parts;
 use super::super::{
-    BRAND_LIST_FORMAT, DEFAULT_LOCALE, Host, add_method, canonicalize_locale_list,
-    canonicalize_tag, finish_instance, install_constructor, new_object, object_proto,
-    options_object_strict, receiver_for_call, set_data_prop,
+    BRAND_LIST_FORMAT, Field, Host, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, install_intl_class, options_object_strict, receiver_for_call, requested_parts,
 };
-use super::supported_locales_of_common;
 use crate::atom::Atom;
 use crate::builtins::collections::array_fast_path_ok;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
-use crate::builtins::{R, arg, array_get, array_len, err, sval, to_text, with_roots};
+use crate::builtins::{R, arg, array_get, array_len, err, to_text, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::ObjectKind;
 use crate::value::{ObjectId, Value};
@@ -25,12 +23,11 @@ fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     let receiver = receiver_for_call(vm, host, this, list_format_ctor, "ListFormat", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    locale_matcher(vm, host, options)?;
     let kinds = &["conjunction", "disjunction", "unit"];
     let kind = choice(vm, host, options, "type", kinds)?;
     let style = choice(vm, host, options, "style", &["long", "short", "narrow"])?;
-    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
-    let parsed = canonicalize_tag(requested).unwrap_or_default();
+    let parsed = requested_parts(&locales);
     let state = [
         super::super::resolved_locale_id(&parsed)
             .to_string()
@@ -186,50 +183,24 @@ fn list_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 fn list_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     formatted_list(vm, host, this, args)?.to_array(vm)
 }
+#[rustfmt::skip]
+const RESOLVED_FIELDS: &[Field] = &[
+    Field::Text("locale", 0, "en"), Field::Text("type", 1, "conjunction"),
+    Field::Text("style", 2, "long"),
+];
 fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_LIST_FORMAT)?;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "type",
-            fields.get(1).map(String::as_str).unwrap_or("conjunction"),
-        )?;
-        put(
-            vm,
-            "style",
-            fields.get(2).map(String::as_str).unwrap_or("long"),
-        )?;
-        Ok(object)
+        let out = ResolvedOptions::new(vm);
+        out.fields(vm, &fields, RESOLVED_FIELDS)?;
+        Ok(out.finish())
     })
 }
+#[inline(never)]
 pub(in super::super) fn install_list_format(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "ListFormat", list_format_ctor, proto, 0);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "format", list_format_call, 1);
-    add_method(vm, pv, "formatToParts", list_format_to_parts, 1);
-    add_method(vm, pv, "resolvedOptions", list_resolved, 0);
-    add_method(
-        vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
-    );
-    super::super::define_to_string_tag(vm, proto, "Intl.ListFormat");
+    install_intl_class(vm, intl, "ListFormat", list_format_ctor, 0, |vm, pv| {
+        add_method(vm, pv, "format", list_format_call, 1);
+        add_method(vm, pv, "formatToParts", list_format_to_parts, 1);
+        add_method(vm, pv, "resolvedOptions", list_resolved, 0);
+    });
 }

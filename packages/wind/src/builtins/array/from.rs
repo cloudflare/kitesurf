@@ -8,27 +8,6 @@ use super::*;
 use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
-#[optimize(size)]
-pub(super) fn array_of(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        root_args(vm, args);
-        let len = args.len() as u64;
-        let target = construct_with_len(vm, host, this, len)?;
-        vm.root_temp(target);
-        for (index, &item) in args.iter().enumerate() {
-            create_data_property_or_throw(vm, host, target, index as u64, item)?;
-        }
-        set_length(vm, host, target, len)?;
-        Ok(target)
-    })
-}
-
-#[optimize(size)]
 pub(super) fn array_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -93,10 +72,11 @@ pub(super) fn array_from(
                 vm.root_temp(next);
                 let mut out = Vec::new();
                 if crate::vm::collect_js_iterator(vm, host, iterator, next, &mut out)? {
-                    return Ok(crate::vm::new_array(
-                        vm,
-                        array_ops::kind_from_values_owned(out),
-                    ));
+                    let kind = array_ops::kind_from_values_owned(out);
+                    // `new_array` allocates the array after its elements, so values in `kind`
+                    // must stay rooted here even if `collect_js_iterator` popped its roots.
+                    root_kind_values(vm, &kind);
+                    return Ok(crate::vm::new_array(vm, kind));
                 }
                 let target = array_with_len(vm, 0)?;
                 vm.root_temp(target);
@@ -126,7 +106,7 @@ pub(super) fn array_from(
     })
 }
 
-fn from_plain_set_mapped(
+pub(crate) fn from_plain_set_mapped(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     items: Value,
@@ -152,7 +132,7 @@ fn from_plain_set_mapped(
         vm.root_temp(target);
         let target_id = target.as_object().expect("array");
         let elements_id = vm.heap.elements_of(target_id).expect("packed elements");
-        with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
+        with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
             let mut cursor = 0u64;
             let mut index = 0u64;
             loop {
@@ -164,9 +144,9 @@ fn from_plain_set_mapped(
                     payload,
                     &mut cursor,
                 ) else {
-                    return Ok(target);
+                    return Ok(());
                 };
-                let mapped = match mapper.call(vm, host, [value, index_key(index)]) {
+                let mapped = match mapper.call(vm, host, &[value, index_key(index)]) {
                     Ok(mapped) => mapped,
                     Err(error) => {
                         close_plain_set_on_error(vm, host, items, cursor, &error);
@@ -193,7 +173,8 @@ fn from_plain_set_mapped(
                     .checked_add(1)
                     .ok_or_else(|| err(ErrorKind::RangeError, "Invalid array length"))?;
             }
-        })
+        })?;
+        Ok(target)
     })
 }
 
@@ -299,9 +280,15 @@ fn with_mapper<T>(
     this_arg: Value,
     body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, Option<&Callback>) -> R<T>,
 ) -> R<T> {
-    with_callback(vm, host, mapfn, this_arg, |vm, host, mapper| {
-        body(vm, host, (!mapfn.is_undefined()).then_some(mapper))
-    })
+    let mut body = Some(body);
+    let mut out = None;
+    with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
+        if let Some(run) = body.take() {
+            out = Some(run(vm, host, (!mapfn.is_undefined()).then_some(mapper))?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
 }
 
 #[optimize(size)]
@@ -394,7 +381,7 @@ fn store_mapped(
     value: Value,
 ) -> R<()> {
     let mapped = match mapper {
-        Some(mapper) => mapper.call(vm, host, [value, index_key(index)])?,
+        Some(mapper) => mapper.call(vm, host, &[value, index_key(index)])?,
         None => value,
     };
     vm.root_temp(mapped);
@@ -772,6 +759,174 @@ mod tests {
         assert_eq!(
             crate::eval_fresh(source).expect("plain set protocol"),
             "9/9/10|8/8|7/7|20,30/20,30|v:10,ret:20:false,err:boom"
+        );
+    }
+
+    use crate::eval_fresh;
+
+    fn check(source: &str, expected: &str) {
+        let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
+        assert_eq!(actual, expected, "{source}");
+    }
+
+    #[test]
+    fn array_from_plain_args_and_midloop_mutations() {
+        check(
+            r#"
+        const out1 = [];
+        Array.from({ length: 4 }, function (v, k) {
+            out1.push(this.tag + ":" + v + ":" + k + ":" + arguments.length);
+        }, { tag: "T" });
+        const zero = Array.from({ length: 0 }, () => { throw new Error("no"); }).length;
+        const nullProto = Object.assign(Object.create(null), { length: 3 });
+        const even = Array.from(nullProto, (_, i) => i * 2).join(",");
+        const tagged = Array.from({ length: 3, tag: "x" }, (_, i) => i + 1).join(",");
+        [out1.join(","), zero, even, tagged].join("|")
+        "#,
+            "T:undefined:0:2,T:undefined:1:2,T:undefined:2:2,T:undefined:3:2|0|0,2,4|1,2,3",
+        );
+        check(
+            r#"
+        const obj = { length: 4 };
+        const a = Array.from(obj, function (v, k) {
+            if (k === 1) obj[2] = 99;
+            return v;
+        });
+        const obj2 = { length: 3 };
+        const b = Array.from(obj2, function (v, k) {
+            if (k === 0) Object.defineProperty(Object.prototype, "1", { value: 77, configurable: true });
+            return v;
+        });
+        delete Object.prototype[1];
+        const obj3 = { length: 3 };
+        const c = Array.from(obj3, function (v, k) {
+            if (k === 0) Object.setPrototypeOf(obj3, { 2: 55 });
+            return v;
+        });
+        const show = (list) => list.map((v) => String(v)).join(",");
+        [show(a), show(b), show(c)].join("|")
+        "#,
+            "undefined,undefined,99,undefined|undefined,77,undefined|undefined,undefined,55",
+        );
+    }
+
+    #[test]
+    fn array_from_subclass_species_setter_proxy_getter_and_errors() {
+        check(
+            r#"
+        class Sub extends Array {}
+        const sub = Sub.from({ length: 2 }, (_, i) => i + 10);
+        const first = [sub instanceof Sub, sub.join(",")].join(":");
+
+        Object.defineProperty(Array, Symbol.species, {
+            get() { throw new Error("species"); },
+            configurable: true,
+        });
+        const second = Array.from({ length: 2 }, (_, i) => i).join(",");
+
+        let setterCalls = 0;
+        Object.defineProperty(Array.prototype, "0", {
+            set() { setterCalls++; },
+            configurable: true,
+        });
+        const made = Array.from({ length: 2 }, (_, i) => i + 5);
+        const third = setterCalls + ":" + made.join(",");
+        delete Array.prototype[0];
+
+        const log = [];
+        const proxy = new Proxy({ length: 2 }, {
+            get(target, key) { log.push(String(key)); return target[key]; },
+        });
+        const fourth = Array.from(proxy, (v, i) => String(v) + i).join(",");
+
+        const getter = {
+            get length() { log.push("lenG"); return 2; },
+        };
+        const fifth = Array.from(getter, (v, i) => i).join(",");
+        const sixth = log.join(",");
+        delete Array[Symbol.species];
+
+        [first, second, third, fourth, fifth, sixth].join("|")
+        "#,
+            "true:10,11|0,1|0:5,6|undefined0,undefined1|0,1|Symbol(Symbol.iterator),length,0,1,lenG",
+        );
+        check(
+            r#"
+        Object.prototype[Symbol.iterator] = function* () { yield 10; yield 21; };
+        let iter;
+        try {
+            iter = Array.from({ length: 2 }).join(",");
+        } finally {
+            delete Object.prototype[Symbol.iterator];
+        }
+        let nonCallable;
+        try {
+            Array.from({ length: 2 }, 123);
+            nonCallable = "no";
+        } catch (e) {
+            nonCallable = e.name;
+        }
+        let thrown;
+        try {
+            Array.from({ length: 3 }, () => { throw new RangeError("stop"); });
+            thrown = "no";
+        } catch (e) {
+            thrown = e.name + ":" + e.message;
+        }
+        [iter, nonCallable, thrown].join("|")
+        "#,
+            "10,21|TypeError|RangeError:stop",
+        );
+    }
+
+    #[test]
+    fn array_from_js_iterator_keeps_fresh_values_across_gc() {
+        check(
+            r#"
+        const multi = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return {
+                    next() {
+                        if (i >= 4) return { value: undefined, done: true };
+                        const v = "item:" + i++;
+                        return { value: v, done: false };
+                    },
+                };
+            },
+        };
+        const single = {
+            [Symbol.iterator]() {
+                let done = false;
+                return {
+                    next() {
+                        if (done) return { value: undefined, done: true };
+                        done = true;
+                        const n = 1 + 2;
+                        return { value: "only:" + n, done: false };
+                    },
+                };
+            },
+        };
+        const objs = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return {
+                    next() {
+                        if (i >= 4) return { value: undefined, done: true };
+                        const o = { tag: "obj:" + i++ };
+                        return { value: o, done: false };
+                    },
+                };
+            },
+        };
+        [
+            Array.from(multi).join(","),
+            Array.from(single).join(","),
+            Array.from(objs).map((o) => o.tag).join(","),
+        ].join("|")
+        "#,
+            "item:0,item:1,item:2,item:3|only:3|obj:0,obj:1,obj:2,obj:3",
         );
     }
 }

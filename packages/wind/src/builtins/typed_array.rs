@@ -16,15 +16,15 @@ use methods::*;
 
 use super::meta::{
     MethodImpl, MethodSpec, define_method_native, install_builtin_ctor, install_getter_atom,
-    install_magic_getters, install_methods, install_prop_table, link_builtin_ctor,
+    install_magic_getters, install_method_one, install_prop_table, link_builtin_ctor,
     lock_ctor_prototype, tag_ctor,
 };
 use super::object::{b, define_data};
 use super::symbol::{SYMBOL_ITERATOR, SYMBOL_TO_STRING_TAG};
-use super::typed_array_ops::TypedArrayKind as Kind;
+use super::typed_array_ops::{KIND_TABLE, TypedArrayKind as Kind};
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
-use crate::builtins::{R, arg, ctor, method, set_prop, sval, to_bool, to_text, with_roots};
+use crate::builtins::{R, arg, ctor, method, set_prop, sval, to_bool, with_roots};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::realm::Intrinsics;
@@ -40,29 +40,6 @@ type HostRef<'a> = &'a mut dyn HostHooks<Vm>;
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 
 const DETACHED: &str = "detached ArrayBuffer";
-
-/// Constructor name and kind for each typed array, in installation order.
-const KIND_SPECS: [(&str, Kind); 12] = [
-    ("Int8Array", Kind::Int8),
-    ("Uint8Array", Kind::Uint8),
-    ("Uint8ClampedArray", Kind::Uint8Clamped),
-    ("Int16Array", Kind::Int16),
-    ("Uint16Array", Kind::Uint16),
-    ("Int32Array", Kind::Int32),
-    ("Uint32Array", Kind::Uint32),
-    ("Float16Array", Kind::Float16),
-    ("Float32Array", Kind::Float32),
-    ("Float64Array", Kind::Float64),
-    ("BigInt64Array", Kind::BigInt64),
-    ("BigUint64Array", Kind::BigUint64),
-];
-
-fn kind_name(kind: Kind) -> &'static str {
-    KIND_SPECS
-        .iter()
-        .find(|spec| spec.1 == kind)
-        .map_or("", |spec| spec.0)
-}
 
 fn ta_intrinsic_ctor(_vm: &mut Vm, _: HostRef<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(te("%TypedArray% is not directly constructible"))
@@ -80,7 +57,7 @@ fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<
         return Ok(Value::UNDEFINED);
     };
     match Kind::from_code(view.kind) {
-        Some(kind) => Ok(sval(vm, kind_name(kind))),
+        Some(kind) => Ok(sval(vm, kind.name())),
         None => Ok(Value::UNDEFINED),
     }
 }
@@ -103,35 +80,8 @@ fn ta_entries(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Val
 }
 
 fn ta_to_locale_string(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let parts = ta_checked(vm, this)?;
-    let len = parts.view.length;
-    if len == 0 {
-        return Ok(sval(vm, ""));
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let mut out = String::new();
-        for index in 0..len {
-            if index > 0 {
-                out.push(',');
-            }
-            if !has_iter_index(vm, this, index)? {
-                continue;
-            }
-            let value = get_iter_value(vm, host, this, index)?;
-            if value.is_undefined() {
-                continue;
-            }
-            vm.root_temp(value);
-            let atom = vm.atoms.intern("toLocaleString");
-            let func = get_property(vm, host, value, atom)?;
-            let locale_args = [arg(args, 0), arg(args, 1)];
-            let text_value = vm.call_value(func, value, &locale_args, host)?;
-            vm.root_temp(text_value);
-            out.push_str(&to_text(vm, host, text_value)?);
-        }
-        Ok(sval(vm, &out))
-    })
+    let len = ta_checked(vm, this)?.view.length;
+    join_typed(vm, host, this, len, ",", args, JoinMode::Locale)
 }
 
 #[derive(Clone, Copy)]
@@ -342,28 +292,71 @@ fn ta_callback(
     })
 }
 
-macro_rules! ta_callbacks {
-    ($($name:ident => $mode:ident;)+) => {
-        $(
-            fn $name(vm: &mut Vm, h: &mut dyn HostHooks<Vm>, t: Value, a: &[Value]) -> R<Value> {
-                ta_callback(vm, h, t, a, CbMode::$mode)
-            }
-        )+
-    };
+#[derive(Clone, Copy)]
+enum TaImpl {
+    Direct(NativeFnPtr),
+    Callback(CbMode),
 }
 
-ta_callbacks! {
-    ta_map => Map;
-    ta_filter => Filter;
-    ta_for_each => ForEach;
-    ta_every => Every;
-    ta_some => Some;
-    ta_find => Find;
-    ta_find_index => FindIndex;
-    ta_find_last => FindLast;
-    ta_find_last_index => FindLastIndex;
-    ta_reduce => Reduce;
-    ta_reduce_right => ReduceRight;
+/// TypedArray prototype methods in installation order; the index is the magic value.
+const TA_METHOD_TABLE: &[(&str, TaImpl)] = &[
+    ("at", TaImpl::Direct(ta_at)),
+    ("set", TaImpl::Direct(ta_set)),
+    ("subarray", TaImpl::Direct(ta_subarray)),
+    ("slice", TaImpl::Direct(ta_slice)),
+    ("fill", TaImpl::Direct(ta_fill)),
+    ("copyWithin", TaImpl::Direct(ta_copyin)),
+    ("reverse", TaImpl::Direct(ta_reverse)),
+    ("sort", TaImpl::Direct(sort_typed)),
+    ("indexOf", TaImpl::Direct(ta_index_of)),
+    ("lastIndexOf", TaImpl::Direct(ta_rindex)),
+    ("includes", TaImpl::Direct(ta_includes)),
+    ("join", TaImpl::Direct(ta_join)),
+    ("toLocaleString", TaImpl::Direct(ta_to_locale_string)),
+    ("map", TaImpl::Callback(CbMode::Map)),
+    ("filter", TaImpl::Callback(CbMode::Filter)),
+    ("reduce", TaImpl::Callback(CbMode::Reduce)),
+    ("reduceRight", TaImpl::Callback(CbMode::ReduceRight)),
+    ("forEach", TaImpl::Callback(CbMode::ForEach)),
+    ("every", TaImpl::Callback(CbMode::Every)),
+    ("some", TaImpl::Callback(CbMode::Some)),
+    ("find", TaImpl::Callback(CbMode::Find)),
+    ("findIndex", TaImpl::Callback(CbMode::FindIndex)),
+    ("findLast", TaImpl::Callback(CbMode::FindLast)),
+    ("findLastIndex", TaImpl::Callback(CbMode::FindLastIndex)),
+    ("keys", TaImpl::Direct(ta_keys)),
+    ("values", TaImpl::Direct(ta_values)),
+    ("entries", TaImpl::Direct(ta_entries)),
+    ("toReversed", TaImpl::Direct(ta_reversed)),
+    ("toSorted", TaImpl::Direct(ta_to_sorted)),
+    ("with", TaImpl::Direct(ta_with)),
+];
+
+/// Runs the external-buffer guard once, then the method body.
+fn ta_dispatch(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> R<Value> {
+    let (name, imp) = TA_METHOD_TABLE[magic as usize];
+    if let Some(result) = view::external_typed_call(vm, host, this, name, args) {
+        return result;
+    }
+    match imp {
+        TaImpl::Direct(func) => func(vm, host, this, args),
+        TaImpl::Callback(mode) => ta_callback(vm, host, this, args, mode),
+    }
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn install_ta_methods(vm: &mut Vm, host: HostRef<'_>, target: Value) {
+    for (index, &(name, _)) in TA_METHOD_TABLE.iter().enumerate() {
+        let spec = MethodSpec::magic(name, ta_dispatch, index as u16);
+        let _ = install_method_one(vm, host, target, spec);
+    }
 }
 
 #[inline(never)]
@@ -410,58 +403,6 @@ fn install_ta_ctor(
     tag_ctor(vm, ctor_value, TAG_TA + u64::from(kind.code()));
     set_prop(vm, host, ctor_value, "BYTES_PER_ELEMENT", size);
     (proto, ctor_value.as_object())
-}
-
-macro_rules! external_guards {
-    ($($wrap:ident, $orig:ident, $name:literal;)+) => {
-        $(
-            fn $wrap(
-                vm: &mut Vm,
-                host: &mut dyn HostHooks<Vm>,
-                this: Value,
-                args: &[Value],
-            ) -> R<Value> {
-                if let Some(result) = view::external_typed_call(vm, host, this, $name, args) {
-                    return result;
-                }
-                $orig(vm, host, this, args)
-            }
-        )+
-        const TA_METHODS: &[MethodSpec] = &[$(MethodSpec::direct($name, $wrap)),+];
-    };
-}
-
-external_guards! {
-    ta_at_x, ta_at, "at";
-    ta_set_x, ta_set, "set";
-    ta_subarray_x, ta_subarray, "subarray";
-    ta_slice_x, ta_slice, "slice";
-    ta_fill_x, ta_fill, "fill";
-    ta_copyin_x, ta_copyin, "copyWithin";
-    ta_reverse_x, ta_reverse, "reverse";
-    ta_sort_x, ta_sort, "sort";
-    ta_index_of_x, ta_index_of, "indexOf";
-    ta_rindex_x, ta_rindex, "lastIndexOf";
-    ta_includes_x, ta_includes, "includes";
-    ta_join_x, ta_join, "join";
-    ta_to_locale_string_x, ta_to_locale_string, "toLocaleString";
-    ta_map_x, ta_map, "map";
-    ta_filter_x, ta_filter, "filter";
-    ta_reduce_x, ta_reduce, "reduce";
-    ta_reduce_right_x, ta_reduce_right, "reduceRight";
-    ta_for_each_x, ta_for_each, "forEach";
-    ta_every_x, ta_every, "every";
-    ta_some_x, ta_some, "some";
-    ta_find_x, ta_find, "find";
-    ta_find_index_x, ta_find_index, "findIndex";
-    ta_find_last_x, ta_find_last, "findLast";
-    ta_find_last_index_x, ta_find_last_index, "findLastIndex";
-    ta_reversed_x, ta_reversed, "toReversed";
-    ta_to_sorted_x, ta_to_sorted, "toSorted";
-    ta_with_x, ta_with, "with";
-    ta_keys_x, ta_keys, "keys";
-    ta_values_x, ta_values, "values";
-    ta_entries_x, ta_entries, "entries";
 }
 
 const AB_GETTERS: &[(&str, u16)] = &[
@@ -560,7 +501,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         "get [Symbol.toStringTag]",
         MethodImpl::Direct(ta_to_string_tag),
     );
-    install_methods(vm, &mut host, ta_value, TA_METHODS);
+    install_ta_methods(vm, &mut host, ta_value);
     let values_atom = vm.atoms.intern("values");
     if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
         intrinsics.typed_array_values = values_fn.as_object();
@@ -602,10 +543,10 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 
     let mut protos = [None; 12];
     let mut ctors = [None; 12];
-    for (name, kind) in KIND_SPECS {
-        let (proto, ctor) = install_ta_ctor(vm, &mut host, name, kind, ta_proto, ta_ctor);
-        protos[kind.code() as usize] = Some(proto);
-        ctors[kind.code() as usize] = ctor;
+    for meta in KIND_TABLE {
+        let (proto, ctor) = install_ta_ctor(vm, &mut host, meta.name, meta.kind, ta_proto, ta_ctor);
+        protos[meta.kind.code() as usize] = Some(proto);
+        ctors[meta.kind.code() as usize] = ctor;
     }
 
     let dv_proto = install_data_view(vm, &mut host, object_proto);

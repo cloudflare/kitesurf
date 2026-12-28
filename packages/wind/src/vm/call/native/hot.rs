@@ -7,7 +7,7 @@
 
 use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd};
 use crate::builtins::collections::{keyed, weak};
-use crate::builtins::{date_math, math_ops};
+use crate::builtins::{date_math, math_ops, number_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, JsStringData};
@@ -126,6 +126,26 @@ fn read_this_arg1(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value)> {
         Some((this, first))
     } else {
         Some((*vm.regs.get(base)?, Value::UNDEFINED))
+    }
+}
+
+#[inline(always)]
+fn read_this_args2(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value, Value)> {
+    let base = window + 1;
+    match argc {
+        1 => {
+            let &[this, first] = vm.regs.get(base..base + 2)? else {
+                return None;
+            };
+            Some((this, first, Value::UNDEFINED))
+        }
+        0 => Some((*vm.regs.get(base)?, Value::UNDEFINED, Value::UNDEFINED)),
+        _ => {
+            let &[this, first, second] = vm.regs.get(base..base + 3)? else {
+                return None;
+            };
+            Some((this, first, second))
+        }
     }
 }
 
@@ -422,16 +442,22 @@ fn call_forward_hot(vm: &mut Vm, callee: Value, window: usize, argc: u8) -> Opti
 }
 
 #[inline(always)]
-fn global_num_pred(is_nan: bool, first: Value) -> HotOutcome {
-    let result = if first.is_undefined() {
-        is_nan
+fn global_num_pred(vm: &Vm, is_nan: bool, first: Value) -> HotOutcome {
+    let number = if first.is_undefined() {
+        f64::NAN
     } else if first.is_i32() || first.is_bool() || first.is_null() {
-        !is_nan
+        0.0
     } else if first.is_f64() {
-        let n = first.as_f64_unchecked();
-        if is_nan { n.is_nan() } else { n.is_finite() }
+        first.as_f64_unchecked()
+    } else if let Some(id) = first.as_string() {
+        vm.heap.strings.with_text(id, number_ops::string_to_number)
     } else {
         return HotOutcome::Fallback;
+    };
+    let result = if is_nan {
+        number.is_nan()
+    } else {
+        number.is_finite()
     };
     HotOutcome::Done(Packed::from_bits(bool_value(result).to_bits()))
 }
@@ -525,7 +551,61 @@ fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win
     }
     #[cfg(not(feature = "local-math-cold"))]
     {
+        let _ = exact;
         math_unary_host(vm, host, index, first, site_bits)
+    }
+}
+
+/// Calls an unmarked stateless built-in directly from the caller's window.
+/// Keeps general native functions off the cold forwarding path when their arguments are short.
+#[inline(never)]
+fn run_general_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+    win_sc: u64,
+) -> HotOutcome {
+    let Some(id) = callee.as_object() else {
+        return HotOutcome::Fallback;
+    };
+    let Some(native) = super::Native::find(vm, id) else {
+        return HotOutcome::Fallback;
+    };
+    let argc = (site_bits >> 8) as u8;
+    if native.forwards() || native.has_state || usize::from(argc) > super::FAST_ARGS {
+        return HotOutcome::Fallback;
+    }
+    let window = win_sc as u32 as usize;
+    let Some(entry) = vm.natives.get(native.index as usize).copied() else {
+        return HotOutcome::Fallback;
+    };
+    let resume_pc = (site_bits >> 32) as u32;
+    let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+    let caller_base = window - usize::from(site_bits as u8);
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    super::super::set_reg(vm, window, callee);
+    vm.safe_point(host);
+    let (this, first, second) = super::read_operands(vm, window, argc);
+    let extra = window + 4;
+    let get = |at: usize| vm.regs.get(at).copied().unwrap_or_default();
+    let few = [first, second, get(extra), get(extra + 1)];
+    match entry.invoke(vm, host, this, &few[..usize::from(argc)]) {
+        Ok(value) => HotOutcome::Done(Packed::from_bits(value.to_bits())),
+        Err(error) => {
+            let site = super::super::CallSite {
+                caller_base,
+                a: site_bits as u8,
+                argc,
+                instr_pc,
+                resume_pc,
+            };
+            HotOutcome::Done(Packed::from_call(super::failed(
+                vm, host, native, site, error,
+            )))
+        }
     }
 }
 
@@ -541,7 +621,7 @@ pub(in crate::vm::call) fn run_hot(
 ) -> HotOutcome {
     let sc = (win_sc >> 32) as u32;
     if sc == 0 {
-        return HotOutcome::Fallback;
+        return run_general_native(vm, host, callee, site_bits, win_sc);
     }
     if sc == Shortcut::DATE_NOW.0 {
         let val = number(date_math::time_clip(host.now_ms()));
@@ -582,9 +662,28 @@ pub(in crate::vm::call) fn run_hot(
                 IndexEqMode::SameValueZero,
             ))
         }
-        Shortcut::GLOBAL_IS_NAN => global_num_pred(true, arg_or_undef(vm, window, argc)),
-        Shortcut::GLOBAL_IS_FINITE => global_num_pred(false, arg_or_undef(vm, window, argc)),
-        Shortcut::OBJECT_ASSIGN if argc == 2 => {
+        Shortcut::GLOBAL_IS_NAN => global_num_pred(vm, true, arg_or_undef(vm, window, argc)),
+        Shortcut::GLOBAL_IS_FINITE => global_num_pred(vm, false, arg_or_undef(vm, window, argc)),
+        Shortcut::PARSE_INT => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return HotOutcome::Done(Packed::from_bits(Value::from_f64(f64::NAN).to_bits()));
+            };
+            let second = if argc >= 2 {
+                vm.regs.get(window + 3).copied().unwrap_or(Value::UNDEFINED)
+            } else {
+                Value::UNDEFINED
+            };
+            let val = super::parse::parse_int_leaf(vm, argc, first, second);
+            if !val.is_empty() {
+                HotOutcome::Done(Packed::from_bits(val.to_bits()))
+            } else {
+                done_or_fallback(super::parse::parse_int_shortcut(vm, argc, first, second))
+            }
+        }
+        Shortcut::OBJECT_ASSIGN => {
+            if argc != 2 {
+                return HotOutcome::Fallback;
+            }
             let Some((first, second)) = read_args2(vm, window, argc) else {
                 return HotOutcome::Fallback;
             };
@@ -596,11 +695,25 @@ pub(in crate::vm::call) fn run_hot(
                 HotOutcome::Fallback
             }
         }
+        Shortcut::PROMISE_THEN | Shortcut::PROMISE_CATCH | Shortcut::PROMISE_RESOLVE => {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
+                return HotOutcome::Fallback;
+            };
+            let bits = crate::builtins::promise::call_shortcut(
+                vm,
+                host,
+                sc - Shortcut::PROMISE_THEN.0,
+                this,
+                first,
+                second,
+            );
+            done_or_fallback(Value(bits))
+        }
         _ => HotOutcome::Rest,
     }
 }
 
-/// Runs mutating shortcuts `0xC0..=0xCC` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xD2` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -704,6 +817,39 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
+        }
+        Shortcut::STRING_SPLIT => {
+            crate::builtins::string::extra::split_shortcut_window(vm, window, argc)
+        }
+        Shortcut::OBJECT_KEYS => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::object::copy::copy_cached_keys(vm, id)
+        }
+        Shortcut::OBJECT_ENTRIES => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::object::copy::entries_shortcut(vm, id)
+        }
+        Shortcut::ARRAY_SLICE => {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::concat::slice_fast(vm, this, first, second)
+        }
+        Shortcut::ARRAY_CONCAT if argc == 1 => {
+            let Some((this, other)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::concat::concat_fast(vm, this, other)
+        }
+        Shortcut::JSON_PARSE if argc == 1 => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_string) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::json::json_parse_shortcut(vm, id)
         }
         _ => Value::EMPTY,
     }

@@ -477,6 +477,7 @@ fn math_sum_precise(
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_constants(vm: &mut Vm, host: &mut BuiltinHost, math: Value) {
     for (name, value) in CONSTANTS {
         super::set_prop(vm, host, math, name, Value::from_f64(value));
@@ -525,6 +526,7 @@ const METHODS: &[MethodSpec] = &[
 
 /// Installs the `Math` object constants and functions.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_math_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = BuiltinHost;
     let math_atom = vm.atoms.intern("Math");

@@ -102,9 +102,8 @@ fn promise_costs_are_records_and_jobs_not_closures() {
     }
 }
 
-/// Plain `all`/`allSettled` on plain arrays allocate only the combinator record, one function,
-/// and `race` over values that have settled allocates none.
-/// Other combinators or non-plain inputs also create the resolving pair.
+/// Plain `all` and `allSettled` on plain arrays allocate only the combinator record and one
+/// function; `race` over settled values allocates none. Self-hosted paths create the pair.
 #[test]
 fn combinators_create_no_functions_that_nobody_can_see() {
     let setup = "const done = Promise.resolve(1), no = Promise.reject(1), \
@@ -113,11 +112,11 @@ fn combinators_create_no_functions_that_nobody_can_see() {
         ("Promise.all([done, i, done]);", 1),
         ("Promise.allSettled([done, i, done]);", 1),
         ("Promise.allSettled([done, no, i]);", 1),
-        ("Promise.any([no, done]);", 3),
+        ("Promise.any([no, done]);", 2),
         ("Promise.race([done, i]);", 0),
-        ("Promise.all([own, done]);", 4),
-        ("Promise.allSettled([own, done]);", 5),
-        ("Promise.any([own, done]);", 4),
+        ("Promise.all([own, done]);", 2),
+        ("Promise.allSettled([own, done]);", 2),
+        ("Promise.any([own, done]);", 2),
         ("Promise.race([own, done]);", 2),
     ] {
         assert_eq!(cost_per_pass(setup, body).functions, expected, "{body}");
@@ -846,4 +845,40 @@ fn drain_slot_gc_in_rejection_handle_and_fuel_step() {
     let ran = realm.vm.eval_source("ran.join(',')", host).expect("ran");
     let ran = ran.as_string().expect("string");
     assert_eq!(realm.vm.heap.strings.to_rust_string_lossy(ran), "cb,p1");
+}
+
+#[test]
+fn all_settled_plain_and_fallback_results() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            var out = [];
+            Promise.allSettled([]).then(v => out.push("empty:" + JSON.stringify(v)));
+            Promise.allSettled([Promise.resolve(1), Promise.reject("e"), 3])
+              .then(v => out.push("settled:" + JSON.stringify(v)));
+            var res, rej;
+            var p1 = new Promise(r => { res = r; });
+            var p2 = new Promise((_, j) => { rej = j; });
+            Promise.allSettled([p1, p2, 9])
+              .then(v => out.push("pending:" + JSON.stringify(v)));
+            res("ok");
+            rej("bad");
+            Promise.allSettled([1, 2, 3])
+              .then(v => out.push("ints:" + JSON.stringify(v)));
+            Promise.allSettled(new Set([Promise.resolve("s")]))
+              .then(v => out.push("set:" + JSON.stringify(v)));
+            "#,
+        )
+        .expect("allSettled eval");
+    assert_eq!(
+        engine.eval_script("out.join('|')").expect("out"),
+        concat!(
+            r#"empty:[]|"#,
+            r#"settled:[{"status":"fulfilled","value":1},{"status":"rejected","reason":"e"},{"status":"fulfilled","value":3}]|"#,
+            r#"pending:[{"status":"fulfilled","value":"ok"},{"status":"rejected","reason":"bad"},{"status":"fulfilled","value":9}]|"#,
+            r#"ints:[{"status":"fulfilled","value":1},{"status":"fulfilled","value":2},{"status":"fulfilled","value":3}]|"#,
+            r#"set:[{"status":"fulfilled","value":"s"}]"#,
+        )
+    );
 }

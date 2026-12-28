@@ -465,22 +465,6 @@ impl PromiseData {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CombinatorKind {
-    All,
-    AllSettled,
-    Any,
-}
-
-/// What a combinator stores for an element. `allSettled` hands out one function per outcome,
-/// and both write the same slot, so whichever runs second finds it filled.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ElementOutcome {
-    Value,
-    Fulfilled,
-    Rejected,
-}
-
 /// State of a function that the engine creates for one promise operation or module.
 /// `FLAG_EXOTIC` on a native function says that its payload is an index of one of these.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -507,17 +491,11 @@ pub(crate) enum NativeSlots {
     ResolveUrl {
         referrer: Value,
     },
-    Element {
-        combinator: ObjectId,
-        index: u32,
-        outcome: ElementOutcome,
-    },
-    /// Shared by the element functions of one call and never handed to a page.
-    /// `keys` is set for the variants that take an object instead of an iterable.
+    /// The record of one plain `Promise.all` or `Promise.allSettled` call,
+    /// never handed to a page.
     Combinator {
-        kind: CombinatorKind,
+        all_settled: bool,
         values: ObjectId,
-        keys: Option<ObjectId>,
         remaining: u32,
         target: ReactionTarget,
     },
@@ -539,17 +517,8 @@ impl NativeSlots {
             }
             Self::Outcome { value, .. } => visit(value),
             Self::ResolveUrl { referrer } => visit(referrer),
-            Self::Element { combinator, .. } => visit(Value::from_object(combinator)),
-            Self::Combinator {
-                values,
-                keys,
-                target,
-                ..
-            } => {
+            Self::Combinator { values, target, .. } => {
                 visit(Value::from_object(values));
-                if let Some(keys) = keys {
-                    visit(Value::from_object(keys));
-                }
                 target.visit(visit);
             }
         }

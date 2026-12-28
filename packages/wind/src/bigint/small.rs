@@ -215,7 +215,7 @@ fn combine_small(a_sign: Sign, a_mag: &BigUint, b_sign: Sign, b_mag: &BigUint) -
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r0) = mul_wide_split(b[0], a0_lo, a0_hi);
@@ -240,7 +240,7 @@ pub(crate) fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r1) = mul_wide_split(a[1], a0_lo, a0_hi);
@@ -281,7 +281,7 @@ pub(crate) fn sqr_4(a: [u64; 4]) -> [u64; 8] {
     [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn mul_6x6(a: [u64; 6], b: [u64; 6]) -> [u64; 12] {
     let (a0_lo, a0_hi) = (a[0] & 0xffff_ffff, a[0] >> 32);
     let (c, r0) = mul_wide_split(b[0], a0_lo, a0_hi);

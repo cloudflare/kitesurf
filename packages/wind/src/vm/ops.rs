@@ -57,12 +57,17 @@ pub(crate) fn to_boolean(vm: &Vm, value: Value) -> bool {
         return !vm.heap.strings.is_empty(id);
     }
     if let Some(id) = value.as_bigint() {
-        return vm
-            .heap
-            .bigint(id)
-            .is_some_and(|big| big != &crate::bigint::BigInt::from(0));
+        return bigint_is_truthy(vm, id);
     }
     !value.is_undetectable()
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_is_truthy(vm: &Vm, id: crate::value::BigIntId) -> bool {
+    vm.heap
+        .bigint(id)
+        .is_some_and(|big| big != &crate::bigint::BigInt::from(0))
 }
 
 fn type_error(message: &str) -> JsError {
@@ -351,8 +356,8 @@ fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<O
     let invalid = || type_error("invalid BigInt operand");
     let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
+        let parsed = bigint_ops::from_str_ecma_checked(vm, &text)?;
         let big = bigint_value(&vm.heap, big).ok_or_else(invalid)?;
-        let parsed = bigint_ops::from_str_ecma_checked(&text)?;
         parsed.map(|parsed| big.cmp(&parsed))
     } else if let Some(other) = bigint_value(&vm.heap, other) {
         Some(bigint_value(&vm.heap, big).ok_or_else(invalid)?.cmp(other))

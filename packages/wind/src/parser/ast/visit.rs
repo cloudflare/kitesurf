@@ -405,48 +405,28 @@ pub fn walk_class_element(v: &mut dyn AstVisitor, arena: &AstArena, elem: &Class
 
 // A trait object is the concrete visitor walkers dispatch through; the reference wrapper lets
 // default methods coerce `&mut Self` without a `Sized` bound.
+macro_rules! forward_visitor {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(
+            fn $name(&mut self $(, $arg: $ty)*) {
+                (**self).$name($($arg),*);
+            }
+        )*
+    };
+}
+
 impl<T: AstVisitor + ?Sized> AstVisitor for &mut T {
-    fn enter_list(&mut self) {
-        (**self).enter_list();
-    }
-
-    fn leave_list(&mut self) {
-        (**self).leave_list();
-    }
-
-    fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
-        (**self).visit_stmt(arena, id);
-    }
-
-    fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
-        (**self).visit_expr(arena, id);
-    }
-
-    fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
-        (**self).visit_pat(arena, id);
-    }
-
-    fn visit_function(&mut self, arena: &AstArena, id: FnId) {
-        (**self).visit_function(arena, id);
-    }
-
-    fn visit_class(&mut self, arena: &AstArena, id: ClassId) {
-        (**self).visit_class(arena, id);
-    }
-
-    fn visit_prop_key(&mut self, arena: &AstArena, key: &PropKey) {
-        (**self).visit_prop_key(arena, key);
-    }
-
-    fn visit_for_init(&mut self, arena: &AstArena, init: &ForInit) {
-        (**self).visit_for_init(arena, init);
-    }
-
-    fn visit_for_head(&mut self, arena: &AstArena, head: &ForHead) {
-        (**self).visit_for_head(arena, head);
-    }
-
-    fn visit_declarator(&mut self, arena: &AstArena, decl: &VarDeclarator) {
-        (**self).visit_declarator(arena, decl);
+    forward_visitor! {
+        enter_list();
+        leave_list();
+        visit_stmt(arena: &AstArena, id: StmtId);
+        visit_expr(arena: &AstArena, id: ExprId);
+        visit_pat(arena: &AstArena, id: PatId);
+        visit_function(arena: &AstArena, id: FnId);
+        visit_class(arena: &AstArena, id: ClassId);
+        visit_prop_key(arena: &AstArena, key: &PropKey);
+        visit_for_init(arena: &AstArena, init: &ForInit);
+        visit_for_head(arena: &AstArena, head: &ForHead);
+        visit_declarator(arena: &AstArena, decl: &VarDeclarator);
     }
 }

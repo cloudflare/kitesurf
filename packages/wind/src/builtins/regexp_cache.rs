@@ -293,8 +293,7 @@ impl CompiledRegExp {
     /// are UTF-16 code units, whichever way the heap stores the text.
     pub fn exec_heap(&self, heap: &mut Heap, input: StringId, start: u32) -> Option<RegExpMatch> {
         let mut steps = Steps::new(u64::MAX);
-        heap.strings
-            .with_view(input, false, |text| self.exec_view(text, start, &mut steps))
+        heap.with_string_view(input, false, |text| self.exec_view(text, start, &mut steps))
     }
 
     fn unicode_input(&self) -> bool {
@@ -654,7 +653,7 @@ pub(crate) fn add_steps_spent(used: u64) {
 thread_local! {
     /// Literals without errors. The same code is often parsed again, when a function is called
     /// for the first time or a script runs twice, and checking a pattern is slow.
-    static VALID_LITERALS: RefCell<FxHashMap<Box<str>, SmallVec<[u16; 4]>>> = RefCell::default();
+    static VALID_LITERALS: RefCell<FxHashMap<Box<str>, SmallVec<[u16; 32]>>> = RefCell::default();
 }
 
 const MAX_VALID_LITERALS: usize = 1024;

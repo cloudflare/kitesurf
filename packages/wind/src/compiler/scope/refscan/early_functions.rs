@@ -8,7 +8,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use rustc_hash::FxHashMap;
+use crate::small_map::SmallMap;
 
 use super::{FoundNames, LexDecl, RefTracker};
 use crate::atom::Atom;
@@ -23,7 +23,7 @@ pub(super) fn keep_checks(
     arena: &AstArena,
     stmts: &[StmtId],
     decls: &mut [LexDecl],
-    functions: &FxHashMap<Atom, StmtId>,
+    functions: &SmallMap<Atom, StmtId>,
     mut start_of: RefTracker,
     eval_atom: Atom,
 ) {
@@ -35,7 +35,7 @@ pub(super) fn keep_checks(
     if waiting.is_empty() {
         return;
     }
-    let lexical: FxHashMap<Atom, usize> = decls
+    let lexical: SmallMap<Atom, usize> = decls
         .iter()
         .enumerate()
         .filter(|(_, decl)| decl.kind.is_lexical() && decl.kind != BindingKind::Function)

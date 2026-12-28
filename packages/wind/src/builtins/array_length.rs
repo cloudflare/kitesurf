@@ -7,7 +7,7 @@
 
 use super::imp::{Desc, OwnEntry, bump_proto, merge_desc, store_entry};
 use crate::atom::Atom;
-use crate::builtins::{R, err};
+use crate::builtins::{R, alloc_dense_values, charge_dense_growth, err, grow_dense_values};
 use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, FLAG_FROZEN, FLAG_SEALED, ObjHeader};
 use crate::shape::PropertyFlags;
@@ -26,30 +26,41 @@ fn sparse_for_length(vm: &mut Vm, id: ObjectId, len: u32) {
     bump_proto(vm, id);
 }
 #[rustfmt::skip]
-fn fit_array_values(data: &mut Vec<Value>, len: u32) { if data.len() < len as usize { data.resize(len as usize, Value::EMPTY); } else { data.truncate(len as usize); } }
-#[rustfmt::skip]
-pub(super) fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) {
-    if len > MAX_ARRAY_LEN { sparse_for_length(vm, id, len); return; }
+pub(super) fn size_array_storage(vm: &mut Vm, id: ObjectId, len: u32) -> R<()> {
+    if len > MAX_ARRAY_LEN { sparse_for_length(vm, id, len); return Ok(()); }
     let elements = match vm.heap.own_elements(id) {
         Some(e) => e,
         None => {
-            let kind = ElementsKind::PackedValues(vec![Value::EMPTY; len as usize]);
+            charge_dense_growth(vm, u64::from(len))?;
+            let kind = ElementsKind::PackedValues(alloc_dense_values(len as usize)?);
             let e = vm.heap.alloc_elements(kind);
             let mut h = vm.heap.header(id);
             h.elements = Some(e);
             vm.heap.set_header(id, &h);
             bump_proto(vm, id);
-            return;
+            return Ok(());
         }
     };
+    let current = vm.heap.elements.len(elements);
+    if len > current { charge_dense_growth(vm, u64::from(len - current))?; }
     if let Some(mut kind) = vm.heap.elements.get_mut(elements) {
         match &mut *kind {
-            ElementsKind::Sparse(map) => { let mut data = vec![Value::EMPTY; len as usize]; for (k, &v) in map.iter().filter(|(k, _)| **k < len) { data[*k as usize] = v; } *kind = ElementsKind::PackedValues(data); }
-            ElementsKind::PackedValues(data) => fit_array_values(data, len),
-            _ => { kind.promote_to_values(); if let ElementsKind::PackedValues(data) = &mut *kind { fit_array_values(data, len); } }
+            ElementsKind::Sparse(map) => {
+                let mut data = alloc_dense_values(len as usize)?;
+                for (k, &v) in map.iter().filter(|(k, _)| **k < len) { data[*k as usize] = v; }
+                *kind = ElementsKind::PackedValues(data);
+            }
+            ElementsKind::PackedValues(data) => grow_dense_values(data, len as usize)?,
+            _ => {
+                kind.promote_to_values();
+                if let ElementsKind::PackedValues(data) = &mut *kind {
+                    grow_dense_values(data, len as usize)?;
+                }
+            }
         }
     }
     bump_proto(vm, id);
+    Ok(())
 }
 #[rustfmt::skip]
 fn shrink_stop(vm: &Vm, id: ObjectId, h: ObjHeader, new_len: u32) -> Option<u32> {
@@ -122,7 +133,7 @@ pub(crate) fn define_array_length(vm: &mut Vm, host: crate::builtins::Host<'_>, 
             }
         }
         if stop.is_some() { blocked = true; new_len = final_len; }
-    } else if new_len > current_len { size_array_storage(vm, id, new_len); }
+    } else if new_len > current_len { size_array_storage(vm, id, new_len)?; }
     if (!new_writable && vm.heap.elements_of(id).is_some()) || blocked { sparse_for_length(vm, id, new_len); }
     if !new_writable || blocked || vm.heap.header(id).shape == ShapeId::DICT { store_entry(vm, id, atom, OwnEntry { flags, value: Value::from_number(f64::from(new_len)), setter: Value::UNDEFINED })?; }
     Ok(!blocked)

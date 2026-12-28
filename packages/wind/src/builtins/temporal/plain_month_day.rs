@@ -65,20 +65,6 @@ fn month_day_from(
     new_month_day(vm, &md)
 }
 
-fn get_day(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(read_month_day(vm, this)?.day())))
-}
-
-fn get_month_code(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let code = read_month_day(vm, this)?.month_code();
-    Ok(text_value(vm, code.as_str()))
-}
-
-fn get_calendar_id(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let md = read_month_day(vm, this)?;
-    Ok(text_value(vm, md.calendar_id()))
-}
-
 fn month_day_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -135,16 +121,6 @@ fn month_day_to_string(
     Ok(text_value(vm, &md.to_ixdtf_string(display)))
 }
 
-fn month_day_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let md = read_month_day(vm, this)?;
-    Ok(text_value(vm, &md.to_ixdtf_string(DisplayCalendar::Auto)))
-}
-
 fn month_day_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -155,6 +131,7 @@ fn month_day_to_json(
     Ok(text_value(vm, &md.to_ixdtf_string(DisplayCalendar::Auto)))
 }
 
+#[inline(never)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -167,15 +144,11 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("equals", month_day_equals, 1),
             ("toPlainDate", month_day_to_plain_date, 1),
             ("toString", month_day_to_string, 0),
-            ("toLocaleString", month_day_to_locale_string, 0),
+            ("toLocaleString", month_day_to_json, 0),
             ("toJSON", month_day_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("calendarId", get_calendar_id),
-            ("day", get_day),
-            ("monthCode", get_month_code),
-        ],
+        super::dispatch::MONTH_DAY_GETTERS,
     );
     vm.exit_roots(base);
 }

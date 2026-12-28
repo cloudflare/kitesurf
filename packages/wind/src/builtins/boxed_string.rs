@@ -5,10 +5,11 @@
 //! `String` objects. Sloppy functions get one as `this` for every string they are called on, and
 //! nearly all of them read the text as a whole, however long it is.
 
-use super::R;
 use super::number::{BOX_TAG_STRING, boxed_wrapper};
 use super::object::str_idx;
+use super::{MAX_ARRAY_MATERIALIZE_LEN, R, err};
 use crate::atom::Atom;
+use crate::error::ErrorKind;
 use crate::heap::ObjectKind;
 use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, StringId, Value};
@@ -54,14 +55,18 @@ pub(crate) fn character(vm: &mut Vm, id: ObjectId, index: u32) -> Option<Value> 
 
 /// Turns the characters into properties, for everything but reading one. From then on this is
 /// an object like any other, and no code has to know how a string answers.
-pub(crate) fn store_characters(vm: &mut Vm, id: ObjectId) {
+pub(crate) fn store_characters(vm: &mut Vm, id: ObjectId) -> R<()> {
     let Some(text) = unstored_text(vm, id) else {
-        return;
+        return Ok(());
     };
+    let length = vm.heap.strings.len(text);
+    if u64::from(length) > MAX_ARRAY_MATERIALIZE_LEN {
+        return Err(err(ErrorKind::RangeError, "Invalid array length"));
+    }
+    vm.charge_work(u64::from(length))?;
     let mut header = vm.heap.header(id);
     header.kind = ObjectKind::Ordinary;
     vm.heap.set_header(id, &header);
-    let length = vm.heap.strings.len(text);
     let mut entries = DictObject::with_capacity(length as usize + 1);
     for index in 0..length {
         let name = vm.atoms.intern_u32(index);
@@ -75,4 +80,5 @@ pub(crate) fn store_characters(vm: &mut Vm, id: ObjectId) {
         *dict = entries;
     }
     bump_proto_if_needed(vm, id);
+    Ok(())
 }

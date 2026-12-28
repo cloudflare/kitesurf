@@ -600,11 +600,7 @@ fn too_many_args() -> JsError {
     JsError::new(ErrorKind::RangeError, super::ERR_MAX_STACK)
 }
 
-fn add_bound_args(
-    args: Args,
-    levels: &mut SmallVec<[Args; 1]>,
-    total: &mut usize,
-) -> Result<(), JsError> {
+fn add_bound_args(args: Args, levels: &mut Vec<Args>, total: &mut usize) -> Result<(), JsError> {
     if args.is_empty() {
         return Ok(());
     }
@@ -651,7 +647,7 @@ pub(crate) fn unwind_bound_chain(
             args: combined,
         });
     }
-    let mut levels: SmallVec<[Args; 1]> = SmallVec::new();
+    let mut levels: Vec<Args> = Vec::new();
     let mut total = 0usize;
     add_bound_args(args, &mut levels, &mut total)?;
     while is_bound_value(vm, target) {

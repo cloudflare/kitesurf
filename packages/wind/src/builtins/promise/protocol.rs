@@ -90,16 +90,6 @@ pub(super) fn is_intrinsic_ctor(vm: &Vm, ctor: Value) -> bool {
     ctor.is_object() && ctor.as_object() == vm.intrinsics.promise.ctor
 }
 
-/// The realm's `Promise.resolve` when `ctor` is the intrinsic constructor and no page code
-/// has replaced it, so reading the property would find exactly this function.
-#[inline(always)]
-pub(super) fn intrinsic_resolve(vm: &mut Vm, ctor: Value) -> Option<Value> {
-    if !is_intrinsic_ctor(vm, ctor) || !protocol_is_intact(vm) {
-        return None;
-    }
-    Some(object_value(vm.intrinsics.promise.resolve))
-}
-
 /// The prototype that `new` on the intrinsic constructor gives. `Promise.prototype` is not
 /// writable and not configurable, so only another new target can ask for a different one.
 #[inline(always)]

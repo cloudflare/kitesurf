@@ -32,11 +32,12 @@ use super::object::{
     CLOSURE_META_FLAG, add_method, define_accessor, define_data, is_callable, own_entry,
     set_function_meta,
 };
-use super::{R, arg, array_get, array_len, ctor, err, sval, to_bool, to_str, with_roots};
+use super::{R, arg, array_get, array_len, ctor, err, sval, to_str, with_roots};
 
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const SOURCE_SLOT: &str = "\0ksFunctionSource";
+const MAX_DYNAMIC_FUNCTION_SOURCE: usize = 64 * 1024 * 1024;
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 /// The helper and the receiver cell. Bound arguments follow, each in a cell of its own;
@@ -142,10 +143,25 @@ fn build_function_source(
     let sum_lens: usize = args
         .iter()
         .filter_map(|v| v.as_string())
-        .map(|id| vm.heap.strings.len(id) as usize)
-        .sum();
+        .fold(0usize, |total, id| {
+            total.saturating_add(vm.heap.strings.len(id) as usize)
+        });
+    if sum_lens > MAX_DYNAMIC_FUNCTION_SOURCE {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Function source exceeds maximum length",
+        ));
+    }
+    vm.charge_work(sum_lens as u64)?;
     let commas = args.len().saturating_sub(2);
-    let mut out = Vec::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
+    let capacity = sum_lens.saturating_add(commas).saturating_add(19);
+    let mut out = Vec::new();
+    out.try_reserve(capacity).map_err(|_| {
+        err(
+            ErrorKind::RangeError,
+            "Function source exceeds maximum length",
+        )
+    })?;
     out.extend_from_slice(b"(function (");
     let count = args.len();
     for (index, &value) in args.iter().take(count.saturating_sub(1)).enumerate() {
@@ -185,14 +201,15 @@ fn compile_dynamic_function(
     if lazy {
         return crate::compiler::lazy_store::compile_function_program(vm, program, fn_id, source);
     }
-    let chunk = crate::compiler::compile_function_chunk(
+    let compiled = crate::compiler::compile_function_chunk(
         &program,
         fn_id,
         &mut vm.heap,
         &mut vm.atoms,
         &mut vm.chunks,
-    )?;
+    );
     vm.chunks.return_ast_arena(program.arena);
+    let chunk = compiled?;
     vm.chunks.add_source(first, source);
     let bytes = vm.chunks.page_bytes();
     vm.heap.external.set_code_bytes(bytes);
@@ -207,7 +224,6 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
-#[optimize(size)]
 fn function_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -226,6 +242,7 @@ fn function_ctor(
         let lazy = vm.lazy_enabled
             && !vm.installing_builtins
             && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+        vm.heap.ensure_parse_room(source.len());
         let (arena, mut lazy_refs) = if lazy {
             vm.chunks.take_parser_scratch(source.len())
         } else {
@@ -461,6 +478,7 @@ fn bound_chunk(vm: &mut Vm) -> ChunkId {
 /// Every bound function runs the same code with other captured values. One that nobody can
 /// reach keeps that code and its helper alive, so that `bind` need not create them.
 #[optimize(size)]
+#[inline(never)]
 fn install_bound_template(vm: &mut Vm) -> R<Value> {
     let name = vm.atoms.intern("boundCall");
     let helper = vm.register_native(name, bound_call_trampoline);

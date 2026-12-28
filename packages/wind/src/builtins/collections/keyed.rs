@@ -80,7 +80,11 @@ pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
     }
 }
 
-#[cold]
+#[inline(always)]
+fn is_bit_exact_key(key: Value) -> bool {
+    key.is_object() || key.is_symbol()
+}
+
 #[inline(never)]
 fn map_get_scan(
     table: &OrderedTable<(Value, Value)>,
@@ -88,7 +92,13 @@ fn map_get_scan(
     strings: &StringArena,
     bigints: &Arena<crate::bigint::BigInt>,
 ) -> Value {
-    match table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints)) {
+    let found = if is_bit_exact_key(key) {
+        let bits = key.to_bits();
+        table.scan(|stored| stored.to_bits() == bits)
+    } else {
+        table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints))
+    };
+    match found {
         Some(at) => table.entries()[at].1,
         None => Value::UNDEFINED,
     }
@@ -111,7 +121,6 @@ fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
         .is_some()
 }
 
-#[cold]
 #[inline(never)]
 fn scan_has<E: Entry>(
     table: &OrderedTable<E>,
@@ -119,9 +128,14 @@ fn scan_has<E: Entry>(
     strings: &StringArena,
     bigints: &Arena<crate::bigint::BigInt>,
 ) -> bool {
-    table
-        .scan(|stored| same_value_zero_parts(stored, key, strings, bigints))
-        .is_some()
+    if is_bit_exact_key(key) {
+        let bits = key.to_bits();
+        table.scan(|stored| stored.to_bits() == bits).is_some()
+    } else {
+        table
+            .scan(|stored| same_value_zero_parts(stored, key, strings, bigints))
+            .is_some()
+    }
 }
 
 #[inline(always)]
@@ -142,7 +156,13 @@ fn store_small_in<E: Entry>(
     bigints: &Arena<crate::bigint::BigInt>,
 ) -> Result<Option<usize>, ()> {
     let key = entry.key();
-    if let Some(at) = table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints)) {
+    let existing = if is_bit_exact_key(key) {
+        let bits = key.to_bits();
+        table.scan(|stored| stored.to_bits() == bits)
+    } else {
+        table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints))
+    };
+    if let Some(at) = existing {
         table.update(at, entry);
         return Ok(entry.update_writes_gc_ref().then_some(at));
     }
@@ -199,7 +219,7 @@ fn store_indexed_grow<E: Entry>(
     }
 }
 
-#[inline(always)]
+#[inline]
 fn store_payload<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let Some(table) = arena.slot_mut(payload) else {
@@ -243,9 +263,13 @@ pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let removed = arena.mutate_bytes(payload, |table| {
         let (at, bucket_idx) = if !table.is_indexed() {
-            let Some(at) =
+            let found = if is_bit_exact_key(key) {
+                let bits = key.to_bits();
+                table.scan(|stored| stored.to_bits() == bits)
+            } else {
                 table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints))
-            else {
+            };
+            let Some(at) = found else {
                 return (None, None);
             };
             (at, None)
@@ -380,8 +404,10 @@ pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {
 
 /// The cursor stays valid while script runs between two calls, because it names the next entry
 /// by its insertion number and not by a position that a compaction could move.
-pub(crate) fn next_entry<E: Entry>(vm: &Vm, payload: u32, cursor: &mut u64) -> Option<E> {
-    E::arena(&vm.heap).get_raw(payload)?.next_live(cursor)
+pub(crate) fn next_entry<E: Entry>(vm: &mut Vm, payload: u32, cursor: &mut u64) -> Option<E> {
+    let table = E::arena_mut(&mut vm.heap).slot_mut(payload)?;
+    table.mark_iterated();
+    table.next_live(cursor)
 }
 
 fn collection_iterator_at(

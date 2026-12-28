@@ -44,7 +44,7 @@ impl Fixture {
         fast_get_elem(vm, target, Value::from_i32(index))
     }
 
-    fn fast_set(&mut self, index: i32, value: Value) -> Option<bool> {
+    fn fast_set(&mut self, index: i32, value: Value) -> bool {
         let vm = &mut self.realm.vm;
         let target = Value::from_object(self.floats);
         fast_set_elem(vm, target, Value::from_i32(index), value)
@@ -99,7 +99,7 @@ fn float32_inline_writes_round_like_the_property_protocol() {
     let mut fixture = Fixture::new();
     for (value, bits) in cases {
         fixture.slow_set(fixture.floats, 0.0, value);
-        assert_eq!(fixture.fast_set(1, value), Some(true), "{value:?}");
+        assert!(fixture.fast_set(1, value), "{value:?}");
         assert_eq!(fixture.word(0), bits, "protocol {value:?}");
         assert_eq!(fixture.word(1), bits, "inline {value:?}");
     }
@@ -157,11 +157,11 @@ fn float32_inline_reads_match_the_property_protocol() {
 fn float32_inline_paths_leave_conversions_to_the_property_protocol() {
     let mut fixture = Fixture::new();
     assert_eq!(fixture.fast_get(2), Some(Value::UNDEFINED));
-    assert_eq!(fixture.fast_set(2, Value::from_f64(1.5)), Some(true));
+    assert!(fixture.fast_set(2, Value::from_f64(1.5)));
     let object = Value::from_object(fixture.words);
     for value in [Value::UNDEFINED, Value::NULL, Value::TRUE, object] {
-        assert_eq!(fixture.fast_set(0, value), None);
-        assert_eq!(fixture.fast_set(2, value), None);
+        assert!(!fixture.fast_set(0, value));
+        assert!(!fixture.fast_set(2, value));
     }
     assert_eq!((fixture.word(0), fixture.word(1)), (0, 0));
 }
@@ -426,15 +426,12 @@ fn packed_full_buffer_views_guard_partial_zero_oob_detach_and_dataview() {
         fast_get_elem(vm, Value::from_object(dv), Value::from_i32(0)),
         None
     );
-    assert_eq!(
-        fast_set_elem(
-            vm,
-            Value::from_object(dv),
-            Value::from_i32(0),
-            Value::from_i32(42),
-        ),
-        None
-    );
+    assert!(!fast_set_elem(
+        vm,
+        Value::from_object(dv),
+        Value::from_i32(0),
+        Value::from_i32(42),
+    ));
 
     check(
         r#"(() => {

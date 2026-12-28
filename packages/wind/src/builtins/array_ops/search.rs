@@ -4,14 +4,12 @@
 
 //! Specialized dense-array search kernels for indexOf, includes, and lastIndexOf.
 
-use crate::heap::{ElementsKind, Heap, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, Heap, ObjectKind};
 use crate::string::{DYNAMIC_ID_OFFSET, JsStringData, StringArena, Text};
-use crate::value::{BigIntId, ShapeId, StringId, Value};
+use crate::value::{BigIntId, ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 use super::IndexEqMode;
-
-mod inline;
 
 /// Result of a dense search in one word: `>= 0` found index, `-1` absent, `-2` bail.
 /// Returning a single `i64` avoids shadow-stack sret spills in Wasm on short searches.
@@ -49,61 +47,66 @@ fn dense_index_value(index: u32) -> Value {
     Value::from_i32(index as i32)
 }
 
+/// Bounds a dense slice for a direction: `[bound..]` forward, `[..=bound]` reverse.
+#[inline(always)]
+fn bound_slice<T>(data: &[T], bound: u32, rev: bool) -> Option<&[T]> {
+    if rev {
+        data.get(..=bound as usize)
+    } else {
+        data.get(bound as usize..)
+    }
+}
+
+/// Dense shortcut search: `None` bails to the generic path, `Some` carries the hit.
+#[inline(always)]
+fn shortcut_search<const REV: bool>(
+    vm: &mut Vm,
+    array: Value,
+    wanted: Value,
+    mode: IndexEqMode,
+) -> Option<DenseHit> {
+    let id = array.as_object()?;
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
+        return None;
+    }
+    let Some(elements) = header.elements else {
+        return Some(DenseHit::NOT_FOUND);
+    };
+    let kind = vm.heap.elements.get(elements)?;
+    let len = kind.len();
+    let bound = if REV { len.saturating_sub(1) } else { 0 };
+    let hit = match kind.as_dense()? {
+        DenseView::Empty => return Some(DenseHit::NOT_FOUND),
+        DenseView::I32(data) => search_i32::<REV>(data, wanted, bound),
+        DenseView::F64(data) => search_f64::<REV>(data, wanted, bound, mode),
+        DenseView::Values(_) => {
+            search_values::<REV>(vm, elements, wanted, bound, mode, header.proto)
+        }
+    };
+    if hit.is_bail() {
+        return None;
+    }
+    let visited = if let Some(index) = hit.index() {
+        if REV { len - index } else { index + 1 }
+    } else {
+        len
+    };
+    if !vm.try_charge_work(visited) {
+        return None;
+    }
+    Some(hit)
+}
+
 pub(crate) fn search_shortcut_fwd(
     vm: &mut Vm,
     array: Value,
     wanted: Value,
     mode: IndexEqMode,
 ) -> Value {
-    let Some(id) = array.as_object() else {
+    let Some(hit) = shortcut_search::<false>(vm, array, wanted, mode) else {
         return Value::EMPTY;
     };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
-        return Value::EMPTY;
-    }
-    let Some(elements) = header.elements else {
-        return match mode {
-            IndexEqMode::StrictEq => Value::from_i32(-1),
-            IndexEqMode::SameValueZero => Value::FALSE,
-        };
-    };
-    let Some(kind) = vm.heap.elements.get(elements) else {
-        return Value::EMPTY;
-    };
-    let (len, hit) = match kind {
-        ElementsKind::Empty => {
-            return match mode {
-                IndexEqMode::StrictEq => Value::from_i32(-1),
-                IndexEqMode::SameValueZero => Value::FALSE,
-            };
-        }
-        ElementsKind::Sparse(_) => return Value::EMPTY,
-        ElementsKind::InlineI32 { len, data } => {
-            (u32::from(*len), inline::i32_fwd(*len, data, wanted, 0))
-        }
-        ElementsKind::InlineValue(v) => (1, inline::fwd(vm, *v, wanted, 0, mode, header.proto)),
-        ElementsKind::PackedI32(data) => (data.len() as u32, search_i32_fwd(data, wanted, 0)),
-        ElementsKind::PackedF64(data) => (data.len() as u32, search_f64_fwd(data, wanted, 0, mode)),
-        ElementsKind::PackedValues(data) => {
-            let len = data.len() as u32;
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return Value::EMPTY;
-            };
-            (
-                len,
-                search_values_fwd(&vm.heap, data, wanted, 0, mode, proto_clear),
-            )
-        }
-    };
-    if hit.is_bail() {
-        return Value::EMPTY;
-    }
-    let visited = hit.index().map_or(len, |i| i + 1);
-    if !vm.try_charge_work(visited) {
-        return Value::EMPTY;
-    }
     match mode {
         IndexEqMode::StrictEq => hit.index().map_or(Value::from_i32(-1), dense_index_value),
         IndexEqMode::SameValueZero => {
@@ -117,51 +120,18 @@ pub(crate) fn search_shortcut_fwd(
 }
 
 pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> Value {
-    let Some(id) = array.as_object() else {
+    let Some(hit) = shortcut_search::<true>(vm, array, wanted, IndexEqMode::StrictEq) else {
         return Value::EMPTY;
     };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
-        return Value::EMPTY;
-    }
-    let Some(elements) = header.elements else {
-        return Value::from_i32(-1);
-    };
-    let Some(kind) = vm.heap.elements.get(elements) else {
-        return Value::EMPTY;
-    };
-    let len = kind.len();
-    let hit = match kind {
-        ElementsKind::Empty => return Value::from_i32(-1),
-        ElementsKind::Sparse(_) => return Value::EMPTY,
-        ElementsKind::InlineI32 { len: n, data } => inline::i32_rev(*n, data, wanted, len - 1),
-        ElementsKind::InlineValue(v) => inline::rev(vm, *v, wanted, len - 1, header.proto),
-        _ if len == 0 => return Value::from_i32(-1),
-        ElementsKind::PackedI32(data) => search_i32_rev(data, wanted, len - 1),
-        ElementsKind::PackedF64(data) => search_f64_rev(data, wanted, len - 1),
-        ElementsKind::PackedValues(_) => {
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return Value::EMPTY;
-            };
-            search_values_rev(&vm.heap, data, wanted, len - 1, proto_clear)
-        }
-    };
-    if hit.is_bail() {
-        return Value::EMPTY;
-    }
-    let visited = hit.index().map_or(len, |i| len - i);
-    if !vm.try_charge_work(visited) {
-        return Value::EMPTY;
-    }
     hit.index().map_or(Value::from_i32(-1), dense_index_value)
 }
 
-pub(crate) fn search_dense_fwd(
+/// Shared dense search body; `bound` is the start index forward and the end index reverse.
+fn dense_search<const REV: bool>(
     vm: &mut Vm,
     target: Value,
     search: Value,
-    from: u64,
+    bound: u64,
     len: u64,
     mode: IndexEqMode,
 ) -> DenseHit {
@@ -172,54 +142,7 @@ pub(crate) fn search_dense_fwd(
     if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
         return DenseHit::BAIL;
     }
-    let Ok(from) = u32::try_from(from) else {
-        return DenseHit::BAIL;
-    };
-    let Some(elements) = header.elements else {
-        return if len == 0 {
-            DenseHit::NOT_FOUND
-        } else {
-            DenseHit::BAIL
-        };
-    };
-    let Some(kind) = vm.heap.elements.get(elements) else {
-        return DenseHit::BAIL;
-    };
-    if u64::from(kind.len()) != len {
-        return DenseHit::BAIL;
-    }
-    match kind {
-        ElementsKind::Empty => DenseHit::NOT_FOUND,
-        ElementsKind::Sparse(_) => DenseHit::BAIL,
-        ElementsKind::InlineI32 { len: n, data } => inline::i32_fwd(*n, data, search, from),
-        ElementsKind::InlineValue(v) => inline::dense_fwd(vm, *v, search, from, mode, header.proto),
-        ElementsKind::PackedI32(data) => search_i32_fwd(data, search, from),
-        ElementsKind::PackedF64(data) => search_f64_fwd(data, search, from, mode),
-        ElementsKind::PackedValues(_) => {
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return DenseHit::BAIL;
-            };
-            search_values_fwd(&vm.heap, data, search, from, mode, proto_clear)
-        }
-    }
-}
-
-pub(crate) fn search_dense_rev(
-    vm: &mut Vm,
-    target: Value,
-    search: Value,
-    start: u64,
-    len: u64,
-) -> DenseHit {
-    let Some(id) = target.as_object() else {
-        return DenseHit::BAIL;
-    };
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Array || header.shape == ShapeId::DICT {
-        return DenseHit::BAIL;
-    }
-    let Ok(start) = u32::try_from(start) else {
+    let Ok(bound) = u32::try_from(bound) else {
         return DenseHit::BAIL;
     };
     let Some(elements) = header.elements else {
@@ -236,25 +159,40 @@ pub(crate) fn search_dense_rev(
         return DenseHit::BAIL;
     }
     let max = kind.len();
-    if max == 0 {
+    if REV && max == 0 {
         return DenseHit::NOT_FOUND;
     }
-    let end = start.min(max - 1);
-    match kind {
-        ElementsKind::Empty => DenseHit::NOT_FOUND,
-        ElementsKind::Sparse(_) => DenseHit::BAIL,
-        ElementsKind::InlineI32 { len: n, data } => inline::i32_rev(*n, data, search, end),
-        ElementsKind::InlineValue(v) => inline::rev(vm, *v, search, end, header.proto),
-        ElementsKind::PackedI32(data) => search_i32_rev(data, search, end),
-        ElementsKind::PackedF64(data) => search_f64_rev(data, search, end),
-        ElementsKind::PackedValues(_) => {
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return DenseHit::BAIL;
-            };
-            search_values_rev(&vm.heap, data, search, end, proto_clear)
+    let bound = if REV { bound.min(max - 1) } else { bound };
+    match kind.as_dense() {
+        Some(DenseView::Empty) => DenseHit::NOT_FOUND,
+        Some(DenseView::I32(data)) => search_i32::<REV>(data, search, bound),
+        Some(DenseView::F64(data)) => search_f64::<REV>(data, search, bound, mode),
+        Some(DenseView::Values(_)) => {
+            search_values::<REV>(vm, elements, search, bound, mode, header.proto)
         }
+        None => DenseHit::BAIL,
     }
+}
+
+pub(crate) fn search_dense_fwd(
+    vm: &mut Vm,
+    target: Value,
+    search: Value,
+    from: u64,
+    len: u64,
+    mode: IndexEqMode,
+) -> DenseHit {
+    dense_search::<false>(vm, target, search, from, len, mode)
+}
+
+pub(crate) fn search_dense_rev(
+    vm: &mut Vm,
+    target: Value,
+    search: Value,
+    start: u64,
+    len: u64,
+) -> DenseHit {
+    dense_search::<true>(vm, target, search, start, len, IndexEqMode::StrictEq)
 }
 
 pub(super) fn index_of_dense_pure(
@@ -266,29 +204,16 @@ pub(super) fn index_of_dense_pure(
     if target.is_empty() {
         return None;
     }
-    match elements {
-        ElementsKind::Empty | ElementsKind::Sparse(_) => None,
-        ElementsKind::PackedI32(data) => search_i32_fwd(data, target, from).index(),
-        ElementsKind::PackedF64(data) => search_f64_fwd(data, target, from, mode).index(),
-        ElementsKind::InlineI32 { len, data } => {
-            let data = ElementsKind::inline_i32_slice(*len, data);
-            search_i32_fwd(data, target, from).index()
-        }
-        ElementsKind::InlineValue(v) => {
-            let slice = core::slice::from_ref(v).get(from as usize..)?;
-            let found = if target.is_number() {
-                find_number_fwd(slice, target, mode)
-            } else {
-                find_u64_fwd(slice, target.to_bits())
-            };
-            found.map(|rel| from + rel as u32)
-        }
-        ElementsKind::PackedValues(data) => {
+    match elements.as_dense()? {
+        DenseView::Empty => None,
+        DenseView::I32(data) => search_i32::<false>(data, target, from).index(),
+        DenseView::F64(data) => search_f64::<false>(data, target, from, mode).index(),
+        DenseView::Values(data) => {
             let slice = data.get(from as usize..)?;
             let found = if target.is_number() {
-                find_number_fwd(slice, target, mode)
+                find_number::<false>(slice, target, mode)
             } else {
-                find_u64_fwd(slice, target.to_bits())
+                find_u64::<false>(slice, target.to_bits())
             };
             found.map(|rel| from + rel as u32)
         }
@@ -340,163 +265,128 @@ fn classify_number(target: Value) -> NumTarget {
 }
 
 #[inline(always)]
-fn search_i32_fwd(data: &[i32], target: Value, from: u32) -> DenseHit {
+fn search_i32<const REV: bool>(data: &[i32], target: Value, bound: u32) -> DenseHit {
     let Some(needle) = target_as_i32(target) else {
         return DenseHit::NOT_FOUND;
     };
-    let Some(slice) = data.get(from as usize..) else {
+    let Some(slice) = bound_slice(data, bound, REV) else {
         return DenseHit::NOT_FOUND;
     };
-    find_i32_fwd(slice, needle).map_or(DenseHit::NOT_FOUND, |rel| {
-        DenseHit::found(from + rel as u32)
-    })
-}
-
-#[inline(always)]
-fn search_i32_rev(data: &[i32], target: Value, end: u32) -> DenseHit {
-    let Some(needle) = target_as_i32(target) else {
-        return DenseHit::NOT_FOUND;
-    };
-    let Some(slice) = data.get(..=end as usize) else {
-        return DenseHit::NOT_FOUND;
-    };
-    find_i32_rev(slice, needle).map_or(DenseHit::NOT_FOUND, |idx| DenseHit::found(idx as u32))
-}
-
-#[inline(never)]
-fn search_f64_fwd(data: &[f64], target: Value, from: u32, mode: IndexEqMode) -> DenseHit {
-    let Some(number) = target.as_f64() else {
-        return DenseHit::NOT_FOUND;
-    };
-    let Some(slice) = data.get(from as usize..) else {
-        return DenseHit::NOT_FOUND;
-    };
-    if number.is_nan() {
-        if mode == IndexEqMode::StrictEq {
-            return DenseHit::NOT_FOUND;
-        }
-        return slice
-            .iter()
-            .position(|value| value.is_nan())
-            .map_or(DenseHit::NOT_FOUND, |rel| {
-                DenseHit::found(from + rel as u32)
-            });
-    }
-    find_f64_fwd(slice, number).map_or(DenseHit::NOT_FOUND, |rel| {
-        DenseHit::found(from + rel as u32)
+    let base = if REV { 0 } else { bound };
+    find_i32::<REV>(slice, needle).map_or(DenseHit::NOT_FOUND, |rel| {
+        DenseHit::found(base + rel as u32)
     })
 }
 
 #[inline(never)]
-fn search_f64_rev(data: &[f64], target: Value, end: u32) -> DenseHit {
-    let Some(number) = target.as_f64() else {
-        return DenseHit::NOT_FOUND;
-    };
-    if number.is_nan() {
-        return DenseHit::NOT_FOUND;
-    }
-    let Some(slice) = data.get(..=end as usize) else {
-        return DenseHit::NOT_FOUND;
-    };
-    find_f64_rev(slice, number).map_or(DenseHit::NOT_FOUND, |idx| DenseHit::found(idx as u32))
-}
-
-#[inline(never)]
-fn search_values_fwd(
-    heap: &Heap,
-    data: &[Value],
+fn search_f64<const REV: bool>(
+    data: &[f64],
     target: Value,
-    from: u32,
+    bound: u32,
     mode: IndexEqMode,
-    proto_clear: bool,
 ) -> DenseHit {
-    let Some(slice) = data.get(from as usize..) else {
+    let Some(number) = target.as_f64() else {
         return DenseHit::NOT_FOUND;
     };
-    let found = if target.is_number() {
-        find_number_fwd(slice, target, mode)
-    } else if let Some(id) = target.as_string() {
-        find_string_fwd(&heap.strings, slice, target, id)
-    } else if let Some(id) = target.as_bigint() {
-        find_bigint_fwd(heap, slice, target, id)
-    } else if mode == IndexEqMode::SameValueZero && proto_clear && target.is_undefined() {
-        find_u64_pair_fwd(slice, Value::UNDEFINED.to_bits(), Value::EMPTY.to_bits())
-    } else {
-        find_u64_fwd(slice, target.to_bits())
+    if number.is_nan() && (REV || mode == IndexEqMode::StrictEq) {
+        return DenseHit::NOT_FOUND;
+    }
+    let Some(slice) = bound_slice(data, bound, REV) else {
+        return DenseHit::NOT_FOUND;
     };
+    let base = if REV { 0 } else { bound };
+    let found = if number.is_nan() {
+        slice.iter().position(|value| value.is_nan())
+    } else {
+        find_f64::<REV>(slice, number)
+    };
+    found.map_or(DenseHit::NOT_FOUND, |rel| {
+        DenseHit::found(base + rel as u32)
+    })
+}
+
+#[inline(never)]
+fn search_values<const REV: bool>(
+    vm: &mut Vm,
+    elements: ElementsId,
+    target: Value,
+    bound: u32,
+    mode: IndexEqMode,
+    proto: Option<ObjectId>,
+) -> DenseHit {
+    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let single = data.len() == 1 && !data[0].is_empty();
+    let proto_clear = single || crate::vm::inherits_no_index(vm, proto);
+    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let heap = &vm.heap;
+    let Some(slice) = bound_slice(data, bound, REV) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let found = find_target::<REV>(heap, slice, target, mode, proto_clear);
     if !proto_clear {
-        let prefix = found.and_then(|rel| slice.get(..rel)).unwrap_or(slice);
-        if find_u64_fwd(prefix, Value::EMPTY.to_bits()).is_some() {
+        let rest = if REV {
+            found.and_then(|idx| slice.get(idx + 1..)).unwrap_or(slice)
+        } else {
+            found.and_then(|rel| slice.get(..rel)).unwrap_or(slice)
+        };
+        if find_u64::<false>(rest, Value::EMPTY.to_bits()).is_some() {
             return DenseHit::BAIL;
         }
     }
     found.map_or(DenseHit::NOT_FOUND, |rel| {
-        DenseHit::found(from + rel as u32)
+        DenseHit::found(if REV { rel as u32 } else { bound + rel as u32 })
     })
 }
 
 #[inline(never)]
-fn search_values_rev(
+fn find_target<const REV: bool>(
     heap: &Heap,
-    data: &[Value],
+    slice: &[Value],
     target: Value,
-    end: u32,
+    mode: IndexEqMode,
     proto_clear: bool,
-) -> DenseHit {
-    let Some(slice) = data.get(..=end as usize) else {
-        return DenseHit::NOT_FOUND;
-    };
-    let found = if target.is_number() {
-        find_number_rev(slice, target)
-    } else if let Some(id) = target.as_string() {
-        find_string_rev(&heap.strings, slice, target, id)
-    } else if let Some(id) = target.as_bigint() {
-        find_bigint_rev(heap, slice, target, id)
-    } else {
-        find_u64_rev(slice, target.to_bits())
-    };
-    if !proto_clear {
-        let suffix = found.and_then(|idx| slice.get(idx + 1..)).unwrap_or(slice);
-        if find_u64_fwd(suffix, Value::EMPTY.to_bits()).is_some() {
-            return DenseHit::BAIL;
-        }
+) -> Option<usize> {
+    if target.is_number() {
+        return find_number::<REV>(slice, target, mode);
     }
-    found.map_or(DenseHit::NOT_FOUND, |idx| DenseHit::found(idx as u32))
+    if let Some(id) = target.as_string() {
+        return find_string::<REV>(&heap.strings, slice, target, id);
+    }
+    if let Some(id) = target.as_bigint() {
+        return find_bigint::<REV>(heap, slice, target, id);
+    }
+    if !REV && mode == IndexEqMode::SameValueZero && proto_clear && target.is_undefined() {
+        return find_u64_pair::<false>(slice, Value::UNDEFINED.to_bits(), Value::EMPTY.to_bits());
+    }
+    find_u64::<REV>(slice, target.to_bits())
 }
 
 #[inline(never)]
-fn find_number_fwd(slice: &[Value], target: Value, mode: IndexEqMode) -> Option<usize> {
+fn find_number<const REV: bool>(
+    slice: &[Value],
+    target: Value,
+    mode: IndexEqMode,
+) -> Option<usize> {
     match classify_number(target) {
-        NumTarget::Zero => find_zero_fwd(slice),
-        NumTarget::Int(int) => find_u64_pair_fwd(
+        NumTarget::Zero => find_zero::<REV>(slice),
+        NumTarget::Int(int) => find_u64_pair::<REV>(
             slice,
             Value::from_i32(int).to_bits(),
             f64::from(int).to_bits(),
         ),
-        NumTarget::Float(float) => find_u64_fwd(slice, float.to_bits()),
+        NumTarget::Float(float) => find_u64::<REV>(slice, float.to_bits()),
         NumTarget::NaN => {
-            if mode == IndexEqMode::SameValueZero {
-                slice
-                    .iter()
-                    .position(|value| value.is_f64() && value.as_f64_unchecked().is_nan())
-            } else {
-                None
+            if REV || mode == IndexEqMode::StrictEq {
+                return None;
             }
+            slice
+                .iter()
+                .position(|value| value.is_f64() && value.as_f64_unchecked().is_nan())
         }
-    }
-}
-
-#[inline(never)]
-fn find_number_rev(slice: &[Value], target: Value) -> Option<usize> {
-    match classify_number(target) {
-        NumTarget::Zero => find_zero_rev(slice),
-        NumTarget::Int(int) => find_u64_pair_rev(
-            slice,
-            Value::from_i32(int).to_bits(),
-            f64::from(int).to_bits(),
-        ),
-        NumTarget::Float(float) => find_u64_rev(slice, float.to_bits()),
-        NumTarget::NaN => None,
     }
 }
 
@@ -505,12 +395,12 @@ fn is_zero_value(value: Value) -> bool {
     bits == Value::ZERO.to_bits() || (bits & 0x7FFF_FFFF_FFFF_FFFF) == 0
 }
 
-fn find_zero_fwd(slice: &[Value]) -> Option<usize> {
-    slice.iter().position(|value| is_zero_value(*value))
-}
-
-fn find_zero_rev(slice: &[Value]) -> Option<usize> {
-    slice.iter().rposition(|value| is_zero_value(*value))
+fn find_zero<const REV: bool>(slice: &[Value]) -> Option<usize> {
+    if REV {
+        slice.iter().rposition(|value| is_zero_value(*value))
+    } else {
+        slice.iter().position(|value| is_zero_value(*value))
+    }
 }
 
 fn same_flat_text(left: Text<'_>, right: Text<'_>) -> bool {
@@ -560,8 +450,9 @@ fn static_string_matches(
         && target_len == u32::from(other_id.0 != 0)
         && strings.same_text(other_id, target_id)
 }
+
 #[inline(never)]
-fn find_string_fwd(
+fn find_string<const REV: bool>(
     strings: &StringArena,
     slice: &[Value],
     target: Value,
@@ -572,63 +463,36 @@ fn find_string_fwd(
     let target_hash = strings.get(target_id).map_or(0, |data| data.stored_hash());
     let target_text = strings.text(target_id);
     let slots = strings.dynamic.slots_slice();
-    for (offset, &value) in slice.iter().enumerate() {
+    let matches = |value: Value| -> bool {
         if value.to_bits() == target_bits {
-            return Some(offset);
+            return true;
         }
         let Some(other_id) = value.as_string() else {
-            continue;
+            return false;
         };
         let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
         if let Some(Some(data)) = slots.get(raw) {
-            if data.len() == target_len
-                && string_matches_data(strings, data, other_id, target_id, target_hash, target_text)
-            {
-                return Some(offset);
-            }
-        } else if target_len <= 1 && static_string_matches(strings, other_id, target_id, target_len)
-        {
-            return Some(offset);
+            return data.len() == target_len
+                && string_matches_data(
+                    strings,
+                    data,
+                    other_id,
+                    target_id,
+                    target_hash,
+                    target_text,
+                );
         }
+        target_len <= 1 && static_string_matches(strings, other_id, target_id, target_len)
+    };
+    if REV {
+        slice.iter().rposition(|value| matches(*value))
+    } else {
+        slice.iter().position(|value| matches(*value))
     }
-    None
-}
-#[inline(never)]
-fn find_string_rev(
-    strings: &StringArena,
-    slice: &[Value],
-    target: Value,
-    target_id: StringId,
-) -> Option<usize> {
-    let target_bits = target.to_bits();
-    let target_len = strings.len(target_id);
-    let target_hash = strings.get(target_id).map_or(0, |data| data.stored_hash());
-    let target_text = strings.text(target_id);
-    let slots = strings.dynamic.slots_slice();
-    for (offset, &value) in slice.iter().enumerate().rev() {
-        if value.to_bits() == target_bits {
-            return Some(offset);
-        }
-        let Some(other_id) = value.as_string() else {
-            continue;
-        };
-        let raw = other_id.0.wrapping_sub(DYNAMIC_ID_OFFSET) as usize;
-        if let Some(Some(data)) = slots.get(raw) {
-            if data.len() == target_len
-                && string_matches_data(strings, data, other_id, target_id, target_hash, target_text)
-            {
-                return Some(offset);
-            }
-        } else if target_len <= 1 && static_string_matches(strings, other_id, target_id, target_len)
-        {
-            return Some(offset);
-        }
-    }
-    None
 }
 
 #[inline(never)]
-fn find_bigint_fwd(
+fn find_bigint<const REV: bool>(
     heap: &Heap,
     slice: &[Value],
     target: Value,
@@ -636,302 +500,171 @@ fn find_bigint_fwd(
 ) -> Option<usize> {
     let target_bits = target.to_bits();
     let target_val = heap.bigint(target_id);
-    for (offset, &value) in slice.iter().enumerate() {
-        if value.to_bits() == target_bits {
-            return Some(offset);
-        }
-        if let Some(other_id) = value.as_bigint()
-            && heap.bigint(other_id) == target_val
-        {
-            return Some(offset);
-        }
+    let matches = |value: Value| {
+        value.to_bits() == target_bits
+            || value
+                .as_bigint()
+                .is_some_and(|other_id| heap.bigint(other_id) == target_val)
+    };
+    if REV {
+        slice.iter().rposition(|value| matches(*value))
+    } else {
+        slice.iter().position(|value| matches(*value))
     }
-    None
 }
 
-#[inline(never)]
-fn find_bigint_rev(
-    heap: &Heap,
-    slice: &[Value],
-    target: Value,
-    target_id: BigIntId,
+/// Scans `slice` over `N`-wide chunks in `REV` order, then the tail.
+#[inline(always)]
+fn scan<const REV: bool, const N: usize, T>(
+    slice: &[T],
+    mask_of: impl Fn(&[T; N]) -> u32,
+    matches: impl Fn(&T) -> bool,
 ) -> Option<usize> {
-    let target_bits = target.to_bits();
-    let target_val = heap.bigint(target_id);
-    for (offset, &value) in slice.iter().enumerate().rev() {
-        if value.to_bits() == target_bits {
-            return Some(offset);
+    let (chunks, tail) = slice.as_chunks::<N>();
+    let base = chunks.len() * N;
+    if REV {
+        if let Some(offset) = tail.iter().rposition(&matches) {
+            return Some(base + offset);
         }
-        if let Some(other_id) = value.as_bigint()
-            && heap.bigint(other_id) == target_val
-        {
-            return Some(offset);
+        for (index, chunk) in chunks.iter().enumerate().rev() {
+            let mask = mask_of(chunk);
+            if mask != 0 {
+                return Some(index * N + mask.ilog2() as usize);
+            }
+        }
+        return None;
+    }
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mask = mask_of(chunk);
+        if mask != 0 {
+            return Some(index * N + mask.trailing_zeros() as usize);
         }
     }
-    None
+    tail.iter().position(matches).map(|offset| base + offset)
+}
+
+/// Bitmask of the lanes a scalar predicate matches, mirroring the SIMD mask helpers.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn lane_mask<const N: usize, T>(chunk: &[T; N], pred: impl Fn(&T) -> bool) -> u32 {
+    let mut mask = 0;
+    for (lane, value) in chunk.iter().enumerate() {
+        if pred(value) {
+            mask |= 1 << lane;
+        }
+    }
+    mask
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_u64_fwd(slice: &[Value], target: u64) -> Option<usize> {
+#[inline(always)]
+fn u64_lane_mask4(chunk: &[Value; 4], target: u64) -> u32 {
     use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
     let needle = u64x2(target, target);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let first = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-        let second = u64x2(chunk[2].to_bits(), chunk[3].to_bits());
-        let eq0 = i64x2_eq(first, needle);
-        let eq1 = i64x2_eq(second, needle);
-        if v128_any_true(v128_or(eq0, eq1)) {
-            let mask = u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2);
-            return Some(index * 4 + mask.trailing_zeros() as usize);
-        }
+    let first = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
+    let second = u64x2(chunk[2].to_bits(), chunk[3].to_bits());
+    let eq0 = i64x2_eq(first, needle);
+    let eq1 = i64x2_eq(second, needle);
+    if !v128_any_true(v128_or(eq0, eq1)) {
+        return 0;
     }
-    let base = chunks.len() * 4;
-    tail.iter()
-        .enumerate()
-        .find(|(_, value)| value.to_bits() == target)
-        .map(|(offset, _)| base + offset)
+    u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn find_u64_fwd(slice: &[Value], target: u64) -> Option<usize> {
-    let (chunks, tail) = slice.as_chunks::<4>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        if let Some(lane) = chunk.iter().position(|value| value.to_bits() == target) {
-            return Some(index * 4 + lane);
-        }
-    }
-    let base = chunks.len() * 4;
-    tail.iter()
-        .position(|value| value.to_bits() == target)
-        .map(|offset| base + offset)
+#[inline(always)]
+fn u64_lane_mask4(chunk: &[Value; 4], target: u64) -> u32 {
+    lane_mask(chunk, |value| value.to_bits() == target)
+}
+
+fn find_u64<const REV: bool>(slice: &[Value], target: u64) -> Option<usize> {
+    scan::<REV, 4, Value>(
+        slice,
+        |chunk| u64_lane_mask4(chunk, target),
+        |value| value.to_bits() == target,
+    )
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_u64_rev(slice: &[Value], target: u64) -> Option<usize> {
+#[inline(always)]
+fn u64_pair_mask2(chunk: &[Value; 2], a: u64, b: u64) -> u32 {
     use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
-    let needle = u64x2(target, target);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    let base = chunks.len() * 4;
-    if let Some(offset) = tail.iter().rposition(|value| value.to_bits() == target) {
-        return Some(base + offset);
+    let value = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
+    let eq = v128_or(i64x2_eq(value, u64x2(a, a)), i64x2_eq(value, u64x2(b, b)));
+    if !v128_any_true(eq) {
+        return 0;
     }
-    for (index, chunk) in chunks.iter().enumerate().rev() {
-        let first = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-        let second = u64x2(chunk[2].to_bits(), chunk[3].to_bits());
-        let eq0 = i64x2_eq(first, needle);
-        let eq1 = i64x2_eq(second, needle);
-        if v128_any_true(v128_or(eq0, eq1)) {
-            let mask = u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2);
-            return Some(index * 4 + mask.ilog2() as usize);
-        }
-    }
-    None
+    u32::from(i64x2_bitmask(eq))
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn find_u64_rev(slice: &[Value], target: u64) -> Option<usize> {
-    let (chunks, tail) = slice.as_chunks::<4>();
-    let base = chunks.len() * 4;
-    if let Some(offset) = tail.iter().rposition(|value| value.to_bits() == target) {
-        return Some(base + offset);
-    }
-    for (index, chunk) in chunks.iter().enumerate().rev() {
-        if let Some(lane) = chunk.iter().rposition(|value| value.to_bits() == target) {
-            return Some(index * 4 + lane);
-        }
-    }
-    None
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_u64_pair_fwd(slice: &[Value], a: u64, b: u64) -> Option<usize> {
-    use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
-    let needle_a = u64x2(a, a);
-    let needle_b = u64x2(b, b);
-    let (chunks, tail) = slice.as_chunks::<2>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let value = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-        let eq = v128_or(i64x2_eq(value, needle_a), i64x2_eq(value, needle_b));
-        if v128_any_true(eq) {
-            let mask = u32::from(i64x2_bitmask(eq));
-            return Some(index * 2 + mask.trailing_zeros() as usize);
-        }
-    }
-    let base = chunks.len() * 2;
-    tail.iter()
-        .position(|value| value.to_bits() == a || value.to_bits() == b)
-        .map(|offset| base + offset)
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn find_u64_pair_fwd(slice: &[Value], a: u64, b: u64) -> Option<usize> {
-    slice.iter().enumerate().find_map(|(offset, value)| {
+#[inline(always)]
+fn u64_pair_mask2(chunk: &[Value; 2], a: u64, b: u64) -> u32 {
+    lane_mask(chunk, |value| {
         let bits = value.to_bits();
-        (bits == a || bits == b).then_some(offset)
+        bits == a || bits == b
     })
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_u64_pair_rev(slice: &[Value], a: u64, b: u64) -> Option<usize> {
-    use core::arch::wasm32::{i64x2_bitmask, i64x2_eq, u64x2, v128_any_true, v128_or};
-    let needle_a = u64x2(a, a);
-    let needle_b = u64x2(b, b);
-    let (chunks, tail) = slice.as_chunks::<2>();
-    let base = chunks.len() * 2;
-    if let Some(offset) = tail
-        .iter()
-        .rposition(|value| value.to_bits() == a || value.to_bits() == b)
-    {
-        return Some(base + offset);
-    }
-    for (index, chunk) in chunks.iter().enumerate().rev() {
-        let value = u64x2(chunk[0].to_bits(), chunk[1].to_bits());
-        let eq = v128_or(i64x2_eq(value, needle_a), i64x2_eq(value, needle_b));
-        if v128_any_true(eq) {
-            let mask = u32::from(i64x2_bitmask(eq));
-            return Some(index * 2 + mask.ilog2() as usize);
-        }
-    }
-    None
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn find_u64_pair_rev(slice: &[Value], a: u64, b: u64) -> Option<usize> {
-    slice.iter().enumerate().rev().find_map(|(offset, value)| {
-        let bits = value.to_bits();
-        (bits == a || bits == b).then_some(offset)
-    })
+fn find_u64_pair<const REV: bool>(slice: &[Value], a: u64, b: u64) -> Option<usize> {
+    scan::<REV, 2, Value>(
+        slice,
+        |chunk| u64_pair_mask2(chunk, a, b),
+        |value| {
+            let bits = value.to_bits();
+            bits == a || bits == b
+        },
+    )
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn find_i32_fwd(slice: &[i32], needle: i32) -> Option<usize> {
+fn i32_lane_mask4(chunk: &[i32; 4], needle: i32) -> u32 {
     use core::arch::wasm32::{i32x4, i32x4_bitmask, i32x4_eq, i32x4_splat};
-    let target = i32x4_splat(needle);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let value = i32x4(chunk[0], chunk[1], chunk[2], chunk[3]);
-        let mask = u32::from(i32x4_bitmask(i32x4_eq(value, target)));
-        if mask != 0 {
-            return Some(index * 4 + mask.trailing_zeros() as usize);
-        }
-    }
-    let base = chunks.len() * 4;
-    tail.iter()
-        .position(|value| *value == needle)
-        .map(|offset| base + offset)
+    let value = i32x4(chunk[0], chunk[1], chunk[2], chunk[3]);
+    u32::from(i32x4_bitmask(i32x4_eq(value, i32x4_splat(needle))))
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn find_i32_fwd(slice: &[i32], needle: i32) -> Option<usize> {
-    let (chunks, tail) = slice.as_chunks::<4>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        if let Some(lane) = chunk.iter().position(|value| *value == needle) {
-            return Some(index * 4 + lane);
-        }
-    }
-    let base = chunks.len() * 4;
-    tail.iter()
-        .position(|value| *value == needle)
-        .map(|offset| base + offset)
+fn i32_lane_mask4(chunk: &[i32; 4], needle: i32) -> u32 {
+    lane_mask(chunk, |value| *value == needle)
+}
+
+#[inline(always)]
+fn find_i32<const REV: bool>(slice: &[i32], needle: i32) -> Option<usize> {
+    scan::<REV, 4, i32>(
+        slice,
+        |chunk| i32_lane_mask4(chunk, needle),
+        |value| *value == needle,
+    )
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn find_i32_rev(slice: &[i32], needle: i32) -> Option<usize> {
-    use core::arch::wasm32::{i32x4, i32x4_bitmask, i32x4_eq, i32x4_splat};
-    let target = i32x4_splat(needle);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    let base = chunks.len() * 4;
-    if let Some(offset) = tail.iter().rposition(|value| *value == needle) {
-        return Some(base + offset);
-    }
-    for (index, chunk) in chunks.iter().enumerate().rev() {
-        let value = i32x4(chunk[0], chunk[1], chunk[2], chunk[3]);
-        let mask = u32::from(i32x4_bitmask(i32x4_eq(value, target)));
-        if mask != 0 {
-            return Some(index * 4 + mask.ilog2() as usize);
-        }
-    }
-    None
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn find_i32_rev(slice: &[i32], needle: i32) -> Option<usize> {
-    let (chunks, tail) = slice.as_chunks::<4>();
-    let base = chunks.len() * 4;
-    if let Some(offset) = tail.iter().rposition(|value| *value == needle) {
-        return Some(base + offset);
-    }
-    for (index, chunk) in chunks.iter().enumerate().rev() {
-        if let Some(lane) = chunk.iter().rposition(|value| *value == needle) {
-            return Some(index * 4 + lane);
-        }
-    }
-    None
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_f64_fwd(slice: &[f64], needle: f64) -> Option<usize> {
+fn f64_lane_mask4(chunk: &[f64; 4], target: f64) -> u32 {
     use core::arch::wasm32::{f64x2, f64x2_eq, f64x2_splat, i64x2_bitmask, v128_any_true, v128_or};
-    let target = f64x2_splat(needle);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let first = f64x2(chunk[0], chunk[1]);
-        let second = f64x2(chunk[2], chunk[3]);
-        let eq0 = f64x2_eq(first, target);
-        let eq1 = f64x2_eq(second, target);
-        if v128_any_true(v128_or(eq0, eq1)) {
-            let mask = u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2);
-            return Some(index * 4 + mask.trailing_zeros() as usize);
-        }
+    let needle = f64x2_splat(target);
+    let eq0 = f64x2_eq(f64x2(chunk[0], chunk[1]), needle);
+    let eq1 = f64x2_eq(f64x2(chunk[2], chunk[3]), needle);
+    if !v128_any_true(v128_or(eq0, eq1)) {
+        return 0;
     }
-    let base = chunks.len() * 4;
-    tail.iter()
-        .position(|value| *value == needle)
-        .map(|offset| base + offset)
+    u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn find_f64_fwd(slice: &[f64], needle: f64) -> Option<usize> {
-    slice
-        .iter()
-        .enumerate()
-        .find_map(|(offset, value)| (*value == needle).then_some(offset))
+#[inline(always)]
+fn f64_lane_mask4(chunk: &[f64; 4], target: f64) -> u32 {
+    lane_mask(chunk, |value| *value == target)
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn find_f64_rev(slice: &[f64], needle: f64) -> Option<usize> {
-    use core::arch::wasm32::{f64x2, f64x2_eq, f64x2_splat, i64x2_bitmask, v128_any_true, v128_or};
-    let target = f64x2_splat(needle);
-    let (chunks, tail) = slice.as_chunks::<4>();
-    let base = chunks.len() * 4;
-    if let Some(offset) = tail.iter().rposition(|value| *value == needle) {
-        return Some(base + offset);
-    }
-    for (index, chunk) in chunks.iter().enumerate().rev() {
-        let first = f64x2(chunk[0], chunk[1]);
-        let second = f64x2(chunk[2], chunk[3]);
-        let eq0 = f64x2_eq(first, target);
-        let eq1 = f64x2_eq(second, target);
-        if v128_any_true(v128_or(eq0, eq1)) {
-            let mask = u32::from(i64x2_bitmask(eq0)) | (u32::from(i64x2_bitmask(eq1)) << 2);
-            return Some(index * 4 + mask.ilog2() as usize);
-        }
-    }
-    None
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-fn find_f64_rev(slice: &[f64], needle: f64) -> Option<usize> {
-    slice
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(offset, value)| (*value == needle).then_some(offset))
+fn find_f64<const REV: bool>(slice: &[f64], needle: f64) -> Option<usize> {
+    scan::<REV, 4, f64>(
+        slice,
+        |chunk| f64_lane_mask4(chunk, needle),
+        |value| *value == needle,
+    )
 }
 
 #[cfg(test)]

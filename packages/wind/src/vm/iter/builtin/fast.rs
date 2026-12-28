@@ -11,6 +11,7 @@ use super::*;
 use crate::compiler::bytecode::{YIELD_RETURN_PATH, decode_bx};
 use crate::heap::data::{GEN_FLAG_INITIAL, GEN_FLAG_YIELDSTAR};
 use crate::value::ElementsId;
+use crate::vm::iter::seq::{DenseSeq, SeqCursor};
 
 #[inline]
 pub(super) fn is_sloppy_arguments_shape(vm: &Vm, shape_id: ShapeId) -> bool {
@@ -647,21 +648,12 @@ fn step_typed_array_cursor(
     payload: u32,
     pos: i32,
 ) -> Option<NonZeroI32> {
-    let fast = (vm.heap.header(id).payload >> 32) as u32;
-    if fast == 0 {
-        return None;
-    }
-    let kind = (fast & 0xF) as u8;
-    if kind > crate::realm::TYPED_FLOAT64 {
-        return None;
-    }
-    let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
+    let header = vm.heap.header(id);
+    let seq = DenseSeq::of_typed_array(vm, &header)?;
     let iter_reg = usize::from(arg0 >> 8);
     let val_reg = usize::from(arg0 as u8);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
-    if let Some(value) =
-        super::resume::typed_array::read_dense_typed_elem(bytes, kind, pos as usize)
-    {
+    if let Some(value) = seq.get(pos as usize) {
         pin.set_reg(iter_reg, Value::from_i32(pos.saturating_add(1)));
         pin.set_reg(val_reg, value);
         return NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32);
@@ -693,25 +685,15 @@ pub(in crate::vm) fn step_array_iter(
         return step_string_cursor(vm, pin, source, arg0, payload, pos);
     };
     let index = pos as usize;
-    let item = match vm
+    let elements = vm
         .heap
         .elements_of(id)
-        .and_then(|eid| vm.heap.elements.get(eid))
-    {
-        Some(ElementsKind::PackedI32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
-        Some(ElementsKind::PackedF64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
-        Some(ElementsKind::PackedValues(data)) => match data.get(index) {
-            Some(&v) if !v.is_empty() => Some(v),
-            Some(_) => return None,
-            None => None,
-        },
-        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data)
-            .get(index)
-            .map(|&v| Value::from_i32(v)),
-        Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
-        Some(ElementsKind::Empty) | None => None,
-        Some(ElementsKind::Sparse(_)) => return None,
-    };
+        .and_then(|eid| vm.heap.elements.get(eid));
+    let seq = DenseSeq::of_elements(elements)?;
+    if seq.is_hole(index) {
+        return None;
+    }
+    let item = seq.get(index);
     let val_reg = usize::from(arg0 as u8);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
     if let Some(value) = item {
@@ -783,57 +765,14 @@ pub(in crate::vm) fn unpack_array_fast(
     // For `ShapeId::DENSE_ARRAY`, `None`/`Empty` elements always imply length 0 because
     // `new Array(n)` and `length = n` allocate `PackedValues` or `Sparse` storage.
     let kind = elements.and_then(|eid| vm.heap.elements.get(eid));
-    match kind {
-        Some(ElementsKind::InlineI32 { len, data }) => {
-            let items = ElementsKind::inline_i32_slice(*len, data);
-            for i in 0..count {
-                let value = items
-                    .get(i)
-                    .map_or(Value::UNDEFINED, |&v| Value::from_i32(v));
-                pin.set_reg(dst + i, value);
-            }
-        }
-        Some(ElementsKind::InlineValue(value)) => {
-            if value.is_empty() {
-                return None;
-            }
-            for i in 0..count {
-                let value = if i == 0 { *value } else { Value::UNDEFINED };
-                pin.set_reg(dst + i, value);
-            }
-        }
-        Some(ElementsKind::PackedI32(data)) => {
-            for i in 0..count {
-                let value = data
-                    .get(i)
-                    .map_or(Value::UNDEFINED, |&v| Value::from_i32(v));
-                pin.set_reg(dst + i, value);
-            }
-        }
-        Some(ElementsKind::PackedF64(data)) => {
-            for i in 0..count {
-                let value = data
-                    .get(i)
-                    .map_or(Value::UNDEFINED, |&v| Value::from_f64(v));
-                pin.set_reg(dst + i, value);
-            }
-        }
-        Some(ElementsKind::PackedValues(data)) => {
-            let end = count.min(data.len());
-            if data[..end].iter().any(|v| v.is_empty()) {
-                return None;
-            }
-            for i in 0..count {
-                let value = data.get(i).copied().unwrap_or(Value::UNDEFINED);
-                pin.set_reg(dst + i, value);
-            }
-        }
-        Some(ElementsKind::Empty) | None => {
-            for i in 0..count {
-                pin.set_reg(dst + i, Value::UNDEFINED);
-            }
-        }
-        Some(ElementsKind::Sparse(_)) => return None,
+    let seq = DenseSeq::of_elements(kind)?;
+    if seq.has_hole(count) {
+        return None;
+    }
+    let mut cursor = SeqCursor::new();
+    for i in 0..count {
+        let value = cursor.take(seq).unwrap_or(Value::UNDEFINED);
+        pin.set_reg(dst + i, value);
     }
     Some(NonZeroI32::new(2 + delta).unwrap_or_else(|| NonZeroI32::new(2).unwrap()))
 }

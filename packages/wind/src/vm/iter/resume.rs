@@ -20,7 +20,6 @@ use crate::vm::{
 
 mod object;
 mod parked;
-pub(super) mod typed_array;
 use object::save_values;
 pub(super) use object::copy_values;
 pub(crate) use object::step_object_iter;
@@ -161,6 +160,64 @@ fn clear_rest(registers: &mut [Value], count: usize) {
     registers[count..].fill(Value::UNDEFINED);
 }
 
+/// Copies `registers` into the saved list of a suspended generator.
+#[inline(always)]
+pub(super) fn save_registers(data: &mut GeneratorData, registers: &[Value]) -> bool {
+    data.saved.clear();
+    data.saved.resize(registers.len(), Value::UNDEFINED);
+    copy_values(registers, &mut data.saved)
+}
+
+/// Writes where a suspended generator goes on. Returns whether its closure changed.
+#[inline(always)]
+pub(super) fn set_position(
+    data: &mut GeneratorData,
+    closure: ObjectId,
+    pc: u32,
+    argc: u16,
+    reg: u16,
+) -> bool {
+    let changed = data.closure != Some(closure);
+    data.state = GeneratorState::SuspendedYield;
+    data.closure = Some(closure);
+    data.pc = pc;
+    data.argc = argc;
+    data.reg = reg;
+    changed
+}
+
+/// Clears the yielded value and the delegation of a suspended generator without allocating.
+#[inline(always)]
+pub(super) fn clear_extra(data: &mut GeneratorData) {
+    if let Some(extra) = data.extra.as_deref_mut() {
+        extra.yielded = Value::UNDEFINED;
+        extra.delegate = Value::UNDEFINED;
+        extra.next = Value::UNDEFINED;
+    }
+}
+
+/// Writes the value a resumed generator receives, or marks a `for await` loop exhausted.
+#[inline(always)]
+pub(super) fn write_resume_value(
+    regs: &mut [Value],
+    base: usize,
+    end: usize,
+    reg: u16,
+    value: Value,
+) {
+    let (offset, value) = if value.is_empty() {
+        (usize::from(reg >> 8), Value::TRUE)
+    } else {
+        (usize::from(reg as u8), value)
+    };
+    let slot = base + offset;
+    if slot < end
+        && let Some(slot) = regs.get_mut(slot)
+    {
+        *slot = value;
+    }
+}
+
 /// Takes the step of most generators: it starts or goes on after a `yield`, and no `yield*` waits.
 /// `None` leaves everything as it was, and then `step` looks at all that can be different.
 #[inline(always)]
@@ -268,11 +325,7 @@ pub(crate) fn yield_plain(
     data.reg = reg;
     if data.flags != 0 {
         data.flags &= GEN_FLAG_ASYNC;
-        if let Some(extra) = data.extra.as_deref_mut() {
-            extra.yielded = Value::UNDEFINED;
-            extra.delegate = Value::UNDEFINED;
-            extra.next = Value::UNDEFINED;
-        }
+        clear_extra(&mut data);
     }
     data.state = GeneratorState::SuspendedYield;
     drop(data);
@@ -433,8 +486,7 @@ fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Dele
     let Some(mut data) = vm.heap.generators.get_raw_mut(payload) else {
         return;
     };
-    data.saved.clear();
-    data.saved.extend_from_slice(&vm.regs[base..end]);
+    save_registers(&mut data, &vm.regs[base..end]);
     data.pc = pc;
     data.reg = reg;
     data.flags = (data.flags & GEN_FLAG_ASYNC)
@@ -448,10 +500,8 @@ fn store(vm: &mut Vm, frame: CallFrame, pc: u32, reg: u16, delegate: Option<Dele
         extra.yielded = Value::UNDEFINED;
         extra.delegate = delegate.iterator;
         extra.next = delegate.next;
-    } else if let Some(extra) = data.extra.as_deref_mut() {
-        extra.yielded = Value::UNDEFINED;
-        extra.delegate = Value::UNDEFINED;
-        extra.next = Value::UNDEFINED;
+    } else {
+        clear_extra(&mut data);
     }
 }
 

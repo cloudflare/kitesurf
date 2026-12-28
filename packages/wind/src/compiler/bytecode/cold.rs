@@ -103,6 +103,7 @@ impl ChunkBody {
         self.cold.as_deref().map_or(&[], |cold| &cold.atoms)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn atoms_mut(&mut self) -> &mut Vec<Atom> {
         &mut self.cold.get_or_insert_with(Default::default).atoms

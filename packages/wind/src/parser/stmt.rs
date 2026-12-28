@@ -20,7 +20,7 @@ use crate::error::Span;
 
 /// The start, test and body of each `if` in a row of `else if`. Nearly all have only one, and
 /// a vector would allocate for it.
-type IfChain = SmallVec<[(u32, ExprId, StmtId); 1]>;
+type IfChain = Vec<(u32, ExprId, StmtId)>;
 
 /// Statement position context for declaration restrictions.
 #[derive(Clone, Copy)]
@@ -348,7 +348,7 @@ impl Parser<'_> {
     #[inline(never)]
     fn parse_if_statement(&mut self) -> Result<StmtId, JsError> {
         let mut start = self.expect_kw(Kw::If)?.start;
-        let mut chain: IfChain = SmallVec::new();
+        let mut chain: IfChain = Vec::new();
         loop {
             self.expect_punct(Punct::LParen)?;
             let test = self.parse_expression()?;
@@ -440,7 +440,7 @@ impl Parser<'_> {
         self.declare_lazy_switch_lexicals(&cases);
         self.pop_lazy_scope(scope);
         let end = self.expect_punct(Punct::RBrace)?.end;
-        let mut all: SmallVec<[StmtId; 16]> = SmallVec::new();
+        let mut all: SmallVec<[StmtId; 8]> = SmallVec::new();
         for case in &cases {
             all.extend_from_slice(self.arena.stmt_items(case.consequent));
         }
@@ -714,7 +714,7 @@ impl Parser<'_> {
                 ));
             }
             self.expect_punct(Punct::Colon)?;
-            self.label_names.insert(atom);
+            self.label_names.push(atom);
             labels.push((atom, label_start));
             let next_is_label = matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc)
                 && matches!(self.peek()?.kind, Punct::Colon);
@@ -730,8 +730,10 @@ impl Parser<'_> {
         }
         let res = self.parse_statement_pos(StmtPos::LABEL_BODY);
         for _ in 0..label_count {
-            if let Some((atom, _)) = self.labels.pop() {
-                self.label_names.remove(&atom);
+            if let Some((atom, _)) = self.labels.pop()
+                && let Some(pos) = self.label_names.iter().position(|&name| name == atom)
+            {
+                self.label_names.remove(pos);
             }
         }
         let body = res?;

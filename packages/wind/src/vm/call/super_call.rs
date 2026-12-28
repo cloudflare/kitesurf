@@ -507,7 +507,10 @@ fn construct_array_fast(vm: &mut Vm, a: u8, argc: u8, resume_pc: u32) -> PackedR
         };
         len
     };
-    let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
+    let Ok(value) = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto)
+    else {
+        return PackedResume::NONE;
+    };
     store_reg(vm, slot, value);
     PackedResume::same_frame(vm, caller_base, resume_pc)
 }
@@ -632,7 +635,7 @@ pub(crate) fn pushes_ext_frame(op: u8) -> bool {
 }
 
 /// Enters `SuperConstruct`, `InitFields`, or spread calls on the active VM slot.
-/// Returning `NONE` leaves state untouched so `cold_ops::exec_ext` takes over.
+/// Returning `NONE` leaves state untouched so `ext::cold_step` takes over.
 #[inline(always)]
 pub(crate) fn push_class_ext_resume(
     vm: &mut Vm,

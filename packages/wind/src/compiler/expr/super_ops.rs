@@ -38,7 +38,8 @@ impl<'a> Compiler<'a> {
         name: &str,
         span: Span,
     ) -> Result<(), JsError> {
-        let atom = self.atoms.intern(name);
+        let raw = self.atoms.intern(name);
+        let atom = self.global_atom(raw);
         let idx = self.chunk_atom_idx(atom)?;
         self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
         Ok(())
@@ -317,7 +318,8 @@ impl<'a> Compiler<'a> {
     pub(crate) fn emit_global_check(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
-        let idx = self.chunk_atom_idx(atom)?;
+        let target = self.global_atom(atom);
+        let idx = self.chunk_atom_idx(target)?;
         self.emit_abx(Opcode::GetGlobalIc, tmp, idx, span);
         self.free_temps(mark);
         Ok(())
@@ -689,7 +691,8 @@ impl<'a> Compiler<'a> {
                 self.emit_abx(Opcode::GetUpval, dst, *index, span)
             }
             super::LValue::Global { atom, .. } => {
-                let idx = self.chunk_atom_idx(*atom)?;
+                let target = self.global_atom(*atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
             }
             super::LValue::Prop { obj, ic, .. } => match ic {
@@ -767,7 +770,8 @@ impl<'a> Compiler<'a> {
                 self.emit_abx(Opcode::SetUpval, value, *index, span)
             }
             super::LValue::Global { atom, .. } => {
-                let idx = self.chunk_atom_idx(*atom)?;
+                let target = self.global_atom(*atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_ext(ExtOp::SetGlobalIc, value as u16, idx as u32, span);
             }
             super::LValue::Prop { obj, ic, atom } => match ic {

@@ -316,11 +316,11 @@ impl GrayBuilder {
 
     fn finish(mut self) -> GrayGraphSnapshot {
         for edges in &mut self.edges {
-            edges.sort_unstable();
+            crate::cold_sort::cold_sort_indices(edges, &mut |left, right| left.cmp(&right));
             edges.dedup();
         }
         for owned in &mut self.owned {
-            owned.sort_unstable();
+            crate::cold_sort::cold_sort_u64(owned);
             owned.dedup();
         }
         GrayGraphSnapshot {

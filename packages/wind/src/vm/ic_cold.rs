@@ -14,14 +14,16 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{
-    Entered, Found, NO_HOLDER, answered_by_kind, describe, find, may_add, may_have_accessor, watch,
-};
+use super::ic::{Entered, Found, NO_HOLDER, describe, find, may_add, may_have_accessor, watch};
 use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
-use super::upvalue::{self, creates_on_first_use};
+use super::prop_policy::{
+    allows_accessor_receiver, allows_fast_transition, computes_properties, creates_on_first_use,
+    is_global, is_kind_computed_atom,
+};
+use super::upvalue;
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -29,8 +31,6 @@ const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
 mod elements;
-mod symbol;
-pub(super) use symbol::in_symbol_in_loop;
 pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
 use elements::set_elsewhere;
@@ -54,6 +54,16 @@ pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineC
 fn store_next(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache) -> InlineCache {
     store_ic(vm, chunk, ic_index, cache);
     cache
+}
+
+#[optimize(size)]
+fn missing_ic(vm: &mut Vm, instr_pc: u32) -> OpResult {
+    exception::throw(
+        vm,
+        instr_pc,
+        ErrorKind::InternalError,
+        "inline cache index out of range",
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +176,7 @@ pub(super) fn add_pic_entry(
     let mut next = cache;
     next.shape = ShapeId::EMPTY;
     if position >= PIC_CAPACITY {
-        let named = u32::from(!answered_by_kind(vm, cache.atom));
+        let named = u32::from(!is_kind_computed_atom(vm, cache.atom));
         next.set_slot_aux(0, pack_kind(IcKind::Megamorphic) | (named << 8));
         return next;
     }
@@ -197,7 +207,7 @@ pub(super) fn describe_own_get(
     }
     // Global bindings mirror the global object, and only the slow path updates both. A fast
     // write would leave the binding behind.
-    let writable = slot.flags.is_writable() && vm.global_object != Some(id);
+    let writable = slot.flags.is_writable() && !is_global(vm, id);
     let inline = slot.offset < u16::from(header.inline_cap);
     if inline {
         Some((IcKind::OwnInline, u32::from(slot.offset), writable))
@@ -222,14 +232,11 @@ fn describe_get(
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
     }
-    let own_acc_kind = header.kind == ObjectKind::Ordinary
-        || (header.kind == ObjectKind::Closure
-            && atom != Atom::LENGTH
-            && atom != Atom::NAME
-            && atom != vm.atom_prototype);
+    let own_acc_kind =
+        header.kind.is_ordinary_like() || allows_accessor_receiver(vm, header.kind.as_u8(), atom);
     if own_acc_kind
         && header.shape.is_dynamic()
-        && vm.global_object != Some(id)
+        && !is_global(vm, id)
         && atom != vm.atom_prototype
         && !is_private_atom(atom)
         && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
@@ -257,7 +264,7 @@ fn describe_get(
     }
     if header.shape == ShapeId::DICT {
         let by_kind = !header.kind.is_ordinary_like() || header.elements.is_some();
-        if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
+        if is_private_atom(atom) || (by_kind && is_kind_computed_atom(vm, atom)) {
             return None;
         }
         let kind = match find(vm, id, atom)? {
@@ -340,7 +347,8 @@ fn try_set_entry(
             {
                 return SetTry::Miss;
             }
-            if !super::ic::can_transition(vm, header.kind, header.flags, atom)
+            if (!header.kind.is_ordinary_like()
+                && !allows_fast_transition(vm, header.kind, header.flags, atom))
                 || (!defines && !may_add(vm, header.proto, atom))
             {
                 return SetTry::Stop;
@@ -359,10 +367,17 @@ fn try_set_entry(
     }
 }
 
-fn is_strict_frame(vm: &Vm) -> bool {
+pub(super) fn is_strict_frame(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
+}
+
+#[optimize(size)]
+fn sync_global_write_if(vm: &mut Vm, target: Value, atom: Atom, value: Value) {
+    if super::ext::is_global_object(vm, target) {
+        super::ext::sync_global_write(vm, atom, value);
+    }
 }
 
 fn populate_set_ic(
@@ -462,12 +477,7 @@ fn prop_ic_common(
         },
     };
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return exception::throw(
-            vm,
-            instr_pc,
-            ErrorKind::InternalError,
-            "inline cache index out of range",
-        );
+        return missing_ic(vm, instr_pc);
     };
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         let private_dest = (dest < METHOD_GET_DST).then_some(dest as u8);
@@ -565,10 +575,7 @@ fn fill_primitive_member(
         return next;
     };
     let header = vm.heap.header(start);
-    if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
-        || header.shape == ShapeId::PROXY
-        || vm.global_object == Some(start)
-    {
+    if computes_properties(header) || is_global(vm, start) {
         return next;
     }
     if let Some((flags, own_val, _)) = property::own_private(vm, start, cache.atom)
@@ -586,7 +593,7 @@ fn fill_primitive_member(
 }
 
 fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
-    if answered_by_kind(vm, atom) {
+    if is_kind_computed_atom(vm, atom) {
         return None;
     }
     if obj.is_string() {
@@ -764,12 +771,7 @@ pub(crate) fn set_prop_ic(
     let chunk = frame.chunk();
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return exception::throw(
-            vm,
-            instr_pc,
-            ErrorKind::InternalError,
-            "inline cache index out of range",
-        );
+        return missing_ic(vm, instr_pc);
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
     if !defines
@@ -889,9 +891,7 @@ pub(crate) fn set_prop_ic(
             false
         };
         if hit {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
+            sync_global_write_if(vm, target, cache.atom, value);
             return OpResult::Value(Value::TRUE);
         }
         let before_shape = header.shape;
@@ -907,9 +907,7 @@ pub(crate) fn set_prop_ic(
             Err(error) => return exception::raise_error(vm, instr_pc, error),
         };
         if result {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
+            sync_global_write_if(vm, target, cache.atom, value);
             let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
             let _ = populate_set_ic(vm, chunk, ic_index, fresh, before_shape, before_inline, id);
         }
@@ -917,9 +915,7 @@ pub(crate) fn set_prop_ic(
     }
     match property::set_property(vm, host, target, cache.atom, value, strict) {
         Ok(true) => {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
+            sync_global_write_if(vm, target, cache.atom, value);
             OpResult::Value(Value::TRUE)
         }
         Ok(false) => OpResult::Value(Value::FALSE),

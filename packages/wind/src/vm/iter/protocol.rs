@@ -53,17 +53,6 @@ fn iterator_pair_from_method(
     })
 }
 
-pub(super) fn iterator_pair(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-) -> Result<Option<(Value, Value)>, JsError> {
-    let Some(method) = iterator_method(vm, host, value)? else {
-        return Ok(None);
-    };
-    Ok(Some(iterator_pair_from_method(vm, host, method, value)?))
-}
-
 /// Performs `GetIterator` and requires an object iterator with a callable `next`.
 pub(crate) fn get_iterator(
     vm: &mut Vm,

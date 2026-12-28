@@ -4,6 +4,7 @@
 
 //! Zero-AST preparser for deferred function bodies.
 
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::ast::Range;
@@ -67,13 +68,25 @@ pub(crate) fn entry_min_bytes(
 
 /// Parses a deferred function slice while allowing zero-AST preparsing only for nested
 /// child functions (`lazy_depth > 2`), so the deferred root body itself always builds AST.
+#[cfg(test)]
 pub(crate) fn parse_lazy_entry_rules(
     source: &str,
     atoms: &mut AtomTable,
     strict: bool,
     rules: super::EvalRules,
 ) -> Result<super::ast::Program, crate::error::JsError> {
-    super::parse_script_inner(source, atoms, strict, rules, true).map_err(PError::into_inner)
+    parse_lazy_entry_rules_with_scratch(source, atoms, strict, rules, None)
+}
+
+pub(crate) fn parse_lazy_entry_rules_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: super::EvalRules,
+    arena: Option<super::ast::AstArena>,
+) -> Result<super::ast::Program, crate::error::JsError> {
+    super::parse_script_inner_with_scratch(source, atoms, strict, rules, true, arena)
+        .map_err(PError::into_inner)
 }
 
 pub(crate) enum PreparseOutcome {
@@ -186,8 +199,8 @@ enum BindMode {
 }
 
 struct PpState {
-    vars: SmallVec<[Atom; 16]>,
-    labels: SmallVec<[(Atom, bool); 4]>,
+    vars: SmallVec<[Atom; 8]>,
+    labels: Vec<(Atom, bool)>,
     label_base: usize,
     depth_exceeded: bool,
     error: Option<PError>,
@@ -272,11 +285,20 @@ fn check_lex(
     vars: &[Atom],
     extra: &[BoundName],
 ) -> PResult<()> {
-    for (i, &(atom, span)) in lex.iter().enumerate() {
-        if lex[..i].iter().any(|&(o, _)| o == atom)
-            || extra.iter().any(|&(o, _)| o == atom)
-            || vars.contains(&atom)
-        {
+    if lex.len() <= 16 {
+        for (i, &(atom, span)) in lex.iter().enumerate() {
+            if lex[..i].iter().any(|&(o, _)| o == atom)
+                || extra.iter().any(|&(o, _)| o == atom)
+                || vars.contains(&atom)
+            {
+                return Err(super::messages::redeclared(atoms, atom, span));
+            }
+        }
+        return Ok(());
+    }
+    let mut seen: FxHashSet<Atom> = FxHashSet::default();
+    for &(atom, span) in lex {
+        if !seen.insert(atom) || extra.iter().any(|&(o, _)| o == atom) || vars.contains(&atom) {
             return Err(super::messages::redeclared(atoms, atom, span));
         }
     }
@@ -487,7 +509,7 @@ impl Parser<'_> {
         let open = self.bump()?;
         let mut pp = PpState {
             vars: SmallVec::new(),
-            labels: SmallVec::new(),
+            labels: Vec::new(),
             label_base: 0,
             depth_exceeded: false,
             error: None,

@@ -8,11 +8,14 @@
 
 pub mod atom;
 pub(crate) mod bigint;
+pub(crate) mod branchless;
 #[cfg(test)]
 mod browser_parity_tests;
 pub mod builtins;
 pub mod compiler;
 mod cold_sort;
+pub mod cold_codec;
+pub mod cold_store;
 #[cfg(test)]
 mod counters;
 pub mod error;
@@ -45,7 +48,11 @@ const MAX_MICROTASK_STEPS: usize = 4096;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultHost;
 
-impl HostHooks<Vm> for DefaultHost {}
+impl HostHooks<Vm> for DefaultHost {
+    fn queues_microtasks(&self) -> bool {
+        false
+    }
+}
 
 /// A result waiting for its caller must survive collections during the checkpoint.
 /// Cleanup callbacks run after the last microtask and may enqueue more of their own.
@@ -82,10 +89,45 @@ pub fn end_microtask_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<()
     builtins::collections::run_finalization_cleanup_jobs(vm, host).map(|_| ())
 }
 
+/// Keeps a field's drop glue out of line and compiled for size. Field access and disjoint
+/// borrows still work through `Deref` and `DerefMut`.
+#[repr(transparent)]
+pub struct Cold<T>(core::mem::ManuallyDrop<T>);
+
+impl<T> Cold<T> {
+    const fn new(value: T) -> Self {
+        Self(core::mem::ManuallyDrop::new(value))
+    }
+}
+
+impl<T> core::ops::Deref for Cold<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for Cold<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> Drop for Cold<T> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: the field is ManuallyDrop, so this is its only drop.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
 /// Script evaluation engine backed by one realm.
 pub struct Engine {
-    realm: Realm,
-    host: DefaultHost,
+    realm: Cold<Realm>,
+    host: Cold<DefaultHost>,
 }
 
 impl Engine {
@@ -97,23 +139,23 @@ impl Engine {
     /// Creates an engine with the given realm options.
     pub fn with_options(options: crate::realm::RealmOptions) -> Result<Self, JsError> {
         Ok(Self {
-            realm: Realm::with_options(options)?,
-            host: DefaultHost,
+            realm: Cold::new(Realm::with_options(options)?),
+            host: Cold::new(DefaultHost),
         })
     }
 
     /// Creates an engine by cloning a realm snapshot.
     pub fn from_snapshot(snapshot: &RealmSnapshot) -> Self {
         Self {
-            realm: snapshot.instantiate(),
-            host: DefaultHost,
+            realm: Cold::new(snapshot.instantiate()),
+            host: Cold::new(DefaultHost),
         }
     }
 
     /// Evaluates `src` and returns its completion value.
     pub fn eval_value(&mut self, src: &str) -> Result<Value, JsError> {
-        let Realm { vm, .. } = &mut self.realm;
-        let value = vm.eval_source(src, &mut self.host)?;
+        let Realm { vm, .. } = &mut *self.realm;
+        let value = vm.eval_source(src, &mut *self.host)?;
         Ok(value)
     }
 
@@ -122,7 +164,7 @@ impl Engine {
         let value = self.eval_value(src)?;
         finish_job(
             &mut self.realm.vm,
-            &mut self.host,
+            &mut *self.host,
             value,
             MAX_MICROTASK_STEPS,
         )?;
@@ -133,7 +175,7 @@ impl Engine {
             return Ok(number_to_string(value.as_f64_unchecked(), 10));
         }
         let vm = &mut self.realm.vm;
-        let text = crate::vm::ops::to_string_value_with_host(vm, &mut self.host, value)?;
+        let text = crate::vm::ops::to_string_value_with_host(vm, &mut *self.host, value)?;
         let Some(id) = text.as_string() else {
             return Err(JsError::new(
                 crate::error::ErrorKind::TypeError,
@@ -202,6 +244,16 @@ mod tests {
         engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
         let value = engine.eval_script("ref.deref()").expect("deref");
         assert_eq!(value, "undefined");
+    }
+
+    #[test]
+    fn keep_during_job_clears_at_the_job_boundary() {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let value = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        vm.heap.keep_alive_until_job_end(value);
+        finish_job(vm, &mut DefaultHost, Value::UNDEFINED, 64).expect("finish job");
+        assert!(vm.heap.keep_during_job.is_empty());
     }
 
     #[test]

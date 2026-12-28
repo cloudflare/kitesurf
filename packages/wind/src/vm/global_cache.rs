@@ -6,10 +6,11 @@
 //! the binding, so a slot answers for one name only and never moves.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abx};
-use crate::compiler::instruction_words;
+use crate::compiler::bytecode::decode::instruction_words;
+use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abx};
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ShapeId, Value};
 
@@ -49,6 +50,84 @@ impl GlobalBinding {
     }
 }
 
+/// Slots of the global bindings, by atom. String atoms are dense, so each has a vector
+/// entry; symbol atoms (lexical markers) are few and keep a small list.
+#[derive(Clone, Default)]
+pub struct GlobalIndex {
+    slots: Vec<u32>,
+    symbols: SmallVec<[(Atom, u32); 4]>,
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+impl GlobalIndex {
+    /// Returns the slot of `atom`'s binding.
+    pub fn get(&self, atom: Atom) -> Option<u32> {
+        if atom.is_symbol() {
+            return self
+                .symbols
+                .iter()
+                .find(|&&(a, _)| a == atom)
+                .map(|&(_, slot)| slot);
+        }
+        let slot = *self.slots.get(atom.as_u32() as usize)?;
+        (slot != NO_SLOT).then_some(slot)
+    }
+
+    /// Returns `true` when `atom` has a binding.
+    pub fn contains(&self, atom: Atom) -> bool {
+        self.get(atom).is_some()
+    }
+
+    /// Gives `atom` the binding in `slot`.
+    pub fn insert(&mut self, atom: Atom, slot: u32) {
+        if atom.is_symbol() {
+            if let Some(entry) = self.symbols.iter_mut().find(|(a, _)| *a == atom) {
+                entry.1 = slot;
+            } else {
+                self.symbols.push((atom, slot));
+            }
+            return;
+        }
+        let index = atom.as_u32() as usize;
+        if self.slots.len() <= index {
+            self.slots.resize(index + 1, NO_SLOT);
+        }
+        self.slots[index] = slot;
+    }
+
+    /// Removes the binding of `atom` and returns its slot.
+    pub fn remove(&mut self, atom: Atom) -> Option<u32> {
+        if atom.is_symbol() {
+            let pos = self.symbols.iter().position(|&(a, _)| a == atom)?;
+            return Some(self.symbols.swap_remove(pos).1);
+        }
+        let entry = self.slots.get_mut(atom.as_u32() as usize)?;
+        let slot = *entry;
+        *entry = NO_SLOT;
+        (slot != NO_SLOT).then_some(slot)
+    }
+
+    /// Iterates over the slots of all bindings.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut u32> {
+        let slots = self.slots.iter_mut().filter(|slot| **slot != NO_SLOT);
+        let symbols = self.symbols.iter_mut().map(|(_, slot)| slot);
+        slots.chain(symbols)
+    }
+
+    /// Drops every binding.
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.symbols.clear();
+    }
+
+    /// Gives back unused room.
+    pub fn shrink_to_fit(&mut self) {
+        self.slots.shrink_to_fit();
+        self.symbols.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct GlobalCache {
     // Names that a live module export hides. Their value comes from the namespace each time, so
@@ -69,7 +148,7 @@ impl Vm {
             return;
         }
         let fresh = GlobalBinding::new(atom, value, defined);
-        if let Some(&slot) = self.global_index.get(&atom) {
+        if let Some(slot) = self.global_index.get(atom) {
             let binding = &mut self.globals[slot as usize];
             binding.value = fresh.value;
             binding.defined = defined;
@@ -95,7 +174,7 @@ impl Vm {
     /// Removes the binding of `atom`. Other bindings stay where they are, because the code
     /// that has resolved their names would read the wrong ones.
     pub fn remove_binding(&mut self, atom: Atom) {
-        let Some(slot) = self.global_index.remove(&atom) else {
+        let Some(slot) = self.global_index.remove(atom) else {
             return;
         };
         let binding = &mut self.globals[slot as usize];
@@ -178,7 +257,7 @@ impl Vm {
     /// Forgets where writes to `atom` go. A lexical declaration can take over a name that was
     /// a property until then.
     pub(super) fn forget_place(&mut self, atom: Atom) {
-        if let Some(&slot) = self.global_index.get(&atom) {
+        if let Some(slot) = self.global_index.get(atom) {
             self.globals[slot as usize].place = UNKNOWN;
         }
     }
@@ -190,7 +269,7 @@ impl Vm {
         if cache.by_name || cache.shadowed.contains(&atom) {
             return None;
         }
-        let slot = u16::try_from(*self.global_index.get(&atom)?).ok()?;
+        let slot = u16::try_from(self.global_index.get(atom)?).ok()?;
         (!self.global_at(slot).is_empty()).then_some(slot)
     }
 
@@ -214,7 +293,7 @@ impl Vm {
         if !self.global_cache.shadowed.insert(atom) {
             return;
         }
-        let Some(&slot) = self.global_index.get(&atom) else {
+        let Some(slot) = self.global_index.get(atom) else {
             return;
         };
         let GlobalBinding {
@@ -304,17 +383,8 @@ pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
     let mut pc = 0;
     while pc < body.code.len() {
         let word = body.code[pc];
-        let (op, reg) = (decode_op(word), decode_a(word));
-        if op == Opcode::SetGlobalSlot {
-            // Resolving the name left the second word alone, so that this can be undone and the
-            // general way can find the name.
-            body.code[pc] = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
-        } else if op == Opcode::GetGlobalSlot {
-            let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
-            let index = body.atoms().iter().position(|&atom| Some(atom) == name);
-            let index = index.and_then(|index| u16::try_from(index).ok());
-            body.code[pc] = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
-        }
+        let named = crate::compiler::swap::stored_word(body, word, globals);
+        body.code[pc] = named;
         pc += instruction_words(word);
     }
 }

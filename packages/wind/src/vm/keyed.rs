@@ -10,8 +10,11 @@ use core::num::NonZeroI32;
 use super::Vm;
 use super::call_cold::is_private_atom;
 use super::dispatch_cold::Pin;
-use super::ic::{element_value_to_index, place};
+use super::ic::{
+    element_value_to_index, may_add, place, place_inline, probe_has_on_proto, probe_or_search,
+};
 use super::plain_object;
+use super::prop_policy::{is_exotic_raw, is_global};
 use super::property::{add_computed, own_private, read_own_slot, store_element, write_own_slot};
 use super::property_cold::remove_dense_element;
 use super::string_key::{enter_string, find_string_atom};
@@ -19,7 +22,7 @@ use crate::atom::Atom;
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::compiler::bytecode::decode_bx;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
 
 #[cfg(test)]
 mod tests;
@@ -217,12 +220,15 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
     let elements = g0[1] as u32;
     let word3 = g1[1];
     let kind = ((word3 >> 16) & 0xFF) as u8;
+    let Some(text) = key.as_string() else {
+        return match key.as_symbol() {
+            Some(symbol) => read_symbol(vm, object, symbol),
+            None => read_slow(vm, object, key),
+        };
+    };
     if (kind != ObjectKind::Ordinary as u8 && kind != ObjectKind::DomNode as u8) || elements != 0 {
         return read_slow(vm, object, key);
     }
-    let Some(text) = key.as_string() else {
-        return read_slow(vm, object, key);
-    };
     if shape.is_dynamic() {
         let inline_cap = ((word3 >> 24) & 0xFF) as u16;
         if let Some(offset) = vm
@@ -310,14 +316,8 @@ pub(super) fn has(vm: &mut Vm, object: ObjectId, key: Value) -> Option<bool> {
 /// Writes an own data slot using the already-loaded inline capacity, skipping the write barrier
 /// for non-GC primitives that cannot create an old-to-young reference.
 #[inline(always)]
-fn write_slot_fast(
-    vm: &mut Vm,
-    id: ObjectId,
-    header: ObjHeader,
-    offset: u16,
-    value: Value,
-) -> bool {
-    if offset < u16::from(header.inline_cap) {
+fn write_slot_cap(vm: &mut Vm, id: ObjectId, inline_cap: u16, offset: u16, value: Value) -> bool {
+    if offset < inline_cap {
         if value.is_gc_managed() {
             vm.heap.set_inline_value(id, offset as u8, value);
         } else {
@@ -328,33 +328,57 @@ fn write_slot_fast(
     write_own_slot(vm, id, offset, value).is_ok()
 }
 
-/// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
-/// false and has changed nothing. The caller has made sure that it is not the global object.
 #[inline(always)]
-pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
-    let header = vm.heap.header(object);
-    if header.kind.is_ordinary_like()
-        && header.elements.is_none()
-        && header.shape.is_dynamic()
-        && let Some(text) = key.as_string()
-        && let Some(atom) = vm.heap.strings.key_atom(text)
-        && let Some(slot) = place(vm, header.shape, atom)
-    {
-        if !slot.flags.is_writable() || slot.flags.is_accessor() {
-            return false;
-        }
-        if header.flags & FLAG_IS_PROTO != 0 {
-            if read_own_slot(vm, object, header, slot.offset).to_bits() == value.to_bits() {
-                return true;
-            }
-            let written = write_slot_fast(vm, object, header, slot.offset, value);
-            if written {
-                vm.heap.shapes.bump_proto_for_object(object);
-            }
-            return written;
-        }
-        return write_slot_fast(vm, object, header, slot.offset, value);
+fn write_dynamic_slot(
+    vm: &mut Vm,
+    id: ObjectId,
+    g: usize,
+    flags: u16,
+    inline_cap: u16,
+    slot: crate::shape::PropSlot,
+    value: Value,
+) -> bool {
+    if !slot.flags.is_writable() || slot.flags.is_accessor() {
+        return false;
     }
+    if flags & FLAG_IS_PROTO != 0 {
+        if read_slot_fast(vm, id, g, inline_cap, slot.offset).to_bits() == value.to_bits() {
+            return true;
+        }
+        let written = write_slot_cap(vm, id, inline_cap, slot.offset, value);
+        if written {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
+        return written;
+    }
+    write_slot_cap(vm, id, inline_cap, slot.offset, value)
+}
+
+/// Adds a property whose atom is already known and absent on `id`, skipping `enter_string`
+/// and a second own-property lookup while checking prototype additions via `ProtoCache`.
+#[inline(never)]
+fn add_known_named(vm: &mut Vm, id: ObjectId, text: StringId, atom: Atom, value: Value) -> bool {
+    let header = vm.heap.header(id);
+    if !header.is_extensible() {
+        return false;
+    }
+    let name = Name {
+        atom: Some(atom),
+        kind: NameKind::Text(text),
+    };
+    let allowed = may_add(vm, header.proto, atom) || accept_addition(vm, header.proto, name);
+    allowed && add_computed(vm, id, header, atom, value).is_ok()
+}
+
+#[inline(never)]
+fn write_named_id(vm: &mut Vm, object: ObjectId, text: StringId, value: Value) -> bool {
+    let header = vm.heap.header(object);
+    write_named(vm, object, header, text, value)
+}
+
+#[inline(never)]
+fn write_slow(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
+    let header = vm.heap.header(object);
     if !is_plain(&header) {
         return false;
     }
@@ -364,21 +388,106 @@ pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> 
     }
 }
 
+/// Overwrites an existing dictionary entry in one arena borrow, or routes misses to addition.
+/// Keeps `keyed::write` small while avoiding `ObjHeader` decoding and repeated dict lookups.
+#[inline(never)]
+fn write_dict(
+    vm: &mut Vm,
+    object: ObjectId,
+    aux: u32,
+    flags: u16,
+    text: StringId,
+    value: Value,
+) -> bool {
+    let Some(atom) = vm.heap.strings.key_atom(text) else {
+        return write_named_id(vm, object, text, value);
+    };
+    let status = vm
+        .heap
+        .dicts
+        .get_raw_mut_storing(aux, Value::UNDEFINED)
+        .map(|mut dict| dict.overwrite_data(atom, value));
+    let Some(status) = status else {
+        return write_named_id(vm, object, text, value);
+    };
+    if status >= 0 {
+        if value.is_gc_managed() {
+            vm.heap.dicts.note_write_at(aux, status as usize);
+        }
+        if flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(object);
+        }
+        return true;
+    }
+    if status == crate::shape::DictObject::WRITE_SAME {
+        return true;
+    }
+    if status == crate::shape::DictObject::WRITE_REJECTED {
+        return false;
+    }
+    add_known_named(vm, object, text, atom, value)
+}
+
+/// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
+/// false and has changed nothing. The caller has made sure that it is not the global object.
+#[inline(always)]
+pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
+    let g = object.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return false;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let elements = g0[1] as u32;
+    let word3 = g1[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    let flags = word3 as u16;
+    let Some(text) = key.as_string() else {
+        return match key.as_symbol() {
+            Some(symbol) => write_symbol(vm, object, symbol, value),
+            None => write_slow(vm, object, key, value),
+        };
+    };
+    if (kind == ObjectKind::Ordinary as u8 || kind == ObjectKind::DomNode as u8) && elements == 0 {
+        if shape == ShapeId::DICT {
+            return write_dict(vm, object, (g0[1] >> 32) as u32, flags, text, value);
+        }
+        if shape.is_dynamic()
+            && let Some(atom) = vm.heap.strings.key_atom(text)
+        {
+            if let Some(slot) = place(vm, shape, atom) {
+                let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+                return write_dynamic_slot(vm, object, g, flags, inline_cap, slot, value);
+            }
+            return add_known_named(vm, object, text, atom, value);
+        }
+    }
+    write_slow(vm, object, key, value)
+}
+
 fn write_named(vm: &mut Vm, id: ObjectId, header: ObjHeader, text: StringId, value: Value) -> bool {
     if header.elements.is_some() && text_index(vm, text).is_some() {
         return false;
     }
     let (atom, is_new) = enter_string(vm, text);
+    if !is_new
+        && header.shape != ShapeId::EMPTY
+        && let Some(written) = plain_object::overwrite(vm, id, header, atom, value)
+    {
+        return written;
+    }
+    if !header.is_extensible() {
+        return false;
+    }
     let name = Name {
         atom: (!is_new).then_some(atom),
         kind: NameKind::Text(text),
     };
-    if !is_new && let Some(written) = plain_object::overwrite(vm, id, header, atom, value) {
-        return written;
-    }
-    header.is_extensible()
-        && accept_addition(vm, header.proto, name)
-        && add_computed(vm, id, header, atom, value).is_ok()
+    let allowed = if is_new {
+        accept_addition(vm, header.proto, name)
+    } else {
+        may_add(vm, header.proto, atom) || accept_addition(vm, header.proto, name)
+    };
+    allowed && add_computed(vm, id, header, atom, value).is_ok()
 }
 
 /// Stores an element. An index can also be the name of a property, and then the general path has
@@ -454,7 +563,7 @@ pub(super) fn delete_named(vm: &mut Vm, target: Value, atom: Atom) -> bool {
 }
 
 fn plain_ancestor(vm: &Vm, pid: ObjectId) -> Option<ObjHeader> {
-    if vm.global_object == Some(pid) {
+    if is_global(vm, pid) {
         return None;
     }
     let h = vm.heap.header(pid);
@@ -486,9 +595,12 @@ fn proto_lookup(vm: &mut Vm, proto: Option<ObjectId>, atom: Option<Atom>) -> Opt
 #[inline(never)]
 pub(super) fn in_op_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
     let key = pin.reg(usize::from(payload as u8));
+    if let Some(symbol) = key.as_symbol() {
+        return in_symbol_in_loop(vm, pin, word, payload, symbol);
+    }
     let target = pin.reg(usize::from((payload >> 8) as u8));
     let id = target.as_object()?;
-    if vm.global_object == Some(id) {
+    if is_global(vm, id) {
         return None;
     }
     let text = key.as_string()?;
@@ -542,5 +654,145 @@ pub(super) fn in_op_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> O
     let proto = ObjectId::from_raw((g0[0] >> 32) as u32);
     let found = proto_lookup(vm, proto, Some(atom))?;
     pin.set_reg(dst, if found { Value::TRUE } else { Value::FALSE });
+    Some(STEP_TWO)
+}
+
+/// Reads `id[symbol]` for non-exotic objects through `ProtoCache`'s shape and prototype tables.
+/// Accessors, proxies, host objects, private names, and globals return `Value::EMPTY`.
+#[inline(never)]
+pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value {
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) || is_global(vm, id) {
+        return Value::EMPTY;
+    }
+    let g = id.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return Value::EMPTY;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let word3 = g1[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if is_exotic_raw(shape, kind) {
+        return Value::EMPTY;
+    }
+    if shape.is_dynamic() {
+        if let Some(slot) = place_inline(vm, shape, atom) {
+            if slot.flags.is_accessor() {
+                return Value::EMPTY;
+            }
+            return read_slot_fast(vm, id, g, ((word3 >> 24) & 0xFF) as u16, slot.offset);
+        }
+    } else if shape == ShapeId::DICT {
+        let aux = (g0[1] >> 32) as u32;
+        if let Some(entry) = vm.heap.dicts.get_raw(aux).and_then(|d| d.get(atom)) {
+            return if entry.flags.is_accessor() || entry.value.is_empty() {
+                Value::EMPTY
+            } else {
+                entry.value
+            };
+        }
+    } else if shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY {
+        return Value::EMPTY;
+    }
+    let Some(proto) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        return Value::UNDEFINED;
+    };
+    probe_or_search(vm, proto, atom)
+}
+
+/// Reads `str[symbol]` directly from `String.prototype` through `ProtoCache`.
+/// Private names, accessors, and exotic prototypes return `Value::EMPTY` for the slow path.
+#[inline(never)]
+pub(super) fn read_string_symbol(vm: &mut Vm, symbol: SymbolId) -> Value {
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) {
+        return Value::EMPTY;
+    }
+    let Some(proto) = vm.intrinsics.string_proto else {
+        return Value::UNDEFINED;
+    };
+    probe_or_search(vm, proto, atom)
+}
+
+/// Assigns `id[symbol] = value` for non-exotic objects without leaving the keyed path.
+/// Setters, read-only slots, non-extensible adds, proxies, and hosts return `false`.
+#[inline(never)]
+pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: Value) -> bool {
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) || is_global(vm, id) {
+        return false;
+    }
+    let g = id.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return false;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let word3 = g1[1];
+    let flags = word3 as u16;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if is_exotic_raw(shape, kind) {
+        return false;
+    }
+    if shape.is_dynamic()
+        && let Some(slot) = place_inline(vm, shape, atom)
+    {
+        let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+        return write_dynamic_slot(vm, id, g, flags, inline_cap, slot, value);
+    }
+    if shape == ShapeId::DICT {
+        return plain_object::assign(vm, id, atom, value);
+    }
+    if kind != ObjectKind::Ordinary as u8 && kind != ObjectKind::DomNode as u8 {
+        return false;
+    }
+    let header = vm.heap.header(id);
+    header.is_extensible()
+        && may_add(vm, header.proto, atom)
+        && add_computed(vm, id, header, atom, value).is_ok()
+}
+
+/// Evaluates `symbol in target` inside `loop_ops::run` via `ProtoCache` without `exec_ext`.
+/// Proxies, host objects, globals, non-object targets, and private names bail to `exec_ext`.
+#[inline(never)]
+fn in_symbol_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    symbol: SymbolId,
+) -> Option<NonZeroI32> {
+    let id = pin.reg(usize::from((payload >> 8) as u8)).as_object()?;
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) || is_global(vm, id) {
+        return None;
+    }
+    let g = id.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(g..)?.first_chunk::<2>()?;
+    let shape = ShapeId(g0[0] as u32);
+    let kind = ((g1[1] >> 16) & 0xFF) as u8;
+    if is_exotic_raw(shape, kind) {
+        return None;
+    }
+    let dst = usize::from(decode_bx(word) as u8);
+    if shape.is_dynamic() {
+        if place_inline(vm, shape, atom).is_some() {
+            pin.set_reg(dst, Value::TRUE);
+            return Some(STEP_TWO);
+        }
+    } else if shape == ShapeId::DICT {
+        let aux = (g0[1] >> 32) as u32;
+        if vm.heap.dicts.get_raw(aux)?.contains_key(atom) {
+            pin.set_reg(dst, Value::TRUE);
+            return Some(STEP_TWO);
+        }
+    } else if shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY {
+        return None;
+    }
+    let Some(proto) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        pin.set_reg(dst, Value::FALSE);
+        return Some(STEP_TWO);
+    };
+    let found = probe_has_on_proto(vm, proto, atom)?;
+    pin.set_reg(dst, crate::vm::dispatch_cold::bool_value(found));
     Some(STEP_TWO)
 }

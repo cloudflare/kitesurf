@@ -49,9 +49,29 @@ fn run_machine(machine: &mut PowerSortMachine, input: &[i32]) -> (Vec<i32>, Vec<
     (to_ints(&machine.take_values()), calls)
 }
 
+fn stable_oracle(input: &[i32]) -> Vec<i32> {
+    let mut pairs: Vec<(i32, usize)> = input
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(index, value)| (value, index))
+        .collect();
+    pairs.sort_by_key(|left| left.0);
+    pairs.into_iter().map(|(value, _)| value).collect()
+}
+
 fn assert_matches(machine: &mut PowerSortMachine, label: &str, input: &[i32]) {
+    let oracle = stable_oracle(input);
     let expected = run_reference(input);
     let actual = run_machine(machine, input);
+    assert_eq!(
+        expected.0, oracle,
+        "{label}: reference disagrees with std stable sort"
+    );
+    assert_eq!(
+        actual.0, oracle,
+        "{label}: machine output disagrees with std stable sort"
+    );
     assert_eq!(actual.0, expected.0, "{label}: sorted output mismatch");
     assert_eq!(actual.1, expected.1, "{label}: comparison order mismatch");
 }

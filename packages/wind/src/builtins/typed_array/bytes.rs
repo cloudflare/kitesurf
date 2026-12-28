@@ -110,23 +110,17 @@ pub(super) fn copy_between(
 ) -> R<()> {
     const CHUNK: usize = 8 * 1024;
     let backward = from == to && to_start > from_start;
-    if backward {
-        let mut remaining = len;
-        while remaining > 0 {
-            let step = remaining.min(CHUNK);
-            let offset = remaining - step;
-            let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
-            store_bytes(vm, host, to, to_start + offset, &bytes)?;
-            remaining = offset;
-        }
-        return Ok(());
-    }
-    let mut offset = 0;
-    while offset < len {
-        let step = (len - offset).min(CHUNK);
+    let mut remaining = len;
+    while remaining > 0 {
+        let step = remaining.min(CHUNK);
+        let offset = if backward {
+            remaining - step
+        } else {
+            len - remaining
+        };
         let bytes = copy_bytes(vm, host, from, from_start + offset, step)?;
         store_bytes(vm, host, to, to_start + offset, &bytes)?;
-        offset += step;
+        remaining -= step;
     }
     Ok(())
 }

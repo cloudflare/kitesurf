@@ -4,8 +4,6 @@
 
 //! Call and super-call lowering.
 
-use smallvec::SmallVec;
-
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
@@ -338,7 +336,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
+    pub(crate) fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
         while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
             callee = inner;
         }
@@ -465,14 +463,7 @@ impl<'a> Compiler<'a> {
         self.alloc_temp(span)
     }
 
-    #[optimize(size)]
-    fn fill_method_two_phase(
-        &mut self,
-        base: u8,
-        callee: ExprId,
-        arg_ids: &[ExprId],
-        span: Span,
-    ) -> Result<(), JsError> {
+    fn method_target(&self, callee: ExprId) -> Result<(ExprId, Atom), JsError> {
         let ExprKind::Member {
             object, property, ..
         } = self.arena.expr(callee).kind
@@ -482,6 +473,18 @@ impl<'a> Compiler<'a> {
         let MemberProp::Ident(atom) = property else {
             return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
         };
+        Ok((object, atom))
+    }
+
+    #[optimize(size)]
+    fn fill_method_two_phase(
+        &mut self,
+        base: u8,
+        callee: ExprId,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<(), JsError> {
+        let (object, atom) = self.method_target(callee)?;
         if self.try_emit_regexp_test_lit(base, object, atom, arg_ids, span)? {
             return Ok(());
         }
@@ -624,15 +627,7 @@ impl<'a> Compiler<'a> {
         arg_ids: &[ExprId],
         span: Span,
     ) -> Result<(), JsError> {
-        let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(callee).kind
-        else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
-        let MemberProp::Ident(atom) = property else {
-            return Err(JsError::new(ErrorKind::InternalError, "not a method call"));
-        };
+        let (object, atom) = self.method_target(callee)?;
         self.compile_expr_to(object, base + 1)?;
         self.emit_atom_get(base, base + 1, atom, true, span)?;
         if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
@@ -657,7 +652,7 @@ impl<'a> Compiler<'a> {
         args: Range,
         span: Span,
     ) -> Result<bool, JsError> {
-        let mut steps: SmallVec<[(ExprId, Range); 4]> = SmallVec::new();
+        let mut steps: Vec<(ExprId, Range)> = Vec::new();
         let mut method_callee = callee;
         let mut method_args = args;
         let base_expr;

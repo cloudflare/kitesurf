@@ -7,10 +7,12 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use smallvec::{SmallVec, smallvec};
 
+use crate::error::JsError;
 use crate::names;
 use crate::value::StringId;
 
@@ -309,21 +311,48 @@ impl StringArena {
     /// The characters of any string. Only a rope has to be put together for that, so a slice
     /// that is searched or converted does not turn into a copy of its text.
     pub(crate) fn read(&mut self, id: StringId) -> Text<'_> {
-        self.join_rope(id);
+        let _ = self.join_rope(id);
         self.text(id).unwrap_or(Text::EMPTY)
     }
 
     pub(crate) fn read_pair(&mut self, left: StringId, right: StringId) -> (Text<'_>, Text<'_>) {
-        self.join_rope(left);
-        self.join_rope(right);
+        let _ = self.join_rope(left);
+        let _ = self.join_rope(right);
         let text = |id| self.text(id).unwrap_or(Text::EMPTY);
         (text(left), text(right))
     }
 
-    fn join_rope(&mut self, id: StringId) {
+    /// Reads `id` in place, returning a `RangeError` when its rope cannot be flattened.
+    pub(crate) fn try_read(&mut self, id: StringId) -> Result<Text<'_>, JsError> {
+        self.join_rope(id)?;
+        Ok(self.text(id).unwrap_or(Text::EMPTY))
+    }
+
+    fn join_rope(&mut self, id: StringId) -> Result<(), JsError> {
         if matches!(self.pending_of(id), Pending::Rope(..)) {
-            self.flatten(id);
+            self.try_flatten(id)?;
         }
+        Ok(())
+    }
+
+    /// Streams the leaves of `id` inside `[start, end)` without flattening a rope.
+    pub(crate) fn chunk_iter(&self, id: StringId, start: u32, end: u32) -> ChunkIter<'_> {
+        ChunkIter::new(self, id, start, end, false)
+    }
+
+    /// Visits leaf chunks in order. With `dedup`, equal rope halves are visited once.
+    pub(crate) fn for_each_chunk<R>(
+        &self,
+        id: StringId,
+        dedup: bool,
+        mut visit: impl FnMut(Text<'_>) -> ControlFlow<R>,
+    ) -> ControlFlow<R> {
+        for text in ChunkIter::new(self, id, 0, self.len(id), dedup) {
+            if let ControlFlow::Break(value) = visit(text) {
+                return ControlFlow::Break(value);
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Reads one unit, walking shallow ropes in place and flattening deeper ones on demand.
@@ -856,12 +885,145 @@ impl StringArena {
         true
     }
 
-    pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {
+    #[optimize(size)]
+    pub(super) fn try_latin1_bytes(&self, id: StringId) -> Result<Option<Vec<u8>>, JsError> {
         if self.is_utf16(id) {
-            return None;
+            return Ok(None);
         }
-        let mut out = Vec::with_capacity(self.len(id) as usize);
-        self.push_latin1_into(id, &mut out).then_some(out)
+        let mut out = Vec::new();
+        if out.try_reserve_exact(self.len(id) as usize).is_err() {
+            return Err(super::invalid_string_length());
+        }
+        if !self.push_latin1_into(id, &mut out) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {
+        self.try_latin1_bytes(id).ok().flatten()
+    }
+}
+
+/// Streams rope leaves inside a code-unit range without flattening the rope.
+pub(crate) struct ChunkIter<'a> {
+    arena: &'a StringArena,
+    stack: SmallVec<[(StringId, u32, u32); 32]>,
+    dedup: bool,
+}
+
+impl<'a> ChunkIter<'a> {
+    fn new(arena: &'a StringArena, id: StringId, start: u32, end: u32, dedup: bool) -> Self {
+        let mut stack = SmallVec::new();
+        stack.push((id, start, end));
+        Self {
+            arena,
+            stack,
+            dedup,
+        }
+    }
+}
+
+impl<'a> Iterator for ChunkIter<'a> {
+    type Item = Text<'a>;
+
+    fn next(&mut self) -> Option<Text<'a>> {
+        let arena = self.arena;
+        loop {
+            let (id, from, to) = self.stack.pop()?;
+            let len = arena.len(id);
+            let start = from.min(len);
+            let end = to.min(len);
+            if start >= end {
+                continue;
+            }
+            if let Some(text) = arena.text(id) {
+                return Some(text.part(start, end - start));
+            }
+            match arena.get(id) {
+                Some(JsStringData::Rope { left, right, .. }) => {
+                    let split = arena.len(*left);
+                    if self.dedup && left == right && start == 0 && end == len {
+                        self.stack.push((*left, 0, split));
+                        continue;
+                    }
+                    if end > split {
+                        self.stack
+                            .push((*right, start.saturating_sub(split), end - split));
+                    }
+                    if start < split {
+                        self.stack.push((*left, start, end.min(split)));
+                    }
+                }
+                Some(JsStringData::Slice {
+                    parent,
+                    start: base,
+                    ..
+                }) => {
+                    self.stack.push((
+                        *parent,
+                        base.saturating_add(start),
+                        base.saturating_add(end),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Reads code units from a chunk stream, one leaf at a time.
+pub(crate) struct ChunkCursor<'a> {
+    iter: ChunkIter<'a>,
+    chunk: Option<Text<'a>>,
+    at: usize,
+}
+
+impl<'a> ChunkCursor<'a> {
+    pub(crate) fn new(arena: &'a StringArena, id: StringId, start: u32, end: u32) -> Self {
+        Self {
+            iter: arena.chunk_iter(id, start, end),
+            chunk: None,
+            at: 0,
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn next_unit(&mut self) -> Option<u16> {
+        loop {
+            let text = match self.chunk {
+                Some(text) => text,
+                None => {
+                    self.chunk = self.iter.next();
+                    self.at = 0;
+                    self.chunk?
+                }
+            };
+            if self.at >= text.len() {
+                self.chunk = None;
+                continue;
+            }
+            let unit = match text {
+                Text::Latin1(bytes) => u16::from(bytes[self.at]),
+                Text::Utf16(units) => units[self.at],
+                Text::Wide(wide) => wide.unit_at(self.at as u32)?,
+            };
+            self.at += 1;
+            if self.at >= text.len() {
+                self.chunk = None;
+            }
+            return Some(unit);
+        }
+    }
+
+    pub(crate) fn eq_units(&mut self, other: &mut Self) -> bool {
+        loop {
+            match (self.next_unit(), other.next_unit()) {
+                (Some(a), Some(b)) if a == b => continue,
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
     }
 }
 

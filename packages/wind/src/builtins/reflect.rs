@@ -229,6 +229,7 @@ fn call_setter(
     vm.call_value_weighted(setter, receiver, &[value], host, 3)?;
     Ok(true)
 }
+
 pub fn object_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -241,20 +242,20 @@ pub fn object_set(
     if is_proxy(vm, id) {
         return proxy::proxy_set(vm, host, id, atom, value, receiver);
     }
-    // An index belongs with the elements, where a definition puts it.
-    // Everything else ends up where an assignment to the target would put it.
-    if receiver.as_object() != Some(id)
-        && proxy::defines_on(vm, receiver, id)
-        && vm.atoms.index_of(atom).is_none()
-        && crate::vm::plain_object::assign(vm, id, atom, value)
-    {
-        return Ok(true);
-    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(value);
         vm.root_temp(receiver);
         vm.root_atom(atom);
+        // An index belongs with the elements, where a definition puts it.
+        // Everything else ends up where an assignment to the target would put it.
+        if receiver.as_object() != Some(id)
+            && proxy::defines_on(vm, receiver, id)
+            && vm.atoms.index_of(atom).is_none()
+            && crate::vm::plain_object::assign(vm, id, atom, value)
+        {
+            return Ok(true);
+        }
         if receiver.as_object() == Some(id) {
             return set_property(vm, host, target, atom, value, false);
         }
@@ -329,7 +330,7 @@ pub(crate) fn object_own_keys(
     if is_proxy(vm, id) {
         return proxy::proxy_own_keys(vm, host, id);
     }
-    crate::vm::materialize_closure_meta(vm, id);
+    crate::vm::materialize_closure_meta(vm, id)?;
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return host.host_own_keys(vm, header.host_handle());
@@ -410,6 +411,7 @@ const METHODS: &[MethodSpec] = &[
     MethodSpec::magic("set", reflect_method, 12),
     MethodSpec::magic("setPrototypeOf", reflect_method, 13),
 ];
+
 /// Installs the global `Reflect` object and its thirteen methods.
 pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
@@ -431,4 +433,84 @@ pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let atom = vm.atoms.intern("Reflect");
     vm.declare_global(atom, reflect, true);
     vm.exit_roots(base);
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "gc_zeal")]
+    use super::*;
+
+    #[test]
+    fn reflect_set_negative_controls_return_false_without_mutating() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "var o={}; Object.defineProperty(o,'x',{value:1,writable:false}); [Reflect.set(o,'x',2),o.x].join('|')",
+                "false|1",
+            ),
+            (
+                "var o={get x(){return 1}}; [Reflect.set(o,'x',2),o.x].join('|')",
+                "false|1",
+            ),
+            (
+                "var o={}; [Reflect.set(o,'x',1,42),o.hasOwnProperty('x')].join('|')",
+                "false|false",
+            ),
+            (
+                "var t={}; Object.defineProperty(t,'5',{value:1,writable:true,configurable:true}); var ta=new Int32Array(2); [Reflect.set(t,'5',9,ta),t['5'],ta.length,ta[5]].join('|')",
+                "false|1|2|",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                crate::eval_fresh(source).expect(source),
+                *expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn reflect_set_preserves_newly_allocated_values_under_gc_pressure() {
+        let rounds = if cfg!(feature = "gc_zeal") { 32 } else { 4096 };
+        let source = format!(
+            "var o={{}},ok=true; for(var i=0;i<{rounds};i++){{ var s='value-'+i, v={{n:i}}; \
+             Reflect.set(o,'s',s); Reflect.set(o,'v',v); ok=ok&&o.s===s&&o.v===v&&o.v.n===i; }} ok"
+        );
+        assert_eq!(crate::eval_fresh(&source).expect("gc pressure"), "true");
+    }
+
+    #[cfg(feature = "gc_zeal")]
+    #[test]
+    fn object_set_keeps_newly_allocated_string_and_object_values_under_gc_zeal() {
+        let mut vm = Vm::new();
+        let mut host = crate::DefaultHost;
+        let base = vm.enter_roots();
+        let target = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        vm.root_temp(target);
+        let string_key = vm.intern("s");
+        let object_key = vm.intern("o");
+        vm.exit_roots(base);
+
+        let base = vm.enter_roots();
+        vm.root_temp(target);
+        let string_value = Value::from_string(vm.heap.strings.intern_str("fresh text"));
+        vm.exit_roots(base);
+        let set = object_set(&mut vm, &mut host, target, string_key, string_value, target);
+        assert!(set.expect("set string"));
+
+        let base = vm.enter_roots();
+        vm.root_temp(target);
+        let object_value = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        vm.exit_roots(base);
+        let set = object_set(&mut vm, &mut host, target, object_key, object_value, target);
+        assert!(set.expect("set object"));
+
+        let base = vm.enter_roots();
+        vm.root_temp(target);
+        let got_string = object_get(&mut vm, &mut host, target, string_key, target);
+        let got_object = object_get(&mut vm, &mut host, target, object_key, target);
+        assert_eq!(got_string.expect("get string"), string_value);
+        assert_eq!(got_object.expect("get object"), object_value);
+        vm.exit_roots(base);
+    }
 }

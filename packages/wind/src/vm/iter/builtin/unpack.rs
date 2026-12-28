@@ -50,6 +50,31 @@ fn fill_undefined(vm: &mut Vm, dst: usize, count: usize) {
     }
 }
 
+fn fill_unpacked<T>(
+    vm: &mut Vm,
+    dst: usize,
+    count: usize,
+    mut next: impl FnMut(&mut Vm, usize) -> Result<Option<T>, JsError>,
+    mut map: impl FnMut(&mut Vm, T) -> Value,
+) -> Result<bool, JsError> {
+    let mut exhausted = false;
+    for i in 0..count {
+        let value = if exhausted {
+            Value::UNDEFINED
+        } else {
+            match next(vm, i)? {
+                Some(item) => map(vm, item),
+                None => {
+                    exhausted = true;
+                    Value::UNDEFINED
+                }
+            }
+        };
+        vm.regs[dst + i] = value;
+    }
+    Ok(exhausted)
+}
+
 fn unpack_string(vm: &mut Vm, source: Value, id: StringId, dst: usize, count: usize) -> bool {
     if !string_is_intact(vm) {
         return false;
@@ -108,22 +133,19 @@ fn unpack_map(
     with_roots(vm, |vm| {
         vm.root_temp(source);
         let mut cursor = 0u64;
-        let mut exhausted = false;
-        for i in 0..count {
-            let entry = if exhausted {
-                None
-            } else {
-                collections::keyed::next_entry::<(Value, Value)>(vm, payload, &mut cursor)
-            };
-            let value = match entry {
-                Some((key, val)) => pair_array(vm, key, val),
-                None => {
-                    exhausted = true;
-                    Value::UNDEFINED
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, _| {
+                Ok::<_, JsError>(collections::keyed::next_entry::<(Value, Value)>(
+                    vm,
+                    payload,
+                    &mut cursor,
+                ))
+            },
+            |vm, (key, val)| pair_array(vm, key, val),
+        )?;
         Ok(true)
     })
 }
@@ -148,7 +170,7 @@ fn unpack_typed_array(
     {
         let kind = (fast & 0xF) as u8;
         for i in 0..count {
-            let value = super::resume::typed_array::read_dense_typed_elem(bytes, kind, i)
+            let value = crate::vm::iter::seq::read_dense_typed_elem(bytes, kind, i)
                 .unwrap_or(Value::UNDEFINED);
             vm.regs[dst + i] = value;
         }
@@ -156,21 +178,13 @@ fn unpack_typed_array(
     }
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let value = if exhausted {
-                Value::UNDEFINED
-            } else {
-                match typed_array_item(vm, source, i as i32)? {
-                    Some(value) => value,
-                    None => {
-                        exhausted = true;
-                        Value::UNDEFINED
-                    }
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, i| typed_array_item(vm, source, i as i32),
+            |_vm, value| value,
+        )?;
         Ok(true)
     })
 }
@@ -213,21 +227,13 @@ fn unpack_array(
     }
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let value = if exhausted {
-                Value::UNDEFINED
-            } else {
-                match array_item(vm, host, source, i as i32)? {
-                    Some(value) => value,
-                    None => {
-                        exhausted = true;
-                        Value::UNDEFINED
-                    }
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, i| array_item(vm, host, source, i as i32),
+            |_vm, value| value,
+        )?;
         Ok(true)
     })
 }
@@ -303,10 +309,10 @@ fn unpack_ordinary(
         return Ok(unpack_arguments(vm, id, header, dst, count));
     }
     if header.proto == vm.intrinsics.map_iterator.proto {
-        return unpack_map_iterator(vm, source, id, header, dst, count);
+        return unpack_collection_iterator(vm, source, id, header, dst, count, true);
     }
     if header.proto == vm.intrinsics.set_iterator.proto {
-        return unpack_set_iterator(vm, source, id, header, dst, count);
+        return unpack_collection_iterator(vm, source, id, header, dst, count, false);
     }
     if header.proto == vm.intrinsics.array_iterator.proto {
         return unpack_array_iterator(vm, source, id, header, dst, count);
@@ -341,18 +347,34 @@ fn set_item(vm: &mut Vm, kind: u32, value: Value) -> Value {
     }
 }
 
-fn unpack_map_iterator(
+fn unpack_collection_iterator(
     vm: &mut Vm,
     source: Value,
     id: ObjectId,
     header: ObjHeader,
     dst: usize,
     count: usize,
+    is_map: bool,
 ) -> Result<bool, JsError> {
+    let proto = if is_map {
+        vm.intrinsics.map_iterator.proto
+    } else {
+        vm.intrinsics.set_iterator.proto
+    };
+    let kind_range = if is_map {
+        collections::weak::MAP_KEYS..=collections::weak::MAP_ENTRIES
+    } else {
+        collections::weak::SET_VALUES..=collections::weak::SET_ENTRIES
+    };
+    let intact = if is_map {
+        map_iter_self_intact(vm)
+    } else {
+        set_iter_self_intact(vm)
+    };
     let plain = header.shape == ShapeId::DICT
-        && header.proto == vm.intrinsics.map_iterator.proto
-        && (collections::weak::MAP_KEYS..=collections::weak::MAP_ENTRIES).contains(&header.aux_u32)
-        && map_iter_self_intact(vm)
+        && header.proto == proto
+        && kind_range.contains(&header.aux_u32)
+        && intact
         && vm
             .heap
             .dicts
@@ -372,80 +394,35 @@ fn unpack_map_iterator(
     let payload = vm.heap.header(target).payload as u32;
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let entry = if exhausted {
-                None
-            } else {
-                collections::keyed::next_entry::<(Value, Value)>(vm, payload, &mut cursor)
-            };
-            let value = match entry {
-                Some((key, val)) => map_item(vm, kind, key, val),
-                None => {
-                    exhausted = true;
-                    Value::UNDEFINED
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
-        let next = if exhausted {
-            Value::UNDEFINED
+        let exhausted = if is_map {
+            fill_unpacked(
+                vm,
+                dst,
+                count,
+                |vm, _| {
+                    Ok::<_, JsError>(collections::keyed::next_entry::<(Value, Value)>(
+                        vm,
+                        payload,
+                        &mut cursor,
+                    ))
+                },
+                |vm, (key, val)| map_item(vm, kind, key, val),
+            )?
         } else {
-            encode_cursor(cursor)
+            fill_unpacked(
+                vm,
+                dst,
+                count,
+                |vm, _| {
+                    Ok::<_, JsError>(collections::keyed::next_entry::<Value>(
+                        vm,
+                        payload,
+                        &mut cursor,
+                    ))
+                },
+                |vm, item| set_item(vm, kind, item),
+            )?
         };
-        vm.heap.set_inline_primitive(id, 1, next);
-        Ok(true)
-    })
-}
-
-fn unpack_set_iterator(
-    vm: &mut Vm,
-    source: Value,
-    id: ObjectId,
-    header: ObjHeader,
-    dst: usize,
-    count: usize,
-) -> Result<bool, JsError> {
-    let plain = header.shape == ShapeId::DICT
-        && header.proto == vm.intrinsics.set_iterator.proto
-        && (collections::weak::SET_VALUES..=collections::weak::SET_ENTRIES)
-            .contains(&header.aux_u32)
-        && set_iter_self_intact(vm)
-        && vm
-            .heap
-            .dicts
-            .get_raw(header.aux)
-            .is_some_and(|d| d.is_empty());
-    if !plain {
-        return Ok(false);
-    }
-    let Some(mut cursor) = cursor_of(vm.heap.inline_value(id, 1)) else {
-        fill_undefined(vm, dst, count);
-        return Ok(true);
-    };
-    let Some(target) = vm.heap.inline_value(id, 0).as_object() else {
-        return Ok(false);
-    };
-    let kind = header.aux_u32;
-    let payload = vm.heap.header(target).payload as u32;
-    with_roots(vm, |vm| {
-        vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let entry = if exhausted {
-                None
-            } else {
-                collections::keyed::next_entry::<Value>(vm, payload, &mut cursor)
-            };
-            let value = match entry {
-                Some(item) => set_item(vm, kind, item),
-                None => {
-                    exhausted = true;
-                    Value::UNDEFINED
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
         let next = if exhausted {
             Value::UNDEFINED
         } else {
@@ -501,15 +478,16 @@ fn unpack_array_iterator(
     };
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        for i in 0..count {
-            let pos = index as usize + i;
-            let value = if pos >= len {
-                Value::UNDEFINED
-            } else {
-                array_iter_item(vm, target_id, target_header.kind, kind, pos)
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |_vm, i| {
+                let pos = index as usize + i;
+                Ok::<_, JsError>((pos < len).then_some(pos))
+            },
+            |vm, pos| array_iter_item(vm, target_id, target_header.kind, kind, pos),
+        )?;
         let new_index = index + count as i32;
         vm.heap
             .set_inline_primitive(id, 1, Value::from_i32(new_index));
@@ -591,7 +569,7 @@ fn read_typed_elem(vm: &Vm, target: ObjectId, pos: usize) -> Value {
     let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
         return Value::UNDEFINED;
     };
-    super::resume::typed_array::read_dense_typed_elem(bytes, (fast & 0xF) as u8, pos)
+    crate::vm::iter::seq::read_dense_typed_elem(bytes, (fast & 0xF) as u8, pos)
         .unwrap_or(Value::UNDEFINED)
 }
 

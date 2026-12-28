@@ -440,3 +440,30 @@ impl ChunkArena {
 pub(crate) fn is_function_text(span: Span) -> bool {
     span.end > span.start && span.end != u32::MAX
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sweeping_many_anonymous_functions_keeps_eval_and_frees_chunks() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let sum = engine
+            .eval_script(
+                "(() => { let s = 0; \
+                 for (let i = 0; i < 200; i++) { \
+                   s += new Function('a', 'b', 'return a + b + ' + i)(1, 2); \
+                 } return s; })()",
+            )
+            .expect("loop");
+        assert_eq!(sum, "20500");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script("new Function('a', 'b', 'return a + b')(4, 5)")
+                .expect("after gc"),
+            "9",
+        );
+    }
+}

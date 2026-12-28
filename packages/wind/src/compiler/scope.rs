@@ -18,7 +18,6 @@ use crate::parser::ast::visit::{AstVisitor, walk_stmt};
 use crate::parser::ast::*;
 
 mod early_reads;
-pub(crate) mod analysis;
 mod refscan;
 pub(crate) mod small_collections;
 pub(crate) mod snapshot;
@@ -28,7 +27,7 @@ pub(crate) use snapshot::ScopeSnapshot;
 
 pub(crate) use small_collections::UpvalueCache;
 
-pub(crate) use analysis::visit_stmt;
+pub(crate) use crate::compiler::analyze::walk::visit_stmt;
 pub(crate) use early_reads::{TRACKED, early_reads};
 pub(crate) use refscan::{
     analyze_for_decl_lexicals, analyze_lexicals, analyze_params, analyze_switch_lexicals,
@@ -220,15 +219,6 @@ impl ScopeFrame {
         binding.needs_tdz = true;
         self.cache = None;
         true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_owner(&mut self, owner: usize) {
-        assert!(!self.is_shared(), "cannot mutate shared restored scope");
-        for binding in &mut self.bindings {
-            binding.owner = owner;
-        }
-        self.cache = None;
     }
 
     fn find_id_slow(&self, id: u32) -> Option<u32> {

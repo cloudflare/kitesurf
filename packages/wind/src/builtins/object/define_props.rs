@@ -8,16 +8,15 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::builtins::{fresh_object, to_bool};
+use crate::builtins::fresh_object;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
-use crate::vm::name_lists::has_no_desc_fields;
 use crate::vm::property::{read_own_slot, write_own_slot};
 use crate::vm::property_cold::atom_index;
 
-use super::descriptor::FIELDS;
+use super::descriptor::scan_desc;
 use super::imp::is_callable;
 
 const MAX_FAST_PROPS: u16 = 8;
@@ -34,109 +33,18 @@ struct PlainProp {
     kind: PlainPropKind,
 }
 
-struct ParsedDesc {
-    value: Value,
-    getter: Value,
-    flags: PropertyFlags,
-    has_data: bool,
-    has_acc: bool,
-}
-
-#[inline(always)]
-fn is_desc_field(atom: Atom) -> bool {
-    matches!(
-        atom,
-        Atom::VALUE
-            | Atom::WRITABLE
-            | Atom::ENUMERABLE
-            | Atom::CONFIGURABLE
-            | Atom::GET
-            | Atom::SET
-    )
-}
-
-#[inline(always)]
-fn apply_desc_field(vm: &Vm, atom: Atom, found: Value, out: &mut ParsedDesc) -> bool {
-    match atom {
-        Atom::VALUE => {
-            out.value = found;
-            out.has_data = true;
-        }
-        Atom::WRITABLE => {
-            out.has_data = true;
-            if to_bool(vm, found) {
-                out.flags = out.flags.union(PropertyFlags::WRITABLE);
-            }
-        }
-        Atom::ENUMERABLE => {
-            if to_bool(vm, found) {
-                out.flags = out.flags.union(PropertyFlags::ENUMERABLE);
-            }
-        }
-        Atom::CONFIGURABLE => {
-            if to_bool(vm, found) {
-                out.flags = out.flags.union(PropertyFlags::CONFIGURABLE);
-            }
-        }
-        Atom::GET => {
-            if !found.is_undefined() && !is_callable(vm, found) {
-                return false;
-            }
-            out.getter = found;
-            out.has_acc = true;
-        }
-        _ => {
-            if !found.is_undefined() {
-                return false;
-            }
-            out.has_acc = true;
-        }
-    }
-    true
-}
-
 #[inline(always)]
 fn read_plain_prop_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<PlainPropKind> {
-    if vm.global_object == Some(desc_id) {
+    let out = scan_desc(vm, desc_id)?;
+    if !out.set.is_undefined() {
         return None;
     }
-    let desc_hdr = vm.heap.header(desc_id);
-    if desc_hdr.kind != ObjectKind::Ordinary
-        || desc_hdr.elements.is_some()
-        || matches!(desc_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
-        || !has_no_desc_fields(vm, desc_hdr.proto, &FIELDS)
-    {
+    if out.has_accessor && !out.get.is_undefined() && !is_callable(vm, out.get) {
         return None;
     }
-    let mut out = ParsedDesc {
-        value: Value::UNDEFINED,
-        getter: Value::UNDEFINED,
-        flags: PropertyFlags::NONE,
-        has_data: false,
-        has_acc: false,
-    };
-    let mut cursor = desc_hdr.shape;
-    while cursor.is_dynamic() {
-        let shape = vm.heap.shapes.shape(cursor)?;
-        let atom = shape.last_atom();
-        if is_desc_field(atom) {
-            let slot = shape.last_slot();
-            if slot.flags.is_accessor() {
-                return None;
-            }
-            let found = read_own_slot(vm, desc_id, desc_hdr, slot.offset);
-            if found.is_empty() || !apply_desc_field(vm, atom, found, &mut out) {
-                return None;
-            }
-        }
-        cursor = shape.parent().unwrap_or(ShapeId::EMPTY);
-    }
-    if out.has_acc && out.has_data {
-        return None;
-    }
-    if out.has_acc {
+    if out.has_accessor {
         Some(PlainPropKind::GetterOnly {
-            getter: out.getter,
+            getter: out.get,
             flags: out.flags,
         })
     } else {

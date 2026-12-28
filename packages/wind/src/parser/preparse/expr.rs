@@ -13,6 +13,7 @@ use super::{
 };
 use crate::atom::Atom;
 use crate::error::Span;
+use crate::parser::PError as JsError;
 
 impl Parser<'_> {
     #[inline(always)]
@@ -484,6 +485,26 @@ impl Parser<'_> {
         self.pp_expect_punct(pp, Punct::RParen)
     }
 
+    #[inline]
+    fn pp_dot_chain_member(&mut self, end: usize) -> Result<bool, JsError> {
+        let bytes = self.source.as_bytes();
+        if bytes.get(end) != Some(&b'.')
+            || !bytes
+                .get(end + 1)
+                .is_some_and(|&b| super::super::lexer::is_ascii_ident_start(b))
+        {
+            return Ok(false);
+        }
+        let dot_after = (end + 1) as u32;
+        self.lexer.pos = dot_after;
+        self.lexer.skip_dot_chain_into(&mut self.cur)?;
+        if self.lexer.pos != dot_after {
+            return Ok(true);
+        }
+        self.lexer.pos = end as u32;
+        Ok(false)
+    }
+
     #[inline(always)]
     fn pp_primary(&mut self, pp: &mut PpState) -> Option<Lhs> {
         match self.cur.kind {
@@ -515,20 +536,10 @@ impl Parser<'_> {
                 } else {
                     self.pp_ident_lazy(pp, sp, first)?
                 };
-                if next == b'.'
-                    && bytes
-                        .get(end + 1)
-                        .is_some_and(|&b| super::super::lexer::is_ascii_ident_start(b))
-                {
-                    let dot_after = (end + 1) as u32;
-                    self.lexer.pos = dot_after;
-                    if let Err(err) = self.lexer.skip_dot_chain_into(&mut self.cur) {
-                        return pp.fail_none(err);
-                    }
-                    if self.lexer.pos != dot_after {
-                        return Some(Lhs::Member);
-                    }
-                    self.lexer.pos = end as u32;
+                match self.pp_dot_chain_member(end) {
+                    Ok(true) => return Some(Lhs::Member),
+                    Ok(false) => {}
+                    Err(err) => return pp.fail_none(err),
                 }
                 pp_guard!(!self.pp_bump(pp), None);
                 Some(lhs)
@@ -538,22 +549,11 @@ impl Parser<'_> {
                 Some(Lhs::Other)
             }
             Kw::This if self.lazy_user == 0 || (!self.ctx.in_arrow && !self.ctx.class_init) => {
-                let bytes = self.source.as_bytes();
                 let end = self.cur.span.end as usize;
-                if bytes.get(end) == Some(&b'.')
-                    && bytes
-                        .get(end + 1)
-                        .is_some_and(|&b| super::super::lexer::is_ascii_ident_start(b))
-                {
-                    let dot_after = (end + 1) as u32;
-                    self.lexer.pos = dot_after;
-                    if let Err(err) = self.lexer.skip_dot_chain_into(&mut self.cur) {
-                        return pp.fail_none(err);
-                    }
-                    if self.lexer.pos != dot_after {
-                        return Some(Lhs::Member);
-                    }
-                    self.lexer.pos = end as u32;
+                match self.pp_dot_chain_member(end) {
+                    Ok(true) => return Some(Lhs::Member),
+                    Ok(false) => {}
+                    Err(err) => return pp.fail_none(err),
                 }
                 pp_guard!(!self.pp_bump(pp), None);
                 Some(Lhs::Other)

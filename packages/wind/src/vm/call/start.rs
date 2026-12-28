@@ -403,9 +403,7 @@ fn clear(vm: &mut Vm, from: usize, to: usize) {
 /// read it. A test that depends on more than that fails here, and not by chance on some page.
 #[cfg(test)]
 fn leave_garbage(vm: &mut Vm, from: usize, to: usize) {
-    if let Some(unwritten) = vm.regs.get_mut(from..to) {
-        unwritten.fill(Value::from_i32(-559_038_737));
-    }
+    super::rounds::poison_unwritten(&mut vm.regs, from, to);
 }
 
 /// Lets the top frame start over with `argc` new arguments when its parameter count is known.
@@ -429,13 +427,13 @@ pub(super) fn rewind_known(vm: &mut Vm, argc: usize, params: usize) {
 /// Fills in the receiver and the arguments of the frame at `base`. Their number has to be known
 /// here, because a copy of any length leaves the compiled Wasm code and outlasts short functions.
 #[inline(always)]
-pub(super) fn pass<const N: usize>(vm: &mut Vm, base: usize, this: Value, args: [Value; N]) {
+pub(super) fn pass(vm: &mut Vm, base: usize, this: Value, args: &[Value]) {
     let registers = vm.regs.get_mut(base..).unwrap_or_default();
     if let Some((receiver, rest)) = registers.split_first_mut()
-        && let Some(slots) = rest.first_chunk_mut()
+        && let Some(slots) = rest.get_mut(..args.len())
     {
         *receiver = this;
-        *slots = args;
+        slots.copy_from_slice(args);
     }
 }
 

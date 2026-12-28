@@ -4,12 +4,12 @@
 
 //! Small backtracking engine used when duplicate named groups need dynamic backrefs.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::super::regexp_cache::{RegExpMatch, is_line_terminator_unit, make_match};
 use crate::error::{ErrorKind, JsError};
 use crate::parser::RegExpFlags;
+use crate::small_map::SmallMap;
 
 const MAX_REPEAT: u32 = 64;
 const MAX_OWN_REGEX_INSTS: usize = 65_536;
@@ -104,7 +104,7 @@ impl OwnRegex {
         if parser.pos != units.len() {
             return Ok(None);
         }
-        let mut lookup: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut lookup: SmallMap<&str, Vec<usize>> = SmallMap::default();
         for (name, index) in &parser.named {
             lookup
                 .entry(name.as_ref())
@@ -590,7 +590,7 @@ impl Compiler {
         Some(())
     }
 
-    fn emit(&mut self, node: &Node, lookup: &HashMap<&str, Vec<usize>>) -> Option<()> {
+    fn emit(&mut self, node: &Node, lookup: &SmallMap<&str, Vec<usize>>) -> Option<()> {
         let Ok(_guard) = crate::nesting::guard() else {
             self.nesting_limit = true;
             return None;

@@ -10,7 +10,7 @@ use crate::compiler::bytecode::ChunkBody;
 use crate::compiler::lazy::{find_function_id, method_params_offset};
 use crate::compiler::{compile_script, verify_chunk};
 use crate::heap::Heap;
-use crate::parser::ast::{FunctionKind, LazyBits};
+use crate::parser::ast::{AstArena, FunctionKind, LazyBits};
 use crate::parser::parse_script;
 fn atom_name(atoms: &AtomTable, atom: Atom) -> String {
     if atom.is_invalid() {
@@ -493,6 +493,65 @@ fn a_failed_compilation_leaves_nothing_behind() {
     assert_eq!(seen, Some(51));
     assert!(more_chunks <= chunks + 2, "{chunks} -> {more_chunks}");
     assert_eq!(more_entries, entries);
+}
+#[test]
+fn lazy_compiles_and_nested_eval_reuse_a_clean_scratch_ast_arena() {
+    let source = "function make(n) { function inner() { return eval('n + 1') } \
+                  return inner() } make(1) + make(2) + make(3)";
+    let mut atoms = AtomTable::new();
+    let mut arena = AstArena::new();
+    let mut first_shape = None;
+    for _ in 0..3 {
+        let addr = arena.addr();
+        let mut refs = None;
+        let program = crate::parser::parse_script_rules_with_scratch(
+            source,
+            &mut atoms,
+            false,
+            crate::parser::EvalRules::default(),
+            Some(std::mem::take(&mut arena)),
+            &mut refs,
+        )
+        .expect("parse");
+        let shape = (
+            program.arena.exprs.len(),
+            program.arena.stmts.len(),
+            program.arena.functions.len(),
+        );
+        match first_shape {
+            Some(first) => assert_eq!(shape, first, "stale AST nodes changed parse shape"),
+            None => first_shape = Some(shape),
+        }
+        arena = program.arena;
+        assert_eq!(arena.addr(), addr, "arena reallocated between parses");
+        arena.clear();
+        assert_eq!(arena.exprs.len(), 0, "stale expression node left");
+        assert_eq!(arena.stmts.len(), 0, "stale statement node left");
+        assert_eq!(arena.strings.storage_lens(), (0, 0, 0), "stale string left");
+    }
+    let mut realm = crate::realm::Realm::with_options(crate::realm::RealmOptions {
+        lazy: force(),
+        ..Default::default()
+    })
+    .expect("realm");
+    let expected = crate::eval_fresh_with_options(
+        source,
+        crate::realm::RealmOptions {
+            lazy: force(),
+            ..Default::default()
+        },
+    )
+    .expect(source);
+    assert_eq!(expected, "9");
+    for _ in 0..4 {
+        let value = realm
+            .eval_value(source, &mut crate::DefaultHost)
+            .expect(source);
+        assert_eq!(value.as_i32(), Some(9));
+        if let Some((exprs, stmts, _)) = realm.vm.chunks.scratch_ast_stats() {
+            assert_eq!((exprs, stmts), (0, 0), "stale AST nodes in scratch arena");
+        }
+    }
 }
 #[test]
 fn eval_in_parentheses_sees_the_variables_around_it() {

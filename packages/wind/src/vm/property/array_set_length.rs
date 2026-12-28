@@ -13,26 +13,30 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 
+use crate::builtins::{R, alloc_dense_values, charge_dense_growth, grow_dense_values};
+
 use super::super::MAX_DENSE_ARRAY_LEN;
 use super::{array_length, bump_proto_if_needed};
 
-fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
+fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) -> R<()> {
     if length == 0 {
-        return;
+        return Ok(());
     }
     let kind = if length > MAX_DENSE_ARRAY_LEN {
         ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
     } else {
+        charge_dense_growth(vm, u64::from(length))?;
         let bytes = (length as usize).saturating_mul(core::mem::size_of::<Value>());
         if bytes >= 128 * 1024 {
             vm.heap.ensure_room_below(bytes);
         }
-        ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
+        ElementsKind::PackedValues(alloc_dense_values(length as usize)?)
     };
     let holes = vm.heap.alloc_elements(kind);
     let mut header = vm.heap.header(id);
     header.elements = Some(holes);
     vm.heap.set_header(id, &header);
+    Ok(())
 }
 
 /// Shrinks a clean writable dense array to `new_len` without coercing or materializing inline
@@ -168,11 +172,13 @@ pub(super) fn set_array_length(
         kind.make_sparse(final_len);
     }
     let Some(elements_id) = vm.heap.own_elements(id) else {
-        attach_hole_elements(vm, id, final_len);
+        attach_hole_elements(vm, id, final_len)?;
         bump_proto_if_needed(vm, id);
         return Ok(!blocked);
     };
-    if final_len <= MAX_DENSE_ARRAY_LEN && final_len > vm.heap.elements.len(elements_id) {
+    let dense_len = vm.heap.elements.len(elements_id);
+    if final_len <= MAX_DENSE_ARRAY_LEN && final_len > dense_len {
+        charge_dense_growth(vm, u64::from(final_len - dense_len))?;
         let bytes = (final_len as usize).saturating_mul(core::mem::size_of::<Value>());
         if bytes >= 128 * 1024 {
             vm.heap.ensure_room_below(bytes);
@@ -181,13 +187,13 @@ pub(super) fn set_array_length(
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };
-    resize_elements(&mut kind, final_len);
+    resize_elements(&mut kind, final_len)?;
     drop(kind);
     bump_proto_if_needed(vm, id);
     Ok(!blocked)
 }
 
-fn resize_elements(kind: &mut ElementsKind, length: u32) {
+fn resize_elements(kind: &mut ElementsKind, length: u32) -> R<()> {
     let len = length as usize;
     if matches!(
         kind,
@@ -203,25 +209,26 @@ fn resize_elements(kind: &mut ElementsKind, length: u32) {
         if length <= MAX_DENSE_ARRAY_LEN {
             kind.promote_to_values();
             if let ElementsKind::PackedValues(values) = &mut *kind {
-                values.resize(len, Value::EMPTY);
+                grow_dense_values(values, len)?;
             }
         }
-        return;
+        return Ok(());
     }
     match kind {
         ElementsKind::PackedI32(data) => data.truncate(len),
         ElementsKind::PackedF64(data) => data.truncate(len),
         ElementsKind::PackedValues(data) if length <= MAX_DENSE_ARRAY_LEN => {
-            data.resize(len, Value::EMPTY)
+            grow_dense_values(data, len)?;
         }
         ElementsKind::PackedValues(data) => data.truncate(len),
         ElementsKind::Sparse(map) => map.shrink(length),
         ElementsKind::Empty if length > 0 && length <= MAX_DENSE_ARRAY_LEN => {
-            *kind = ElementsKind::PackedValues(vec![Value::EMPTY; len]);
+            *kind = ElementsKind::PackedValues(alloc_dense_values(len)?);
         }
         ElementsKind::Empty => {}
         ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
+    Ok(())
 }
 
 fn array_shrink_stop(vm: &Vm, header: ObjHeader, current: u32, new_len: u32) -> Option<u32> {

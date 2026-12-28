@@ -4,14 +4,17 @@
 
 use smallvec::SmallVec;
 
-use super::stringify::{DIGITS2, push_ascii_escape, push_control_escape};
-use super::{Ctx, scan_ascii_stop_ascii, short_ascii_clean};
+const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+use super::stringify::{DirectResult, FastError, write_escaped};
+use super::{Ctx, find_json_special_ascii, short_ascii_clean};
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};
 use crate::value::{ObjectId, StringId, Value};
+use crate::vm::Vm;
 use crate::vm::name_lists::JsonPlainLayout;
 
 const CHUNK_BYTES: usize = 512 * 1024;
+const MAX_JSON_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const INLINE_COPY_MAX: usize = 8;
 const NO_BULK_COPY_MAX: usize = 64;
 
@@ -22,6 +25,8 @@ pub(super) struct JsonBuf {
     chunks: Option<Box<Vec<Vec<u8>>>>,
     wide: Option<Vec<u16>>,
     ascii: bool,
+    flushed: usize,
+    failed: bool,
 }
 
 impl Default for JsonBuf {
@@ -38,6 +43,50 @@ impl JsonBuf {
             chunks: None,
             wide: None,
             ascii: true,
+            flushed: 0,
+            failed: false,
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), super::stringify::FastError> {
+        if self.failed {
+            return Err(super::stringify::FastError::Error(crate::builtins::err(
+                crate::error::ErrorKind::RangeError,
+                "JSON output exceeds the 64 MiB limit",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_direct(
+        self,
+        vm: &mut Vm,
+        result: Result<bool, FastError>,
+    ) -> Result<DirectResult, crate::error::JsError> {
+        match result {
+            Ok(true) => {
+                let (id, scratch) = self.finish(&mut vm.heap.strings);
+                vm.return_json_buf(scratch);
+                Ok(DirectResult::Value(id))
+            }
+            Ok(false) => {
+                if let Some(buf) = self.into_reusable_buf() {
+                    vm.return_json_buf(buf);
+                }
+                Ok(DirectResult::Omitted)
+            }
+            Err(FastError::Fallback) => {
+                if let Some(buf) = self.into_reusable_buf() {
+                    vm.return_json_buf(buf);
+                }
+                Ok(DirectResult::Fallback)
+            }
+            Err(FastError::Error(error)) => {
+                if let Some(buf) = self.into_reusable_buf() {
+                    vm.return_json_buf(buf);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -67,7 +116,7 @@ impl JsonBuf {
 
     #[inline]
     pub(super) fn ensure_ascii_room(&mut self, need: usize) -> Option<(&mut [u8], usize)> {
-        if self.is_wide() || need > CHUNK_BYTES {
+        if self.failed || self.is_wide() || need > CHUNK_BYTES {
             return None;
         }
         if self.pos.saturating_add(need) > CHUNK_BYTES {
@@ -198,14 +247,31 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
+    fn fail(&mut self) {
+        self.failed = true;
+        self.cur.truncate(self.pos);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn flush_chunk(&mut self) {
-        if self.pos == 0 {
+        if self.pos == 0 || self.failed {
+            return;
+        }
+        if self.flushed.saturating_add(self.pos) > MAX_JSON_OUTPUT_BYTES {
+            self.fail();
             return;
         }
         self.cur.truncate(self.pos);
-        // Pre-sizing the next chunk to `CHUNK_BYTES` avoids 256->512 KiB doubling peaks
-        // while prior chunks are live, matching `string/chunks.rs`.
-        let fresh = vec![0u8; CHUNK_BYTES];
+        let remaining = MAX_JSON_OUTPUT_BYTES - self.flushed - self.pos;
+        let next_len = CHUNK_BYTES.min(remaining);
+        let mut fresh = Vec::new();
+        if fresh.try_reserve_exact(next_len).is_err() {
+            self.fail();
+            return;
+        }
+        fresh.resize(next_len, 0);
+        self.flushed += self.pos;
         let full = core::mem::replace(&mut self.cur, fresh);
         self.pos = 0;
         self.chunks
@@ -216,16 +282,44 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn reserve_cur(&mut self, extra: usize) {
-        let needed = self.pos + extra;
+        if self.failed {
+            return;
+        }
+        let needed = self.pos.saturating_add(extra);
+        let limit = MAX_JSON_OUTPUT_BYTES.saturating_sub(self.flushed);
+        if needed > limit {
+            self.fail();
+            return;
+        }
         let target = needed
             .max(self.cur.len().saturating_mul(2))
-            .clamp(256, CHUNK_BYTES);
+            .clamp(256, CHUNK_BYTES)
+            .min(limit);
         if target > self.cur.len() {
-            if target > self.cur.capacity() {
-                self.cur.reserve_exact(target - self.cur.len());
+            if target > self.cur.capacity()
+                && self.cur.try_reserve_exact(target - self.cur.len()).is_err()
+            {
+                self.fail();
+                return;
             }
             self.cur.resize(target, 0);
         }
+    }
+
+    // Flushes a full chunk and grows the buffer, so every slow path shares one copy.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn slow_room(&mut self, need: usize) -> bool {
+        if self.pos >= CHUNK_BYTES {
+            self.flush_chunk();
+        }
+        let room = CHUNK_BYTES - self.pos;
+        let want = need.min(room);
+        if self.cur.len() - self.pos < want {
+            self.reserve_cur(want);
+        }
+        !self.failed
     }
 
     #[cold]
@@ -235,11 +329,8 @@ impl JsonBuf {
             wide.push(u16::from(byte));
             return;
         }
-        if self.pos >= CHUNK_BYTES {
-            self.flush_chunk();
-        }
-        if self.pos == self.cur.len() {
-            self.reserve_cur(1);
+        if !self.slow_room(1) {
+            return;
         }
         self.cur[self.pos] = byte;
         self.pos += 1;
@@ -262,15 +353,13 @@ impl JsonBuf {
             return;
         }
         while !bytes.is_empty() {
-            if self.pos >= CHUNK_BYTES {
-                self.flush_chunk();
+            if !self.slow_room(bytes.len()) {
+                return;
             }
-            let room = CHUNK_BYTES - self.pos;
-            let want = bytes.len().min(room);
-            if self.cur.len() - self.pos < want {
-                self.reserve_cur(want);
-            }
-            let take = want.min(self.cur.len() - self.pos);
+            let take = bytes
+                .len()
+                .min(CHUNK_BYTES - self.pos)
+                .min(self.cur.len() - self.pos);
             let end = self.pos + take;
             self.cur[self.pos..end].copy_from_slice(&bytes[..take]);
             self.pos = end;
@@ -627,7 +716,7 @@ pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
 }
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
-    if scan_ascii_stop_ascii(bytes) == bytes.len() {
+    if find_json_special_ascii(bytes, 0) == bytes.len() {
         out.push_quoted_ascii(bytes);
         return;
     }
@@ -637,32 +726,11 @@ pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn write_ascii_json_chunked(out: &mut JsonBuf, bytes: &[u8]) {
     out.push_ascii_byte(b'"');
-    push_ascii_body(out, bytes);
-    out.push_ascii_byte(b'"');
+    finish_ascii_escaped(out, bytes);
 }
 fn finish_ascii_escaped(out: &mut JsonBuf, bytes: &[u8]) {
-    push_ascii_body(out, bytes);
+    write_escaped::<JsonBuf, true>(out, bytes);
     out.push_ascii_byte(b'"');
-}
-fn push_ascii_body(out: &mut JsonBuf, bytes: &[u8]) {
-    let mut index = 0;
-    while index < bytes.len() {
-        let run = scan_ascii_stop_ascii(&bytes[index..]);
-        if run > 0 {
-            out.push_ascii(&bytes[index..index + run]);
-            index += run;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-        let b = bytes[index];
-        match b {
-            b'"' | b'\\' => push_ascii_escape(out, b),
-            0..=0x1F => push_control_escape(out, b),
-            _ => out.push_ascii_byte(b),
-        }
-        index += 1;
-    }
 }
 pub(super) fn is_plain_ordinary(h: &ObjHeader, op: Option<ObjectId>, opp: bool) -> bool {
     h.kind == ObjectKind::Ordinary

@@ -310,12 +310,18 @@ impl Heap {
                 return found;
             }
         }
-        let start = self.cells.len();
+        let start = if let Some((page, _)) = self.take_empty_page(PAGE_OF_BUFFERS) {
+            (page as usize) << PAGE_SHIFT
+        } else {
+            let start = self.cells.len();
+            let end = start + PAGE_GRANULES as usize;
+            assert!(end <= MAX_GRANULES, "the heap is too large for a buffer");
+            self.reserve_granules(PAGE_GRANULES as usize);
+            self.cells.resize(end, [0; 2]);
+            self.page_class.push(PAGE_OF_BUFFERS);
+            start
+        };
         let end = start + PAGE_GRANULES as usize;
-        assert!(end <= MAX_GRANULES, "the heap is too large for a buffer");
-        self.reserve_granules(PAGE_GRANULES as usize);
-        self.cells.resize(end, [0; 2]);
-        self.page_class.push(PAGE_OF_BUFFERS);
         for granule in (start..end).step_by(granules_of(LARGEST)).rev() {
             self.keep_buffer(granule, LARGEST);
         }

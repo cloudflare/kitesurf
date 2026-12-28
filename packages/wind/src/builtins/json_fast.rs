@@ -12,7 +12,7 @@ use super::stringify::{FastError, Serializer, has_own, is_exotic, write_json_key
 use super::{Ctx, is_callable};
 use crate::atom::Atom;
 use crate::builtins::check_json_depth;
-use crate::heap::{ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry, JsonPlainLayout, JsonShapePlan, NameLists};
 
@@ -58,46 +58,29 @@ macro_rules! fast_try {
     };
 }
 impl Serializer<'_> {
-    pub(crate) fn direct_protos(&self) -> (Option<ObjectId>, Option<ObjectId>, bool, bool) {
-        match &self.mode {
-            super::stringify::Mode::Direct {
-                object_proto,
-                array_proto,
-                object_proto_plain,
-                array_proto_plain,
-                ..
-            } => (
-                *object_proto,
-                *array_proto,
-                *object_proto_plain,
-                *array_proto_plain,
-            ),
-            super::stringify::Mode::Raw | super::stringify::Mode::Picked(_) => {
-                (None, None, false, false)
-            }
-        }
-    }
     pub(crate) fn populate_missed_shapes(
         a: &mut [JsonLayoutEntry; JSON_LAYOUTS],
         m: &[ShapeId],
         ctx: &Ctx<'_>,
-        dr: bool,
     ) {
         for &s in m {
             let slot = NameLists::json_layout_slot(s);
             if a[slot].shape != s {
                 a[slot].shape = s;
-                a[slot].plan = build_shape_plan(s, ctx, dr);
+                a[slot].plan = build_shape_plan(s, ctx);
             }
         }
     }
     #[cold]
     #[inline(never)]
-    fn check_callable_omitted(&mut self, h: &ObjHeader, ctx: &Ctx<'_>) -> Result<(), FastError> {
-        if self.mode.is_direct()
-            && (is_exotic(h)
-                || has_own(ctx.heap, h, Atom::TO_JSON)
-                || !self.is_plain_proto(ctx.heap, h.proto))
+    pub(super) fn check_callable_omitted(
+        &mut self,
+        h: &ObjHeader,
+        ctx: &Ctx<'_>,
+    ) -> Result<(), FastError> {
+        if is_exotic(h)
+            || has_own(ctx.heap, h, Atom::TO_JSON)
+            || !self.is_plain_proto(ctx.heap, h.proto)
         {
             return Err(FastError::Fallback);
         }
@@ -120,27 +103,6 @@ impl Serializer<'_> {
         }
         self.write_object_with_header(o, h, c, d + 1, None)?;
         Ok(())
-    }
-    #[inline]
-    fn write_dense_leaf(
-        &mut self,
-        kind: Option<&ElementsKind>,
-        d: usize,
-    ) -> Result<bool, FastError> {
-        match kind {
-            None | Some(ElementsKind::Empty) => self.out.push_ascii(b"[]"),
-            Some(ElementsKind::InlineI32 { len, data }) => {
-                let items = ElementsKind::inline_i32_slice(*len, data);
-                self.write_i32_array(items, d);
-            }
-            Some(ElementsKind::PackedI32(items)) => self.write_i32_array(items, d),
-            Some(ElementsKind::PackedF64(items)) => self.write_f64_array(items, d),
-            Some(ElementsKind::PackedValues(_)) | Some(ElementsKind::InlineValue(_)) => {
-                return Ok(false);
-            }
-            Some(ElementsKind::Sparse(_)) => return Err(FastError::Fallback),
-        }
-        Ok(true)
     }
     #[cold]
     #[inline(never)]
@@ -249,21 +211,7 @@ impl Serializer<'_> {
             first = false;
             write_json_key(&mut self.out, key);
             self.out.push_ascii_byte(b':');
-            if value.is_i32() {
-                self.push_i32(value.as_i32_unchecked());
-            } else if let Some(text) = value.as_string() {
-                write_string(&mut self.out, text, ctx.heap);
-            } else if value.is_f64() {
-                self.push_f64(value.as_f64_unchecked());
-            } else if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-            } else if value.is_null() {
-                self.out.push_ascii(b"null");
-            } else if value.is_bigint() {
-                self.bigint_error::<()>()?;
-            } else {
-                self.write_value(value, ctx, depth + 1, None)?;
-            }
+            self.write_scalar_fast(value, ctx, depth)?;
         }
         if child_stacked {
             self.pop_stack();
@@ -286,17 +234,36 @@ impl Serializer<'_> {
         st: &mut bool,
         ms: &mut SmallVec<[ShapeId; 16]>,
     ) -> Result<Option<(usize, ObjectId)>, FastError> {
-        let (op, ap, opp, app) = self.direct_protos();
+        let (op, ap, opp, app) = (
+            self.object_proto,
+            self.array_proto,
+            self.object_proto_plain,
+            self.array_proto_plain,
+        );
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
             check_json_depth(d + 1).map_err(FastError::Error)?;
             let kind = h.elements.and_then(|eid| ctx.heap.elements.get(eid));
-            if self.write_dense_leaf(kind, d + 1)? {
+            let Some(dense) = kind.and_then(ElementsKind::as_dense) else {
+                if kind.is_some() {
+                    return Err(FastError::Fallback);
+                }
+                self.out.push_ascii(b"[]");
                 return Ok(None);
-            }
-            let items = match kind {
-                Some(ElementsKind::PackedValues(i)) => i,
-                Some(ElementsKind::InlineValue(v)) => core::slice::from_ref(v),
-                _ => return Ok(None),
+            };
+            let items = match dense {
+                DenseView::Empty => {
+                    self.out.push_ascii(b"[]");
+                    return Ok(None);
+                }
+                DenseView::I32(items) => {
+                    self.write_i32_array(items, d + 1);
+                    return Ok(None);
+                }
+                DenseView::F64(items) => {
+                    self.write_f64_array(items, d + 1);
+                    return Ok(None);
+                }
+                DenseView::Values(items) => items,
             };
             if cp && self.array_needs_pause(items, ctx, ls) {
                 return Ok(Some((idx, oid)));
@@ -385,7 +352,7 @@ impl Serializer<'_> {
         as_: bool,
         ms: &mut SmallVec<[ShapeId; 16]>,
     ) -> Result<FastStep, FastError> {
-        let (_, ap, _, app) = self.direct_protos();
+        let (ap, app) = (self.array_proto, self.array_proto_plain);
         let entries = &layout.entries;
         let cells = (usize::from(layout.max_offset) < usize::from(header.inline_cap))
             .then(|| {
@@ -564,40 +531,7 @@ impl Serializer<'_> {
                 fast_try!(self, pushed, action);
                 continue;
             }
-            if value.is_bigint() {
-                let err = match self.bigint_error::<()>() {
-                    Err(e) => e,
-                    Ok(()) => FastError::Fallback,
-                };
-                if pushed {
-                    self.pop_stack();
-                }
-                return Err(err);
-            }
-            if let Some(sid) = value.as_string() {
-                write_string(&mut self.out, sid, ctx.heap);
-                continue;
-            }
-            if value.is_i32() {
-                self.push_i32(value.as_i32_unchecked());
-                continue;
-            }
-            if value.is_f64() {
-                self.push_f64(value.as_f64_unchecked());
-                continue;
-            }
-            if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-                continue;
-            }
-            if value.is_null() {
-                self.out.push_ascii(b"null");
-                continue;
-            }
-            let ok = fast_try!(self, pushed, self.write_value(value, ctx, d + 1, None));
-            if !ok {
-                self.out.push_ascii(b"null");
-            }
+            fast_try!(self, pushed, self.write_scalar_fast(value, ctx, d));
         }
         if pushed {
             self.pop_stack();
@@ -620,7 +554,6 @@ impl Serializer<'_> {
         as_: bool,
         mut ms: SmallVec<[ShapeId; 16]>,
     ) -> Result<(), FastError> {
-        let direct = self.mode.is_direct();
         let mut result = Ok(());
         loop {
             let step;
@@ -659,7 +592,7 @@ impl Serializer<'_> {
             let (idx, oid) = match step {
                 Ok(FastStep::Done) => {
                     if !ms.is_empty() {
-                        Self::populate_missed_shapes(ls, &ms, ctx, direct);
+                        Self::populate_missed_shapes(ls, &ms, ctx);
                     }
                     break;
                 }
@@ -675,7 +608,7 @@ impl Serializer<'_> {
                 }
             };
             if !ms.is_empty() {
-                Self::populate_missed_shapes(ls, &ms, ctx, direct);
+                Self::populate_missed_shapes(ls, &ms, ctx);
                 ms.clear();
             }
             if !st {
@@ -732,21 +665,21 @@ impl Serializer<'_> {
         c: &Ctx<'_>,
         ls: &mut [JsonLayoutEntry; JSON_LAYOUTS],
     ) -> Result<bool, FastError> {
-        if !self.gap.is_empty() {
+        if !self.indent.is_empty() {
             return self.write_value(v, c, 0, Some(ls));
         }
         let Some(id) = v.as_object() else {
             return self.write_value(v, c, 0, Some(ls));
         };
         let h = c.heap.header(id);
-        let (op, _, opp, _) = self.direct_protos();
+        let (op, opp) = (self.object_proto, self.object_proto_plain);
         if !is_plain_ordinary(&h, op, opp) {
             return self.write_object_with_header(id, &h, c, 0, Some(ls));
         }
         let slot = NameLists::json_layout_slot(h.shape);
         if ls[slot].shape != h.shape {
             ls[slot].shape = h.shape;
-            ls[slot].plan = build_shape_plan(h.shape, c, true);
+            ls[slot].plan = build_shape_plan(h.shape, c);
         }
         if !matches!(&ls[slot].plan, JsonShapePlan::Plain(l) if l.ascii) {
             if matches!(&ls[slot].plan, JsonShapePlan::Fallback) {
@@ -779,7 +712,7 @@ impl Serializer<'_> {
         match step {
             Ok(FastStep::Done) => {
                 if !ms.is_empty() {
-                    Self::populate_missed_shapes(ls, &ms, c, true);
+                    Self::populate_missed_shapes(ls, &ms, c);
                 }
                 self.out.push_ascii_byte(b'}');
                 Ok(true)
@@ -798,7 +731,7 @@ impl Serializer<'_> {
                     None
                 };
                 if !ms.is_empty() {
-                    Self::populate_missed_shapes(ls, &ms, c, true);
+                    Self::populate_missed_shapes(ls, &ms, c);
                 }
                 self.push_stack(id)?;
                 let oh = c.heap.header(oid);
@@ -837,7 +770,7 @@ impl Serializer<'_> {
         d: usize,
         arr: &mut [JsonLayoutEntry; JSON_LAYOUTS],
     ) -> Result<(), FastError> {
-        let (op, _, opp, _) = self.direct_protos();
+        let (op, opp) = (self.object_proto, self.object_proto_plain);
         for (index, &value) in items.iter().enumerate() {
             if index > 0 {
                 self.out.push_ascii_byte(b',');
@@ -861,7 +794,7 @@ impl Serializer<'_> {
             let slot = NameLists::json_layout_slot(h.shape);
             if arr[slot].shape != h.shape {
                 arr[slot].shape = h.shape;
-                arr[slot].plan = build_shape_plan(h.shape, ctx, true);
+                arr[slot].plan = build_shape_plan(h.shape, ctx);
             }
             let route = match &arr[slot].plan {
                 JsonShapePlan::Plain(l) if l.ascii => 0u8,

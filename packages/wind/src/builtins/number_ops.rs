@@ -16,7 +16,7 @@ use super::bigint_ops::to_f64;
 use crate::error::{ErrorKind, JsError};
 
 mod digits;
-pub(crate) use digits::{FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
+pub(crate) use digits::{DIGIT_PAIRS, FIXED_DIGITS, INT_DIGITS, int_digits, short_fixed};
 
 #[cfg(feature = "local-number-formatters")]
 const MAX_DIGITS: u32 = 100;
@@ -47,6 +47,12 @@ pub(super) fn is_js_whitespace(c: char) -> bool {
 pub fn number_to_string(value: f64, radix: u8) -> String {
     assert!((2..=36).contains(&radix), "radix must be between 2 and 36");
     if radix == 10 {
+        // An integer in the range of an i32 needs no table and no floating-point conversion.
+        let int = value as i32;
+        if f64::from(int) == value {
+            let mut buffer = [0; INT_DIGITS];
+            return String::from_utf8_lossy(int_digits(int, 10, &mut buffer)).into_owned();
+        }
         let mut buffer = ryu_js::Buffer::new();
         return buffer.format(value).to_owned();
     }

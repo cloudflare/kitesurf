@@ -6,7 +6,7 @@
 
 use crate::atom::AtomTable;
 use crate::builtins::describe::{call_site_text, function_name, value_text};
-use crate::builtins::number_ops::number_to_string;
+use crate::builtins::number_ops::{INT_DIGITS, int_digits, number_to_string};
 use crate::compiler::bytecode::{ConstArray, SourceText};
 use crate::compiler::expr::unwrap_paren;
 use crate::error::{ErrorKind, JsError, Span, error_parts, error_wrap};
@@ -286,11 +286,13 @@ impl Printer<'_> {
         self.out.push('[');
         match &self.arena.const_arrays[index as usize] {
             ConstArray::I32(items) => {
+                let mut buffer = [0u8; INT_DIGITS];
                 for (i, &value) in items.iter().enumerate() {
                     if i > 0 {
                         self.out.push(',');
                     }
-                    self.out.push_str(&number_to_string(f64::from(value), 10));
+                    let text = int_digits(value, 10, &mut buffer);
+                    self.out.push_str(&String::from_utf8_lossy(text));
                 }
             }
             ConstArray::F64(items) => {

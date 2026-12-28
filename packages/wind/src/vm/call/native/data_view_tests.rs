@@ -322,3 +322,37 @@ fn accessor_fast_entry_covers_ordinary_non_ordinary_and_proxy_on_shape_mismatch(
         assert_eq!(total(Event::NestedRun) - nested, 1);
     }
 }
+
+#[test]
+fn data_view_f64_shortcut_avoids_builtin_calls() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var dv = new DataView(new ArrayBuffer(16));
+             function run(n) {
+                 let sum = 0;
+                 for (let i = 0; i < n; i++) {
+                     dv.setFloat64(0, i + 0.5, true);
+                     sum += dv.getFloat64(0, true);
+                 }
+                 return sum;
+             }
+             run(2);",
+        )
+        .expect("setup");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("run(8)").expect("run"), "32");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    } else {
+        assert_eq!(engine.eval_script("run(8)").expect("run"), "32");
+    }
+    let forwarded = engine
+        .eval_script(
+            "var fwd = new DataView(new ArrayBuffer(16));
+             fwd.setFloat64.call(fwd, 0, 3.25, true);
+             fwd.getFloat64.call(fwd, 0, true);",
+        )
+        .expect("forwarded");
+    assert_eq!(forwarded, "3.25");
+}

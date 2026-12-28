@@ -37,7 +37,7 @@ impl Parts {
     /// The container can have become shorter since.
     pub(super) fn take(&mut self) -> impl Iterator<Item = (u32, Range<usize>)> + use<> {
         let mut noted = core::mem::take(&mut self.0);
-        noted.sort_unstable();
+        crate::cold_sort::cold_sort_u32_pairs(&mut noted);
         noted.dedup();
         noted.into_iter().map(|(raw, part)| (raw, range_of(part)))
     }

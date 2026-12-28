@@ -48,7 +48,12 @@ fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     let tried = found.partition_point(|matched| matched.range.start < size);
     let found = &found[..tried];
     if let Some(last) = found.last() {
-        legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+        legacy::record_captures(
+            vm,
+            input,
+            (last.range.start, last.range.end),
+            legacy::CaptureSpans::U32(&last.captures),
+        );
     }
     let mut values = Vec::with_capacity(found.len() + 1);
     let mut from = 0;

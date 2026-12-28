@@ -12,7 +12,7 @@ use crate::bigint::BigInt;
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::convert::to_primitive;
-use crate::builtins::meta::{install_builtin_ctor, install_prop_table};
+use crate::builtins::meta::{install_builtin_ctor, install_magic_getters, install_prop_table};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
 pub(super) use crate::builtins::typed_array_ops::{range_error as re, type_error as te};
@@ -108,6 +108,7 @@ pub(crate) fn buffer_mut(
         .get_raw_mut(header.payload as u32)
         .ok_or_else(|| te("invalid ArrayBuffer"))
 }
+#[inline(never)]
 pub(super) fn alloc_buffer_header(
     vm: &mut Vm,
     raw: u32,
@@ -133,6 +134,7 @@ pub(super) fn alloc_buffer_header(
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 /// Allocates an ArrayBuffer header from already-allocated bytes.
+#[inline(never)]
 pub(super) fn alloc_buffer_parts(
     vm: &mut Vm,
     bytes: Vec<u8>,
@@ -152,6 +154,7 @@ pub(super) fn buffer_state(vm: &Vm, id: ObjectId) -> R<(usize, bool)> {
     Ok((buffer_byte_len(vm, id), data.is_detached()))
 }
 /// Allocates an immutable fixed-length ArrayBuffer from existing bytes.
+#[inline(never)]
 pub(super) fn alloc_immutable_buffer_parts(
     vm: &mut Vm,
     bytes: Vec<u8>,
@@ -166,6 +169,7 @@ pub(super) fn alloc_immutable_buffer_parts(
 }
 /// Allocates a zero-filled ArrayBuffer object via fallible zeroed allocation so fresh Wasm
 /// pages skip redundant clearing while OOM still throws a JavaScript `RangeError`.
+#[inline(never)]
 pub(super) fn alloc_buffer(
     vm: &mut Vm,
     len: u32,
@@ -183,6 +187,7 @@ pub(super) fn alloc_buffer(
     ))
 }
 /// Allocates a TypedArray or DataView view object.
+#[inline(never)]
 pub(super) fn alloc_view(
     vm: &mut Vm,
     buf: ObjectId,
@@ -196,6 +201,7 @@ pub(super) fn alloc_view(
 
 /// Packs the arena slot in the low 32 bits and `(data << 4) | tag` in the high 32 bits for
 /// fixed, mutable, zero-offset full-buffer local views so hot accesses need one bounds check.
+#[inline(never)]
 pub(crate) fn pack_typed_payload(
     vm: &Vm,
     buf: ObjectId,
@@ -241,6 +247,7 @@ pub(crate) fn pack_typed_payload(
     low | (u64::from(fast) << 32)
 }
 
+#[inline(never)]
 pub(super) fn alloc_view_flags(
     vm: &mut Vm,
     buf: ObjectId,
@@ -286,6 +293,7 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     super::external::sync_buffer_views(vm, buf);
 }
 /// Creates a prototype object whose properties live in dictionary storage.
+#[inline(never)]
 pub(super) fn dict_proto(vm: &mut Vm, parent: Option<ObjectId>) -> ObjectId {
     let id = alloc_proto(vm, parent);
     let raw = vm.heap.alloc_dict(DictObject::new()).0.get();
@@ -315,20 +323,21 @@ pub(super) fn ctor_proto(vm: &mut Vm, host: HostRef<'_>, ctor: ObjectId) -> R<Ob
     let value = get_property(vm, host, Value::from_object(ctor), atom)?;
     value.as_object().ok_or(te("bad constructor prototype"))
 }
-fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>, u16)> {
-    let bad = || te("TypedArray method receiver is invalid");
+fn raw_view(vm: &Vm, this: Value) -> Option<(TypedArrayData, Option<ObjectId>, u16)> {
     let id = this
         .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
-        .ok_or_else(bad)?;
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)?;
     let header = vm.heap.header(id);
     let view = vm
         .heap
         .typed_arrays
         .get_raw(header.payload as u32)
-        .copied()
-        .ok_or_else(bad)?;
-    Ok((view, header.proto, header.flags))
+        .copied()?;
+    Some((view, header.proto, header.flags))
+}
+
+fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>, u16)> {
+    raw_view(vm, this).ok_or_else(|| te("TypedArray method receiver is invalid"))
 }
 /// Resolves a TypedArray receiver for prototype methods.
 pub(crate) fn resolve_ta(vm: &Vm, this: Value) -> R<ResolvedView> {
@@ -382,6 +391,7 @@ pub(super) fn ctor_or_super_proto(
 }
 
 /// Verifies the receiver can act as a `new` target without reading `prototype`.
+#[inline(never)]
 pub(super) fn require_ctor_context(
     vm: &Vm,
     this: Value,
@@ -399,24 +409,15 @@ pub(super) fn require_ctor_context(
 #[inline]
 pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
     let bad = || te("DataView method receiver is invalid");
-    let id = this
-        .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
-        .ok_or_else(bad)?;
-    let header = vm.heap.header(id);
-    let view = vm
-        .heap
-        .typed_arrays
-        .get_raw(header.payload as u32)
-        .copied()
-        .ok_or_else(bad)?;
+    let (view, _, flags) = raw_view(vm, this).ok_or_else(bad)?;
     if view.kind != VIEW_KIND {
         return Err(bad());
     }
     let buf = view.buffer.ok_or_else(|| te("invalid DataView"))?;
-    Ok((buf, view, header.flags & VIEW_TRACKING != 0))
+    Ok((buf, view, flags & VIEW_TRACKING != 0))
 }
 /// Checks a DataView's backing buffer and returns its current bounds.
+#[inline(never)]
 pub(super) fn dv_bounds(
     vm: &Vm,
     buf: ObjectId,
@@ -446,6 +447,7 @@ pub(super) fn dv_bounds(
     Ok(view)
 }
 /// Resolves the constructor used by a species-creating builtin.
+#[inline(never)]
 pub(super) fn species_constructor(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -470,11 +472,13 @@ pub(super) fn species_constructor(
     Ok(species)
 }
 /// Truncates a numeric conversion, mapping `NaN` to zero.
+#[inline(never)]
 pub(super) fn to_trunc(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<f64> {
     let number = to_num(vm, host, value)?;
     Ok(if number.is_nan() { 0.0 } else { number.trunc() })
 }
 /// Truncates a numeric conversion and rejects values outside `0..=max`.
+#[inline(never)]
 pub(super) fn bounded_trunc(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -489,6 +493,7 @@ pub(super) fn bounded_trunc(
     Ok(trunc)
 }
 /// Builds V8's invalid typed array length error.
+#[inline(never)]
 pub(super) fn invalid_ta_length(vm: &Vm, value: Value) -> JsError {
     re(&format!(
         "Invalid typed array length: {}",
@@ -501,6 +506,7 @@ pub(super) fn to_index(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
     Ok(bounded_trunc(vm, host, value, max, "invalid integer index")? as u32)
 }
 /// Converts a TypedArray constructor length argument, reporting V8's message on failure.
+#[inline(never)]
 pub(super) fn to_typed_array_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u32> {
     if let Some(length) = value.as_i32()
         && length >= 0
@@ -570,6 +576,7 @@ pub(super) fn from_end(vm: &mut Vm, host: HostRef<'_>, value: Value, len: u32) -
     Ok(Some(trunc as u32))
 }
 /// Returns the low 64 bits of a BigInt as an unsigned value.
+#[inline(never)]
 pub(crate) fn bigint_low_bits(big: &BigInt) -> u64 {
     bigint_ops::as_uint_n(64, big)
         .map(|masked| masked.to_u64_digits().1.first().copied().unwrap_or(0))
@@ -618,6 +625,7 @@ pub(super) fn value_to_element(
 }
 
 /// Converts a value with ECMAScript `ToLength` semantics into a `u64`.
+#[inline(never)]
 pub(super) fn to_length(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
     let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 {
@@ -714,7 +722,7 @@ pub(super) fn read_values(
     Ok(values)
 }
 
-use super::buffer::{dv_buffer, dv_byte_length, dv_byte_offset, dv_ctor, register_dv_methods};
+use super::buffer::{dv_buffer, dv_ctor, dv_field, register_dv_methods};
 
 /// Installs the DataView prototype, methods, and constructor.
 #[inline(never)]
@@ -726,17 +734,8 @@ pub(super) fn install_data_view(
 ) -> ObjectId {
     let proto = dict_proto(vm, object_proto);
     let proto_value = Value::from_object(proto);
-    install_prop_table(
-        vm,
-        host,
-        proto_value,
-        &[],
-        &[
-            ("buffer", dv_buffer),
-            ("byteLength", dv_byte_length),
-            ("byteOffset", dv_byte_offset),
-        ],
-    );
+    install_prop_table(vm, host, proto_value, &[], &[("buffer", dv_buffer)]);
+    install_magic_getters(vm, proto, dv_field, &[("byteLength", 0), ("byteOffset", 1)]);
     register_dv_methods(vm, host, proto_value);
     let _ = install_builtin_ctor(vm, host, "DataView", dv_ctor, proto, Some(TAG_DV), false);
     base64_hex::install(vm, host);
@@ -753,16 +752,7 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
         return Err(te("TypedArray view is out of bounds"));
     }
     if external_buffer_handle(vm, parts.buf).is_none() {
-        let size = parts.kind.elem_size() as usize;
-        let byte_length = (parts.view.length as usize)
-            .checked_mul(size)
-            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-        let end = (parts.view.byte_offset as usize)
-            .checked_add(byte_length)
-            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-        if end > data.len() {
-            return Err(te("TypedArray view is out of bounds"));
-        }
+        ops::view_byte_length(parts.kind, &parts.view, data.len())?;
     }
     Ok(parts)
 }
@@ -884,10 +874,9 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
         vm.root_temp(result);
         for offset in 0..count {
             let source_index = start + offset;
-            if !super::has_iter_index(vm, this, source_index)? {
+            let Some(value) = super::get_iter_element(vm, host, this, source_index)? else {
                 continue;
-            }
-            let value = super::get_iter_value(vm, host, this, source_index)?;
+            };
             vm.root_temp(value);
             super::set_result_element(vm, host, result, offset, value)?;
         }
@@ -926,16 +915,6 @@ pub(super) fn ta_reverse(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) 
     vm.charge_work(u64::from(parts.view.length))?;
     ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
-}
-
-fn reverse_chunks(bytes: &mut [u8], size: usize) {
-    let count = bytes.len() / size;
-    for index in 0..count / 2 {
-        let left = index * size;
-        let right = (count - 1 - index) * size;
-        let (low, high) = bytes.split_at_mut(right);
-        low[left..left + size].swap_with_slice(&mut high[..size]);
-    }
 }
 
 /// Copies a view's element bytes out of its buffer.
@@ -1031,7 +1010,7 @@ pub(super) fn ta_reversed(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Valu
     let parts = ta_checked(vm, this)?;
     let size = parts.kind.elem_size() as usize;
     let mut bytes = copy_view_bytes(vm, host, &parts)?;
-    reverse_chunks(&mut bytes, size);
+    ops::reverse_span(&mut bytes, size);
     let proto = typed_array_proto_for_kind(vm, host, parts.kind);
     alloc_ta_from_bytes(vm, parts.kind, proto, bytes)
 }

@@ -440,6 +440,7 @@ fn set_from_hex(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<V
 }
 /// Installs the Uint8Array base64 and hex static and prototype methods.
 #[rustfmt::skip]
+#[inline(never)]
 pub(super) fn install(vm: &mut Vm, host: Host<'_>) {
     let Some(ctor) = named_ctor(vm, "Uint8Array") else { return; };
     let Ok(proto_value) = get_property(vm, host, ctor, crate::atom::Atom::PROTOTYPE) else { return; };

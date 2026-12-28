@@ -4,9 +4,8 @@
 
 use std::cell::RefCell;
 
-use rustc_hash::FxHashMap;
-
 use crate::parser::RegExpFlags;
+use crate::small_map::SmallMap;
 
 struct ParsedLiteral {
     pattern: Box<[u16]>,
@@ -16,7 +15,7 @@ struct ParsedLiteral {
 
 #[derive(Default)]
 struct ParsedCache {
-    map: FxHashMap<(u64, u16), ParsedLiteral>,
+    map: SmallMap<(u64, u16), ParsedLiteral>,
     total_units: usize,
 }
 

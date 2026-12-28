@@ -33,7 +33,7 @@ impl Heap {
             pages: super::pages::Pages::default(),
             allocs_since_gc: [0; super::SLAB_CLASSES],
             strings: crate::string::StringArena::empty_placeholder(),
-            key_strings: rustc_hash::FxHashMap::default(),
+            key_strings: Vec::new(),
             shapes: crate::shape::ShapeTable::empty_placeholder(),
             symbols: super::Arena::empty_placeholder(),
             bigints: super::Arena::empty_placeholder(),
@@ -70,13 +70,13 @@ impl Heap {
             gc_count: 0,
             gc_threshold: super::MIN_GC_THRESHOLD,
             pace: super::pace::Pace::default(),
-            literal_sites: None,
             unswept: None,
         }
     }
 }
 
 impl Clone for Heap {
+    #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn clone(&self) -> Self {
@@ -130,7 +130,6 @@ impl Clone for Heap {
             gc_count: self.gc_count,
             gc_threshold: self.gc_threshold,
             pace: self.pace.clone(),
-            literal_sites: None,
             unswept: self.unswept.as_deref().map(unswept::Unswept::clone_box),
         }
     }

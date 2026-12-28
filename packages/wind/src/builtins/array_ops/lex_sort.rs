@@ -33,6 +33,54 @@ impl SortKey {
     }
 }
 
+/// Stable merge sort over indices that stops at the first comparator error, so a failed
+/// fuel charge unwinds without leaving an in-flight sort with a broken order.
+fn merge_sort_indices(
+    order: &mut [usize],
+    scratch: &mut [usize],
+    cmp: &mut dyn FnMut(usize, usize) -> Result<Ordering, JsError>,
+) -> Result<(), JsError> {
+    let len = order.len();
+    if len < 2 {
+        return Ok(());
+    }
+    let mid = len / 2;
+    let (left, right) = order.split_at_mut(mid);
+    merge_sort_indices(left, &mut scratch[..mid], cmp)?;
+    merge_sort_indices(right, &mut scratch[mid..len], cmp)?;
+    let mut left_index = 0;
+    let mut right_index = mid;
+    for slot in &mut scratch[..len] {
+        let take_left = if left_index == mid {
+            false
+        } else if right_index == len {
+            true
+        } else {
+            cmp(order[left_index], order[right_index])? != Ordering::Greater
+        };
+        if take_left {
+            *slot = order[left_index];
+            left_index += 1;
+        } else {
+            *slot = order[right_index];
+            right_index += 1;
+        }
+    }
+    order.copy_from_slice(&scratch[..len]);
+    Ok(())
+}
+
+/// Returns `0..len` ordered by a fallible comparator, ties broken by the original index.
+fn sort_indices_fallible_dyn(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> Result<Ordering, JsError>,
+) -> Result<Vec<usize>, JsError> {
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut scratch = vec![0usize; len];
+    merge_sort_indices(&mut order, &mut scratch, cmp)?;
+    Ok(order)
+}
+
 /// Returns `0..len` ordered by `cmp`, ties broken by the original index so the unstable
 /// sort matches a stable one.
 #[inline]
@@ -69,22 +117,9 @@ pub(super) fn sort_with_keys<T: Copy>(
 ) -> Result<(), JsError> {
     let order = match short_string_order(keys, vm) {
         Some(order) => order,
-        None => {
-            let mut failure = None;
-            let order = sort_indices_stable(keys.len(), |left, right| {
-                match compare_lex_keys(&keys[left], &keys[right], vm) {
-                    Ok(ordering) => ordering,
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        Ordering::Equal
-                    }
-                }
-            });
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            order
-        }
+        None => sort_indices_fallible_dyn(keys.len(), &mut |left, right| {
+            compare_lex_keys(&keys[left], &keys[right], vm)
+        })?,
     };
     let sorted: Vec<T> = order.iter().map(|&index| values[index]).collect();
     values.copy_from_slice(&sorted);
@@ -206,4 +241,180 @@ pub(super) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsEr
         return Ok(Some(SortKey::Owned(big.to_string())));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::array_ops::sort_default_lex;
+    use crate::heap::ElementsKind;
+    use crate::vm::FUEL_EXHAUSTED_MESSAGE;
+
+    fn mixed_texts() -> Vec<String> {
+        let mut texts = Vec::with_capacity(64);
+        for index in 0..64 {
+            if index % 2 == 0 {
+                texts.push(format!("a{index:02}"));
+            } else {
+                texts.push(format!("b{index:02}{}", "x".repeat(300)));
+            }
+        }
+        texts
+    }
+
+    fn to_values(vm: &mut Vm, texts: &[String]) -> Vec<Value> {
+        texts
+            .iter()
+            .map(|text| Value::from_string(vm.heap.strings.intern_str(text.as_str())))
+            .collect()
+    }
+
+    fn packed_values(elements: &ElementsKind) -> &[Value] {
+        match elements {
+            ElementsKind::PackedValues(data) => data,
+            other => panic!("expected PackedValues, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sort_with_keys_propagates_fuel_error_without_panicking_or_mutating() {
+        let texts = mixed_texts();
+        let mut vm = Vm::new();
+        let values = to_values(&mut vm, &texts);
+        let mut elements = ElementsKind::PackedValues(values.clone());
+        vm.reset_fuel(10);
+        let error = sort_default_lex(&mut elements, &mut vm).expect_err("tight fuel");
+        assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(packed_values(&elements), values.as_slice());
+    }
+
+    #[test]
+    fn sort_with_keys_orders_mixed_short_and_long_strings_lexicographically() {
+        let texts = mixed_texts();
+        let mut expected = texts.clone();
+        expected.sort();
+        let mut vm = Vm::new();
+        let values = to_values(&mut vm, &texts);
+        let mut elements = ElementsKind::PackedValues(values);
+        vm.reset_fuel(1_000_000);
+        assert!(sort_default_lex(&mut elements, &mut vm).expect("enough fuel"));
+        let actual: Vec<String> = packed_values(&elements)
+            .iter()
+            .map(|value| {
+                let id = value.as_string().expect("string");
+                vm.heap.strings.name_text(id)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    fn value_label(vm: &mut Vm, value: Value) -> String {
+        if value.is_empty() {
+            return "hole".to_owned();
+        }
+        if value.is_undefined() {
+            return "undefined".to_owned();
+        }
+        if let Some(id) = value.as_string() {
+            return format!("str:{}", vm.heap.strings.name_text(id));
+        }
+        if let Some(integer) = value.as_i32() {
+            return format!("i32:{integer}");
+        }
+        if let Some(flag) = value.as_bool() {
+            return format!("bool:{flag}");
+        }
+        if value.is_null() {
+            return "null".to_owned();
+        }
+        "other".to_owned()
+    }
+
+    fn sized_values(vm: &mut Vm, len: usize, count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                let prefix = format!("{index:03}");
+                let text = format!("{prefix}{}", "x".repeat(len - prefix.len()));
+                Value::from_string(vm.heap.strings.intern_str(&text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sort_with_keys_handles_empty_single_and_equal_keys_stably() {
+        let mut vm = Vm::new();
+        let mut empty = ElementsKind::PackedValues(Vec::new());
+        assert!(sort_default_lex(&mut empty, &mut vm).expect("empty"));
+        assert!(packed_values(&empty).is_empty());
+
+        let one = Value::from_i32(7);
+        let mut single = ElementsKind::PackedValues(vec![one]);
+        assert!(sort_default_lex(&mut single, &mut vm).expect("single"));
+        assert_eq!(packed_values(&single), &[one]);
+
+        let text = Value::from_string(vm.heap.strings.intern_str("1"));
+        let mut equal =
+            ElementsKind::PackedValues(vec![Value::from_i32(1), text, Value::from_i32(1), text]);
+        assert!(sort_default_lex(&mut equal, &mut vm).expect("equal"));
+        let labels: Vec<String> = packed_values(&equal)
+            .iter()
+            .map(|&value| value_label(&mut vm, value))
+            .collect();
+        assert_eq!(labels, ["i32:1", "str:1", "i32:1", "str:1"]);
+    }
+
+    #[test]
+    fn sort_with_keys_orders_mixed_primitives_undefined_and_holes() {
+        let mut vm = Vm::new();
+        let one = Value::from_string(vm.heap.strings.intern_str("1"));
+        let input = vec![
+            Value::from_i32(10),
+            Value::from_i32(9),
+            one,
+            Value::TRUE,
+            Value::NULL,
+            Value::UNDEFINED,
+            Value::EMPTY,
+        ];
+        let mut elements = ElementsKind::PackedValues(input);
+        assert!(sort_default_lex(&mut elements, &mut vm).expect("mixed"));
+        let labels: Vec<String> = packed_values(&elements)
+            .iter()
+            .map(|&value| value_label(&mut vm, value))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "str:1",
+                "i32:10",
+                "i32:9",
+                "null",
+                "bool:true",
+                "undefined",
+                "hole"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_with_keys_charges_fuel_only_past_256_code_units() {
+        let mut vm = Vm::new();
+        let short_sorted = sized_values(&mut vm, 256, 257);
+        let mut short_input = short_sorted.clone();
+        short_input.reverse();
+        let mut elements = ElementsKind::PackedValues(short_input);
+        vm.reset_fuel(1);
+        assert!(sort_default_lex(&mut elements, &mut vm).expect("256-unit strings need no fuel"));
+        assert_eq!(packed_values(&elements), short_sorted.as_slice());
+
+        let long_sorted = sized_values(&mut vm, 257, 257);
+        let mut long_input = long_sorted;
+        long_input.reverse();
+        let mut elements = ElementsKind::PackedValues(long_input.clone());
+        vm.reset_fuel(1);
+        let error =
+            sort_default_lex(&mut elements, &mut vm).expect_err("257-unit strings charge fuel");
+        assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(packed_values(&elements), long_input.as_slice());
+    }
 }

@@ -6,7 +6,7 @@
 //! collection does not see is old on both sides, so it cannot have to go.
 
 use super::mark::{Work, drain, waiting_key};
-use crate::heap::{Edges, Heap, payload_index, trim_map};
+use crate::heap::{Edges, Heap, NO_KEY_STRING, payload_index, trim_map};
 use crate::value::{ObjectId, Value};
 
 #[cfg(test)]
@@ -57,7 +57,11 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
 /// Nothing may be marked after this.
 pub(super) fn forget_dead(heap: &mut Heap, work: &Work) {
     let mut key_strings = core::mem::take(&mut heap.key_strings);
-    key_strings.retain(|_, &mut text| heap.is_settled(Value::from_string(text)));
+    for slot in &mut key_strings {
+        if *slot != NO_KEY_STRING && !heap.is_settled(Value::from_string(*slot)) {
+            *slot = NO_KEY_STRING;
+        }
+    }
     heap.key_strings = key_strings;
     for &raw in &work.weak_maps {
         let Some(mut data) = heap.weak_maps.revise(raw, core::mem::take) else {
@@ -87,7 +91,6 @@ pub(super) fn forget_dead(heap: &mut Heap, work: &Work) {
     let mut pending = core::mem::take(&mut heap.pending_finalizations);
     pending.retain(|&registry| heap.is_settled(registry));
     heap.pending_finalizations = pending;
-    crate::heap::literal_sites::harvest_dead_literal_sites(heap);
     if work.full {
         for &registry in &work.registries {
             expire_targets(heap, registry);

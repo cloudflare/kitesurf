@@ -31,7 +31,7 @@ enum PrefixOp {
 }
 
 /// The prefix operators before one operand. A vector would allocate for the usual one.
-type PrefixOps = smallvec::SmallVec<[PrefixOp; 4]>;
+type PrefixOps = Vec<PrefixOp>;
 
 impl Parser<'_> {
     /// Brackets lift the `for` head's ban on `in`.
@@ -423,7 +423,7 @@ impl Parser<'_> {
     /// Parses an operand with one or more prefix operators, outermost first.
     #[inline(never)]
     fn parse_unary_expression_inner(&mut self) -> Result<ExprId, JsError> {
-        let mut ops: PrefixOps = smallvec::SmallVec::new();
+        let mut ops: PrefixOps = Vec::new();
         loop {
             let start = self.cur.span.start;
             let Some(op) = self.prefix_op() else {
@@ -487,9 +487,13 @@ impl Parser<'_> {
                         Span::new(start, end),
                     )
                 }
-                PrefixOp::Await(start) => self
-                    .arena
-                    .push_expr(ExprKind::Await { arg: expr }, Span::new(start, end)),
+                PrefixOp::Await(start) => {
+                    if self.is_module && self.top_level_code {
+                        self.has_top_level_await = true;
+                    }
+                    self.arena
+                        .push_expr(ExprKind::Await { arg: expr }, Span::new(start, end))
+                }
             };
         }
         Ok(expr)

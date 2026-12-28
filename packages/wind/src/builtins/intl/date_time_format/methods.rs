@@ -12,11 +12,10 @@ use super::{Config, build_config, date_for_format};
 use crate::builtins::intl::formatter::{branded, has_builtin_format, resolved};
 use crate::builtins::intl::parts::{Parts, TaggedParts};
 use crate::builtins::intl::{
-    BRAND_DATE_TIME_FORMAT, Host, alloc_intl_instance, canonicalize_locale_list, default_proto,
-    get_option_enum, get_prop, make_array_owned, make_bound_function, new_object, object_proto,
-    options_object, set_data_prop,
+    BRAND_DATE_TIME_FORMAT, Host, ResolvedOptions, alloc_intl_instance, default_proto, get_prop,
+    make_bound_function,
 };
-use crate::builtins::{R, arg, err, sval, with_roots};
+use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -174,77 +173,30 @@ pub(super) fn resolved_options(
 ) -> R<Value> {
     let config = config_of(vm, host, this)?;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            if text.is_empty() {
-                return Ok(());
-            }
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(vm, "locale", &config.locale)?;
-        put(vm, "calendar", &config.calendar)?;
-        put(vm, "numberingSystem", &config.numbering_system)?;
-        put(vm, "timeZone", &config.time_zone)?;
+        let out = ResolvedOptions::new(vm);
+        out.text_nonempty(vm, "locale", &config.locale)?;
+        out.text_nonempty(vm, "calendar", &config.calendar)?;
+        out.text_nonempty(vm, "numberingSystem", &config.numbering_system)?;
+        out.text_nonempty(vm, "timeZone", &config.time_zone)?;
         if config.has_hour {
-            put(vm, "hourCycle", &config.hour_cycle)?;
-            set_data_prop(
-                vm,
-                object,
-                "hour12",
-                if config.hour12 {
-                    Value::TRUE
-                } else {
-                    Value::FALSE
-                },
-            )?;
+            out.text_nonempty(vm, "hourCycle", &config.hour_cycle)?;
+            out.boolean(vm, "hour12", config.hour12)?;
         }
-        put(vm, "weekday", &config.weekday)?;
-        put(vm, "era", &config.era)?;
-        put(vm, "year", &config.year)?;
-        put(vm, "month", &config.month)?;
-        put(vm, "day", &config.day)?;
-        put(vm, "dayPeriod", &config.day_period)?;
-        put(vm, "hour", &config.hour)?;
-        put(vm, "minute", &config.minute)?;
-        put(vm, "second", &config.second)?;
+        out.text_nonempty(vm, "weekday", &config.weekday)?;
+        out.text_nonempty(vm, "era", &config.era)?;
+        out.text_nonempty(vm, "year", &config.year)?;
+        out.text_nonempty(vm, "month", &config.month)?;
+        out.text_nonempty(vm, "day", &config.day)?;
+        out.text_nonempty(vm, "dayPeriod", &config.day_period)?;
+        out.text_nonempty(vm, "hour", &config.hour)?;
+        out.text_nonempty(vm, "minute", &config.minute)?;
+        out.text_nonempty(vm, "second", &config.second)?;
         if config.fractional > 0 {
-            set_data_prop(
-                vm,
-                object,
-                "fractionalSecondDigits",
-                Value::from_i32(config.fractional as i32),
-            )?;
+            out.number(vm, "fractionalSecondDigits", config.fractional)?;
         }
-        put(vm, "timeZoneName", &config.time_zone_name)?;
-        put(vm, "dateStyle", &config.date_style)?;
-        put(vm, "timeStyle", &config.time_style)?;
-        Ok(object)
-    })
-}
-pub(super) fn supported_locales_of(
-    vm: &mut Vm,
-    host: Host<'_>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
-    let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let supported: Vec<String> = requested
-        .into_iter()
-        .filter(|tag| tag.split('-').next() != Some("zxx"))
-        .collect();
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(supported.len());
-        for tag in supported {
-            let value = sval(vm, &tag);
-            vm.root_temp(value);
-            values.push(value);
-        }
-        make_array_owned(vm, values)
+        out.text_nonempty(vm, "timeZoneName", &config.time_zone_name)?;
+        out.text_nonempty(vm, "dateStyle", &config.date_style)?;
+        out.text_nonempty(vm, "timeStyle", &config.time_style)?;
+        Ok(out.finish())
     })
 }

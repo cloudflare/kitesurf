@@ -55,13 +55,13 @@ fn atom_key_value_slow(vm: &mut Vm, atom: Atom, slot: usize) -> Value {
         vm.proto_cache.key_cache.fill(0);
         vm.proto_cache.key_cache_gc = gc;
     }
-    let id = if let Some(&id) = vm.heap.key_strings.get(&atom) {
+    let id = if let Some(id) = crate::heap::key_string(&vm.heap.key_strings, atom) {
         id
     } else {
         let text = vm.atoms.resolve(atom).unwrap_or("");
         let id = vm.heap.strings.intern_name(text);
         vm.heap.strings.remember_key(id, atom);
-        vm.heap.key_strings.insert(atom, id);
+        crate::heap::set_key_string(&mut vm.heap.key_strings, atom, id);
         id
     };
     if id.0 != 0 {
@@ -372,7 +372,7 @@ fn store_property(
     {
         return set_ordinary_index(vm, host, id, target, index, value, strict);
     }
-    let header = super::observe_closure_meta(vm, id, header, atom);
+    let header = super::observe_closure_meta(vm, id, header, atom)?;
     if own_read_only(vm, id, atom) {
         if strict {
             return Err(property_errors::read_only(vm, target, atom));
@@ -416,7 +416,7 @@ pub fn has_property(
         return Ok(false);
     };
     while let Some(id) = Some(current) {
-        let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
+        let header = super::observe_closure_meta(vm, id, vm.heap.header(id), atom)?;
         if header.kind == ObjectKind::Host {
             let base = vm.enter_roots();
             let key = atom_key_value(vm, atom);
@@ -793,7 +793,7 @@ fn set_ordinary_index(
     value: Value,
     strict: bool,
 ) -> Result<bool, JsError> {
-    boxed_string::store_characters(vm, id);
+    boxed_string::store_characters(vm, id)?;
     let header = vm.heap.header(id);
     if super::arguments::write_mapped(vm, id, index, value) {
         return Ok(true);

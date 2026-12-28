@@ -5,12 +5,10 @@
 //! RegExp compilation with duplicate named capture group backreferences.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::super::R;
@@ -23,6 +21,7 @@ use super::ascii_scan::FastAsciiClass;
 use super::backtrack::OwnRegex;
 use crate::heap::{CompiledHandle, Heap, RegExpData};
 use crate::parser::RegExpFlags;
+use crate::small_map::SmallMap;
 use crate::string::{AsciiSlice, TextView};
 use crate::value::{ObjectId, StringId};
 use crate::vm::Vm;
@@ -121,8 +120,7 @@ impl CompiledPattern {
         scratch: &mut regress::MatchScratch,
     ) -> R<Option<RegExpMatch>> {
         let mut steps = Steps::of(vm);
-        let strings = &mut vm.heap.strings;
-        let matched = strings.with_view(input, self.needs_units(), |text| {
+        let matched = vm.heap.with_string_view(input, self.needs_units(), |text| {
             self.exec_view_with_scratch(text, start, &mut steps, scratch)
         });
         steps.charge(vm)?;
@@ -150,7 +148,7 @@ impl CompiledPattern {
         {
             vm.charge_work(scanned.max(1) as u64)?;
             if let Some(ref r) = range {
-                super::legacy::record_scratch(vm, input, &(r.start as usize..r.end as usize), &[]);
+                super::legacy::record_match_only(vm, input, r.start, r.end);
             }
             return Ok(range);
         }
@@ -159,12 +157,17 @@ impl CompiledPattern {
             let Some(matched) = matched else {
                 return Ok(None);
             };
-            super::legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
+            super::legacy::record_captures(
+                vm,
+                input,
+                (matched.range.start, matched.range.end),
+                super::legacy::CaptureSpans::U32(&matched.captures),
+            );
             return Ok(Some(matched.range));
         }
         let mut guard = ScratchGuard::take();
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
+        let range = vm.heap.with_string_view(input, false, |text| {
             self.regress
                 .exec_view_into(text, start, &mut steps, guard.get_mut())
         });
@@ -172,7 +175,12 @@ impl CompiledPattern {
         let Some(range) = range else {
             return Ok(None);
         };
-        super::legacy::record_scratch(vm, input, &range, guard.get_mut().captures());
+        super::legacy::record_captures(
+            vm,
+            input,
+            (range.start as u32, range.end as u32),
+            super::legacy::CaptureSpans::Usize(guard.get_mut().captures()),
+        );
         Ok(Some(range.start as u32..range.end as u32))
     }
 
@@ -191,7 +199,7 @@ impl CompiledPattern {
             ));
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
+        let range = vm.heap.with_string_view(input, false, |text| {
             self.regress
                 .exec_view_into(text, start, &mut steps, scratch)
         });
@@ -209,8 +217,7 @@ impl CompiledPattern {
         let unicode = self.regress.flags().0 & UNICODE != 0;
         let mut steps = Steps::of(vm);
         let mut guard = ScratchGuard::take();
-        let strings = &mut vm.heap.strings;
-        let found = strings.with_view(input, self.needs_units(), |text| {
+        let found = vm.heap.with_string_view(input, self.needs_units(), |text| {
             let mut found = Matches::new();
             let mut from = 0u32;
             while let Some(matched) =
@@ -245,12 +252,7 @@ impl CompiledPattern {
         {
             vm.charge_work(len.max(1) as u64)?;
             if let Some(last) = ranges.last() {
-                super::legacy::record_scratch(
-                    vm,
-                    input,
-                    &(last.start as usize..last.end as usize),
-                    &[],
-                );
+                super::legacy::record_match_only(vm, input, last.start, last.end);
                 return Ok(GlobalMatches::Ranges(ranges));
             }
             return Ok(GlobalMatches::Empty);
@@ -258,7 +260,12 @@ impl CompiledPattern {
         if self.own.is_some() || (!ranges_only && !self.simple) {
             let found = self.exec_all_fuel(vm, input)?;
             if let Some(last) = found.last() {
-                super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                super::legacy::record_captures(
+                    vm,
+                    input,
+                    (last.range.start, last.range.end),
+                    super::legacy::CaptureSpans::U32(&last.captures),
+                );
             }
             return Ok(if found.is_empty() {
                 GlobalMatches::Empty
@@ -271,7 +278,7 @@ impl CompiledPattern {
         let mut steps = Steps::of(vm);
         let mut guard = ScratchGuard::take();
         let scratch = guard.get_mut();
-        let result = vm.heap.strings.with_view(input, false, |text| {
+        let result = vm.heap.with_string_view(input, false, |text| {
             let Some(first) = self.regress.exec_view_into(text, 0, &mut steps, scratch) else {
                 return GlobalMatches::Empty;
             };
@@ -310,17 +317,22 @@ impl CompiledPattern {
             GlobalMatches::Empty => {}
             GlobalMatches::Ranges(ranges) => {
                 if let Some(last) = ranges.last() {
-                    super::legacy::record_scratch(
+                    super::legacy::record_captures(
                         vm,
                         input,
-                        &(last.start as usize..last.end as usize),
-                        scratch.captures(),
+                        (last.start, last.end),
+                        super::legacy::CaptureSpans::Usize(scratch.captures()),
                     );
                 }
             }
             GlobalMatches::Full(found) => {
                 if let Some(last) = found.last() {
-                    super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                    super::legacy::record_captures(
+                        vm,
+                        input,
+                        (last.range.start, last.range.end),
+                        super::legacy::CaptureSpans::U32(&last.captures),
+                    );
                 }
             }
         }
@@ -403,7 +415,7 @@ impl PatternText {
 #[derive(Default)]
 struct PatternCache {
     entries: Vec<Option<PatternEntry>>,
-    slots: FxHashMap<PatternKey, u32>,
+    slots: SmallMap<PatternKey, u32>,
     tick: u64,
     total_units: usize,
     last_slot: u32,
@@ -782,7 +794,7 @@ pub(super) fn exec_simple_cached<T>(
             return Ok(None);
         }
         let mut steps = Steps::of(vm);
-        let range = vm.heap.strings.with_view(input, false, |text| {
+        let range = vm.heap.with_string_view(input, false, |text| {
             compiled
                 .regress
                 .exec_view_into(text, start, &mut steps, scratch)
@@ -898,6 +910,25 @@ pub(super) fn exec_ascii_cached(
             entry.used = *tick;
         }
         let (fuel_val, rem_val) = (*fuel, *rem);
+        if let Some(fast) = entry.compiled.fast_ascii()
+            && fast.supports_capture_free()
+        {
+            let bytes = text.as_bytes();
+            let from = start as usize;
+            let scanned = bytes.len().saturating_sub(from);
+            if fuel_val != u64::MAX
+                && !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, scanned.max(1) as u64)
+            {
+                return ASCII_EXHAUSTED;
+            }
+            if !scratch.captures().is_empty() {
+                *scratch = regress::MatchScratch::default();
+            }
+            let Some(range) = fast.find_first(bytes, from) else {
+                return ASCII_NO_MATCH;
+            };
+            return (range.start as u64) | ((range.end as u64) << 32);
+        }
         let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
         let (found, used, exhausted) = entry
             .compiled
@@ -1113,7 +1144,7 @@ fn rewrite_named_group_astral(
 
 #[optimize(size)]
 fn has_duplicate_backref(scan: &PatternScan) -> bool {
-    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut names: SmallMap<&str, usize> = SmallMap::default();
     for (name, _) in &scan.named {
         *names.entry(name.as_ref()).or_default() += 1;
     }

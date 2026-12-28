@@ -496,3 +496,88 @@ fn normalize_and_case_enforce_string_limit() {
     let fitted = case_with_limit(&mut heap, sharp, true, 8).expect("fits");
     assert_eq!(t(&heap, fitted), "SSSSSSSS");
 }
+
+#[test]
+fn streaming_rope_checks_do_not_flatten() {
+    let mut heap = Heap::new();
+    let leaf = heap.strings.intern_latin1(b"ab");
+    let mut rope = leaf;
+    for _ in 1..40 {
+        rope = heap.strings.rope(rope, leaf);
+    }
+    let needle = heap.strings.intern_latin1(b"abab");
+    let is_rope = |heap: &Heap, id| {
+        matches!(
+            heap.strings.get(id),
+            Some(crate::string::JsStringData::Rope { .. })
+        )
+    };
+    assert!(starts_with(&mut heap, rope, needle, 0));
+    assert!(starts_with(&mut heap, rope, needle, 2));
+    assert!(!starts_with(&mut heap, rope, needle, 1));
+    assert!(ends_with(&mut heap, rope, needle, 80));
+    assert!(!ends_with(&mut heap, rope, needle, 79));
+    assert!(is_rope(&heap, rope));
+    let out = normalize(&mut heap, rope, Nfc).expect("ascii rope");
+    assert_eq!(out, rope);
+    assert!(is_rope(&heap, rope));
+    let lower = to_lower_case(&mut heap, rope).expect("lower");
+    assert_eq!(lower, rope);
+    assert!(is_rope(&heap, rope));
+}
+
+#[test]
+fn huge_non_ascii_rope_normalize_reports_range_error() {
+    let mut heap = Heap::new();
+    let leaf = heap.strings.intern_latin1(b"\xE9");
+    let mut rope = leaf;
+    for _ in 0..28 {
+        rope = heap.strings.try_rope(rope, rope).expect("rope grows");
+    }
+    assert_eq!(heap.strings.len(rope), crate::string::MAX_STRING_UNITS);
+    let error = normalize(&mut heap, rope, Nfc).expect_err("too large to flatten");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    assert!(matches!(
+        heap.strings.get(rope),
+        Some(crate::string::JsStringData::Rope { .. })
+    ));
+}
+
+fn swar_parity(hay: &[u8], needle: &[u8]) {
+    for start in 0..=hay.len() + 1 {
+        let tail = hay.get(start..).unwrap_or(&[]);
+        let want = needle.is_empty().then(|| start.min(hay.len())).or_else(|| {
+            tail.windows(needle.len())
+                .position(|w| w == needle)
+                .map(|r| start + r)
+        });
+        assert_eq!(find_bytes_swar(hay, needle, start), want);
+    }
+}
+
+#[test]
+fn swar_find_bytes_matches_windows_and_latin1() {
+    for offset in 0..8usize {
+        let mut hay = vec![b'x'; offset + 40];
+        for len in [2usize, 7, 8, 9, 15, 16, 17] {
+            let pat = [vec![b'a'; len - 1], vec![b'b']].concat();
+            hay.extend_from_slice(&pat);
+            swar_parity(&hay, &pat);
+        }
+        for pat in [&b""[..], b"x", b"a", b"xy"] {
+            swar_parity(&hay, pat);
+        }
+    }
+    for b in 0x80u8..=0xFF {
+        let hay = [vec![b'q'; 17], vec![b, 0x7F, b, b], vec![b; 20]].concat();
+        for pat in [vec![b], vec![b, 0x7F, b, b], vec![b; 16]] {
+            swar_parity(&hay, &pat);
+        }
+    }
+    let mut hay = vec![b'a'; 128];
+    hay.push(b'b');
+    for len in [2usize, 8, 9, 17] {
+        swar_parity(&hay, &[vec![b'a'; len - 1], vec![b'b']].concat());
+    }
+}

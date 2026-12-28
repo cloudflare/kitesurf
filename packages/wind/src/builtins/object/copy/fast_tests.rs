@@ -4,7 +4,6 @@
 
 //! Edge-case, prototype-mutation, host-object, and GC tests for the plain `Object` fast paths.
 //! Each test warms a cache before mutating prototypes or collecting garbage to exercise guards.
-
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::host::{HostHandle, HostHooks, PropDesc};
@@ -13,11 +12,9 @@ use crate::value::Value;
 use crate::vm::name_lists::has_cached_shape_keys;
 use crate::vm::{Vm, ops};
 use crate::{DefaultHost, Engine};
-
 fn run(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| panic!("eval failed: {error}\n{source}"))
 }
-
 fn live_after(engine: &mut Engine, source: &str) -> usize {
     engine
         .eval_script(source)
@@ -26,20 +23,17 @@ fn live_after(engine: &mut Engine, source: &str) -> usize {
     vm.collect_garbage(&mut DefaultHost);
     vm.heap.live_bytes()
 }
-
 #[derive(Default)]
 struct PageHost {
     define_calls: u32,
     own_keys_calls: u32,
     has_calls: u32,
 }
-
 impl HostHooks<Vm> for PageHost {
     fn host_own_keys(&mut self, vm: &mut Vm, _h: HostHandle) -> Result<Vec<Value>, JsError> {
         self.own_keys_calls += 1;
         Ok(vec![Value::from_string(vm.heap.strings.intern_str("k"))])
     }
-
     fn host_get_own_prop_desc(
         &mut self,
         vm: &mut Vm,
@@ -57,7 +51,6 @@ impl HostHooks<Vm> for PageHost {
         };
         Ok(desc)
     }
-
     fn host_has_prop(&mut self, vm: &mut Vm, _h: HostHandle, key: Value) -> Result<bool, JsError> {
         self.has_calls += 1;
         let Some(id) = key.as_string() else {
@@ -93,7 +86,6 @@ impl HostHooks<Vm> for PageHost {
         Ok(true)
     }
 }
-
 #[test]
 fn define_property_observes_mutated_object_prototype_and_error_order() {
     let source = "
@@ -139,7 +131,6 @@ fn define_property_observes_mutated_object_prototype_and_error_order() {
         "1,false,false,false,5,Getter |Getter |Invalid,true,1,true,TypeError,8,6"
     );
 }
-
 #[test]
 fn assign_guards_prototypes_flags_symbols_indices_overflow_and_old_target() {
     let source = "
@@ -200,7 +191,6 @@ fn assign_guards_prototypes_flags_symbols_indices_overflow_and_old_target() {
         "3,2,false,TypeError,10,TypeError,false,1,5,a:1,0,b,11,42,25"
     );
 }
-
 #[test]
 fn assign_into_old_empty_target_keeps_young_values_alive() {
     let mut engine = Engine::new().expect("engine");
@@ -221,7 +211,6 @@ fn assign_into_old_empty_target_keeps_young_values_alive() {
         .expect("read");
     assert_eq!(sum, "66");
 }
-
 #[test]
 fn keys_values_entries_handle_symbols_indices_non_enum_accessors_and_proxies() {
     let source = "
@@ -259,7 +248,6 @@ fn keys_values_entries_handle_symbols_indices_non_enum_accessors_and_proxies() {
     ";
     assert_eq!(run(source), "a:b,1:2,a=1:b=2,0:1:b:a,a,1:3,0,a:b,42,2,true");
 }
-
 #[test]
 fn shape_keys_survive_young_gc_evict_past_limit_and_drop_dead_strings() {
     let mut engine = Engine::new().expect("engine");
@@ -314,7 +302,6 @@ fn shape_keys_survive_young_gc_evict_past_limit_and_drop_dead_strings() {
         "dead key strings leaked: {before} -> {after}"
     );
 }
-
 #[test]
 fn cached_own_keys_isolate_mutations_and_survive_gc() {
     let source = "
@@ -364,7 +351,6 @@ fn cached_own_keys_isolate_mutations_and_survive_gc() {
         "alpha,beta|alpha,beta"
     );
 }
-
 #[test]
 fn page_host_objects_bypass_plain_fast_paths() {
     let mut realm = Realm::new().expect("realm");
@@ -387,7 +373,6 @@ fn page_host_objects_bypass_plain_fast_paths() {
     assert!(host.has_calls >= 1);
     assert_eq!(host.define_calls, 1);
 }
-
 #[test]
 fn entries_fast_handles_empty_single_inline_overflow_mutations_and_gc() {
     let mut engine = Engine::new().expect("engine");
@@ -453,7 +438,6 @@ fn entries_fast_handles_empty_single_inline_overflow_mutations_and_gc() {
     assert_eq!(after, "a:1|a:1|a:1,b:2,c:3|a:1,b:2,c:3");
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
-
 #[test]
 fn object_spread_and_assign_shortcuts_cover_old_gen_primitives_and_fallbacks() {
     let mut engine = Engine::new().expect("engine");
@@ -555,7 +539,6 @@ fn object_spread_and_assign_shortcuts_cover_old_gen_primitives_and_fallbacks() {
     assert_eq!(old, "1,3,4|7,3");
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
-
 #[test]
 fn entries_recycles_spare_buffers_across_sizes_and_gc() {
     let mut engine = Engine::new().expect("engine");
@@ -607,7 +590,6 @@ fn entries_recycles_spare_buffers_across_sizes_and_gc() {
     engine.realm_mut().vm.heap.trim(true);
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
-
 #[test]
 fn fused_object_spread_covers_fast_paths_edge_cases_and_gc() {
     let out = run(r#"(() => {
@@ -719,7 +701,6 @@ fn fused_object_spread_covers_fast_paths_edge_cases_and_gc() {
     assert_eq!(gc_out, "11,33,77|44,55,66,88|99,3");
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
-
 #[test]
 fn spread_wide_plain_source_and_accessor_slow_path() {
     let out = run(r#"(() => {
@@ -729,7 +710,6 @@ fn spread_wide_plain_source_and_accessor_slow_path() {
     })()"#);
     assert_eq!(out, "7,30,2,1");
 }
-
 #[test]
 fn object_rest_plain_excluding_and_elements_slow_path() {
     let out = run(r#"(() => {
@@ -740,7 +720,6 @@ fn object_rest_plain_excluding_and_elements_slow_path() {
     })()"#);
     assert_eq!(out, "name:email:age:admin:tags,,1,6,7,0:b");
 }
-
 #[test]
 fn from_entries_dense_pairs_and_general_slow_paths() {
     let out = run(r#"(() => {
@@ -751,7 +730,6 @@ fn from_entries_dense_pairs_and_general_slow_paths() {
     })()"#);
     assert_eq!(out, "a:b,3,9,3,TypeError,0");
 }
-
 #[test]
 fn from_entries_plain_map_fast_path_and_key_edge_cases() {
     let out = run(r#"(() => {
@@ -819,7 +797,6 @@ fn from_entries_plain_map_fast_path_and_key_edge_cases() {
         )
     );
 }
-
 #[test]
 fn from_entries_map_guards_mutations_and_side_effects() {
     let out = run(r#"(() => {
@@ -907,7 +884,6 @@ fn from_entries_map_guards_mutations_and_side_effects() {
         "dyn,added=1:99:false | RangeError:1 | TypeError | 3:1:2 | own=7 | sub=8 | 9730"
     );
 }
-
 #[test]
 fn assign_plain_slots_and_proto_setter_slow_path() {
     let out = run(r#"(() => {
@@ -919,4 +895,106 @@ fn assign_plain_slots_and_proto_setter_slow_path() {
         return [merged.size, merged.tags[1], Object.keys(overlap).join(':'), overlap.b + overlap.f, setter, 'z' in proto, getter, copied.b].join(',');
     })()"#);
     assert_eq!(out, "10,2,a:b:c:d:e:f,26,9,false,1,2");
+}
+#[test]
+fn dict_object_keys_fast_path_and_fallbacks() {
+    let out = run(r#"(() => {
+        const big = {}; for (let i = 0; i < 80; i++) big["row" + i] = i;
+        const k1 = Object.keys(big); k1.push("mut");
+        const k2 = Object.keys(big);
+        const mix = {}; for (let i = 0; i < 70; i++) mix["p" + i] = i;
+        for (let i = 0; i < 70; i++) delete mix["p" + i];
+        let gets = 0;
+        mix[""] = 1; mix.z = 2; mix["01"] = 3;
+        mix["4294967295"] = 4; mix[Symbol("s")] = 5;
+        Object.defineProperty(mix, "hid", { value: 6, enumerable: false });
+        Object.defineProperty(mix, "acc", { enumerable: true, get() { gets++; return 7; } });
+        const mixKeys = Object.keys(mix).join(",");
+        const idx = {}; for (let i = 0; i < 70; i++) idx["x" + i] = i;
+        for (let i = 0; i < 70; i++) delete idx["x" + i];
+        idx.b = 1;
+        idx["10"] = 2;
+        idx["0"] = 3;
+        Object.defineProperty(idx, "2", { value: 4, enumerable: false });
+        const idxKeys = Object.keys(idx).join(",");
+        const one = {}; for (let i = 0; i < 70; i++) one["q" + i] = i;
+        for (let i = 0; i < 69; i++) delete one["q" + i];
+        const oneKeys = Object.keys(one).join(",");
+        delete one.q69;
+        const zeroKeys = Object.keys(one).length;
+        class WithPriv {
+            #p = 1;
+            constructor() { for (let i = 0; i < 70; i++) this["k" + i] = i; }
+            read() { return this.#p; }
+        }
+        const priv = new WithPriv();
+        const privLen = Object.keys(priv).length + ":" + priv.read();
+        const lone = {};
+        for (let i = 0; i < 70; i++) lone["s" + i] = i;
+        for (let i = 0; i < 70; i++) delete lone["s" + i];
+        lone["\uD800"] = 9;
+        const loneCode = Object.keys(lone)[0].charCodeAt(0);
+        return [
+            k1.length, k2.length, k2[0], k2[79],
+            mixKeys, gets, idxKeys, oneKeys, zeroKeys, privLen, loneCode,
+        ].join("|");
+    })()"#);
+    assert_eq!(
+        out,
+        "81|80|row0|row79|,z,01,4294967295,acc|0|0,10,b|q69|0|70:1|55296"
+    );
+}
+#[test]
+fn dict_object_keys_repopulates_after_gc() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script("var d = {}; for (var i = 0; i < 80; i++) d['k' + i] = i; 0")
+        .expect("setup");
+    let before = engine
+        .eval_script("var a = Object.keys(d); a.length + ':' + a[79]")
+        .expect("before gc");
+    assert_eq!(before, "80:k79");
+    engine.eval_script("a = null; 0").expect("drop");
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    let after = engine
+        .eval_script("var b = Object.keys(d); b.length + ':' + b[0] + ':' + b[79]")
+        .expect("after gc");
+    assert_eq!(after, "80:k0:k79");
+}
+#[test]
+fn dict_keys_shortcut_preserves_insertion_order_and_bails_on_index_and_private() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var d = {}; for (var i = 0; i < 120; i++) d['k' + i] = i; \
+             delete d.k5; d[Symbol('s')] = 1; \
+             var m = {}; for (var i = 0; i < 120; i++) m['x' + i] = i; \
+             for (var i = 0; i < 120; i++) delete m['x' + i]; \
+             m.b = 1; m['2'] = 2; m['0'] = 3; \
+             Object.defineProperty(m, 'hid', { value: 4, enumerable: false }); 0",
+        )
+        .expect("setup");
+    let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+    engine
+        .eval_script("var keys = Object.keys(d); 0")
+        .expect("dict keys");
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+    let check = engine
+        .eval_script(
+            "(() => { const want = []; for (let i = 0; i < 120; i++) { \
+             if (i !== 5) want.push('k' + i); } \
+             return keys.join(',') === want.join(',') ? 'ok' : 'bad'; })()",
+        )
+        .expect("dict keys order");
+    assert_eq!(check, "ok");
+    let mixed = engine
+        .eval_script("Object.keys(m).join(',')")
+        .expect("mixed keys");
+    assert_eq!(mixed, "0,2,b");
 }

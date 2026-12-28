@@ -110,6 +110,7 @@ pub(super) fn collect_iterable_values(
     })
 }
 
+#[inline(never)]
 fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
     vm.intrinsics.typed_array_ctors[usize::from(kind.code())]
         .map(Value::from_object)
@@ -117,6 +118,7 @@ fn default_ta_ctor(vm: &mut Vm, kind: Kind) -> R<Value> {
         .ok_or_else(|| te("missing TypedArray constructor"))
 }
 
+#[inline(never)]
 pub(super) fn species_create(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -145,21 +147,50 @@ pub(super) fn species_create(
     Ok(result)
 }
 
-pub(super) fn get_iter_value(vm: &mut Vm, host: HostRef<'_>, this: Value, index: u32) -> R<Value> {
+#[optimize(size)]
+pub(super) fn get_iter_element(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    index: u32,
+) -> R<Option<Value>> {
     let parts = resolve_ta(vm, this)?;
     let data = buffer_ref(vm, parts.buf)?;
     if data.is_detached() || parts.oob || index >= parts.view.length {
-        return Ok(Value::UNDEFINED);
+        return Ok(None);
     }
     let element = if external_buffer_handle(vm, parts.buf).is_some() {
         load_element(vm, host, &parts, index)?
     } else {
         match typed_array_ops::get_elem(data, &parts.view, index)? {
             Some(element) => element,
-            None => return Ok(Value::UNDEFINED),
+            None => return Ok(None),
         }
     };
-    element_to_value(vm, parts.kind, element)
+    Ok(Some(element_to_value(vm, parts.kind, element)?))
+}
+
+pub(super) fn get_iter_value(vm: &mut Vm, host: HostRef<'_>, this: Value, index: u32) -> R<Value> {
+    Ok(get_iter_element(vm, host, this, index)?.unwrap_or(Value::UNDEFINED))
+}
+
+/// Stores `element` when `this` is still an attached, in-bounds view.
+#[optimize(size)]
+fn store_attached(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    index: u32,
+    element: TypedElement,
+) -> R<()> {
+    let Ok(parts) = resolve_ta(vm, this) else {
+        return Ok(());
+    };
+    let data = buffer_ref(vm, parts.buf)?;
+    if data.is_detached() || parts.oob || index >= parts.view.length {
+        return Ok(());
+    }
+    store_element(vm, host, &parts, index, element)
 }
 
 pub(super) fn set_result_element(
@@ -173,16 +204,7 @@ pub(super) fn set_result_element(
         return Ok(());
     };
     let element = value_to_element(vm, host, parts.kind, value)?;
-    let Ok(current) = resolve_ta(vm, result) else {
-        return Ok(());
-    };
-    {
-        let data = buffer_ref(vm, current.buf)?;
-        if data.is_detached() || current.oob || index >= current.view.length {
-            return Ok(());
-        }
-    }
-    store_element(vm, host, &current, index, element)
+    store_attached(vm, host, result, index, element)
 }
 
 fn super_ta_proto(vm: &mut Vm, host: HostRef<'_>, this: Value, kind: Kind) -> Option<ObjectId> {
@@ -268,15 +290,7 @@ pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
             let target = construct_from_ctor(vm, host, this, len)?;
             vm.root_temp(target);
             for (index, &value) in values.iter().enumerate() {
-                let key = Value::from_number(index as f64);
-                let mapped = if has_map {
-                    let mapped = vm.call_value(mapper, this_arg, &[value, key], host)?;
-                    vm.root_temp(mapped);
-                    mapped
-                } else {
-                    value
-                };
-                set_result_element(vm, host, target, index as u32, mapped)?;
+                set_mapped(vm, host, target, index as u32, value, mapper, this_arg)?;
             }
             return Ok(target);
         }
@@ -288,17 +302,30 @@ pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
             let key = Value::from_number(f64::from(index));
             let value = get_element(vm, host, source, key)?;
             vm.root_temp(value);
-            let mapped = if has_map {
-                let mapped = vm.call_value(mapper, this_arg, &[value, key], host)?;
-                vm.root_temp(mapped);
-                mapped
-            } else {
-                value
-            };
-            set_result_element(vm, host, target, index, mapped)?;
+            set_mapped(vm, host, target, index, value, mapper, this_arg)?;
         }
         Ok(target)
     })
+}
+
+/// Applies `mapper` when present and stores the result element.
+#[optimize(size)]
+fn set_mapped(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    target: Value,
+    index: u32,
+    value: Value,
+    mapper: Value,
+    this_arg: Value,
+) -> R<()> {
+    if mapper.is_undefined() {
+        return set_result_element(vm, host, target, index, value);
+    }
+    let key = Value::from_number(f64::from(index));
+    let mapped = vm.call_value(mapper, this_arg, &[value, key], host)?;
+    vm.root_temp(mapped);
+    set_result_element(vm, host, target, index, mapped)
 }
 
 pub(super) fn ta_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -340,16 +367,7 @@ fn store_current(
         return Ok(());
     };
     sync_external_buffer(vm, host, parts.buf);
-    let Ok(parts) = resolve_ta(vm, this) else {
-        return Ok(());
-    };
-    {
-        let data = buffer_ref(vm, parts.buf)?;
-        if data.is_detached() || parts.oob || index >= parts.view.length {
-            return Ok(());
-        }
-    }
-    store_element(vm, host, &parts, index, element)
+    store_attached(vm, host, this, index, element)
 }
 
 pub(super) fn ta_set(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -436,7 +454,7 @@ pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[V
     let ctor = species_constructor(vm, host, this, default, value_is_constructor)?;
     let (resizable, shared, growable, _) = buffer_meta(vm, parts.buf);
     let plain = ctor.to_bits() == default.to_bits()
-        && !detached
+        && !buffer_ref(vm, parts.buf)?.is_detached()
         && !parts.oob
         && !tracking
         && !resizable
@@ -512,8 +530,8 @@ pub(super) fn convert_values(
     host: HostRef<'_>,
     kind: Kind,
     values: &[Value],
-) -> R<SmallVec<[TypedElement; 8]>> {
-    let mut out: SmallVec<[TypedElement; 8]> = SmallVec::new();
+) -> R<Vec<TypedElement>> {
+    let mut out: Vec<TypedElement> = Vec::new();
     out.try_reserve_exact(values.len())
         .map_err(|_| re("ArrayBuffer allocation failed"))?;
     for &value in values {
@@ -522,7 +540,19 @@ pub(super) fn convert_values(
     Ok(out)
 }
 
-fn sort_typed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+#[optimize(size)]
+fn sorted_elements(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    parts: &ResolvedView,
+    comparator: Value,
+) -> R<Vec<TypedElement>> {
+    let mut values = read_values(vm, host, parts)?;
+    sort_values(vm, host, &mut values, comparator)?;
+    convert_values(vm, host, parts.kind, &values)
+}
+
+pub(super) fn sort_typed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let comparator = arg(args, 0);
     if !comparator.is_undefined() && !is_callable(vm, comparator) {
@@ -538,18 +568,12 @@ fn sort_typed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
-        let mut values = read_values(vm, host, &parts)?;
-        sort_values(vm, host, &mut values, comparator)?;
-        let out = convert_values(vm, host, parts.kind, &values)?;
+        let out = sorted_elements(vm, host, &parts, comparator)?;
         for (index, &element) in out.iter().enumerate() {
             store_current(vm, host, this, index as u32, element)?;
         }
         Ok(this)
     })
-}
-
-pub(super) fn ta_sort(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    sort_typed(vm, host, this, args)
 }
 
 pub(super) fn ta_to_sorted(
@@ -574,9 +598,7 @@ pub(super) fn ta_to_sorted(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         vm.root_temp(comparator);
-        let mut values = read_values(vm, host, &parts)?;
-        sort_values(vm, host, &mut values, comparator)?;
-        let out = convert_values(vm, host, parts.kind, &values)?;
+        let out = sorted_elements(vm, host, &parts, comparator)?;
         let proto = typed_array_proto_for_kind(vm, host, parts.kind);
         alloc_ta_filled(vm, parts.kind, proto, &out)
     })
@@ -653,7 +675,7 @@ fn bigint_search_element(kind: Kind, big: &crate::bigint::BigInt) -> Option<Type
     Some(TypedElement::BigUint(magnitude))
 }
 
-pub(super) fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
+fn has_iter_index(vm: &mut Vm, this: Value, index: u32) -> R<bool> {
     let Ok(parts) = resolve_ta(vm, this) else {
         return Ok(false);
     };
@@ -673,32 +695,55 @@ fn refresh_view(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<(Re
     Ok((parts, valid))
 }
 
-pub(super) fn ta_index_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+/// Shared forward scan for `indexOf` (strict) and `includes` (SameValueZero).
+fn search_forward(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+    same_zero: bool,
+) -> R<Value> {
     let len = ta_checked(vm, this)?.view.length;
+    let missing = if same_zero {
+        b(false)
+    } else {
+        Value::from_i32(-1)
+    };
     if len == 0 {
-        return Ok(Value::from_i32(-1));
+        return Ok(missing);
     }
     let from = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
-        return Ok(Value::from_i32(-1));
+        if same_zero {
+            return Ok(b(from < len && valid_len < len));
+        }
+        return Ok(missing);
     }
-    let Some(target) = search_element(vm, parts.kind, search, false) else {
-        return Ok(Value::from_i32(-1));
+    let Some(target) = search_element(vm, parts.kind, search, same_zero) else {
+        return Ok(missing);
     };
     let scan_end = len.min(valid_len);
     if from >= scan_end {
-        return Ok(Value::from_i32(-1));
+        return Ok(missing);
     }
     vm.charge_work(u64::from(scan_end - from))?;
     let mut scan_view = parts.view;
     scan_view.length = scan_end;
     let data = buffer_ref(vm, parts.buf)?;
+    if same_zero {
+        let found = typed_array_ops::includes(data, &scan_view, target, from)?;
+        return Ok(b(found.is_some()));
+    }
     let found = typed_array_ops::index_of(data, &scan_view, target, from)?;
     Ok(found.map_or(Value::from_i32(-1), |index| {
         Value::from_number(f64::from(index))
     }))
+}
+
+pub(super) fn ta_index_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    search_forward(vm, host, this, args, false)
 }
 
 pub(super) fn ta_rindex(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -735,29 +780,55 @@ pub(super) fn ta_rindex(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
 }
 
 pub(super) fn ta_includes(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let len = ta_checked(vm, this)?.view.length;
-    if len == 0 {
-        return Ok(b(false));
-    }
-    let from = norm_rel(vm, host, arg(args, 1), len, 0)?;
-    let search = arg(args, 0);
-    let (parts, valid_len) = refresh_view(vm, host, this)?;
-    if search.is_undefined() {
-        return Ok(b(from < len && valid_len < len));
-    }
-    let Some(target) = search_element(vm, parts.kind, search, true) else {
-        return Ok(b(false));
-    };
-    let scan_end = len.min(valid_len);
-    if from >= scan_end {
-        return Ok(b(false));
-    }
-    vm.charge_work(u64::from(scan_end - from))?;
-    let mut scan_view = parts.view;
-    scan_view.length = scan_end;
-    let data = buffer_ref(vm, parts.buf)?;
-    let found = typed_array_ops::includes(data, &scan_view, target, from)?;
-    Ok(b(found.is_some()))
+    search_forward(vm, host, this, args, true)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum JoinMode {
+    Text,
+    Locale,
+}
+
+/// Joins the live elements of a view with `separator`, rendering each as text.
+#[optimize(size)]
+pub(super) fn join_typed(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    len: u32,
+    separator: &str,
+    args: &[Value],
+    mode: JoinMode,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let mut out = String::new();
+        for index in 0..len {
+            if index > 0 {
+                out.push_str(separator);
+            }
+            let Some(value) = get_iter_element(vm, host, this, index)? else {
+                continue;
+            };
+            vm.root_temp(value);
+            let text = match mode {
+                JoinMode::Text => to_text(vm, host, value)?,
+                JoinMode::Locale => {
+                    if value.is_undefined() {
+                        continue;
+                    }
+                    let atom = vm.atoms.intern("toLocaleString");
+                    let func = get_property(vm, host, value, atom)?;
+                    let locale_args = [arg(args, 0), arg(args, 1)];
+                    let called = vm.call_value(func, value, &locale_args, host)?;
+                    vm.root_temp(called);
+                    to_text(vm, host, called)?
+                }
+            };
+            out.push_str(&text);
+        }
+        Ok(sval(vm, &out))
+    })
 }
 
 pub(super) fn ta_join(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -768,20 +839,5 @@ pub(super) fn ta_join(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         to_text(vm, host, arg(args, 0))?
     };
     vm.charge_work(u64::from(len))?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let mut out = String::new();
-        for index in 0..len {
-            if index > 0 {
-                out.push_str(&separator);
-            }
-            if !has_iter_index(vm, this, index)? {
-                continue;
-            }
-            let value = get_iter_value(vm, host, this, index)?;
-            vm.root_temp(value);
-            out.push_str(&to_text(vm, host, value)?);
-        }
-        Ok(sval(vm, &out))
-    })
+    join_typed(vm, host, this, len, &separator, args, JoinMode::Text)
 }

@@ -235,7 +235,8 @@ impl<'a> Compiler<'a> {
                 self.emit_undefined(dst, span);
             }
             Resolved::Global => {
-                let idx = self.chunk_atom_idx(atom)?;
+                let target = self.global_atom(atom);
+                let idx = self.chunk_atom_idx(target)?;
                 self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
             }
             Resolved::Dynamic { .. } => return Err(dynamic_error()),
@@ -247,6 +248,17 @@ impl<'a> Compiler<'a> {
     pub(super) fn is_global_undefined(&mut self, atom: Atom) -> Result<bool, JsError> {
         Ok(self.atoms.resolve(atom) == Some("undefined")
             && matches!(self.resolve_name(atom)?, Resolved::Global))
+    }
+
+    /// Emits a folded constant out of line so `Option<Folded>` stays off
+    /// `compile_expr_to`'s recursive stack frame in both native and Wasm builds.
+    #[inline(never)]
+    fn try_emit_folded(&mut self, dst: u8, expr: ExprId, span: Span) -> Result<bool, JsError> {
+        if let Some(folded) = self.fold_expr(expr) {
+            self.emit_folded(dst, &folded, span)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Compiles `expr` directly into register `dst`.
@@ -283,8 +295,8 @@ impl<'a> Compiler<'a> {
         match &node.kind {
             ExprKind::Paren { inner } => {
                 let inner = *inner;
-                if let Some(folded) = self.fold_expr(expr) {
-                    return self.emit_folded(dst, &folded, span);
+                if self.try_emit_folded(dst, expr, span)? {
+                    return Ok(());
                 }
                 self.compile_expr_to(inner, dst)
             }
@@ -309,8 +321,8 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Unary { op, arg } => {
                 let (op, arg) = (*op, *arg);
-                if let Some(folded) = self.fold_expr(expr) {
-                    return self.emit_folded(dst, &folded, span);
+                if self.try_emit_folded(dst, expr, span)? {
+                    return Ok(());
                 }
                 self.emit_unary(dst, op, arg, span)
             }
@@ -319,8 +331,8 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Binary { op, left, right } => {
                 let (op, left, right) = (*op, *left, *right);
-                if let Some(folded) = self.fold_expr(expr) {
-                    return self.emit_folded(dst, &folded, span);
+                if self.try_emit_folded(dst, expr, span)? {
+                    return Ok(());
                 }
                 if op == BinaryOp::Add && self.try_emit_add_chain(dst, expr, span)? {
                     return Ok(());
@@ -628,7 +640,8 @@ impl<'a> Compiler<'a> {
                     return self.emit_dynamic_typeof(atom, depth, dst, span, arg_span);
                 }
                 Resolved::Global => {
-                    let atom_idx = self.chunk_atom_idx(atom)?;
+                    let target = self.global_atom(atom);
+                    let atom_idx = self.chunk_atom_idx(target)?;
                     self.emit_ext(ExtOp::TypeOfGlobal, dst as u16, atom_idx as u32, span);
                     return Ok(());
                 }
@@ -980,6 +993,11 @@ impl<'a> Compiler<'a> {
     }
     fn emit_meta(&mut self, dst: u8, property: Atom, span: Span) -> Result<(), JsError> {
         if self.atoms.resolve(property) == Some("meta") {
+            if let Some(module) = self.module {
+                let idx = self.chunk_atom_idx(module.meta)?;
+                self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
+                return Ok(());
+            }
             self.emit_ext(ExtOp::GetImportMeta, dst as u16, 0, span);
             return Ok(());
         }

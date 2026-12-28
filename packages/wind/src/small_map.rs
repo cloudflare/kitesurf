@@ -14,43 +14,239 @@ use rustc_hash::FxHasher;
 
 /// Entries up to this many are found by scanning the vector.
 const SMALL_LIMIT: usize = 16;
-const EMPTY_SLOT: u32 = u32::MAX;
+const DICT_HASH_MUL: u32 = 0x9E37_79B1;
+pub(crate) const TOMB_U32: u32 = 0x0000_FFFF;
+pub(crate) const TOMBSTONE_SLOT: u64 = 1u64 << 32;
+/// Largest entry position a compact slot can hold.
+pub(crate) const COMPACT_POS_MAX: usize = 0xFFFE;
 
-#[derive(Clone, Copy, Debug)]
-struct Bucket {
-    hash: u64,
-    slot: u32,
+#[inline(always)]
+fn hash_slot(hash: u32, len: usize) -> usize {
+    (hash.wrapping_mul(DICT_HASH_MUL) >> (32 - len.trailing_zeros())) as usize
 }
 
-/// Open-addressed index of hashes and entry slots, with no generic parameters.
-#[derive(Clone, Debug)]
-struct Index {
-    buckets: Vec<Bucket>,
+fn target_cap(needed: usize) -> usize {
+    ((needed.saturating_mul(4).saturating_add(2)) / 3)
+        .next_power_of_two()
+        .max(16)
 }
 
-impl Index {
-    fn find(&self, hash: u64, eq: &mut dyn FnMut(u32) -> bool) -> Option<u32> {
-        let mask = self.buckets.len() - 1;
-        let mut pos = hash as usize & mask;
-        loop {
-            let bucket = self.buckets[pos];
-            if bucket.slot == EMPTY_SLOT {
-                return None;
-            }
-            if bucket.hash == hash && eq(bucket.slot) {
-                return Some(bucket.slot);
-            }
-            pos = (pos + 1) & mask;
+/// Open-addressed index of entry positions, with no generic parameters.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum CompactIndex {
+    #[default]
+    Empty,
+    Compact(Box<[u32]>),
+    Wide(Box<[u64]>),
+}
+
+trait Slot: Copy + PartialEq {
+    const EMPTY: Self;
+    const TOMB: Self;
+    fn tag(hash: u32) -> u32;
+    fn encode(tag: u32, pos: usize) -> Self;
+    fn decode(slot: Self, tag: u32) -> Option<usize>;
+}
+
+impl Slot for u32 {
+    const EMPTY: Self = 0;
+    const TOMB: Self = TOMB_U32;
+
+    #[inline(always)]
+    fn tag(hash: u32) -> u32 {
+        hash << 16
+    }
+
+    #[inline(always)]
+    fn encode(tag: u32, pos: usize) -> Self {
+        tag | (pos as u32 + 1)
+    }
+
+    #[inline(always)]
+    fn decode(slot: Self, tag: u32) -> Option<usize> {
+        let diff = slot ^ tag;
+        let pos = diff.wrapping_sub(1);
+        (pos < 0xFFFE).then_some(pos as usize)
+    }
+}
+
+impl Slot for u64 {
+    const EMPTY: Self = 0;
+    const TOMB: Self = TOMBSTONE_SLOT;
+
+    #[inline(always)]
+    fn tag(hash: u32) -> u32 {
+        hash.wrapping_add(1).max(1)
+    }
+
+    #[inline(always)]
+    fn encode(tag: u32, pos: usize) -> Self {
+        u64::from(tag) | (u64::from(pos as u32) << 32)
+    }
+
+    #[inline(always)]
+    fn decode(slot: Self, tag: u32) -> Option<usize> {
+        (slot as u32 == tag).then_some((slot >> 32) as usize)
+    }
+}
+
+impl CompactIndex {
+    pub(crate) fn with_capacity(needed: usize, entries_len: usize) -> Self {
+        let cap = target_cap(needed);
+        if entries_len >= COMPACT_POS_MAX || needed >= COMPACT_POS_MAX {
+            Self::Wide(vec![u64::EMPTY; cap].into_boxed_slice())
+        } else {
+            Self::Compact(vec![u32::EMPTY; cap].into_boxed_slice())
         }
     }
 
-    fn place(&mut self, hash: u64, slot: u32) {
-        let mask = self.buckets.len() - 1;
-        let mut pos = hash as usize & mask;
-        while self.buckets[pos].slot != EMPTY_SLOT {
-            pos = (pos + 1) & mask;
+    pub(crate) fn bytes_for_capacity(needed: usize) -> usize {
+        let width = if needed >= COMPACT_POS_MAX { 8 } else { 4 };
+        target_cap(needed).saturating_mul(width)
+    }
+
+    #[inline(always)]
+    pub(crate) fn needs_grow(&self, used: u32, end: usize) -> bool {
+        let full = |cap: usize| (used as usize + 1) * 4 > cap * 3;
+        match self {
+            Self::Empty => false,
+            Self::Compact(slots) => full(slots.len()) || end >= COMPACT_POS_MAX,
+            Self::Wide(slots) => full(slots.len()),
         }
-        self.buckets[pos] = Bucket { hash, slot };
+    }
+
+    #[inline(always)]
+    pub(crate) fn find(
+        &self,
+        hash: u32,
+        mut eq: impl FnMut(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        match self {
+            Self::Empty => None,
+            Self::Compact(slots) => find_slots_compact(slots, hash, &mut eq),
+            Self::Wide(slots) => find_slots_wide(slots, hash, &mut eq),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn claim(
+        &mut self,
+        hash: u32,
+        pos: usize,
+        mut eq: impl FnMut(usize) -> bool,
+    ) -> (usize, bool) {
+        match self {
+            Self::Empty => (pos, false),
+            Self::Compact(slots) => claim_slots_compact(slots, hash, pos, &mut eq),
+            Self::Wide(slots) => claim_slots_wide(slots, hash, pos, &mut eq),
+        }
+    }
+
+    pub(crate) fn rebuild(
+        &mut self,
+        needed: usize,
+        entries_len: usize,
+        items: impl Iterator<Item = (u32, usize)>,
+    ) -> u32 {
+        let mut index = Self::with_capacity(needed, entries_len);
+        let mut used = 0u32;
+        for (hash, pos) in items {
+            used += u32::from(index.claim(hash, pos, |_| false).1);
+        }
+        *self = index;
+        used
+    }
+}
+
+#[inline(always)]
+fn find_slots_compact(
+    slots: &[u32],
+    hash: u32,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    find_slots(slots, hash, eq)
+}
+
+#[cold]
+#[inline(never)]
+fn find_slots_wide(
+    slots: &[u64],
+    hash: u32,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    find_slots(slots, hash, eq)
+}
+
+#[inline(always)]
+fn claim_slots_compact(
+    slots: &mut [u32],
+    hash: u32,
+    pos: usize,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> (usize, bool) {
+    claim_slots(slots, hash, pos, eq)
+}
+
+#[cold]
+#[inline(never)]
+fn claim_slots_wide(
+    slots: &mut [u64],
+    hash: u32,
+    pos: usize,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> (usize, bool) {
+    claim_slots(slots, hash, pos, eq)
+}
+
+#[inline(always)]
+fn find_slots<S: Slot>(
+    slots: &[S],
+    hash: u32,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    let tag = S::tag(hash);
+    let mask = slots.len() - 1;
+    let mut i = hash_slot(hash, slots.len());
+    loop {
+        let slot = *slots.get(i)?;
+        if slot == S::EMPTY {
+            return None;
+        }
+        if let Some(pos) = S::decode(slot, tag)
+            && eq(pos)
+        {
+            return Some((i, pos));
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+#[inline(always)]
+fn claim_slots<S: Slot>(
+    slots: &mut [S],
+    hash: u32,
+    pos: usize,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> (usize, bool) {
+    let tag = S::tag(hash);
+    let mask = slots.len() - 1;
+    let mut i = hash_slot(hash, slots.len());
+    let mut first_tomb = None;
+    loop {
+        let slot = slots[i];
+        if slot == S::EMPTY {
+            let target = first_tomb.unwrap_or(i);
+            slots[target] = S::encode(tag, pos);
+            return (pos, first_tomb.is_none());
+        }
+        if slot == S::TOMB {
+            first_tomb.get_or_insert(i);
+        } else if let Some(found) = S::decode(slot, tag)
+            && eq(found)
+        {
+            return (found, false);
+        }
+        i = (i + 1) & mask;
     }
 }
 
@@ -58,14 +254,14 @@ impl Index {
 #[derive(Clone)]
 pub(crate) struct SmallMap<K, V> {
     entries: Vec<(K, V)>,
-    index: Option<Box<Index>>,
+    index: CompactIndex,
 }
 
 impl<K, V> Default for SmallMap<K, V> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            index: None,
+            index: CompactIndex::Empty,
         }
     }
 }
@@ -83,7 +279,6 @@ impl<K, V> SmallMap<K, V> {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.entries.capacity()
     }
@@ -92,17 +287,15 @@ impl<K, V> SmallMap<K, V> {
         self.entries.reserve(additional);
     }
 
-    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.index = None;
+        self.index = CompactIndex::Empty;
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.entries.iter().map(|(key, value)| (key, value))
     }
 
-    #[cfg(test)]
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.iter().map(|(key, _)| key)
     }
@@ -121,6 +314,15 @@ impl<'a, K, V> IntoIterator for &'a SmallMap<K, V> {
     }
 }
 
+impl<K, V> IntoIterator for SmallMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
 impl<K: Eq + Hash, V> SmallMap<K, V> {
     fn hash<Q: Hash + ?Sized>(key: &Q) -> u64 {
         let mut hasher = FxHasher::default();
@@ -130,23 +332,15 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
 
     fn rebuild_index(&mut self) {
         if self.entries.len() <= SMALL_LIMIT {
-            self.index = None;
+            self.index = CompactIndex::Empty;
             return;
         }
-        let cap = (self.entries.len() * 2).next_power_of_two().max(4);
-        let mut index = Index {
-            buckets: vec![
-                Bucket {
-                    hash: 0,
-                    slot: EMPTY_SLOT
-                };
-                cap
-            ],
-        };
-        for (slot, (key, _)) in self.entries.iter().enumerate() {
-            index.place(Self::hash(key), slot as u32);
-        }
-        self.index = Some(Box::new(index));
+        let Self { entries, index, .. } = self;
+        let items = entries
+            .iter()
+            .enumerate()
+            .map(|(pos, (key, _))| (Self::hash(key) as u32, pos));
+        index.rebuild(entries.len(), entries.len(), items);
     }
 
     fn find_slot<Q: Hash + Eq + ?Sized>(&self, k: &Q, h: u64) -> Option<u32>
@@ -154,9 +348,12 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         K: Borrow<Q>,
     {
         let borrow = |entry: &K| <K as Borrow<Q>>::borrow(entry) == k;
-        if let Some(index) = &self.index {
+        if !matches!(self.index, CompactIndex::Empty) {
             let entries = &self.entries;
-            return index.find(h, &mut |slot| borrow(&entries[slot as usize].0));
+            let found = self.index.find(h as u32, |pos| {
+                entries.get(pos).is_some_and(|(entry, _)| borrow(entry))
+            })?;
+            return Some(found.1 as u32);
         }
         let slot = self.entries.iter().position(|(entry, _)| borrow(entry))?;
         Some(slot as u32)
@@ -178,7 +375,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         Some(&mut self.entries[slot as usize].1)
     }
 
-    #[cfg(test)]
     pub(crate) fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -201,10 +397,8 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         if self.entries.len() <= SMALL_LIMIT {
             return slot;
         }
-        if let Some(index) = &mut self.index
-            && index.buckets.len() >= self.entries.len() * 2
-        {
-            index.place(hash, slot as u32);
+        if !matches!(self.index, CompactIndex::Empty) && !self.index.needs_grow(slot as u32, slot) {
+            let _ = self.index.claim(hash as u32, slot, |_| false);
             return slot;
         }
         self.rebuild_index();
@@ -278,12 +472,52 @@ impl<'a, K: Eq + Hash, V> Entry<'a, K, V> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn or_default(self) -> &'a mut V
     where
         V: Default,
     {
         self.or_insert(V::default())
+    }
+}
+
+/// A set that scans a short vector and switches to a shared index once it grows.
+#[derive(Clone, Debug)]
+pub(crate) struct SmallSet<T> {
+    map: SmallMap<T, ()>,
+}
+
+impl<T> Default for SmallSet<T> {
+    fn default() -> Self {
+        Self {
+            map: SmallMap::default(),
+        }
+    }
+}
+
+impl<T: Eq + Hash> SmallSet<T> {
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        self.map.insert(value, ()).is_none()
+    }
+
+    pub(crate) fn contains<Q: Hash + Eq + ?Sized>(&self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.map.contains_key(value)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+impl<T: Eq + Hash> FromIterator<T> for SmallSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut set = Self::default();
+        for value in iter {
+            set.insert(value);
+        }
+        set
     }
 }
 
@@ -294,13 +528,13 @@ mod tests {
     #[test]
     fn promotes_and_looks_up() {
         let mut map: SmallMap<u32, u32> = (0..=SMALL_LIMIT as u32).map(|k| (k, k * 2)).collect();
-        assert!(map.index.is_some());
+        assert!(!matches!(map.index, CompactIndex::Empty));
         assert_eq!(map.len(), SMALL_LIMIT + 1);
         assert_eq!(map.get(&3), Some(&6));
         assert_eq!(map.insert(3, 9), Some(6));
         assert_eq!(map.get_mut(&3).copied(), Some(9));
         let small: SmallMap<u32, u32> = (0..SMALL_LIMIT as u32).map(|k| (k, k)).collect();
-        assert!(small.index.is_none());
+        assert!(matches!(small.index, CompactIndex::Empty));
     }
 
     #[test]
@@ -328,10 +562,10 @@ mod tests {
             *v += 1;
             k % 2 == 0
         });
-        assert!(map.index.is_some());
+        assert!(!matches!(map.index, CompactIndex::Empty));
         assert_eq!(map.get(&2), Some(&5));
         map.retain(|&k, _| k < 4);
-        assert!(map.index.is_none());
+        assert!(matches!(map.index, CompactIndex::Empty));
         assert_eq!(map.remove(&2), Some(5));
         assert_eq!(map.remove(&2), None);
         assert_eq!(map.values().sum::<u32>(), 1);

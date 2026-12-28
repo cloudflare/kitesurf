@@ -4,10 +4,9 @@
 
 //! Declaration-scope early errors, checked as each construct closes.
 
-use std::collections::hash_map::Entry;
-
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+
+use crate::small_map::SmallMap;
 
 use super::ast::{
     AstArena, ExportDecl, ImportSpecifier, ModuleItem, ModuleItemId, PatId, PatKind, PatProp,
@@ -52,8 +51,8 @@ const FEW_NAMES: usize = 16;
 /// Vars declared in one open scope. Small scopes avoid a hash table and an empty one is free.
 pub(crate) enum VarBucket {
     Empty,
-    Small(SmallVec<[(Atom, Span); 4]>),
-    Map(FxHashMap<Atom, Span>),
+    Small(SmallVec<[(Atom, Span); 8]>),
+    Map(SmallMap<Atom, Span>),
 }
 
 const SMALL_MAX: usize = 8;
@@ -64,16 +63,13 @@ fn keep_earliest(entry: &mut (Atom, Span), span: Span) {
     }
 }
 
-fn insert_var(map: &mut FxHashMap<Atom, Span>, atom: Atom, span: Span) {
-    match map.entry(atom) {
-        Entry::Occupied(mut entry) => {
-            if span.start < entry.get().start {
-                entry.insert(span);
-            }
+fn insert_var(map: &mut SmallMap<Atom, Span>, atom: Atom, span: Span) {
+    if let Some(existing) = map.get_mut(&atom) {
+        if span.start < existing.start {
+            *existing = span;
         }
-        Entry::Vacant(entry) => {
-            entry.insert(span);
-        }
+    } else {
+        map.insert(atom, span);
     }
 }
 
@@ -91,7 +87,7 @@ impl VarBucket {
                     return;
                 }
                 if small.len() >= SMALL_MAX {
-                    let mut map: FxHashMap<Atom, Span> = small.drain(..).collect();
+                    let mut map: SmallMap<Atom, Span> = small.drain(..).collect();
                     insert_var(&mut map, atom, span);
                     *self = Self::Map(map);
                 } else {
@@ -120,7 +116,7 @@ impl VarBucket {
         match (self, other) {
             (Self::Small(mut small), Self::Small(other_small)) => {
                 if small.len() + other_small.len() > SMALL_MAX {
-                    let mut map: FxHashMap<Atom, Span> = small.drain(..).collect();
+                    let mut map: SmallMap<Atom, Span> = small.drain(..).collect();
                     for (atom, span) in other_small {
                         insert_var(&mut map, atom, span);
                     }
@@ -165,13 +161,12 @@ impl VarBucket {
 
 /// Stack of open var scopes. Inner scopes merge into their parent as they close.
 pub(crate) struct VarScopeTracker {
-    frames: SmallVec<[VarBucket; 4]>,
+    frames: Vec<VarBucket>,
 }
 
 impl Default for VarScopeTracker {
     fn default() -> Self {
-        let mut frames = SmallVec::new();
-        frames.push(VarBucket::Empty);
+        let frames = vec![VarBucket::Empty];
         Self { frames }
     }
 }
@@ -283,7 +278,7 @@ fn collect_declarator_names(arena: &AstArena, decls: Range, out: &mut SmallVec<[
 }
 
 #[optimize(size)]
-fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec<[LexName; 8]>) {
+fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut Vec<LexName>) {
     let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     for &stmt in stmts {
         let node = arena.stmt(stmt);
@@ -342,7 +337,7 @@ pub(crate) fn check_scope_list(
     if extra_lexical.is_empty() && !has_direct_lexical(arena, stmts, kind != ScopeKind::TopLevel) {
         return Ok(());
     }
-    let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
+    let mut lexical: Vec<LexName> = Vec::new();
     collect_direct_lexical(arena, stmts, &mut lexical);
     if kind == ScopeKind::TopLevel {
         lexical.retain(|entry| !entry.is_function);
@@ -358,7 +353,7 @@ pub(crate) fn check_scope_list(
         collect_pat_names(arena, param, None, &mut param_names);
     }
     let many = lexical.len() > FEW_NAMES;
-    let mut table: FxHashMap<Atom, bool> = FxHashMap::default();
+    let mut table: SmallMap<Atom, bool> = SmallMap::default();
     for (index, entry) in lexical.iter().enumerate() {
         let previous = if many {
             table.insert(entry.atom, entry.duplicate_ok)
@@ -450,7 +445,7 @@ pub(crate) fn check_catch_body(
         ));
     }
     if let StmtKind::Block { body: stmts } = &arena.stmt(body).kind {
-        let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
+        let mut lexical: Vec<LexName> = Vec::new();
         collect_direct_lexical(arena, arena.stmt_items(*stmts), &mut lexical);
         for entry in &lexical {
             if names.iter().any(|&(name, _)| name == entry.atom) {
@@ -566,7 +561,7 @@ impl Parser<'_> {
         expr_error: Option<PError>,
     ) -> Result<(), PError> {
         let mut import_names: SmallVec<[(Atom, Span); 8]> = SmallVec::new();
-        let mut stmts: SmallVec<[StmtId; 16]> = SmallVec::new();
+        let mut stmts: SmallVec<[StmtId; 8]> = SmallVec::new();
         for &item_id in items {
             match &self.arena.module_items[item_id.0 as usize] {
                 ModuleItem::Import(import) => {

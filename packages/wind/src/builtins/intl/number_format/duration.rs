@@ -4,20 +4,17 @@
 
 //! `Intl.DurationFormat` constructor, formatting, and resolved options.
 
-use super::super::formatter::{fields, word};
+use super::super::formatter::{self, fields, word};
 use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
 use super::super::parts::{Parts, TaggedParts};
 use super::super::{
-    BRAND_DURATION_FORMAT, DEFAULT_LOCALE, Host, add_method, canonicalize_locale_list,
-    canonicalize_tag, define_proto_constructor, define_to_string_tag, finish_instance,
-    get_option_enum, get_option_number, get_option_string, install_constructor, join_fields,
-    new_object, object_proto, options_object_strict, receiver_for_call, resolved_locale_id,
-    set_data_prop,
+    BRAND_DURATION_FORMAT, Host, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, get_option_enum, get_option_number, install_intl_class, join_fields,
+    numbering_system_name, options_object_strict, receiver_for_call, requested_parts,
+    resolved_numbering_locale, type_value_option,
 };
 use super::format::{ParsedValue, UnitFormatSpec, format_parts_for};
-use super::supported_locales_of;
-use super::{is_supported_numbering_system, valid_type_value};
-use crate::builtins::{R, arg, err, sval, with_roots};
+use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -41,28 +38,10 @@ fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     )?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let numbering_option = get_option_string(vm, host, options, "numberingSystem")?;
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let mut numbering_system = "latn".to_owned();
-    if let Some(nu) = parsed.keyword("nu")
-        && is_supported_numbering_system(&nu)
-    {
-        numbering_system = nu;
-    }
-    if let Some(nu) = numbering_option {
-        let lower = nu.to_ascii_lowercase();
-        if !valid_type_value(&lower) {
-            return Err(err(ErrorKind::RangeError, "invalid numberingSystem"));
-        }
-        if is_supported_numbering_system(&lower) {
-            numbering_system = lower;
-        }
-    }
+    formatter::locale_matcher(vm, host, options)?;
+    let numbering_option = type_value_option(vm, host, options, "numberingSystem")?;
+    let parsed = requested_parts(&locales);
+    let (numbering_system, _) = numbering_system_name(parsed.keyword("nu"), numbering_option);
     let style = get_option_enum(
         vm,
         host,
@@ -145,16 +124,9 @@ fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     }
     let fractional = get_option_number(vm, host, options, "fractionalDigits", 0.0, 9.0)?
         .map(|value| value as u32);
-    let mut resolved = resolved_locale_id(&parsed);
-    resolved.keywords.retain(|(key, _)| key == "nu");
-    if resolved
-        .keyword("nu")
-        .is_some_and(|nu| !is_supported_numbering_system(&nu) || nu != numbering_system)
-    {
-        resolved.remove_keyword("nu");
-    }
+    let locale = resolved_numbering_locale(&parsed, &numbering_system);
     let mut fields = vec![
-        resolved.to_string(),
+        locale,
         numbering_system,
         style,
         fractional.map(|v| v.to_string()).unwrap_or_default(),
@@ -298,70 +270,45 @@ fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
 fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "numberingSystem",
-            fields.get(1).map(String::as_str).unwrap_or("latn"),
-        )?;
-        put(
-            vm,
-            "style",
-            fields.get(2).map(String::as_str).unwrap_or("short"),
-        )?;
+        let out = ResolvedOptions::new(vm);
+        out.text_or(vm, "locale", &fields, 0, "en")?;
+        out.text_or(vm, "numberingSystem", &fields, 1, "latn")?;
+        out.text_or(vm, "style", &fields, 2, "short")?;
         for (index, unit) in DURATION_UNITS.iter().enumerate() {
-            put(
-                vm,
-                unit,
-                fields
-                    .get(4 + index * 2)
-                    .map(String::as_str)
-                    .unwrap_or("short"),
-            )?;
-            put(
+            out.text_or(vm, unit, &fields, 4 + index * 2, "short")?;
+            out.text_or(
                 vm,
                 &format!("{unit}Display"),
-                fields
-                    .get(5 + index * 2)
-                    .map(String::as_str)
-                    .unwrap_or("auto"),
+                &fields,
+                5 + index * 2,
+                "auto",
             )?;
         }
         if let Some(fractional) = fields.get(3)
             && !fractional.is_empty()
         {
-            set_data_prop(
+            out.value(
                 vm,
-                object,
                 "fractionalDigits",
                 Value::from_i32(fractional.parse().unwrap_or(0)),
             )?;
         }
-        Ok(object)
+        Ok(out.finish())
     })
 }
 
+#[inline(never)]
 pub(in crate::builtins::intl) fn install_duration_format(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "DurationFormat", duration_format_ctor, proto, 0);
-    define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "format", format_duration, 1);
-    add_method(vm, pv, "formatToParts", format_duration_to_parts, 1);
-    add_method(vm, pv, "resolvedOptions", duration_resolved, 0);
-    add_method(vm, ctor, "supportedLocalesOf", supported_locales_of, 1);
-    define_to_string_tag(vm, proto, "Intl.DurationFormat");
+    install_intl_class(
+        vm,
+        intl,
+        "DurationFormat",
+        duration_format_ctor,
+        0,
+        |vm, pv| {
+            add_method(vm, pv, "format", format_duration, 1);
+            add_method(vm, pv, "formatToParts", format_duration_to_parts, 1);
+            add_method(vm, pv, "resolvedOptions", duration_resolved, 0);
+        },
+    );
 }

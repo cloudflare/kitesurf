@@ -32,8 +32,9 @@ pub(crate) use lazy_state::{
     LazyRefs, parse_dynamic_function_with_scratch, parse_script_rules_with_scratch,
 };
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+
+use crate::small_map::SmallSet;
 use stmt::FunctionSpec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
@@ -192,10 +193,12 @@ impl ScopeEnter {
 pub(crate) struct SavedContext {
     strict: bool,
     ctx: FuncContext,
-    labels: SmallVec<[(Atom, bool); 4]>,
-    label_names: FxHashSet<Atom>,
+    labels: Vec<(Atom, bool)>,
+    label_names: SmallVec<[Atom; 4]>,
     allow_in: bool,
     module_top_level: bool,
+    top_level_code: bool,
+    has_top_level_await: bool,
     mentions_arguments: bool,
     mentions_new_target: bool,
     has_direct_eval: bool,
@@ -239,21 +242,23 @@ pub(crate) struct Parser<'a> {
     pub(crate) strict: bool,
     pub(crate) is_module: bool,
     pub(crate) module_top_level: bool,
+    pub(crate) top_level_code: bool,
+    pub(crate) has_top_level_await: bool,
     pub(crate) ctx: FuncContext,
     pub(crate) allow_in: bool,
     pub(crate) depth: u32,
     pub(crate) safe_depth: u32,
     pub(crate) floor: u32,
     pub(crate) initial_safe: u32,
-    pub(crate) labels: SmallVec<[(Atom, bool); 4]>,
-    pub(crate) label_names: FxHashSet<Atom>,
+    pub(crate) labels: Vec<(Atom, bool)>,
+    pub(crate) label_names: SmallVec<[Atom; 4]>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
     pub(crate) mentions_super: bool,
     pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
-    pub(crate) failed_arrows: FxHashSet<u64>,
+    pub(crate) failed_arrows: SmallSet<u64>,
     /// Opens in this byte range were scanned and cannot start an arrow.
     pub(crate) no_arrow_range: (u32, u32),
     pub(crate) decode_surrogates: bool,
@@ -355,8 +360,19 @@ pub(super) fn parse_script_inner(
     rules: EvalRules,
     nested: bool,
 ) -> PResult<Program> {
+    parse_script_inner_with_scratch(source, atoms, strict, rules, nested, None)
+}
+
+pub(super) fn parse_script_inner_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
+    rules: EvalRules,
+    nested: bool,
+    arena: Option<AstArena>,
+) -> PResult<Program> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, strict, rules.is_module)?;
+    let mut parser = Parser::new_with_scratch(source, atoms, strict, rules.is_module, arena, None)?;
     parser.ctx.allow_super = rules.allow_super;
     parser.ctx.allow_super_call = rules.allow_super_call;
     parser.ctx.in_function = rules.allow_new_target || rules.class_init;
@@ -477,6 +493,7 @@ impl<'a> Parser<'a> {
             module_body: Range::EMPTY,
             is_module: false,
             strict,
+            has_top_level_await: false,
         };
         (Ok(program), lazy_refs)
     }
@@ -552,6 +569,7 @@ impl<'a> Parser<'a> {
             module_body: Range::EMPTY,
             is_module: false,
             strict: false,
+            has_top_level_await: false,
         };
         (Ok((program, func)), lazy_refs)
     }
@@ -562,6 +580,7 @@ impl<'a> Parser<'a> {
         let module_body = self.arena.append_module_items(&items);
         let expr_error = self.take_pending_expr_error(&[]);
         self.check_module_scope(&items, expr_error)?;
+        let has_top_level_await = self.has_top_level_await;
         let Self { arena, .. } = self;
         Ok(Program {
             arena,
@@ -569,6 +588,7 @@ impl<'a> Parser<'a> {
             module_body,
             is_module: true,
             strict: true,
+            has_top_level_await,
         })
     }
 
@@ -595,6 +615,7 @@ impl<'a> Parser<'a> {
         self.strict = enter.strict;
         self.allow_in = true;
         self.module_top_level = false;
+        self.top_level_code = false;
         self.ctx = FuncContext {
             in_function: !enter.is_arrow || self.ctx.in_function,
             class_init: enter.is_arrow && self.ctx.class_init,
@@ -646,8 +667,8 @@ impl<'a> Parser<'a> {
     }
     fn snapshot(
         &self,
-        labels: SmallVec<[(Atom, bool); 4]>,
-        label_names: FxHashSet<Atom>,
+        labels: Vec<(Atom, bool)>,
+        label_names: SmallVec<[Atom; 4]>,
         inner_is_arrow: bool,
     ) -> SavedContext {
         let (lazy_scopes_len, lazy_refs_len, lazy_declared_len, lazy_vars_len, lazy_top_flags) =
@@ -659,6 +680,8 @@ impl<'a> Parser<'a> {
             label_names,
             allow_in: self.allow_in,
             module_top_level: self.module_top_level,
+            top_level_code: self.top_level_code,
+            has_top_level_await: self.has_top_level_await,
             mentions_arguments: self.mentions_arguments,
             mentions_new_target: self.mentions_new_target,
             has_direct_eval: self.has_direct_eval,
@@ -684,6 +707,8 @@ impl<'a> Parser<'a> {
         self.label_names = saved.label_names;
         self.allow_in = saved.allow_in;
         self.module_top_level = saved.module_top_level;
+        self.top_level_code = saved.top_level_code;
+        self.has_top_level_await = saved.has_top_level_await;
         self.mentions_arguments = saved.mentions_arguments;
         self.mentions_new_target = saved.mentions_new_target;
         self.has_direct_eval = saved.has_direct_eval;

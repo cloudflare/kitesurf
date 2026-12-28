@@ -19,23 +19,28 @@ use crate::vm::Vm;
 
 const COLLATOR_SLOT: &str = "__ks_intl_collator";
 
-fn de_normalize(text: &str) -> String {
+pub(crate) enum TieBreak {
+    Variant,
+    Plain,
+}
+
+pub(crate) fn de_normalize(text: &str) -> String {
     icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
         .normalize(text)
         .into_owned()
 }
-fn is_mark(ch: char) -> bool {
+pub(crate) fn is_mark(ch: char) -> bool {
     matches!(ch as u32, 0x300..=0x36F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
-fn strip_marks(text: &str) -> String {
+pub(crate) fn strip_marks(text: &str) -> String {
     text.chars().filter(|ch| !is_mark(*ch)).collect()
 }
-fn strip_punctuation(text: &str) -> String {
+pub(crate) fn strip_punctuation(text: &str) -> String {
     text.chars()
         .filter(|ch| ch.is_alphanumeric() || is_mark(*ch))
         .collect()
 }
-fn expand_umlauts(text: &str) -> String {
+pub(crate) fn expand_umlauts(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         match ch {
@@ -48,7 +53,7 @@ fn expand_umlauts(text: &str) -> String {
     }
     out
 }
-fn primary_key(text: &str, config: &[String]) -> String {
+pub(crate) fn primary_key(text: &str, config: &[String]) -> String {
     let mut raw = if config.get(2).map(String::as_str) == Some("true") {
         strip_punctuation(text)
     } else {
@@ -62,7 +67,7 @@ fn primary_key(text: &str, config: &[String]) -> String {
     }
     strip_marks(&de_normalize(&raw)).to_lowercase()
 }
-fn compare_primary(a: &str, b: &str, numeric: bool) -> i32 {
+pub(crate) fn compare_primary(a: &str, b: &str, numeric: bool) -> i32 {
     if !numeric {
         return match a.cmp(b) {
             core::cmp::Ordering::Less => -1,
@@ -154,11 +159,19 @@ fn compare_default(vm: &mut Vm, left: StringId, right: StringId) -> Option<i32> 
     let (primary, case) = compare_ascii(&left, vm.heap.strings.as_latin1(right)?)?;
     Some(if primary == 0 { case } else { primary })
 }
-fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
+#[optimize(size)]
+pub(crate) fn compare_strings_shared(
+    a: &str,
+    b: &str,
+    config: &[String],
+    fast_ascii: bool,
+    tie_break: TieBreak,
+) -> i32 {
     let sensitivity = config.get(1).map(String::as_str).unwrap_or("variant");
     let numeric = config.get(5).map(String::as_str) == Some("true");
     let ignores_punctuation = config.get(2).map(String::as_str) == Some("true");
-    if !numeric
+    if fast_ascii
+        && !numeric
         && !ignores_punctuation
         && sensitivity != "case"
         && let Some((primary, case)) = compare_ascii(a.as_bytes(), b.as_bytes())
@@ -222,7 +235,17 @@ fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
             core::cmp::Ordering::Equal => 0,
         };
     }
-    variant_compare(&an, &bn)
+    match tie_break {
+        TieBreak::Variant => variant_compare(&an, &bn),
+        TieBreak::Plain => match an.cmp(&bn) {
+            core::cmp::Ordering::Less => -1,
+            core::cmp::Ordering::Greater => 1,
+            core::cmp::Ordering::Equal => 0,
+        },
+    }
+}
+fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
+    compare_strings_shared(a, b, config, true, TieBreak::Variant)
 }
 fn collator_compare_call(
     vm: &mut Vm,
@@ -537,6 +560,7 @@ fn s_locale_upper(
 ) -> R<Value> {
     locale_case(vm, host, this, args, false)
 }
+#[inline(never)]
 pub(super) fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Value) {
     method(vm, host, proto, "localeCompare", s_locale_compare);
     method(vm, host, proto, "toLocaleLowerCase", s_locale_lower);

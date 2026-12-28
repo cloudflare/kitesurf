@@ -8,6 +8,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::builtins::proxy::{cache_trap, probe_cached_trap};
 use crate::heap::{
     FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData,
 };
@@ -16,9 +17,9 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::ic::{inherited, may_add, place, probe_place};
+use super::ic::{inherited, may_add, place, probe_has_on_proto, probe_place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
-use super::property_cold::{atom_index, convert_to_dict};
+use super::property_cold::convert_to_dict;
 
 /// Whether `proto` and its chain have no `atom` property and no exotic or global object.
 /// Uses the shared prototype cache so callers pay one probe after the first call.
@@ -221,21 +222,36 @@ fn read_trap_slot(
     let handler_id = data.handler.as_object()?;
     let slot = data.trap_slot(idx);
     let g = handler_id.raw() as usize;
-    if slot < TRAP_NO_DEFINE
-        && let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
-        && hg0[0] as u32 == data.handler_shape.0
+    if let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
         && (((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
             || ((hg1[1] >> 16) & 0xFF) == ObjectKind::DomNode as u64)
     {
-        let slot = usize::from(slot);
-        let trap = vm
-            .heap
-            .cells
-            .get(g + 2 + (slot >> 1))
-            .map(|cell| Value::from_bits(cell[slot & 1]))?;
-        return Some((!trap.is_nullish()).then_some(trap));
+        let shape = ShapeId(hg0[0] as u32);
+        if slot < TRAP_NO_DEFINE && shape.0 == data.handler_shape.0 {
+            let slot = usize::from(slot);
+            let trap = vm
+                .heap
+                .cells
+                .get(g + 2 + (slot >> 1))
+                .map(|cell| Value::from_bits(cell[slot & 1]))?;
+            return Some((!trap.is_nullish()).then_some(trap));
+        }
+        if let Some(trap) = probe_cached_trap(vm, handler_id.raw(), idx, hg0[0]) {
+            return Some(trap);
+        }
     }
     read_trap_slow(vm, payload, handler_id, idx, atom)
+}
+
+fn record_handler_trap_slot(vm: &mut Vm, payload: u32, shape: ShapeId, idx: usize, offset: u8) {
+    let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) else {
+        return;
+    };
+    if entry.handler_shape != shape {
+        entry.trap_slots = [0xFF; 3];
+        entry.handler_shape = shape;
+    }
+    entry.set_trap_slot(idx, offset);
 }
 
 #[cold]
@@ -248,23 +264,25 @@ fn read_trap_slow(
     atom: Atom,
 ) -> Option<Option<Value>> {
     let hh = vm.heap.header(handler_id);
-    if hh.kind.is_ordinary_like()
-        && hh.shape.is_dynamic()
-        && hh.elements.is_none()
-        && let Some(slot) = vm.heap.shapes.lookup(hh.shape, atom)
-        && !slot.flags.is_accessor()
-        && slot.offset < u16::from(hh.inline_cap)
-        && slot.offset < u16::from(TRAP_NO_DEFINE)
-    {
-        if let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) {
-            if entry.handler_shape != hh.shape {
-                entry.trap_slots = [0xFF; 3];
-                entry.handler_shape = hh.shape;
+    let plain_handler = hh.kind.is_ordinary_like()
+        && (hh.shape == ShapeId::EMPTY || hh.shape.is_dynamic())
+        && hh.elements.is_none();
+    if plain_handler {
+        if let Some(slot) = vm.heap.shapes.lookup(hh.shape, atom) {
+            let inline_ok = !slot.flags.is_accessor()
+                && slot.offset < u16::from(hh.inline_cap)
+                && slot.offset < u16::from(TRAP_NO_DEFINE);
+            if inline_ok {
+                record_handler_trap_slot(vm, payload, hh.shape, idx, slot.offset as u8);
+                let trap = vm.heap.inline_value(handler_id, slot.offset as u8);
+                return Some((!trap.is_nullish()).then_some(trap));
             }
-            entry.set_trap_slot(idx, slot.offset as u8);
+        } else if let Some(trap) = read_cached(vm, handler_id, atom) {
+            let shape_proto =
+                u64::from(hh.shape.0) | (u64::from(hh.proto.map_or(0, ObjectId::raw)) << 32);
+            cache_trap(vm, handler_id.raw(), idx, shape_proto, trap);
+            return Some((!trap.is_nullish()).then_some(trap));
         }
-        let trap = vm.heap.inline_value(handler_id, slot.offset as u8);
-        return Some((!trap.is_nullish()).then_some(trap));
     }
     let trap = read_cached(vm, handler_id, atom)?;
     Some((!trap.is_nullish()).then_some(trap))
@@ -368,29 +386,27 @@ fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
 
 /// Reports whether `id` or its prototypes own `atom` without calling traps, distinguishing
 /// an existing `undefined` property from a missing one. `None` leaves it to the slow path.
-pub(crate) fn has_cached(vm: &Vm, id: ObjectId, atom: Atom) -> Option<bool> {
+pub(crate) fn has_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
     if is_private_atom(atom) {
         return None;
     }
-    let mut current = Some(id);
-    while let Some(id) = current {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-            if has_dense_array(vm, header, atom) {
-                return Some(true);
-            }
-            current = header.proto;
-            continue;
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        if has_dense_array(vm, header, atom) {
+            return Some(true);
         }
+    } else {
         if !holds_by_name(vm, header, atom) {
             return None;
         }
-        if let Some((_, value)) = own_with_header(vm, id, header, atom) {
+        if let Some((_, value)) = own_with_header_cached(vm, id, header, atom) {
             return (!value.is_empty()).then_some(true);
         }
-        current = header.proto;
     }
-    Some(false)
+    let Some(proto) = header.proto else {
+        return Some(false);
+    };
+    probe_has_on_proto(vm, proto, atom)
 }
 
 /// Looks up own property flags through the shape slot cache without reading the slot value.
@@ -706,22 +722,26 @@ pub(super) fn overwrite(
     value: Value,
 ) -> Option<bool> {
     if header.shape == ShapeId::DICT {
-        let dicts = &mut vm.heap.dicts;
-        let place = dicts.get_raw(header.aux)?.position(atom)?;
-        let current = *dicts.get_raw(header.aux)?.slots().get(place)?;
-        if !accepts_writes(current.flags) {
-            return Some(false);
-        }
-        if current.value.to_bits() == value.to_bits() {
+        let mut dict = vm
+            .heap
+            .dicts
+            .get_raw_mut_storing(header.aux, Value::UNDEFINED)?;
+        let status = dict.overwrite_data(atom, value);
+        drop(dict);
+        if status >= 0 {
+            if value.is_gc_managed() {
+                vm.heap.dicts.note_write_at(header.aux, status as usize);
+            }
+            if header.flags & FLAG_IS_PROTO != 0 {
+                vm.heap.shapes.bump_proto_for_object(id);
+            }
             return Some(true);
         }
-        let mut dict = dicts.get_raw_mut_storing_at(header.aux, place, value)?;
-        dict.entry_mut(place)?.value = value;
-        drop(dict);
-        if header.flags & FLAG_IS_PROTO != 0 {
-            vm.heap.shapes.bump_proto_for_object(id);
-        }
-        return Some(true);
+        return match status {
+            crate::shape::DictObject::WRITE_SAME => Some(true),
+            crate::shape::DictObject::WRITE_REJECTED => Some(false),
+            _ => None,
+        };
     }
     let slot = place(vm, header.shape, atom)?;
     if !accepts_writes(slot.flags) {
@@ -862,7 +882,7 @@ fn visit_plain(vm: &Vm, id: ObjectId, mut visit: impl FnMut(NamedProperty)) -> b
         if property.name.is_symbol() {
             return private_raw_atom(property.name).is_none();
         }
-        if atom_index(vm, property.name).is_some() {
+        if vm.atoms.index_of(property.name).is_some() {
             return false;
         }
         visit(property);
@@ -931,7 +951,7 @@ pub(crate) fn own_properties(vm: &Vm, id: ObjectId) -> Option<Properties> {
             return true;
         }
         found.push(property);
-        !property.name.is_symbol() && atom_index(vm, property.name).is_none()
+        !property.name.is_symbol() && vm.atoms.index_of(property.name).is_none()
     });
     found.reverse();
     plain.then_some(found)

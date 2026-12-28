@@ -613,6 +613,7 @@ fn duration_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
     })
 }
 #[cfg(feature = "temporal")]
+#[inline(never)]
 pub(super) fn install_temporal_locale_string_overrides(vm: &mut Vm) {
     for name in [
         "PlainDate",

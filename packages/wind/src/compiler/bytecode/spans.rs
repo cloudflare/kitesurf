@@ -491,11 +491,6 @@ impl SpanWriter {
         }
         out
     }
-
-    #[cfg(test)]
-    pub(crate) fn unpack(&mut self) -> Vec<Span> {
-        self.take_table().unpack()
-    }
 }
 
 /// Decodes one run after the other. A copy can look ahead while the original stays behind.

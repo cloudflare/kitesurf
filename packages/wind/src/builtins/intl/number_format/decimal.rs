@@ -20,7 +20,7 @@ const ICU_ZERO_MIN_SCALE: i64 = -1_000_000_032;
 /// shortest text of a Number has at most 17, so only other numbers need memory for them.
 #[derive(Clone, Debug)]
 pub(in crate::builtins::intl) struct Decimal {
-    pub(crate) digits: SmallVec<[u8; 24]>,
+    pub(crate) digits: SmallVec<[u8; 32]>,
     pub(crate) point: i64,
 }
 
@@ -248,7 +248,7 @@ impl Limits {
 
 /// Most numbers have fewer digits than this. The rest moves to the heap.
 /// Both halves of a rounded number are ASCII text.
-type Text = SmallVec<[u8; 24]>;
+type Text = SmallVec<[u8; 32]>;
 
 /// A number after rounding, with all the zeros that belong into its text.
 /// Number formatting and plural rules both start from this.

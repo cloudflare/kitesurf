@@ -50,7 +50,7 @@ fn property_start(text: &str) -> usize {
 }
 
 const BLOCK_BYTES: usize = 1024;
-const MAX_TABLES: usize = 16;
+const MAX_TABLES: usize = 64;
 
 const POS_CACHE_LEN: usize = 32;
 
@@ -120,12 +120,28 @@ pub(super) struct SourceTable {
 
 impl SourceTables {
     fn index_of(&mut self, source: &SourceText) -> usize {
+        // A hit moves its table to the end, so eviction drops the least recent source.
         if let Some(known) = self
             .tables
             .iter()
             .position(|table| Arc::ptr_eq(&table.source, source))
         {
-            return known;
+            let last = self.tables.len() - 1;
+            if known != last {
+                self.tables[known..].rotate_left(1);
+                for entry in &mut self.pos_cache {
+                    let index = usize::from(entry.table_index);
+                    if index > last {
+                        continue;
+                    }
+                    if index == known {
+                        entry.table_index = last as u16;
+                    } else if index > known {
+                        entry.table_index = (index - 1) as u16;
+                    }
+                }
+            }
+            return last;
         }
         if self.tables.len() == MAX_TABLES {
             self.tables.remove(0);

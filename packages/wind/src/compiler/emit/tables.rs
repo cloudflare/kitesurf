@@ -530,7 +530,10 @@ impl super::Compiler<'_> {
             body.set_class_defs(class_defs.into_boxed_slice());
         }
         if f.steps_before_jump {
-            crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
+            crate::compiler::bytecode::fuse::fuse_superinstructions(
+                &mut body,
+                &mut self.scratch_jump,
+            );
         }
         verify_chunk_inner(&body)?;
         debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));

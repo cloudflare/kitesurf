@@ -4,13 +4,13 @@
 
 //! `Intl.Segmenter` segmentation, iterators, and resolved options.
 
+use super::super::formatter::{choice, locale_matcher};
 use super::super::{
-    BRAND_SEGMENTER, DEFAULT_LOCALE, Host, INPUT_SLOT, STATE_SLOT, add_method, brand_state,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum, hidden_value,
-    install_constructor, join_fields, make_array_owned, new_object, object_proto,
-    options_object_strict, receiver_for_call, set_data_prop,
+    BRAND_SEGMENTER, Field, Host, INPUT_SLOT, ResolvedOptions, STATE_SLOT, add_method, brand_state,
+    canonicalize_locale_list, finish_instance, hidden_value, install_intl_class, join_fields,
+    make_array_owned, new_object, object_proto, options_object_strict, receiver_for_call,
+    set_data_prop, split_fields,
 };
-use super::{split_state, supported_locales_of_common};
 use crate::atom::Atom;
 use crate::builtins::symbol::SYMBOL_ITERATOR;
 use crate::builtins::{FALSE, R, TRUE, arg, err, sval, to_num, to_str, with_roots};
@@ -19,27 +19,25 @@ use crate::shape::PropertyFlags;
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
+const GRANULARITIES: &[&str] = &["grapheme", "word", "sentence"];
+
 fn segmenter_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, segmenter_ctor, "Segmenter", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let granularity = get_option_enum(
-        vm,
-        host,
-        options,
-        "granularity",
-        &["grapheme", "word", "sentence"],
-    )?
-    .unwrap_or_else(|| "grapheme".to_owned());
+    locale_matcher(vm, host, options)?;
+    let granularity =
+        choice(vm, host, options, "granularity", GRANULARITIES)?.unwrap_or("grapheme");
     let requested = locales
         .iter()
         .find(|tag| tag.split('-').next() != Some("xyz"))
         .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
+        .unwrap_or_else(|| super::super::DEFAULT_LOCALE.to_owned());
+    let parsed = super::super::canonicalize_tag(&requested).unwrap_or_default();
     let state = join_fields(&[
-        super::super::resolved_locale_id(&parsed).to_string(),
+        super::super::resolved_locale_id(&parsed)
+            .to_string()
+            .as_str(),
         granularity,
     ]);
     finish_instance(vm, receiver, BRAND_SEGMENTER, &state)
@@ -348,7 +346,7 @@ fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
 }
 fn segment_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
-    let fields = split_state(&state);
+    let fields = split_fields(&state);
     let input_id = to_str(vm, host, arg(args, 0))?;
     let text = vm.heap.strings.to_rust_string_lossy(input_id);
     segment_create(
@@ -358,45 +356,23 @@ fn segment_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
         fields.get(1).map(String::as_str).unwrap_or("grapheme"),
     )
 }
+#[rustfmt::skip]
+const RESOLVED_FIELDS: &[Field] = &[
+    Field::Text("locale", 0, "en"), Field::Text("granularity", 1, "grapheme"),
+];
 fn segmenter_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
-    let fields = split_state(&state);
+    let fields = split_fields(&state);
     with_roots(vm, |vm| {
-        let id = new_object(vm, object_proto(vm));
-        let object = Value::from_object(id);
-        vm.root_temp(object);
-        let put = |vm: &mut Vm, name: &str, text: &str| -> R<()> {
-            let value = sval(vm, text);
-            vm.root_temp(value);
-            set_data_prop(vm, object, name, value)
-        };
-        put(
-            vm,
-            "locale",
-            fields.first().map(String::as_str).unwrap_or("en"),
-        )?;
-        put(
-            vm,
-            "granularity",
-            fields.get(1).map(String::as_str).unwrap_or("grapheme"),
-        )?;
-        Ok(object)
+        let out = ResolvedOptions::new(vm);
+        out.fields(vm, &fields, RESOLVED_FIELDS)?;
+        Ok(out.finish())
     })
 }
+#[inline(never)]
 pub(in super::super) fn install_segmenter(vm: &mut Vm, intl: Value) {
-    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
-    vm.root_temp(Value::from_object(proto));
-    let ctor = install_constructor(vm, intl, "Segmenter", segmenter_ctor, proto, 0);
-    super::super::define_proto_constructor(vm, proto, ctor);
-    let pv = Value::from_object(proto);
-    add_method(vm, pv, "segment", segment_method, 1);
-    add_method(vm, pv, "resolvedOptions", segmenter_resolved, 0);
-    add_method(
-        vm,
-        ctor,
-        "supportedLocalesOf",
-        supported_locales_of_common,
-        1,
-    );
-    super::super::define_to_string_tag(vm, proto, "Intl.Segmenter");
+    install_intl_class(vm, intl, "Segmenter", segmenter_ctor, 0, |vm, pv| {
+        add_method(vm, pv, "segment", segment_method, 1);
+        add_method(vm, pv, "resolvedOptions", segmenter_resolved, 0);
+    });
 }

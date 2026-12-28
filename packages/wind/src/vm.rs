@@ -11,11 +11,13 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    collect_js_iterator, fast_prototype, is_bound_value, mark_shortcuts, raise_regexp_error,
-    replace_in_loop, revive_in_loop, reviver_needs_no_context, sort_in_loop, unwind_bound_chain,
-    with_callback, with_microtask_drain,
+    collect_js_iterator, fast_prototype, find_plain, is_bound_value, mark_shortcuts,
+    raise_regexp_error, replace_in_loop, sort_in_loop, unwind_bound_chain, with_callback_dyn,
+    with_microtask_drain,
 };
-pub(crate) use call::{fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set};
+pub(crate) use call::{
+    call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
+};
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
 pub(crate) use call_cold::construct_value as construct_value_inner;
@@ -23,9 +25,9 @@ pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use instance_of::constructor_prototype;
 pub(crate) use call_cold::{is_private_atom, value_is_constructor};
-pub(crate) mod cold_ops;
-pub(crate) use cold_ops::define_on_window;
-pub(crate) use cold_ops::sync_global_definition;
+pub(crate) mod ext;
+pub(crate) use ext::define_on_window;
+pub(crate) use ext::sync_global_definition;
 mod code;
 mod code_store;
 pub use code_store::SharedCodeStore;
@@ -41,7 +43,7 @@ pub(crate) use exception::{caught_value, thrown_error};
 mod fast_ops;
 mod frame;
 mod global_cache;
-pub use global_cache::GlobalBinding;
+pub use global_cache::{GlobalBinding, GlobalIndex};
 mod host_class;
 mod host_roots;
 pub use host_roots::HostRoots;
@@ -63,7 +65,6 @@ pub(crate) use iter::{
     object_with, regexp_iter_self_intact, sets_are_intact, string_is_intact,
 };
 pub(crate) mod lazy;
-mod loop_ops;
 mod bigint_fast;
 pub(crate) mod ops;
 pub(crate) mod plain_object;
@@ -71,6 +72,7 @@ pub(crate) mod arguments;
 mod private_errors;
 mod private_members;
 mod private_ops;
+mod prop_policy;
 pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
@@ -110,8 +112,8 @@ pub use property::{
 };
 pub(crate) use property::{atom_key_value, typed_array_get};
 pub(crate) use iter::{
-    async_generator_next, async_generator_return, async_generator_throw, get_iterator,
-    protocol_step, resume_async_fn, resume_async_generator, step_property,
+    async_generator_next, async_generator_return, async_generator_throw, resume_async_fn,
+    resume_async_generator, step_property,
 };
 pub use reflect_api::{
     define_own_property, delete_element, has_element, is_extensible, own_property_keys,
@@ -223,20 +225,34 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
 #[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
-    let shape = ShapeId(u32::from(bx & 0x0FFF));
-    if shape == ShapeId::EMPTY {
+    let low = bx & crate::compiler::bytecode::NEW_OBJECT_LOW_MASK;
+    let presized = bx & crate::compiler::bytecode::NEW_OBJECT_PRESIZE != 0;
+    let shape = if presized {
+        ShapeId::EMPTY
+    } else {
+        ShapeId(u32::from(low))
+    };
+    let id = if shape == ShapeId::EMPTY {
         #[cfg(not(feature = "gc_zeal"))]
-        return Value::from_object(
-            vm.heap
-                .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto),
-        );
+        let id = vm
+            .heap
+            .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto);
         #[cfg(feature = "gc_zeal")]
-        return Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+        let id = vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto);
+        id
+    } else {
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = shape;
+        header.proto = vm.intrinsics.object_proto;
+        vm.rooted_alloc_object(class, header)
+    };
+    if presized {
+        let inline = usize::from(vm.heap.inline_cap(id));
+        if usize::from(low) > inline {
+            let _ = vm.heap.reserve_outside_exact(id, usize::from(low) - inline);
+        }
     }
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = shape;
-    header.proto = vm.intrinsics.object_proto;
-    Value::from_object(vm.rooted_alloc_object(class, header))
+    Value::from_object(id)
 }
 
 /// Result of one `run_u32` invocation.
@@ -349,10 +365,10 @@ pub struct Vm {
     pub(crate) lazy_compiled_bytes: u64,
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
+    pub(crate) scratch: ScratchPool,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
     pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
-    pub(crate) active_revive: Option<Box<crate::vm::call::ActiveRevive>>,
-    pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 4]>,
+    pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 8]>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
     pub(crate) atom_constructor: Atom,
@@ -372,7 +388,7 @@ pub struct Vm {
     pub global_object: Option<ObjectId>,
     pub(crate) symbol_registry: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
-    pub global_index: FxHashMap<Atom, u32>,
+    pub global_index: GlobalIndex,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
     pub(crate) hidden_globals: FxHashMap<Atom, Value>,
     pub(crate) source_tables: crate::builtins::error::stack::SourceTables,
@@ -395,6 +411,7 @@ pub struct Vm {
     // Jobs accepted by the embedder's queue; its callback pops them in order.
     pub(crate) host_microtasks: std::collections::VecDeque<crate::builtins::promise::Job>,
     pub(crate) active_job: Option<crate::builtins::promise::Job>,
+    pub(crate) skip_host_microtask: bool,
     pub(crate) await_suspend: u32,
     pub pending_error: Option<JsError>,
     pub pending_throw: Option<Value>,
@@ -409,7 +426,6 @@ pub struct Vm {
     pub(crate) stack_base: usize,
     pub(crate) stack_weight: u32,
     pub tier_up_yields: u32,
-    pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
     name_lists: name_lists::NameLists,
     constructor_shapes: instance_of::ConstructorShapes,
@@ -421,6 +437,46 @@ pub struct Vm {
     /// Whether `Atomics.wait` may stop this thread. A window must not, but a worker may.
     pub can_block: bool,
     pub(crate) has_dynamic_binding: bool,
+}
+
+const SCRATCH_KEEP_BYTES: usize = 64 * 1024;
+
+/// Reusable temporary buffers owned by the VM. Callers `mem::take` one before use, so a
+/// re-entrant JS call gets a fresh buffer instead of aliasing the active one.
+#[derive(Default)]
+pub(crate) struct ScratchPool {
+    bytes: Vec<u8>,
+    u16s: Vec<u16>,
+}
+
+impl ScratchPool {
+    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.bytes)
+    }
+
+    pub(crate) fn put_bytes(&mut self, mut value: Vec<u8>) {
+        if value.capacity() > SCRATCH_KEEP_BYTES {
+            return;
+        }
+        value.clear();
+        if value.capacity() > self.bytes.capacity() {
+            self.bytes = value;
+        }
+    }
+
+    pub(crate) fn take_u16(&mut self) -> Vec<u16> {
+        core::mem::take(&mut self.u16s)
+    }
+
+    pub(crate) fn put_u16(&mut self, mut value: Vec<u16>) {
+        if value.capacity().saturating_mul(2) > SCRATCH_KEEP_BYTES {
+            return;
+        }
+        value.clear();
+        if value.capacity() > self.u16s.capacity() {
+            self.u16s = value;
+        }
+    }
 }
 
 impl Default for Vm {
@@ -446,9 +502,9 @@ impl Vm {
             lazy_compiled: 0,
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
+            scratch: ScratchPool::default(),
             active_sort: None,
             active_replace: None,
-            active_revive: None,
             active_joins: smallvec::SmallVec::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,
@@ -467,7 +523,7 @@ impl Vm {
             global_object: None,
             symbol_registry: None,
             globals: Vec::new(),
-            global_index: FxHashMap::default(),
+            global_index: GlobalIndex::default(),
             hidden_globals: FxHashMap::default(),
             source_tables: Default::default(),
             installing_builtins: false,
@@ -484,6 +540,7 @@ impl Vm {
             microtasks: std::collections::VecDeque::new(),
             host_microtasks: std::collections::VecDeque::new(),
             active_job: None,
+            skip_host_microtask: false,
             await_suspend: 0,
             pending_error: None,
             pending_throw: None,
@@ -498,7 +555,6 @@ impl Vm {
             stack_base: 0,
             stack_weight: 0,
             tier_up_yields: 0,
-            iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
             name_lists: name_lists::NameLists::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
@@ -580,8 +636,11 @@ impl Vm {
         }
     }
 
+    /// Ends one job: expires per-job roots, including `keep_during_job` values, and bumps the
+    /// epoch.
     pub(crate) fn end_job(&mut self) {
         self.kept_targets.clear();
+        self.heap.clear_keep_during_job();
         self.job_epoch = self.job_epoch.wrapping_add(1);
     }
 
@@ -831,7 +890,7 @@ impl Vm {
 
     /// Looks up a global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
-        if let Some(&slot) = self.global_index.get(&atom)
+        if let Some(slot) = self.global_index.get(atom)
             && let Some(binding) = self.globals.get(slot as usize)
         {
             return Some(*binding);

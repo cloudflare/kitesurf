@@ -10,7 +10,7 @@ use rustc_hash::FxHashSet;
 use super::Vm;
 use super::call::{enter_private, store_pc};
 use super::call_cold::{PRIVATE_KEY_BIT, PRIVATE_SYMBOL_BIT, is_private_key};
-use super::cold_ops::{Step, read_reg, set_dest};
+use super::ext::{Step, read_reg, set_dest};
 use super::dispatch::bool_value;
 use super::ic_cold::{add_pic_entry, describe_own_get, load_ic, store_ic};
 use super::private_errors::{PrivateFailure, Verb, named};

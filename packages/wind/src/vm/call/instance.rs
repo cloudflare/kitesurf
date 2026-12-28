@@ -5,9 +5,8 @@
 //! How much room a new instance gets. Its first properties fit in the object itself, and later
 //! ones need a second allocation, so the right size saves memory without costing speed.
 
-use crate::compiler::bytecode::{Opcode, decode_a, decode_bx, decode_op, encode_abx};
-use crate::heap::{ObjHeader, ObjectKind, SlabClass, literal_sites};
-use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::heap::{ObjHeader, ObjectKind, SlabClass};
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 use crate::vm::frame::FRAME_IS_SAMPLED;
 
@@ -132,57 +131,6 @@ pub(super) fn create_inline_with_class(
     #[cfg(feature = "gc_zeal")]
     let id = vm.alloc_ordinary_empty(class, proto);
     (Value::from_object(id), sampled, class)
-}
-
-fn alloc_plain_id(vm: &mut Vm, class: SlabClass) -> ObjectId {
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = ShapeId::EMPTY;
-    header.proto = vm.intrinsics.object_proto;
-    vm.rooted_alloc_object(class, header)
-}
-
-fn patch_new_object(vm: &mut Vm, chunk: ChunkId, ipc: u32, reg: u8, class: SlabClass) {
-    let Some(body) = vm
-        .chunks
-        .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
-    else {
-        return;
-    };
-    let Some(word) = body.code.get_mut(ipc as usize) else {
-        return;
-    };
-    if decode_op(*word) == Opcode::NewObject && decode_a(*word) == reg {
-        *word = encode_abx(Opcode::NewObject, reg, (class as u16) << 13);
-    }
-}
-
-/// Samples up to eight objects for a `NewObject` site, then rewrites the instruction.
-/// Once rewritten, the learn bit is clear and `run_u32` never enters this path again.
-#[cold]
-#[inline(never)]
-pub(crate) fn new_object_learn(vm: &mut Vm, word: u32, ipc: u32) -> Value {
-    let bx = decode_bx(word);
-    let init_class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
-    let reg = decode_a(word);
-    let Some(frame) = vm.frames.last().copied() else {
-        return crate::vm::new_object(vm, (init_class as u16) << 13);
-    };
-    let chunk = frame.chunk();
-    let depth = vm.frames.len().min(usize::from(u16::MAX)) as u16;
-    let key = (chunk, ipc);
-    let outcome = literal_sites::observe_site(&mut vm.heap, &vm.frames, key, init_class, depth);
-    if let literal_sites::SiteOutcome::Nested = outcome {
-        return crate::vm::new_object(vm, (init_class as u16) << 13);
-    }
-    if let literal_sites::SiteOutcome::Settled(best) = outcome {
-        literal_sites::remove_site(&mut vm.heap, key);
-        patch_new_object(vm, chunk, ipc, reg, best);
-        return crate::vm::new_object(vm, (best as u16) << 13);
-    }
-    let id = alloc_plain_id(vm, init_class);
-    literal_sites::record_site_last(&mut vm.heap, key, id, depth, frame.reg_base());
-    Value::from_object(id)
 }
 
 /// Called when a constructor with `FRAME_IS_SAMPLED` returns, with the object it has

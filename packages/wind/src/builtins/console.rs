@@ -83,6 +83,7 @@ fn define_console_method(vm: &mut Vm, console: crate::value::ObjectId, name: &st
 
 /// Installs the `console` namespace and the `print` global.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_console_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();

@@ -27,22 +27,18 @@ mod direct_eval;
 #[path = "func_params.rs"]
 mod func_params;
 
-#[path = "arguments_map.rs"]
-mod arguments_map;
-#[path = "rest_use.rs"]
-mod rest_use;
 mod calls;
 
-use arguments_map::ArgumentsUse;
+use crate::compiler::analyze::{ArgumentsUse, analyze_function};
 use crate::vm::arguments::RESTRICTED_CALLEE;
 
-struct ParamPlan {
-    slot: u8,
-    pat: PatId,
-    kind: ParamKind,
+pub(crate) struct ParamPlan {
+    pub(crate) slot: u8,
+    pub(crate) pat: PatId,
+    pub(crate) kind: ParamKind,
 }
 
-enum ParamKind {
+pub(crate) enum ParamKind {
     Simple,
     Default(ExprId),
     Rest(u16),
@@ -386,7 +382,7 @@ impl<'a> Compiler<'a> {
         }
         self.ctx_mut().param_count = param_count;
         let plain_params = h.simple_params && !spill_params;
-        let mut plans: SmallVec<[ParamPlan; 8]> = SmallVec::new();
+        let mut plans: Vec<ParamPlan> = Vec::new();
         if plain_params && !h.uses_arguments {
             for &pat_id in h.param_pats {
                 let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
@@ -476,7 +472,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let arguments_use = match h.uses_arguments {
-            true => self.arguments_use(fn_id, &plans)?,
+            true => analyze_function(self, fn_id, Some(&plans[..]), None)?
+                .arguments
+                .unwrap_or(ArgumentsUse::Object),
             false => ArgumentsUse::Object,
         };
         let kept_arguments = match arguments_use {
@@ -592,7 +590,7 @@ impl<'a> Compiler<'a> {
         if tuning::MANY_LOCALS && variables > usize::from(MAX_FAST_LOCAL) {
             self.order_by_use(fn_id, &mut hoisted);
         }
-        let mut undefined_vars: SmallVec<[(Atom, u8, Option<u16>); 4]> = SmallVec::new();
+        let mut undefined_vars: Vec<(Atom, u8, Option<u16>)> = Vec::new();
         let mut resets: Vec<(u8, Option<u16>)> = Vec::new();
         let mut lexicals = if body_stmts.is_empty() || !has_block_lexical_decls(arena, body_stmts) {
             SmallVec::new()
@@ -926,7 +924,7 @@ impl<'a> Compiler<'a> {
                 ctor_samples: 0,
                 source_id: 0,
             };
-            debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
+            crate::compiler::verify::verify_chunk_inner(&body)?;
             return Ok(self.chunks.push(body));
         }
         self.push_func(
@@ -949,11 +947,7 @@ impl<'a> Compiler<'a> {
         if !derived && !fields.is_empty() {
             self.emit_instance_fields(fields, span)?;
         }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
-        self.emit_undefined(dst, span);
-        self.emit_abx(Opcode::Return, dst, 0, span);
-        self.free_temps(mark);
+        self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
         self.finalize_current()
     }
 

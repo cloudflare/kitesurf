@@ -18,6 +18,9 @@ use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 use super::{FLAG_CALLABLE, FLAG_EXTENSIBLE};
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
+// Sentinel in `page_class` for a swept object page with zero live cells.
+// Distinct from `SlabClass` and `PAGE_OF_BUFFERS`, so `is_live` and sweeps skip it.
+const PAGE_EMPTY: u8 = 0xFD;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
 const PLAIN_CLOSURE: u64 = (ObjectKind::Closure as u64) << 16;
@@ -133,6 +136,7 @@ fn sweep_word_fast(
 pub(crate) struct Pages {
     free: [Vec<u32>; SLAB_CLASSES],
     used: Vec<u32>,
+    pub(super) empty: Vec<(u32, u8)>,
     /// The most bytes of cells there were at the start of a collection since the last full one.
     pub(super) needed: usize,
 }
@@ -335,21 +339,47 @@ impl Heap {
         header.proto = p;
         self.alloc_object(SlabClass::Class0, header)
     }
-    /// Allocates a `Class0` array sharing `elements` with `owner` without decoding `ObjHeader`.
+    /// Allocates a `Class0` array sharing `elements` with `owner` from `free_heads[0]`.
     /// Callers must ensure `elements` is already marked shared and `owner` stays live.
     #[cfg(not(feature = "gc_zeal"))]
-    #[inline]
+    #[inline(always)]
     pub(crate) fn alloc_shared_class0(
         &mut self,
         owner: ObjectId,
         elements: ElementsId,
         proto: Option<ObjectId>,
     ) -> Value {
-        let granule = self.take_granule(SlabClass::Class0);
         let proto_raw = proto.map_or(0, ObjectId::raw);
         let word0 = u64::from(ShapeId::DENSE_ARRAY.0) | (u64::from(proto_raw) << 32);
         let word3 = u64::from(FLAG_EXTENSIBLE | FLAG_SHARED_ELEMENTS)
             | (u64::from(ObjectKind::Array.as_u8()) << 16);
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            if let Some([g0, g1]) = self.cells.get_mut(start..start + 2) {
+                self.free_heads[0] = g0[0] as u32;
+                *g0 = [word0, u64::from(elements.raw())];
+                *g1 = [u64::from(owner.raw()), word3];
+                self.live_bytes += SlabClass::Class0.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+                return Value::from_object(id);
+            }
+        }
+        self.alloc_shared_class0_slow(owner, elements, word0, word3)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_shared_class0_slow(
+        &mut self,
+        owner: ObjectId,
+        elements: ElementsId,
+        word0: u64,
+        word3: u64,
+    ) -> Value {
+        let granule = self.take_granule(SlabClass::Class0);
         let start = granule as usize;
         self.cells[start] = [word0, u64::from(elements.raw())];
         self.cells[start + 1] = [u64::from(owner.raw()), word3];
@@ -553,6 +583,9 @@ impl Heap {
             self.free_heads[index] = self.cells[head as usize][0] as u32;
             return head;
         }
+        if let Some(start) = self.take_empty_page_for_class(class) {
+            return start;
+        }
         let start = self.cells.len() as u32;
         self.reserve_granules(PAGE_GRANULES as usize);
         self.cells
@@ -563,6 +596,49 @@ impl Heap {
         self.bump_next[index] = start + stride;
         self.bump_end[index] = start + PAGE_GRANULES / stride * stride;
         start
+    }
+
+    pub(super) fn page_has_no_marks(&self, page: u32) -> bool {
+        let base = page as usize * PAGE_WORDS;
+        (0..PAGE_WORDS).all(|at| self.marks.word(base + at) == 0)
+    }
+
+    fn push_empty_page(&mut self, page: u32, prev_class: u8) {
+        self.page_class[page as usize] = PAGE_EMPTY;
+        self.pages.empty.push((page, prev_class));
+    }
+
+    pub(super) fn take_empty_page(&mut self, next_class: u8) -> Option<(u32, u8)> {
+        if self.pages.empty.is_empty() && self.unswept.is_some() {
+            self.sweep_empty_unswept_page();
+        }
+        let popped = self.pages.empty.pop()?;
+        self.page_class[popped.0 as usize] = next_class;
+        Some(popped)
+    }
+
+    // Links recycled empty pages into `free_heads` so `alloc_ordinary_empty_fast` and
+    // `alloc_empty_class0_fast` stay on their inline fast paths instead of bumping cold.
+    pub(super) fn take_empty_page_for_class(&mut self, class: SlabClass) -> Option<u32> {
+        let (page, prev) = self.take_empty_page(class as u8)?;
+        let index = class.index();
+        let start = page << PAGE_SHIFT;
+        let stride = class.granules_per_cell();
+        if prev != class as u8 {
+            let at = start as usize;
+            self.cells[at..at + PAGE_GRANULES as usize].fill([0u64; 2]);
+            let end = start + PAGE_GRANULES / stride * stride;
+            let mut g = start + stride;
+            while g + stride < end {
+                self.cells[g as usize][0] = u64::from(g + stride);
+                g += stride;
+            }
+            self.free_heads[index] = start + stride;
+        } else {
+            self.free_heads[index] = self.cells[start as usize][0] as u32;
+        }
+        self.pages.used.push(page);
+        Some(start)
     }
 
     /// Takes all pages out of use that have to be swept, which puts them back into the lists.
@@ -596,8 +672,10 @@ impl Heap {
         let page_base = page << PAGE_SHIFT;
         let mark_base = page as usize * PAGE_WORDS;
         let mut head = 0u32;
+        let mut any_marked = 0u64;
         for at in (0..PAGE_WORDS).rev() {
             let marks = self.marks.word(mark_base + at);
+            any_marked |= marks;
             let mut absent = starts[at] & !marks;
             let word_base = page_base + at as u32 * 64;
             while absent != 0 {
@@ -627,7 +705,9 @@ impl Heap {
                 swept.freed += 1;
             }
         }
-        if head != 0 {
+        if any_marked == 0 {
+            self.push_empty_page(page, class as u8);
+        } else if head != 0 {
             self.pages.free[class.index()].push(head);
         }
         let bytes = swept.freed * class.cell_bytes() as usize;
@@ -652,6 +732,9 @@ impl Heap {
     /// Drops the pages behind the last live object, which only the marks of a full collection can
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
     pub(super) fn trim_pages(&mut self, at_once: bool) {
+        if self.pages.empty.len() > 1 {
+            crate::cold_sort::cold_sort_pages_desc(&mut self.pages.empty);
+        }
         let needed = core::mem::take(&mut self.pages.needed);
         let bytes = self.cells.capacity() * GRANULE_BYTES;
         if bytes < MIN_TRIM_BYTES || (!at_once && needed * 2 > bytes) {
@@ -677,6 +760,7 @@ impl Heap {
         for heads in &mut self.pages.free {
             heads.retain(|head| head >> PAGE_SHIFT <= last);
         }
+        self.pages.empty.retain(|&(page, _)| page <= last);
     }
 
     #[inline(always)]
@@ -692,235 +776,9 @@ impl Heap {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "pages_tests.rs"]
+mod tests;
 
-    #[test]
-    fn cell_starts_agree_with_the_layout_of_a_page() {
-        for raw in 0..SLAB_CLASSES as u8 {
-            let class = SlabClass::from_u8(raw).expect("class");
-            let stride = class.granules_per_cell();
-            for granule in 0..PAGE_GRANULES {
-                let word = CELL_STARTS[class.index()][granule as usize / 64];
-                let starts = granule % stride == 0 && granule + stride <= PAGE_GRANULES;
-                assert_eq!(
-                    (word >> (granule % 64)) & 1 != 0,
-                    starts,
-                    "{class:?} {granule}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn class3_page_packing_traces_sixth_slot_and_reuses_swept_cells() {
-        let mut heap = Heap::new();
-        let mut kept = Vec::new();
-        for i in 0..110 {
-            let id = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
-            heap.roots.push(Value::from_object(id));
-            let tag = heap.alloc_latin1(format!("s{i}").as_bytes());
-            assert!(heap.set_inline(id, 5, Value::from_string(tag)));
-            assert_eq!(heap.inline_cap(id), 6);
-            kept.push((id, tag));
-        }
-        let drop_frame = heap.roots.push_frame();
-        let mut dropped = Vec::new();
-        for _ in 0..110 {
-            let id = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
-            heap.roots.push(Value::from_object(id));
-            dropped.push(id);
-        }
-        let class3 = SlabClass::Class3 as u8;
-        assert_eq!(heap.page_class.iter().filter(|&&c| c == class3).count(), 2);
-        let pages_before = heap.page_class.len();
-        let anchor = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
-        heap.roots.pop_frame(drop_frame);
-        heap.roots.push(Value::from_object(anchor));
-        let mut hooks = crate::host::NoopHostHooks;
-        let stats = crate::gc::collect(&mut heap, &[], &mut hooks);
-        heap.complete_sweep();
-        if !cfg!(feature = "lazy_sweep_zeal") {
-            assert_eq!(stats.objects_freed, 110);
-        }
-        assert_eq!(heap.object_count(), 111);
-        for (i, &(id, tag)) in kept.iter().enumerate() {
-            assert!(heap.is_live(id));
-            assert_eq!(heap.get_inline(id, 5), Some(Value::from_string(tag)));
-            assert!(heap.strings.eq_str(tag, &format!("s{i}")));
-        }
-        for &id in &dropped {
-            assert!(!heap.is_live(id));
-            assert_eq!(heap.kind_of(id), ObjectKind::Free);
-            assert_eq!(heap.inline_cap(id), 6);
-        }
-        let reuse_frame = heap.roots.push_frame();
-        for _ in 0..110 {
-            let id = heap.alloc_object(SlabClass::Class3, ObjHeader::new(ObjectKind::Ordinary));
-            heap.roots.push(Value::from_object(id));
-        }
-        assert_eq!(heap.page_class.len(), pages_before);
-        assert!(heap.miscounted().is_empty());
-        heap.roots.pop_frame(reuse_frame);
-    }
-
-    #[test]
-    fn sweep_page_fast_paths_handle_plain_closure_array_and_complex_cells() {
-        let mut heap = Heap::new();
-        let mut hooks = crate::host::NoopHostHooks;
-        let (
-            kept,
-            dead_plain,
-            dead_closure,
-            closure_raw,
-            dead_array,
-            arr_elems,
-            dead_complex,
-            complex_elems,
-        ) = {
-            let mut scope = crate::gc::RootScope::new(&mut heap);
-            let kept = scope
-                .heap_mut()
-                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
-            scope.root_obj(kept);
-            let dead_plain = scope
-                .heap_mut()
-                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
-            scope.root_obj(dead_plain);
-            let dead_closure = scope
-                .heap_mut()
-                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Closure));
-            scope.root_obj(dead_closure);
-            let closure_raw = scope
-                .heap_mut()
-                .alloc_closure(crate::heap::ClosureData::default());
-            scope
-                .heap_mut()
-                .set_payload(dead_closure, u64::from(closure_raw));
-            let dead_array = scope
-                .heap_mut()
-                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Array));
-            scope.root_obj(dead_array);
-            let arr_elems = scope
-                .heap_mut()
-                .alloc_elements(crate::heap::ElementsKind::PackedI32(vec![1, 2, 3]));
-            let mut arr_header = scope.heap().header(dead_array);
-            arr_header.elements = Some(arr_elems);
-            scope.heap_mut().set_header(dead_array, &arr_header);
-            let dead_complex = scope
-                .heap_mut()
-                .alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
-            scope.root_obj(dead_complex);
-            let complex_elems = scope
-                .heap_mut()
-                .alloc_elements(crate::heap::ElementsKind::PackedI32(vec![4, 5]));
-            let mut complex_header = scope.heap().header(dead_complex);
-            complex_header.elements = Some(complex_elems);
-            scope.heap_mut().set_header(dead_complex, &complex_header);
-            (
-                kept,
-                dead_plain,
-                dead_closure,
-                closure_raw,
-                dead_array,
-                arr_elems,
-                dead_complex,
-                complex_elems,
-            )
-        };
-        let roots = [crate::value::Value::from_object(kept)];
-        let stats = crate::gc::collect(&mut heap, &roots, &mut hooks);
-        assert_eq!(stats.objects_freed, 4);
-        assert_eq!(stats.closures_freed, 1);
-        assert!(heap.is_live(kept));
-        for dead in [dead_plain, dead_closure, dead_array, dead_complex] {
-            assert!(!heap.is_live(dead));
-            assert_eq!(heap.kind_of(dead), ObjectKind::Free);
-            assert_eq!(heap.inline_cap(dead), SlabClass::Class1.inline_slots());
-        }
-        if cfg!(feature = "gc_zeal") {
-            assert_eq!(
-                heap.get_inline(dead_plain, 0),
-                Some(crate::value::Value::DEAD_POISON)
-            );
-        }
-        assert!(heap.elements.get(arr_elems).is_none());
-        assert!(heap.elements.get(complex_elems).is_none());
-        assert!(heap.closures.get_raw(closure_raw).is_none());
-        assert_eq!(heap.miscounted(), []);
-        let second = crate::gc::collect(&mut heap, &roots, &mut hooks);
-        assert_eq!(second.objects_freed, 0);
-        assert!(heap.is_live(kept));
-    }
-
-    #[test]
-    fn sweep_page_fast_path_frees_dead_inline_and_spilled_promises() {
-        let mut heap = Heap::new();
-        let mut hooks = crate::host::NoopHostHooks;
-        let (kept, dead_pending, dead_fulfilled, dead_spilled, prom_raw) = {
-            let mut scope = crate::gc::RootScope::new(&mut heap);
-            let kept = scope.heap_mut().alloc_object(
-                SlabClass::Class0,
-                ObjHeader {
-                    aux_u32: super::super::promise::PROMISE_INLINE_FULFILLED,
-                    ..ObjHeader::new(ObjectKind::Promise)
-                },
-            );
-            scope.root_obj(kept);
-            let dead_pending = scope.heap_mut().alloc_object(
-                SlabClass::Class0,
-                ObjHeader {
-                    aux_u32: super::super::promise::PROMISE_INLINE_PENDING,
-                    ..ObjHeader::new(ObjectKind::Promise)
-                },
-            );
-            scope.root_obj(dead_pending);
-            let dead_fulfilled = scope.heap_mut().alloc_object(
-                SlabClass::Class0,
-                ObjHeader {
-                    aux_u32: super::super::promise::PROMISE_INLINE_FULFILLED,
-                    payload: Value::from_i32(7).to_bits(),
-                    ..ObjHeader::new(ObjectKind::Promise)
-                },
-            );
-            scope.root_obj(dead_fulfilled);
-            let prom_raw = scope
-                .heap_mut()
-                .promises
-                .alloc_raw(crate::heap::PromiseData::default());
-            let dead_spilled = scope.heap_mut().alloc_object(
-                SlabClass::Class0,
-                ObjHeader {
-                    payload: u64::from(prom_raw),
-                    ..ObjHeader::new(ObjectKind::Promise)
-                },
-            );
-            scope.root_obj(dead_spilled);
-            (kept, dead_pending, dead_fulfilled, dead_spilled, prom_raw)
-        };
-        let roots = [crate::value::Value::from_object(kept)];
-        let stats = crate::gc::collect(&mut heap, &roots, &mut hooks);
-        assert_eq!(stats.objects_freed, 3);
-        assert!(heap.is_live(kept));
-        for dead in [dead_pending, dead_fulfilled, dead_spilled] {
-            assert!(!heap.is_live(dead));
-            assert_eq!(heap.kind_of(dead), ObjectKind::Free);
-        }
-        assert!(heap.promises.get_raw(prom_raw).is_none());
-        assert!(heap.miscounted().is_empty());
-    }
-
-    #[test]
-    fn write_helpers_for_fresh_objects_leave_the_clean_mark_clear() {
-        let mut heap = Heap::new();
-        let id = heap.alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
-        assert_eq!(heap.header(id).inline_cap, 4);
-        assert_eq!(heap.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
-        heap.set_inline_fresh(id, 2, Value::from_i32(99));
-        heap.set_shape_admitted(id, ShapeId::DENSE_ARRAY);
-        assert_eq!(heap.inline_value(id, 2), Value::from_i32(99));
-        assert_eq!(heap.shape_of(id), ShapeId::DENSE_ARRAY);
-        heap.set_payload_fresh(id, 0x0003_0000_0000_0007);
-        assert_eq!(heap.header(id).payload, 0x0003_0000_0000_0007);
-    }
-}
+#[cfg(test)]
+#[path = "page_pool_tests.rs"]
+mod pool_tests;

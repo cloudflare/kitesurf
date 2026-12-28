@@ -299,12 +299,12 @@ pub fn splice_dense(
                 replace_i32(data, begin, end, items);
             } else if items.iter().all(|value| value.is_number()) {
                 let mut widened = i32_to_f64(data);
-                let added = items.iter().map(|value| number_to_f64(*value));
-                drop(widened.splice(begin..end, added));
+                let added: Vec<f64> = items.iter().map(|value| number_to_f64(*value)).collect();
+                splice_copy(&mut widened, begin, end, &added);
                 *elements = ElementsKind::PackedF64(widened);
             } else {
                 let mut widened = i32_to_values(data);
-                drop(widened.splice(begin..end, items.iter().copied()));
+                splice_copy(&mut widened, begin, end, items);
                 *elements = ElementsKind::PackedValues(widened);
             }
             Some(deleted)
@@ -312,22 +312,18 @@ pub fn splice_dense(
         ElementsKind::PackedF64(data) => {
             let deleted = ElementsKind::PackedF64(data[begin..end].to_vec());
             if items.iter().all(|value| value.is_number()) {
-                let added = items.iter().map(|value| number_to_f64(*value));
-                drop(data.splice(begin..end, added));
+                let added: Vec<f64> = items.iter().map(|value| number_to_f64(*value)).collect();
+                splice_copy(data, begin, end, &added);
             } else {
                 let mut widened = f64_to_values(data);
-                drop(widened.splice(begin..end, items.iter().copied()));
+                splice_copy(&mut widened, begin, end, items);
                 *elements = ElementsKind::PackedValues(widened);
             }
             Some(deleted)
         }
         ElementsKind::PackedValues(data) => {
             let deleted = kind_from_values(&data[begin..end]);
-            if items.len() == end - begin {
-                data[begin..end].copy_from_slice(items);
-            } else {
-                drop(data.splice(begin..end, items.iter().copied()));
-            }
+            splice_copy(data, begin, end, items);
             Some(deleted)
         }
         ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
@@ -361,10 +357,26 @@ fn replace_i32(data: &mut Vec<i32>, begin: usize, end: usize, items: &[Value]) {
             }
         }
         _ => {
-            let added = items.iter().map(|value| value.as_i32_unchecked());
-            drop(data.splice(begin..end, added));
+            let added: Vec<i32> = items.iter().map(|value| value.as_i32_unchecked()).collect();
+            splice_copy(data, begin, end, &added);
         }
     }
+}
+
+/// Replaces `data[begin..end]` with `added` without the generic drop glue of `Vec::splice`.
+fn splice_copy<T: Copy>(data: &mut Vec<T>, begin: usize, end: usize, added: &[T]) {
+    if added.len() == end - begin {
+        data[begin..end].copy_from_slice(added);
+        return;
+    }
+    let old_len = data.len();
+    let new_len = old_len - (end - begin) + added.len();
+    if new_len > old_len {
+        data.resize(new_len, added[0]);
+    }
+    data.copy_within(end..old_len, begin + added.len());
+    data.truncate(new_len);
+    data[begin..begin + added.len()].copy_from_slice(added);
 }
 
 fn reverse_slice<T>(data: &mut [T]) -> bool {

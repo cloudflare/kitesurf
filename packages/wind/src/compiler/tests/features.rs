@@ -7,8 +7,7 @@
 use std::cell::RefCell;
 
 use super::super::{
-    compile_script, crc32, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk,
-    verify_chunk,
+    compile_script, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk, verify_chunk,
 };
 use super::compile_module_source;
 use crate::atom::AtomTable;
@@ -724,12 +723,10 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
     assert_eq!(decoded.child_chunks(), body.child_chunks());
     assert_eq!(decoded.spans, body.spans);
     verify_chunk(&decoded).expect("decoded verifies");
-    assert_eq!(crc32(&bytes), crc32(&bytes));
 
     let mut corrupt = bytes.clone();
-    let last = corrupt.len() - 1;
-    corrupt[last] ^= 0x5A;
-    let err = deserialize_chunk(&corrupt).expect_err("CRC must reject corruption");
+    corrupt[0] ^= 0x5A;
+    let err = deserialize_chunk(&corrupt).expect_err("magic must reject corruption");
     assert_eq!(err.kind, ErrorKind::InternalError);
     let truncated = &bytes[..bytes.len() - 3];
     assert_eq!(
@@ -834,8 +831,7 @@ fn swap_evict_restore_pin_guard_and_corruption_error() {
     let corrupt = MemStore::new(1);
     assert!(evict_chunk(&mut chunks, &[], id, &corrupt).expect("evict3"));
     if let Some(Some(bytes)) = corrupt.entries.borrow_mut().first_mut() {
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xFF;
+        bytes[0] ^= 0xFF;
     }
     let err = restore_chunk(&mut chunks, id, &corrupt).expect_err("corrupt bytes");
     assert_eq!(err.kind, ErrorKind::InternalError);

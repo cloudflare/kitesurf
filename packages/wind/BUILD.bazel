@@ -66,6 +66,7 @@ rust_library(
         "annex-b",
         "intl",
         "temporal",
+        "verify-bytecode",
         "local-unicode-normalize",
         "local-date-parse",
         "local-number-formatters",

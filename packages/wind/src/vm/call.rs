@@ -17,6 +17,7 @@ mod spread;
 mod super_call;
 mod trap;
 pub(crate) use cache::{CallCache, PairPtr};
+pub(crate) use spread::copy_elements_to_regs;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
@@ -130,14 +131,14 @@ pub(crate) use accessor::{
     enter_prop_set_fast, enter_setter,
 };
 pub(crate) use callback::{
-    ActiveReplace, ActiveRevive, Callback, InvokeReturn, call_reaction_handler,
-    call_reaction_handler_slot, collect_js_iterator, finish_invoked, replace_in_loop,
-    revive_in_loop, reviver_needs_no_context, sort_in_loop, with_callback, with_microtask_drain,
+    ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
+    collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, with_callback_dyn,
+    with_microtask_drain,
 };
 pub(crate) use enter::{FastCall, push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
-pub(crate) use native::{fast_getter_kind, mark_shortcuts, raise_regexp_error, run_fast_getter};
+pub(crate) use native::{mark_shortcuts, native_getter_magic, raise_regexp_error, run_fast_getter};
 pub(crate) use rounds::finish_round;
 pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
@@ -148,9 +149,9 @@ pub(crate) use start::{
 pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
 pub(super) use super_call::construct_native_with_shim;
 pub(crate) use trap::{
-    drop_note, enter_get, enter_get_direct, enter_get_element, enter_has, enter_set,
-    enter_set_element, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
-    finish_trap,
+    call_plain_trap, drop_note, enter_get, enter_get_direct, enter_get_element, enter_has,
+    enter_set, enter_set_element, fast_proxy_delete, fast_proxy_get, fast_proxy_has,
+    fast_proxy_set, finish_trap,
 };
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
@@ -782,8 +783,10 @@ fn construct_any(
                 .and_then(|v| v.as_i32())
                 .and_then(|n| u32::try_from(n).ok())
         };
-        if let Some(len) = len {
-            let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
+        if let Some(len) = len
+            && let Ok(value) =
+                crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto)
+        {
             set_reg(vm, slot, value);
             return Ran::Done;
         }

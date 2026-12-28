@@ -89,6 +89,21 @@ impl<'a> Compiler<'a> {
         self.load_name_to(binding, dst, span)
     }
 
+    fn with_private_key(
+        &mut self,
+        raw: Atom,
+        span: Span,
+        emit: impl FnOnce(&mut Self, u8),
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        let result = self
+            .load_private_key(raw, key, span)
+            .map(|_| emit(self, key));
+        self.free_temps(mark);
+        result
+    }
+
     /// Returns a cache for one use of the private member `raw`. There is none in the function
     /// that defines the class, which runs once per class and has the key in a register.
     pub(crate) fn private_slot(&mut self, raw: Atom, usage: u8) -> Result<Option<u8>, JsError> {
@@ -111,14 +126,10 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::GetPropIc, dst, obj, slot, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        let result = self.load_private_key(raw, key, span).map(|_| {
+        self.with_private_key(raw, span, |this, key| {
             let payload = u32::from(obj) | (u32::from(key) << 8);
-            self.emit_ext(ExtOp::GetPrivateKey, u16::from(dst), payload, span);
-        });
-        self.free_temps(mark);
-        result
+            this.emit_ext(ExtOp::GetPrivateKey, u16::from(dst), payload, span);
+        })
     }
 
     pub(crate) fn emit_private_set(
@@ -132,14 +143,10 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::SetPropIc, obj, value, slot, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        let result = self.load_private_key(raw, key, span).map(|_| {
+        self.with_private_key(raw, span, |this, key| {
             let payload = u32::from(obj) | (u32::from(key) << 8) | (u32::from(value) << 16);
-            self.emit_ext(ExtOp::SetPrivateKey, 0, payload, span);
-        });
-        self.free_temps(mark);
-        result
+            this.emit_ext(ExtOp::SetPrivateKey, 0, payload, span);
+        })
     }
 
     pub(crate) fn emit_private_has(
@@ -155,14 +162,10 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::HasPrivateKey, u16::from(dst), payload, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        let result = self.load_private_key(raw, key, span).map(|_| {
+        self.with_private_key(raw, span, |this, key| {
             let payload = u32::from(obj) | (u32::from(key) << 8);
-            self.emit_ext(ExtOp::HasPrivateKey, u16::from(dst), payload, span);
-        });
-        self.free_temps(mark);
-        result
+            this.emit_ext(ExtOp::HasPrivateKey, u16::from(dst), payload, span);
+        })
     }
 
     pub(crate) fn emit_private_define(
@@ -177,16 +180,12 @@ impl<'a> Compiler<'a> {
             self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
             return Ok(());
         }
-        let mark = self.temp_mark();
-        let key = self.alloc_temp(span)?;
-        let result = self.load_private_key(raw, key, span).map(|_| {
+        self.with_private_key(raw, span, |this, key| {
             let payload = u32::from(obj)
                 | (u32::from(key) << 8)
                 | (u32::from(value) << 16)
                 | (u32::from(mode) << 24);
-            self.emit_ext(ExtOp::DefinePrivateKey, 0, payload, span);
-        });
-        self.free_temps(mark);
-        result
+            this.emit_ext(ExtOp::DefinePrivateKey, 0, payload, span);
+        })
     }
 }

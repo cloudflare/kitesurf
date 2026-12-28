@@ -172,7 +172,7 @@ fn parse_decimal_slice(slice: &[u8], start: usize) -> Result<f64, JsError> {
         }
         return Ok(value as f64);
     }
-    let mut clean: SmallVec<[u8; 64]> = SmallVec::new();
+    let mut clean: SmallVec<[u8; 32]> = SmallVec::new();
     for &b in slice {
         if b != b'_' {
             clean.push(b);

@@ -54,146 +54,6 @@ fn date_compare(
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
 
-fn date_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(read_date(vm, this)?.year()))
-}
-
-fn date_month(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(read_date(vm, this)?.month())))
-}
-
-fn date_month_code(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let code = read_date(vm, this)?.month_code();
-    Ok(text_value(vm, code.as_str()))
-}
-
-fn date_day(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(Value::from_i32(i32::from(read_date(vm, this)?.day())))
-}
-
-fn date_day_of_week(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_date(vm, this)?.day_of_week(),
-    )))
-}
-
-fn date_day_of_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_date(vm, this)?.day_of_year(),
-    )))
-}
-
-fn date_week_of_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_date(vm, this)?.week_of_year() {
-        Some(value) => Value::from_i32(i32::from(value)),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn date_year_of_week(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_date(vm, this)?.year_of_week() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn date_days_in_week(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_date(vm, this)?.days_in_week(),
-    )))
-}
-
-fn date_days_in_month(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_date(vm, this)?.days_in_month(),
-    )))
-}
-
-fn date_days_in_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_date(vm, this)?.days_in_year(),
-    )))
-}
-
-fn date_months_in_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_i32(i32::from(
-        read_date(vm, this)?.months_in_year(),
-    )))
-}
-
-fn date_in_leap_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(bool_value(read_date(vm, this)?.in_leap_year()))
-}
-
-fn date_era(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_date(vm, this)?.era() {
-        Some(value) => text_value(vm, value.as_str()),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn date_era_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_date(vm, this)?.era_year() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn date_calendar_id(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    let date = read_date(vm, this)?;
-    Ok(text_value(vm, date.calendar().identifier()))
-}
-
 fn date_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let date = read_date(vm, this)?;
     let fields_object = partial_temporal_object(vm, host, arg(args, 0))?;
@@ -353,16 +213,6 @@ fn date_to_string(
     Ok(text_value(vm, &date.to_ixdtf_string(display)))
 }
 
-fn date_to_locale_string(
-    vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let date = read_date(vm, this)?;
-    Ok(text_value(vm, &date.to_ixdtf_string(DisplayCalendar::Auto)))
-}
-
 fn date_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -373,6 +223,7 @@ fn date_to_json(
     Ok(text_value(vm, &date.to_ixdtf_string(DisplayCalendar::Auto)))
 }
 
+#[inline(never)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -393,28 +244,11 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toPlainMonthDay", date_to_plain_month_day, 0),
             ("toZonedDateTime", date_to_zoned_date_time, 1),
             ("toString", date_to_string, 0),
-            ("toLocaleString", date_to_locale_string, 0),
+            ("toLocaleString", date_to_json, 0),
             ("toJSON", date_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("calendarId", date_calendar_id),
-            ("era", date_era),
-            ("eraYear", date_era_year),
-            ("year", date_year),
-            ("month", date_month),
-            ("monthCode", date_month_code),
-            ("day", date_day),
-            ("dayOfWeek", date_day_of_week),
-            ("dayOfYear", date_day_of_year),
-            ("weekOfYear", date_week_of_year),
-            ("yearOfWeek", date_year_of_week),
-            ("daysInWeek", date_days_in_week),
-            ("daysInMonth", date_days_in_month),
-            ("daysInYear", date_days_in_year),
-            ("monthsInYear", date_months_in_year),
-            ("inLeapYear", date_in_leap_year),
-        ],
+        super::dispatch::DATE_GETTERS,
     );
     vm.exit_roots(base);
 }

@@ -5,8 +5,6 @@
 //! CLDR 48 plural rules as compact text, and their form for formatters, which use the rules of
 //! one language again and again.
 
-use smallvec::SmallVec;
-
 use super::super::tables;
 
 const LOCALE_MAP: &str = "af:1:2 ak:3:0 am:4:2 an:1:2 ar:5:2 ars:5:0 as:4:6 asa:1:0 ast:7:2 az:1:8 bal:1:1 be:9:a bem:1:0 bez:1:0 bg:1:2 bho:3:0 blo:b:c bm:2:0 bn:4:6 bo:2:0 br:d:0 brx:1:0 bs:e:2 ca:f:g ce:1:2 ceb:h:0 cgg:1:0 chr:1:0 ckb:1:0 cs:i:2 csw:3:0 cv:b:2 cy:j:k da:l:2 de:7:2 doi:4:0 dsb:m:2 dv:1:0 dz:2:0 ee:1:0 el:1:2 en:7:n eo:1:0 es:o:2 et:7:2 eu:1:2 fa:4:2 ff:p:0 fi:7:2 fil:h:1 fo:1:0 fr:q:1 fur:1:0 fy:7:2 ga:r:1 gd:s:t gl:7:2 gsw:1:2 gu:4:u guw:3:0 gv:v:0 ha:1:0 haw:1:0 he:w:2 hi:4:u hnj:2:0 hr:e:2 hsb:m:2 hu:1:x hy:p:1 ia:7:2 id:2:2 ie:7:2 ig:2:0 ii:2:0 io:7:0 is:y:2 it:f:z iu:A:0 ja:2:2 jbo:2:0 jgo:1:0 jmc:1:0 jv:2:0 ka:1:B kab:p:0 kaj:1:0 kcg:1:0 kde:2:0 kea:2:0 kk:1:C kkj:1:0 kl:1:0 km:2:2 kn:4:2 ko:2:2 kok:4:D ks:1:0 ksb:1:0 ksh:b:0 ku:1:0 kw:E:F ky:1:2 lag:G:0 lb:1:0 lg:1:0 lij:7:H lkt:2:0 lld:f:z ln:3:0 lo:2:1 lt:I:2 lv:J:2 mas:1:0 mg:3:0 mgo:1:0 mk:K:L ml:1:2 mn:1:2 mr:1:D ms:2:1 mt:M:0 my:2:2 nah:1:0 naq:A:0 nb:1:2 nd:1:0 ne:1:N nl:7:2 nn:1:0 nnh:1:0 no:1:2 nqo:2:0 nr:1:0 nso:3:0 ny:1:0 nyn:1:0 om:1:0 or:1:O os:1:0 osa:2:0 pa:3:2 pap:1:0 pcm:4:0 pl:P:2 prg:J:2 ps:1:2 pt:Q:2 pt-PT:f:2 rm:1:0 ro:R:1 rof:1:0 ru:S:2 rwk:1:0 sah:2:0 saq:1:0 sat:A:0 sc:7:z scn:f:H sd:1:2 sdh:1:0 se:A:0 seh:1:0 ses:2:0 sg:2:0 shi:T:0 si:U:2 sk:i:2 sl:V:2 sma:A:0 smi:A:0 smj:A:0 smn:A:0 sms:A:0 sn:1:0 so:1:0 sq:1:W sr:e:2 ss:1:0 ssy:1:0 st:1:0 su:2:0 sv:7:X sw:7:2 syr:1:0 ta:1:2 te:1:2 teo:1:0 th:2:2 ti:3:0 tig:1:0 tk:1:Y tn:1:0 to:2:0 tpi:2:2 tr:1:2 ts:1:0 tzm:Z:0 ug:1:0 uk:S:- ur:7:2 uz:1:2 ve:1:0 vec:f:z vi:2:1 vo:1:0 vun:1:0 wa:3:0 wae:1:0 wo:2:0 xh:1:0 xog:1:0 yi:7:0 yo:2:0 yue:2:2 zh:2:2 zu:4:2";
@@ -146,7 +144,7 @@ struct Term {
     operand: usize,
     modulus: u64,
     negated: bool,
-    ranges: SmallVec<[(u32, u32); 2]>,
+    ranges: Vec<(u32, u32)>,
 }
 
 impl Term {

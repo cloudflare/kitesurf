@@ -109,6 +109,10 @@ impl Entry for Value {
 
 const EMPTY_SLOT: u32 = u32::MAX;
 const MIN_BUCKETS: usize = 16;
+/// Bit 31 of `first` records that an iterator or `forEach` has observed this table.
+/// Until set, `clear` and `compact` can skip allocating `IterState`.
+const ITER_FLAG: u32 = 1 << 31;
+const FIRST_MASK: u32 = !ITER_FLAG;
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -131,13 +135,27 @@ struct IterState {
 
 /// `base + at` is the sequence number of the entry at `at`, except that `seqs` lists the
 /// leading ones when a compaction left gaps. `first` skips the holes a queue leaves in front.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct OrderedTable<E> {
     entries: Vec<E>,
     buckets: Box<[Slot]>,
     live: u32,
     first: u32,
     iter: Option<Box<IterState>>,
+}
+
+impl<E: Clone> Clone for OrderedTable<E> {
+    #[inline(never)]
+    #[optimize(size)]
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            buckets: self.buckets.clone(),
+            live: self.live,
+            first: self.first,
+            iter: self.iter.clone(),
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -148,7 +166,7 @@ impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
         self.entries.len()
     }
 
-    #[inline(always)]
+    #[inline]
     fn buffer_bytes(&self) -> usize {
         let entries = self.entries.capacity() * core::mem::size_of::<E>();
         let buckets = self.buckets.len() * core::mem::size_of::<Slot>();
@@ -159,6 +177,26 @@ impl<E: Entry> super::arena::BufferBytes for OrderedTable<E> {
     }
 }
 impl<E: Entry> OrderedTable<E> {
+    #[inline(always)]
+    pub(crate) fn mark_iterated(&mut self) {
+        self.first |= ITER_FLAG;
+    }
+
+    #[inline(always)]
+    fn has_iter(&self) -> bool {
+        (self.first & ITER_FLAG) != 0
+    }
+
+    #[inline(always)]
+    fn first_idx(&self) -> usize {
+        (self.first & FIRST_MASK) as usize
+    }
+
+    #[inline(always)]
+    fn set_first_idx(&mut self, idx: u32) {
+        self.first = (self.first & ITER_FLAG) | idx;
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.live as usize
     }
@@ -400,19 +438,20 @@ impl<E: Entry> OrderedTable<E> {
 
     /// Clears a small table whose buffers and iterator state box stay unchanged.
     /// Returns `false` when buffers must be freed or iterator state allocated.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn clear_if_small_unchanged(&mut self) -> bool {
         if !self.buckets.is_empty() || self.entries.capacity() > 2 * SCAN_LIMIT {
             return false;
         }
-        let Some(iter) = self.iter.as_deref_mut() else {
-            return self.entries.is_empty();
-        };
-        iter.base += self.entries.len() as u64;
-        iter.seqs.clear();
+        if let Some(iter) = self.iter.as_deref_mut() {
+            iter.base += self.entries.len() as u64;
+            iter.seqs.clear();
+        } else if self.has_iter() && !self.entries.is_empty() {
+            return false;
+        }
         self.entries.clear();
         self.live = 0;
-        self.first = 0;
+        self.set_first_idx(0);
         true
     }
 
@@ -452,9 +491,11 @@ impl<E: Entry> OrderedTable<E> {
         {
             remove_slot_at(&mut self.buckets, hole);
         }
-        while self.entries[self.first as usize].key().is_empty() {
-            self.first += 1;
+        let mut first = self.first_idx();
+        while self.entries[first].key().is_empty() {
+            first += 1;
         }
+        self.set_first_idx(first as u32);
         if self.entries.len() - self.len() <= self.len().max(SCAN_LIMIT) {
             return (false, None);
         }
@@ -475,9 +516,11 @@ impl<E: Entry> OrderedTable<E> {
         {
             remove_slot(&mut self.buckets, hash, at as u32);
         }
-        while self.entries[self.first as usize].key().is_empty() {
-            self.first += 1;
+        let mut first = self.first_idx();
+        while self.entries[first].key().is_empty() {
+            first += 1;
         }
+        self.set_first_idx(first as u32);
         let is_sparse = self.entries.len() - self.len() > self.len().max(SCAN_LIMIT);
         if is_sparse {
             self.compact();
@@ -485,6 +528,7 @@ impl<E: Entry> OrderedTable<E> {
         is_sparse
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn clear(&mut self) {
         let next_base = self.base() + self.entries.len() as u64;
@@ -492,8 +536,8 @@ impl<E: Entry> OrderedTable<E> {
         self.entries.shrink_to(2 * SCAN_LIMIT);
         self.buckets = Box::default();
         self.live = 0;
-        self.first = 0;
-        if next_base == 0 {
+        self.set_first_idx(0);
+        if !self.has_iter() || next_base == 0 {
             self.iter = None;
         } else {
             let iter = self
@@ -511,7 +555,7 @@ impl<E: Entry> OrderedTable<E> {
         if self.iter.is_some() {
             return self.next_live_cold(cursor);
         }
-        let start = (*cursor as usize).max(self.first as usize);
+        let start = (*cursor as usize).max(self.first_idx());
         let &entry = self.entries.get(start)?;
         if !entry.key().is_empty() {
             *cursor = (start + 1) as u64;
@@ -536,7 +580,7 @@ impl<E: Entry> OrderedTable<E> {
         if self.iter.is_some() {
             return None;
         }
-        let start = (cursor as usize).max(self.first as usize);
+        let start = (cursor as usize).max(self.first_idx());
         let &entry = self.entries.get(start)?;
         if entry.key().is_empty() {
             return None;
@@ -578,21 +622,35 @@ impl<E: Entry> OrderedTable<E> {
         } else {
             (seq - base) as usize
         };
-        at.max(self.first as usize)
+        at.max(self.first_idx())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn compact(&mut self) {
+        let track_iter = self.has_iter();
         let mut moved = Vec::with_capacity(self.entries.len());
-        let mut seqs = Vec::with_capacity(self.len());
+        let mut seqs = if track_iter {
+            Vec::with_capacity(self.len())
+        } else {
+            Vec::new()
+        };
+        let mut live_seen = 0u32;
         for (at, entry) in self.entries.iter().enumerate() {
-            moved.push(seqs.len() as u32);
+            moved.push(live_seen);
             if !entry.key().is_empty() {
-                seqs.push(self.seq(at));
+                live_seen += 1;
+                if track_iter {
+                    seqs.push(self.seq(at));
+                }
             }
         }
-        let next_base = self.base() + (self.entries.len() - seqs.len()) as u64;
-        self.first = 0;
+        let next_base = if track_iter {
+            self.base() + (self.entries.len() - seqs.len()) as u64
+        } else {
+            0
+        };
+        self.set_first_idx(0);
         self.entries.retain(|entry| !entry.key().is_empty());
         let oversized = self.entries.capacity() > 4 * self.entries.len();
         if oversized {
@@ -613,8 +671,8 @@ impl<E: Entry> OrderedTable<E> {
                 }
             }
         }
-        let keep_seqs = !seqs.is_empty() && seqs.first() != Some(&next_base);
-        if next_base == 0 && !keep_seqs {
+        let keep_seqs = track_iter && !seqs.is_empty() && seqs.first() != Some(&next_base);
+        if !track_iter || (next_base == 0 && !keep_seqs) {
             self.iter = None;
         } else {
             let iter = self
@@ -700,7 +758,8 @@ mod tests {
 
     impl Model {
         fn new(hash: fn(Value) -> u32) -> Self {
-            let table = SetData::default();
+            let mut table = SetData::default();
+            table.mark_iterated();
             Self { table, hash }
         }
 
@@ -768,7 +827,7 @@ mod tests {
             model.add(key);
         }
         for key in 100..5000 {
-            let head = model.table.entries[model.table.first as usize];
+            let head = model.table.entries[model.table.first_idx()];
             assert_eq!(head, int(key - 100));
             assert_eq!(model.table.next_live(&mut 0), Some(head));
             model.remove(key - 100);
@@ -875,6 +934,7 @@ mod tests {
         table.push((int(3), int(30)), None);
         assert_eq!(table.entries.capacity(), 4);
         assert_eq!(table.len(), 3);
+        table.mark_iterated();
         let mut cursor = 0;
         assert_eq!(table.next_live(&mut cursor), Some((int(1), int(10))));
         assert_eq!(table.next_live(&mut cursor), Some((int(2), int(20))));
@@ -885,5 +945,17 @@ mod tests {
         assert_eq!(table.len(), 0);
         table.push((int(4), int(40)), None);
         assert_eq!(table.next_live(&mut 0), Some((int(4), int(40))));
+    }
+
+    #[test]
+    fn clear_without_iterator_skips_iter_state_allocation() {
+        let mut table = OrderedTable::with_first(int(1));
+        table.push(int(2), None);
+        assert!(table.clear_if_small_unchanged());
+        assert!(table.iter.is_none());
+        assert_eq!(table.len(), 0);
+        table.push(int(3), None);
+        table.clear();
+        assert!(table.iter.is_none());
     }
 }

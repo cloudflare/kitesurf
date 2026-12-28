@@ -5,6 +5,7 @@
 //! `Function.prototype.toString` returns the source text of user functions.
 
 use crate::compiler::lazy_store::LazyPolicy;
+use crate::error::ErrorKind;
 use crate::realm::RealmOptions;
 use crate::value::Value;
 use crate::{DefaultHost, Engine, Realm};
@@ -196,6 +197,30 @@ fn function_to_string_returns_exact_source() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn dynamic_function_source_is_bounded_and_charged() {
+    let huge = "var s = 'a'.repeat(1048576); Function(...Array(65).fill(s))";
+    let error = crate::eval_fresh(huge).expect_err("huge source must be rejected");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert!(
+        error.message.contains("maximum length"),
+        "{}",
+        error.message
+    );
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.fuel = 1;
+    let source = format!("Function('{}')", "a".repeat(128));
+    let error = engine
+        .eval_script(&source)
+        .expect_err("fuel must be charged");
+    assert_eq!(
+        error.message,
+        crate::vm::FUEL_EXHAUSTED_MESSAGE,
+        "{}",
+        error.message
+    );
 }
 
 #[test]

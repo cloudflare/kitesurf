@@ -31,53 +31,10 @@ pub(super) use plural_rules::install_plural_rules;
 pub(super) use relative_time_format::install_relative_time_format;
 pub(super) use segmenter::install_segmenter;
 
-use super::{
-    Host, canonicalize_locale_list, get_option_enum, make_array_owned, options_object, split_fields,
-};
-use crate::builtins::{R, arg, sval, with_roots};
 use crate::value::Value;
 use crate::vm::Vm;
 
-fn split_state(text: &str) -> Vec<String> {
-    split_fields(text)
-}
-fn supported_locales_of_common(
-    vm: &mut Vm,
-    host: Host<'_>,
-    _this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
-    let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let supported: Vec<String> = requested
-        .into_iter()
-        .filter(|tag| tag.split('-').next() != Some("zxx"))
-        .collect();
-    with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(supported.len());
-        for tag in supported {
-            let value = sval(vm, &tag);
-            vm.root_temp(value);
-            values.push(value);
-        }
-        make_array_owned(vm, values)
-    })
-}
-fn valid_numbering(value: &str) -> bool {
-    !value.is_empty()
-        && value.split('-').all(|part| {
-            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
-}
-fn resolved_with_numbering(parsed: &super::LocaleId, numbering_system: &str) -> String {
-    let mut locale = super::resolved_locale_id(parsed);
-    if parsed.keyword("nu").is_some() && parsed.keyword("nu").as_deref() != Some(numbering_system) {
-        locale.remove_keyword("nu");
-    }
-    locale.to_string()
-}
-
+#[inline(never)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_collator(vm, intl);
     install_plural_rules(vm, intl);
@@ -142,6 +99,15 @@ mod tests {
             "true"
         );
         assert_eq!(catches("Intl.supportedValuesOf('units')"), "RangeError");
+    }
+    #[test]
+    fn canonical_locales_length_uses_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine
+            .eval_script("Intl.getCanonicalLocales({length: 4294967295})")
+            .expect_err("length fuel");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     }
     #[test]
     fn locale_object_behavior() {

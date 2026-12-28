@@ -7,14 +7,13 @@
 
 use core::mem::size_of;
 
-use smallvec::SmallVec;
-
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
     Checkpoint, ChunkArena, ChunkBody, ChunkFlags, ExceptionHandler, SpanTable, SpanWriter, entry,
 };
+use crate::compiler::bytecode::fuse::fuse_superinstructions;
 use crate::compiler::emit::FuncCtx;
-use crate::compiler::verify::{fuse_superinstructions, verify_chunk_inner};
+use crate::compiler::verify::verify_chunk_inner;
 use crate::heap::Heap;
 use crate::parser::PError;
 use crate::value::{ChunkId, Value};
@@ -101,7 +100,7 @@ impl PreallocBuffers {
 /// scripts need no more than two.
 #[derive(Default)]
 pub(crate) struct BufferPool {
-    pool: SmallVec<[Buffers; 2]>,
+    pool: Vec<Buffers>,
     prealloc_consts: Vec<Value>,
 }
 

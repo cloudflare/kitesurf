@@ -4,8 +4,9 @@
 
 //! Parser-side lazy metadata: free references and function flags.
 
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+
+use crate::small_map::SmallSet;
 
 use crate::atom::{Atom, AtomTable};
 use crate::compiler::scope::{NameList, collect_block_lexicals, collect_function_vars, pattern_names};
@@ -132,7 +133,7 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        atoms.reserve(source.len() / 256);
+        atoms.reserve(source.len() / 4096);
         let mut lexer = if is_module {
             Lexer::new_module(source)
         } else {
@@ -165,21 +166,23 @@ impl<'a> Parser<'a> {
             strict: strict || is_module,
             is_module,
             module_top_level: true,
+            top_level_code: true,
+            has_top_level_await: false,
             ctx,
             allow_in: true,
             depth: 0,
             safe_depth: floor,
             floor,
             initial_safe,
-            labels: SmallVec::new(),
-            label_names: FxHashSet::default(),
+            labels: Vec::new(),
+            label_names: SmallVec::new(),
             mentions_arguments: false,
             mentions_new_target: false,
             mentions_super: false,
             has_direct_eval: false,
             has_var: false,
             eval_privates: Vec::new(),
-            failed_arrows: FxHashSet::default(),
+            failed_arrows: SmallSet::default(),
             no_arrow_range: (0, 0),
             decode_surrogates: false,
             proposals: false,
@@ -200,6 +203,17 @@ impl<'a> Parser<'a> {
             pending_scope_error: None,
             var_scopes: decl_scope::VarScopeTracker::default(),
         })
+    }
+
+    fn lazy_state_mut(&mut self) -> Option<&mut LazyRefs> {
+        if self.lazy_depth == 0 {
+            return None;
+        }
+        let state = self.lazy_refs.as_deref_mut()?;
+        if state.scopes.is_empty() {
+            return None;
+        }
+        Some(state)
     }
 
     pub(crate) fn enter_lazy_scope(&mut self) {
@@ -291,37 +305,25 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn declare_lazy_name(&mut self, atom: Atom) {
-        if self.lazy_depth == 0 || self.skip_lazy_blocks {
+        if self.skip_lazy_blocks {
             return;
         }
-        let Some(state) = self.lazy_refs.as_deref_mut() else {
+        let Some(state) = self.lazy_state_mut() else {
             return;
         };
-        if state.scopes.is_empty() {
-            return;
-        }
         state.declared_pool.push(atom);
     }
 
     pub(crate) fn declare_lazy_param_name(&mut self, atom: Atom) {
-        if self.lazy_depth == 0 {
-            return;
-        }
-        let Some(state) = self.lazy_refs.as_deref_mut() else {
+        let Some(state) = self.lazy_state_mut() else {
             return;
         };
-        if state.scopes.is_empty() {
-            return;
-        }
         state.declared_pool.push(atom);
     }
 
     /// Records a `var` name in the innermost enclosing function body scope.
     pub(crate) fn declare_lazy_var(&mut self, atom: Atom) {
-        if self.lazy_depth == 0 {
-            return;
-        }
-        let Some(state) = self.lazy_refs.as_deref_mut() else {
+        let Some(state) = self.lazy_state_mut() else {
             return;
         };
         if !state.scopes.iter().any(|scope| scope.is_fn_body) {
@@ -331,16 +333,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn declare_lazy_specials(&mut self, include_arguments: bool) {
-        if self.lazy_depth == 0 {
-            return;
-        }
-        let Some(state) = self.lazy_refs.as_deref_mut() else {
+        let Some(state) = self.lazy_state_mut() else {
             return;
         };
         let own = state.own_names;
-        if state.scopes.is_empty() {
-            return;
-        }
         state.declared_pool.push(own[0]);
         state.declared_pool.push(own[2]);
         if include_arguments {
@@ -350,10 +346,10 @@ impl<'a> Parser<'a> {
 
     /// Marks a nested function declaration for Annex B hoisting, or declares a body-level one.
     pub(crate) fn note_lazy_function_decl(&mut self, name: Option<Atom>) {
-        if self.lazy_depth == 0 || self.skip_lazy_blocks {
+        if self.skip_lazy_blocks {
             return;
         }
-        let Some(state) = self.lazy_refs.as_deref_mut() else {
+        let Some(state) = self.lazy_state_mut() else {
             return;
         };
         let Some(body_idx) = state.scopes.iter().rposition(|scope| scope.is_fn_body) else {
@@ -558,10 +554,7 @@ impl<'a> Parser<'a> {
 
     #[inline]
     pub(crate) fn note_lazy_special(&mut self, index: usize) {
-        if self.lazy_depth == 0 {
-            return;
-        }
-        let Some(state) = self.lazy_refs.as_deref() else {
+        let Some(state) = self.lazy_state_mut() else {
             return;
         };
         let atom = state.own_names[index];
@@ -769,7 +762,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) -> bool {
-        let mut bind_args: SmallVec<[Range; 2]> = SmallVec::new();
+        let mut bind_args: Vec<Range> = Vec::new();
         loop {
             match self.arena.expr(callee).kind {
                 ExprKind::Paren { inner } => callee = inner,

@@ -121,7 +121,7 @@ pub(crate) fn enter_setter(
     }
     if cache.aux() == IcKind::Polymorphic as u32
         && let Some(id) = object.as_object()
-        && let Some(slot) = pic_accessor_slot(cache.slot_or_pic(), vm.heap.shape_of(id))
+        && let Some(slot) = pic_accessor_slot(vm, cache.slot_or_pic(), vm.heap.shape_of(id))
         && let Some(entered) = fast_setter(vm, host, cache, id, value, instr_pc, slot)
     {
         return entered;

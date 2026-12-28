@@ -9,11 +9,10 @@ use crate::error::{ErrorKind, JsError};
 use crate::host::HostHooks;
 use crate::string::{MAX_STRING_UNITS, StringArena, Text, TextBuilder, copy_slice_no_bulk};
 use crate::value::{StringId, Value};
-use crate::vm::frame::FRAME_IS_ROUND;
-use crate::vm::{NATIVE_WORK_PER_STEP, RunStep, TIER_UP_BACK_EDGES, Vm, VmRunGuard};
+use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
 
-use super::super::start::rewind_known;
-use super::{Direct, LoopGuard, pop_frame_for_unwind};
+use super::Direct;
+use super::driver::{self, ActiveKind};
 
 const REPLACE_ASCII_MAX: usize = 512 * 1024;
 const REPLACE_RETAIN_MAX: usize = 64 * 1024;
@@ -160,72 +159,24 @@ fn append_ascii_grow(rep: &mut ActiveReplace, gap: &[u8], val_bytes: &[u8]) -> b
 
 #[cold]
 #[inline(never)]
-fn append_ascii_grow_at(rep: &mut ActiveReplace, cur_start: u32, val_bytes: &[u8]) -> bool {
-    let start = rep.copied as usize;
-    let end = cur_start as usize;
-    let in_ascii = core::mem::take(&mut rep.in_ascii);
-    let ok = match in_ascii.get(start..end) {
-        Some(gap) => append_ascii_grow(rep, gap, val_bytes),
-        None => false,
-    };
-    rep.in_ascii = in_ascii;
-    ok
-}
-
-#[cold]
-#[inline(never)]
-fn append_value_to_out(
-    out: &mut TextBuilder,
+fn append_text_slow(
+    rep: &mut ActiveReplace,
     strings: &StringArena,
     in_text: Text<'_>,
-    copied: u32,
     cur_start: u32,
     value: Value,
 ) -> bool {
-    if let Some(val_id) = value.as_string() {
-        append_string_slow(out, strings, in_text, copied, cur_start, val_id)
+    if !rep.flush_ascii() {
+        return false;
+    }
+    let copied = rep.copied;
+    let ok = if let Some(val_id) = value.as_string() {
+        append_string_slow(&mut rep.out, strings, in_text, copied, cur_start, val_id)
     } else if value.is_bool() || value.is_undefined() || value.is_null() {
-        append_prim_slow(out, strings, in_text, copied, cur_start, value)
+        append_prim_slow(&mut rep.out, strings, in_text, copied, cur_start, value)
     } else {
         false
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn append_value_slow(
-    rep: &mut ActiveReplace,
-    strings: &StringArena,
-    in_bytes: &[u8],
-    cur_start: u32,
-    value: Value,
-) -> bool {
-    if !rep.flush_ascii() {
-        return false;
-    }
-    let in_text = Text::Latin1(in_bytes);
-    let ok = append_value_to_out(&mut rep.out, strings, in_text, rep.copied, cur_start, value);
-    if ok {
-        rep.refresh_ascii_limit();
-    }
-    ok
-}
-
-#[cold]
-#[inline(never)]
-fn append_non_ascii(
-    rep: &mut ActiveReplace,
-    strings: &StringArena,
-    cur_start: u32,
-    value: Value,
-) -> bool {
-    if !rep.flush_ascii() {
-        return false;
-    }
-    let Some(in_text) = strings.text(rep.input) else {
-        return false;
     };
-    let ok = append_value_to_out(&mut rep.out, strings, in_text, rep.copied, cur_start, value);
     if ok {
         rep.refresh_ascii_limit();
     }
@@ -306,7 +257,7 @@ fn next_ascii_slice(
 }
 
 #[inline(always)]
-fn append_ascii_step(
+fn append_ascii_step_impl(
     rep: &mut ActiveReplace,
     strings: &StringArena,
     in_bytes: &[u8],
@@ -317,7 +268,7 @@ fn append_ascii_step(
         .as_string()
         .and_then(|val_id| strings.ascii_bytes(val_id))
     else {
-        return append_value_slow(rep, strings, in_bytes, cur_start, value);
+        return append_text_slow(rep, strings, Text::Latin1(in_bytes), cur_start, value);
     };
     let Some(gap) = in_bytes.get(rep.copied as usize..cur_start as usize) else {
         return false;
@@ -328,39 +279,6 @@ fn append_ascii_step(
         return append_ascii_grow(rep, gap, val_bytes);
     }
     rep.ascii_len = copy_gap_and_val(&mut rep.ascii_buf, pos, gap, val_bytes);
-    true
-}
-
-#[inline(always)]
-fn append_ascii_step_cached(
-    rep: &mut ActiveReplace,
-    strings: &StringArena,
-    cur_start: u32,
-    value: Value,
-) -> bool {
-    let Some(val_bytes) = value
-        .as_string()
-        .and_then(|val_id| strings.ascii_bytes(val_id))
-    else {
-        let in_ascii = core::mem::take(&mut rep.in_ascii);
-        let ok = append_value_slow(rep, strings, &in_ascii, cur_start, value);
-        rep.in_ascii = in_ascii;
-        return ok;
-    };
-    let start = rep.copied as usize;
-    let end_in = cur_start as usize;
-    if start > end_in || end_in > rep.in_ascii.len() {
-        return false;
-    }
-    let pos = rep.ascii_len;
-    let room = rep.ascii_limit.saturating_sub(pos);
-    if end_in.saturating_sub(start).saturating_add(val_bytes.len()) > room {
-        return append_ascii_grow_at(rep, cur_start, val_bytes);
-    }
-    let in_ascii = &rep.in_ascii;
-    let ascii_buf = &mut rep.ascii_buf;
-    let gap = &in_ascii[start..end_in];
-    rep.ascii_len = copy_gap_and_val(ascii_buf, pos, gap, val_bytes);
     true
 }
 
@@ -380,16 +298,8 @@ crate::vm::slot::slot_dispatch!(
 /// Returns false when the driver must consume the value on its slow path.
 #[inline(always)]
 fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
-    let rounds = vm.tier_up.rounds.wrapping_add(1);
-    if (rounds & (TIER_UP_BACK_EDGES - 1)) == 0 || vm.heap.call_limit() == 0 {
+    let Some((rounds, next_fuel)) = super::super::rounds::fast_round_fuel(vm) else {
         return false;
-    }
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
-    } else if vm.fuel <= 1 {
-        return false;
-    } else {
-        Some(vm.fuel - 1)
     };
     let base = reg_base as usize;
     let Vm {
@@ -420,7 +330,10 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let next_idx = idx + 1;
     let next_range = rep.ranges.get(next_idx).map(|r| (r.start, r.end));
     let next_slice = if !rep.in_ascii.is_empty() {
-        if !append_ascii_step_cached(rep, &heap.strings, cur_start, value) {
+        let in_ascii = core::mem::take(&mut rep.in_ascii);
+        let ok = append_ascii_step_impl(rep, &heap.strings, &in_ascii, cur_start, value);
+        rep.in_ascii = in_ascii;
+        if !ok {
             return false;
         }
         rep.copied = cur_end;
@@ -431,7 +344,7 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         let next = extract_next_key(&rep.in_ascii, ns, ne);
         next_ascii_slice(&mut heap.strings, input, next, ns, ne)
     } else if let Some(in_bytes) = heap.strings.ascii_bytes(input) {
-        if !append_ascii_step(rep, &heap.strings, in_bytes, cur_start, value) {
+        if !append_ascii_step_impl(rep, &heap.strings, in_bytes, cur_start, value) {
             return false;
         }
         rep.copied = cur_end;
@@ -442,7 +355,10 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         let next = extract_next_key(in_bytes, ns, ne);
         next_ascii_slice(&mut heap.strings, input, next, ns, ne)
     } else {
-        if !append_non_ascii(rep, &heap.strings, cur_start, value) {
+        let Some(in_text) = heap.strings.text(input) else {
+            return false;
+        };
+        if !append_text_slow(rep, &heap.strings, in_text, cur_start, value) {
             return false;
         }
         rep.copied = cur_end;
@@ -455,10 +371,7 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some((ns, _)) = next_range else {
         return false;
     };
-    tier_up.rounds = rounds;
-    if let Some(left) = next_fuel {
-        *fuel = left;
-    }
+    super::super::rounds::commit_round(tier_up, fuel, rounds, next_fuel);
     if let Some([m, at, inp]) = regs.get_mut(base + 1..base + 4) {
         *m = Value::from_string(next_slice);
         *at = Value::from_i32(ns as i32);
@@ -470,9 +383,29 @@ fn step_replace_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     #[cfg(test)]
     {
         let reg_end = frames.last().map_or(0, |frame| frame.reg_end() as usize);
-        if let Some(unwritten) = regs.get_mut(end_reg..reg_end) {
-            unwritten.fill(Value::from_i32(-559_038_737));
-        }
+        super::super::rounds::poison_unwritten(regs, end_reg, reg_end);
+    }
+    true
+}
+
+/// Reserves `extra` more units in `out` and appends the gap before `cur_start`.
+#[cold]
+#[inline(never)]
+fn push_gap_slow(
+    out: &mut TextBuilder,
+    in_text: Text<'_>,
+    copied: u32,
+    cur_start: u32,
+    extra: usize,
+) -> bool {
+    let gap = in_text.range(&(copied..cur_start));
+    let gap_len = gap.len();
+    let total = gap_len.saturating_add(extra);
+    if out.len().saturating_add(total) > MAX_STRING_UNITS as usize || !out.try_reserve(total) {
+        return false;
+    }
+    if gap_len != 0 {
+        out.push_text(gap);
     }
     true
 }
@@ -487,15 +420,9 @@ fn append_string_slow(
     cur_start: u32,
     val_id: StringId,
 ) -> bool {
-    let gap = in_text.range(&(copied..cur_start));
-    let gap_len = gap.len();
     let val_len = strings.len(val_id) as usize;
-    let total = gap_len.saturating_add(val_len);
-    if out.len().saturating_add(total) > MAX_STRING_UNITS as usize || !out.try_reserve(total) {
+    if !push_gap_slow(out, in_text, copied, cur_start, val_len) {
         return false;
-    }
-    if gap_len != 0 {
-        out.push_text(gap);
     }
     if val_len != 0 {
         out.push_string(strings, val_id);
@@ -513,14 +440,8 @@ fn append_prim_slow(
     cur_start: u32,
     value: Value,
 ) -> bool {
-    let gap = in_text.range(&(copied..cur_start));
-    let gap_len = gap.len();
-    let total = gap_len.saturating_add(16);
-    if out.len().saturating_add(total) > MAX_STRING_UNITS as usize || !out.try_reserve(total) {
+    if !push_gap_slow(out, in_text, copied, cur_start, 16) {
         return false;
-    }
-    if gap_len != 0 {
-        out.push_text(gap);
     }
     out.push_primitive(strings, value);
     true
@@ -530,16 +451,13 @@ struct ActiveReplaceGuard<'a> {
     vm: &'a mut Vm,
     saved: Option<Box<ActiveReplace>>,
     callers: usize,
-    active: (usize, usize, usize, u32),
+    active: driver::ActiveFrame,
 }
 
 impl Drop for ActiveReplaceGuard<'_> {
     fn drop(&mut self) {
-        while self.vm.frames.len() > self.callers {
-            pop_frame_for_unwind(self.vm);
-        }
-        let (body, code, upvals, upvals_len) = self.active;
-        crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
+        driver::pop_frames(self.vm, self.callers);
+        driver::restore_active_frame(self.active);
         if let Some(saved) = self.saved.take() {
             self.vm.active_replace = Some(saved);
         } else if let Some(slot) = self.vm.active_replace.as_deref_mut() {
@@ -561,55 +479,15 @@ impl Drop for ActiveReplaceGuard<'_> {
     }
 }
 
-fn sync_replace_frame(vm: &mut Vm) {
-    let reg_base = vm.top_reg_base();
-    let frame_depth = vm.frames.len();
-    if let Some(rep) = vm.active_replace.as_deref_mut() {
-        rep.reg_base = reg_base;
-        rep.frame_depth = frame_depth;
-    }
-}
-
-/// Refreshes the static active-frame cells from the current top frame.
-/// Keeps nested loops and accessor calls reading the frame they are running.
-#[inline(always)]
-fn sync_active_frame(vm: &mut Vm) {
-    let Some(frame) = vm.frames.last().copied() else {
-        return;
-    };
-    if frame.body() == 0 {
-        return;
-    }
-    let _ = crate::vm::dispatch_cold::Resume::at_regs(vm.regs.as_mut_ptr(), &frame);
-}
-
-/// Pushes the replace callback frame, syncs active cells, and seeds its match slice.
+/// Seeds a replace round's match registers at `base` with the slice for its range.
 /// Nothing allocates or reaches a safe point between slicing and the register write.
-#[inline(never)]
-fn push_replace_frame(
-    vm: &mut Vm,
-    direct: &Direct,
-    input: StringId,
-    start: u32,
-    end: u32,
-) -> Result<(), JsError> {
-    direct.push(
-        vm,
-        [
-            Value::UNDEFINED,
-            Value::from_i32(start as i32),
-            Value::from_string(input),
-        ],
-        FRAME_IS_ROUND,
-    )?;
-    sync_replace_frame(vm);
-    sync_active_frame(vm);
-    let base = vm.top_reg_base();
+fn seed_replace_frame(vm: &mut Vm, base: usize, input: StringId, start: u32, end: u32) {
     let slice = vm.heap.strings.slice_match_cached(input, start, end);
-    if let Some(slot) = vm.regs.get_mut(base + 1) {
-        *slot = Value::from_string(slice);
+    if let Some([m, at, inp]) = vm.regs.get_mut(base + 1..base + 4) {
+        *m = Value::from_string(slice);
+        *at = Value::from_i32(start as i32);
+        *inp = Value::from_string(input);
     }
-    Ok(())
 }
 
 #[cold]
@@ -704,10 +582,8 @@ fn consume_replace_slow(
     {
         None
     } else {
-        while vm.frames.len() > callers {
-            pop_frame_for_unwind(vm);
-        }
-        sync_active_frame(vm);
+        driver::pop_frames(vm, callers);
+        driver::sync_active_frame(vm);
         let base = vm.enter_roots();
         vm.root_temp(value);
         let result = crate::builtins::to_str(vm, host, value);
@@ -733,12 +609,7 @@ fn run_replace_driver(
     callers: usize,
 ) -> Result<Value, JsError> {
     let ranges = core::mem::take(ranges);
-    let active = (
-        crate::vm::slot::active_body(),
-        crate::vm::slot::active_code(),
-        crate::vm::slot::active_upvals(),
-        crate::vm::slot::active_upvals_len(),
-    );
+    let active = driver::capture_active_frame();
     let reuse = vm
         .active_replace
         .as_deref()
@@ -830,65 +701,55 @@ fn run_replace_driver(
         let range = &rep.ranges[0];
         (range.start, range.end)
     };
-    push_replace_frame(guard.vm, direct, input, first_start, first_end)?;
+    let first_args = [
+        Value::UNDEFINED,
+        Value::from_i32(first_start as i32),
+        Value::from_string(input),
+    ];
+    let base = driver::next_round(
+        guard.vm,
+        direct,
+        callers,
+        &first_args,
+        ActiveKind::Replace,
+        true,
+    )?;
+    seed_replace_frame(guard.vm, base, input, first_start, first_end);
     let roots = guard.vm.heap.roots.len();
-    loop {
-        let step = guard.vm.run_bytecode(host);
-        guard.vm.heap.roots.truncate(roots);
-        let RunStep::Return(value) = step else {
-            continue;
-        };
-        if guard.vm.pending_error.is_some() || guard.vm.pending_throw.is_some() {
-            return Err(guard.vm.take_failure(host));
-        }
-        if guard.vm.pending_thrown_error.is_some() {
-            guard.vm.clear_pending_thrown();
-        }
-        if guard
-            .vm
-            .active_replace
-            .as_deref()
-            .is_none_or(|rep| rep.index >= rep.ranges.len())
-        {
-            break;
-        }
-        consume_replace_slow(guard.vm, host, input, value, callers)?;
-        if guard
-            .vm
-            .active_replace
-            .as_deref()
-            .is_none_or(|rep| rep.index >= rep.ranges.len())
-        {
-            break;
-        }
-        guard.vm.safe_point(host);
-        guard.vm.tier_up.rounds = guard.vm.tier_up.rounds.wrapping_add(1);
-        if guard.vm.fuel != u64::MAX {
-            guard.vm.charge_work(NATIVE_WORK_PER_STEP)?;
-        }
-        let (next_start, next_end) = {
-            let rep = guard.vm.active_replace.as_deref().expect("active replace");
-            let range = &rep.ranges[rep.index];
-            (range.start, range.end)
-        };
-        if guard.vm.frames.len() > callers {
-            rewind_known(guard.vm, 3, usize::from(direct.params));
-            sync_active_frame(guard.vm);
-            let base = guard.vm.top_reg_base();
-            let next_slice = guard
-                .vm
-                .heap
-                .strings
-                .slice_match_cached(input, next_start, next_end);
-            if let Some([m, at, inp]) = guard.vm.regs.get_mut(base + 1..base + 4) {
-                *m = Value::from_string(next_slice);
-                *at = Value::from_i32(next_start as i32);
-                *inp = Value::from_string(input);
+    let mut on_return =
+        |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value| -> Result<bool, JsError> {
+            let done = vm
+                .active_replace
+                .as_deref()
+                .is_none_or(|rep| rep.index >= rep.ranges.len());
+            if done {
+                return Ok(true);
             }
-        } else {
-            push_replace_frame(guard.vm, direct, input, next_start, next_end)?;
-        }
-    }
+            consume_replace_slow(vm, host, input, value, callers)?;
+            let done = vm
+                .active_replace
+                .as_deref()
+                .is_none_or(|rep| rep.index >= rep.ranges.len());
+            if done {
+                return Ok(true);
+            }
+            driver::step_round(vm, host, true)?;
+            let (next_start, next_end) = {
+                let rep = vm.active_replace.as_deref().expect("active replace");
+                let range = &rep.ranges[rep.index];
+                (range.start, range.end)
+            };
+            let next_args = [
+                Value::UNDEFINED,
+                Value::from_i32(next_start as i32),
+                Value::from_string(input),
+            ];
+            let base =
+                driver::next_round(vm, direct, callers, &next_args, ActiveKind::Replace, true)?;
+            seed_replace_frame(vm, base, input, next_start, next_end);
+            Ok(false)
+        };
+    driver::run_loop(guard.vm, host, roots, &mut on_return)?;
     let (mut out, mut ascii_buf, ascii_len, in_ascii, copied) = {
         let rep = guard
             .vm
@@ -959,31 +820,10 @@ pub(crate) fn replace_in_loop(
     input: StringId,
     ranges: &mut Vec<Range<u32>>,
 ) -> Result<Option<Value>, JsError> {
-    super::super::super::slot::with_slot(vm, |vm| {
-        vm.clear_pending_thrown();
-        let Some(direct) =
-            Direct::new(vm, function, Value::UNDEFINED).filter(|direct| direct.bound.is_empty())
-        else {
-            return Ok(None);
-        };
-        if !vm.enter_stack_guard(1) {
-            return Ok(None);
-        }
-        let base_roots = vm.enter_roots();
-        vm.root_temp(function);
-        vm.root_temp(direct.this);
-        vm.root_temp(Value::from_string(input));
-        let callers = vm.frames.len();
-        let mut loop_guard = LoopGuard {
-            run: VmRunGuard::new(vm, callers),
-            entered: true,
-        };
-        let result = run_replace_driver(loop_guard.run.vm, host, &direct, input, ranges, callers);
-        loop_guard.run.armed = false;
-        drop(loop_guard);
-        vm.exit_roots(base_roots);
-        result.map(Some)
-    })
+    let mut run = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, direct: &Direct, callers: usize| {
+        run_replace_driver(vm, host, direct, input, ranges, callers)
+    };
+    driver::with_direct_loop(vm, host, function, &[Value::from_string(input)], &mut run)
 }
 
 #[cfg(test)]

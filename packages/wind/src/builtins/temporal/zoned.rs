@@ -70,151 +70,6 @@ fn zoned_compare(
     Ok(Value::from_i32(one.compare_instant(&two) as i32))
 }
 
-fn get_epoch_milliseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_number(
-        read_zoned(vm, this)?.epoch_milliseconds() as f64,
-    ))
-}
-
-fn get_epoch_nanoseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    let ns = read_zoned(vm, this)?.epoch_nanoseconds().as_i128();
-    Ok(Value::from_bigint(
-        vm.heap.alloc_bigint(crate::bigint::BigInt::from(ns)),
-    ))
-}
-
-fn get_time_zone_id(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    let zdt = read_zoned(vm, this)?;
-    let id = zdt.time_zone().identifier().map_err(temporal_error)?;
-    Ok(text_value(vm, &id))
-}
-
-fn get_calendar_id(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let zdt = read_zoned(vm, this)?;
-    Ok(text_value(vm, zdt.calendar().identifier()))
-}
-
-fn get_offset(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let zdt = read_zoned(vm, this)?;
-    Ok(text_value(vm, &zdt.offset()))
-}
-
-fn get_offset_nanoseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_number(
-        read_zoned(vm, this)?.offset_nanoseconds() as f64,
-    ))
-}
-
-fn get_hours_in_day(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_number(
-        read_zoned(vm, this)?
-            .hours_in_day()
-            .map_err(temporal_error)?,
-    ))
-}
-
-macro_rules! zoned_int_getter {
-    ($name:ident, |$z:ident| $expr:expr) => {
-        fn $name(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-            let $z = read_zoned(vm, this)?;
-            Ok(Value::from_i32($expr as i32))
-        }
-    };
-}
-
-zoned_int_getter!(get_year, |z| z.year());
-zoned_int_getter!(get_month, |z| z.month());
-zoned_int_getter!(get_day, |z| z.day());
-zoned_int_getter!(get_hour, |z| z.hour());
-zoned_int_getter!(get_minute, |z| z.minute());
-zoned_int_getter!(get_second, |z| z.second());
-zoned_int_getter!(get_millisecond, |z| z.millisecond());
-zoned_int_getter!(get_microsecond, |z| z.microsecond());
-zoned_int_getter!(get_nanosecond, |z| z.nanosecond());
-zoned_int_getter!(get_day_of_week, |z| z.day_of_week());
-zoned_int_getter!(get_day_of_year, |z| z.day_of_year());
-zoned_int_getter!(get_days_in_week, |z| z.days_in_week());
-zoned_int_getter!(get_days_in_month, |z| z.days_in_month());
-zoned_int_getter!(get_days_in_year, |z| z.days_in_year());
-zoned_int_getter!(get_months_in_year, |z| z.months_in_year());
-
-fn get_month_code(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let code = read_zoned(vm, this)?.month_code();
-    Ok(text_value(vm, code.as_str()))
-}
-
-fn get_week_of_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_zoned(vm, this)?.week_of_year() {
-        Some(value) => Value::from_i32(i32::from(value)),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_year_of_week(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(match read_zoned(vm, this)?.year_of_week() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_in_leap_year(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(bool_value(read_zoned(vm, this)?.in_leap_year()))
-}
-
-fn get_era(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_zoned(vm, this)?.era() {
-        Some(value) => text_value(vm, value.as_str()),
-        None => Value::UNDEFINED,
-    })
-}
-
-fn get_era_year(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(match read_zoned(vm, this)?.era_year() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-}
-
 fn zoned_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let zdt = read_zoned(vm, this)?;
     let fields_object = partial_temporal_object(vm, host, arg(args, 0))?;
@@ -476,15 +331,7 @@ fn zoned_to_json(
     Ok(text_value(vm, &string))
 }
 
-fn zoned_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    zoned_to_json(vm, host, this, args)
-}
-
+#[inline(never)]
 pub(crate) fn install_zoned(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -510,40 +357,11 @@ pub(crate) fn install_zoned(vm: &mut Vm, temporal: ObjectId) {
             ("toPlainTime", zoned_to_plain_time, 0),
             ("toPlainDateTime", zoned_to_plain_date_time, 0),
             ("toString", zoned_to_string, 0),
-            ("toLocaleString", zoned_to_locale_string, 0),
+            ("toLocaleString", zoned_to_json, 0),
             ("toJSON", zoned_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("epochMilliseconds", get_epoch_milliseconds),
-            ("epochNanoseconds", get_epoch_nanoseconds),
-            ("timeZoneId", get_time_zone_id),
-            ("calendarId", get_calendar_id),
-            ("offset", get_offset),
-            ("offsetNanoseconds", get_offset_nanoseconds),
-            ("hoursInDay", get_hours_in_day),
-            ("era", get_era),
-            ("eraYear", get_era_year),
-            ("year", get_year),
-            ("month", get_month),
-            ("monthCode", get_month_code),
-            ("day", get_day),
-            ("dayOfWeek", get_day_of_week),
-            ("dayOfYear", get_day_of_year),
-            ("weekOfYear", get_week_of_year),
-            ("yearOfWeek", get_year_of_week),
-            ("daysInWeek", get_days_in_week),
-            ("daysInMonth", get_days_in_month),
-            ("daysInYear", get_days_in_year),
-            ("monthsInYear", get_months_in_year),
-            ("inLeapYear", get_in_leap_year),
-            ("hour", get_hour),
-            ("minute", get_minute),
-            ("second", get_second),
-            ("millisecond", get_millisecond),
-            ("microsecond", get_microsecond),
-            ("nanosecond", get_nanosecond),
-        ],
+        super::dispatch::ZONED_GETTERS,
     );
     vm.exit_roots(base);
 }

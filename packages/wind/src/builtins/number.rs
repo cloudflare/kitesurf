@@ -185,6 +185,7 @@ fn boolean_to_string(
 }
 /// Installs the `Boolean` constructor, prototype methods, and boxed prototype.
 #[optimize(size)]
+#[inline(never)]
 pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<()> {
     let Some(proto) = vm.intrinsics.boolean_proto else {
         return Ok(());
@@ -613,11 +614,13 @@ const CONSTANTS: [(&str, f64); 8] = [
 ];
 
 #[optimize(size)]
+#[inline(never)]
 fn install_proto_methods(vm: &mut Vm, host: &mut BuiltinHost, proto: Value) {
     meta::install_methods(vm, host, proto, PROTO_METHODS);
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_static_constants(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) {
     for (name, value) in CONSTANTS {
         super::set_prop(vm, host, constructor, name, Value::from_f64(value));
@@ -625,6 +628,7 @@ fn install_static_constants(vm: &mut Vm, host: &mut BuiltinHost, constructor: Va
 }
 
 #[optimize(size)]
+#[inline(never)]
 fn install_static_methods(vm: &mut Vm, host: &mut BuiltinHost, constructor: Value) -> R<()> {
     meta::install_methods(vm, host, constructor, STATIC_METHODS);
     let parse_int_spec = MethodSpec::named("parseInt", number_parse_int, 2);
@@ -644,6 +648,7 @@ fn install_static_methods(vm: &mut Vm, host: &mut BuiltinHost, constructor: Valu
 
 /// Installs `Number` constants, statics, and prototype methods.
 #[optimize(size)]
+#[inline(never)]
 pub fn install_number_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let mut host = BuiltinHost;
     let proto = intrinsics.number_proto.or(vm.intrinsics.number_proto);

@@ -34,6 +34,69 @@ pub(crate) use checks::{
 };
 pub(crate) use array_like::stored_length;
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
+pub(crate) const PROXY_TRAP_SLOTS: usize = 16;
+
+/// One direct-mapped cached handler trap. `shape_proto` matches `ObjHeader`'s first u64
+/// (handler shape + `[[Prototype]]`), and `epoch` guards mutations on the prototype chain.
+#[derive(Clone, Copy)]
+pub(crate) struct ProxyTrapEntry {
+    pub(crate) key: u64,
+    pub(crate) shape_proto: u64,
+    pub(crate) epoch: u64,
+    pub(crate) trap: Value,
+}
+
+impl ProxyTrapEntry {
+    pub(crate) const EMPTY: Self = Self {
+        key: 0,
+        shape_proto: 0,
+        epoch: 0,
+        trap: Value::UNDEFINED,
+    };
+}
+
+#[inline(always)]
+fn trap_cache_slot(handler: u32, idx: usize) -> usize {
+    let mixed = handler.wrapping_mul(0x9E37_79B1) ^ (idx as u32).wrapping_mul(0x85EB_CA6B);
+    ((mixed >> 16) as usize) & (PROXY_TRAP_SLOTS - 1)
+}
+
+#[inline(always)]
+pub(crate) fn probe_cached_trap(
+    vm: &Vm,
+    handler: u32,
+    idx: usize,
+    shape_proto: u64,
+) -> Option<Option<Value>> {
+    let table = vm.proto_cache.proxy_traps.as_deref()?;
+    let entry = &table[trap_cache_slot(handler, idx)];
+    let key = u64::from(handler) | ((idx as u64) << 32);
+    if entry.key != key
+        || entry.shape_proto != shape_proto
+        || entry.epoch != vm.heap.shapes.global_proto_epoch()
+    {
+        return None;
+    }
+    let trap = entry.trap;
+    Some((!trap.is_nullish()).then_some(trap))
+}
+
+/// Caches a trap read from the handler's prototype chain, guarded by the handler's
+/// shape+prototype word and the global prototype epoch.
+pub(crate) fn cache_trap(vm: &mut Vm, handler: u32, idx: usize, shape_proto: u64, trap: Value) {
+    let key = u64::from(handler) | ((idx as u64) << 32);
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    let table = vm
+        .proto_cache
+        .proxy_traps
+        .get_or_insert_with(|| Box::new([ProxyTrapEntry::EMPTY; PROXY_TRAP_SLOTS]));
+    table[trap_cache_slot(handler, idx)] = ProxyTrapEntry {
+        key,
+        shape_proto,
+        epoch,
+        trap,
+    };
+}
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
 }
@@ -64,28 +127,26 @@ fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && flags.is_some_and(|flags| flags.0 & non_ctor == 0)
 }
 fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
-    let mut current = value;
-    loop {
-        let Some(id) = current.as_object() else {
-            return false;
+    let current = value;
+    let Some(id) = current.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy {
+        return if construct {
+            header.flags & FLAG_CTOR != 0
+        } else {
+            header.flags & FLAG_CALLABLE != 0
         };
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy {
-            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                return false;
-            };
-            current = data.target;
-            continue;
+    }
+    match header.kind {
+        ObjectKind::Closure => !construct || closure_constructible(vm, header),
+        ObjectKind::NativeFn => !construct || header.flags & CTOR_FLAGS == FLAG_CTOR,
+        ObjectKind::Host => {
+            let callable = header.flags & FLAG_CALLABLE != 0;
+            callable && (!construct || header.flags & FLAG_CTOR != 0)
         }
-        return match header.kind {
-            ObjectKind::Closure => !construct || closure_constructible(vm, header),
-            ObjectKind::NativeFn => !construct || header.flags & CTOR_FLAGS == FLAG_CTOR,
-            ObjectKind::Host => {
-                let callable = header.flags & FLAG_CALLABLE != 0;
-                callable && (!construct || header.flags & FLAG_CTOR != 0)
-            }
-            _ => !construct && header.flags & FLAG_CALLABLE != 0,
-        };
+        _ => !construct && header.flags & FLAG_CALLABLE != 0,
     }
 }
 pub(crate) fn is_callable_value(vm: &Vm, value: Value) -> bool {
@@ -118,6 +179,7 @@ fn call_function_weighted(
     }
     vm.call_value_weighted(callee, this, args, host, weight)
 }
+#[cold]
 fn call_trap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -125,6 +187,9 @@ fn call_trap(
     handler: Value,
     args: &[Value],
 ) -> R<Value> {
+    if let Some(result) = crate::vm::call_plain_trap(vm, host, trap, handler, args) {
+        return result;
+    }
     call_function_weighted(vm, host, trap, handler, args, 2)
 }
 pub(crate) fn construct_function(
@@ -162,14 +227,20 @@ fn get_trap(
     handler: Value,
     atom: Atom,
 ) -> R<Option<Value>> {
-    let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
-        return Err(err(
-            ErrorKind::RangeError,
-            "Maximum call stack size exceeded",
-        ));
+    let value = if let Some(handler_id) = handler.as_object()
+        && let Some(value) = plain_object::read_cached(vm, handler_id, atom)
+    {
+        value
+    } else {
+        let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
+            return Err(err(
+                ErrorKind::RangeError,
+                "Maximum call stack size exceeded",
+            ));
+        };
+        let vm = &mut *guard.vm;
+        object_get(vm, host, handler, atom, handler)?
     };
-    let vm = &mut *guard.vm;
-    let value = object_get(vm, host, handler, atom, handler)?;
     if value.is_nullish() {
         return Ok(None);
     }
@@ -248,6 +319,9 @@ fn create_proxy(
         let mut header = ObjHeader::new(ObjectKind::Proxy);
         if target_has_call(vm, target) {
             header.flags |= FLAG_CALLABLE;
+        }
+        if is_constructor_value(vm, target) {
+            header.flags |= FLAG_CTOR;
         }
         header.shape = ShapeId::PROXY;
         header.payload = u64::from(raw);
@@ -339,6 +413,7 @@ fn proxy_revocable(
     })
 }
 /// Installs the global `Proxy` constructor and `Proxy.revocable`.
+#[inline(never)]
 pub fn install_proxy_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let proxy = ctor(vm, host, "Proxy", proxy_ctor, None);
@@ -357,6 +432,10 @@ pub fn install_proxy_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     vm.exit_roots(base);
 }
+fn enter_proxy_guard(vm: &mut Vm) -> R<crate::vm::NativeCallGuard<'_>> {
+    crate::vm::NativeCallGuard::enter(vm)
+        .ok_or_else(|| err(ErrorKind::RangeError, "Maximum call stack size exceeded"))
+}
 /// Implements the `Proxy` `[[Apply]]` internal method and its trap.
 pub fn proxy_apply(
     vm: &mut Vm,
@@ -365,6 +444,8 @@ pub fn proxy_apply(
     this_value: Value,
     args: &[Value],
 ) -> R<Value> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_temp(this_value);
@@ -408,6 +489,8 @@ pub fn proxy_construct(
     args: &[Value],
     new_target: Value,
 ) -> R<Value> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_temp(new_target);
@@ -472,6 +555,8 @@ fn proxy_get_slow(
     atom: Atom,
     receiver: Value,
 ) -> R<Value> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_temp(receiver);
@@ -512,6 +597,8 @@ fn proxy_set_slow(
     value: Value,
     receiver: Value,
 ) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_temp(value);
@@ -541,6 +628,8 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
 #[cold]
 #[inline(never)]
 fn proxy_has_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_atom(atom);
@@ -575,6 +664,8 @@ fn proxy_delete_property_slow(
     id: ObjectId,
     atom: Atom,
 ) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_atom(atom);
@@ -937,6 +1028,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         let mut non_configurable: Vec<Value> = Vec::new();
         let mut configurable: Vec<Value> = Vec::new();
         for &key in &target_keys {
+            vm.charge_work(1)?;
             let Ok(atom) = key_to_atom(vm, host, key) else {
                 continue;
             };
@@ -952,8 +1044,13 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         if extensible && non_configurable.is_empty() {
             return Ok(trap_result);
         }
-        let mut unchecked = trap_result.clone();
+        let mut unchecked: Vec<Value> = Vec::new();
+        unchecked
+            .try_reserve_exact(trap_result.len())
+            .map_err(|_| err(ErrorKind::RangeError, "Proxy ownKeys result is too large"))?;
+        unchecked.extend_from_slice(&trap_result);
         for &key in &non_configurable {
+            vm.charge_work(unchecked.len().max(1) as u64)?;
             let Some(position) = key_position(vm, &unchecked, key) else {
                 let text = quoted_value(vm, key);
                 return Err(error_parts(
@@ -970,6 +1067,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
             return Ok(trap_result);
         }
         for &key in &configurable {
+            vm.charge_work(unchecked.len().max(1) as u64)?;
             let Some(position) = key_position(vm, &unchecked, key) else {
                 let text = quoted_value(vm, key);
                 return Err(error_parts(

@@ -15,7 +15,7 @@ use super::regexp_cache::{
     RegExpMatch, advance_string_index, alloc_regexp, escape_regexp_pattern, escape_regexp_source,
     parse_regexp_flags_from_heap,
 };
-use plain::{Part, Replacement, parts_of};
+use plain::{Part, Replacement, Units, parts_of};
 use super::{
     FALSE, R, TRUE, alloc_proto, arg, err, fresh_object, make_array, make_array_owned, sval,
     to_bool, to_num, to_str, with_roots,
@@ -103,7 +103,7 @@ fn data_prop(vm: &mut Vm, host: H<'_>, target: V, name: &str, value: V) -> R<()>
     Ok(())
 }
 #[rustfmt::skip]
-fn is_regexp(vm: &mut Vm, host: H<'_>, value: V) -> R<bool> {
+pub(crate) fn is_regexp(vm: &mut Vm, host: H<'_>, value: V) -> R<bool> {
     let Some(id) = value.as_object() else { return Ok(false); };
     let matcher = sym_prop(vm, host, value, SYMBOL_MATCH)?;
     if !matcher.is_undefined() { return Ok(to_bool(vm, matcher)); }
@@ -151,6 +151,7 @@ fn str_arg(vm: &mut Vm, host: H<'_>, root: V, value: V) -> R<Sid> {
 }
 
 /// Installs the RegExp constructor, prototype accessors, and methods.
+#[inline(never)]
 pub fn install_regexp_builtins(vm: &mut Vm) {
     install_regexp_builtins_core(vm);
 }
@@ -164,6 +165,7 @@ pub fn install_regexp_builtins_core(vm: &mut Vm) {
 
 #[rustfmt::skip]
 #[optimize(size)]
+#[inline(never)]
 fn install_into_vm(vm: &mut Vm) -> R<()> {
     let proto = match vm.intrinsics.regexp_proto { Some(p) => p, None => { let p = alloc_proto(vm, vm.intrinsics.object_proto); vm.intrinsics.regexp_proto = Some(p); p } };
     vm.root_temp(V::from_object(proto));
@@ -749,7 +751,11 @@ fn substitute(
     captures: &[Option<Vec<u16>>],
     named: V,
 ) -> R<Vec<u16>> {
-    let parts = parts_of(&job.template, captures.len(), !named.is_undefined());
+    let parts = parts_of(
+        Units::Wide(&job.template),
+        captures.len(),
+        !named.is_undefined(),
+    );
     let input = &job.input_units;
     let end = pos.saturating_add(matched.len()).min(input.len());
     let mut out = Vec::with_capacity(job.template.len());

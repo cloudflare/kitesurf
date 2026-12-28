@@ -10,14 +10,15 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use super::buf::{
-    inline_value_ok, is_plain_ordinary, write_i32_to_buf, write_quoted_words_cur, write_scalar_cur,
+    JsonBuf, inline_value_ok, is_plain_ordinary, write_i32_to_buf, write_quoted_words_cur,
+    write_scalar_cur,
 };
 use super::stringify::{
-    FastError, Mode, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
-    write_string, write_utf16_json,
+    FastError, Indent, JsonSink, Serializer, is_latin1_key, write_escaped, write_json_key,
+    write_utf16_json,
 };
 use super::{Ctx, is_callable};
-use crate::atom::{Atom, format_u32};
+use crate::atom::{Atom, AtomTable, format_u32};
 use crate::cold_sort::cold_sort_indices;
 use crate::heap::{ElementsKind, Heap, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
@@ -26,7 +27,7 @@ use crate::vm::name_lists::{JsonLayoutEntry, JsonPlainLayout, JsonShapePlan};
 use crate::vm::name_lists::{NameLists, JSON_LAYOUTS};
 
 pub(super) enum ShapeWalk {
-    Inline(SmallVec<[(Atom, u16); 16]>),
+    Inline(SmallVec<[(Atom, u16); 8]>),
     Indexed,
 }
 
@@ -42,7 +43,7 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b'{');
         let mut first = true;
         self.write_planned_object(id, header, ctx, depth, &mut first, layouts, false)?;
-        if self.gap.is_empty() {
+        if self.indent.is_empty() {
             self.out.push_ascii_byte(b'}');
         } else {
             self.finish_object(first, depth);
@@ -104,7 +105,6 @@ impl Serializer<'_> {
             }
             return result;
         }
-        let direct = self.mode.is_direct();
         let slot = NameLists::json_layout_slot(header.shape);
         let mut route = 0u8;
         {
@@ -113,10 +113,10 @@ impl Serializer<'_> {
             };
             if arr[slot].shape != header.shape {
                 arr[slot].shape = header.shape;
-                arr[slot].plan = build_shape_plan(header.shape, ctx, direct);
+                arr[slot].plan = build_shape_plan(header.shape, ctx);
             }
             match &arr[slot].plan {
-                JsonShapePlan::Plain(layout) if layout.ascii && self.gap.is_empty() => {}
+                JsonShapePlan::Plain(layout) if layout.ascii && self.indent.is_empty() => {}
                 JsonShapePlan::Plain(_) => route = 1,
                 JsonShapePlan::Fallback => return Err(FastError::Fallback),
                 JsonShapePlan::Indexed | JsonShapePlan::Empty => route = 2,
@@ -151,11 +151,7 @@ impl Serializer<'_> {
         let result = if route == 2 {
             self.write_indexed_object(id, header, ctx, depth, first, layouts)
         } else if let Some(owned) = owned {
-            if self.gap.is_empty() {
-                self.write_layout(id, header, ctx, depth, first, &owned, layouts)
-            } else {
-                self.write_layout_formatted(id, header, ctx, depth, first, &owned, layouts)
-            }
+            self.write_layout(id, header, ctx, depth, first, &owned, layouts)
         } else {
             Ok(())
         };
@@ -175,7 +171,12 @@ impl Serializer<'_> {
             return false;
         };
         let h = ctx.heap.header(obj_id);
-        let (op, ap, opp, app) = self.direct_protos();
+        let (op, ap, opp, app) = (
+            self.object_proto,
+            self.array_proto,
+            self.object_proto_plain,
+            self.array_proto_plain,
+        );
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
             return true;
         }
@@ -186,7 +187,7 @@ impl Serializer<'_> {
     }
 
     fn finish_object(&mut self, first: bool, depth: usize) {
-        if !first && !self.gap.is_empty() {
+        if !first {
             self.newline_indent(depth);
         }
         self.out.push_ascii_byte(b'}');
@@ -197,13 +198,9 @@ impl Serializer<'_> {
         shape: ShapeId,
         ctx: &Ctx<'_>,
     ) -> Result<ShapeWalk, FastError> {
-        let slots = collect_shape_slots(ctx.heap, shape, self.mode.is_direct())?;
-        for &(atom, _) in &slots {
-            if let Some(key) = ctx.atoms.resolve(atom)
-                && array_index(key).is_some()
-            {
-                return Ok(ShapeWalk::Indexed);
-            }
+        let slots = collect_shape_slots(ctx.heap, shape, true)?;
+        if has_index_key(ctx.atoms, &slots) {
+            return Ok(ShapeWalk::Indexed);
         }
         Ok(ShapeWalk::Inline(slots))
     }
@@ -220,7 +217,7 @@ impl Serializer<'_> {
         mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         for &(atom, offset) in slots {
-            let value = read_plain_property(ctx.heap, id, header, offset);
+            let value = read_plain_property_fast(ctx.heap, id, header, offset);
             if self.is_omitted_property(value, ctx)? {
                 continue;
             }
@@ -255,14 +252,7 @@ impl Serializer<'_> {
                 ctx.heap.cells.get(base..base + words)
             })
             .flatten();
-        let (array_proto, array_proto_plain) = match &self.mode {
-            Mode::Direct {
-                array_proto,
-                array_proto_plain,
-                ..
-            } => (*array_proto, *array_proto_plain),
-            Mode::Raw | Mode::Picked { .. } => (None, false),
-        };
+        let (array_proto, array_proto_plain) = (self.array_proto, self.array_proto_plain);
         for (idx, &(entry_start, entry_end, offset)) in layout.entries[start..].iter().enumerate() {
             let value = match inline_cells {
                 Some(cells) => Value(cells[usize::from(offset >> 1)][usize::from(offset & 1)]),
@@ -274,13 +264,7 @@ impl Serializer<'_> {
             if let Some(obj_id) = value.as_object() {
                 let obj_header = ctx.heap.header(obj_id);
                 if is_callable(&obj_header) {
-                    if self.mode.is_direct()
-                        && (is_exotic(&obj_header)
-                            || has_own(ctx.heap, &obj_header, Atom::TO_JSON)
-                            || !self.is_plain_proto(ctx.heap, obj_header.proto))
-                    {
-                        return Err(FastError::Fallback);
-                    }
+                    self.check_callable_omitted(&obj_header, ctx)?;
                     continue;
                 }
                 let key =
@@ -317,114 +301,74 @@ impl Serializer<'_> {
             let key = &layout.bytes[entry_start as usize + usize::from(*first)..entry_end as usize];
             self.out.push_ascii(key);
             *first = false;
-            if value.is_i32() {
-                self.push_i32(value.as_i32_unchecked());
-            } else if let Some(text) = value.as_string() {
-                write_string(&mut self.out, text, ctx.heap);
-            } else if value.is_f64() {
-                self.push_f64(value.as_f64_unchecked());
-            } else if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-            } else if value.is_null() {
-                self.out.push_ascii(b"null");
-            } else if value.is_bigint() {
-                self.bigint_error::<()>()?;
-            } else {
-                self.write_value(value, ctx, depth + 1, None)?;
-            }
+            self.write_scalar_fast(value, ctx, depth)?;
         }
         Ok(None)
     }
 
-    #[rustfmt::skip]
-    #[cold] #[inline(never)]
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn write_layout(&mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>, depth: usize,
-        first: &mut bool, layout: &JsonPlainLayout,
-        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>) -> Result<(), FastError> {
-        if !self.gap.is_empty() {
-            return self.write_layout_formatted(id, header, ctx, depth, first, layout, layouts);
-        }
+    fn write_layout(
+        &mut self,
+        id: ObjectId,
+        header: &ObjHeader,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        first: &mut bool,
+        layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
+    ) -> Result<(), FastError> {
+        let formatted = !self.indent.is_empty();
         for &(start, end, offset) in layout.entries.iter() {
             let value = read_plain_property_fast(ctx.heap, id, header, offset);
-            if value.is_undefined() || value.is_symbol() { continue; }
+            if value.is_undefined() || value.is_symbol() {
+                continue;
+            }
             if let Some(obj_id) = value.as_object() {
                 let oh = ctx.heap.header(obj_id);
                 if is_callable(&oh) {
-                    if self.mode.is_direct() && (is_exotic(&oh)
-                        || has_own(ctx.heap, &oh, Atom::TO_JSON)
-                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
-                        return Err(FastError::Fallback);
-                    }
+                    self.check_callable_omitted(&oh, ctx)?;
                     continue;
                 }
-                let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
-                if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
+                self.write_layout_key(layout, start, end, *first, formatted, depth);
                 *first = false;
                 self.write_object_with_header(obj_id, &oh, ctx, depth + 1, layouts.as_deref_mut())?;
                 continue;
             }
-            let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
-            if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
+            self.write_layout_key(layout, start, end, *first, formatted, depth);
             *first = false;
-            if value.is_i32() { self.push_i32(value.as_i32_unchecked()); }
-            else if let Some(text) = value.as_string() {
-                write_string(&mut self.out, text, ctx.heap);
-            }
-            else if value.is_f64() { self.push_f64(value.as_f64_unchecked()); }
-            else if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-            } else if value.is_null() { self.out.push_ascii(b"null"); }
-            else if value.is_bigint() { self.bigint_error::<()>()?; }
-            else { self.write_value(value, ctx, depth + 1, None)?; }
+            self.write_scalar_fast(value, ctx, depth)?;
         }
         Ok(())
     }
 
-    #[rustfmt::skip]
+    fn write_layout_key(
+        &mut self,
+        layout: &JsonPlainLayout,
+        start: u32,
+        end: u32,
+        first: bool,
+        formatted: bool,
+        depth: usize,
+    ) {
+        if formatted {
+            self.write_member_separator(first, depth);
+        }
+        let skip = if formatted { 1 } else { usize::from(first) };
+        let key = &layout.bytes[start as usize + skip..end as usize];
+        if layout.ascii {
+            self.out.push_ascii(key);
+        } else {
+            self.out.push_latin1(key);
+        }
+        if formatted {
+            self.out.push_ascii_byte(b' ');
+        }
+    }
+
+    #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn write_layout_formatted(&mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>,
-        depth: usize, first: &mut bool, layout: &JsonPlainLayout,
-        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>) -> Result<(), FastError> {
-        for &(start, end, offset) in layout.entries.iter() {
-            let value = read_plain_property_fast(ctx.heap, id, header, offset);
-            if value.is_undefined() || value.is_symbol() { continue; }
-            if let Some(obj_id) = value.as_object() {
-                let oh = ctx.heap.header(obj_id);
-                if is_callable(&oh) {
-                    if self.mode.is_direct() && (is_exotic(&oh)
-                        || has_own(ctx.heap, &oh, Atom::TO_JSON)
-                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
-                        return Err(FastError::Fallback);
-                    }
-                    continue;
-                }
-                self.write_member_separator(*first, depth); *first = false;
-                let key = &layout.bytes[start as usize + 1..end as usize];
-                if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
-                self.out.push_byte(b' ');
-                self.write_object_with_header(obj_id, &oh, ctx, depth + 1, layouts.as_deref_mut())?;
-                continue;
-            }
-            self.write_member_separator(*first, depth); *first = false;
-            let key = &layout.bytes[start as usize + 1..end as usize];
-            if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
-            self.out.push_byte(b' ');
-            if value.is_i32() { self.push_i32(value.as_i32_unchecked()); }
-            else if let Some(text) = value.as_string() {
-                write_string(&mut self.out, text, ctx.heap);
-            }
-            else if value.is_f64() { self.push_f64(value.as_f64_unchecked()); }
-            else if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-            } else if value.is_null() { self.out.push_ascii(b"null"); }
-            else if value.is_bigint() { self.bigint_error::<()>()?; }
-            else { self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?; }
-        }
-        Ok(())
-    }
-
     fn write_indexed_object(
         &mut self,
         id: ObjectId,
@@ -435,17 +379,17 @@ impl Serializer<'_> {
         mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         if header.kind == ObjectKind::BoxedString {
-            self.write_characters(id, ctx, depth, first);
+            write_characters(&mut self.out, &self.indent, ctx.heap, id, depth, first);
         }
-        let named = self.named_members(id, header, ctx)?;
-        let indexed = indexed_members(ctx, header, &named);
+        let named = named_members(ctx.heap, id, header, true)?;
+        let indexed = indexed_members(ctx.heap, ctx.atoms, header, &named);
         for (index, value) in indexed {
             if self.is_omitted_property(value, ctx)? {
                 continue;
             }
             self.write_member_separator(*first, depth);
             *first = false;
-            self.push_index_key(index);
+            push_index_key(&mut self.out, index);
             self.write_colon();
             self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
         }
@@ -465,66 +409,6 @@ impl Serializer<'_> {
         Ok(())
     }
 
-    fn push_index_key(&mut self, index: u32) {
-        let mut buffer = [0u8; 10];
-        let digits = format_u32(index, &mut buffer);
-        self.out.push_ascii_byte(b'"');
-        self.out.push_ascii(digits.as_bytes());
-        self.out.push_ascii_byte(b'"');
-    }
-
-    fn write_characters(&mut self, id: ObjectId, ctx: &Ctx<'_>, depth: usize, first: &mut bool) {
-        let text = ctx.heap.get_inline(id, 0).and_then(Value::as_string);
-        let units = text.map_or_else(Vec::new, |text| ctx.heap.strings.code_units(text));
-        for (index, &unit) in units.iter().enumerate() {
-            self.write_member_separator(*first, depth);
-            *first = false;
-            self.push_index_key(index as u32);
-            self.write_colon();
-            write_utf16_json(&mut self.out, &[unit]);
-        }
-    }
-
-    fn named_members(
-        &self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-    ) -> Result<Vec<(Atom, Value)>, FastError> {
-        let direct = self.mode.is_direct();
-        if header.shape == ShapeId::DICT {
-            let dict = ctx
-                .heap
-                .dict_of(header)
-                .and_then(|dict| ctx.heap.dicts.get_raw(dict.raw()));
-            let Some(dict) = dict else {
-                return Ok(Vec::new());
-            };
-            if direct && dict.contains_key(Atom::TO_JSON) {
-                return Err(FastError::Fallback);
-            }
-            let mut members = Vec::new();
-            for entry in dict.iter() {
-                if entry.atom.is_symbol() || !entry.flags.contains(PropertyFlags::ENUMERABLE) {
-                    continue;
-                }
-                if entry.flags.is_accessor() {
-                    if direct {
-                        return Err(FastError::Fallback);
-                    }
-                    continue;
-                }
-                members.push((entry.atom, entry.value));
-            }
-            return Ok(members);
-        }
-        let slots = collect_shape_slots(ctx.heap, header.shape, direct)?;
-        Ok(slots
-            .into_iter()
-            .map(|(atom, offset)| (atom, read_plain_property(ctx.heap, id, header, offset)))
-            .collect())
-    }
-
     fn is_omitted_property(&mut self, value: Value, ctx: &Ctx<'_>) -> Result<bool, FastError> {
         if value.is_undefined() || value.is_symbol() {
             return Ok(true);
@@ -536,23 +420,17 @@ impl Serializer<'_> {
         if !is_callable(&header) {
             return Ok(false);
         }
-        if self.mode.is_direct()
-            && (is_exotic(&header)
-                || has_own(ctx.heap, &header, Atom::TO_JSON)
-                || !self.is_plain_proto(ctx.heap, header.proto))
-        {
-            return Err(FastError::Fallback);
-        }
+        self.check_callable_omitted(&header, ctx)?;
         Ok(true)
     }
 }
 
-fn collect_shape_slots(
+pub(super) fn collect_shape_slots(
     heap: &Heap,
     shape: ShapeId,
-    direct: bool,
-) -> Result<SmallVec<[(Atom, u16); 16]>, FastError> {
-    let mut slots: SmallVec<[(Atom, u16); 16]> = SmallVec::new();
+    strict: bool,
+) -> Result<SmallVec<[(Atom, u16); 8]>, FastError> {
+    let mut slots: SmallVec<[(Atom, u16); 8]> = SmallVec::new();
     let mut cursor = shape;
     while cursor.is_dynamic()
         && let Some(data) = heap.shapes.shape(cursor)
@@ -560,14 +438,14 @@ fn collect_shape_slots(
         let atom = data.last_atom();
         let slot = data.last_slot();
         cursor = data.parent().unwrap_or(ShapeId::EMPTY);
-        if direct && atom == Atom::TO_JSON {
+        if strict && atom == Atom::TO_JSON {
             return Err(FastError::Fallback);
         }
         if atom.is_symbol() || !slot.flags.contains(PropertyFlags::ENUMERABLE) {
             continue;
         }
         if slot.flags.is_accessor() {
-            if direct {
+            if strict {
                 return Err(FastError::Fallback);
             }
             continue;
@@ -578,8 +456,81 @@ fn collect_shape_slots(
     Ok(slots)
 }
 
-pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePlan {
-    let Ok(slots) = collect_shape_slots(ctx.heap, shape, direct) else {
+pub(super) fn named_members(
+    heap: &Heap,
+    id: ObjectId,
+    header: &ObjHeader,
+    strict: bool,
+) -> Result<Vec<(Atom, Value)>, FastError> {
+    if header.shape == ShapeId::DICT {
+        let dict = heap
+            .dict_of(header)
+            .and_then(|dict| heap.dicts.get_raw(dict.raw()));
+        let Some(dict) = dict else {
+            return Ok(Vec::new());
+        };
+        if strict && dict.contains_key(Atom::TO_JSON) {
+            return Err(FastError::Fallback);
+        }
+        let mut members = Vec::new();
+        for entry in dict.iter() {
+            if entry.atom.is_symbol() || !entry.flags.contains(PropertyFlags::ENUMERABLE) {
+                continue;
+            }
+            if entry.flags.is_accessor() {
+                if strict {
+                    return Err(FastError::Fallback);
+                }
+                continue;
+            }
+            members.push((entry.atom, entry.value));
+        }
+        return Ok(members);
+    }
+    let slots = collect_shape_slots(heap, header.shape, strict)?;
+    Ok(slots
+        .into_iter()
+        .map(|(atom, offset)| (atom, read_plain_property_fast(heap, id, header, offset)))
+        .collect())
+}
+
+pub(super) fn has_index_key(atoms: &AtomTable, slots: &[(Atom, u16)]) -> bool {
+    slots.iter().any(|&(atom, _)| {
+        atoms
+            .resolve(atom)
+            .is_some_and(|key| array_index(key).is_some())
+    })
+}
+
+pub(super) fn push_index_key(out: &mut JsonBuf, index: u32) {
+    let mut buffer = [0u8; 10];
+    let digits = format_u32(index, &mut buffer);
+    out.push_ascii_byte(b'"');
+    out.push_ascii(digits.as_bytes());
+    out.push_ascii_byte(b'"');
+}
+
+pub(super) fn write_characters(
+    out: &mut JsonBuf,
+    indent: &Indent<'_>,
+    heap: &Heap,
+    id: ObjectId,
+    depth: usize,
+    first: &mut bool,
+) {
+    let text = heap.get_inline(id, 0).and_then(Value::as_string);
+    let units = text.map_or_else(Vec::new, |text| heap.strings.code_units(text));
+    for (index, &unit) in units.iter().enumerate() {
+        indent.member_separator(out, *first, depth);
+        *first = false;
+        push_index_key(out, index as u32);
+        indent.colon(out);
+        write_utf16_json(out, &[unit]);
+    }
+}
+
+pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>) -> JsonShapePlan {
+    let Ok(slots) = collect_shape_slots(ctx.heap, shape, true) else {
         return JsonShapePlan::Fallback;
     };
     let mut bytes: Vec<u8> = Vec::new();
@@ -612,46 +563,16 @@ pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> J
     }))
 }
 
-fn push_key_latin1(bytes: &mut Vec<u8>, key: &str) {
-    bytes.push(b',');
-    bytes.push(b'"');
+pub(super) fn push_key_latin1(bytes: &mut Vec<u8>, key: &str) {
+    bytes.extend_from_slice(b",\"");
     if key.is_ascii() {
-        push_latin1_json_bytes(bytes, key.as_bytes());
+        write_escaped::<Vec<u8>, false>(bytes, key.as_bytes());
     } else {
         for character in key.chars() {
-            push_key_byte(bytes, character as u8);
+            JsonSink::push_escaped(bytes, character as u8);
         }
     }
-    bytes.push(b'"');
-    bytes.push(b':');
-}
-
-fn push_latin1_json_bytes(bytes: &mut Vec<u8>, raw: &[u8]) {
-    let mut index = 0;
-    while index < raw.len() {
-        let run = super::scan_ascii_stop::<false>(&raw[index..]);
-        if run > 0 {
-            bytes.extend_from_slice(&raw[index..index + run]);
-            index += run;
-        }
-        if index >= raw.len() {
-            break;
-        }
-        push_key_byte(bytes, raw[index]);
-        index += 1;
-    }
-}
-
-fn push_key_byte(bytes: &mut Vec<u8>, byte: u8) {
-    match byte {
-        b'"' => bytes.extend_from_slice(b"\\\""),
-        b'\\' => bytes.extend_from_slice(b"\\\\"),
-        0..=0x1F => {
-            let (escape, len) = control_escape(byte);
-            bytes.extend_from_slice(&escape[..len]);
-        }
-        _ => bytes.push(byte),
-    }
+    bytes.extend_from_slice(b"\":");
 }
 
 // A typed array keeps its elements outside the object, and dictionary arrays can hold elements
@@ -662,7 +583,7 @@ pub(crate) fn needs_lookup(header: &ObjHeader) -> bool {
         || (header.kind == ObjectKind::Array && header.shape == ShapeId::DICT)
 }
 
-fn array_index(key: &str) -> Option<u32> {
+pub(super) fn array_index(key: &str) -> Option<u32> {
     let digit = key.as_bytes().first()?.is_ascii_digit();
     if !digit || key.len() > 10 || (key.len() > 1 && key.starts_with('0')) {
         return None;
@@ -672,14 +593,15 @@ fn array_index(key: &str) -> Option<u32> {
 
 // An object can hold integer keys both as elements and as names, depending on how they were
 // added, so both sources are merged. An element wins because lookups read it first.
-fn indexed_members(
-    ctx: &Ctx<'_>,
+pub(super) fn indexed_members(
+    heap: &Heap,
+    atoms: &AtomTable,
     header: &ObjHeader,
     named: &[(Atom, Value)],
 ) -> Vec<(u32, Value)> {
     let elements = header
         .elements
-        .and_then(|elements| ctx.heap.elements.get(elements));
+        .and_then(|elements| heap.elements.get(elements));
     let mut members: Vec<(u32, Value)> = match elements {
         Some(ElementsKind::Sparse(map)) => {
             map.iter().map(|(&index, &value)| (index, value)).collect()
@@ -691,7 +613,7 @@ fn indexed_members(
     };
     members.retain(|(_, value)| !value.is_empty());
     members.extend(named.iter().filter_map(|&(atom, value)| {
-        let index = array_index(ctx.atoms.resolve(atom)?)?;
+        let index = array_index(atoms.resolve(atom)?)?;
         Some((index, value))
     }));
     // The original position breaks index ties, so an element stays ahead of a named duplicate.
@@ -704,22 +626,8 @@ fn indexed_members(
     members
 }
 
-pub(crate) fn read_plain_property(
-    heap: &Heap,
-    id: ObjectId,
-    header: &ObjHeader,
-    offset: u16,
-) -> Value {
-    if offset < u16::from(header.inline_cap) {
-        let inline = heap.get_inline(id, offset as u8);
-        return inline.unwrap_or(Value::UNDEFINED);
-    }
-    let index = u32::from(offset) - u32::from(header.inline_cap);
-    heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
-}
-
 #[inline]
-pub(super) fn read_plain_property_fast(
+pub(crate) fn read_plain_property_fast(
     heap: &Heap,
     id: ObjectId,
     header: &ObjHeader,

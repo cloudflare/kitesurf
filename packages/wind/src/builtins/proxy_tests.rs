@@ -600,6 +600,71 @@ fn proxied_array_methods_traps_order_and_errors() {
 }
 
 #[test]
+fn callable_proxy_flags_and_deep_construct_chain() {
+    let rows: &[(&str, &str)] = &[
+        ("typeof new Proxy(function(){}, {})", "function"),
+        ("typeof new Proxy({}, {})", "object"),
+        (
+            "var r = Proxy.revocable(function(){}, {}); r.revoke(); typeof r.proxy",
+            "function",
+        ),
+        (
+            "var p = function(){}; for (var i = 0; i < 200; i++) p = new Proxy(p, {}); typeof p",
+            "function",
+        ),
+        (
+            "var p = function(){}; for (var i = 0; i < 100; i++) p = new Proxy(p, {}); typeof new p()",
+            "object",
+        ),
+        (
+            "var p = function(){}; for (var i = 0; i < 5000; i++) p = new Proxy(p, {}); \
+             var out; try { new p(); out = 'ok'; } catch (e) { out = e.name; } out",
+            "ok",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn proxy_own_keys_and_array_like_charge_native_work() {
+    let mut realm = crate::Realm::new().expect("realm");
+    let mut host = crate::DefaultHost;
+    let keys: String = (0..40)
+        .map(|i| format!("k{i}:{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "new Proxy({{{keys}}}, {{ ownKeys: function (t) {{ return Reflect.ownKeys(t); }} }})"
+    );
+    let proxy = realm
+        .vm
+        .eval_source_named(&mut host, &source, None)
+        .expect("proxy");
+    let id = proxy.as_object().expect("object");
+    realm.vm.fuel = 2;
+    let error =
+        super::proxy_own_keys(&mut realm.vm, &mut host, id).expect_err("ownKeys must charge fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    realm.vm.fuel = u64::MAX;
+    assert_eq!(
+        super::proxy_own_keys(&mut realm.vm, &mut host, id)
+            .expect("ownKeys")
+            .len(),
+        40
+    );
+    let array_like = realm
+        .vm
+        .eval_source_named(&mut host, "({ length: 1000 })", None)
+        .expect("array-like");
+    realm.vm.fuel = 1;
+    let error = super::create_list_from_array_like(&mut realm.vm, &mut host, array_like, false)
+        .expect_err("array-like must charge fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
+
+#[test]
 fn fast_proxy_nested_revoked_and_deep_recursion() {
     let source = r#"
 (() => {
@@ -631,6 +696,106 @@ fn fast_proxy_nested_revoked_and_deep_recursion() {
         concat!(
             "1|og:indexOf,ig:indexOf,og:length,ig:length,ih:0,og:0,ig:0,",
             "ih:1,og:1,ig:1|TypeError|RangeError|RangeError"
+        )
+    );
+}
+
+#[test]
+fn proxy_traps_on_handler_prototype_cache_and_invalidate() {
+    let source = "var log = []; \
+        var proto = { \
+            get: function (t, k) { log.push('g:' + k); return 'proto:' + k; }, \
+            set: function (t, k, v) { log.push('s:' + k); t[k] = v; return true; }, \
+            has: function (t, k) { log.push('h:' + k); return k === 'a'; } \
+        }; \
+        var handler = Object.create(proto); \
+        var target = { a: 1 }; \
+        var p = new Proxy(target, handler); \
+        var r = []; \
+        r.push(p.a, p.a, 'a' in p, p.a); \
+        proto.get = function () { return 'changed'; }; \
+        r.push(p.a); \
+        delete proto.get; \
+        r.push(p.a); \
+        handler.get = function () { return 'shadow'; }; \
+        r.push(p.a); \
+        delete handler.get; \
+        r.push(p.a); \
+        proto.get = function (t, k) { return 'back:' + k; }; \
+        r.push(p.a); \
+        p.a = 5; \
+        r.push(target.a); \
+        proto.set = function (t, k, v) { t[k] = v * 2; return true; }; \
+        p.a = 3; \
+        r.push(target.a); \
+        proto.has = function () { return false; }; \
+        r.push('a' in p); \
+        Object.setPrototypeOf(handler, { \
+            get: function (t, k) { return 'replaced:' + k; }, \
+            has: function () { return true; } \
+        }); \
+        r.push(p.a, 'a' in p, target.a, log.join(',')); \
+        r.join('|')";
+    assert_eq!(
+        eval(source),
+        "proto:a|proto:a|true|proto:a|changed|1|shadow|1|back:a|5|6|false|replaced:a|true|6|g:a,g:a,h:a,g:a,s:a"
+    );
+}
+
+#[test]
+fn proxy_trap_cache_preserves_revoked_invariants_and_nested_proxies() {
+    let source = "var attempt = function (fn) { \
+            try { return 'ok:' + fn(); } catch (e) { return e.name + ':' + e.message; } }; \
+        var t = {}; \
+        Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false }); \
+        var handler = Object.create({ \
+            get: function () { return 2; }, \
+            set: function () { return true; }, \
+            has: function () { return false; } \
+        }); \
+        var p = new Proxy(t, handler); \
+        var get1 = attempt(function () { return Reflect.get(p, 'x'); }); \
+        var get2 = attempt(function () { return Reflect.get(p, 'x'); }); \
+        var set1 = attempt(function () { return Reflect.set(p, 'x', 2); }); \
+        var set2 = attempt(function () { return Reflect.set(p, 'x', 2); }); \
+        var has1 = attempt(function () { return Reflect.has(p, 'x'); }); \
+        var has2 = attempt(function () { return Reflect.has(p, 'x'); }); \
+        var rev = Proxy.revocable({ y: 1 }, Object.create({ get: function () { return 2; } })); \
+        var before = rev.proxy.y; \
+        rev.revoke(); \
+        var revGet = attempt(function () { return rev.proxy.y; }); \
+        var revSet = attempt(function () { rev.proxy.y = 2; return true; }); \
+        var revHas = attempt(function () { return 'y' in rev.proxy; }); \
+        var inner = new Proxy({ z: 1 }, Object.create({ \
+            get: function (t, k) { return 'inner:' + k; } \
+        })); \
+        var outer = new Proxy(inner, Object.create({ \
+            get: function (t, k) { return t[k]; } \
+        })); \
+        var nested = [outer.z, outer.z, Reflect.get(outer, 'z')].join(','); \
+        [get1, get2, set1, set2, has1, has2, before, revGet, revSet, revHas, nested].join('|')";
+    assert_eq!(
+        eval(source),
+        concat!(
+            "TypeError:'get' on proxy: property 'x' is a read-only and non-configurable data ",
+            "property on the proxy target but the proxy did not return its actual value ",
+            "(expected '1' but got '2')|",
+            "TypeError:'get' on proxy: property 'x' is a read-only and non-configurable data ",
+            "property on the proxy target but the proxy did not return its actual value ",
+            "(expected '1' but got '2')|",
+            "TypeError:'set' on proxy: trap returned truish for property 'x' which exists in ",
+            "the proxy target as a non-configurable and non-writable data property with a ",
+            "different value|",
+            "TypeError:'set' on proxy: trap returned truish for property 'x' which exists in ",
+            "the proxy target as a non-configurable and non-writable data property with a ",
+            "different value|",
+            "TypeError:'has' on proxy: trap returned falsish for property 'x' which exists in ",
+            "the proxy target as non-configurable|",
+            "TypeError:'has' on proxy: trap returned falsish for property 'x' which exists in ",
+            "the proxy target as non-configurable|",
+            "2|TypeError:Cannot perform operation on a revoked proxy|",
+            "TypeError:Cannot perform operation on a revoked proxy|",
+            "TypeError:Cannot perform operation on a revoked proxy|inner:z,inner:z,inner:z"
         )
     );
 }

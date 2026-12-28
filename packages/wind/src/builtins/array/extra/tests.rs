@@ -484,3 +484,33 @@ fn join_and_to_locale_string_respect_to_primitive_and_array_overrides() {
         assert_eq!(eval(&call), *expected, "{source}");
     }
 }
+
+#[test]
+fn flat_descriptor_depths_species_and_array_like() {
+    assert_eq!(
+        eval("[Array.prototype.flat.length, Array.prototype.flat.name].join('|')"),
+        "0|flat"
+    );
+    assert_eq!(
+        eval(
+            "[JSON.stringify([1,[2,[3]]].flat(0)),\
+              JSON.stringify([1,[2,[3]]].flat(-1)),\
+              JSON.stringify([1,[2,[3]]].flat(NaN)),\
+              JSON.stringify([1,[2,[3]]].flat(undefined)),\
+              JSON.stringify([1,[2,[3]]].flat(1)),\
+              JSON.stringify([1,[2,[3]]].flat(Infinity))].join('|')"
+        ),
+        "[1,[2,[3]]]|[1,[2,[3]]]|[1,[2,[3]]]|[1,2,[3]]|[1,2,[3]]|[1,2,3]"
+    );
+    assert_eq!(
+        eval(
+            "(function(){class Sub extends Array{} var f=new Sub([1,2],[3]).flat(); \
+              return (f instanceof Sub)+'|'+JSON.stringify(f);})()"
+        ),
+        "true|[1,2,3]"
+    );
+    assert_eq!(
+        eval("JSON.stringify(Array.prototype.flat.call({length:2,0:[1,2],1:3}))"),
+        "[1,2,3]"
+    );
+}

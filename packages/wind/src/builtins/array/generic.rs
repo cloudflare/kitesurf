@@ -15,8 +15,8 @@ use crate::builtins::{
 };
 use crate::error::ErrorKind;
 use crate::heap::{
-    ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjectKind,
-    ObjHeader,
+    DenseView, ElementsKind, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS,
+    ObjectKind, ObjHeader,
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
@@ -30,10 +30,17 @@ use super::index_key;
 /// Returns the dense elements of a plain array, or of an unmapped `arguments` object, whose own
 /// data `length` matches the count in that storage. Nothing else can be read element by element
 /// without the property protocol.
+#[inline(always)]
 pub(super) fn slice_source_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     if let Some(elements) = super::concat::plain_array_elements(vm, value) {
         return Some(elements);
     }
+    slice_source_elements_other(vm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary
@@ -82,7 +89,7 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     if let Some(id) = object.as_object()
         && vm.heap.kind_of(id) == ObjectKind::BoxedString
     {
-        boxed_string::store_characters(vm, id);
+        boxed_string::store_characters(vm, id)?;
     }
     Ok(object)
 }
@@ -361,14 +368,14 @@ fn range_has_holes(vm: &Vm, id: ObjectId, range: core::ops::Range<u64>) -> bool 
     else {
         return false;
     };
-    match kind {
-        ElementsKind::Sparse(_) => true,
-        ElementsKind::PackedValues(data) => {
+    match kind.as_dense() {
+        None => true,
+        Some(DenseView::Values(data)) => {
             let end = range.end.min(data.len() as u64) as usize;
             let start = range.start.min(end as u64) as usize;
             data[start..end].iter().any(|value| value.is_empty())
         }
-        _ => false,
+        Some(_) => false,
     }
 }
 
@@ -867,14 +874,14 @@ pub(super) fn define_values(
 
 pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectId>) -> R<Value> {
     if args.is_empty() {
-        return Ok(array_with_len_proto(vm, 0, proto));
+        return array_with_len_proto(vm, 0, proto);
     }
     if args.len() == 1 {
         if let Some(len) = args[0].as_i32() {
             if len < 0 {
                 return Err(err(ErrorKind::RangeError, "Invalid array length"));
             }
-            return Ok(array_with_len_proto(vm, len as u32, proto));
+            return array_with_len_proto(vm, len as u32, proto);
         }
         if let Some(number) = args[0].as_f64() {
             if !number.is_finite()
@@ -884,7 +891,7 @@ pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectI
             {
                 return Err(err(ErrorKind::RangeError, "Invalid array length"));
             }
-            return Ok(array_with_len_proto(vm, number as u32, proto));
+            return array_with_len_proto(vm, number as u32, proto);
         }
     }
     make_array_owned_proto(vm, args.to_vec(), proto)

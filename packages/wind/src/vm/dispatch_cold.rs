@@ -41,17 +41,18 @@ impl Resume {
     /// reading it back from the stack of frames would only take longer.
     #[inline(always)]
     pub(super) fn at(vm: &mut Vm, frame: &CallFrame) -> Self {
-        Self::at_regs(vm.regs.as_mut_ptr(), frame)
+        let regs = vm.regs.as_mut_ptr();
+        Self::at_regs(vm, regs, frame)
     }
     /// Builds a `Resume` from a pre-fetched register base so callers holding a frame reference
     /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
     #[inline(always)]
-    pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
+    pub(super) fn at_regs(vm: &Vm, regs: *mut Value, frame: &CallFrame) -> Self {
         let (ptrs, pc_upvals) = (frame.ptrs(), frame.pc_upvals());
         let regs = regs.wrapping_add(frame.reg_base() as usize);
         let pin = Pin { regs };
         slot::set_active_body(ptrs.body());
-        let code = pin.body().code.as_ptr();
+        let code = pin.body(vm).code.as_ptr();
         let (upvals, upvals_len) = (ptrs.upvals(), (pc_upvals >> 32) as u32);
         slot::set_active_rest(code.expose_provenance(), upvals, upvals_len);
         let pc = code.wrapping_add(pc_upvals as u32 as usize);
@@ -114,35 +115,50 @@ impl Pin {
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
-    pub(super) fn body<'a>(self) -> &'a ChunkBody {
-        active_chunk_body()
+    pub(super) fn body(self, vm: &Vm) -> &ChunkBody {
+        active_chunk_body(vm)
     }
     #[inline(always)]
-    pub(super) fn const_at(self, index: usize) -> Value {
+    pub(super) fn const_at(self, vm: &Vm, index: usize) -> Value {
         // SAFETY: verify_chunk bounds every const index, and the consts slice
         // stays resident with the body.
-        unsafe { *self.body().consts.as_ptr().add(index) }
+        unsafe { *self.body(vm).consts.as_ptr().add(index) }
     }
     #[inline(always)]
     pub(super) fn raw(self, vm: &mut Vm) -> super::ic::RawView {
+        let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
         super::ic::RawView {
-            cells: vm.heap.cells.as_mut_ptr() as *mut u64,
-            pics: self.body().pics.as_ptr(),
+            cells,
+            pics: self.body(vm).pics.as_ptr(),
         }
     }
     /// Refers to the cache where it is. A copy would go through memory, as some of the functions
     /// that take one are not inlined.
     #[inline(always)]
-    pub(super) fn ic_at<'a>(self, index: u8) -> &'a InlineCache {
-        // SAFETY: the active frame pins the chunk body, whose IC storage stays
-        // fixed while resident; verify_chunk bounds every IC index.
-        unsafe { &*self.body().ics.as_ptr().add(usize::from(index)) }
+    pub(super) fn ic_at(self, vm: &Vm, index: u8) -> &InlineCache {
+        active_ic(vm, index)
     }
 }
 #[inline(always)]
-pub(super) fn active_chunk_body<'a>() -> &'a ChunkBody {
-    // SAFETY: the address comes from an active frame. evict_chunk spares those, and
-    // lazy_op renews the frame of the stub it replaces, which is the only one of it.
+pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
+    // SAFETY: `vm` is the running one, which the debug_assert in active_chunk_body checks;
+    // its active frame pins the resident body while borrowed and verify_chunk bounds `ics`.
+    unsafe { &*active_chunk_body(vm).ics.as_ptr().add(usize::from(index)) }
+}
+#[inline(always)]
+pub(in crate::vm) fn active_chunk_body(vm: &Vm) -> &ChunkBody {
+    debug_assert!(vm.frames.last().is_some_and(|frame| {
+        let addr = super::slot::active_body();
+        addr != 0
+            && frame.body() == addr
+            && vm
+                .chunks
+                .get(frame.chunk())
+                .and_then(|c| c.as_resident())
+                .is_some_and(|body| core::ptr::from_ref(body).addr() == addr)
+    }));
+    // SAFETY: `vm` must be the running one, which the debug_assert above checks; its top
+    // frame pins the boxed `ChunkBody` against eviction, sweep, and clone while borrowed.
     unsafe { &*core::ptr::with_exposed_provenance(super::slot::active_body()) }
 }
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
@@ -199,19 +215,18 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     if value.is_empty() { None } else { Some(value) }
 }
 #[inline(always)]
-pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> Option<bool> {
-    let index = super::ic::element_value_to_index(vm, key)?;
+pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value) -> bool {
+    let Some(index) = super::ic::element_value_to_index(vm, key) else {
+        return false;
+    };
     fast_set_elem_index(vm, target, index, value)
 }
 #[inline(always)]
-pub(super) fn fast_set_elem_index(
-    vm: &mut Vm,
-    target: Value,
-    index: u32,
-    value: Value,
-) -> Option<bool> {
+pub(super) fn fast_set_elem_index(vm: &mut Vm, target: Value, index: u32, value: Value) -> bool {
     let cells = cells(vm);
-    let id = target.as_object()?;
+    let Some(id) = target.as_object() else {
+        return false;
+    };
     let base = cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
@@ -225,21 +240,24 @@ pub(super) fn fast_set_elem_index(
     if kind == ObjectKind::TypedArray as u64 {
         // SAFETY: same object cell as above; payload word lies in the header.
         let payload = unsafe { *cells.add((base + 2) as usize) };
-        return typed_set_fast(vm, payload, index, value);
+        return typed_set_fast(vm, payload, index, value) == Some(true);
     }
     let elements_raw = word1 as u32;
     if kind == ObjectKind::Array as u64 {
-        return overwrite_array_element(vm, id, word3, elements_raw, index, value)
-            .or_else(|| append_array_element(vm, id, index, value));
+        return overwrite_array_element(vm, id, word3, elements_raw, index, value) == Some(true)
+            || append_array_element(vm, id, index, value) == Some(true);
     }
     if elements_raw == 0
         || kind == ObjectKind::Host as u64
         || word3 & u64::from(FLAG_EXTENSIBLE) == 0
         || vm.heap.header(id).shape != ShapeId::EMPTY
     {
-        return None;
+        return false;
     }
-    set_lone_element(vm, id, ElementsId::from_raw(elements_raw)?, index, value)
+    let Some(elements) = ElementsId::from_raw(elements_raw) else {
+        return false;
+    };
+    set_lone_element(vm, id, elements, index, value) == Some(true)
 }
 /// Where an element of `N` bytes should be. The length of a view can be out of date, so the
 /// buffer may have become too small for it.
@@ -860,12 +878,6 @@ pub(super) fn fast_mod_value(left: Value, right: Value) -> Option<Value> {
         return Some(Value::from_number(x % y));
     }
     None
-}
-/// The remainder of two numbers, or `EMPTY` for anything else. This is a call from the loop, and
-/// an `Option` would come back through memory.
-#[inline(never)]
-pub(super) fn mod_numbers(left: Value, right: Value) -> Value {
-    fast_mod_value(left, right).unwrap_or(Value::EMPTY)
 }
 /// Starting distance between heap checks in a loop. The first backward jump always checks, then
 /// this many rounds pass before the distance adapts to heap growth.

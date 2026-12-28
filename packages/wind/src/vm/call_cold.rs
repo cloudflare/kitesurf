@@ -331,7 +331,7 @@ pub(crate) fn create_class(
     let proto_value = Value::from_object(proto_id);
     upvalue::set_closure_home(vm, ctor_value, proto_value);
     property::define_data_property(vm, host, ctor, proto_atom, proto_value, PropertyFlags::NONE)?;
-    upvalue::materialize_closure_meta(vm, ctor);
+    upvalue::materialize_closure_meta(vm, ctor)?;
     let ctor_atom = Atom::CONSTRUCTOR;
     let ctor_flags = PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE;
     property::define_data_property(vm, host, proto_id, ctor_atom, ctor_value, ctor_flags)?;
@@ -758,6 +758,13 @@ fn construct_closure(
     }
     vm.run_to_completion(host)
 }
+#[optimize(size)]
+fn pop_frame_tail(vm: &mut Vm, frame: CallFrame) {
+    if vm.open_upvals_top >= frame.reg_base() {
+        upvalue::close_upvalues(vm, frame.reg_base());
+    }
+    pop_frame_cleanup(vm, frame);
+}
 /// Pops the top frame after unwinding without delivering a value.
 pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
@@ -767,20 +774,14 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
     if frame.has_flag(FRAME_IS_TRAP) {
         super::call::drop_note(vm);
     }
-    if vm.open_upvals_top >= frame.reg_base() {
-        upvalue::close_upvalues(vm, frame.reg_base());
-    }
-    pop_frame_cleanup(vm, frame);
+    pop_frame_tail(vm, frame);
 }
 /// Pops the top frame after a Rust panic caught by the unwind guard.
 pub(crate) fn pop_frame_after_panic(vm: &mut Vm) {
     let Some(frame) = vm.frames.last().copied() else {
         return;
     };
-    if vm.open_upvals_top >= frame.reg_base() {
-        upvalue::close_upvalues(vm, frame.reg_base());
-    }
-    pop_frame_cleanup(vm, frame);
+    pop_frame_tail(vm, frame);
 }
 #[cold]
 #[inline(never)]

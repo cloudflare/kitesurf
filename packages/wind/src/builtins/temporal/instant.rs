@@ -93,28 +93,6 @@ fn instant_compare(
     Ok(Value::from_i32(one.as_i128().cmp(&two.as_i128()) as i32))
 }
 
-fn get_epoch_milliseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    Ok(Value::from_number(
-        read_instant(vm, this)?.epoch_milliseconds() as f64,
-    ))
-}
-
-fn get_epoch_nanoseconds(
-    vm: &mut Vm,
-    _h: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _a: &[Value],
-) -> R<Value> {
-    let ns = read_instant(vm, this)?.as_i128();
-    let big = crate::bigint::BigInt::from(ns);
-    Ok(Value::from_bigint(vm.heap.alloc_bigint(big)))
-}
-
 fn instant_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -255,15 +233,7 @@ fn instant_to_json(
     Ok(text_value(vm, &string))
 }
 
-fn instant_to_locale_string(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    instant_to_json(vm, host, this, args)
-}
-
+#[inline(never)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(
@@ -285,14 +255,11 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("equals", instant_equals, 1),
             ("toZonedDateTimeISO", instant_to_zoned_date_time_iso, 1),
             ("toString", instant_to_string, 0),
-            ("toLocaleString", instant_to_locale_string, 0),
+            ("toLocaleString", instant_to_json, 0),
             ("toJSON", instant_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("epochMilliseconds", get_epoch_milliseconds),
-            ("epochNanoseconds", get_epoch_nanoseconds),
-        ],
+        super::dispatch::INSTANT_GETTERS,
     );
     vm.exit_roots(base);
 }

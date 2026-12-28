@@ -13,27 +13,33 @@ pub(crate) mod number_format;
 mod parts;
 #[cfg(test)]
 mod reuse_tests;
+#[cfg(test)]
+mod slots_tests;
 mod tables;
 
 use std::rc::Rc;
 
 use crate::atom::Atom;
-use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods, set_flags};
-use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
+use crate::builtins::meta::{
+    MethodImpl, MethodSpec, define_method_native, install_magic_getters, install_methods, set_flags,
+};
+use crate::builtins::object::{add_method, define_data, own_entry};
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 #[rustfmt::skip] use crate::builtins::{FALSE, R, TRUE, arg, err, fresh_object, make_array_owned, sval, to_bool, to_num, to_text, with_roots};
 use crate::error::ErrorKind;
 #[rustfmt::skip] use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
 use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
+use crate::small_map::SmallSet;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
-pub(super) const BRAND_SLOT: SymbolId = SymbolId(15);
-pub(super) const STATE_SLOT: SymbolId = SymbolId(16);
-pub(super) const BOUND_SLOT: SymbolId = SymbolId(17);
-const BOXED_SYMBOL_SLOT: SymbolId = SymbolId(18);
-pub(super) const INPUT_SLOT: SymbolId = SymbolId(19);
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+pub(super) const BRAND_SLOT: &str = "\0ksIntlBrand";
+pub(super) const STATE_SLOT: &str = "\0ksIntlState";
+pub(super) const BOUND_SLOT: &str = "\0ksIntlBound";
+const BOXED_SYMBOL_SLOT: &str = "\0ksIntlBoxedSymbol";
+pub(super) const INPUT_SLOT: &str = "\0ksIntlInput";
 pub(super) const BRAND_LOCALE: i32 = 1;
 pub(super) const BRAND_NUMBER_FORMAT: i32 = 2;
 pub(super) const BRAND_DATE_TIME_FORMAT: i32 = 3;
@@ -46,8 +52,25 @@ pub(super) const BRAND_DISPLAY_NAMES: i32 = 9;
 pub(super) const BRAND_DURATION_FORMAT: i32 = 10;
 pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
-#[rustfmt::skip] pub(super) fn define_hidden(vm: &mut Vm, id: ObjectId, slot: SymbolId, value: Value) -> R<()> { define_data(vm, id, Atom::from_symbol(slot), value, PropertyFlags::NONE)?; Ok(()) }
-#[rustfmt::skip] pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: SymbolId) -> Option<Value> { own_entry(vm, id, Atom::from_symbol(slot)).map(|entry| entry.value) }
+/// Returns the hidden-slot atom for a slot name, invisible to property reflection.
+fn slot_atom(vm: &mut Vm, slot: &str) -> Atom {
+    let raw = vm.atoms.intern(slot);
+    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
+}
+/// Returns the hidden-slot atom when it was interned, without inserting it.
+fn known_slot_atom(vm: &Vm, slot: &str) -> Option<Atom> {
+    let raw = vm.atoms.lookup(slot)?;
+    Some(Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT)))
+}
+pub(super) fn define_hidden(vm: &mut Vm, id: ObjectId, slot: &str, value: Value) -> R<()> {
+    let atom = slot_atom(vm, slot);
+    define_data(vm, id, atom, value, PropertyFlags::NONE)?;
+    Ok(())
+}
+pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: &str) -> Option<Value> {
+    let atom = known_slot_atom(vm, slot)?;
+    own_entry(vm, id, atom).map(|entry| entry.value)
+}
 #[rustfmt::skip] pub(super) fn object_proto(vm: &Vm) -> Option<ObjectId> { vm.intrinsics.object_proto }
 #[rustfmt::skip] pub(super) fn new_object(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId { fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto) }
 #[rustfmt::skip] pub(super) fn get_prop(vm: &mut Vm, host: Host<'_>, target: Value, name: &str) -> R<Value> { let atom = vm.atoms.intern(name); get_property(vm, host, target, atom) }
@@ -201,6 +224,139 @@ pub(super) fn make_bound_function(
 #[rustfmt::skip] pub(super) fn define_proto_constructor(vm: &mut Vm, proto: ObjectId, ctor: Value) { let atom = crate::atom::Atom::CONSTRUCTOR; let _ = define_data(vm, proto, atom, ctor, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE)); }
 #[rustfmt::skip] pub(super) fn define_to_string_tag(vm: &mut Vm, proto: ObjectId, tag: &str) { let value = sval(vm, tag); let _ = define_data(vm, proto, Atom::from_symbol(SYMBOL_TO_STRING_TAG), value, PropertyFlags::CONFIGURABLE); }
 #[rustfmt::skip] pub(super) fn set_data_prop(vm: &mut Vm, target: Value, name: &str, value: Value) -> R<()> { let atom = vm.atoms.intern(name); if let Some(id) = target.as_object() { define_data(vm, id, atom, value, PropertyFlags::DEFAULT)?; } Ok(()) }
+
+/// Creates the prototype and constructor of an `Intl` class.
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn install_intl_proto_ctor(
+    vm: &mut Vm,
+    intl: Value,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+) -> (ObjectId, Value) {
+    let proto = crate::builtins::alloc_proto(vm, object_proto(vm));
+    vm.root_temp(Value::from_object(proto));
+    let ctor = install_constructor(vm, intl, name, func, proto, length);
+    define_proto_constructor(vm, proto, ctor);
+    (proto, ctor)
+}
+
+/// Creates an `Intl` class, adds prototype members, then its static `supportedLocalesOf`
+/// and `@@toStringTag`.
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn install_intl_class(
+    vm: &mut Vm,
+    intl: Value,
+    name: &str,
+    func: NativeFnPtr,
+    length: u32,
+    members: impl FnOnce(&mut Vm, Value),
+) -> ObjectId {
+    let (proto, ctor) = install_intl_proto_ctor(vm, intl, name, func, length);
+    members(vm, Value::from_object(proto));
+    add_method(vm, ctor, "supportedLocalesOf", supported_locales_of, 1);
+    define_to_string_tag(vm, proto, &format!("Intl.{name}"));
+    proto
+}
+
+pub(super) fn supported_locales_of(
+    vm: &mut Vm,
+    host: Host<'_>,
+    _this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
+    let options = options_object(vm, arg(args, 1))?;
+    formatter::locale_matcher(vm, host, options)?;
+    let supported: Vec<String> = requested
+        .into_iter()
+        .filter(|tag| tag.split('-').next() != Some("zxx"))
+        .collect();
+    with_roots(vm, |vm| {
+        let mut values = Vec::with_capacity(supported.len());
+        for tag in supported {
+            let value = sval(vm, &tag);
+            vm.root_temp(value);
+            values.push(value);
+        }
+        make_array_owned(vm, values)
+    })
+}
+
+/// Returns a field of a formatter state, or the default when it is missing.
+pub(super) fn field<'a>(fields: &'a [String], index: usize, default: &'a str) -> &'a str {
+    fields.get(index).map(String::as_str).unwrap_or(default)
+}
+
+/// One member of the object that `resolvedOptions` returns, in property insertion order.
+pub(super) enum Field {
+    Text(&'static str, usize, &'static str),
+    Flag(&'static str, usize),
+}
+
+/// Builds the object that `resolvedOptions` returns, in property insertion order.
+pub(super) struct ResolvedOptions {
+    object: Value,
+}
+
+impl ResolvedOptions {
+    pub(super) fn new(vm: &mut Vm) -> Self {
+        let id = new_object(vm, object_proto(vm));
+        let object = Value::from_object(id);
+        vm.root_temp(object);
+        Self { object }
+    }
+    pub(super) fn text(&self, vm: &mut Vm, name: &str, text: &str) -> R<()> {
+        let value = sval(vm, text);
+        vm.root_temp(value);
+        set_data_prop(vm, self.object, name, value)
+    }
+    pub(super) fn text_nonempty(&self, vm: &mut Vm, name: &str, text: &str) -> R<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.text(vm, name, text)
+    }
+    #[optimize(size)]
+    pub(super) fn text_or(
+        &self,
+        vm: &mut Vm,
+        name: &str,
+        fields: &[String],
+        index: usize,
+        default: &str,
+    ) -> R<()> {
+        self.text(vm, name, field(fields, index, default))
+    }
+    /// Writes the state fields a table lists, in its order.
+    pub(super) fn fields(&self, vm: &mut Vm, state: &[String], spec: &[Field]) -> R<()> {
+        for item in spec {
+            match item {
+                Field::Text(name, index, default) => {
+                    self.text(vm, name, field(state, *index, default))?;
+                }
+                Field::Flag(name, index) => {
+                    self.boolean(vm, name, field(state, *index, "") == "true")?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn value(&self, vm: &mut Vm, name: &str, value: Value) -> R<()> {
+        set_data_prop(vm, self.object, name, value)
+    }
+    pub(super) fn number(&self, vm: &mut Vm, name: &str, number: u32) -> R<()> {
+        self.value(vm, name, Value::from_i32(number as i32))
+    }
+    pub(super) fn boolean(&self, vm: &mut Vm, name: &str, flag: bool) -> R<()> {
+        self.value(vm, name, if flag { TRUE } else { FALSE })
+    }
+    pub(super) fn finish(self) -> Value {
+        self.object
+    }
+}
 #[rustfmt::skip] pub(super) fn to_object(vm: &mut Vm, value: Value) -> R<Value> {
     if value.is_object() { return Ok(value) }
     if value.is_nullish() { return Err(err(ErrorKind::TypeError, "cannot convert undefined or null to object")) }
@@ -217,7 +373,7 @@ pub(super) fn make_bound_function(
         let proto = get_prop(vm, host, ctor, "prototype")?.as_object();
         let id = new_object(vm, proto); let value = Value::from_object(id); vm.root_temp(value);
         define_hidden(vm, id, BOXED_SYMBOL_SLOT, Value::from_symbol(symbol))?;
-        let method = make_native(vm, boxed_symbol_value_of, "valueOf", 0);
+        let method = shared_native(vm, boxed_symbol_value_of, "valueOf", 0);
         let atom = vm.atoms.intern("valueOf");
         define_data(vm, id, atom, method, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE))?;
         Ok(value)
@@ -231,9 +387,8 @@ pub(super) fn make_bound_function(
 }
 #[rustfmt::skip] pub(super) fn option_get(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Value> { let Some(options) = options else { return Ok(Value::UNDEFINED) }; get_prop(vm, host, options, name) }
 #[rustfmt::skip] pub(super) fn get_option_string(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<String>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { to_text(vm, host, value).map(Some) } }
-#[rustfmt::skip] pub(super) fn get_option_enum(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, allowed: &[&str]) -> R<Option<String>> {
-    let Some(value) = get_option_string(vm, host, options, name)? else { return Ok(None) };
-    if allowed.contains(&value.as_str()) { Ok(Some(value)) } else { Err(err(ErrorKind::RangeError, "value is out of range for the given option")) }
+#[rustfmt::skip] pub(super) fn get_option_enum(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, allowed: &[&'static str]) -> R<Option<String>> {
+    Ok(formatter::choice(vm, host, options, name, allowed)?.map(str::to_owned))
 }
 #[rustfmt::skip] pub(super) fn get_option_bool(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<bool>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { Ok(Some(to_bool(vm, value))) } }
 #[rustfmt::skip] pub(super) fn get_option_number(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, min: f64, max: f64) -> R<Option<f64>> {
@@ -246,8 +401,90 @@ pub(super) fn make_bound_function(
     let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 { Ok(0) } else if number.is_infinite() || number >= f64::from(u32::MAX) { Ok(u32::MAX) } else { Ok(number.trunc() as u32) }
 }
-#[rustfmt::skip] pub(super) fn join_fields(fields: &[String]) -> String { fields.join("\u{1f}") }
+pub(super) fn join_fields<T: AsRef<str>>(fields: &[T]) -> String {
+    let texts: Vec<&str> = fields.iter().map(AsRef::as_ref).collect();
+    texts.join("\u{1f}")
+}
 #[rustfmt::skip] pub(super) fn split_fields(text: &str) -> Vec<String> { if text.is_empty() { Vec::new() } else { text.split('\u{1f}').map(str::to_owned).collect() } }
+
+/// Whether `value` is a Unicode type value such as `gregory` or `latn`.
+pub(super) fn valid_type_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('-').all(|part| {
+            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// Reads a type-value option such as `calendar`, lowercased and checked.
+pub(super) fn type_value_option(
+    vm: &mut Vm,
+    host: Host<'_>,
+    options: Option<Value>,
+    name: &str,
+) -> R<Option<String>> {
+    let Some(value) = get_option_string(vm, host, options, name)? else {
+        return Ok(None);
+    };
+    let lower = value.to_ascii_lowercase();
+    if !valid_type_value(&lower) {
+        return Err(err(ErrorKind::RangeError, &format!("invalid {name}")));
+    }
+    Ok(Some(lower))
+}
+
+/// The locale a constructor starts from: the first requested one, or the default.
+pub(super) fn requested_locale(locales: &[String]) -> String {
+    locales
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned())
+}
+
+/// The canonical parts of `requested_locale`.
+pub(super) fn requested_parts(locales: &[String]) -> Rc<LocaleId> {
+    canonicalize_tag(&requested_locale(locales)).unwrap_or_default()
+}
+
+/// The numbering system of a locale keyword and an option, and whether the keyword is kept.
+pub(super) fn numbering_system_name(
+    locale_nu: Option<String>,
+    option: Option<String>,
+) -> (String, bool) {
+    if let Some(option) = option
+        && tables::lists(NUMBERING_SYSTEMS, &option)
+    {
+        let keep = locale_nu.as_deref() == Some(option.as_str());
+        return (option, keep);
+    }
+    if let Some(ext) = locale_nu
+        && tables::lists(NUMBERING_SYSTEMS, &ext)
+    {
+        return (ext, true);
+    }
+    ("latn".to_owned(), false)
+}
+
+/// The resolved locale with the `nu` keyword that does not match the chosen system removed.
+pub(super) fn resolved_locale_with_numbering(parsed: &LocaleId, numbering_system: &str) -> String {
+    let mut locale = resolved_locale_id(parsed);
+    if parsed.keyword("nu").is_some() && parsed.keyword("nu").as_deref() != Some(numbering_system) {
+        locale.remove_keyword("nu");
+    }
+    locale.to_string()
+}
+
+/// The resolved locale with only the `nu` keyword that the chosen system keeps.
+pub(super) fn resolved_numbering_locale(parsed: &LocaleId, numbering_system: &str) -> String {
+    let mut locale = resolved_locale_id(parsed);
+    locale.keywords.retain(|(key, _)| key == "nu");
+    if locale
+        .keyword("nu")
+        .is_some_and(|nu| !tables::lists(NUMBERING_SYSTEMS, &nu) || nu != numbering_system)
+    {
+        locale.remove_keyword("nu");
+    }
+    locale.to_string()
+}
 
 // Locale identifiers and BCP-47 canonicalization.
 
@@ -263,7 +500,7 @@ const NUMBERING_SYSTEMS: &str = "adlm ahom arab arabext armn armnlow bali beng b
 pub(super) const CURRENCIES: &str = "AUD BRL CAD CHF CNY CZK DKK EUR GBP HKD INR JPY KRW MXN NOK NZD PLN SEK SGD THB TRY USD XTS ZAR";
 const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/Nairobi America/Chicago America/Denver America/Los_Angeles America/Mexico_City America/New_York America/Sao_Paulo America/Toronto Asia/Bangkok Asia/Dubai Asia/Hong_Kong Asia/Jakarta Asia/Kolkata Asia/Manila Asia/Seoul Asia/Shanghai Asia/Singapore Asia/Taipei Asia/Tokyo Australia/Melbourne Australia/Sydney Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Europe/Amsterdam Europe/Berlin Europe/Brussels Europe/Dublin Europe/Lisbon Europe/London Europe/Madrid Europe/Moscow Europe/Paris Europe/Rome Europe/Stockholm Europe/Vienna Europe/Warsaw Europe/Zurich Pacific/Auckland Pacific/Honolulu UTC";
 
-#[rustfmt::skip] pub(super) fn sorted_list(text: &'static str) -> Vec<&'static str> { let mut values: Vec<&'static str> = text.split_ascii_whitespace().collect(); values.sort_unstable(); values }
+#[rustfmt::skip] pub(super) fn sorted_list(text: &'static str) -> Vec<&'static str> { let mut values: Vec<&'static str> = text.split_ascii_whitespace().collect(); crate::cold_sort::cold_sort_strs(&mut values); values }
 #[rustfmt::skip] fn complete_tag_mapping(tag: &str) -> Option<&'static str> { match tag { "art-lojban" => Some("jbo"), "cel-gaulish" => Some("xtg"), "zh-guoyu" => Some("zh"), "zh-hakka" => Some("hak"), "zh-xiang" => Some("hsn"), "sgn-gr" => Some("gss"), _ => None } }
 #[rustfmt::skip] fn complex_region(region: &str, language: &str, script: Option<&str>) -> Option<String> {
     let key = match script { Some(script) => format!("{language}-{script}"), None => language.to_owned() };
@@ -362,7 +599,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
         fields.push((key.to_owned(), value));
     }
     if tlang.is_empty() && fields.is_empty() { return None }
-    fields.sort();
+    crate::cold_sort::cold_sort_string_pairs(&mut fields);
     for (key, value) in fields { text.push('-'); text.push_str(&key); text.push('-'); text.push_str(&value); }
     loc.transformed = Some(text); Some(())
 }
@@ -427,7 +664,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
     let mut resolved = parsed.clone(); resolved.attrs.clear(); resolved
 }
 #[rustfmt::skip] fn canonicalize_id(mut loc: LocaleId) -> LocaleId {
-    loc.attrs.sort(); loc.attrs.dedup();
+    crate::cold_sort::cold_sort_strings(&mut loc.attrs); loc.attrs.dedup();
     let base = base_string(&loc).to_ascii_lowercase();
     if let Some(mapped) = complete_tag_mapping(&base) {
         loc.language = mapped.to_owned(); loc.script = None; loc.region = None; loc.variants.clear();
@@ -435,7 +672,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
         canonicalize_language(&mut loc); canonicalize_region(&mut loc); canonicalize_variants(&mut loc);
         misc::canonicalize_grandfathered_variants(&mut loc);
     }
-    loc.variants.sort(); loc.keywords.sort_by(|a, b| a.0.cmp(&b.0)); loc.others.sort();
+    crate::cold_sort::cold_sort_strings(&mut loc.variants); crate::cold_sort::cold_sort_string_pairs_by_key(&mut loc.keywords); crate::cold_sort::cold_sort_strings(&mut loc.others);
     loc.transformed = loc.transformed.take().map(|text| text.to_ascii_lowercase());
     loc
 }
@@ -495,7 +732,7 @@ impl LocaleId {
             }
             extensions.push(extension);
         }
-        extensions.sort();
+        crate::cold_sort::cold_sort_strings(&mut extensions);
         for extension in extensions { out.push('-'); out.push_str(&extension); }
         if !self.private_use.is_empty() {
             out.push_str("-x");
@@ -526,25 +763,33 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
     hidden_value(vm, id, STATE_SLOT).and_then(|state| state.as_string()).map(|string| vm.heap.strings.to_rust_string_lossy(string))
 }
 #[rustfmt::skip] fn has_index_key(vm: &mut Vm, host: Host<'_>, target: Value, index: u32) -> R<bool> {
-    let atom = vm.atoms.intern(&index.to_string());
-    let Some(mut id) = target.as_object() else { return crate::vm::has_property(vm, host, target, atom) };
+    let Some(mut id) = target.as_object() else {
+        let atom = vm.atoms.intern(&index.to_string());
+        return crate::vm::has_property(vm, host, target, atom);
+    };
+    let mut cached_atom: Option<Option<Atom>> = None;
     loop {
         let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY { return crate::builtins::proxy::proxy_has(vm, host, id, atom) }
-        if own_entry(vm, id, atom).is_some() { return Ok(true) }
+        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+            let atom = vm.atoms.intern(&index.to_string());
+            return crate::builtins::proxy::proxy_has(vm, host, id, atom);
+        }
         if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(true) }
+        let atom = *cached_atom.get_or_insert_with(|| vm.atoms.find(&index.to_string()));
+        if let Some(atom) = atom && own_entry(vm, id, atom).is_some() { return Ok(true) }
         match header.proto { Some(proto) => id = proto, None => return Ok(false) }
     }
 }
 #[rustfmt::skip] fn get_index_key(vm: &mut Vm, host: Host<'_>, target: Value, index: u32) -> R<Value> {
-    let atom = vm.atoms.intern(&index.to_string());
-    let Some(mut id) = target.as_object() else { return crate::vm::get_element(vm, host, target, Value::from_i32(index as i32)) };
+    let Some(mut id) = target.as_object() else { return crate::vm::get_element(vm, host, target, Value::from_f64(f64::from(index))) };
+    let mut cached_atom: Option<Option<Atom>> = None;
     loop {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            return crate::vm::get_element(vm, host, target, Value::from_i32(index as i32))
+            return crate::vm::get_element(vm, host, target, Value::from_f64(f64::from(index)));
         }
-        if own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
+        let atom = *cached_atom.get_or_insert_with(|| vm.atoms.find(&index.to_string()));
+        if let Some(atom) = atom && own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
         if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(value) }
         match header.proto { Some(proto) => id = proto, None => return Ok(Value::UNDEFINED) }
     }
@@ -571,14 +816,16 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         vm.root_temp(object);
         let length = get_prop(vm, host, object, "length")?; let len = to_length_u32(vm, host, length)?;
         let mut out: Vec<String> = Vec::new();
+        let mut seen: SmallSet<String> = SmallSet::default();
         for index in 0..len {
+            vm.charge_work(1)?;
             if !has_index_key(vm, host, object, index)? { continue }
             let element = get_index_key(vm, host, object, index)?; vm.root_temp(element);
             let tag = if let Some(tag) = locale_object_tag(vm, element) { tag }
                 else if element.is_string() || element.is_object() { to_text(vm, host, element)? }
                 else { return Err(err(ErrorKind::TypeError, "locale must be a string or object")) };
             let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, &format!("Invalid language tag: {tag}")))?.to_string();
-            if !out.contains(&canonical) { out.push(canonical); }
+            if seen.insert(canonical.clone()) { out.push(canonical); }
         }
         Ok(out)
     })
@@ -732,6 +979,24 @@ keyword_getter!(locale_first_day_prop, "fw");
 }
 #[rustfmt::skip] fn clone_locale_with(vm: &mut Vm, host: Host<'_>, loc: LocaleId) -> R<Value> {
     let proto = default_proto(vm, host, "Locale")?; alloc_intl_instance(vm, proto, BRAND_LOCALE, &loc.to_string())
+}
+#[rustfmt::skip]
+fn locale_field_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value], magic: u16) -> R<Value> {
+    match magic {
+        0 => locale_base_name(vm, host, this, &[]),
+        1 => locale_lang_prop(vm, host, this, &[]),
+        2 => locale_script_prop(vm, host, this, &[]),
+        3 => locale_region_prop(vm, host, this, &[]),
+        4 => locale_variants_prop(vm, host, this, &[]),
+        5 => locale_calendar_prop(vm, host, this, &[]),
+        6 => locale_collation_prop(vm, host, this, &[]),
+        7 => locale_hour_cycle_prop(vm, host, this, &[]),
+        8 => locale_case_first_prop(vm, host, this, &[]),
+        9 => locale_numeric_prop(vm, host, this, &[]),
+        10 => locale_numbering_system_prop(vm, host, this, &[]),
+        11 => locale_first_day_prop(vm, host, this, &[]),
+        _ => Ok(Value::UNDEFINED),
+    }
 }
 #[rustfmt::skip] fn locale_maximize(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let loc = locale_parsed(vm, host, this)?; clone_locale_with(vm, host, misc::maximize_id(loc))
@@ -895,9 +1160,7 @@ const OPTION_KEYS: &[&str] = &[
         MethodSpec::named("supportedValuesOf", supported_values_of, 1),
     ]);
     define_to_string_tag(vm, intl_id, "Intl");
-    let locale_proto = super::alloc_proto(vm, object_proto(vm)); vm.root_temp(Value::from_object(locale_proto));
-    let locale_ctor_value = install_constructor(vm, intl, "Locale", locale_ctor, locale_proto, 1);
-    define_proto_constructor(vm, locale_proto, locale_ctor_value);
+    let (locale_proto, _) = install_intl_proto_ctor(vm, intl, "Locale", locale_ctor, 1);
     let proto_value = Value::from_object(locale_proto);
     install_methods(vm, &mut crate::DefaultHost, proto_value, &[
         MethodSpec::named("toString", locale_to_string, 0),
@@ -911,18 +1174,11 @@ const OPTION_KEYS: &[&str] = &[
         MethodSpec::named("getTimeZones", locale_get_time_zones, 0),
         MethodSpec::named("getWeekInfo", locale_get_week_info, 0),
     ]);
-    add_accessor(vm, proto_value, "baseName", Some(locale_base_name), None);
-    add_accessor(vm, proto_value, "language", Some(locale_lang_prop), None);
-    add_accessor(vm, proto_value, "script", Some(locale_script_prop), None);
-    add_accessor(vm, proto_value, "region", Some(locale_region_prop), None);
-    add_accessor(vm, proto_value, "variants", Some(locale_variants_prop), None);
-    add_accessor(vm, proto_value, "calendar", Some(locale_calendar_prop), None);
-    add_accessor(vm, proto_value, "collation", Some(locale_collation_prop), None);
-    add_accessor(vm, proto_value, "hourCycle", Some(locale_hour_cycle_prop), None);
-    add_accessor(vm, proto_value, "caseFirst", Some(locale_case_first_prop), None);
-    add_accessor(vm, proto_value, "numeric", Some(locale_numeric_prop), None);
-    add_accessor(vm, proto_value, "numberingSystem", Some(locale_numbering_system_prop), None);
-    add_accessor(vm, proto_value, "firstDayOfWeek", Some(locale_first_day_prop), None);
+    let _ = install_magic_getters(vm, locale_proto, locale_field_getter, &[
+        ("baseName", 0), ("language", 1), ("script", 2), ("region", 3), ("variants", 4),
+        ("calendar", 5), ("collation", 6), ("hourCycle", 7), ("caseFirst", 8), ("numeric", 9),
+        ("numberingSystem", 10), ("firstDayOfWeek", 11),
+    ]);
     define_to_string_tag(vm, locale_proto, "Intl.Locale");
     number_format::install(vm, intl); date_time_format::install(vm, intl); misc::install(vm, intl);
     for (name, hidden) in [

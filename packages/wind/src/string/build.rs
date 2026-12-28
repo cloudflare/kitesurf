@@ -87,6 +87,17 @@ impl TextBuilder {
         }
     }
 
+    pub(crate) fn from_pooled(bytes: Vec<u8>) -> Self {
+        debug_assert!(bytes.is_empty());
+        Self {
+            buf: [0; STAGING],
+            buf_len: 0,
+            ascii: true,
+            units: Units::Latin1(bytes),
+            chunks: None,
+        }
+    }
+
     pub(crate) fn try_reserve(&mut self, more: usize) -> bool {
         if self.len().saturating_add(more) > super::MAX_STRING_UNITS as usize {
             return false;
@@ -327,7 +338,7 @@ impl TextBuilder {
         if let Some(text) = strings.text(id) {
             return self.push_text(text);
         }
-        let mut pending: SmallVec<[StringId; 16]> = smallvec![id];
+        let mut pending: SmallVec<[StringId; 32]> = smallvec![id];
         while let Some(id) = pending.pop() {
             if let Pending::Rope(left, right) = strings.pending_of(id) {
                 pending.push(right);
@@ -373,6 +384,48 @@ impl TextBuilder {
             }
             Units::Utf16(units) => units.truncate(len),
         }
+    }
+
+    /// Like `finish`, but copies the result into the arena and returns the emptied buffer.
+    #[optimize(size)]
+    pub(crate) fn finish_pooled(mut self, strings: &mut StringArena) -> (StringId, Vec<u8>) {
+        let prev = core::mem::replace(&mut self.units, Units::Latin1(Vec::new()));
+        let mut out = match prev {
+            Units::Latin1(out) => out,
+            Units::Utf16(units) => return (strings.intern_utf16(&units), Vec::new()),
+        };
+        if self.chunks.is_some() {
+            let tail = usize::from(self.buf_len);
+            if tail > 0 {
+                let slice = &self.buf[..tail];
+                if out.len() + tail <= out.capacity() {
+                    out.extend_from_slice(slice);
+                } else {
+                    chunks::push_latin1_grow(&mut self.chunks, &mut out, slice);
+                }
+            }
+            let state = self.chunks.take().expect("chunks");
+            return (
+                chunks::finish_latin1_chunks(strings, state, out, self.ascii),
+                Vec::new(),
+            );
+        }
+        let tail = usize::from(self.buf_len);
+        if tail > 0 {
+            out.extend_from_slice(&self.buf[..tail]);
+        }
+        if out.len() > 4096 {
+            self.units = Units::Latin1(out);
+            self.buf_len = 0;
+            return (self.finish(strings), Vec::new());
+        }
+        let id = if self.ascii {
+            strings.intern_known_ascii(&out)
+        } else {
+            strings.intern_latin1(&out)
+        };
+        out.clear();
+        (id, out)
     }
 
     pub(crate) fn finish(mut self, strings: &mut StringArena) -> StringId {
@@ -582,40 +635,6 @@ impl StringArena {
         self.alloc_short_data(bytes, len)
     }
 
-    /// Allocates an inline ASCII string from two SWAR `u64` words without a stack buffer copy.
-    /// Short ASCII strings hold no child refs, skipping `has_children` and `payload_bytes`.
-    #[inline(never)]
-    pub(crate) fn alloc_short_words(&mut self, w0: u64, w1: u64, len: u8) -> StringId {
-        if len == 0 {
-            return StringId::EMPTY;
-        }
-        if len == 1 {
-            return StringId(u32::from(w0 as u8) + 1);
-        }
-        let r0 = w0.to_le_bytes();
-        let r1 = w1.to_le_bytes();
-        let bytes = [
-            r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
-        ];
-        let data = JsStringData::ascii_short(bytes, len);
-        let has_fallback = self.unswept.is_some();
-        let unswept = &mut self.unswept;
-        let raw =
-            self.dynamic
-                .alloc_with_fallback(data, usize::from(len), has_fallback, |dynamic| {
-                    if let Some(sweep) = unswept.as_deref_mut() {
-                        dynamic.make_room(sweep, drop);
-                    }
-                });
-        if self.compound.contains(raw) {
-            self.note_compound(raw, false);
-        }
-        if self.dynamic.has_grown() {
-            self.call_limit = 0;
-        }
-        Self::id_from_raw(raw)
-    }
-
     /// Takes ownership of an ASCII `Vec<u8>` longer than `SHORT` without rescanning `is_ascii`.
     /// Converts directly to `AsciiLong` so longer case-map and replace results avoid copies.
     pub(crate) fn adopt_ascii(&mut self, bytes: Vec<u8>) -> StringId {
@@ -794,15 +813,11 @@ impl StringArena {
         }
         let mut len = 0usize;
         let mut ok = true;
-        if let Ok(bytes) = <&mut [u8; SHORT_TEMPLATE]>::try_from(scratch.as_mut_slice()) {
-            for &part in parts {
-                if !chunks::push_tiny_part(self, bytes, &mut len, part) {
-                    ok = false;
-                    break;
-                }
+        for &part in parts {
+            if !chunks::push_tiny_part(self, &mut scratch[..SHORT_TEMPLATE], &mut len, part) {
+                ok = false;
+                break;
             }
-        } else {
-            ok = false;
         }
         if !ok {
             self.scratch = scratch;
@@ -839,7 +854,7 @@ impl StringArena {
         let mut bytes = [0u8; TEMPLATE_INLINE];
         let mut len = 0usize;
         for &part in parts {
-            if !chunks::push_tiny_part(self, &mut bytes, &mut len, part) {
+            if !chunks::push_tiny_part(self, &mut bytes[..], &mut len, part) {
                 return self.short_template_slow(parts);
             }
         }

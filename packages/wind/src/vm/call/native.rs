@@ -372,20 +372,16 @@ pub(super) fn run_shortcut(
         let resume_pc = (site_bits >> 32) as u32;
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
-    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
-        if shortcut == Shortcut::OBJECT_KEYS {
-            return first
-                .as_object()
-                .map_or(Value::EMPTY, |id| {
-                    crate::builtins::object::copy::copy_cached_keys(vm, id)
-                })
-                .to_bits();
+    if Shortcut::is_map(shortcut.0) {
+        let packed_sc = u32::from(argc) | (shortcut.0 << 8);
+        let val = super::call_map_slot(vm, arg_window as u32, packed_sc);
+        if !val.is_empty() {
+            return val.to_bits();
         }
+    }
+    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
         if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
             return get_prototype_of_shortcut(vm, first).to_bits();
-        }
-        if shortcut == Shortcut::STRING_SPLIT {
-            return date_string::split_shortcut(vm, this, first, second).to_bits();
         }
         if (Shortcut::STRING_INDEX_OF.0..=Shortcut::STRING_TRIM.0).contains(&shortcut.0) {
             return date_string::string_search_shortcut(vm, shortcut, argc, this, first, second)
@@ -393,9 +389,6 @@ pub(super) fn run_shortcut(
         }
         if shortcut == Shortcut::CLZ32 {
             return clz32_shortcut(first).to_bits();
-        }
-        if shortcut == Shortcut::PARSE_INT {
-            return parse::parse_int_shortcut(vm, argc, first, second).to_bits();
         }
         if let Some(method) = Method::of(shortcut.0) {
             let a = site_bits as u8;
@@ -407,16 +400,6 @@ pub(super) fn run_shortcut(
             let resume_pc = (site_bits >> 32) as u32;
             let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
             return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
-        }
-        if shortcut.0 >= Shortcut::ARRAY_SLICE.0 && shortcut.0 <= Shortcut::ARRAY_CONCAT.0 {
-            return crate::builtins::array::concat::array_copy_shortcut(
-                vm,
-                shortcut == Shortcut::ARRAY_SLICE,
-                argc,
-                this,
-                first,
-                second,
-            );
         }
         if shortcut == Shortcut::DECODE_URI_COMPONENT || shortcut == Shortcut::DECODE_URI {
             return crate::builtins::uri::decode_uri_shortcut(
@@ -704,7 +687,7 @@ fn answer(
 #[cold]
 #[inline(never)]
 pub(super) fn unit_at_slow(vm: &mut Vm, id: StringId, index: u32) -> i32 {
-    vm.heap.strings.unit_at(id, index).map_or(-1, i32::from)
+    vm.heap.string_unit_at(id, index).map_or(-1, i32::from)
 }
 #[inline(always)]
 pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<u16> {
@@ -761,7 +744,7 @@ mod marks;
 mod parse;
 mod text_methods;
 mod to_string;
-pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
+pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
 pub(crate) use marks::mark_shortcuts;
 pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
 #[cfg(test)]

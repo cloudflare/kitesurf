@@ -190,6 +190,7 @@ pub(crate) fn capture_iterator_helpers(
 }
 
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
+#[inline(never)]
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();

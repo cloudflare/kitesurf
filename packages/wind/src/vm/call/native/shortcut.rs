@@ -85,16 +85,10 @@ impl Shortcut {
     pub(in crate::vm::call) const OBJ_TO_STRING: Self = Self(64);
     pub(in crate::vm::call) const REGEXP_EXEC: Self = Self(65);
     pub(in crate::vm::call) const REGEXP_TEST: Self = Self(66);
-    pub(in crate::vm::call) const OBJECT_KEYS: Self = Self(77);
-    pub(in crate::vm::call) const STRING_SPLIT: Self = Self(78);
-    pub(in crate::vm::call) const OBJECT_ENTRIES: Self = Self(79);
     pub(in crate::vm::call) const OBJECT_ASSIGN: Self = Self(80);
-    pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(81);
-    pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(82);
     pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
     pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
     pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
-    pub(in crate::vm::call) const JSON_PARSE: Self = Self(87);
     pub(in crate::vm::call) const JSON_STRINGIFY: Self = Self(88);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTY: Self = Self(89);
     pub(in crate::vm::call) const CLZ32: Self = Self(90);
@@ -181,6 +175,12 @@ impl Shortcut {
     pub(in crate::vm::call) const POP: Self = Self(0xCA);
     pub(in crate::vm::call) const HAS_OWN_PROPERTY: Self = Self(0xCB);
     pub(in crate::vm::call) const HAS_OWN: Self = Self(0xCC);
+    pub(in crate::vm::call) const STRING_SPLIT: Self = Self(0xCD);
+    pub(in crate::vm::call) const OBJECT_KEYS: Self = Self(0xCE);
+    pub(in crate::vm::call) const OBJECT_ENTRIES: Self = Self(0xCF);
+    pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(0xD0);
+    pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(0xD1);
+    pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {

@@ -7,6 +7,7 @@
 
 use crate::Engine;
 use crate::counters::{Event, total};
+use crate::error::ErrorKind;
 
 /// Runs a function body that returns true. It gets a function that turns errors into their name,
 /// because most of the cases here compare several of them.
@@ -782,4 +783,44 @@ fn key_cache_reads_dynamic_keys_after_collection() {
     let expected: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
     assert_eq!(first, expected.join(","));
     assert_eq!(second, first);
+}
+
+fn assert_range_error(source: &str) {
+    let error = crate::eval_fresh(source).expect_err(source);
+    assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
+    assert_eq!(
+        error.message, "Maximum call stack size exceeded",
+        "{source}"
+    );
+}
+
+#[test]
+fn cyclic_prototype_proxy_throws_range_error_instead_of_overflow() {
+    for source in [
+        "const b = {}; Object.setPrototypeOf(b, new Proxy(b, {})); b.x",
+        "const b = {}; Object.setPrototypeOf(b, new Proxy(b, {})); b.x = 1",
+        "const b = {}; Object.setPrototypeOf(b, new Proxy(b, {})); 'x' in b",
+    ] {
+        assert_range_error(source);
+    }
+}
+
+#[test]
+fn self_referencing_apply_and_construct_trap_throws_range_error() {
+    for source in [
+        "const h = {}; const p = new Proxy(() => {}, h); h.apply = p; p()",
+        "const h = {}; const p = new Proxy(function () {}, h); h.construct = function () { return new p(); }; new p()",
+    ] {
+        assert_range_error(source);
+    }
+}
+
+#[test]
+fn recursive_in_loop_get_and_set_traps_throw_range_error() {
+    for source in [
+        "const p = new Proxy({ a: 1 }, { get(t, k, r) { return r[k]; } }); p.a",
+        "const p = new Proxy({ a: 1 }, { set(t, k, v, r) { r[k] = v; return true; } }); p.a = 2",
+    ] {
+        assert_range_error(source);
+    }
 }

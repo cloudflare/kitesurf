@@ -851,18 +851,9 @@ fn global_declarations_ic_and_tdz() {
 }
 
 #[test]
-fn iterators_and_for_in_enumerate_values() {
+fn for_in_enumerates_values() {
     let mut vm = Vm::new();
     let mut host = TestHost::default();
-    let array = array_object(&mut vm, ElementsKind::PackedI32(vec![10, 20, 30]));
-    let mut code = Vec::new();
-    code.extend_from_slice(&encode_ext(ExtOp::GetIter, 1, 0));
-    code.extend_from_slice(&encode_ext(ExtOp::IterNext, 0x0102, 0));
-    code.push(encode_abx(Opcode::Return, 2, 0));
-    let id = vm.register_chunk(body(3, code));
-    let first = run(&mut vm, id, array, &mut host).expect("iter next");
-    assert_eq!(first, Value::from_i32(10));
-
     let key = Value::from_string(vm.heap.strings.intern_str("k"));
     vm.root_temp(key);
     let mut object_header = ObjHeader::new(crate::heap::ObjectKind::Ordinary);

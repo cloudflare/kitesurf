@@ -12,6 +12,57 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl<'a> Compiler<'a> {
+    /// Emits the shared target dispatch and returns the unwrapped target when the assignment
+    /// still needs the plain path.
+    fn dispatch_assign_target(
+        &mut self,
+        dst: Option<u8>,
+        op: AssignOp,
+        target: ExprId,
+        value: ExprId,
+        span: Span,
+    ) -> Result<Option<ExprId>, JsError> {
+        let target = unwrap_paren(self.arena, target);
+        if self.call_target_throws(target, span)? {
+            return Ok(None);
+        }
+        if let ExprKind::Member {
+            object, property, ..
+        } = self.arena.expr(target).kind
+            && matches!(self.arena.expr(object).kind, ExprKind::Super)
+        {
+            if let Some(dst) = dst {
+                self.emit_super_assign(dst, op, property, value, span)?;
+            } else {
+                let mark = self.temp_mark();
+                let tmp = self.alloc_temp(span)?;
+                let result = self.emit_super_assign(tmp, op, property, value, span);
+                self.free_temps(mark);
+                result?;
+            }
+            return Ok(None);
+        }
+        if matches!(
+            self.arena.expr(target).kind,
+            ExprKind::Array { .. } | ExprKind::Object { .. }
+        ) {
+            let mark = self.temp_mark();
+            let tmp = self.alloc_temp(span)?;
+            self.compile_expr_to(value, tmp)?;
+            let value_span = self.arena.expr(value).span;
+            let result = self.assign_pattern_value(target, tmp, value_span);
+            if let Some(dst) = dst
+                && result.is_ok()
+            {
+                self.emit_mov(dst, tmp, span);
+            }
+            self.free_temps(mark);
+            result?;
+            return Ok(None);
+        }
+        Ok(Some(target))
+    }
+
     #[optimize(size)]
     pub(crate) fn emit_assign(
         &mut self,
@@ -23,32 +74,9 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let raw_target = target;
         let inferred = self.identifier_name(raw_target);
-        let target = unwrap_paren(self.arena, target);
-        if self.call_target_throws(target, span)? {
+        let Some(target) = self.dispatch_assign_target(Some(dst), op, target, value, span)? else {
             return Ok(());
-        }
-        if let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(target).kind
-            && matches!(self.arena.expr(object).kind, ExprKind::Super)
-        {
-            return self.emit_super_assign(dst, op, property, value, span);
-        }
-        if matches!(
-            self.arena.expr(target).kind,
-            ExprKind::Array { .. } | ExprKind::Object { .. }
-        ) {
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(value, tmp)?;
-            let value_span = self.arena.expr(value).span;
-            let result = self.assign_pattern_value(target, tmp, value_span);
-            if result.is_ok() {
-                self.emit_mov(dst, tmp, span);
-            }
-            self.free_temps(mark);
-            return result;
-        }
+        };
         if op == AssignOp::Assign {
             return self.emit_plain_assign(dst, target, value, inferred, span);
         }
@@ -109,33 +137,9 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let raw_target = target;
-        let target = unwrap_paren(self.arena, target);
-        if self.call_target_throws(target, span)? {
+        let Some(target) = self.dispatch_assign_target(None, op, target, value, span)? else {
             return Ok(());
-        }
-        if let ExprKind::Member {
-            object, property, ..
-        } = self.arena.expr(target).kind
-            && matches!(self.arena.expr(object).kind, ExprKind::Super)
-        {
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            let result = self.emit_super_assign(tmp, op, property, value, span);
-            self.free_temps(mark);
-            return result;
-        }
-        if matches!(
-            self.arena.expr(target).kind,
-            ExprKind::Array { .. } | ExprKind::Object { .. }
-        ) {
-            let mark = self.temp_mark();
-            let tmp = self.alloc_temp(span)?;
-            self.compile_expr_to(value, tmp)?;
-            let value_span = self.arena.expr(value).span;
-            let result = self.assign_pattern_value(target, tmp, value_span);
-            self.free_temps(mark);
-            return result;
-        }
+        };
         if let ExprKind::Identifier(atom) = self.arena.expr(target).kind
             && let Some(reg) = self.writable_local(target)?
         {

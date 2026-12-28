@@ -8,9 +8,7 @@ pub mod graph;
 pub(crate) mod host_namespace;
 pub mod namespace;
 pub mod options;
-pub mod rewrite;
 pub mod runtime;
-pub mod tla;
 
 #[cfg(test)]
 mod evaluation_tests;
