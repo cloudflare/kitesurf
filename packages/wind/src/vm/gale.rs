@@ -161,6 +161,60 @@ fn mark(body: &mut ChunkBody, on: bool) {
         at += code::len_of(op);
     }
 }
+/// Re-marks feedback-bearing instructions inside `[start..=end]` for a periodic re-sample burst.
+pub(super) fn mark_range_feedback(body: &mut ChunkBody, start: u32, end: u32) {
+    let mut at = start as usize;
+    let limit = (end as usize).min(body.code.len().saturating_sub(1));
+    while let Some(word) = body.code.get_mut(at) {
+        if at > limit {
+            break;
+        }
+        let op = decode_op(*word);
+        if op == Opcode::CompileLazy {
+            return;
+        }
+        if at != 0
+            && !matches!(
+                op,
+                Opcode::Mov
+                    | Opcode::LoadConst
+                    | Opcode::LoadSmi
+                    | Opcode::LoadPrim
+                    | Opcode::LoadPrims
+                    | Opcode::Jmp
+                    | Opcode::SetGlobalSlot
+                    | Opcode::KeepArguments
+                    | Opcode::GetUpval
+                    | Opcode::SetUpval
+                    | Opcode::NewObject
+                    | Opcode::Invalid
+            )
+        {
+            *word |= SHOW_GALE;
+        }
+        at += code::len_of(op);
+    }
+}
+
+/// Re-marks feedback-bearing instructions of a whole function for a 1-call re-sample burst.
+/// Skips `pc == 0` when `include_entry` is false so loop bursts do not inflate `entries`.
+pub(super) fn mark_chunk_feedback(body: &mut ChunkBody, include_entry: bool) {
+    let end = body.code.len().saturating_sub(1) as u32;
+    let Some(word) = body.code.first_mut() else {
+        return;
+    };
+    let op = decode_op(*word);
+    if op == Opcode::CompileLazy {
+        return;
+    }
+    if include_entry {
+        *word |= SHOW_GALE;
+    }
+    let next = code::len_of(op) as u32;
+    if next <= end {
+        mark_range_feedback(body, next, end);
+    }
+}
 
 /// What the interpreter's own files consult.
 #[derive(Clone, Debug, Default)]
@@ -183,6 +237,8 @@ pub struct State {
     watched: Bits,
     /// Upvalue cells that a suspended generator opens again.
     reopens: Bits,
+    /// Remaining callee re-sample bursts allowed from the current loop-burst tick.
+    pub(super) burst_budget: u8,
 }
 impl State {
     /// Whether a call of this chunk is Gale's to look at.
@@ -274,8 +330,12 @@ impl Vm {
     }
     /// Lets the instruction at `pc` run after Gale has seen it, and marks the one before again.
     /// Returns where it is.
-    fn gale_lets_run(&mut self, chunk: ChunkId, pc: u32) -> *const u32 {
-        let before = self.gale.seen.replace((chunk, pc));
+    pub(super) fn gale_lets_run(&mut self, chunk: ChunkId, pc: u32, rearm: bool) -> *const u32 {
+        let before = if rearm {
+            self.gale.seen.replace((chunk, pc))
+        } else {
+            self.gale.seen.take()
+        };
         let elsewhere = before.filter(|before| before.0 != chunk);
         if let Some((id, pc)) = elsewhere
             && let Some(word) = self.word_at(id, pc)

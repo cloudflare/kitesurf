@@ -973,7 +973,14 @@ pub(super) fn backward_slow(
 ) -> BackwardOutcome {
     let live = vm.heap.live_bytes();
     let gc_threshold = vm.heap.effective_gc_threshold(live);
+    let elapsed = back_edges.left.wrapping_sub(left).max(1);
     let count = back_edges.advance(left, live, gc_threshold);
+    if vm.gale.learns()
+        && let Some(frame) = vm.frames.last()
+    {
+        let chunk = frame.chunk();
+        vm.gale_sample_loop(chunk, target, instr_pc, elapsed);
+    }
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
         if vm.fuel == 0 {

@@ -125,6 +125,10 @@ pub struct FnFeedback {
     /// Inline slots that Wind gave the last instance this constructed, or zero.
     pub room: u8,
     pub sites: Vec<Site>,
+    /// Backedge ranges `(target, instr_pc, extra_iters)` observed via `backward_slow`.
+    pub loops: Vec<(u32, u32, u32)>,
+    /// Periodic `backward_slow` ticks used to trigger rare re-sampling bursts.
+    pub ticks: u32,
 }
 
 #[derive(Default)]
@@ -205,17 +209,147 @@ impl Vm {
         if word & SHOW_GALE == 0 {
             return core::ptr::null();
         }
-        let at = self.gale_lets_run(chunk, pc);
-        if self.gale.counts {
+        let rearm = if self.gale.counts {
             self.gale_count(chunk, pc);
+            true
         } else if self.gale.runs() && !super::rt::keeps_watching() {
             self.gale_looks_away();
+            false
+        } else if self.gale.runs() {
+            let _ = self.gale_record(chunk, pc, word, reg_base as usize);
+            true
         } else {
-            self.gale_record(chunk, pc, word, reg_base as usize);
-        }
-        at
+            self.gale_record(chunk, pc, word, reg_base as usize)
+        };
+        self.gale_lets_run(chunk, pc, rearm)
     }
-    pub(super) fn gale_record(&mut self, chunk: ChunkId, pc: u32, word: u32, base: usize) {
+    /// Re-arms warmed functions for a 1-shot burst once per GC cycle to catch late phases.
+    pub(crate) fn gale_sample_gc(&mut self) {
+        self.gale.burst_budget = 16;
+        let full_burst = self.heap.gc_count().is_multiple_of(2);
+        let to_check: Vec<u32> = learned()
+            .fns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                f.as_deref()
+                    .filter(|f| f.entries >= 256 || !f.loops.is_empty())
+                    .map(|_| i as u32)
+            })
+            .collect();
+        for cid in to_check {
+            let Some(id) = ChunkId::new_checked(cid) else {
+                continue;
+            };
+            let Some(body) = self.chunks.get_mut(id).and_then(|c| c.as_resident_mut()) else {
+                continue;
+            };
+            if full_burst {
+                super::mark_chunk_feedback(body, true);
+            } else if let Some(word) = body.code.first_mut()
+                && decode_op(*word) != Opcode::CompileLazy
+            {
+                *word |= SHOW_GALE;
+            }
+        }
+    }
+    /// Attributes unprofiled loop iterations from `backward_slow` and periodically re-samples.
+    pub(crate) fn gale_sample_loop(
+        &mut self,
+        chunk: ChunkId,
+        target: u32,
+        instr_pc: u32,
+        elapsed: u32,
+    ) {
+        let index = chunk.0.get() as usize;
+        let Some(f) = learned().fns.get_mut(index).and_then(|f| f.as_deref_mut()) else {
+            return;
+        };
+        if let Some(entry) = f
+            .loops
+            .iter_mut()
+            .find(|(s, e, _)| *s == target && *e == instr_pc)
+        {
+            entry.2 = entry.2.saturating_add(elapsed);
+        } else if f.loops.len() < 16 {
+            f.loops.push((target, instr_pc, elapsed));
+        }
+        f.ticks = f.ticks.wrapping_add(1);
+        if (f.ticks <= 5 || f.ticks.is_multiple_of(4))
+            && let Some(body) = self.chunks.get_mut(chunk).and_then(|c| c.as_resident_mut())
+        {
+            self.gale.burst_budget = 16;
+            super::mark_range_feedback(body, target, instr_pc);
+        }
+    }
+    /// Records what a method call receiver resolved to, and its callback when it takes one.
+    fn gale_record_method(
+        &self,
+        chunk: ChunkId,
+        c: usize,
+        b: usize,
+        recv: Value,
+        cb: Value,
+        site: &mut Site,
+    ) {
+        let atom = self
+            .chunks
+            .get(chunk)
+            .and_then(|k| k.as_resident())
+            .and_then(|body| body.ic_atom(c));
+        let callee = atom.and_then(|atom| engine::peek_property(self, recv, atom));
+        if let Some(callee) = callee {
+            let t = target_of(self, callee);
+            note_target(&mut site.targets, t);
+            if matches!(t, Target::Native(_)) {
+                // Higher-order Array loops take the callback as `args[0]`; record it,
+                // because the receiver itself always has no target.
+                let callback = b >= 1
+                    && recv.as_object().is_some_and(|id| {
+                        let h = self.heap.header(id);
+                        h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY
+                    })
+                    && atom.is_some_and(|atom| {
+                        matches!(
+                            self.atoms.resolve(atom),
+                            Some(
+                                "map"
+                                    | "filter"
+                                    | "forEach"
+                                    | "some"
+                                    | "every"
+                                    | "find"
+                                    | "findIndex"
+                                    | "reduce"
+                            )
+                        )
+                    });
+                let inner = if callback { cb } else { recv };
+                note_target(&mut site.inner, target_of(self, inner));
+            }
+        } else {
+            if let Some(atom) = atom
+                && engine::needs_engine(self, recv, atom, false)
+            {
+                site.r |= R_ENGINE;
+                let at = if recv.is_string() {
+                    self.intrinsics.string_proto
+                } else {
+                    recv.as_object()
+                };
+                if let Some(id) = at
+                    && let Some(g) = engine::getter_of(self, id, atom)
+                {
+                    if recv.is_string() || !engine::has_own_plain(self, id, atom) {
+                        site.r |= R_INHERITED;
+                    }
+                    note_target(&mut site.inner, target_of(self, g));
+                }
+            }
+            note_target(&mut site.targets, Target::Other);
+        }
+    }
+    pub(super) fn gale_record(&mut self, chunk: ChunkId, pc: u32, word: u32, base: usize) -> bool {
         let hot = !self.gale.runs(); // What runs after a fallback says nothing about that.
         let index = chunk.0.get() as usize;
         let all = &mut learned().fns;
@@ -234,17 +368,20 @@ impl Vm {
             }));
         }
         let Some(f) = all[index].as_deref_mut() else {
-            return;
+            return true;
         };
         if hot && f.weight == 0 {
             self.chunks.hold(chunk);
         }
         f.weight += u64::from(hot);
+        let mut became_multi = false;
         if pc == 0 {
             f.entries += 1;
             if let Some(frame) = self.frames.last() {
                 let id = frame.closure().raw();
+                let was_multi = f.multi;
                 f.multi |= f.closure != 0 && f.closure != id;
+                became_multi = !was_multi && f.multi;
                 f.closure = id;
                 if frame.has_flag(crate::vm::FRAME_IS_CONSTRUCT)
                     && let Some(instance) = self.regs.get(base).and_then(|this| this.as_object())
@@ -253,13 +390,42 @@ impl Vm {
                 }
             }
         }
+        let keep_entry = pc == 0 && f.entries < 256;
         let Some(site) = f.sites.get_mut(pc as usize) else {
-            return;
+            return true;
         };
         site.n = site.n.saturating_add(1);
-        if site.n > 300 && site.n & 63 != 0 {
-            return;
+        let op = decode_op(word);
+        let backward_jmp = op == Opcode::Jmp && (word as i32 >> 8) < 0;
+        let zero_feedback = !backward_jmp
+            && matches!(
+                op,
+                Opcode::Mov
+                    | Opcode::LoadConst
+                    | Opcode::LoadSmi
+                    | Opcode::LoadPrim
+                    | Opcode::LoadPrims
+                    | Opcode::Jmp
+                    | Opcode::SetGlobalSlot
+                    | Opcode::KeepArguments
+                    | Opcode::GetUpval
+                    | Opcode::SetUpval
+                    | Opcode::NewObject
+                    | Opcode::Invalid
+                    | Opcode::CompileLazy
+            );
+        if zero_feedback {
+            return keep_entry;
         }
+        let snap = (
+            site.a,
+            site.b,
+            site.r,
+            site.maps.len(),
+            site.many,
+            site.targets.len(),
+            site.inner.len(),
+        );
         let reg = |r: usize| self.regs.get(base + r).copied().unwrap_or(Value::UNDEFINED);
         let (a, b, c) = (
             usize::from(decode_a(word)),
@@ -268,10 +434,15 @@ impl Vm {
         );
         let map = |site: &mut Site, v: Value| {
             if let Some(id) = v.as_object() {
-                if site.first != 0 && site.first != id.raw() {
-                    site.r |= R_OBJECTS;
+                if site.r & R_OBJECTS == 0 {
+                    if site.first != 0 && site.first != id.raw() {
+                        site.r |= R_OBJECTS;
+                    }
+                    site.first = id.raw();
                 }
-                site.first = id.raw();
+                if site.many {
+                    return;
+                }
                 let h = self.heap.header(id);
                 let flags = match h.kind {
                     ObjectKind::Closure | ObjectKind::NativeFn => {
@@ -319,8 +490,8 @@ impl Vm {
                 site.r |= R_OVERFLOW;
             }
         };
-        let op = decode_op(word);
         let known = site.targets.len() + site.inner.len();
+        let mut burst_callee: Option<u32> = None;
         match op {
             Opcode::GetPropIc => {
                 site.a |= type_of(reg(b));
@@ -346,6 +517,7 @@ impl Vm {
                 }
             }
             Opcode::SetPropIc | Opcode::DefinePropIc => {
+                map(site, reg(a));
                 let atom = self
                     .chunks
                     .get(chunk)
@@ -373,7 +545,6 @@ impl Vm {
                 }
                 site.a |= type_of(reg(a));
                 site.b |= type_of(reg(b));
-                map(site, reg(a));
             }
             Opcode::GetElem
             | Opcode::GetElemRef
@@ -466,6 +637,11 @@ impl Vm {
                 } else {
                     target_of(self, callee)
                 };
+                if site.n >= 32
+                    && let Target::Fn(cid) = target
+                {
+                    burst_callee = Some(cid);
+                }
                 note_target(&mut site.targets, target);
                 // The function behind `f.call(...)`.
                 if op == Opcode::Call
@@ -496,61 +672,13 @@ impl Vm {
                 let recv = reg(a + 1);
                 site.a |= type_of(recv);
                 map(site, recv);
-                let atom = self
-                    .chunks
-                    .get(chunk)
-                    .and_then(|k| k.as_resident())
-                    .and_then(|body| body.ic_atom(c));
-                let callee = atom.and_then(|atom| engine::peek_property(self, recv, atom));
-                if let Some(callee) = callee {
-                    let t = target_of(self, callee);
-                    note_target(&mut site.targets, t);
-                    if matches!(t, Target::Native(_)) {
-                        // Higher-order Array loops take the callback as `args[0]`; record it,
-                        // because the receiver itself always has no target.
-                        let callback = b >= 1
-                            && recv.as_object().is_some_and(|id| {
-                                let h = self.heap.header(id);
-                                h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY
-                            })
-                            && atom.is_some_and(|atom| {
-                                matches!(
-                                    self.atoms.resolve(atom),
-                                    Some(
-                                        "map"
-                                            | "filter"
-                                            | "forEach"
-                                            | "some"
-                                            | "every"
-                                            | "find"
-                                            | "findIndex"
-                                            | "reduce"
-                                    )
-                                )
-                            });
-                        let inner = if callback { reg(a + 2) } else { recv };
-                        note_target(&mut site.inner, target_of(self, inner));
-                    }
-                } else {
-                    if let Some(atom) = atom
-                        && engine::needs_engine(self, recv, atom, false)
-                    {
-                        site.r |= R_ENGINE;
-                        let at = if recv.is_string() {
-                            self.intrinsics.string_proto
-                        } else {
-                            recv.as_object()
-                        };
-                        if let Some(id) = at
-                            && let Some(g) = engine::getter_of(self, id, atom)
-                        {
-                            if recv.is_string() || !engine::has_own_plain(self, id, atom) {
-                                site.r |= R_INHERITED;
-                            }
-                            note_target(&mut site.inner, target_of(self, g));
-                        }
-                    }
-                    note_target(&mut site.targets, Target::Other);
+                self.gale_record_method(chunk, c, b, recv, reg(a + 2), site);
+                if site.n >= 32 {
+                    burst_callee = site
+                        .targets
+                        .iter()
+                        .chain(&site.inner)
+                        .find_map(|t| t.function());
                 }
             }
             Opcode::Add => arith(site, Arith::Add, reg(b), reg(c)),
@@ -679,18 +807,25 @@ impl Vm {
                     if at.as_i32().is_some_and(|at| !(0..given).contains(&at)) {
                         site.r |= R_OUT;
                     }
-                    return;
-                }
-                pair(
-                    site,
-                    reg((payload & 255) as usize),
-                    reg((payload >> 8 & 255) as usize),
-                );
-                if a == usize::from(ExtOp::ForInStart as u16 as u8) {
-                    map(site, reg((payload & 255) as usize));
-                }
-                if a == usize::from(ExtOp::In as u16 as u8) {
-                    map(site, reg((payload >> 8 & 255) as usize));
+                } else {
+                    pair(
+                        site,
+                        reg((payload & 255) as usize),
+                        reg((payload >> 8 & 255) as usize),
+                    );
+                    if a == usize::from(ExtOp::ForInStart as u16 as u8) {
+                        map(site, reg((payload & 255) as usize));
+                    }
+                    if a == usize::from(ExtOp::In as u16 as u8) {
+                        map(site, reg((payload >> 8 & 255) as usize));
+                    }
+                    if a == usize::from(ExtOp::NewClosure as u16 as u8)
+                        && let Some(child) = body
+                            .and_then(|b| b.child_chunks().get(payload as usize))
+                            .copied()
+                    {
+                        burst_callee = Some(child.0.get());
+                    }
                 }
             }
             Opcode::GetGlobalIc => {
@@ -729,6 +864,30 @@ impl Vm {
             | Opcode::Invalid
             | Opcode::CompileLazy => {}
         }
+        if hot
+            && became_multi
+            && let Some(body) = self.chunks.get_mut(chunk).and_then(|c| c.as_resident_mut())
+        {
+            super::mark_chunk_feedback(body, false);
+        }
+        if hot
+            && (self.gale.burst_budget > 0
+                || (op == Opcode::Ext && a == usize::from(ExtOp::NewClosure as u16 as u8)))
+            && let Some(cid) = burst_callee
+            && let Some(id) = ChunkId::new_checked(cid)
+            && let Some(body) = self.chunks.get_mut(id).and_then(|c| c.as_resident_mut())
+        {
+            if op == Opcode::Ext && a == usize::from(ExtOp::NewClosure as u16 as u8) {
+                if let Some(word) = body.code.first_mut()
+                    && decode_op(*word) != Opcode::CompileLazy
+                {
+                    *word |= SHOW_GALE;
+                }
+            } else {
+                self.gale.burst_budget -= 1;
+                super::mark_chunk_feedback(body, true);
+            }
+        }
         if site.targets.len() + site.inner.len() > known {
             let new = site.targets.iter().chain(&site.inner);
             for id in new.filter_map(|t| t.function()) {
@@ -736,6 +895,73 @@ impl Vm {
                     .hold(ChunkId::new_checked(id).expect("the number of a chunk"));
             }
         }
+        let changed = snap
+            != (
+                site.a,
+                site.b,
+                site.r,
+                site.maps.len(),
+                site.many,
+                site.targets.len(),
+                site.inner.len(),
+            );
+        if changed {
+            return true;
+        }
+        let limit = match op {
+            Opcode::Lt
+            | Opcode::Le
+            | Opcode::StrictEq
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
+            | Opcode::AddWrap
+            | Opcode::BitAndImm
+            | Opcode::BitOrImm
+            | Opcode::BitXorImm
+            | Opcode::ShlImm
+            | Opcode::ShrImm
+            | Opcode::Not
+            | Opcode::JmpIfFalse
+            | Opcode::JmpIfTrue
+            | Opcode::LtJmpFalseImm
+            | Opcode::LeJmpFalseImm
+            | Opcode::EqJmpFalseImm
+            | Opcode::CmpImmJmp
+            | Opcode::CmpConstJmp
+            | Opcode::Switch
+            | Opcode::CmpPrimJmp
+            | Opcode::LtJmpFalse
+            | Opcode::LeJmpFalse
+            | Opcode::EqJmpFalse
+            | Opcode::CmpJmp
+            | Opcode::StepLtJmp
+            | Opcode::GetGlobalIc
+            | Opcode::GetGlobalSlot => 16,
+            Opcode::GetPropIc
+            | Opcode::SetPropIc
+            | Opcode::DefinePropIc
+            | Opcode::GetElem
+            | Opcode::GetElemRef
+            | Opcode::SetElem
+            | Opcode::GetElemAt
+            | Opcode::SetElemAt
+            | Opcode::Call
+            | Opcode::CallMethodIc
+            | Opcode::Construct
+            | Opcode::ApplyArguments
+            | Opcode::Ext => {
+                if site.many {
+                    32
+                } else {
+                    256
+                }
+            }
+            _ => 32,
+        };
+        site.n < limit || keep_entry
     }
 
     fn gale_payload(&self, chunk: ChunkId, pc: u32) -> u32 {
@@ -768,6 +994,7 @@ impl Vm {
                 fns[t as usize] = Some(Box::default());
             }
         }
+        scale_unpatched_profiles(&mut fns);
         let mut shapes: FxHashMap<u32, usize> = FxHashMap::default();
         let mut lines = Vec::new();
         let mut emit_ids = Vec::new();
@@ -792,7 +1019,7 @@ impl Vm {
         let mut body_text = String::new();
         let mut scripts: FxHashMap<*const u8, u64> = FxHashMap::default();
         for i in emit_ids {
-            let Some(f) = fns[i].as_ref() else { continue };
+            let Some(f) = fns[i].as_mut() else { continue };
             let Some(id) = ChunkId::new_checked(i as u32) else {
                 continue;
             };
@@ -898,6 +1125,158 @@ impl Vm {
         props.reverse();
         format!("{} {}", at.0, props.join(" "))
     }
+}
+
+/// Attributes loop iterations and propagates counts along the learned call graph.
+fn scale_unpatched_profiles(fns: &mut [Option<Box<FnFeedback>>]) {
+    for slot in fns.iter_mut() {
+        let Some(f) = slot.as_deref_mut() else {
+            continue;
+        };
+        attribute_loops(f);
+        scale_entries(f);
+    }
+    let mut scaled = vec![false; fns.len()];
+    for _ in 0..4 {
+        propagate_callers(fns, &mut scaled);
+    }
+}
+
+fn attribute_loops(f: &mut FnFeedback) {
+    for &(start, end, extra) in &f.loops {
+        let hi = (end as usize).min(f.sites.len().saturating_sub(1));
+        let lo = (start as usize).min(hi);
+        let Some(range) = f.sites.get_mut(lo..=hi) else {
+            continue;
+        };
+        let mut added_sites = 0u64;
+        for s in range.iter_mut().filter(|s| s.n > 0) {
+            // Cold feedback sites (< 16 hits) never unpatched, so their `n` is already exact.
+            let unpatched_zero = s.n == 1
+                && s.a == 0
+                && s.b == 0
+                && s.r == 0
+                && s.maps.is_empty()
+                && s.targets.is_empty()
+                && s.inner.is_empty();
+            if unpatched_zero || s.n >= 16 {
+                s.n = s.n.saturating_add(extra);
+                added_sites += 1;
+            }
+        }
+        f.weight = f
+            .weight
+            .saturating_add(u64::from(extra).saturating_mul(added_sites));
+    }
+}
+
+fn scale_entries(f: &mut FnFeedback) {
+    if f.entries <= 16 {
+        return;
+    }
+    // Restore sites that unpatched early (zero-feedback at 1, simple ops at 16, arith/many at 32)
+    // onto the same `f.entries` scale as `pc == 0` and 256-limit map/call sites.
+    let len = f.sites.len();
+    for (pc, s) in f.sites.iter_mut().enumerate().skip(1) {
+        if s.n == 0 || loop_covers(&f.loops, len, pc) {
+            continue;
+        }
+        let unpatched_zero = s.n == 1
+            && s.a == 0
+            && s.b == 0
+            && s.r == 0
+            && s.maps.is_empty()
+            && s.targets.is_empty()
+            && s.inner.is_empty();
+        if unpatched_zero || s.n == 16 || s.n == 32 {
+            s.n = s.n.max(f.entries);
+        }
+    }
+    let sum: u64 = f.sites.iter().map(|s| u64::from(s.n)).sum();
+    f.weight = f.weight.max(sum);
+}
+
+fn propagate_callers(fns: &mut [Option<Box<FnFeedback>>], scaled: &mut [bool]) {
+    let mut incoming = vec![0u64; fns.len()];
+    for (caller, slot) in fns.iter().enumerate() {
+        let Some(f) = slot.as_deref() else {
+            continue;
+        };
+        for s in &f.sites {
+            add_site_incoming(s, caller, &mut incoming);
+        }
+    }
+    for (fid, slot) in fns.iter_mut().enumerate() {
+        if scaled[fid] {
+            continue;
+        }
+        let Some(f) = slot.as_deref_mut() else {
+            continue;
+        };
+        // Functions with `entries < 256` kept `pc == 0` armed, so their entry count is exact.
+        let inc = incoming[fid].min(u64::from(u32::MAX)) as u32;
+        if f.entries < 256 || inc <= f.entries {
+            continue;
+        }
+        scale_to_incoming(f, inc);
+        scaled[fid] = true;
+    }
+}
+
+fn add_site_incoming(s: &Site, caller: usize, incoming: &mut [u64]) {
+    if s.n == 0 {
+        return;
+    }
+    let callees = site_callees(s, caller);
+    if callees.is_empty() {
+        return;
+    }
+    let share = u64::from(s.n) / callees.len() as u64;
+    for cid in callees {
+        if let Some(total) = incoming.get_mut(cid as usize) {
+            *total = total.saturating_add(share);
+        }
+    }
+}
+
+/// Distinct function targets of a site, from `targets`, else `inner`; ignores recursion.
+fn site_callees(s: &Site, caller: usize) -> Vec<u32> {
+    let list: &[Target] = if s.targets.iter().any(|t| t.function().is_some()) {
+        &s.targets
+    } else {
+        &s.inner
+    };
+    let mut callees = Vec::new();
+    for cid in list.iter().filter_map(|t| t.function()) {
+        if cid as usize != caller && !callees.contains(&cid) {
+            callees.push(cid);
+        }
+    }
+    callees
+}
+
+fn scale_to_incoming(f: &mut FnFeedback, inc: u32) {
+    let scale = f64::from(inc) / f64::from(f.entries);
+    f.entries = inc;
+    let len = f.sites.len();
+    for (pc, s) in f.sites.iter_mut().enumerate() {
+        if s.n > 0 && !loop_covers(&f.loops, len, pc) {
+            s.n = scaled_count(s.n, scale);
+        }
+    }
+    f.weight = f.weight.max(f.sites.iter().map(|s| u64::from(s.n)).sum());
+}
+
+fn loop_covers(loops: &[(u32, u32, u32)], sites_len: usize, pc: usize) -> bool {
+    loops.iter().any(|&(start, end, _)| {
+        let hi = (end as usize).min(sites_len.saturating_sub(1));
+        let lo = (start as usize).min(hi);
+        (lo..=hi).contains(&pc)
+    })
+}
+
+fn scaled_count(n: u32, scale: f64) -> u32 {
+    ((f64::from(n) * scale).round() as u64).min(u64::from(u32::MAX)) as u32
 }
 
 /// How much of the bytecode belongs to functions that a learning visit entered.

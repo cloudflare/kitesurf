@@ -123,6 +123,9 @@ impl Vm {
             self.clear_collection_caches();
             return GcStats::default();
         }
+        if self.gale.learns() {
+            self.gale_sample_gc();
+        }
         if !self.heap.wants_full_collection() {
             return self.collect_young(host);
         }
