@@ -9,7 +9,6 @@ use super::*;
 pub(super) const CLEAN_CSE: u8 = 1;
 pub(super) const CLEAN_PROP: u8 = 2;
 pub(super) const CLEAN_DCE: u8 = 4;
-pub(super) const CLEAN_SINGLE: u8 = 8;
 
 /// Op stream each cleanup pass last settled on, with a bit per pass known to be a no-op there, so
 /// repeated cleanup triplets over unchanged ops are skipped.
@@ -118,9 +117,9 @@ pub(super) fn cleanup_prop_dce(
     }
 }
 
-/// Runs the copy propagation, single-definition copy and dead-op elimination fixpoint.
+/// Runs the copy propagation and dead-op elimination fixpoint.
 #[inline(never)]
-pub(super) fn cleanup_prop_single_defs(
+pub(super) fn cleanup_prop_dce_fixpoint(
     shader: &mut CompiledShader,
     scratch: &mut Scratch,
     clean: &mut CleanState,
@@ -129,7 +128,6 @@ pub(super) fn cleanup_prop_single_defs(
     let mut settled = false;
     for _ in 0..4 {
         let mut changed = cleanup_propagate(shader, scratch, clean);
-        changed |= propagate_single_defs(shader);
         if !clean.skips(CLEAN_DCE, &shader.ops) {
             let before = shader.ops.len();
             shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
@@ -141,7 +139,7 @@ pub(super) fn cleanup_prop_single_defs(
             break;
         }
     }
-    clean.record(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops, settled);
+    clean.record(CLEAN_PROP | CLEAN_DCE, &shader.ops, settled);
 }
 
 /// Runs dead-op elimination unless the stream is already known settled, returning whether ops
@@ -273,8 +271,8 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
         shader.ops = *converted;
     }
     let n = shader.num_regs;
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
-        cleanup_prop_single_defs(&mut shader, &mut scratch, &mut clean);
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        cleanup_prop_dce_fixpoint(&mut shader, &mut scratch, &mut clean);
     }
     let mut is_zero = invariant;
     is_zero.clear();
@@ -311,19 +309,6 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     {
         shader.ops = converted;
     }
-    // Inlined functions that end in `if (c) return a; return b;` gate their fall-through on a
-    // running flag; both arms are pure ALU over dead temporaries, so they fold into `Select`s.
-    // Only an `EndIfExit` gate can start one, and nothing else reads the constant table.
-    if shader
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::EndIfExit { .. }))
-    {
-        let consts = immutable_consts(&shader);
-        if let Some(tails) = if_convert_exit_tails(&shader.ops, &mut shader.num_regs, &consts) {
-            shader.ops = tails;
-        }
-    }
     // The inlined early-return gates become constant `MaskPush`es here; dropping them exposes
     // the straight-line arms to CSE and the vector pass below.
     fold_constant_branches(&mut shader, &mut scratch);
@@ -346,8 +331,8 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
         shader.num_regs,
         &mut scratch,
     );
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
-        cleanup_prop_single_defs(&mut shader, &mut scratch, &mut clean);
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        cleanup_prop_dce_fixpoint(&mut shader, &mut scratch, &mut clean);
     }
     fold_constants(&mut shader, &mut scratch);
     // Copy propagation can turn a gate's condition into a direct constant read; fold it now and
@@ -417,9 +402,6 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
         cleanup_prop_dce(&mut shader, &mut scratch, &mut clean);
     }
-    // Only scalar `Sin`/`Cos` pairs survive to here; a contiguous run already packed into
-    // `VecUn`. Fusing the remaining pairs adds no registers and cannot re-expand.
-    shader.ops = fuse_sincos(std::mem::take(&mut shader.ops));
     fill_read_counts(&shader.ops, shader.num_regs, &mut scratch.reads);
     shader.ops = fuse_dot3(std::mem::take(&mut shader.ops), &scratch.reads);
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
@@ -444,7 +426,6 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     if let Some(fused) = fuse_mix_clamp(&shader.ops, shader.num_regs, &mut scratch) {
         shader.ops = fused;
     }
-    fuse_smoothstep(&mut shader, &mut scratch);
     fold_broadcast_vec_bins(&mut shader, &mut scratch);
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
     shader.ops = eliminate_dead_stores(

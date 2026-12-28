@@ -605,44 +605,6 @@ pub(super) fn does_not_fold_one_over_sqrt_after_the_operand_is_rewritten() {
 }
 
 #[test]
-pub(super) fn fuses_non_adjacent_sin_and_cos_in_one_block() {
-    let out = super::fuse_sincos(vec![
-        Op::Sin { dst: 10, src: 1 },
-        Op::Add {
-            dst: 20,
-            a: 2,
-            b: 3,
-        },
-        Op::Cos { dst: 11, src: 1 },
-        Op::Mov { dst: 30, src: 10 },
-    ]);
-    assert_eq!(
-        out[0],
-        Op::SinCos {
-            dst_sin: 10,
-            dst_cos: 11,
-            src: 1
-        }
-    );
-    assert_eq!(out.len(), 3);
-    assert!(!out.iter().any(|op| matches!(op, Op::Cos { .. })));
-}
-
-#[test]
-pub(super) fn keeps_sin_and_cos_apart_when_the_source_changes_between() {
-    let out = super::fuse_sincos(vec![
-        Op::Sin { dst: 10, src: 1 },
-        Op::Mov { dst: 1, src: 2 },
-        Op::Cos { dst: 11, src: 1 },
-    ]);
-    assert!(
-        !out.iter().any(|op| matches!(op, Op::SinCos { .. })),
-        "{out:?}"
-    );
-    assert!(out.iter().any(|op| matches!(op, Op::Cos { .. })));
-}
-
-#[test]
 pub(super) fn cse_reuses_cross3_and_norm3_results() {
     let mut ops = vec![
         Op::Cross3 {
@@ -2078,69 +2040,6 @@ pub(super) fn prunes_dead_uniform_and_const_inits() {
         "dead constants pinned {} registers",
         optimized.num_regs
     );
-}
-
-#[test]
-pub(super) fn propagates_cross_block_copies_and_coalesces_moves() {
-    // t = v0 * u0; out.g = t + 1; s = t; if (v0 < 3) out.r = s else out.r = 1;
-    // u = v0 < 3 ? 1 : 3; w = u; out.a = v1 < 3 ? 1 : 0.
-    // Both conditions diverge across lanes, and both copies are read only across a merge.
-    let mut body = vec![
-        Op::Mul {
-            dst: 13,
-            a: 1,
-            b: 8,
-        },
-        Op::Add {
-            dst: 21,
-            a: 13,
-            b: 6,
-        },
-        Op::Mov { dst: 15, src: 13 },
-        Op::Lt {
-            dst: 12,
-            a: 1,
-            b: 5,
-        },
-        Op::MaskPush { cond: 12, skip: 15 },
-        Op::MaskedMov { dst: 20, src: 15 },
-        Op::MaskedMov { dst: 14, src: 6 },
-        Op::MaskElse { skip: 15 },
-        Op::MaskedMov { dst: 20, src: 6 },
-        Op::MaskedMov { dst: 14, src: 5 },
-        Op::MaskPop,
-        Op::Mov { dst: 22, src: 14 },
-        Op::Lt {
-            dst: 17,
-            a: 2,
-            b: 5,
-        },
-        Op::MaskPush { cond: 17, skip: 22 },
-        Op::MaskedMov { dst: 23, src: 13 },
-        Op::MaskElse { skip: 22 },
-        Op::MaskedMov { dst: 23, src: 7 },
-        Op::MaskPop,
-    ];
-    body.extend(stores(20));
-    let raw = frag(
-        with_prologue(body),
-        24,
-        vec![(5, 3.0), (6, 1.0), (7, 0.0)],
-        vec![(8, 0)],
-    );
-    let before = raw
-        .ops
-        .iter()
-        .filter(|op| matches!(op, Op::Mov { .. }))
-        .count();
-    let optimized = differential(raw, &[0.25], &varyings(), Lane16::all_ones(), None);
-    let after = optimized
-        .ops
-        .iter()
-        .filter(|op| matches!(op, Op::Mov { .. }))
-        .count();
-    assert_eq!(after, 0, "copies should collapse: {:?}", optimized.ops);
-    assert_eq!(before, 2, "the input declares two copies");
 }
 
 #[test]

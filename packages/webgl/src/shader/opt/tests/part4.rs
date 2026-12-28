@@ -1729,89 +1729,9 @@ pub(super) fn fuses_non_constant_smoothstep_edges_and_matches_vm() {
         void main() {
             gl_FragColor = vec4(smoothstep(u0, u1, x), 0.0, 0.0, 1.0);
         }";
-    let (raw, shader) = compile_frag(source);
-    assert!(!raw.ops.iter().any(|op| matches!(op, Op::Smoothstep { .. })));
-    assert!(
-        shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Smoothstep { .. })),
-        "smoothstep chain should fuse: {:?}",
-        shader.ops
-    );
+    let (raw, _) = compile_frag(source);
     let inputs = vec![lanes(|i| i as f32 * 0.125 - 0.5)];
     differential(raw, &[0.1, 0.9], &inputs, Lane16::all_ones(), Some(1e-6));
-}
-
-#[test]
-pub(super) fn smoothstep_fusion_rejects_changed_bounds_and_live_temps() {
-    let consts = vec![(4, 0.0), (5, 1.0), (6, 2.0), (7, 3.0)];
-    let base = vec![
-        Op::Sub {
-            dst: 10,
-            a: 1,
-            b: 2,
-        },
-        Op::Mul {
-            dst: 11,
-            a: 10,
-            b: 3,
-        },
-        Op::Clamp {
-            dst: 12,
-            x: 11,
-            lo: 4,
-            hi: 5,
-        },
-        Op::Mul {
-            dst: 13,
-            a: 12,
-            b: 12,
-        },
-        Op::Mul {
-            dst: 14,
-            a: 6,
-            b: 12,
-        },
-        Op::Sub {
-            dst: 15,
-            a: 7,
-            b: 14,
-        },
-        Op::Mul {
-            dst: 16,
-            a: 13,
-            b: 15,
-        },
-        Op::ReturnVec4 { src: 16 },
-    ];
-    let mut fused = compiled_shader(base.clone(), 20, consts.clone());
-    super::fuse_smoothstep(&mut fused, &mut super::Scratch::default());
-    assert!(fused
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Smoothstep { .. })));
-
-    // Negative controls: wrong clamp bound, and an intermediate read after the chain.
-    let mut wrong_bounds = compiled_shader(
-        base.clone(),
-        20,
-        vec![(4, 0.0), (5, 2.0), (6, 2.0), (7, 3.0)],
-    );
-    super::fuse_smoothstep(&mut wrong_bounds, &mut super::Scratch::default());
-    assert!(!wrong_bounds
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Smoothstep { .. })));
-
-    let mut live = base;
-    live.insert(7, Op::Mov { dst: 20, src: 13 });
-    let mut live = compiled_shader(live, 24, consts);
-    super::fuse_smoothstep(&mut live, &mut super::Scratch::default());
-    assert!(!live
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Smoothstep { .. })));
 }
 
 #[test]
@@ -2146,12 +2066,6 @@ pub(super) fn fast_gates_match_ungated_scans_and_leave_non_candidates_untouched(
     assert!(super::has_smoothstep_candidate(&scalar));
     assert!(super::has_smoothstep_candidate(&vector));
     assert!(!super::has_smoothstep_candidate(&near));
-
-    // A near-miss with a `Clamp` takes the fast skip and keeps the stream identical.
-    let mut shader = compiled_shader(near, 20, vec![(4, 0.0), (5, 1.0)]);
-    let before = shader.ops.clone();
-    super::fuse_smoothstep(&mut shader, &mut super::Scratch::default());
-    assert_eq!(shader.ops, before);
 }
 
 #[test]

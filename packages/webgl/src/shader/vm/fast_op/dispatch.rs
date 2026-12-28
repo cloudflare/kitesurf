@@ -159,10 +159,7 @@ fn exec_loop_ctl_cold(
     // tag 0xff is never emitted and remaining 0 makes the helper a no-op.
     if op.tag() == 0xFF {
         let tail = [op; 10];
-        let _ = exec_loop_escape_chain::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0);
         let _ = exec_loop_escape_chain::<true>(regs, masks, op, &tail, sp, all_alive, 0);
-        let _ =
-            exec_loop_escape_quads_cold::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0, 0);
         let _ = exec_loop_escape_quads_cold::<true>(regs, masks, op, &tail, sp, all_alive, 0, 0);
         exec_vec_fmadd_floor_fract_interleaved(regs, op);
         exec_vec_fmadd_s_fast(regs, &masks.active, op, all_active);
@@ -1552,31 +1549,17 @@ pub(in crate::shader::vm) fn run(
                 masks.active = next_active;
             }
             Tag::LoopEscapeChain => {
-                let int_counter = op.d() != 0;
-                let tail_len = if int_counter { 10 } else { 5 };
-                if let Some(tail) = fast_ops.get(pc + 1..pc + 1 + tail_len) {
+                if let Some(tail) = fast_ops.get(pc + 1..pc + 11) {
                     let remaining = super::super::MAX_BACK_JUMPS.saturating_sub(back_jumps);
-                    let packed = if int_counter {
-                        exec_loop_escape_chain::<true>(
-                            &mut *regs.0,
-                            &mut *masks,
-                            op,
-                            tail,
-                            sp,
-                            all_alive,
-                            remaining,
-                        )
-                    } else {
-                        exec_loop_escape_chain::<false>(
-                            &mut *regs.0,
-                            &mut *masks,
-                            op,
-                            tail,
-                            sp,
-                            all_alive,
-                            remaining,
-                        )
-                    };
+                    let packed = exec_loop_escape_chain::<true>(
+                        &mut *regs.0,
+                        &mut *masks,
+                        op,
+                        tail,
+                        sp,
+                        all_alive,
+                        remaining,
+                    );
                     let used = packed as u32;
                     back_jumps += used;
                     if used != 0 {
@@ -1585,7 +1568,7 @@ pub(in crate::shader::vm) fn run(
                     if (packed >> 33) & 1 != 0 {
                         break;
                     }
-                    pc += tail_len;
+                    pc += 10;
                 }
             }
             Tag::MaskElse => {
@@ -2066,7 +2049,7 @@ mod loop_escape_tests {
 
     #[test]
     fn loop_escape_fusion_matches_wide_registers_for_partial_and_dead_masks() {
-        assert_parity(&mandel_ops(), true);
+        assert_parity(&mandel_ops(), false);
     }
 
     #[test]
@@ -2091,7 +2074,7 @@ mod loop_escape_tests {
                     let mut initial = initial_regs();
                     initial[8] = Lane16::splat_f32(limit);
                     initial[9] = Lane16::splat_f32(threshold);
-                    assert_parity_regs(&ops, true, initial);
+                    assert_parity_regs(&ops, false, initial);
                 }
             }
         }
@@ -2125,7 +2108,7 @@ mod loop_escape_tests {
                 other => other,
             });
         }
-        assert_parity(&ops, true);
+        assert_parity(&ops, false);
     }
 
     #[test]
@@ -2344,7 +2327,7 @@ mod loop_escape_tests {
             regs[9] = Lane16::splat_f32(threshold);
             regs[11] = Lane16::splat_f32(step);
             regs[31] = Lane16::splat_f32(1.0);
-            assert_parity_regs(&mandel_ops(), true, regs);
+            assert_parity_regs(&mandel_ops(), false, regs);
         }
     }
 }

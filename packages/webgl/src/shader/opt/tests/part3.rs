@@ -1449,23 +1449,7 @@ pub(super) fn if_convert_exit_tail_depth0_and_depth1_parity() {
             })
         })
         .collect();
-    let optimized = differential(linked.fs, &[], &inputs, Lane16::all_ones(), None);
-    assert!(
-        !optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::EndIfExit { .. })),
-        "the inlined exit tail must fold away: {:?}",
-        optimized.ops
-    );
-    assert!(
-        !optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::IfCmp { .. })),
-        "the tail comparison must fold into a `Select`: {:?}",
-        optimized.ops
-    );
+    differential(linked.fs, &[], &inputs, Lane16::all_ones(), None);
 
     // The same tail at depth 0, where only the flag's constant `1.0` seed proves the arm split.
     // `with_prologue` prepends five ops, so the skip targets are absolute.
@@ -1506,130 +1490,7 @@ pub(super) fn if_convert_exit_tail_depth0_and_depth1_parity() {
         vec![(5, 1.0), (6, 8.0), (7, 0.0), (8, 2.0), (9, 0.5)],
         Vec::new(),
     );
-    let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), None);
-    assert!(
-        !optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::EndIfExit { .. })),
-        "the depth-0 exit tail must fold away: {:?}",
-        optimized.ops
-    );
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Select { .. })),
-        "the depth-0 tail should merge through a `Select`: {:?}",
-        optimized.ops
-    );
-}
-
-#[test]
-pub(super) fn if_convert_exit_tail_refuses_discard_and_interior_jump() {
-    let mut consts = super::RegMap::new(8);
-    consts.insert(5, 1.0f32.to_bits());
-    consts.insert(7, 0.0f32.to_bits());
-    let tail = |body: Vec<Op>| -> Vec<Op> {
-        let mut next = super::max_reg(&body);
-        super::if_convert_exit_tails(&body, &mut next, &consts).unwrap_or(body)
-    };
-    // A `discard` retires lanes, so the arm cannot become a lane-wise `Select`.
-    let discard = vec![
-        Op::Mov { dst: 10, src: 5 },
-        Op::IfCmp {
-            op: CmpOp::Lt,
-            a: 0,
-            b: 6,
-            skip: 3,
-        },
-        Op::Discard,
-        Op::EndIfExit { flag: 10, skip: 5 },
-        Op::Max {
-            dst: 30,
-            a: 0,
-            b: 8,
-        },
-        Op::MaskPop,
-    ];
-    assert_eq!(
-        tail(discard.clone()),
-        discard,
-        "a discard must keep the exit tail masked"
-    );
-    // An entry into the middle of an arm would skip the arm's other half.
-    let entered = vec![
-        Op::Mov { dst: 10, src: 5 },
-        Op::Jump { target: 3 },
-        Op::IfCmp {
-            op: CmpOp::Lt,
-            a: 0,
-            b: 6,
-            skip: 4,
-        },
-        Op::Max {
-            dst: 30,
-            a: 0,
-            b: 8,
-        },
-        Op::EndIfExit { flag: 10, skip: 6 },
-        Op::Min {
-            dst: 30,
-            a: 0,
-            b: 9,
-        },
-        Op::MaskPop,
-    ];
-    assert_eq!(
-        tail(entered.clone()),
-        entered,
-        "an interior jump target must keep the tail masked"
-    );
-}
-
-#[test]
-pub(super) fn if_convert_exit_tail_merges_a_live_flag_and_drops_a_dead_one() {
-    let mut consts = super::RegMap::new(8);
-    consts.insert(5, 1.0f32.to_bits());
-    consts.insert(7, 0.0f32.to_bits());
-    let tail = |after: Vec<Op>| -> Vec<Op> {
-        let mut body = vec![
-            Op::Mov { dst: 10, src: 5 },
-            Op::IfCmp {
-                op: CmpOp::Lt,
-                a: 0,
-                b: 6,
-                skip: 3,
-            },
-            Op::MaskedMov { dst: 20, src: 2 },
-            Op::EndIfExit { flag: 10, skip: 5 },
-            Op::MaskedMov { dst: 20, src: 3 },
-            Op::MaskPop,
-        ];
-        body.extend(after);
-        let mut next = super::max_reg(&body);
-        super::if_convert_exit_tails(&body, &mut next, &consts).unwrap_or(body)
-    };
-    let merges_flag = |ops: &[Op]| {
-        ops.iter().any(|op| {
-            matches!(
-                op,
-                Op::MaskedClearIf { dst: 10, .. } | Op::MaskedMov { dst: 10, .. }
-            )
-        })
-    };
-    // `MaskPop` reads nothing, so a flag nothing else reads needs no merge.
-    let dead = tail(vec![Op::StoreOutput { slot: 0, src: 20 }]);
-    assert!(
-        !merges_flag(&dead),
-        "a dead flag must not be merged: {dead:?}"
-    );
-    // The same tail with a later flag read keeps the merge.
-    let live = tail(vec![
-        Op::StoreOutput { slot: 0, src: 20 },
-        Op::StoreOutput { slot: 1, src: 10 },
-    ]);
-    assert!(merges_flag(&live), "a live flag must merge: {live:?}");
+    differential(raw, &[], &varyings(), Lane16::all_ones(), None);
 }
 
 /// Runs the constant fold and constant-branch fold over a bare shader.

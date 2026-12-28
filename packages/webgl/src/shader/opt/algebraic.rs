@@ -586,47 +586,6 @@ pub(super) fn has_smoothstep_candidate(ops: &[Op]) -> bool {
     false
 }
 
-/// Fuses the scalar `smoothstep` lowering sequence into one `Smoothstep` op.
-#[inline(never)]
-pub(super) fn fuse_smoothstep(shader: &mut CompiledShader, scratch: &mut Scratch) {
-    if !has_smoothstep_candidate(&shader.ops) {
-        return;
-    }
-    fill_jump_targets(&shader.ops, &mut scratch.targets);
-    scratch.written.clear();
-    scratch.written.resize(shader.num_regs, false);
-    for op in &shader.ops {
-        mark_writes(op, &mut scratch.written, true);
-    }
-    let mut ops = std::mem::take(&mut shader.ops);
-    let mut keep: Vec<bool> = Vec::new();
-    let mut changed = false;
-    let mut i = 0;
-    while i < ops.len() {
-        let matched = match_smoothstep(
-            &ops,
-            &scratch.targets,
-            &scratch.written,
-            &shader.const_inits,
-            i,
-        );
-        if let Some((fused, len)) = matched {
-            if keep.is_empty() {
-                keep = vec![true; ops.len()];
-            }
-            ops[i] = fused;
-            for k in 1..len {
-                keep[i + k] = false;
-            }
-            changed = true;
-            i += len;
-        } else {
-            i += 1;
-        }
-    }
-    shader.ops = if changed { retain_ops(ops, &keep) } else { ops };
-}
-
 /// The `VecBinS` opcode matching a `VecBin` whose operand is a broadcast scalar register.
 pub(super) fn broadcast_scalar_op(op: VecBinOp, broadcast_is_b: bool) -> Option<VecBinOp> {
     use VecBinOp::*;
