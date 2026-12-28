@@ -11,8 +11,7 @@ use super::*;
 use crate::draw_state::DrawState;
 use crate::target::{ColorPlane, Rect, RenderTarget};
 use crate::texture::{
-    f32x4_to_f16x4, FilterMode, MipFilterMode, MipLevel, SamplerState, TexFormat, TexelData,
-    Texture, TextureTarget, WrapMode,
+    f32x4_to_f16x4, FilterMode, MipLevel, SamplerState, TexFormat, TexelData, WrapMode,
 };
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
@@ -893,30 +892,6 @@ fn pixels_from_level(level: &MipLevel) -> Option<SepPixels<'_>> {
         (TexelData::F32(d), TexFormat::Rgba32F | TexFormat::Rgba16F) if d.len() >= floats => {
             Some(SepPixels::F32(&d[..floats]))
         }
-        _ => None,
-    }
-}
-
-fn validate_texture(tex: &Texture, sampler: &SamplerState) -> Option<(u32, u32)> {
-    if tex.target != TextureTarget::Tex2D {
-        return None;
-    }
-    if sampler.min_filter != sampler.mag_filter
-        || sampler.wrap_s != WrapMode::ClampToEdge
-        || sampler.wrap_t != WrapMode::ClampToEdge
-        || sampler.base_level != 0
-    {
-        return None;
-    }
-    if sampler.mip_filter != MipFilterMode::None && tex.mip_count() > 1 {
-        return None;
-    }
-    let (w, h) = tex.level_dims(0, 0)?;
-    if w == 0 || h == 0 {
-        return None;
-    }
-    match tex.level_format(0, 0)? {
-        TexFormat::Rgba8 | TexFormat::Rgba16F | TexFormat::Rgba32F => Some((w, h)),
         _ => None,
     }
 }
@@ -2034,86 +2009,6 @@ fn run_plan(
     ok
 }
 
-/// Runs a separable blur draw from a bound `Texture`, snapshotting the base level as f32.
-#[allow(dead_code)]
-pub(crate) fn try_run_separable_draw(
-    tape: &MicroTape,
-    uniforms: &[f32],
-    state: &DrawState,
-    target: &mut RenderTarget,
-    tex: &Texture,
-    sampler: &SamplerState,
-    quad: SeparableQuad,
-) -> bool {
-    let Some(plan) = try_extract_separable_draw(tape, uniforms) else {
-        return false;
-    };
-    let Some((w, h)) = validate_texture(tex, sampler) else {
-        return false;
-    };
-    let Some(count) = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return false;
-    };
-    if count > (1usize << 26) {
-        return false;
-    }
-    let mut buf = vec![0.0f32; count];
-    if !tex.copy_level_rgba32f(0, 0, &mut buf) {
-        return false;
-    }
-    run_plan(
-        &plan,
-        state,
-        target,
-        SepPixels::F32(&buf),
-        w,
-        h,
-        sampler,
-        quad,
-        false,
-    )
-}
-
-/// Runs a separable blur draw against one borrowed `MipLevel`, with no texture copy.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn try_run_separable_level(
-    tape: &MicroTape,
-    uniforms: &[f32],
-    state: &DrawState,
-    target: &mut RenderTarget,
-    level: &MipLevel,
-    sampler: &SamplerState,
-    quad: SeparableQuad,
-) -> bool {
-    let Some(plan) = try_extract_separable_draw(tape, uniforms) else {
-        return false;
-    };
-    if sampler.min_filter != sampler.mag_filter
-        || sampler.wrap_s != WrapMode::ClampToEdge
-        || sampler.wrap_t != WrapMode::ClampToEdge
-        || sampler.base_level != 0
-    {
-        return false;
-    }
-    let Some(pixels) = pixels_from_level(level) else {
-        return false;
-    };
-    run_plan(
-        &plan,
-        state,
-        target,
-        pixels,
-        level.width,
-        level.height,
-        sampler,
-        quad,
-        level.y_flipped(),
-    )
-}
-
 /// Runs an extracted separable blur plan zero-copy against a bound `Tex2D` level 0.
 pub(crate) fn try_run_separable_plan_bound(
     plan: &SeparableDraw,
@@ -2146,22 +2041,6 @@ pub(crate) fn try_run_separable_plan_bound(
         quad,
         level.y_flipped(),
     )
-}
-
-/// Runs a separable blur draw using the unit bound in a `BoundSamplers` table.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn try_run_separable_bound(
-    tape: &MicroTape,
-    uniforms: &[f32],
-    state: &DrawState,
-    target: &mut RenderTarget,
-    samplers: &crate::texture::BoundSamplers<'_>,
-    quad: SeparableQuad,
-) -> bool {
-    let Some(plan) = try_extract_separable_draw(tape, uniforms) else {
-        return false;
-    };
-    try_run_separable_plan_bound(&plan, state, target, samplers, quad)
 }
 
 /// Derives the fullscreen-quad screen rect and UV affine for a fullscreen draw (one
@@ -2572,8 +2451,8 @@ void main() {
     }
 
     #[test]
-    fn diagonal_blur_is_rejected() {
-        const FS: &str = r#"precision mediump float;
+    fn non_separable_shaders_are_rejected() {
+        const DIAGONAL: &str = r#"precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uOff;
@@ -2583,15 +2462,7 @@ void main() {
   s += texture2D(uTex, vUv - uOff) * 0.3;
   gl_FragColor = vec4(s.rgb, 1.0);
 }"#;
-        let prog = program(BLUR_VS, FS, GlApi::WebGl1);
-        let tape = tape_of(&prog);
-        let uniforms = [0.01f32, 0.01];
-        assert_eq!(try_extract_separable_draw(&tape, &uniforms), None);
-    }
-
-    #[test]
-    fn bilateral_blur_is_rejected() {
-        const FS: &str = r#"precision mediump float;
+        const BILATERAL: &str = r#"precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uOff;
@@ -2603,18 +2474,7 @@ void main() {
   s += texture2D(uTex, vUv - uOff) * w;
   gl_FragColor = vec4(s.rgb, 1.0);
 }"#;
-        let prog = program(BLUR_VS, FS, GlApi::WebGl1);
-        let kernel = recognize(&prog, true).expect("bilateral compiles to a tape");
-        let NativeFragKernel::Micro(tape) = kernel else {
-            panic!("expected micro tape");
-        };
-        let uniforms = [0.01f32, 0.0];
-        assert_eq!(try_extract_separable_draw(&tape, &uniforms), None);
-    }
-
-    #[test]
-    fn discard_blur_is_rejected() {
-        const FS: &str = r#"precision mediump float;
+        const DISCARD: &str = r#"precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uOff;
@@ -2625,19 +2485,7 @@ void main() {
   if (s.a < 0.1) discard;
   gl_FragColor = vec4(s.rgb, 1.0);
 }"#;
-        let prog = program(BLUR_VS, FS, GlApi::WebGl1);
-        let kernel = recognize_opts(&prog, true, true).expect("discard tape");
-        let NativeFragKernel::Micro(tape) = kernel else {
-            panic!("expected micro tape");
-        };
-        assert!(tape.has_discard());
-        let uniforms = [0.01f32, 0.0];
-        assert_eq!(try_extract_separable_draw(&tape, &uniforms), None);
-    }
-
-    #[test]
-    fn two_sampler_blur_is_rejected() {
-        const FS: &str = r#"precision mediump float;
+        const TWO_SAMPLER: &str = r#"precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uTex;
 uniform sampler2D uTex2;
@@ -2648,15 +2496,7 @@ void main() {
   s += texture2D(uTex, vUv - uOff) * 0.3;
   gl_FragColor = vec4(s.rgb, 1.0);
 }"#;
-        let prog = program(BLUR_VS, FS, GlApi::WebGl1);
-        let tape = tape_of(&prog);
-        let uniforms = [0.01f32, 0.0];
-        assert_eq!(try_extract_separable_draw(&tape, &uniforms), None);
-    }
-
-    #[test]
-    fn non_additive_tap_product_is_rejected() {
-        const FS: &str = r#"precision mediump float;
+        const NON_ADDITIVE: &str = r#"precision mediump float;
 varying vec2 vUv;
 uniform sampler2D uTex;
 uniform vec2 uOff;
@@ -2665,15 +2505,38 @@ void main() {
   vec4 b = texture2D(uTex, vUv - uOff);
   gl_FragColor = vec4(a.rgb * b.rgb + a.rgb * 0.5, 1.0);
 }"#;
-        let prog = program(BLUR_VS, FS, GlApi::WebGl1);
-        let tape = tape_of(&prog);
-        let uniforms = [0.01f32, 0.0];
-        assert_eq!(try_extract_separable_draw(&tape, &uniforms), None);
+        let cases: [(&str, &str, bool, [f32; 2]); 5] = [
+            ("diagonal", DIAGONAL, false, [0.01, 0.01]),
+            ("bilateral", BILATERAL, false, [0.01, 0.0]),
+            ("discard", DISCARD, true, [0.01, 0.0]),
+            ("two sampler", TWO_SAMPLER, false, [0.01, 0.0]),
+            ("non-additive", NON_ADDITIVE, false, [0.01, 0.0]),
+        ];
+        for (name, fs, discard, uniforms) in cases {
+            let prog = program(BLUR_VS, fs, GlApi::WebGl1);
+            let tape = if discard {
+                let kernel = recognize_opts(&prog, true, true).expect("discard tape");
+                let NativeFragKernel::Micro(tape) = kernel else {
+                    panic!("expected micro tape");
+                };
+                assert!(tape.has_discard(), "{name}: discard flag");
+                tape
+            } else {
+                tape_of(&prog)
+            };
+            assert_eq!(
+                try_extract_separable_draw(&tape, &uniforms),
+                None,
+                "{name} must be rejected"
+            );
+        }
     }
 
     use crate::draw_state::DrawState;
     use crate::target::{ColorFormat, ColorPlane, Rect, RenderTarget};
-    use crate::texture::{f32_to_f16, BoundSamplers, TexDataType, Texture, TextureTarget, UnpackParams};
+    use crate::texture::{
+        BoundSamplers, MipFilterMode, TexDataType, Texture, TextureTarget, UnpackParams,
+    };
 
     fn linear_sampler() -> SamplerState {
         SamplerState {
@@ -3017,11 +2880,13 @@ void main() {
         uniforms: &[f32],
         state: &DrawState,
         target: &mut RenderTarget,
-        level: &MipLevel,
-        sampler: &SamplerState,
+        bound: &BoundSamplers<'_>,
         quad: SeparableQuad,
     ) -> bool {
-        try_run_separable_level(tape, uniforms, state, target, level, sampler, quad)
+        let Some(plan) = try_extract_separable_draw(tape, uniforms) else {
+            return false;
+        };
+        try_run_separable_plan_bound(&plan, state, target, bound, quad)
     }
 
     fn max_u8_diff(a: &[u8], b: &[u8]) -> i32 {
@@ -3042,247 +2907,91 @@ void main() {
     }
 
     #[test]
-    fn blur9_horizontal_matches_micro_tape_and_texture_path() {
-        let prog = program(BLUR_VS, BLUR_FS, GlApi::WebGl1);
-        let tape = tape_of(&prog);
-        let (w, h) = (64u32, 64u32);
-        let bytes = rgba8_pattern(w, h);
-        let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
-        let sampler = linear_sampler();
-        let mut bound = BoundSamplers::new();
-        assert!(bound.bind(0, &tex, sampler));
-        let uniforms = blur9_uniforms(1.0 / w as f32, false);
-        let state = state_for(w, h);
-        let quad = fullscreen_quad(w, h, false);
-        let mut target =
-            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba8], false, false).expect("target");
-        assert!(run_level(
-            &tape,
-            &uniforms,
-            &state,
-            &mut target,
-            &level,
-            &sampler,
-            quad
-        ));
-        let got = target.primary_rgba8().expect("rgba8").to_vec();
-        let want = reference_rgba8(&tape, &uniforms, &bound, w, h, quad);
-        assert!(
-            max_u8_diff(&got, &want) <= 1,
-            "blur9 horizontal diff {}",
-            max_u8_diff(&got, &want)
-        );
-        let mut target2 =
-            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba8], false, false).expect("target");
-        assert!(try_run_separable_draw(
-            &tape,
-            &uniforms,
-            &state,
-            &mut target2,
-            &tex,
-            &sampler,
-            quad
-        ));
-        assert_eq!(target2.primary_rgba8().expect("rgba8"), &got[..]);
-    }
-
-    #[test]
-    fn blur9_vertical_matches_micro_tape() {
-        let prog = program(BLUR_VS, BLUR_FS, GlApi::WebGl1);
-        let tape = tape_of(&prog);
-        let (w, h) = (64u32, 64u32);
-        let bytes = rgba8_pattern(w, h);
-        let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
-        let sampler = linear_sampler();
-        let mut bound = BoundSamplers::new();
-        assert!(bound.bind(0, &tex, sampler));
-        let uniforms = blur9_uniforms(1.0 / h as f32, true);
-        let state = state_for(w, h);
-        let quad = fullscreen_quad(w, h, false);
-        let mut target =
-            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba8], false, false).expect("target");
-        assert!(run_level(
-            &tape,
-            &uniforms,
-            &state,
-            &mut target,
-            &level,
-            &sampler,
-            quad
-        ));
-        let got = target.primary_rgba8().expect("rgba8").to_vec();
-        let want = reference_rgba8(&tape, &uniforms, &bound, w, h, quad);
-        assert!(
-            max_u8_diff(&got, &want) <= 1,
-            "blur9 vertical diff {}",
-            max_u8_diff(&got, &want)
-        );
-    }
-
-    #[test]
-    fn blur9_vertical_upscale_and_horizontal_downscale_match_micro_tape() {
+    fn blur9_matches_micro_tape_for_axis_and_scale_cases() {
         let prog = program(BLUR_VS, BLUR_FS, GlApi::WebGl1);
         let tape = tape_of(&prog);
         let (sw, sh) = (64u32, 64u32);
         let bytes = rgba8_pattern(sw, sh);
         let tex = upload_rgba8(sw, sh, &bytes);
-        let level = MipLevel::new(sw, sh, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
-        // Vertical upscale: 64x64 -> 128x96, taps one source texel apart.
-        let (dw, dh) = (128u32, 96u32);
-        let uniforms = blur9_uniforms(1.0 / sh as f32, true);
-        let state = state_for(dw, dh);
-        let quad = fullscreen_quad(dw, dh, false);
-        let mut target =
-            RenderTarget::with_colors(dw, dh, &[ColorFormat::Rgba8], false, false).expect("target");
-        assert!(run_level(
-            &tape,
-            &uniforms,
-            &state,
-            &mut target,
-            &level,
-            &sampler,
-            quad
-        ));
-        let got = target.primary_rgba8().expect("rgba8").to_vec();
-        let want = reference_rgba8(&tape, &uniforms, &bound, dw, dh, quad);
-        assert!(
-            max_u8_diff(&got, &want) <= 1,
-            "blur9 upscale diff {}",
-            max_u8_diff(&got, &want)
-        );
-        // Horizontal downscale: 64x64 -> 32x24, tap offsets two source texels apart.
-        let (dw, dh) = (32u32, 24u32);
-        let uniforms = blur9_uniforms(1.0 / 32.0, false);
-        let state = state_for(dw, dh);
-        let quad = fullscreen_quad(dw, dh, false);
-        let mut target =
-            RenderTarget::with_colors(dw, dh, &[ColorFormat::Rgba8], false, false).expect("target");
-        assert!(run_level(
-            &tape,
-            &uniforms,
-            &state,
-            &mut target,
-            &level,
-            &sampler,
-            quad
-        ));
-        let got = target.primary_rgba8().expect("rgba8").to_vec();
-        let want = reference_rgba8(&tape, &uniforms, &bound, dw, dh, quad);
-        assert!(
-            max_u8_diff(&got, &want) <= 1,
-            "blur9 downscale diff {}",
-            max_u8_diff(&got, &want)
-        );
+        let cases: [(u32, u32, bool, &str); 4] = [
+            (sw, sh, false, "horizontal"),
+            (sw, sh, true, "vertical"),
+            (128, 96, true, "upscale"),
+            (32, 24, false, "downscale"),
+        ];
+        for (dw, dh, vertical, label) in cases {
+            let step = if vertical {
+                1.0 / sh as f32
+            } else {
+                1.0 / dw as f32
+            };
+            let uniforms = blur9_uniforms(step, vertical);
+            let state = state_for(dw, dh);
+            let quad = fullscreen_quad(dw, dh, false);
+            let mut target = RenderTarget::with_colors(dw, dh, &[ColorFormat::Rgba8], false, false)
+                .expect("target");
+            assert!(run_level(
+                &tape,
+                &uniforms,
+                &state,
+                &mut target,
+                &bound,
+                quad
+            ));
+            let got = target.primary_rgba8().expect("rgba8").to_vec();
+            let want = reference_rgba8(&tape, &uniforms, &bound, dw, dh, quad);
+            assert!(
+                max_u8_diff(&got, &want) <= 1,
+                "blur9 {label} diff {}",
+                max_u8_diff(&got, &want)
+            );
+        }
     }
-
     #[test]
     fn bloom_blur_matches_micro_tape_in_f32_and_f16() {
         let prog = program(BLOOM_VS, BLOOM_FS, GlApi::WebGl2);
         let tape = tape_of(&prog);
-        let (w, h) = (64u32, 48u32);
-        let rgba = rgba16f_pattern(w, h);
-        let tex = upload_f16(w, h, &rgba);
-        let half: Vec<u16> = rgba.iter().map(|v| f32_to_f16(*v)).collect();
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(Rc::new(half)));
-        let sampler = linear_sampler();
-        let mut bound = BoundSamplers::new();
-        assert!(bound.bind(0, &tex, sampler));
-        for vertical in [false, true] {
+        let cases: [(u32, u32, u32, u32, bool, bool, &str); 5] = [
+            (64, 48, 64, 48, false, false, "horizontal"),
+            (64, 48, 64, 48, true, false, "vertical"),
+            (64, 48, 32, 24, false, false, "downscale"),
+            (32, 24, 32, 24, false, true, "vrs horizontal"),
+            (32, 24, 32, 24, true, true, "vrs vertical"),
+        ];
+        for (sw, sh, dw, dh, vertical, vrs, label) in cases {
+            let rgba = rgba16f_pattern(sw, sh);
+            let tex = upload_f16(sw, sh, &rgba);
+            let sampler = linear_sampler();
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, sampler));
             let dir = if vertical {
-                [0.0f32, 1.0 / h as f32]
+                [0.0f32, 1.0 / sh as f32]
             } else {
-                [1.0 / w as f32, 0.0]
+                [1.0 / dw as f32, 0.0]
             };
-            let state = state_for(w, h);
-            let quad = fullscreen_quad(w, h, false);
-            let mut target = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
-                .expect("target");
-            assert!(run_level(
-                &tape,
-                &dir,
-                &state,
-                &mut target,
-                &level,
-                &sampler,
-                quad
-            ));
+            let state = state_for(dw, dh);
+            let quad = fullscreen_quad(dw, dh, vrs);
+            let mut target =
+                RenderTarget::with_colors(dw, dh, &[ColorFormat::Rgba32F], false, false)
+                    .expect("target");
+            assert!(run_level(&tape, &dir, &state, &mut target, &bound, quad));
             let got = match &target.colors[0] {
                 Some(ColorPlane::Rgba32F(v)) => v.clone(),
                 _ => panic!("f32 target"),
             };
-            let want = reference_f32(&tape, &dir, &bound, w, h, quad);
+            let want = reference_f32(&tape, &dir, &bound, dw, dh, quad);
             let diff = max_f32_diff(&got, &want);
-            assert!(diff <= 1e-4, "bloom vertical={vertical} diff {diff}");
+            assert!(diff <= 1e-4, "bloom {label} diff {diff}");
         }
-        // 2x horizontal downscale: 64x48 -> 32x24 with taps two source texels apart.
-        let (dw, dh) = (32u32, 24u32);
-        let dir = [1.0f32 / dw as f32, 0.0];
-        let state = state_for(dw, dh);
-        let quad = fullscreen_quad(dw, dh, false);
-        let mut target = RenderTarget::with_colors(dw, dh, &[ColorFormat::Rgba32F], false, false)
-            .expect("target");
-        assert!(run_level(
-            &tape,
-            &dir,
-            &state,
-            &mut target,
-            &level,
-            &sampler,
-            quad
-        ));
-        let got = match &target.colors[0] {
-            Some(ColorPlane::Rgba32F(v)) => v.clone(),
-            _ => panic!("f32 target"),
-        };
-        let want = reference_f32(&tape, &dir, &bound, dw, dh, quad);
-        let diff = max_f32_diff(&got, &want);
-        assert!(diff <= 1e-4, "bloom downscale diff {diff}");
-    }
-
-    #[test]
-    fn bloom_f32_vrs_2x2_matches_block_centres_and_rejects_odd_rects() {
-        let prog = program(BLOOM_VS, BLOOM_FS, GlApi::WebGl2);
-        let tape = tape_of(&prog);
         let (w, h) = (32u32, 24u32);
         let rgba = rgba16f_pattern(w, h);
         let tex = upload_f16(w, h, &rgba);
-        let half: Vec<u16> = rgba.iter().map(|v| f32_to_f16(*v)).collect();
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(Rc::new(half)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
-        for vertical in [false, true] {
-            let dir = if vertical {
-                [0.0f32, 1.0 / h as f32]
-            } else {
-                [1.0 / w as f32, 0.0]
-            };
-            let state = state_for(w, h);
-            let quad = fullscreen_quad(w, h, true);
-            let mut target = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
-                .expect("target");
-            assert!(run_level(
-                &tape,
-                &dir,
-                &state,
-                &mut target,
-                &level,
-                &sampler,
-                quad
-            ));
-            let got = match &target.colors[0] {
-                Some(ColorPlane::Rgba32F(v)) => v.clone(),
-                _ => panic!("f32 target"),
-            };
-            let want = reference_f32(&tape, &dir, &bound, w, h, quad);
-            let diff = max_f32_diff(&got, &want);
-            assert!(diff <= 1e-4, "bloom vrs vertical={vertical} diff {diff}");
-        }
         let state = state_for(w, h);
         let mut odd = fullscreen_quad(w, h, true);
         odd.y1 = 23;
@@ -3293,12 +3002,10 @@ void main() {
             &[1.0 / w as f32, 0.0],
             &state,
             &mut target,
-            &level,
-            &sampler,
+            &bound,
             odd
         ));
     }
-
     #[test]
     fn blur_rgba_scissor_and_force_opaque_alpha_match_micro_tape() {
         let prog = program(BLUR_VS, BLUR_RGBA_FS, GlApi::WebGl1);
@@ -3306,7 +3013,6 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3330,8 +3036,7 @@ void main() {
                 &uniforms,
                 &state,
                 &mut target,
-                &level,
-                &sampler,
+                &bound,
                 quad
             ));
             let got = target.primary_rgba8().expect("rgba8").to_vec();
@@ -3363,7 +3068,6 @@ void main() {
             }
         }
     }
-
     #[test]
     fn blur9_vrs_2x2_matches_block_centres_and_rejects_odd_rects() {
         let prog = program(BLUR_VS, BLUR_FS, GlApi::WebGl1);
@@ -3371,7 +3075,6 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3385,8 +3088,7 @@ void main() {
             &uniforms,
             &state,
             &mut target,
-            &level,
-            &sampler,
+            &bound,
             quad
         ));
         let got = target.primary_rgba8().expect("rgba8").to_vec();
@@ -3405,12 +3107,10 @@ void main() {
             &uniforms,
             &state,
             &mut target,
-            &level,
-            &sampler,
+            &bound,
             odd
         ));
     }
-
     #[test]
     fn repeat_wrap_and_invalid_draw_state_are_rejected() {
         let prog = program(BLUR_VS, BLUR_FS, GlApi::WebGl1);
@@ -3418,12 +3118,16 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let uniforms = blur9_uniforms(1.0 / w as f32, false);
         let state = state_for(w, h);
         let quad = fullscreen_quad(w, h, false);
+        let sampler = linear_sampler();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, sampler));
         let mut repeat = linear_sampler();
         repeat.wrap_s = WrapMode::Repeat;
+        let mut repeat_bound = BoundSamplers::new();
+        assert!(repeat_bound.bind(0, &tex, repeat));
         let mut target =
             RenderTarget::with_colors(w, h, &[ColorFormat::Rgba8], false, false).expect("target");
         assert!(!run_level(
@@ -3431,20 +3135,9 @@ void main() {
             &uniforms,
             &state,
             &mut target,
-            &level,
-            &repeat,
+            &repeat_bound,
             quad
         ));
-        assert!(!try_run_separable_draw(
-            &tape,
-            &uniforms,
-            &state,
-            &mut target,
-            &tex,
-            &repeat,
-            quad
-        ));
-        let sampler = linear_sampler();
         let mut blended = state_for(w, h);
         blended.blend.enabled = true;
         assert!(!run_level(
@@ -3452,8 +3145,7 @@ void main() {
             &uniforms,
             &blended,
             &mut target,
-            &level,
-            &sampler,
+            &bound,
             quad
         ));
         let mut masked = state_for(w, h);
@@ -3463,8 +3155,7 @@ void main() {
             &uniforms,
             &masked,
             &mut target,
-            &level,
-            &sampler,
+            &bound,
             quad
         ));
     }
