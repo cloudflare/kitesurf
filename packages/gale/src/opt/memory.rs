@@ -253,7 +253,7 @@ fn within(g: &Graph, kind: Kind, index: Id, v: Id) -> Pointer {
             (_, Some((_, Some(mask)))) if mask as u32 == !15 => Pointer::At(Kind::Over, index),
             _ => Pointer::No,
         },
-        Kind::Record => match parts(0x6C) {
+        Kind::Record => match parts(0x6C).or_else(|| parts(0x74)) {
             Some((record, Some(_))) => Pointer::At(Kind::Record, record),
             _ => Pointer::No,
         },
