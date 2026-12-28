@@ -479,6 +479,9 @@ _HELPERS_DATA = glob(["*.mjs"]) + [
     "//packages/engine-server:pkg",
     "//packages/engine:node_modules/wrangler",
     "//packages/engine:package_json",
+    # build-wasm-bridge.test.mjs checks the bridge's Rust exports against its JS callers.
+    "//packages/core:bridge_sources",
+    "//scripts/hotpath:bridge_cases_source",
     "//:pw_expectations",
     "//:pw_tests",
     "//:wpt_expectations",
