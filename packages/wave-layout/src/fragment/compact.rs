@@ -331,9 +331,9 @@ impl FragmentTree {
             sticky.scroll_container_fragment = around(sticky.scroll_container_fragment);
         }
         for record in self.extras.values_mut() {
-            if let Some((anchor, _)) = &mut record.anchor_link {
-                *anchor = around(Some(*anchor)).unwrap_or(*anchor);
-            }
+            // Without its anchor a box stays put, as another fragment can get the id next.
+            let link = record.anchor_link.take();
+            record.anchor_link = link.and_then(|(id, axes)| Some((around(Some(id))?, axes)));
         }
     }
 
