@@ -8,13 +8,14 @@
 use core::num::NonZeroU32;
 
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND};
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ChunkStorage, Entry};
-use crate::heap::{FLAG_CTOR, ObjectKind};
+use crate::compiler::bytecode::{ChunkArena, ChunkBody, ChunkFlags, ChunkStorage, Entry};
+use crate::heap::{FLAG_CTOR, Heap, ObjectKind};
 use crate::value::{ChunkId, ObjectId, Value};
 
 use super::super::Vm;
 use super::super::dispatch_cold::Resume;
 use super::super::frame::{CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_STRICT};
+use super::cache::CallCache;
 use super::enter::resolve_bound_callee;
 use super::leave::PackedResume;
 
@@ -252,18 +253,20 @@ pub(super) fn find(
 }
 
 #[inline(always)]
-pub(super) fn target_cached(
-    vm: &mut Vm,
+pub(super) fn target_cached_parts(
+    chunks: &mut ChunkArena,
+    cache: &mut CallCache,
+    heap: &Heap,
     closure: ObjectId,
     index: u32,
     chunk: ChunkId,
     marks: u16,
 ) -> Option<Target> {
-    let cached = super::cache::lookup(&mut vm.chunks, &mut vm.call_cache, chunk)?;
+    let cached = super::cache::lookup(chunks, cache, chunk)?;
     let (mut upvals, mut upvals_len) = (0, 0);
     if cached.entry.has(Entry::CAPTURES) {
-        let list = closure_upval_list(&vm.heap, index, marks)?;
-        let captured = vm.heap.upval_lists.slice(list);
+        let list = closure_upval_list(heap, index, marks)?;
+        let captured = heap.upval_lists.slice(list);
         upvals = captured.as_ptr().expose_provenance();
         upvals_len = captured.len() as u32;
     }
@@ -276,6 +279,25 @@ pub(super) fn target_cached(
         upvals,
         upvals_len,
     })
+}
+
+#[inline(always)]
+pub(super) fn target_cached(
+    vm: &mut Vm,
+    closure: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    marks: u16,
+) -> Option<Target> {
+    target_cached_parts(
+        &mut vm.chunks,
+        &mut vm.call_cache,
+        &vm.heap,
+        closure,
+        index,
+        chunk,
+        marks,
+    )
 }
 
 /// Finds a function whose call needs a frame and nothing else. Classes, generators, async

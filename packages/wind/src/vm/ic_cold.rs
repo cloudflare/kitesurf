@@ -628,9 +628,12 @@ fn cache_method_shortcut(
     value: Value,
 ) -> Option<InlineCache> {
     let callee_id = value.as_object()?;
-    let sc = super::call::native_shortcut_id(vm, callee_id);
+    let mut sc = super::call::native_shortcut_id(vm, callee_id);
     if !(2..=255).contains(&sc) {
         return None;
+    }
+    if sc == super::call::SHORTCUT_FN_CALL && header.kind == ObjectKind::NativeFn {
+        sc = super::call::SHORTCUT_FN_CALL_NATIVE;
     }
     let kind = entry_kind(&entry);
     if kind == IcKind::ProtoConst {

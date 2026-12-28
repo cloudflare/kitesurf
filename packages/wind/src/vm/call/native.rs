@@ -28,7 +28,9 @@ mod object_string_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
-pub(in crate::vm) use shortcut::{SHORTCUT_DIRECT, SHORTCUT_MAP};
+pub(in crate::vm) use shortcut::{
+    SHORTCUT_DIRECT, SHORTCUT_FN_CALL, SHORTCUT_FN_CALL_NATIVE, SHORTCUT_MAP,
+};
 pub(crate) use shortcut::is_string_replace;
 
 macro_rules! miss {
@@ -78,7 +80,7 @@ impl Native {
 
     #[inline(always)]
     pub(super) fn forwards(self) -> bool {
-        self.shortcut == Shortcut::FORWARD
+        self.shortcut.0 == Shortcut::FORWARD.0 || self.shortcut.0 == Shortcut::FN_CALL.0
     }
 
     #[inline(always)]

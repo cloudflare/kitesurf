@@ -40,7 +40,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
     (
         Owner::Prototype("Function"),
         &[
-            ("call", Shortcut::FORWARD),
+            ("call", Shortcut::FN_CALL),
             ("apply", Shortcut::FORWARD),
             ("bind", Shortcut::BIND),
         ],

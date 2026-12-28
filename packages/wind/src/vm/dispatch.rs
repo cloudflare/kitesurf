@@ -54,6 +54,75 @@ fn leaf_direct(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, shortcut: u32) -> Option
     (!value.is_empty()).then_some(value)
 }
 
+struct MethodPush {
+    callee: Value,
+    call_argc: u8,
+    saved_this: Value,
+    inline_fn_call: bool,
+}
+
+#[inline(always)]
+fn try_push_fn_call(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, next: u32) -> Option<Resume> {
+    let caller_base = ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32;
+    let site = u64::from(a) | (u64::from(argc) << 8) | (u64::from(next) << 32);
+    super::call::push_fn_call_fast(vm, caller_base, site).into_option()
+}
+
+#[inline(always)]
+fn shift_fn_call_inline(pin: &mut Pin, idx: usize, argc: u8) -> Value {
+    if argc == 0 {
+        pin.set_reg(idx + 1, Value::UNDEFINED);
+        return Value::UNDEFINED;
+    }
+    let this_arg = pin.reg(idx + 2);
+    pin.set_reg(idx + 1, this_arg);
+    if argc == 2 {
+        pin.set_reg(idx + 2, pin.reg(idx + 3));
+    }
+    this_arg
+}
+
+#[inline(always)]
+fn restore_fn_call_inline(pin: &mut Pin, idx: usize, argc: u8, recv: Value, saved_this: Value) {
+    pin.set_reg(idx + 1, recv);
+    if argc == 2 {
+        pin.set_reg(idx + 2, saved_this);
+    }
+}
+
+#[inline(always)]
+fn push_method_or_fn_call(
+    vm: &mut Vm,
+    pin: &mut Pin,
+    a: u8,
+    argc: u8,
+    next: u32,
+    call: MethodPush,
+) -> Result<Resume, (Value, u32)> {
+    match super::call::push_closure_fast::<true>(
+        vm,
+        call.callee,
+        pin.reg(usize::from(a) + 1),
+        a,
+        call.call_argc,
+        next,
+    ) {
+        FastCall::Pushed(resume) => Ok(resume),
+        FastCall::Other(_) if call.inline_fn_call => {
+            restore_fn_call_inline(pin, usize::from(a), argc, call.callee, call.saved_this);
+            Err((Value::EMPTY, super::call::SHORTCUT_FN_CALL))
+        }
+        FastCall::Other(other_sc) => {
+            if other_sc == super::call::SHORTCUT_FN_CALL
+                && let Some(resume) = try_push_fn_call(vm, pin, a, argc, next)
+            {
+                return Ok(resume);
+            }
+            Err((call.callee, other_sc))
+        }
+    }
+}
+
 #[macro_use]
 mod macros;
 #[macro_use]
@@ -580,6 +649,13 @@ impl Vm {
                         }
                         FastCall::Other(shortcut) => shortcut,
                     };
+                    if shortcut == super::call::SHORTCUT_FN_CALL
+                        && let Some(resume) = try_push_fn_call(self, &pin, a, argc, next)
+                    {
+                        pin = resume.pin;
+                        pc = resume.pc;
+                        continue;
+                    }
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::CallMethodIc => {
@@ -590,59 +666,83 @@ impl Vm {
                     let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
                     let next = pin.index(pc);
-                    let (callee, shortcut) =
-                        match fast_method_get(self, view, c, slot_aux, receiver) {
-                            MethodHit::Direct(callee, shortcut) => {
-                                if let Some(value) = leaf_direct(self, &pin, a, argc, shortcut) {
-                                    pin.set_reg(usize::from(a), value);
-                                    continue;
-                                }
-                                (callee, shortcut)
-                            }
-                            MethodHit::Callee(callee) => {
-                                let shortcut = match super::call::push_closure_fast::<true>(
-                                    self, callee, receiver, a, argc, next,
-                                ) {
-                                    FastCall::Pushed(resume) => {
-                                        pin = resume.pin;
-                                        pc = resume.pc;
-                                        continue;
-                                    }
-                                    FastCall::Other(shortcut) => shortcut,
-                                };
-                                (callee, shortcut)
-                            }
-                            MethodHit::Miss => {
-                                if let Some(callee) = super::call::enter_prop_get_fast(
-                                    self,
-                                    c,
-                                    slot_aux,
-                                    receiver,
-                                    METHOD_GET_DST | u16::from(a),
-                                    next,
-                                )
-                                .into_option()
-                                {
-                                    pin = callee.pin;
-                                    pc = callee.pc;
-                                    continue;
-                                }
-                                apply_ran!(
-                                    self,
-                                    pin,
-                                    super::call::call_method_ic(
-                                        self,
-                                        host,
-                                        a,
-                                        argc,
-                                        usize::from(c),
-                                        pin.index(ipc),
-                                        next,
-                                    )
-                                );
+                    let pending = match fast_method_get(self, view, c, slot_aux, receiver) {
+                        MethodHit::Direct(direct_callee, direct_sc) => {
+                            if let Some(value) = leaf_direct(self, &pin, a, argc, direct_sc) {
+                                pin.set_reg(usize::from(a), value);
                                 continue;
                             }
-                        };
+                            if direct_sc != super::call::SHORTCUT_FN_CALL {
+                                Err((direct_callee, direct_sc))
+                            } else if direct_callee.is_empty() && argc <= 2 {
+                                let idx = usize::from(a);
+                                let recv = pin.reg(idx + 1);
+                                let saved_this = shift_fn_call_inline(&mut pin, idx, argc);
+                                Ok(MethodPush {
+                                    callee: recv,
+                                    call_argc: argc.saturating_sub(1),
+                                    saved_this,
+                                    inline_fn_call: true,
+                                })
+                            } else if let Some(resume) = try_push_fn_call(self, &pin, a, argc, next)
+                            {
+                                pin = resume.pin;
+                                pc = resume.pc;
+                                continue;
+                            } else {
+                                Err((direct_callee, direct_sc))
+                            }
+                        }
+                        MethodHit::Callee(method_callee) => Ok(MethodPush {
+                            callee: method_callee,
+                            call_argc: argc,
+                            saved_this: Value::UNDEFINED,
+                            inline_fn_call: false,
+                        }),
+                        MethodHit::Miss => {
+                            if let Some(callee) = super::call::enter_prop_get_fast(
+                                self,
+                                c,
+                                slot_aux,
+                                receiver,
+                                METHOD_GET_DST | u16::from(a),
+                                next,
+                            )
+                            .into_option()
+                            {
+                                pin = callee.pin;
+                                pc = callee.pc;
+                                continue;
+                            }
+                            apply_ran!(
+                                self,
+                                pin,
+                                super::call::call_method_ic(
+                                    self,
+                                    host,
+                                    a,
+                                    argc,
+                                    usize::from(c),
+                                    pin.index(ipc),
+                                    next,
+                                )
+                            );
+                            continue;
+                        }
+                    };
+                    let (callee, shortcut) = match pending {
+                        Ok(call) => {
+                            match push_method_or_fn_call(self, &mut pin, a, argc, next, call) {
+                                Ok(resume) => {
+                                    pin = resume.pin;
+                                    pc = resume.pc;
+                                    continue;
+                                }
+                                Err(pair) => pair,
+                            }
+                        }
+                        Err(pair) => pair,
+                    };
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::KeepArguments => {

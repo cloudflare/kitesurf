@@ -35,7 +35,9 @@ use super::indexed_ops::Ran;
 use super::packed::Packed;
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 use native::Native;
-pub(super) use native::{SHORTCUT_DIRECT, SHORTCUT_MAP, is_string_replace};
+pub(super) use native::{
+    SHORTCUT_DIRECT, SHORTCUT_FN_CALL, SHORTCUT_FN_CALL_NATIVE, SHORTCUT_MAP, is_string_replace,
+};
 pub(super) use native::shortcut_id_of as native_shortcut_id;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
@@ -135,7 +137,7 @@ pub(crate) use callback::{
     collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, with_callback_dyn,
     with_microtask_drain,
 };
-pub(crate) use enter::{FastCall, push_call, push_closure_fast};
+pub(crate) use enter::{FastCall, push_call, push_closure_fast, push_fn_call_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
 pub(crate) use leave::{FastReturn, IterReturn, fast_return, finish_method_call, return_iter_result};
 pub(crate) use native::{mark_shortcuts, native_getter_magic, raise_regexp_error, run_fast_getter};
