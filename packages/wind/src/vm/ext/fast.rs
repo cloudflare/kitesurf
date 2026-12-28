@@ -123,6 +123,14 @@ pub(super) fn fast_step(
             pin.set_reg(usize::from(decode_bx(word) as u8), value);
             Some(2)
         }
+        ExtOp::GetNewTarget => {
+            let value = vm
+                .frames
+                .last()
+                .map_or(Value::UNDEFINED, |frame| vm.new_target_of(frame));
+            pin.set_reg(usize::from(decode_bx(word) as u8), value);
+            Some(2)
+        }
         _ => None,
     }
 }
@@ -922,6 +930,61 @@ mod tests {
         assert_eq!(
             crate::eval_fresh(source).expect("super_prop"),
             "36|10||10|11|20|42|undefined|30|77|val:true|TypeError"
+        );
+    }
+
+    #[test]
+    fn get_new_target_fast_path_covers_all_call_forms() {
+        let source = r#"(() => {
+            function Plain() { return new.target; }
+            class Base {
+                constructor() {
+                    this.nt = new.target;
+                    this.arrow = (() => new.target)();
+                }
+            }
+            class Sub extends Base {
+                constructor() {
+                    super();
+                    this.subNt = new.target;
+                }
+            }
+            function Other() {}
+            const BoundBase = Base.bind(null);
+            const BoundPlain = Plain.bind(null);
+            const p = new Plain();
+            const b = new Base();
+            const s = new Sub();
+            const r = Reflect.construct(Base, [], Other);
+            const bb = new BoundBase();
+            const rb = Reflect.construct(BoundBase, [], Other);
+            const bp = new BoundPlain();
+            let loopOk = true;
+            for (let i = 0; i < 8; i++) {
+                if (new Base().nt !== Base) loopOk = false;
+            }
+            return [
+                Plain() === undefined,
+                Plain.call({}) === undefined,
+                p === Plain,
+                b.nt === Base,
+                b.arrow === Base,
+                s.nt === Sub,
+                s.arrow === Sub,
+                s.subNt === Sub,
+                r.nt === Other,
+                r.arrow === Other,
+                Object.getPrototypeOf(r) === Other.prototype,
+                bb.nt === Base,
+                rb.nt === Other,
+                bp === Plain,
+                BoundPlain() === undefined,
+                loopOk,
+            ].join(",");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(source).expect("get_new_target"),
+            "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true"
         );
     }
 }
