@@ -4,6 +4,26 @@
 
 #[cfg(test)]
 mod tests {
+    struct PanicHost;
+
+    impl crate::host::HostHooks<crate::vm::Vm> for PanicHost {
+        fn host_call(
+            &mut self,
+            _vm: &mut crate::vm::Vm,
+            _handle: crate::host::HostHandle,
+            _this: crate::value::Value,
+            _args: &[crate::value::Value],
+        ) -> Result<crate::value::Value, crate::error::JsError> {
+            panic!("host callback panic inside generator");
+        }
+    }
+
+    fn install_host_panic(vm: &mut crate::vm::Vm) {
+        let object = vm.alloc_host_object(crate::host::HostHandle::new(1), true);
+        let atom = vm.intern("hostPanic");
+        vm.declare_global(atom, object, true);
+    }
+
     #[test]
     fn spread_respects_overridden_array_iterator() {
         assert_eq!(
@@ -533,5 +553,107 @@ mod tests {
             crate::eval_fresh(script).expect("multi spread"),
             "s:0,o:1,s:2,o:3,alloc:0:0,alloc:1:1,alloc:2:2,alloc:3:3|s:0,o:1,s:2,o:3,alloc:0:0,alloc:1:1,alloc:2:2,alloc:3:3"
         );
+    }
+
+    #[test]
+    fn generator_prologue_panic_unwinds_frames_cleanly() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        install_host_panic(&mut realm.vm);
+        realm
+            .vm
+            .eval_source(
+                "function* g(x = hostPanic()) { yield x; } var __g = g; 0",
+                &mut crate::DefaultHost,
+            )
+            .expect("setup");
+        let atom = realm.vm.intern("__g");
+        let gen_fn = realm.vm.global_binding(atom).expect("__g").value;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm
+                .vm
+                .call_value(gen_fn, crate::value::Value::UNDEFINED, &[], &mut PanicHost)
+        }));
+        assert!(outcome.is_err());
+        assert!(realm.vm.frames.is_empty());
+        assert!(realm.vm.cold_frames.is_empty());
+        assert!(realm.vm.regs.is_empty());
+        assert!(realm.vm.handle_stack.is_empty());
+        assert!(realm.vm.pending_error.is_none());
+        assert!(realm.vm.pending_throw.is_none());
+        let value = realm
+            .vm
+            .eval_source(
+                "function* ok(x = 7) { yield x + 1; } ok().next().value",
+                &mut crate::DefaultHost,
+            )
+            .expect("post-panic eval");
+        assert_eq!(value, crate::value::Value::from_i32(8));
+    }
+
+    #[test]
+    fn generator_body_panic_unwinds_frames_cleanly() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        install_host_panic(&mut realm.vm);
+        realm
+            .vm
+            .eval_source(
+                "function* g() { hostPanic(); yield 1; } var __it = g(); var __next = __it.next; 0",
+                &mut crate::DefaultHost,
+            )
+            .expect("setup");
+        let it_atom = realm.vm.intern("__it");
+        let it = realm.vm.global_binding(it_atom).expect("__it").value;
+        let next_atom = realm.vm.intern("__next");
+        let next_fn = realm.vm.global_binding(next_atom).expect("__next").value;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm.vm.call_value(next_fn, it, &[], &mut PanicHost)
+        }));
+        assert!(outcome.is_err());
+        assert!(realm.vm.frames.is_empty());
+        assert!(realm.vm.cold_frames.is_empty());
+        assert!(realm.vm.regs.is_empty());
+        assert!(realm.vm.handle_stack.is_empty());
+        assert!(realm.vm.pending_error.is_none());
+        assert!(realm.vm.pending_throw.is_none());
+        let value = realm
+            .vm
+            .eval_source(
+                "function* ok() { yield 41; } ok().next().value + 1",
+                &mut crate::DefaultHost,
+            )
+            .expect("post-panic eval");
+        assert_eq!(value, crate::value::Value::from_i32(42));
+    }
+
+    #[test]
+    fn async_generator_body_panic_unwinds_frames_cleanly() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        install_host_panic(&mut realm.vm);
+        realm
+            .vm
+            .eval_source(
+                "async function* ag() { hostPanic(); yield 1; } var __ait = ag(); var __anext = __ait.next; 0",
+                &mut crate::DefaultHost,
+            )
+            .expect("setup");
+        let ait_atom = realm.vm.intern("__ait");
+        let ait = realm.vm.global_binding(ait_atom).expect("__ait").value;
+        let anext_atom = realm.vm.intern("__anext");
+        let anext_fn = realm.vm.global_binding(anext_atom).expect("__anext").value;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm.vm.call_value(anext_fn, ait, &[], &mut PanicHost)
+        }));
+        assert!(outcome.is_err());
+        assert!(realm.vm.frames.is_empty());
+        assert!(realm.vm.cold_frames.is_empty());
+        assert!(realm.vm.regs.is_empty());
+        assert!(realm.vm.handle_stack.is_empty());
+        assert!(realm.vm.pending_error.is_none());
+        assert!(realm.vm.pending_throw.is_none());
+        let value = realm
+            .vm
+            .eval_source("20 + 22", &mut crate::DefaultHost)
+            .expect("post-panic eval");
+        assert_eq!(value, crate::value::Value::from_i32(42));
     }
 }

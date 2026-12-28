@@ -376,6 +376,16 @@ impl<'a> VmRunGuard<'a> {
         guard.armed = false;
         result
     }
+
+    /// Runs `f` for a frame already on `vm.frames`, unwinding that frame too on panic.
+    /// Avoids the off-by-one frame leak of `run` when the caller pushed the frame beforehand.
+    pub(crate) fn run_with_top<T>(vm: &'a mut Vm, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let callers = vm.frames.len().saturating_sub(1);
+        let mut guard = Self::new(vm, callers);
+        let result = f(guard.vm);
+        guard.armed = false;
+        result
+    }
 }
 
 impl Drop for VmRunGuard<'_> {
