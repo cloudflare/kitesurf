@@ -14,6 +14,7 @@ use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ShapeId, Value};
 
 use super::Vm;
+use super::frame::{FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE};
 
 /// The binding stands alone: lexical and module variables have no property on the global
 /// object that would have to follow a write.
@@ -270,24 +271,53 @@ impl Vm {
         (!self.global_at(slot).is_empty()).then_some(slot)
     }
 
-    /// Lets the running instruction at `pc` keep `slot` instead of a name.
-    pub(super) fn hold_global(&mut self, pc: u32, op: Opcode, reg: u8, slot: u16) {
+    /// Reports whether global accesses are currently resolved by name instead of quickened slots.
+    /// Cold host-call paths use this to detect a one-time `resolve_globals_by_name` rewrite.
+    #[inline(always)]
+    pub(super) fn globals_by_name(&self) -> bool {
+        self.global_cache.by_name
+    }
+
+    /// Returns true if an outer Rust `run_frames` loop holds a live `pc` for `chunk`.
+    /// Skipping quickening avoids invalidating that outer `pc` across re-entrant execution.
+    fn chunk_suspended_in_outer_loop(&self, chunk: crate::value::ChunkId) -> bool {
+        const BOUNDARY: u16 =
+            FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ASYNC;
+        let mut in_outer_loop = false;
+        for frame in self.frames.iter().rev() {
+            if in_outer_loop && frame.chunk() == chunk {
+                return true;
+            }
+            if frame.has_flag(BOUNDARY) {
+                in_outer_loop = true;
+            }
+        }
+        false
+    }
+
+    /// Quickens the running instruction at `pc` to `slot`; returns true if `body` was borrowed.
+    /// Callers re-enter through `Resume::top` on `true` so `pc` is re-derived after the write.
+    pub(super) fn hold_global(&mut self, pc: u32, op: Opcode, reg: u8, slot: u16) -> bool {
         let Some(chunk) = self.frames.last().map(|frame| frame.chunk()) else {
-            return;
+            return false;
         };
+        if self.chunk_suspended_in_outer_loop(chunk) {
+            return false;
+        }
         let Some(body) = self
             .chunks
             .get_mut(chunk)
             .and_then(|entry| entry.as_verified_mut())
         else {
-            return;
+            return false;
         };
         let Some(binding) = self.globals.get_mut(usize::from(slot)) else {
-            return;
+            return false;
         };
         if body.hold_global_word(pc as usize, op, reg, slot) {
             binding.held = true;
         }
+        true
     }
 
     /// Makes every access to `atom` look the name up, now that something other than its
@@ -389,6 +419,11 @@ mod sync_tests;
 mod tests {
     use crate::Engine;
     use crate::counters::{Event, total};
+    use crate::error::JsError;
+    use crate::host::{HostHandle, HostHooks};
+    use crate::realm::Realm;
+    use crate::value::Value;
+    use crate::vm::Vm;
 
     fn eval(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
@@ -687,5 +722,81 @@ mod tests {
             eval(source),
             "30,undefined,40,22,310,40,1,99,2,TypeError,7,1"
         );
+    }
+
+    #[test]
+    fn quicken_paths_resume_cleanly_across_get_set_and_ext_global() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "var a = 1; let b = 2; c = 3; \
+            function step(k) { \
+                a = a + k; b = b + k; c = c + k; \
+                return [a, b, c].join(); \
+            } 0";
+        assert_eq!(run(&mut engine, setup), "0");
+        assert_eq!(run(&mut engine, "step(1)"), "2,3,4");
+        assert_eq!(
+            run(&mut engine, "delete globalThis.a; globalThis.a = 10"),
+            "10"
+        );
+        assert_eq!(run(&mut engine, "step(1)"), "11,4,5");
+        assert_eq!(misses(&mut engine, "step(1)", "12,5,6"), 1);
+    }
+
+    #[test]
+    fn reentrant_global_access_skips_quickening_while_outer_loop_runs_same_chunk() {
+        let mut engine = Engine::new().expect("engine");
+        let setup = "var g1 = 10, g2 = 20; \
+            function f(x) { \
+                if (x === 0) { \
+                    [1].forEach(f); \
+                    let o = { valueOf() { return f(2); } }; \
+                    return (o + g1) + g2; \
+                } \
+                g2 = g2 + x; \
+                return g1 + g2; \
+            } 0";
+        assert_eq!(run(&mut engine, setup), "0");
+        assert_eq!(run(&mut engine, "f(0)"), "66");
+        assert_eq!(run(&mut engine, "f(1)"), "34");
+        assert_eq!(misses(&mut engine, "f(1)", "35"), 1);
+    }
+
+    struct ResolveHost;
+
+    impl HostHooks<Vm> for ResolveHost {
+        fn host_call(
+            &mut self,
+            vm: &mut Vm,
+            _h: HostHandle,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            vm.resolve_globals_by_name();
+            Ok(Value::from_i32(100))
+        }
+    }
+
+    #[test]
+    fn host_resolve_globals_by_name_resumes_cleanly() {
+        let mut realm = Realm::new().expect("realm");
+        let callable = realm.vm.alloc_host_object(HostHandle::new(1), true);
+        let atom = realm.vm.intern("flip");
+        realm.vm.declare_global(atom, callable, true);
+        let mut host = ResolveHost;
+        let source = "var x = 1, y = 2; \
+            function f(go) { \
+                x = x + 1; \
+                let r = go ? flip() : 0; \
+                y = y + x; \
+                return r + x + y; \
+            } \
+            [f(false), f(true), f(false)].join()";
+        let value = realm.vm.eval_source(source, &mut host).expect("eval");
+        let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+            .expect("string");
+        let id = text.as_string().expect("string value");
+        let result = realm.vm.heap.strings.to_rust_string_lossy(id);
+        assert_eq!(result, "6,110,15");
+        assert!(realm.vm.globals_by_name());
     }
 }

@@ -168,6 +168,7 @@ pub(super) fn set_elsewhere(
 ) -> OpResult {
     let strict = is_strict_frame(vm);
     let header = target.as_object().map(|id| vm.heap.header(id));
+    let before_by_name = vm.globals_by_name();
     let written = if let Some(header) = header.filter(|header| header.kind == ObjectKind::Host) {
         if cache.kind() == IcKind::Uninitialized {
             let mut next = cache;
@@ -187,7 +188,13 @@ pub(super) fn set_elsewhere(
         property::set_property(vm, host, target, cache.atom, value, strict)
     };
     match written {
-        Ok(written) => OpResult::Value(bool_value(written)),
+        Ok(written) => {
+            if !before_by_name && vm.globals_by_name() {
+                crate::vm::call::store_pc(vm, instr_pc + 1);
+                return OpResult::Caught;
+            }
+            OpResult::Value(bool_value(written))
+        }
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
 }

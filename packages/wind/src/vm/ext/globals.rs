@@ -7,7 +7,7 @@
 
 use super::super::{OpResult, exception, frame::FRAME_IS_STRICT};
 use super::direct_eval::{self, GlobalLookup};
-use super::{chunk_atom, read_reg, top_chunk};
+use super::{chunk_atom, read_reg, set_dest, top_chunk};
 use crate::atom::Atom;
 use crate::compiler::bytecode::{Opcode, decode_a, decode_bx, decode_op};
 use crate::error::{ErrorKind, JsError};
@@ -52,8 +52,14 @@ pub(in crate::vm) fn read_global(
         Err(error) => return exception::raise_error(vm, instr_pc, error),
     };
     if let Some(slot) = vm.slot_to_hold(atom) {
-        vm.hold_global(instr_pc, Opcode::GetGlobalSlot, decode_a(word), slot);
-        return OpResult::Value(vm.global_at(slot));
+        let dest = decode_a(word);
+        let value = vm.global_at(slot);
+        if vm.hold_global(instr_pc, Opcode::GetGlobalSlot, dest, slot) {
+            set_dest(vm, vm.top_reg_base() + usize::from(dest), value);
+            crate::vm::call::store_pc(vm, instr_pc + 1);
+            return OpResult::Caught;
+        }
+        return OpResult::Value(value);
     }
     let error = match direct_eval::lookup_global(vm, host, atom) {
         Ok(GlobalLookup::Value(value)) => return OpResult::Value(value),
@@ -87,7 +93,10 @@ pub(in crate::vm) fn write_global(
     if let Some(slot) = vm.slot_to_hold(atom)
         && store(vm, atom, slot, value)
     {
-        vm.hold_global(instr_pc, Opcode::SetGlobalSlot, reg, slot);
+        if vm.hold_global(instr_pc, Opcode::SetGlobalSlot, reg, slot) {
+            crate::vm::call::store_pc(vm, instr_pc + 2);
+            return OpResult::Caught;
+        }
         return OpResult::Value(value);
     }
     let strict = vm

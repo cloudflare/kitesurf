@@ -159,8 +159,8 @@ pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
 pub(in crate::vm) fn active_chunk_body(vm: &Vm) -> &ChunkBody {
     #[cfg(any(test, debug_assertions))]
     super::raw_check::check_active_body(vm, super::slot::active_body());
-    // SAFETY: frame switches set `ACTIVE_BODY` from the top frame's resident chunk, and the live
-    // frame pins that boxed `ChunkBody` against eviction, sweep, and `Vm::clone` while borrowed.
+    // SAFETY: frame switches set `ACTIVE_BODY` from the pinned resident chunk, and
+    // `VerifiedChunkBody::mutate` re-exposes `ChunkBody` and `code` after every `&mut` write.
     unsafe { &*core::ptr::with_exposed_provenance(super::slot::active_body()) }
 }
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
