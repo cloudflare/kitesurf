@@ -110,7 +110,7 @@ impl Vm {
             #[cfg(any(test, debug_assertions))]
             super::raw_check::check_code_ptr(self, ipc);
             // SAFETY: live frames pin their resident chunk's `code` slice against eviction and
-            // sweep; `verify_chunk` bounds jumps and `Entry::of` requires a terminal `Return`.
+            // sweep; `verify_chunk` bounds jumps and requires a terminal `Return` or `Ext(Throw)`.
             let word = unsafe { *ipc };
             pc = ipc.wrapping_add(1);
             match word as u8 {
@@ -122,8 +122,8 @@ impl Vm {
                         pin.set_reg(usize::from(decode_a(word)), value);
                         #[cfg(any(test, debug_assertions))]
                         super::raw_check::check_code_ptr(self, pc);
-                        // SAFETY: live frames pin `code` against eviction and `Entry::of`
-                        // guarantees a terminal `Return`, so a `Mov` never ends the chunk.
+                        // SAFETY: live frames pin `code` against eviction and sweep; `Entry::of`
+                        // requires terminal `Return` or `Ext(Throw)`, so `Mov` cannot end `code`.
                         word = unsafe { *pc };
                         if word as u8 != number::Mov {
                             break;
@@ -735,8 +735,8 @@ impl Vm {
                     }
                 }
                 number::NewObject => {
-                    // An allocation can collect garbage, but only calls make room for registers. So
-                    // these are still where they were, and there is no need to look.
+                    // Both helpers allocate on `vm.heap` and never touch `vm.regs` (no `grow`, no
+                    // `drop_unused_registers`), so `pin.regs` stays valid.
                     let bx = decode_bx(word);
                     let learn = bx & crate::compiler::bytecode::NEW_OBJECT_LEARN != 0
                         && bx & crate::compiler::bytecode::NEW_OBJECT_LOW_MASK == 0;
