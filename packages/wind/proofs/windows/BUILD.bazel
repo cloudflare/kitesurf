@@ -1,0 +1,222 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+_WINDOW_PROOF_SRCS = [
+    "bytecode_shim.rs",
+    "support.rs",
+    "common.inc.rs",
+    "c1_base_windows.inc.rs",
+    "c2_ext_seq_windows.inc.rs",
+    "c3_ext_call_windows.inc.rs",
+    "c4_ext_regexp_forin.inc.rs",
+    "//packages/wind:src/compiler/bytecode/body.rs",
+    "//packages/wind:src/compiler/bytecode/cache.rs",
+    "//packages/wind:src/compiler/bytecode/class_def.rs",
+    "//packages/wind:src/compiler/bytecode/cold.rs",
+    "//packages/wind:src/compiler/bytecode/const_array.rs",
+    "//packages/wind:src/compiler/bytecode/decode.rs",
+    "//packages/wind:src/compiler/bytecode/isa.rs",
+    "//packages/wind:src/compiler/bytecode/layout.rs",
+    "//packages/wind:src/compiler/bytecode/number.rs",
+    "//packages/wind:src/compiler/bytecode/operands.rs",
+    "//packages/wind:src/compiler/bytecode/spans.rs",
+    "//packages/wind:src/error.rs",
+    "//packages/wind:src/tuning.rs",
+    "//packages/wind:src/value.rs",
+]
+
+# Prepare real verify.rs for inline inclusion with child window proof harnesses.
+# Only inner doc comments are stripped and const_arrays is inlined from the real file.
+genrule(
+    name = "verify_real_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_real.inc.rs",
+        "const_arrays_real.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if end <= usize::from(max_regs) && end <= 256 {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_real.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate check_window to allow one register past max_regs for expected-failure mutant (a).
+# The grep guards fail the build if the expected pattern is missing so the mutant cannot no-op.
+genrule(
+    name = "verify_mutant_window_oob_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_window_oob.inc.rs",
+        "const_arrays_mutant_window_oob.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if end <= usize::from(max_regs) && end <= 256 {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/if end <= usize::from(max_regs) && end <= 256 {/if end <= usize::from(max_regs) + 1 \\&\\& end <= 256 {/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_window_oob.inc.rs)
+grep -Fq 'if end <= usize::from(max_regs) + 1 && end <= 256 {' $(location verify_mutant_window_oob.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_window_oob.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate check_window to drop the 256-register cap for expected-failure mutant (b).
+# The grep guards fail the build if the expected pattern is missing so the mutant cannot no-op.
+genrule(
+    name = "verify_mutant_window_cap256_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_window_cap256.inc.rs",
+        "const_arrays_mutant_window_cap256.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if end <= usize::from(max_regs) && end <= 256 {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/if end <= usize::from(max_regs) && end <= 256 {/if end <= usize::from(max_regs) {/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_window_cap256.inc.rs)
+grep -Fq 'if end <= usize::from(max_regs) {' $(location verify_mutant_window_cap256.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_window_cap256.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_c1_base_windows",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 6 successfully verified harnesses, 0 failures, 6 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = [
+        "prove_c1_call_instructions",
+        "prove_c1_call_chunk",
+        "prove_c1_call_method_ic_instructions",
+        "prove_c1_construct_instructions",
+        "prove_c1_apply_arguments_instructions",
+        "prove_c1_load_prims_instructions",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_windows.rs",
+    srcs = _WINDOW_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_c2_ext_seq_windows",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 4 successfully verified harnesses, 0 failures, 4 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = [
+        "prove_c2_new_array_instructions",
+        "prove_c2_new_array_with_spread_instructions",
+        "prove_c2_template_concat_instructions",
+        "prove_c2_add_join_instructions",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_windows.rs",
+    srcs = _WINDOW_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_c3_ext_call_windows",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 5 successfully verified harnesses, 0 failures, 5 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = [
+        "prove_c3_call_spread_instructions",
+        "prove_c3_construct_spread_instructions",
+        "prove_c3_super_construct_instructions",
+        "prove_c3_dynamic_import_instructions",
+        "prove_c3_call_direct_eval_instructions",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_windows.rs",
+    srcs = _WINDOW_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_c4_ext_regexp_forin",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = [
+        "prove_c4_new_regexp_instructions",
+        "prove_c4_for_in_start_instructions",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_windows.rs",
+    srcs = _WINDOW_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_c1_mutant_window_oob_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_window_oob.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_window_oob.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_c1_call_chunk"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_windows.rs",
+    srcs = _WINDOW_PROOF_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_c1_mutant_window_cap256_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_window_cap256.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_window_cap256.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_c1_call_chunk"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_windows.rs",
+    srcs = _WINDOW_PROOF_SRCS,
+)
