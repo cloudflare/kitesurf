@@ -156,8 +156,7 @@ pub(crate) fn from_plain_set_mapped(
                 let stored = index < u64::from(MAX_DENSE_ARRAY_LEN)
                     && vm
                         .heap
-                        .elements
-                        .fill_or_append(elements_id, index as u32, mapped)
+                        .fill_or_append_element(elements_id, index as u32, mapped)
                         == Some(true);
                 if !stored {
                     vm.root_temp(mapped);
