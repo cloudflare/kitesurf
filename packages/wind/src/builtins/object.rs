@@ -765,7 +765,9 @@ fn object_get_own_property_descriptors(vm: &mut Vm, host: Host<'_>, _this: Value
         for &key in &keys {
             if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
         }
+        let step_base = vm.heap.roots.len();
         for key in keys {
+            vm.heap.roots.truncate(step_base);
             let Some(entry) = own_lookup(vm, host, target, key)? else { continue };
             let desc_obj = entry_object(vm, entry);
             vm.root_temp(desc_obj);
@@ -845,17 +847,6 @@ fn proto_has_own_property(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Valu
 fn proto_property_is_enumerable(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     Ok(b(proto_own_value(vm, host, this, arg(args, 0))?.is_some_and(|e| e.flags.contains(ENUM))))
 }
-fn proto_is_prototype_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let mut current = arg(args, 0);
-    if !current.is_object() { return Ok(FALSE); }
-    let wanted = nn(this)?;
-    with_roots(vm, |vm| loop {
-        current = object_proto_value(vm, host, current)?;
-        if current.is_null() { return Ok(FALSE); }
-        if current.as_object() == wanted.as_object() { return Ok(TRUE); }
-        vm.root_temp(current);
-    })
-}
 #[optimize(size)]
 fn legacy_define(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], getter: bool) -> R<Value> {
     let id = require_object(nn(this)?, "this is not an object")?; let func = arg(args, 1);
@@ -875,13 +866,15 @@ fn legacy_lookup(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], gette
     let this = nn(this)?; let key = key_kind(vm, host, arg(args, 0))?;
     let Some(id) = this.as_object() else { return Ok(Value::UNDEFINED) };
     with_roots(vm, |vm| {
-        let mut current = Value::from_object(id); vm.root_temp(current);
         if let KeyKind::Atom(atom) = key { vm.root_atom(atom); }
+        let step_base = vm.heap.roots.len();
+        let mut current = Value::from_object(id); vm.root_temp(current);
         loop {
             if let Some(entry) = own_lookup(vm, host, current, key)? { return Ok(if !entry.flags.is_accessor() { Value::UNDEFINED } else if getter { entry.value } else { entry.setter }); }
             let cid = require_object(current, "invalid object")?; let h = vm.heap.header(cid);
             let next = if is_proxy_header(h) { proxy::proxy_get_prototype_of(vm, host, cid)? } else if h.kind == ObjectKind::Host { host.host_get_proto(vm, h.host_handle())? } else { h.proto };
             let Some(next) = next else { return Ok(Value::UNDEFINED) };
+            vm.heap.roots.truncate(step_base);
             current = Value::from_object(next); vm.root_temp(current);
         }
     })
@@ -979,7 +972,7 @@ pub(crate) use define_props::{create_shortcut, define_properties_shortcut};
 pub(crate) use descriptor::store_accessor_in_shape;
 pub(crate) use keys::{get_own_property_symbols_shortcut, own_keys, own_keys_into, KeyFilter};
 pub(crate) use proto::{get_proto, is_prototype_of_shortcut, set_proto};
-use proto::{object_proto_value, object_set_prototype_of, refused_proto};
+use proto::{object_proto_value, object_set_prototype_of, proto_is_prototype_of, refused_proto};
 pub use imp::install_object_builtins;
 pub(crate) use imp::{
     element_value, Desc, KeyKind, add_accessor, add_method, b, builtin_tag, define_accessor,

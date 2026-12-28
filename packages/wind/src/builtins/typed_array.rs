@@ -125,6 +125,7 @@ fn run_reduce(
     } else {
         get_iter_value(vm, host, this, if reverse { len - 1 } else { 0 })?
     };
+    let step_base = vm.heap.roots.len();
     vm.root_temp(acc);
     let limit = if reverse { -1 } else { i64::from(len) };
     while index != limit {
@@ -133,6 +134,7 @@ fn run_reduce(
         vm.root_temp(value);
         let key = Value::from_number(f64::from(k));
         let next = vm.call_value(callback, Value::UNDEFINED, &[acc, value, key, this], host)?;
+        vm.heap.roots.truncate(step_base);
         vm.root_temp(next);
         acc = next;
         index += step;
@@ -155,7 +157,9 @@ fn run_predicate(
     } else {
         (0, i64::from(len), 1)
     };
+    let step_base = vm.heap.roots.len();
     while cursor != limit {
+        vm.heap.roots.truncate(step_base);
         let index = cursor as u32;
         cursor += step;
         let value = get_iter_value(vm, host, this, index)?;
@@ -246,7 +250,9 @@ fn ta_callback(
                     Some(len),
                 )?;
                 vm.root_temp(result);
+                let step_base = vm.heap.roots.len();
                 for index in 0..len {
+                    vm.heap.roots.truncate(step_base);
                     let value = get_iter_value(vm, host, this, index)?;
                     vm.root_temp(value);
                     let key = Value::from_number(f64::from(index));

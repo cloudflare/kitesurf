@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::builtins::object::{define_accessor, own_entry};
-use crate::builtins::{R, arg, err, sval};
+use crate::builtins::{R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{
     FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjHeader, ObjectKind, StackFrame, StackTraceData,
@@ -334,33 +334,35 @@ pub(crate) fn stack_setter(
             ));
         }
     }
-    let stack_value = sval(vm, "stack");
-    vm.root_temp(stack_value);
-    let Some(own) = crate::vm::get_own_property_desc(vm, host, this, stack_value)? else {
-        let prop = PropDesc::data(value, true, true, true);
-        if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
-            return Err(err(ErrorKind::TypeError, "cannot define stack"));
+    with_roots(vm, |vm| {
+        let stack_value = sval(vm, "stack");
+        vm.root_temp(stack_value);
+        let Some(own) = crate::vm::get_own_property_desc(vm, host, this, stack_value)? else {
+            let prop = PropDesc::data(value, true, true, true);
+            if !crate::builtins::reflect::object_define_own(vm, host, this, stack_atom, &prop)? {
+                return Err(err(ErrorKind::TypeError, "cannot define stack"));
+            }
+            return Ok(Value::UNDEFINED);
+        };
+        if own.get.is_none() && own.set.is_none() {
+            set_stack_property(vm, host, this, stack_atom, value)?;
+            return Ok(Value::UNDEFINED);
         }
-        return Ok(Value::UNDEFINED);
-    };
-    if own.get.is_none() && own.set.is_none() {
-        set_stack_property(vm, host, this, stack_atom, value)?;
-        return Ok(Value::UNDEFINED);
-    }
-    if !own
-        .set
-        .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
-    {
-        return Err(err(ErrorKind::TypeError, "stack has no setter"));
-    }
-    if vm.proposals {
-        set_stack_property(vm, host, this, stack_atom, value)?;
-    } else if own.set.and_then(Value::as_object) == vm.intrinsics.error_stack_setter {
-        store_override(vm, id, value);
-    } else if let Some(setter) = own.set {
-        vm.call_value(setter, this, &[value], host)?;
-    }
-    Ok(Value::UNDEFINED)
+        if !own
+            .set
+            .is_some_and(|setter| crate::builtins::object::is_callable(vm, setter))
+        {
+            return Err(err(ErrorKind::TypeError, "stack has no setter"));
+        }
+        if vm.proposals {
+            set_stack_property(vm, host, this, stack_atom, value)?;
+        } else if own.set.and_then(Value::as_object) == vm.intrinsics.error_stack_setter {
+            store_override(vm, id, value);
+        } else if let Some(setter) = own.set {
+            vm.call_value(setter, this, &[value], host)?;
+        }
+        Ok(Value::UNDEFINED)
+    })
 }
 
 #[optimize(size)]
@@ -378,22 +380,24 @@ fn capture_stack_trace(
     };
     let atom = vm.atoms.intern("stack");
     let desc = PropDesc::accessor(get, set, false, true);
-    let target = Value::from_object(id);
-    vm.root_temp(target);
-    if !crate::builtins::reflect::object_define_own(vm, host, target, atom, &desc)? {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Cannot define property stack, object is not extensible",
-        ));
-    }
-    let constructor_opt = arg(args, 1);
-    let frames = stack_limit(vm).map(|limit| constructor_frames(vm, constructor_opt, limit));
-    let message = trace_of(vm, id).and_then(|trace| match trace {
-        StackTraceData::Frames(_, message) => *message,
-        _ => None,
-    });
-    store_trace(vm, id, frames, message);
-    Ok(Value::UNDEFINED)
+    with_roots(vm, |vm| {
+        let target = Value::from_object(id);
+        vm.root_temp(target);
+        if !crate::builtins::reflect::object_define_own(vm, host, target, atom, &desc)? {
+            return Err(err(
+                ErrorKind::TypeError,
+                "Cannot define property stack, object is not extensible",
+            ));
+        }
+        let constructor_opt = arg(args, 1);
+        let frames = stack_limit(vm).map(|limit| constructor_frames(vm, constructor_opt, limit));
+        let message = trace_of(vm, id).and_then(|trace| match trace {
+            StackTraceData::Frames(_, message) => *message,
+            _ => None,
+        });
+        store_trace(vm, id, frames, message);
+        Ok(Value::UNDEFINED)
+    })
 }
 
 /// Installs the shared stack accessors, `Error.captureStackTrace`, and `Error.stackTraceLimit`.

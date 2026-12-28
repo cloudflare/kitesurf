@@ -78,7 +78,9 @@ pub(super) fn array_to_locale_string(
         }
         let locale_atom = vm.atoms.intern("toLocaleString");
         let mut out = TextBuilder::from_pooled(vm.scratch.take_bytes());
+        let step_base = vm.heap.roots.len();
         for index in 0..len {
+            vm.heap.roots.truncate(step_base);
             if index > 0 {
                 out.push_text(COMMA);
             }

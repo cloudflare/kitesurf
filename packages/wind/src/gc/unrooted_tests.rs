@@ -6,14 +6,33 @@
 //! page code, then allocates, so a value that nothing roots is freed and its cell used again.
 
 use super::young_tests::{engine, run};
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, JsError};
 use crate::heap::SlabClass;
+use crate::host::HostHooks;
 use crate::value::{ShapeId, Value};
-use crate::vm::{CallFrame, MAX_CALL_DEPTH};
+use crate::vm::{CallFrame, MAX_CALL_DEPTH, NativeFnPtr, Vm};
 use crate::{DefaultHost, Engine};
 
 fn root_len(engine: &mut Engine) -> usize {
     engine.realm_mut().vm.heap.roots.len()
+}
+
+fn root_depth(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::from_i32(vm.heap.roots.len() as i32))
+}
+
+fn engine_with_depth() -> Engine {
+    let mut engine = engine();
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("rootDepth");
+    let value = vm.register_native(atom, root_depth as NativeFnPtr);
+    vm.declare_global(atom, value, true);
+    engine
 }
 
 const REUSE: &str = "function reuse() {
@@ -666,4 +685,234 @@ fn rooted_allocation_keeps_its_prototype() {
     assert_ne!(child, proto);
     assert_eq!(vm.heap.header(child).proto, Some(proto));
     assert_eq!(vm.heap.get_inline(proto, 0), Some(Value::from_i32(7)));
+}
+
+#[test]
+fn capture_stack_trace_and_stack_setter_restore_roots_and_allow_reclaim() {
+    let mut engine = engine();
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    let roots_before = vm.heap.roots.len();
+    let traces_before = vm.heap.stack_traces.live_len();
+    let map_before = vm.heap.stack_trace_objects.len();
+    let source = r#"
+        var target = {};
+        Error.captureStackTrace(target);
+        const errorDescriptor = Object.getOwnPropertyDescriptor(new Error('e'), 'stack');
+        const protoDescriptor = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+        const setter = (errorDescriptor || protoDescriptor || {}).set;
+        if (typeof setter !== 'function') throw new Error('missing stack setter');
+        for (let i = 0; i < 32; i++) {
+            const o = {};
+            Error.captureStackTrace(o);
+            o.stack = 'x';
+            const e = new Error('e');
+            e.stack = 'x';
+            const c = Object.create(new Error('e'));
+            c.stack = 'x';
+        }
+        try { Error.captureStackTrace(Object.freeze({})); } catch (e) {}
+        try {
+            Error.captureStackTrace(new Proxy({}, {
+                defineProperty() { full(); throw new Error('stop'); },
+            }));
+        } catch (e) {}
+        try { Object.preventExtensions(Object.create(new Error('e'))).stack = 'x'; } catch (e) {}
+        const getterOnly = {};
+        Object.defineProperty(getterOnly, 'stack', { get() { return 1; } });
+        try { setter.call(getterOnly, 'x'); } catch (e) {}
+        try {
+            setter.call(new Proxy({}, {
+                getOwnPropertyDescriptor() { full(); throw new Error('stop'); },
+            }), 'x');
+        } catch (e) {}
+        Error.captureStackTrace(new Proxy({}, {
+            defineProperty(t, k, d) { full(); return Reflect.defineProperty(t, k, d); },
+        }));
+        0
+    "#;
+    run(&mut engine, source);
+    assert_eq!(root_len(&mut engine), roots_before);
+    let target = {
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.atoms.intern("target");
+        let id = vm
+            .global_binding(atom)
+            .and_then(|binding| binding.value.as_object())
+            .expect("target object");
+        assert!(vm.heap.is_live(id));
+        assert!(vm.heap.stack_trace_objects.contains_key(&id));
+        id
+    };
+    run(&mut engine, "target = null; 0");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut DefaultHost);
+    assert!(!vm.heap.is_live(target));
+    assert!(!vm.heap.stack_trace_objects.contains_key(&target));
+    assert_eq!(vm.heap.stack_traces.live_len(), traces_before);
+    assert_eq!(vm.heap.stack_trace_objects.len(), map_before);
+    assert_eq!(vm.heap.roots.len(), roots_before);
+}
+
+#[test]
+fn prototype_walks_keep_root_stack_bounded_across_proxy_chains() {
+    let mut engine = engine_with_depth();
+    let before = root_len(&mut engine);
+    let source = r#"
+        (() => {
+            const leaf = {};
+            const sym = Symbol('tag');
+            Object.defineProperty(leaf, sym, {
+                get() { return 1; },
+                set(v) {},
+                configurable: true,
+            });
+            const desc = Object.getOwnPropertyDescriptor(leaf, sym);
+            const getter = desc.get;
+            const setter = desc.set;
+            let depths = [];
+            const makeChain = (throwAt) => {
+                let hop = 0;
+                const make = () => new Proxy({}, {
+                    getPrototypeOf() {
+                        hop++;
+                        if (hop === throwAt) throw new Error('stop');
+                        depths.push(rootDepth());
+                        if (hop % 16 === 0) full();
+                        if (hop === 64) return leaf;
+                        return make();
+                    },
+                });
+                return make();
+            };
+            const protoResult = Object.prototype.isPrototypeOf.call(leaf, makeChain(0));
+            const protoDepths = depths.length;
+            const protoFlat = depths[1] === depths[63];
+
+            depths = [];
+            const getterResult =
+                Object.prototype.__lookupGetter__.call(makeChain(0), sym) === getter;
+            const getterDepths = depths.length;
+            const getterFlat = depths[0] === depths[63];
+
+            depths = [];
+            const setterResult =
+                Object.prototype.__lookupSetter__.call(makeChain(0), sym) === setter;
+            const setterDepths = depths.length;
+            const setterFlat = depths[0] === depths[63];
+
+            let threw = 0;
+            for (const call of [
+                (c) => Object.prototype.isPrototypeOf.call(leaf, c),
+                (c) => Object.prototype.__lookupGetter__.call(c, sym),
+                (c) => Object.prototype.__lookupSetter__.call(c, sym),
+            ]) {
+                try { call(makeChain(32)); } catch (e) { threw++; }
+            }
+            return [
+                protoResult, protoDepths, protoFlat,
+                getterResult, getterDepths, getterFlat,
+                setterResult, setterDepths, setterFlat,
+                threw,
+            ].join(',');
+        })()
+    "#;
+    assert_eq!(
+        run(&mut engine, source),
+        "true,64,true,true,64,true,true,64,true,3",
+    );
+    assert_eq!(root_len(&mut engine), before);
+}
+
+#[test]
+fn loop_builtins_keep_root_stack_bounded() {
+    let mut engine = engine_with_depth();
+    let before = root_len(&mut engine);
+    let source = r#"
+        (() => {
+            const out = [];
+            const check = (depths, expected) => {
+                out.push(depths.length === expected && depths[0] === depths[depths.length - 1]);
+            };
+
+            let depths = [];
+            const descriptorsTarget = {};
+            for (let i = 0; i < 64; i++) {
+                Object.defineProperty(descriptorsTarget, 'k' + i, {
+                    value: i, enumerable: true, configurable: true,
+                });
+            }
+            const descriptorProxy = new Proxy(descriptorsTarget, {
+                getOwnPropertyDescriptor(t, k) {
+                    depths.push(rootDepth());
+                    return Reflect.getOwnPropertyDescriptor(t, k);
+                },
+            });
+            Object.getOwnPropertyDescriptors(descriptorProxy);
+            check(depths, 64);
+
+            depths = [];
+            const array = [];
+            for (let i = 0; i < 64; i++) {
+                array.push({ toLocaleString() { depths.push(rootDepth()); return 'v'; } });
+            }
+            array.toLocaleString();
+            check(depths, 64);
+
+            depths = [];
+            const ta = new Int32Array(64);
+            ta.reduce((acc, v) => { depths.push(rootDepth()); return acc + v; }, 0);
+            check(depths, 64);
+
+            depths = [];
+            ta.forEach(() => { depths.push(rootDepth()); });
+            check(depths, 64);
+
+            depths = [];
+            ta.map((v) => { depths.push(rootDepth()); return v; });
+            check(depths, 64);
+
+            depths = [];
+            Int32Array.from({ length: 64 }, (v) => { depths.push(rootDepth()); return v; });
+            check(depths, 64);
+
+            depths = [];
+            const original = Number.prototype.toLocaleString;
+            Number.prototype.toLocaleString = function () {
+                depths.push(rootDepth());
+                return 'n';
+            };
+            try {
+                new Int32Array(64).toLocaleString();
+            } finally {
+                Number.prototype.toLocaleString = original;
+            }
+            check(depths, 64);
+
+            depths = [];
+            const proxies = [];
+            for (let i = 0; i < 16; i++) {
+                proxies.push(new Proxy({}, {
+                    has(t, key) {
+                        if (key === 'missing_with_binding') depths.push(rootDepth());
+                        return false;
+                    },
+                }));
+            }
+            const params = proxies.map((_, i) => 'p' + i).join(',');
+            let body = '';
+            for (let i = 0; i < 16; i++) body += 'with (p' + i + ') { ';
+            body += 'typeof missing_with_binding;';
+            for (let i = 0; i < 16; i++) body += ' }';
+            new Function(params, body)(...proxies);
+            check(depths, 16);
+
+            return out.join(',');
+        })()
+    "#;
+    assert_eq!(
+        run(&mut engine, source),
+        "true,true,true,true,true,true,true,true",
+    );
+    assert_eq!(root_len(&mut engine), before);
 }

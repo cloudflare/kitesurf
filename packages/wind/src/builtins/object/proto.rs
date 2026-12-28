@@ -4,7 +4,7 @@
 
 //! Prototype operations: getPrototypeOf, setPrototypeOf, and the __proto__ accessor.
 
-use crate::builtins::{R, arg, err, proxy};
+use crate::builtins::{FALSE, R, TRUE, arg, err, proxy, with_roots};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
@@ -36,6 +36,34 @@ pub(super) fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R
         _ => vm.intrinsics.symbol_proto,
     };
     Ok(proto.map_or(Value::NULL, Value::from_object))
+}
+
+pub(super) fn proto_is_prototype_of(
+    vm: &mut Vm,
+    host: Host<'_>,
+    this: Value,
+    args: &[Value],
+) -> R<Value> {
+    let mut current = arg(args, 0);
+    if !current.is_object() {
+        return Ok(FALSE);
+    }
+    let wanted = nn(this)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(wanted);
+        let step_base = vm.heap.roots.len();
+        loop {
+            current = object_proto_value(vm, host, current)?;
+            if current.is_null() {
+                return Ok(FALSE);
+            }
+            if current.as_object() == wanted.as_object() {
+                return Ok(TRUE);
+            }
+            vm.heap.roots.truncate(step_base);
+            vm.root_temp(current);
+        }
+    })
 }
 
 pub(super) fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
