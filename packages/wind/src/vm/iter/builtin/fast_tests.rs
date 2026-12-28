@@ -3,9 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::{
-    ARRAY_ITER_SELF_INTACT, GENERATOR_RETURN_INTACT, MAP_ITER_SELF_INTACT, SET_ITER_SELF_INTACT,
-    STRING_INTACT, TYPED_ARRAY_INTACT,
+    ARRAY_ITER_SELF_INTACT, CURSOR_MASK, GENERATOR_RETURN_INTACT, KEPT_ARGS_TAG,
+    MAP_ITER_SELF_INTACT, SET_ITER_SELF_INTACT, STRING_INTACT, TYPED_ARRAY_INTACT, WIDE_TAG_SHIFT,
+    encode_tagged_cursor,
 };
+use crate::compiler::bytecode::{ChunkBody, ExtOp, Opcode, VerifiedChunkBody, encode_abx};
+use crate::value::Value;
+use crate::vm::Vm;
 use crate::{DefaultHost, Engine, eval_fresh};
 
 #[test]
@@ -876,4 +880,193 @@ fn iterator_prototype_symbol_iterator_override_applies_to_array_iterators() {
         "1,2"
     );
     assert_ne!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+}
+
+fn step_kept_args_chunk(
+    vm: &mut Vm,
+    cursor: Value,
+    source: Value,
+    args: &[Value],
+    return_done: bool,
+) -> Value {
+    let body = ChunkBody {
+        max_regs: 8,
+        consts: vec![cursor, source, Value::from_i32(77), Value::FALSE],
+        code: Box::from([
+            encode_abx(Opcode::LoadConst, 4, 2),
+            encode_abx(Opcode::LoadConst, 5, 0),
+            encode_abx(Opcode::LoadConst, 6, 1),
+            encode_abx(Opcode::LoadConst, 7, 3),
+            encode_abx(Opcode::Ext, ExtOp::IterStep as u8, (5 << 8) | 4),
+            0,
+            encode_abx(Opcode::Return, if return_done { 7 } else { 4 }, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    let chunk = vm.register_chunk(VerifiedChunkBody::verified_for_test(body));
+    vm.execute_chunk(chunk, Value::UNDEFINED, args, &mut DefaultHost)
+        .expect("verified kept-arguments cursor chunk")
+}
+
+#[test]
+fn kept_args_cursor_is_bounded_by_frame_argc() {
+    let mut vm = Vm::new();
+    let high_cursor = encode_tagged_cursor(KEPT_ARGS_TAG, 100_000);
+    let high_count = Value::from_i32(100_001);
+    assert_eq!(
+        step_kept_args_chunk(&mut vm, high_cursor, high_count, &[], false),
+        Value::UNDEFINED
+    );
+    assert_eq!(
+        step_kept_args_chunk(&mut vm, high_cursor, high_count, &[], true),
+        Value::TRUE
+    );
+
+    let args = [Value::from_i32(42), Value::from_i32(99)];
+    assert_eq!(
+        step_kept_args_chunk(
+            &mut vm,
+            encode_tagged_cursor(KEPT_ARGS_TAG, 0),
+            Value::from_i32(100),
+            &args,
+            false,
+        ),
+        Value::from_i32(42)
+    );
+    assert_eq!(
+        step_kept_args_chunk(
+            &mut vm,
+            encode_tagged_cursor(KEPT_ARGS_TAG, 1),
+            Value::UNDEFINED,
+            &args,
+            false,
+        ),
+        Value::from_i32(99)
+    );
+    assert_eq!(
+        step_kept_args_chunk(
+            &mut vm,
+            encode_tagged_cursor(KEPT_ARGS_TAG, 1),
+            Value::UNDEFINED,
+            &args,
+            true,
+        ),
+        Value::FALSE
+    );
+    assert_eq!(
+        step_kept_args_chunk(
+            &mut vm,
+            encode_tagged_cursor(KEPT_ARGS_TAG, 2),
+            Value::from_i32(100),
+            &args,
+            false,
+        ),
+        Value::UNDEFINED
+    );
+    assert_eq!(
+        step_kept_args_chunk(
+            &mut vm,
+            encode_tagged_cursor(KEPT_ARGS_TAG, 2),
+            Value::from_i32(100),
+            &args,
+            true,
+        ),
+        Value::TRUE
+    );
+    let max_cursor = encode_tagged_cursor(KEPT_ARGS_TAG, u64::from(CURSOR_MASK));
+    assert_eq!(
+        step_kept_args_chunk(&mut vm, max_cursor, Value::from_i32(i32::MAX), &args, false,),
+        Value::UNDEFINED
+    );
+
+    let wide_cursor =
+        Value::from_f64(-((((u64::from(KEPT_ARGS_TAG) << WIDE_TAG_SHIFT) | 3) + 1) as f64));
+    assert_eq!(
+        step_kept_args_chunk(&mut vm, wide_cursor, Value::from_i32(10), &args, false),
+        Value::UNDEFINED
+    );
+    assert_eq!(
+        step_kept_args_chunk(&mut vm, wide_cursor, Value::from_i32(10), &args, true),
+        Value::TRUE
+    );
+}
+
+#[test]
+fn kept_args_cursor_survives_generator_and_async_resume() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+var out = [];
+function* gen(first) {
+  for (const x of arguments) {
+    yield x;
+  }
+  return first;
+}
+async function asyncWalk(first) {
+  const seen = [];
+  for (const x of arguments) {
+    seen.push(await Promise.resolve(x));
+  }
+  return first + ":" + seen.join(",");
+}
+var genLoop = [];
+for (const v of gen(10, 20, 30, 40, 50)) genLoop.push(v);
+out.push("loop:" + genLoop.join(","));
+
+var g = gen(11, 22, 33, 44, 55);
+var manual = [];
+for (let step = g.next(); !step.done; step = g.next()) {
+  manual.push(step.value);
+}
+out.push("manual:" + manual.join(","));
+
+asyncWalk(1, 2, 3, 4, 5).then((res) => out.push("async:" + res));
+0
+"#;
+    engine.eval_script(setup).expect("setup");
+    assert_eq!(
+        engine.eval_script("out.join(' | ')").expect("result"),
+        "loop:10,20,30,40,50 | manual:11,22,33,44,55 | async:1:1,2,3,4,5"
+    );
+    engine.realm_mut().vm.collect_young(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+
+    let step_gc = r#"
+var g2 = gen(100, 200, 300, 400, 500);
+var g2Seen = [];
+var a2Done = "";
+var gateResolve;
+var gate = new Promise((r) => { gateResolve = r; });
+async function asyncGated(first) {
+  const seen = [];
+  for (const x of arguments) {
+    seen.push(await gate.then(() => x));
+  }
+  return first + ":" + seen.join(",");
+}
+asyncGated(7, 8, 9, 10, 11).then((res) => { a2Done = res; });
+0
+"#;
+    engine.eval_script(step_gc).expect("step gc setup");
+    for _ in 0..5 {
+        engine.realm_mut().vm.collect_young(&mut DefaultHost);
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        engine
+            .eval_script("g2Seen.push(g2.next().value); 0")
+            .expect("step gen after gc");
+    }
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    engine
+        .eval_script("gateResolve(); 0")
+        .expect("release gate");
+    assert_eq!(
+        engine
+            .eval_script("g2Seen.join(',') + ':' + g2.next().done + '|' + a2Done")
+            .expect("step gc result"),
+        "100,200,300,400,500:true|7:7,8,9,10,11"
+    );
+    engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
 }

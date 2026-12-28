@@ -454,9 +454,10 @@ fn step_cursor_iter(
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
     let tag = (raw >> 28) as u8;
     let cursor_u32 = raw & CURSOR_MASK;
-    let source = pin.reg(iter_reg + 1);
     if tag == KEPT_ARGS_TAG {
-        let argc = source.as_i32_unchecked() as u32;
+        // The frame's count is fixed at the call and always fits the registers of this frame.
+        // The slot next to the cursor holds the same number, but nothing keeps it unchanged.
+        let argc = vm.frames.last().map_or(0, |frame| u32::from(frame.argc()));
         if cursor_u32 >= argc {
             pin.set_reg(val_reg, Value::UNDEFINED);
             pin.set_reg(iter_reg + 2, Value::TRUE);
@@ -467,6 +468,7 @@ fn step_cursor_iter(
         pin.set_reg(val_reg, pin.reg(1 + cursor_u32 as usize));
         return NonZeroI32::new(base_delta + ((payload >> 24) & 1) as i32);
     }
+    let source = pin.reg(iter_reg + 1);
     let id = source.as_object()?;
     let (kind, obj_payload) = vm.heap.kind_payload_of(id);
     match kind {

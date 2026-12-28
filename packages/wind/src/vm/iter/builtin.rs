@@ -359,7 +359,9 @@ pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
 fn step_collection_cursor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iter_slot: usize,
     source: Value, tag: u8, mut cursor: u64) -> Result<Option<Value>, JsError> {
     if tag == KEPT_ARGS_TAG {
-        let argc = source.as_i32().unwrap_or(0).max(0) as u64;
+        // The frame's count is fixed at the call and always fits the registers of this frame.
+        // Wide cursors take this path too, so it reads the same frame count as the fast path.
+        let argc = vm.frames.last().map_or(0, |frame| u64::from(frame.argc()));
         if cursor >= argc {
             return Ok(None);
         }
