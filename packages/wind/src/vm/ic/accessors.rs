@@ -378,7 +378,7 @@ fn eval_trivial(
 #[inline(always)]
 fn eval_own(
     vm: &mut Vm,
-    cells: *mut u64,
+    mut cells: *mut u64,
     word0: u64,
     word3: u64,
     id: ObjectId,
@@ -428,7 +428,13 @@ fn eval_own(
     };
     let trivial = match cached {
         Some(trivial) => trivial,
-        None => fill_shape_getter(vm, getter),
+        None => {
+            let trivial = fill_shape_getter(vm, getter);
+            // `fill_shape_getter` borrows `vm` mutably and may compile a lazy chunk, growing or
+            // retagging `vm.heap.cells`, so reload `cells` before `eval_trivial` reads through it.
+            cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            trivial
+        }
     };
     eval_trivial(vm, cells, word0, word3, id, trivial, idx)
 }
