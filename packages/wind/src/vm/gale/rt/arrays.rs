@@ -3573,21 +3573,36 @@ fn plain_collection(vm: &mut Vm, value: Value) -> bool {
         _ => false,
     }
 }
-/// Decodes a register cursor, where `-1` names the first entry.
-fn decode_plain_cursor(cursor: Value) -> Option<u64> {
+const CURSOR_MASK: u32 = 0x0FFF_FFFF;
+const WIDE_TAG_SHIFT: u32 = 40;
+/// Decodes a tagged register cursor `(tag, index)` where `-1` is `(0, 0)`.
+fn decode_tagged_cursor(cursor: Value) -> Option<(u8, u64)> {
     if let Some(int) = cursor.as_i32() {
-        return (int < 0).then(|| u64::from((!int) as u32));
+        let raw = (!int) as u32;
+        return (int < 0).then_some(((raw >> 28) as u8, u64::from(raw & CURSOR_MASK)));
     }
     let num = cursor.is_f64().then(|| cursor.as_f64_unchecked())?;
-    (num < 0.0).then(|| (-num) as u64 - 1)
+    let wide = (num < 0.0).then(|| (-num) as u64 - 1)?;
+    Some((
+        (wide >> WIDE_TAG_SHIFT) as u8,
+        wide & ((1 << WIDE_TAG_SHIFT) - 1),
+    ))
 }
-/// Encodes a cursor so compiled loops can pass it back as a negative number.
-fn encode_plain_cursor(cursor: u64) -> Value {
-    if cursor <= 0x0FFF_FFFF {
-        Value::from_i32(!(cursor as i32))
+/// Encodes a tagged cursor so compiled loops can pass it back as a negative number.
+fn encode_tagged_cursor(tag: u8, cursor: u64) -> Value {
+    if cursor <= u64::from(CURSOR_MASK) {
+        Value::from_i32(!(((u32::from(tag) << 28) | (cursor as u32)) as i32))
     } else {
-        Value::from_f64(-((cursor + 1) as f64))
+        Value::from_f64(-(((u64::from(tag) << WIDE_TAG_SHIFT | cursor) + 1) as f64))
     }
+}
+/// Decodes a tag-0 register cursor, where `-1` names the first entry.
+fn decode_plain_cursor(cursor: Value) -> Option<u64> {
+    decode_tagged_cursor(cursor).and_then(|(tag, at)| (tag == 0).then_some(at))
+}
+/// Encodes a tag-0 cursor so compiled loops can pass it back as a negative number.
+fn encode_plain_cursor(cursor: u64) -> Value {
+    encode_tagged_cursor(0, cursor)
 }
 /// Steps a plain `Map` cursor into its next `(cursor, key, value)`.
 fn step_plain_map_pair(
@@ -3604,17 +3619,6 @@ fn step_plain_map_pair(
     let entry =
         crate::builtins::collections::keyed::next_entry::<(Value, Value)>(vm, payload, &mut at);
     Some(entry.map(|(key, value)| (encode_plain_cursor(at), key, value)))
-}
-/// Steps a plain `Set` cursor into its next `(cursor, value)`.
-fn step_plain_set(vm: &mut Vm, cursor: Value, set: Value) -> Option<Option<(Value, Value)>> {
-    let mut at = decode_plain_cursor(cursor)?;
-    let id = set.as_object()?;
-    let (kind, payload) = vm.heap.kind_payload_of(id);
-    if kind != ObjectKind::Set {
-        return None;
-    }
-    let entry = crate::builtins::collections::keyed::next_entry::<Value>(vm, payload, &mut at);
-    Some(entry.map(|value| (encode_plain_cursor(at), value)))
 }
 /// Whether `source` is a plain intact `Map` or `Set` that can use a register cursor.
 #[unsafe(no_mangle)]
@@ -3636,22 +3640,85 @@ pub extern "C" fn h_iter_step_pair(cursor: u64, map: u64, out: u32) -> i32 {
         None => -1,
     }
 }
-/// Steps a `Set` cursor: writes cursor and value to `out`, returning 1, 0 or -1.
+/// Steps a `Set` or `Map` tagged cursor (`entries`, `keys`, `values`), writing cursor and item
+/// to `out`, returning 1, 0 or -1.
 #[unsafe(no_mangle)]
 pub extern "C" fn h_iter_step_set(cursor: u64, set: u64, out: u32) -> i32 {
-    let step = step_plain_set(vm(), Value::from_bits(cursor), Value::from_bits(set));
-    match step {
-        Some(Some((next, value))) => {
-            if !next.is_i32() {
-                return -1;
+    let vm = vm();
+    let Some((tag, mut at)) = decode_tagged_cursor(Value::from_bits(cursor)) else {
+        return -1;
+    };
+    if tag > 3 {
+        return -1;
+    }
+    let Some(id) = Value::from_bits(set).as_object() else {
+        return -1;
+    };
+    let (kind, payload) = vm.heap.kind_payload_of(id);
+    let step = match kind {
+        ObjectKind::Set => {
+            let entry =
+                crate::builtins::collections::keyed::next_entry::<Value>(vm, payload, &mut at);
+            match entry {
+                Some(v) => {
+                    let next = encode_tagged_cursor(tag, at);
+                    if !next.is_i32() {
+                        return -1;
+                    }
+                    let item = if tag == 3 {
+                        let rests = vm.heap.rests(true);
+                        let pair = crate::builtins::make_array(vm, &[v, v]);
+                        vm.heap.rests(rests);
+                        match pair {
+                            Ok(arr) => arr,
+                            Err(_) => return -1,
+                        }
+                    } else {
+                        v
+                    };
+                    Some((next, item))
+                }
+                None => None,
             }
+        }
+        ObjectKind::Map => {
+            let entry = crate::builtins::collections::keyed::next_entry::<(Value, Value)>(
+                vm, payload, &mut at,
+            );
+            match entry {
+                Some((k, v)) => {
+                    let next = encode_tagged_cursor(tag, at);
+                    if !next.is_i32() {
+                        return -1;
+                    }
+                    let item = match tag {
+                        1 => k,
+                        2 => v,
+                        _ => {
+                            let rests = vm.heap.rests(true);
+                            let pair = crate::builtins::make_array(vm, &[k, v]);
+                            vm.heap.rests(rests);
+                            match pair {
+                                Ok(arr) => arr,
+                                Err(_) => return -1,
+                            }
+                        }
+                    };
+                    Some((next, item))
+                }
+                None => None,
+            }
+        }
+        _ => return -1,
+    };
+    match step {
+        Some((next, value)) => {
             unsafe {
                 poke64(out, next.to_bits());
                 poke64(out + 8, value.to_bits());
             }
             1
         }
-        Some(None) => 0,
-        None => -1,
+        None => 0,
     }
 }

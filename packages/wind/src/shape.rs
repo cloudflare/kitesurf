@@ -486,6 +486,18 @@ impl ShapeTable {
         }
     }
 
+    /// Adds `atom` to `parent` even past `MAX_SHAPE_PROPS`, up to `MAX_NAMED_SHAPE_PROPS`.
+    /// Used when replaying known shapes from a profile or link table.
+    pub fn known_transition(
+        &mut self,
+        parent: ShapeId,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        self.prepare_with(parent, atom, flags);
+        self.transition(parent, atom, flags)
+    }
+
     /// Adds a name from the source ahead of the write, up to `MAX_NAMED_SHAPE_PROPS`.
     pub(crate) fn prepare_named(&mut self, parent: ShapeId, atom: Atom) {
         self.prepare_with(parent, atom, PropertyFlags::DEFAULT);

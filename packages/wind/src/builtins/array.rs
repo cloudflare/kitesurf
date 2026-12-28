@@ -14,7 +14,9 @@ mod generic;
 mod iter_slots;
 pub(crate) mod join;
 mod ops;
-pub(crate) use ops::{entries, iterator_at, iterator_at_kind, iterator_step, keys};
+pub(crate) use ops::{
+    array_iter_next_direct, entries, iterator_at, iterator_at_kind, iterator_step, keys,
+};
 mod sort_host;
 #[cfg(test)]
 mod callback_tests;

@@ -10,23 +10,19 @@ use super::{CallSite, forward};
 use crate::atom::Atom;
 use crate::builtins::array::array_ctor;
 use crate::builtins::number::is_construct_call;
-use crate::builtins::regexp::{
-    exec_or_test_shortcut, regexp_match, regexp_replace, regexp_search, regexp_split,
-};
-use crate::builtins::symbol::{
-    SYMBOL_MATCH, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPECIES, SYMBOL_SPLIT, SYMBOL_TO_STRING_TAG,
-};
+use crate::builtins::regexp::{exec_or_test_shortcut, regexp_protocol};
+use crate::builtins::symbol::{SYMBOL_SPECIES, SYMBOL_TO_STRING_TAG};
 use crate::heap::{
     ElementsKind, FLAG_EXOTIC, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass,
 };
 use crate::host::HostHooks;
-use crate::shape::{DictEntry, DictObject, PropertyFlags};
-use crate::value::{ObjectId, ShapeId, SymbolId, Value};
+use crate::shape::PropertyFlags;
+use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::gale::engine::Quiet;
 use crate::vm::indexed_ops::Ran;
 use crate::vm::packed::Packed;
 use crate::vm::property::is_callable;
-use crate::vm::{NativeFnPtr, Vm};
+use crate::vm::Vm;
 
 pub(crate) enum Called {
     Value(Value),
@@ -159,6 +155,50 @@ fn answers_shortcut(shortcut: Shortcut) -> bool {
             | Shortcut::CHAR_AT
             | Shortcut::FROM_CHAR_CODE
             | Shortcut::PUSH
+            | Shortcut::STRING_INDEX_OF
+            | Shortcut::GLOBAL_IS_NAN
+            | Shortcut::GLOBAL_IS_FINITE
+            | Shortcut::STRING_INCLUDES
+            | Shortcut::STRING_STARTS_WITH
+            | Shortcut::STRING_ENDS_WITH
+            | Shortcut::STRING_LAST_INDEX_OF
+            | Shortcut::STRING_TRIM
+            | Shortcut::OBJECT_GET_PROTOTYPE_OF
+            | Shortcut::MAP_DELETE
+            | Shortcut::SET_DELETE
+            | Shortcut::MAP_CLEAR
+            | Shortcut::SET_CLEAR
+            | Shortcut::DECODE_URI_COMPONENT
+            | Shortcut::DECODE_URI
+            | Shortcut::STRING_SUBSTRING
+            | Shortcut::STRING_SUBSTR
+            | Shortcut::STRING_REPEAT
+            | Shortcut::STRING_PAD_START
+            | Shortcut::STRING_REPLACE_ALL
+            | Shortcut::STRING_CONCAT
+            | Shortcut::FROM_CODE_POINT
+            | Shortcut::ARRAY_AT
+            | Shortcut::ENCODE_URI_COMPONENT
+            | Shortcut::ENCODE_URI
+            | Shortcut::SYMBOL_FOR
+            | Shortcut::IS_PROTOTYPE_OF
+            | Shortcut::GET_OWN_PROPERTY_SYMBOLS
+            | Shortcut::OBJECT_CREATE
+            | Shortcut::TA_SUBARRAY
+            | Shortcut::TA_SET
+            | Shortcut::TA_FILL
+            | Shortcut::DV_GET_INT8
+            | Shortcut::DV_GET_UINT8
+            | Shortcut::DV_SET_8
+            | Shortcut::DV_GET_INT16
+            | Shortcut::DV_GET_UINT16
+            | Shortcut::DV_SET_16
+            | Shortcut::DV_GET_INT32
+            | Shortcut::DV_GET_UINT32
+            | Shortcut::DV_SET_32
+            | Shortcut::DV_GET_F32
+            | Shortcut::DV_SET_F32
+            | Shortcut::CLZ32
     )
 }
 
@@ -293,24 +333,6 @@ fn native_named(vm: &Vm, value: Value, name: &str) -> bool {
             .is_some_and(|native| vm.atoms.resolve(native.name) == Some(name))
 }
 
-/// Whether `value` is the native function at `func`.
-fn native_func(vm: &Vm, value: Value, func: NativeFnPtr) -> bool {
-    let Some(id) = value.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    header.kind == ObjectKind::NativeFn
-        && vm
-            .natives
-            .get(header.aux_u32 as usize)
-            .is_some_and(|native| core::ptr::fn_addr_eq(native.func, func))
-}
-
-fn dict_entry(vm: &Vm, dict: &DictObject, name: &str) -> Option<DictEntry> {
-    let atom = vm.atoms.find_bytes(name.as_bytes())?;
-    dict.get(atom).copied()
-}
-
 /// What a plain RegExp must support for a string method.
 const RX_MATCH: u8 = 1;
 const RX_REPLACE: u8 = 2;
@@ -318,21 +340,16 @@ const RX_SPLIT: u8 = 4;
 const RX_SEARCH: u8 = 8;
 
 /// Whether a plain RegExp makes its splitter with the built-in constructor and species getter.
-fn species_is_builtin(vm: &Vm, dict: &DictObject) -> Option<ObjectId> {
-    let entry = dict_entry(vm, dict, "constructor")?;
+fn species_is_builtin(vm: &Vm, proto: ObjectId) -> Option<ObjectId> {
+    let entry = crate::builtins::object::own_entry(vm, proto, Atom::CONSTRUCTOR)?;
     if entry.flags.is_accessor() || !native_named(vm, entry.value, "RegExp") {
         return None;
     }
     let ctor = entry.value.as_object()?;
-    let header = vm.heap.header(ctor);
-    if header.shape != ShapeId::DICT {
-        return None;
-    }
-    let ctor_dict = vm.heap.dicts.get_raw(header.aux)?;
-    let ok = ctor_dict
-        .get(Atom::from_symbol(SYMBOL_SPECIES))
+    let ok = crate::builtins::object::own_entry(vm, ctor, Atom::from_symbol(SYMBOL_SPECIES))
         .is_some_and(|species| {
-            species.flags.is_accessor() && native_named(vm, species.value, "get [Symbol.species]")
+            species.flags.is_accessor()
+                && crate::builtins::array::is_default_species_getter(vm, species.value)
         });
     ok.then_some(ctor)
 }
@@ -340,52 +357,26 @@ fn species_is_builtin(vm: &Vm, dict: &DictObject) -> Option<ObjectId> {
 /// Computes the stock `RegExp.prototype` capability mask and watches the involved objects.
 #[inline(never)]
 fn regexp_proto_mask(vm: &mut Vm, proto: ObjectId) -> u8 {
-    let proto_header = vm.heap.header(proto);
-    if proto_header.shape != ShapeId::DICT {
+    use crate::heap::RegExpProtocol;
+    if vm.intrinsics.regexp_proto != Some(proto) {
         return 0;
     }
-    let Some(dict) = vm.heap.dicts.get_raw(proto_header.aux) else {
-        return 0;
-    };
-    let exec = dict_entry(vm, dict, "exec");
-    if exec.is_none_or(|e| e.flags.is_accessor() || !native_named(vm, e.value, "exec")) {
+    let verdict = regexp_protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) {
         return 0;
     }
-    let getters = [
-        "flags",
-        "hasIndices",
-        "global",
-        "ignoreCase",
-        "multiline",
-        "dotAll",
-        "unicode",
-        "unicodeSets",
-        "sticky",
-    ];
-    for name in getters {
-        let ok = dict_entry(vm, dict, name)
-            .is_some_and(|e| e.flags.is_accessor() && native_named(vm, e.value, name));
-        if !ok {
-            return 0;
-        }
-    }
-    let symbol = |symbol: SymbolId, func: NativeFnPtr| {
-        dict.get(Atom::from_symbol(symbol))
-            .is_some_and(|e| !e.flags.is_accessor() && native_func(vm, e.value, func))
-    };
     let mut mask = 0;
-    let match_sym = symbol(SYMBOL_MATCH, regexp_match);
-    if match_sym {
+    if verdict.has(RegExpProtocol::MATCH) {
         mask |= RX_MATCH;
     }
-    if match_sym && symbol(SYMBOL_REPLACE, regexp_replace) {
+    if verdict.has(RegExpProtocol::REPLACE) {
         mask |= RX_REPLACE;
     }
-    if symbol(SYMBOL_SEARCH, regexp_search) {
+    if verdict.has(RegExpProtocol::SEARCH) {
         mask |= RX_SEARCH;
     }
-    let ctor = if symbol(SYMBOL_SPLIT, regexp_split) {
-        species_is_builtin(vm, dict)
+    let ctor = if verdict.has(RegExpProtocol::SPLIT) {
+        species_is_builtin(vm, proto)
     } else {
         None
     };

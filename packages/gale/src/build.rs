@@ -969,7 +969,7 @@ impl Cx<'_> {
             let mut at = ShapeId(path.root);
             for (name, flags) in path.props {
                 let atom = engine::shared_atom(self.vm, &name);
-                at = self.vm.heap.shapes.transition(at, atom, flags);
+                at = self.vm.heap.shapes.known_transition(at, atom, flags);
             }
             self.shape_ids[n] = Some(at);
         }
@@ -1014,7 +1014,7 @@ impl Cx<'_> {
         self.vm
             .heap
             .shapes
-            .transition(ShapeId(shape), atom, PropertyFlags::DEFAULT)
+            .known_transition(ShapeId(shape), atom, PropertyFlags::DEFAULT)
             .0
     }
     fn target_fn(&self, t: Target) -> Option<usize> {

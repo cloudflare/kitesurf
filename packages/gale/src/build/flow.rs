@@ -1826,10 +1826,11 @@ impl B<'_, '_> {
             let t = pre.and_then(|p| p.get(&r)).copied().unwrap_or(T_ANY);
             let t = if general { T_ANY } else { t };
             let mut v = self.st.regs[r];
+            let vt = self.ty(v);
             let (rep, ty) = match t {
-                T_INT => (Rep::Int, T_INT),
-                T_BOOL if self.ty(v) == T_BOOL => (Rep::Bool, T_BOOL),
-                _ if t & !T_NUM == 0 && t != 0 => (Rep::F64, T_NUM),
+                T_INT if vt & T_INT != 0 => (Rep::Int, T_INT),
+                T_BOOL if vt == T_BOOL => (Rep::Bool, T_BOOL),
+                _ if t & !T_NUM == 0 && t != 0 && vt & T_NUM != 0 => (Rep::F64, T_NUM),
                 _ => (Rep::Tagged, T_ANY),
             };
             match rep {
@@ -2125,11 +2126,21 @@ impl B<'_, '_> {
                 let Some(mut s) = at.get(&start).cloned() else {
                     continue;
                 };
+                // Joins drop dead registers to `undefined`, so loop types must include that.
+                let live_in = code.live_at(start);
+                for (r, slot) in s.iter_mut().enumerate() {
+                    if !live_in.has(r) {
+                        *slot |= T_UNDEF;
+                    }
+                }
                 let mut pc = start;
                 while let Some(i) = code.ins.get(&pc) {
                     let site = fun.profile.sites.get(&(pc as u32));
                     let seen = site.unwrap_or(&none);
                     let t = result_type(&fun, i, seen, &s);
+                    if let Some(a) = i.clobbers_above() {
+                        s.iter_mut().skip(a).for_each(|slot| *slot |= T_UNDEF);
+                    }
                     let (_, defs) = i.operands().unwrap_or_default();
                     for d in defs.into_iter().filter(|&d| d < n && site.is_some()) {
                         s[d] = t;

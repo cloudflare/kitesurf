@@ -1078,6 +1078,309 @@ pub fn shared_atom(vm: &mut Vm, name: &str) -> Atom {
         None => vm.atoms.intern(name),
     }
 }
+/// Parses an ASCII hex escape of `n` digits (`\xHH` or `\uHHHH`), returning the byte if `< 128`.
+fn parse_ascii_hex(bytes: &[u8], i: &mut usize, n: usize) -> Option<u8> {
+    if *i + n > bytes.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in &bytes[*i..*i + n] {
+        let d = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a' + 10),
+            b'A'..=b'F' => u32::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    *i += n;
+    u8::try_from(val).ok().filter(|&b| b < 128)
+}
+
+/// Parses a single-byte escape after `\`. Returns `None` for classes, assertions, or backrefs.
+fn parse_single_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
+    let b = *bytes.get(*i)?;
+    *i += 1;
+    match b {
+        b't' => Some(b'\t'),
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b'f' => Some(b'\x0C'),
+        b'v' => Some(b'\x0B'),
+        b'0' if !bytes.get(*i).is_some_and(u8::is_ascii_digit) => Some(0),
+        b'x' => parse_ascii_hex(bytes, i, 2),
+        b'u' => parse_ascii_hex(bytes, i, 4),
+        b'/' | b'.' | b'-' | b'\\' | b'+' | b'*' | b'?' | b'[' | b']' | b'(' | b')' | b'{'
+        | b'}' | b'^' | b'$' | b'|' | b':' | b',' | b'_' | b' ' => Some(b),
+        _ => None,
+    }
+}
+
+fn mask_set(lo: &mut u64, hi: &mut u64, b: u8, icase: bool) {
+    let mut put = |c: u8| {
+        if c < 64 {
+            *lo |= 1u64 << c;
+        } else if c < 128 {
+            *hi |= 1u64 << (c - 64);
+        }
+    };
+    put(b);
+    if icase && b.is_ascii_alphabetic() {
+        put(b ^ 0x20);
+    }
+}
+
+/// Adds an ASCII character-class escape (`\d`, `\w`, `\s`) to `(lo, hi)`.
+fn add_class_escape(b: u8, lo: &mut u64, hi: &mut u64) -> bool {
+    match b {
+        b'd' => {
+            for c in b'0'..=b'9' {
+                mask_set(lo, hi, c, false);
+            }
+            true
+        }
+        b'w' => {
+            for c in b'0'..=b'9' {
+                mask_set(lo, hi, c, false);
+            }
+            for c in b'A'..=b'Z' {
+                mask_set(lo, hi, c, false);
+            }
+            for c in b'a'..=b'z' {
+                mask_set(lo, hi, c, false);
+            }
+            mask_set(lo, hi, b'_', false);
+            true
+        }
+        b's' => {
+            for &c in b" \t\n\r\x0B\x0C" {
+                mask_set(lo, hi, c, false);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Parses a non-negated ASCII `[...]` class starting past `[`, returning its 128-bit mask.
+fn parse_ascii_class(bytes: &[u8], i: &mut usize, icase: bool) -> Option<(u64, u64)> {
+    if bytes.get(*i) == Some(&b'^') {
+        return None;
+    }
+    let (mut lo, mut hi) = (0u64, 0u64);
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b']' {
+            *i += 1;
+            return Some((lo, hi));
+        }
+        let first = if b == b'\\' {
+            *i += 1;
+            let esc = *bytes.get(*i)?;
+            if add_class_escape(esc, &mut lo, &mut hi) {
+                *i += 1;
+                continue;
+            }
+            parse_single_escape(bytes, i)?
+        } else {
+            *i += 1;
+            b
+        };
+        if bytes.get(*i) == Some(&b'-') && bytes.get(*i + 1).is_some_and(|&c| c != b']') {
+            *i += 1;
+            let end = if bytes[*i] == b'\\' {
+                *i += 1;
+                parse_single_escape(bytes, i)?
+            } else {
+                let c = bytes[*i];
+                *i += 1;
+                c
+            };
+            if end < first || end >= 128 {
+                return None;
+            }
+            for c in first..=end {
+                mask_set(&mut lo, &mut hi, c, icase);
+            }
+        } else {
+            mask_set(&mut lo, &mut hi, first, icase);
+        }
+    }
+    None
+}
+
+/// Whether `bytes` contains an unescaped top-level `|` outside `[...]` and `(...)`.
+fn has_top_level_alt(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut in_class = false;
+    let mut depth = 0u32;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            in_class = b != b']';
+        } else if b == b'[' {
+            in_class = true;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b'|' && depth == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses a quantifier at `*i`, returning `Some(true)` if optional (`*`, `?`, `{0,...}`).
+fn parse_quantifier_optional(bytes: &[u8], i: &mut usize) -> Option<bool> {
+    let opt = match bytes.get(*i).copied() {
+        Some(b'*' | b'?') => {
+            *i += 1;
+            true
+        }
+        Some(b'+') => {
+            *i += 1;
+            false
+        }
+        Some(b'{') => {
+            let mut j = *i + 1;
+            let start = j;
+            let mut min = 0u32;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                min = min
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(bytes[j] - b'0'));
+                j += 1;
+            }
+            if j == start {
+                return None;
+            }
+            if bytes.get(j) == Some(&b',') {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            if bytes.get(j) != Some(&b'}') {
+                return None;
+            }
+            *i = j + 1;
+            min == 0
+        }
+        _ => return Some(false),
+    };
+    if bytes.get(*i) == Some(&b'?') {
+        *i += 1;
+    }
+    Some(opt)
+}
+
+/// Conservative anchored-start reject mask for a `StringId` pattern in `vm`.
+pub fn anchored_start_reject_id(
+    vm: &Vm,
+    source: crate::value::StringId,
+    flags: u16,
+) -> Option<(u32, u64, u64)> {
+    let bytes = vm.heap.strings.ascii_bytes(source)?;
+    let pat = core::str::from_utf8(bytes).ok()?;
+    anchored_start_reject(pat, flags)
+}
+
+/// Conservative anchored-start ASCII reject mask `(min_len, first_lo, first_hi)` for `rx.test`.
+pub fn anchored_start_reject(pattern: &str, flags: u16) -> Option<(u32, u64, u64)> {
+    use crate::parser::RegExpFlags as F;
+    let bad = F::GLOBAL | F::STICKY | F::MULTILINE | F::UNICODE | F::UNICODE_SETS;
+    if flags & bad != 0 || !pattern.starts_with('^') || !pattern.is_ascii() {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    if has_top_level_alt(bytes) {
+        return None;
+    }
+    let icase = flags & F::IGNORE_CASE != 0;
+    let (mut lo, mut hi) = (0u64, 0u64);
+    let mut i = 1;
+    while i < bytes.len() {
+        let (mut a_lo, mut a_hi) = (0u64, 0u64);
+        match bytes[i] {
+            b'[' => {
+                i += 1;
+                (a_lo, a_hi) = parse_ascii_class(bytes, &mut i, icase)?;
+            }
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                if add_class_escape(esc, &mut a_lo, &mut a_hi) {
+                    i += 1;
+                } else {
+                    let c = parse_single_escape(bytes, &mut i)?;
+                    mask_set(&mut a_lo, &mut a_hi, c, icase);
+                }
+            }
+            b'^' | b'$' | b'.' | b'(' | b')' | b'|' | b'*' | b'+' | b'?' | b'{' | b'}' => {
+                return None;
+            }
+            c => {
+                i += 1;
+                mask_set(&mut a_lo, &mut a_hi, c, icase);
+            }
+        }
+        let optional = parse_quantifier_optional(bytes, &mut i)?;
+        lo |= a_lo;
+        hi |= a_hi;
+        if !optional {
+            return (lo != u64::MAX || hi != u64::MAX).then_some((1, lo, hi));
+        }
+    }
+    None
+}
+
+/// Returns `byte` when `pattern` splits on runs of one ASCII byte (`c+`, `\c+`, `[c]+`, `[\c]+`).
+pub fn single_byte_plus_class(pattern: &str, flags: u16) -> Option<u8> {
+    use crate::parser::RegExpFlags as F;
+    if flags & (F::STICKY | F::IGNORE_CASE) != 0 || !pattern.is_ascii() {
+        return None;
+    }
+    let body = pattern.strip_suffix('+')?;
+    let bytes = body.as_bytes();
+    let inner = match bytes {
+        [b'[', rest @ .., b']'] if !rest.starts_with(b"^") => rest,
+        _ => bytes,
+    };
+    match inner {
+        [b'\\', ..] => {
+            let mut i = 1;
+            let b = parse_single_escape(inner, &mut i)?;
+            (i == inner.len()).then_some(b)
+        }
+        [c] if !matches!(
+            *c,
+            b'^' | b'$'
+                | b'.'
+                | b'*'
+                | b'+'
+                | b'?'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'|'
+                | b'\\'
+        ) =>
+        {
+            Some(*c)
+        }
+        _ => None,
+    }
+}
+
 /// Compiles a script the way `Vm::eval_source_named` does.
 pub fn compile_source(vm: &mut Vm, source: &str) -> Result<ChunkId, crate::error::JsError> {
     crate::vm::lazy::compile_script_chunk(vm, source)

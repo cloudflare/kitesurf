@@ -11,7 +11,7 @@ use super::join::{self, COMMA};
 use crate::builtins::{Host, err, fresh_object, make_array, to_str};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
 use crate::string::{Text, TextBuilder};
-use crate::value::{ShapeId, StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{get_property, ops, set_property};
 
 pub(super) fn to_string_id_value(
@@ -741,43 +741,162 @@ pub(crate) fn iterator_at_kind(
     Ok(iterator)
 }
 
-/// Advances an unchanged iterator over the elements of a typed array, or over an array element
-/// that is present. Every other case returns `None` before anything changed.
-fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Value>> {
+fn exhaust_iter(vm: &mut Vm, id: ObjectId) -> Option<Option<Value>> {
+    vm.heap.set_inline_value(id, FIELD_TARGET, Value::UNDEFINED);
+    Some(None)
+}
+
+fn entries_pair(vm: &mut Vm, index: i32, value: Value) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(value);
+        make_array(vm, &[Value::from_i32(index), value])
+    })
+}
+
+fn step_typed_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    source: ObjectId,
+    target: Value,
+    index: i32,
+    iter_kind: i32,
+) -> R<Option<Option<Value>>> {
+    let Some(length) = crate::builtins::typed_array::view::iteration_length(vm, target)? else {
+        return Ok(None);
+    };
+    if index as u64 >= length {
+        return Ok(exhaust_iter(vm, id));
+    }
+    let item = if iter_kind == 0 {
+        Value::from_i32(index)
+    } else {
+        let Some(value) = crate::vm::property::typed_array_get(vm, source, index as u32) else {
+            return Ok(None);
+        };
+        if iter_kind == 2 {
+            entries_pair(vm, index, value)?
+        } else {
+            value
+        }
+    };
+    vm.heap
+        .set_inline_value(id, FIELD_INDEX, Value::from_i32(index + 1));
+    Ok(Some(Some(item)))
+}
+
+/// Advances an unchanged iterator over a dense or typed array, including reaching the end.
+/// Returns `Ok(Some(Some(v)))` for an item, `Ok(Some(None))` when done, `Ok(None)` otherwise.
+fn step_in_place(vm: &mut Vm, this: Value) -> R<Option<Option<Value>>> {
     let Some(id) = this.as_object() else {
         return Ok(None);
     };
-    if Some(vm.heap.header(id).shape) != vm.intrinsics.array_iterator_shape {
+    if Some(vm.heap.shape_of(id)) != vm.intrinsics.array_iterator_shape {
         return Ok(None);
     }
     let target = vm.heap.inline_value(id, FIELD_TARGET);
-    let index = vm.heap.inline_value(id, FIELD_INDEX).as_i32();
-    let (Some(source), Some(index)) = (target.as_object(), index) else {
+    if target.is_undefined() {
+        return Ok(Some(None));
+    }
+    let Some(source) = target.as_object() else {
         return Ok(None);
     };
-    if vm.heap.inline_value(id, FIELD_KIND).as_i32() != Some(1) || index == i32::MAX {
+    let Some(index) = vm.heap.inline_value(id, FIELD_INDEX).as_i32() else {
+        return Ok(None);
+    };
+    if index as u32 >= i32::MAX as u32 {
         return Ok(None);
     }
-    let value = match vm.heap.kind_of(source) {
-        ObjectKind::Array => vm
-            .heap
-            .elements_of(source)
-            .and_then(|elements| vm.heap.elements.get_elem(elements, index as u32))
-            .filter(|value| !value.is_empty()),
-        ObjectKind::TypedArray => {
-            let length = crate::builtins::typed_array::view::iteration_length(vm, target)?;
-            if length.is_none_or(|length| index as u64 >= length) {
-                return Ok(None);
+    let Some(iter_kind) = vm.heap.inline_value(id, FIELD_KIND).as_i32() else {
+        return Ok(None);
+    };
+    if iter_kind as u32 > 2 {
+        return Ok(None);
+    }
+    let kind = vm.heap.kind_of(source);
+    if kind == ObjectKind::TypedArray {
+        return step_typed_array(vm, id, source, target, index, iter_kind);
+    }
+    if kind != ObjectKind::Array || vm.heap.shape_of(source) != ShapeId::DENSE_ARRAY {
+        return Ok(None);
+    }
+    let Some(elements) = vm.heap.elements_of(source) else {
+        return Ok(exhaust_iter(vm, id));
+    };
+    let Some(storage) = vm.heap.elements.get(elements) else {
+        return Ok(exhaust_iter(vm, id));
+    };
+    let pos = index as u32;
+    let (present, exhausted) = match storage {
+        ElementsKind::Empty => (None, true),
+        ElementsKind::InlineI32 { len, data } => {
+            if pos >= u32::from(*len) {
+                (None, true)
+            } else {
+                (Some(Value::from_i32(data[pos as usize])), false)
             }
-            crate::vm::property::typed_array_get(vm, source, index as u32)
         }
-        _ => None,
+        ElementsKind::InlineValue(value) => {
+            if pos > 0 {
+                (None, true)
+            } else if value.is_empty() {
+                (None, false)
+            } else {
+                (Some(*value), false)
+            }
+        }
+        ElementsKind::PackedI32(data) => match data.get(pos as usize) {
+            Some(&number) => (Some(Value::from_i32(number)), false),
+            None => (None, true),
+        },
+        ElementsKind::PackedF64(data) => match data.get(pos as usize) {
+            Some(&number) => (Some(Value::from_f64(number)), false),
+            None => (None, true),
+        },
+        ElementsKind::PackedValues(data) => match data.get(pos as usize) {
+            Some(&value) if value.is_empty() => (None, false),
+            Some(&value) => (Some(value), false),
+            None => (None, true),
+        },
+        ElementsKind::Sparse(map) => {
+            if pos >= map.length() {
+                (None, true)
+            } else {
+                let value = map.get(&pos).copied().filter(|value| !value.is_empty());
+                (value, false)
+            }
+        }
     };
-    if value.is_some() {
-        let next = Value::from_i32(index + 1);
-        vm.heap.set_inline_value(id, FIELD_INDEX, next);
+    if iter_kind == 0 {
+        if exhausted {
+            return Ok(exhaust_iter(vm, id));
+        }
+        vm.heap
+            .set_inline_value(id, FIELD_INDEX, Value::from_i32(index + 1));
+        return Ok(Some(Some(Value::from_i32(index))));
     }
-    Ok(value)
+    match present {
+        Some(value) => {
+            let item = if iter_kind == 2 {
+                entries_pair(vm, index, value)?
+            } else {
+                value
+            };
+            vm.heap
+                .set_inline_value(id, FIELD_INDEX, Value::from_i32(index + 1));
+            Ok(Some(Some(item)))
+        }
+        None if exhausted => Ok(exhaust_iter(vm, id)),
+        None => Ok(None),
+    }
+}
+
+/// Fast path for Gale's `h_array_iter_next`, returning `None` when page code could run.
+pub(crate) fn array_iter_next_direct(vm: &mut Vm, this: Value) -> Option<Value> {
+    match step_in_place(vm, this) {
+        Ok(Some(Some(value))) => crate::vm::make_iter_result(vm, value, false).ok(),
+        Ok(Some(None)) => crate::vm::make_iter_result(vm, Value::UNDEFINED, true).ok(),
+        Ok(None) | Err(_) => None,
+    }
 }
 
 /// Advances an array iterator and returns its next value, or `None` at the end.
@@ -786,8 +905,8 @@ pub(crate) fn iterator_step(
     host: &mut dyn HostHooks<Vm>,
     this: Value,
 ) -> R<Option<Value>> {
-    if let Some(value) = step_in_place(vm, this)? {
-        return Ok(Some(value));
+    if let Some(step) = step_in_place(vm, this)? {
+        return Ok(step);
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);

@@ -212,6 +212,8 @@ pub const HELPERS: &[(&str, &[u8], &[u8])] = &[
     ("h_array_reverse", &[I64], &[I64]),
     ("h_array_fill", &[I64, I64, I64, I64, I32], &[I64]),
     ("h_closure_ups", &[I32], &[I32]),
+    ("h_append_local", &[I64, I64], &[I64]),
+    ("h_seal_tail", &[], &[]),
 ];
 pub fn helper(name: &str) -> u32 {
     HELPERS

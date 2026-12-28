@@ -1257,6 +1257,152 @@ fn closed_upvalues(
     }
     Some(vm.heap.upval_lists.alloc_slice(&ids))
 }
+const CLOSURE_CACHE_LEN: usize = 128;
+const INLINE_CLOSURE_DESCS: usize = 8;
+#[derive(Clone, Copy)]
+struct ClosureTemplate {
+    child: ChunkId,
+    flags: ChunkFlags,
+    class: SlabClass,
+    #[cfg_attr(feature = "gc_zeal", allow(dead_code))]
+    proto: Option<ObjectId>,
+    count: u8,
+    has_non_local: bool,
+    descs: [UpvalueDesc; INLINE_CLOSURE_DESCS],
+}
+#[derive(Clone, Copy)]
+struct ClosureEntry {
+    key: u64,
+    lazy_compiled: u64,
+    gc_count: u64,
+    template: ClosureTemplate,
+}
+struct ClosureCache {
+    token: usize,
+    entries: [Option<ClosureEntry>; CLOSURE_CACHE_LEN],
+}
+static mut CLOSURE_CACHE: ClosureCache = ClosureCache {
+    token: 0,
+    entries: [None; CLOSURE_CACHE_LEN],
+};
+fn closure_cache_mut() -> &'static mut ClosureCache {
+    // SAFETY: single-threaded wasm runtime; closure cache holds only Copy metadata.
+    unsafe { &mut *core::ptr::addr_of_mut!(CLOSURE_CACHE) }
+}
+pub(super) fn clear_closure_cache() {
+    closure_cache_mut().token = 0;
+}
+/// Direct-mapped cache of child closure templates keyed by `(parent_chunk, child_index)`.
+#[inline]
+fn cached_closure_template(
+    vm: &mut Vm,
+    parent: ObjectId,
+    child_index: u32,
+) -> Option<ClosureTemplate> {
+    let header = vm.heap.header(parent);
+    if header.kind != ObjectKind::Closure {
+        return None;
+    }
+    let parent_chunk = crate::vm::upvalue::closure_chunk(header)?;
+    let token = rt().calls.as_ptr() as usize;
+    let parent_raw = parent_chunk.0.get();
+    let key = (u64::from(parent_raw) << 32) | u64::from(child_index);
+    let slot =
+        ((parent_raw as usize).wrapping_mul(31) ^ child_index as usize) & (CLOSURE_CACHE_LEN - 1);
+    let cache = closure_cache_mut();
+    if cache.token == token
+        && let Some(cached) = cache.entries[slot]
+        && cached.key == key
+        && cached.lazy_compiled == vm.lazy_compiled
+        && cached.gc_count == vm.heap.gc_count()
+    {
+        return Some(cached.template);
+    }
+    fill_closure_template(vm, parent_chunk, child_index, token, key, slot)
+}
+#[cold]
+#[inline(never)]
+fn fill_closure_template(
+    vm: &mut Vm,
+    parent_chunk: ChunkId,
+    child_index: u32,
+    token: usize,
+    key: u64,
+    slot: usize,
+) -> Option<ClosureTemplate> {
+    if vm::is_stub(vm, parent_chunk) && vm.gale_ready(parent_chunk, Late::Instruction).is_err() {
+        return None;
+    }
+    let child = vm
+        .chunk_body(parent_chunk)
+        .ok()?
+        .child_chunks()
+        .get(child_index as usize)
+        .copied()?;
+    let (flags, has_slots, descs_vec) = child_chunk_meta(vm, child)?;
+    if descs_vec.len() > INLINE_CLOSURE_DESCS {
+        return None;
+    }
+    let mut descs = [UpvalueDesc {
+        is_local: false,
+        index: 0,
+    }; INLINE_CLOSURE_DESCS];
+    let mut has_non_local = false;
+    for (k, &d) in descs_vec.iter().enumerate() {
+        descs[k] = d;
+        has_non_local |= !d.is_local;
+    }
+    let template = ClosureTemplate {
+        child,
+        flags,
+        class: closure_slab_class(flags, has_slots),
+        proto: closure_proto(vm, flags),
+        count: descs_vec.len() as u8,
+        has_non_local,
+        descs,
+    };
+    let cache = closure_cache_mut();
+    if cache.token != token {
+        cache.token = token;
+        cache.entries = [None; CLOSURE_CACHE_LEN];
+    }
+    cache.entries[slot] = Some(ClosureEntry {
+        key,
+        lazy_compiled: vm.lazy_compiled,
+        gc_count: vm.heap.gc_count(),
+        template,
+    });
+    Some(template)
+}
+/// Allocates a closure cell using `template`'s precomputed proto and class while GC rests.
+#[inline(always)]
+fn alloc_closure_template(
+    vm: &mut Vm,
+    template: &ClosureTemplate,
+    list: crate::heap::UpvalListId,
+    home: Option<ObjectId>,
+) -> ObjectId {
+    #[cfg(not(feature = "gc_zeal"))]
+    if home.is_none() && template.class == SlabClass::Class0 {
+        let (index, inline) = if list == crate::heap::UpvalListId::EMPTY {
+            (0, false)
+        } else {
+            (list.raw(), true)
+        };
+        let payload = crate::vm::closure_payload(index, Some(template.child));
+        if let Some(obj) = vm.heap.alloc_closure_cell(template.proto, payload, inline) {
+            return obj;
+        }
+    }
+    alloc_closure_with(
+        vm,
+        template.child,
+        template.flags,
+        template.class,
+        list,
+        home,
+    )
+}
 /// Allocates a closure cell for `child` with `upvalues` and `home` while GC rests.
 fn alloc_closure_with(
     vm: &mut Vm,
@@ -1296,6 +1442,27 @@ pub extern "C" fn h_new_closure(closure: u32, reg_base: u32, child_index: u32) -
     let Some(id) = ObjectId::from_raw(closure) else {
         return SENTINEL;
     };
+    if let Some(template) = cached_closure_template(vm, id, child_index) {
+        let home = child_home(vm, id, template.flags);
+        if template.count == 0 && home.is_none() {
+            let rests = vm.heap.rests(true);
+            let obj = alloc_closure_template(vm, &template, crate::heap::UpvalListId::EMPTY, None);
+            vm.heap.rests(rests);
+            return Value::from_object(obj).to_bits();
+        }
+        return match crate::vm::upvalue::create_closure_with(
+            vm,
+            reg_base,
+            id,
+            template.child,
+            None,
+            home,
+            template.class,
+        ) {
+            Ok(obj) => Value::from_object(obj).to_bits(),
+            Err(_) => SENTINEL,
+        };
+    }
     let Some(child) = closure_child(vm, id, child_index) else {
         return SENTINEL;
     };
@@ -1319,6 +1486,71 @@ pub extern "C" fn h_new_closure_closed(closure: u32, reg_base: u32, child_index:
     let Some(id) = ObjectId::from_raw(closure) else {
         return SENTINEL;
     };
+    if let Some(template) = cached_closure_template(vm, id, child_index) {
+        let home = child_home(vm, id, template.flags);
+        let count = usize::from(template.count);
+        let rests = vm.heap.rests(true);
+        let list = if count == 0 {
+            crate::heap::UpvalListId::EMPTY
+        } else if count == 1 {
+            let d = template.descs[0];
+            let upval = if d.is_local {
+                let slot = reg_base.saturating_add(u32::from(d.index));
+                let value = vm
+                    .regs
+                    .get(slot as usize)
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED);
+                vm.heap.alloc_upvalue(UpvalueCell::closed(value))
+            } else {
+                let Some(plist) = closure_upvalue_list(vm, id) else {
+                    vm.heap.rests(rests);
+                    return SENTINEL;
+                };
+                let Some(&upval) = vm.heap.upval_lists.slice(plist).get(usize::from(d.index))
+                else {
+                    vm.heap.rests(rests);
+                    return SENTINEL;
+                };
+                upval
+            };
+            vm.heap.upval_lists.alloc_one(upval)
+        } else {
+            let parent_list = if template.has_non_local {
+                let Some(plist) = closure_upvalue_list(vm, id) else {
+                    vm.heap.rests(rests);
+                    return SENTINEL;
+                };
+                Some(plist)
+            } else {
+                None
+            };
+            let mut ids = [crate::value::UpvalId(core::num::NonZeroU32::MIN); INLINE_CLOSURE_DESCS];
+            for (out_id, &d) in ids.iter_mut().zip(&template.descs).take(count) {
+                *out_id = if d.is_local {
+                    let slot = reg_base.saturating_add(u32::from(d.index));
+                    let value = vm
+                        .regs
+                        .get(slot as usize)
+                        .copied()
+                        .unwrap_or(Value::UNDEFINED);
+                    vm.heap.alloc_upvalue(UpvalueCell::closed(value))
+                } else {
+                    let plist = parent_list.expect("checked parent list");
+                    let Some(&upval) = vm.heap.upval_lists.slice(plist).get(usize::from(d.index))
+                    else {
+                        vm.heap.rests(rests);
+                        return SENTINEL;
+                    };
+                    upval
+                };
+            }
+            vm.heap.upval_lists.alloc_slice(&ids[..count])
+        };
+        let object = alloc_closure_template(vm, &template, list, home);
+        vm.heap.rests(rests);
+        return Value::from_object(object).to_bits();
+    }
     let Some(child) = closure_child(vm, id, child_index) else {
         return SENTINEL;
     };
@@ -1394,6 +1626,66 @@ pub extern "C" fn h_new_closure_vals(
     let Some(id) = ObjectId::from_raw(closure) else {
         return SENTINEL;
     };
+    if let Some(template) = cached_closure_template(vm, id, child_index) {
+        if u32::from(template.count) != count {
+            return SENTINEL;
+        }
+        let home = child_home(vm, id, template.flags);
+        let n = count as usize;
+        let rests = vm.heap.rests(true);
+        let list = if n == 0 {
+            crate::heap::UpvalListId::EMPTY
+        } else if n == 1 {
+            let d = template.descs[0];
+            let upval = if d.is_local {
+                // SAFETY: compiled code spilled `count` Values at `scratch_at` in linear memory.
+                let value = Value::from_bits(unsafe { peek64(scratch_at) });
+                vm.heap.alloc_upvalue(UpvalueCell::closed(value))
+            } else {
+                let Some(plist) = closure_upvalue_list(vm, id) else {
+                    vm.heap.rests(rests);
+                    return SENTINEL;
+                };
+                let Some(&upval) = vm.heap.upval_lists.slice(plist).get(usize::from(d.index))
+                else {
+                    vm.heap.rests(rests);
+                    return SENTINEL;
+                };
+                upval
+            };
+            vm.heap.upval_lists.alloc_one(upval)
+        } else {
+            let parent_list = if template.has_non_local {
+                let Some(plist) = closure_upvalue_list(vm, id) else {
+                    vm.heap.rests(rests);
+                    return SENTINEL;
+                };
+                Some(plist)
+            } else {
+                None
+            };
+            let mut ids = [crate::value::UpvalId(core::num::NonZeroU32::MIN); INLINE_CLOSURE_DESCS];
+            for (k, (out_id, &d)) in ids.iter_mut().zip(&template.descs).take(n).enumerate() {
+                *out_id = if d.is_local {
+                    // SAFETY: compiled code spilled `count` Values at `scratch_at` in linear memory.
+                    let value = Value::from_bits(unsafe { peek64(scratch_at + 8 * k as u32) });
+                    vm.heap.alloc_upvalue(UpvalueCell::closed(value))
+                } else {
+                    let plist = parent_list.expect("checked parent list");
+                    let Some(&upval) = vm.heap.upval_lists.slice(plist).get(usize::from(d.index))
+                    else {
+                        vm.heap.rests(rests);
+                        return SENTINEL;
+                    };
+                    upval
+                };
+            }
+            vm.heap.upval_lists.alloc_slice(&ids[..n])
+        };
+        let object = alloc_closure_template(vm, &template, list, home);
+        vm.heap.rests(rests);
+        return Value::from_object(object).to_bits();
+    }
     let Some(child) = closure_child(vm, id, child_index) else {
         return SENTINEL;
     };
@@ -1429,6 +1721,26 @@ pub extern "C" fn h_new_closure_vals(
 #[unsafe(no_mangle)]
 pub extern "C" fn h_close_scope(reg_base: u32, start_reg: u32, payload: u32) {
     crate::vm::upvalue::close_scope_upvalues(vm(), reg_base, start_reg as u8, payload);
+}
+/// Appends string `rhs` to mutable local string `lhs`, else `SENTINEL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn h_append_local(lhs: u64, rhs: u64) -> u64 {
+    let vm = vm();
+    let (Some(l), Some(r)) = (
+        Value::from_bits(lhs).as_string(),
+        Value::from_bits(rhs).as_string(),
+    ) else {
+        return SENTINEL;
+    };
+    match vm.heap.strings.append_local(l, r) {
+        Ok(out) => Value::from_string(out).to_bits(),
+        Err(_) => SENTINEL,
+    }
+}
+/// Seals any open mutable string tail after a local append loop.
+#[unsafe(no_mangle)]
+pub extern "C" fn h_seal_tail() {
+    vm().heap.strings.seal_tail();
 }
 /// `text.indexOf(pat, from)`, or -1 when not found and -2 for the interpreter.
 #[unsafe(no_mangle)]
@@ -2267,15 +2579,28 @@ fn remember_rx_test(vm: &mut Vm, rx: u64) {
     if e.obj_raw == rx_id.raw() && e.word == word && e.gc == gc && e.epoch == epoch {
         return;
     }
+    let header = vm.heap.header(rx_id);
+    let info = (header.kind == ObjectKind::RegExp)
+        .then(|| {
+            let data = header.regexp_data();
+            let text = vm.heap.strings.ascii_bytes(data.source)?;
+            let pat = core::str::from_utf8(text).ok()?;
+            super::super::engine::anchored_start_reject(pat, data.flags_bits)
+        })
+        .flatten();
+    let (min_len, first_lo, first_hi, kind) = match info {
+        Some((min_len, first_lo, first_hi)) => (min_len, first_lo, first_hi, 0),
+        None => (0, 0, 0, 1),
+    };
     rx_test_cache()[at] = RxTestEntry {
         word,
         obj_raw: rx_id.raw(),
         gc,
         epoch,
-        first_lo: 0,
-        first_hi: 0,
-        min_len: 0,
-        kind: 1,
+        first_lo,
+        first_hi,
+        min_len,
+        kind,
         _pad: [0; 4],
     };
 }
@@ -2433,6 +2758,88 @@ pub extern "C" fn h_regexp_exec_cap(rx: u64, input: u64, cap: u32) -> u64 {
     }
     capture_from_match(vm, Value::from_bits(out), cap)
 }
+/// Whether the stock `RegExp` split protocol and species getter are intact.
+fn split_rx_protocol_clean(vm: &mut Vm) -> bool {
+    use crate::heap::RegExpProtocol;
+    let Some(proto) = vm.intrinsics.regexp_proto else {
+        return false;
+    };
+    let verdict = crate::builtins::regexp::regexp_protocol(vm);
+    if !verdict.has(RegExpProtocol::EXEC) || !verdict.has(RegExpProtocol::SPLIT) {
+        return false;
+    }
+    let Some(entry) = crate::builtins::object::own_entry(vm, proto, Atom::CONSTRUCTOR) else {
+        return false;
+    };
+    let Some(ctor) = (!entry.flags.is_accessor())
+        .then(|| entry.value.as_object())
+        .flatten()
+    else {
+        return false;
+    };
+    let species = Atom::from_symbol(crate::builtins::symbol::SYMBOL_SPECIES);
+    crate::builtins::object::own_entry(vm, ctor, species).is_some_and(|e| {
+        e.flags.is_accessor() && crate::builtins::array::is_default_species_getter(vm, e.value)
+    })
+}
+/// Splits flat Latin-1 `input` on runs of `byte`, or `None` to fall back.
+fn split_on_rx_byte(vm: &mut Vm, input: StringId, byte: u8) -> Option<u64> {
+    let len = match vm.heap.strings.text(input) {
+        Some(crate::string::Text::Latin1(hay)) => hay.len(),
+        _ => return None,
+    };
+    if vm.fuel != u64::MAX && vm.charge_work(len as u64).is_err() {
+        return Some(SENTINEL);
+    }
+    enum Scan {
+        Whole,
+        Ranges(smallvec::SmallVec<[(u32, u32); 16]>),
+    }
+    let scan = {
+        let Some(crate::string::Text::Latin1(hay)) = vm.heap.strings.text(input) else {
+            return None;
+        };
+        match crate::builtins::string_ops::find_byte(hay, byte) {
+            None => Scan::Whole,
+            Some(first) => {
+                let mut ranges: smallvec::SmallVec<[(u32, u32); 16]> = smallvec::SmallVec::new();
+                let mut at = first;
+                loop {
+                    let start = at;
+                    while at < hay.len() && hay[at] == byte {
+                        at += 1;
+                    }
+                    ranges.push((start as u32, at as u32));
+                    if at >= hay.len() {
+                        break;
+                    }
+                    let Some(rel) = crate::builtins::string_ops::find_byte(&hay[at..], byte) else {
+                        break;
+                    };
+                    at += rel;
+                }
+                Scan::Ranges(ranges)
+            }
+        }
+    };
+    let ranges = match scan {
+        Scan::Whole => {
+            return Some(super::pure::new_array(vm, vec![Value::from_string(input)]));
+        }
+        Scan::Ranges(ranges) => ranges,
+    };
+    if let Some(&(s, e)) = ranges.last() {
+        crate::builtins::regexp::record_rx_match_only(vm, input, s, e);
+    }
+    let mut parts = Vec::with_capacity(ranges.len() + 1);
+    let mut from = 0u32;
+    for (start, end) in ranges {
+        parts.push(split_piece(vm, input, from, start));
+        from = end;
+    }
+    parts.push(split_piece(vm, input, from, len as u32));
+    Some(super::pure::new_array(vm, parts))
+}
 /// `text.split(sep)` for a string or plain RegExp, else `SENTINEL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn h_str_split_rx(this: u64, sep: u64) -> u64 {
@@ -2440,6 +2847,30 @@ pub extern "C" fn h_str_split_rx(this: u64, sep: u64) -> u64 {
         return h_str_split(this, sep);
     }
     let vm = vm();
+    if let Some(input) = Value::from_bits(this).as_string()
+        && let Some(rx_id) = Value::from_bits(sep).as_object()
+        && split_rx_protocol_clean(vm)
+    {
+        let h = vm.heap.header(rx_id);
+        if h.kind == ObjectKind::RegExp
+            && h.proto == vm.intrinsics.regexp_proto
+            && h.shape != ShapeId::DICT
+            && h.shape != ShapeId::PROXY
+        {
+            let data = h.regexp_data();
+            let byte = vm
+                .heap
+                .strings
+                .ascii_bytes(data.source)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .and_then(|p| super::super::engine::single_byte_plus_class(p, data.flags_bits));
+            if let Some(byte) = byte
+                && let Some(result) = split_on_rx_byte(vm, input, byte)
+            {
+                return result;
+            }
+        }
+    }
     let result = crate::builtins::regexp::split_text(
         vm,
         Value::from_bits(sep),
@@ -2463,6 +2894,19 @@ pub extern "C" fn h_str_split_rx_lit(this: u64, closure: u32, pat: u32, flags: u
     };
     if bits & RegExpFlags::STICKY != 0 {
         return SENTINEL;
+    }
+    if split_rx_protocol_clean(vm) {
+        let byte = vm
+            .heap
+            .strings
+            .ascii_bytes(source)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .and_then(|p| super::super::engine::single_byte_plus_class(p, bits));
+        if let Some(byte) = byte
+            && let Some(result) = split_on_rx_byte(vm, input, byte)
+        {
+            return result;
+        }
     }
     let rx = regexp_literal_value(vm, source, bits);
     let result =
@@ -2673,12 +3117,10 @@ pub extern "C" fn h_iter_result(value: u64, done: u64) -> u64 {
 /// Advances an array iterator, else `SENTINEL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn h_array_iter_next(this: u64) -> u64 {
-    let vm = vm();
-    let item = match crate::builtins::array::iterator_step(vm, host(), Value::from_bits(this)) {
-        Ok(item) => item,
-        Err(_) => return SENTINEL,
-    };
-    iter_result_bits(vm, item.unwrap_or(Value::UNDEFINED), item.is_none())
+    match crate::builtins::array::array_iter_next_direct(vm(), Value::from_bits(this)) {
+        Some(val) => val.to_bits(),
+        None => SENTINEL,
+    }
 }
 /// `this.slice(start, end)` when that runs nothing of the page, else `SENTINEL`.
 #[unsafe(no_mangle)]

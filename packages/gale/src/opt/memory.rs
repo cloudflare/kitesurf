@@ -378,7 +378,7 @@ pub fn effects(function: u32) -> &'static [Effect] {
         "h_iter_open_coll" => &[Flags(IS_PROTO)],
         // Map step checks intact prototypes; Set step only writes the scratch buffer.
         "h_iter_step_pair" => &[Area, Flags(IS_PROTO)],
-        "h_iter_step_set" => &[Area],
+        "h_iter_step_set" => &[Counters, Engine, Area, Flags(IS_PROTO)],
         "h_close" | "h_close_scope" => &[Engine, All(Kind::Upvalue), All(Kind::Bits)],
         "h_set_upval" => &[
             All(Kind::Regs),
@@ -429,6 +429,9 @@ pub fn effects(function: u32) -> &'static [Effect] {
         | "h_own_symbols"
         | "h_obj_collect" => &[Counters, Engine],
         // These watch prototype chains, and building the closure template may fill AREA.
+        "h_append_local" | "h_seal_tail" => {
+            &[Counters, Engine, All(Kind::String), All(Kind::StringBytes)]
+        }
         "h_each_map_new" | "h_each_filter_new" | "h_concat_arrays" | "h_array_spread" => {
             &[Counters, Engine, Flags(IS_PROTO)]
         }

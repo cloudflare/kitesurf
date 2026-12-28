@@ -167,6 +167,12 @@ impl StringArena {
         Self::default()
     }
 
+    /// Returns the growable tail-append buffer table.
+    #[inline]
+    pub(crate) fn buffers_vec(&self) -> &Vec<Option<Vec<u8>>> {
+        &self.buffers
+    }
+
     /// Returns total live payload bytes held by dynamic strings.
     #[inline(always)]
     pub fn live_bytes(&self) -> usize {
@@ -1007,6 +1013,11 @@ pub(crate) struct StringLayout {
     pub(crate) flat_ptr: u32,
     pub(crate) flat_len: u32,
     pub(crate) view_len: u32,
+    pub(crate) slice_flags: u32,
+    pub(crate) slice_parent: u32,
+    pub(crate) slice_start: u32,
+    pub(crate) buf_stride: u32,
+    pub(crate) buf_ptr: u32,
 }
 
 /// Reads the tag byte and field offsets of `Option<JsStringData>` off real instances.
@@ -1094,12 +1105,43 @@ pub(crate) fn string_layout() -> StringLayout {
     };
     let slice = Some(JsStringData::slice(StringId(5), 1, 3, true, false));
     let slice_base = core::ptr::from_ref(&slice) as usize;
-    let view_len = match &slice {
-        Some(JsStringData::Slice { len, .. }) => {
-            (core::ptr::from_ref(len) as usize - slice_base) as u32
-        }
-        _ => 0,
+    let (view_len, slice_flags, slice_parent, slice_start) = match &slice {
+        Some(JsStringData::Slice {
+            hi,
+            parent,
+            start,
+            len,
+            ..
+        }) => (
+            (core::ptr::from_ref(len) as usize - slice_base) as u32,
+            (core::ptr::from_ref(hi) as usize - slice_base) as u32,
+            (core::ptr::from_ref(parent) as usize - slice_base) as u32,
+            (core::ptr::from_ref(start) as usize - slice_base) as u32,
+        ),
+        _ => (0, 0, 0, 0),
     };
+    let sample_a: Option<Vec<u8>> = Some(vec![1u8, 2, 3]);
+    let sample_b: Option<Vec<u8>> = Some(vec![4u8, 5, 6, 7, 8]);
+    let buf_size = core::mem::size_of::<Option<Vec<u8>>>();
+    let ptr_a = sample_a.as_ref().map_or(0, |v| v.as_ptr() as usize);
+    let ptr_b = sample_b.as_ref().map_or(0, |v| v.as_ptr() as usize);
+    let mut buf_stride = 0u32;
+    let mut buf_ptr = 0u32;
+    if buf_size == core::mem::size_of::<Vec<u8>>() && buf_size.is_multiple_of(4) && ptr_a != ptr_b {
+        let words = buf_size / 4;
+        // SAFETY: reads the words of live `Option<Vec<u8>>` values of known size.
+        let wa = unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(&sample_a) as *const u32, words)
+        };
+        // SAFETY: reads the words of live `Option<Vec<u8>>` values of known size.
+        let wb = unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(&sample_b) as *const u32, words)
+        };
+        if let Some(pos) = (0..words).find(|&i| wa[i] == ptr_a as u32 && wb[i] == ptr_b as u32) {
+            buf_stride = buf_size as u32;
+            buf_ptr = (pos * 4) as u32;
+        }
+    }
     StringLayout {
         stride: stride as u32,
         tag,
@@ -1114,6 +1156,11 @@ pub(crate) fn string_layout() -> StringLayout {
         flat_ptr,
         flat_len,
         view_len,
+        slice_flags,
+        slice_parent,
+        slice_start,
+        buf_stride,
+        buf_ptr,
     }
 }
 

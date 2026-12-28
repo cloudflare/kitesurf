@@ -6157,9 +6157,64 @@ impl B<'_, '_> {
         let direct = known
             .map(|at| 1 + leading + at)
             .filter(|&r| r <= i.kept && !in_memory(self, r));
+        if known.is_none()
+            && site.r & R_OUT == 0
+            && let Some(n) = self.cint(given).and_then(|n| usize::try_from(n).ok())
+        {
+            let avail = n.saturating_sub(leading);
+            if avail > 0
+                && avail <= 8
+                && (0..avail).all(|k| {
+                    let r = 1 + leading + k;
+                    r <= i.kept && !in_memory(self, r)
+                })
+            {
+                self.push(at, Rep::Int);
+                self.i32c(avail as i32);
+                self.e(&[0x4F]);
+                self.guard("no such argument");
+                if self.dead {
+                    return;
+                }
+                let regs: Vec<V> = (0..avail).map(|k| self.st.regs[1 + leading + k]).collect();
+                let all_int = regs.iter().all(|&v| self.ty(v) == T_INT);
+                let v = if all_int {
+                    self.push(regs[0], Rep::Int);
+                    for (k, &rv) in regs.iter().enumerate().skip(1) {
+                        let cur = self.take(Rep::Int, T_INT);
+                        self.push(rv, Rep::Int);
+                        self.push(cur, Rep::Int);
+                        self.push(at, Rep::Int);
+                        self.i32c(k as i32);
+                        self.e(&[0x46, 0x1B]);
+                    }
+                    self.take(Rep::Int, T_INT)
+                } else {
+                    let mut ty = 0u16;
+                    for &rv in &regs {
+                        ty |= self.ty(rv);
+                    }
+                    self.tagged(regs[0]);
+                    for (k, &rv) in regs.iter().enumerate().skip(1) {
+                        let cur = self.take(Rep::Tagged, ty);
+                        self.tagged(rv);
+                        self.tagged(cur);
+                        self.push(at, Rep::Int);
+                        self.i32c(k as i32);
+                        self.e(&[0x46, 0x1B]);
+                    }
+                    self.take(Rep::Tagged, ty & !T_EMPTY)
+                };
+                return self.set_reg(i.bx & 255, v);
+            }
+        }
         if known.is_none() {
             // Which of them it is only shows when this runs, so all have to be in memory.
-            for r in (1 + leading..=i.kept)
+            let upper = self
+                .cint(given)
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(i.kept, |n| i.kept.min(n));
+            for r in (1 + leading..=upper)
                 .filter(|&r| !in_memory(self, r))
                 .collect::<Vec<_>>()
             {
@@ -8179,12 +8234,24 @@ impl B<'_, '_> {
                         self.set(cl);
                         cl
                     };
+                    let reject = {
+                        let f = self.frames.last().expect("a frame").f;
+                        self.cx
+                            .fun(f)
+                            .body
+                            .consts
+                            .get(usize::from(pat))
+                            .and_then(|v| v.as_string())
+                            .and_then(|sid| {
+                                engine::anchored_start_reject_id(self.cx.vm, sid, flags)
+                            })
+                    };
                     let v = self.lazy(
                         T_OBJ,
                         Def::VirtualRegExp {
                             pat,
                             flags,
-                            reject: None,
+                            reject,
                             global,
                         },
                     );
@@ -8292,6 +8359,22 @@ impl B<'_, '_> {
                 } else {
                     self.slow_op(i);
                 }
+            }
+            ExtOp::AppendLocal if self.cx.opt.alloc => {
+                let lhs = self.reg(d);
+                let rhs = self.reg(p(0));
+                self.tagged(lhs);
+                self.tagged(rhs);
+                self.call("h_append_local");
+                let v = self.take(Rep::Tagged, T_STR);
+                self.tagged(v);
+                self.i64c(SENTINEL);
+                self.e(&[0x51]);
+                self.guard("string needs the interpreter");
+                self.set_reg(d, v);
+            }
+            ExtOp::SealTail if self.cx.opt.alloc => {
+                self.call("h_seal_tail");
             }
             ExtOp::ToAddPrim => {
                 let src = self.reg(p(0));

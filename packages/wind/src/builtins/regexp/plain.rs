@@ -52,7 +52,7 @@ pub(super) fn is_native(vm: &Vm, value: V, func: NFn) -> bool {
 /// Every write to a prototype moves the epoch that inline caches depend on, so the ten lookups
 /// run again only after a write to this one or to the few others that share its epoch.
 #[inline(always)]
-pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
+pub(crate) fn protocol(vm: &mut Vm) -> RegExpProtocol {
     let Some(proto) = vm.intrinsics.regexp_proto else {
         return RegExpProtocol::default();
     };

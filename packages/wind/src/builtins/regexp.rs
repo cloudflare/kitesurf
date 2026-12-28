@@ -42,6 +42,8 @@ mod iterator;
 mod legacy;
 mod literal;
 mod plain;
+pub(crate) use legacy::record_match_only as record_rx_match_only;
+pub(crate) use plain::protocol as regexp_protocol;
 mod split;
 
 pub(crate) use fast_exec::{exec_or_test_shortcut, test_literal_direct};

@@ -545,6 +545,7 @@ fn caches_clear() {
     }
     set_global_cache_clear();
     arrays::clear_concat_cache();
+    caches::clear_closure_cache();
     caches_clear_on_gc();
 }
 /// Clears the caches whose answers depend on object or prototype state.
@@ -702,6 +703,12 @@ pub struct Abs {
     pub string_ptr: u32,
     pub string_len: u32,
     pub string_view_len: u32,
+    pub string_slice_flags: u32,
+    pub string_slice_parent: u32,
+    pub string_slice_start: u32,
+    pub string_buffers: u32,
+    pub string_buf_stride: u32,
+    pub string_buf_ptr: u32,
     /// Address of the direct-mapped has-own and integer-keyed caches.
     pub has_own_cache: u32,
     pub int_named_cache: u32,
@@ -913,15 +920,7 @@ fn is_native_array_ctor(vm: &Vm, id: ObjectId) -> bool {
 }
 /// Whether `getter` is the default `Array` species getter, which returns `this`.
 fn default_species_getter(vm: &Vm, getter: Value) -> bool {
-    let Some(id) = getter.as_object() else {
-        return false;
-    };
-    let header = vm.heap.header(id);
-    header.kind == ObjectKind::NativeFn
-        && vm
-            .natives
-            .get(header.aux_u32 as usize)
-            .is_some_and(|native| vm.atoms.resolve(native.name) == Some("species"))
+    crate::builtins::array::is_default_species_getter(vm, getter)
 }
 /// Whether an object's own shape or dictionary holds any property whose name is an array index.
 fn has_index_prop(vm: &Vm, header: ObjHeader) -> bool {
@@ -1067,6 +1066,12 @@ pub fn abs(vm: &Vm) -> Abs {
         string_ptr: sl.flat_ptr,
         string_len: sl.flat_len,
         string_view_len: sl.view_len,
+        string_slice_flags: sl.slice_flags,
+        string_slice_parent: sl.slice_parent,
+        string_slice_start: sl.slice_start,
+        string_buffers: addr!(h.strings.buffers_vec()) + p,
+        string_buf_stride: sl.buf_stride,
+        string_buf_ptr: sl.buf_ptr,
         has_own_cache: (&raw const HAS_OWN_CACHE) as usize as u32,
         int_named_cache: (&raw const INT_NAMED_CACHE) as usize as u32,
         int_named_protos: (&raw const INT_NAMED_PROTOS) as usize as u32,
@@ -1213,10 +1218,11 @@ impl Vm {
         if !live {
             for (i, (parent, name, flags)) in meta.shapes.iter().enumerate() {
                 let atom = vm::shared_atom(self, name);
-                let id = self
-                    .heap
-                    .shapes
-                    .transition(ShapeId(*parent), atom, PropertyFlags(*flags));
+                let id = self.heap.shapes.known_transition(
+                    ShapeId(*parent),
+                    atom,
+                    PropertyFlags(*flags),
+                );
                 if id.0 != meta.shapes_before + i as u32 {
                     return Err(format!("shape {name} got id {}", id.0));
                 }

@@ -405,34 +405,91 @@ impl StringArena {
         start: u32,
         len: u32,
     ) -> Option<StringId> {
-        let data = self.get(parent)?;
-        if matches!(data, JsStringData::Slice { .. } | JsStringData::Rope { .. }) {
-            return None;
-        }
+        let mut base = parent;
+        let mut base_start = start;
+        let (data, buf_slot, clamped) = match self.get(base)? {
+            JsStringData::Rope { .. } => return None,
+            JsStringData::Slice {
+                parent: inner,
+                start: s_start,
+                len: s_len,
+                ..
+            } => {
+                if start >= *s_len || len == 0 {
+                    return None;
+                }
+                let clamped = len.min(*s_len - start);
+                if start == 0 && clamped == *s_len {
+                    return Some(parent);
+                }
+                if *inner == super::BUFFER_PARENT {
+                    return None;
+                }
+                base = *inner;
+                base_start = *s_start + start;
+                let inner_data = self.get(base)?;
+                match inner_data {
+                    JsStringData::Rope { .. } => return None,
+                    JsStringData::Slice {
+                        parent: root,
+                        start: slot,
+                        ..
+                    } if *root == super::BUFFER_PARENT => (inner_data, Some(*slot), clamped),
+                    JsStringData::Slice { .. } => return None,
+                    _ => (inner_data, None, clamped),
+                }
+            }
+            data => {
+                let parent_len = data.len();
+                if start >= parent_len || len == 0 {
+                    return None;
+                }
+                let clamped = len.min(parent_len - start);
+                if start == 0 && clamped == parent_len {
+                    return Some(parent);
+                }
+                (data, None, clamped)
+            }
+        };
         let parent_len = data.len();
-        if start >= parent_len || len == 0 {
-            return None;
-        }
-        let clamped = len.min(parent_len - start);
+        let ascii = data.is_ascii();
+        let wide = data.is_wide_flag();
         let small = !matches!(data, JsStringData::Utf16 { .. })
+            && !wide
             && parent_len > 64
             && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
-        if !small && !(start == 0 && clamped == parent_len) {
-            let ascii = data.is_ascii();
-            let wide = data.is_wide_flag();
-            let slice = JsStringData::slice(parent, start, clamped, ascii, wide);
+        let inline_ascii = ascii && !wide && clamped as usize <= ascii::SHORT;
+        if !small && !inline_ascii {
+            let slice = JsStringData::slice(base, base_start, clamped, ascii, wide);
             return Some(self.alloc_data(slice));
         }
-        if small
-            && clamped > 1
-            && clamped as usize <= ascii::SHORT
-            && let Some(bytes) = data.ascii_bytes()
-            && let Some(bytes) = bytes.get(start as usize..start as usize + clamped as usize)
-            && let Some(short) = JsStringData::short_ascii(bytes)
-        {
+        let bytes = if let Some(slot) = buf_slot {
+            self.buffer_bytes(slot)?
+        } else {
+            match data {
+                JsStringData::AsciiShort { hi, bytes, .. } => {
+                    bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes)
+                }
+                JsStringData::AsciiLong { text, .. } => text.as_bytes(),
+                JsStringData::Latin1 { bytes, .. } => bytes,
+                _ => return None,
+            }
+        };
+        let sub = bytes.get(base_start as usize..base_start as usize + clamped as usize)?;
+        if clamped == 1 && sub[0] < 128 {
+            return Some(StringId(1 + u32::from(sub[0])));
+        }
+        if inline_ascii && let Some(short) = JsStringData::short_ascii(sub) {
             return Some(self.alloc_data(short));
         }
-        None
+        let copied = if ascii {
+            // SAFETY: ASCII slices come from verified ASCII backing storage.
+            let text = core::str::from_utf8(sub).ok()?;
+            JsStringData::ascii_long(text.into())
+        } else {
+            JsStringData::latin1(sub.into(), false)
+        };
+        Some(self.alloc_data(copied))
     }
 
     /// Returns flat ASCII bytes for static and `JsStringData` ASCII strings without sret.

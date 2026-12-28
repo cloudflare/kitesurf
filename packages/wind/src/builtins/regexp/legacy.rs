@@ -214,7 +214,7 @@ fn state_elements_slow(vm: &mut Vm, proto: Oid) -> Option<ElementsId> {
 }
 
 #[inline(always)]
-pub(super) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
+pub(crate) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
     let Some(elements) = state_elements(vm) else {
         return;
     };
