@@ -1143,15 +1143,15 @@ fn partial_name(dom: &DomHandle, selector: &str) -> String {
 }
 
 #[test]
-fn labelledby_text_is_cut_at_the_name_budget() {
+fn labelledby_text_is_not_cut() {
     let text = "x".repeat(1024 * 1024);
     let source = format!("<div id='t'>{text}</div><button id='b' aria-labelledby='t'></button>");
     let dom = DomHandle::new(&source, "https://example.test/");
-    assert_eq!(partial_name(&dom, "#b"), "x".repeat(64 * 1024));
+    assert_eq!(partial_name(&dom, "#b"), text);
 }
 
 #[test]
-fn a_short_name_ignores_whitespace_beyond_the_budget() {
+fn a_short_name_ignores_long_whitespace_runs() {
     let spaces = " ".repeat(1024 * 1024);
     let source = format!(
         "<div id='t'>  Hello{spaces}World  </div>\

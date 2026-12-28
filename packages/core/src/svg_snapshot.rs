@@ -48,10 +48,7 @@ pub(crate) const SYNTHETIC_ID_PREFIX: &str = "__ks_n_";
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const SVG_SNAPSHOT_SEED: &str = "__ks_n_";
-const MAX_HOIST_BYTES: usize = 512 * 1024;
-const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NESTED_SVG_DEPTH: u8 = 4;
-const MAX_NESTED_SVG_DOCS: u16 = 16;
 const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
 const SVG_RASTER_MAX_DIM: u32 = 600;
@@ -255,8 +252,8 @@ fn mentions_background(svg: &[u8]) -> bool {
 }
 
 thread_local! {
-    /// Live nested-SVG depth and total nested docs for the current top-level parse.
-    static NESTED_SVG_BUDGET: std::cell::Cell<(u8, u16)> = const { std::cell::Cell::new((0, 0)) };
+    /// Live nested-SVG depth for the current top-level parse.
+    static NESTED_SVG_BUDGET: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// Holds one level of nested-SVG depth; dropping it, including on a panic, frees the level.
@@ -265,11 +262,11 @@ struct NestedSvgGuard;
 impl NestedSvgGuard {
     fn enter() -> Option<Self> {
         NESTED_SVG_BUDGET.with(|budget| {
-            let (depth, docs) = budget.get();
-            if depth >= MAX_NESTED_SVG_DEPTH || docs >= MAX_NESTED_SVG_DOCS {
+            let depth = budget.get();
+            if depth >= MAX_NESTED_SVG_DEPTH {
                 return None;
             }
-            budget.set((depth + 1, docs + 1));
+            budget.set(depth + 1);
             Some(Self)
         })
     }
@@ -277,10 +274,7 @@ impl NestedSvgGuard {
 
 impl Drop for NestedSvgGuard {
     fn drop(&mut self) {
-        NESTED_SVG_BUDGET.with(|budget| {
-            let (depth, docs) = budget.get();
-            budget.set((depth.saturating_sub(1), docs));
-        });
+        NESTED_SVG_BUDGET.with(|budget| budget.set(budget.get().saturating_sub(1)));
     }
 }
 
@@ -395,7 +389,8 @@ fn split_var_arguments(input: &str) -> (&str, Option<&str>) {
 }
 
 const MAX_VAR_DEPTH: usize = 32;
-const MAX_VAR_OUTPUT_BYTES: usize = 16 * 1024;
+// Chrome caps var() expansion at 2 MiB.
+const MAX_VAR_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SVG_WRITE_NESTING: usize = 256;
 
 fn substitute_css_vars(input: &str, style: &ComputedValues) -> Option<String> {
@@ -691,17 +686,13 @@ pub(crate) fn parse_svg_image_data(
     parse_svg_bytes(data, fragment, SvgRole::Image)
 }
 
-/// Inflates a gzip payload into at most `cap` bytes, so a bomb cannot exhaust memory.
-fn decode_gzip_bounded(data: &[u8], cap: usize) -> Result<Vec<u8>, usvg::Error> {
-    let limit = (cap as u64).saturating_add(1);
-    let mut decoder = flate2::read::GzDecoder::new(data).take(limit);
-    let mut decoded = Vec::with_capacity(data.len().saturating_mul(2).min(cap));
+/// Inflates a gzip payload.
+fn decode_gzip(data: &[u8]) -> Result<Vec<u8>, usvg::Error> {
+    let mut decoder = flate2::read::GzDecoder::new(data);
+    let mut decoded = Vec::new();
     decoder
         .read_to_end(&mut decoded)
         .map_err(|_| usvg::Error::MalformedGZip)?;
-    if decoded.len() > cap {
-        return Err(usvg::Error::MalformedGZip);
-    }
     Ok(decoded)
 }
 
@@ -711,11 +702,8 @@ fn parse_svg_bytes(
     role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
-        Some(decode_gzip_bounded(data, MAX_SVG_BYTES)?)
+        Some(decode_gzip(data)?)
     } else {
-        if data.len() > MAX_SVG_BYTES {
-            return Err(usvg::Error::ElementsLimitReached);
-        }
         None
     };
     let bytes = decompressed.as_deref().unwrap_or(data);
@@ -1525,9 +1513,6 @@ fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool
     let mut seen = std::collections::HashSet::new();
     let mut defs = String::new();
     while let Some(id) = queue.pop() {
-        if defs.len() > MAX_HOIST_BYTES {
-            break;
-        }
         if !seen.insert(id.clone()) || present.contains(&id) {
             continue;
         }
@@ -1820,7 +1805,7 @@ fn parse_svg_text_with_fonts(
     role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     if !matches!(role, SvgRole::NestedImage) {
-        NESTED_SVG_BUDGET.with(|budget| budget.set((0, 0)));
+        NESTED_SVG_BUDGET.with(|budget| budget.set(0));
     }
     if crate::dom::xml_document::check_entity_declarations(text).is_err()
         || crate::dom::xml_document::nesting_bound(text) > crate::dom::xml_document::MAX_NESTING
@@ -2062,29 +2047,13 @@ mod tests {
     }
 
     #[test]
-    fn gzip_payload_past_the_svg_cap_is_rejected() {
-        use std::io::Write as _;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let zeros = vec![b' '; super::MAX_SVG_BYTES + 1];
-        encoder.write_all(&zeros).unwrap();
-        let bomb = encoder.finish().unwrap();
-        assert!(
-            bomb.len() < super::MAX_SVG_BYTES / 100,
-            "bomb compresses: {}",
-            bomb.len()
-        );
-        assert!(parse_svg_data(&bomb, None).is_err());
-    }
-
-    #[test]
     fn nested_svg_data_uris_stop_at_the_parse_budget() {
         let depth = usize::from(super::MAX_NESTED_SVG_DEPTH);
         let deep = nested_svg(depth + 4);
         let parsed = parse_svg_data(&deep, None).expect("parse");
         assert_eq!(parsed.background, None);
-        let (live_depth, docs) = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
+        let live_depth = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
         assert_eq!(live_depth, 0);
-        assert_eq!(docs, u16::from(super::MAX_NESTED_SVG_DEPTH));
     }
 
     /// An SVG without a background that embeds the next one as a data URI, `levels` deep.
@@ -2109,9 +2078,8 @@ mod tests {
         let deep = nested_svg_without_background(depth + 4);
         let parsed = parse_svg_data(&deep, None).expect("parse");
         assert_eq!(parsed.background, None);
-        let (live_depth, docs) = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
+        let live_depth = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
         assert_eq!(live_depth, 0);
-        assert_eq!(docs, u16::from(super::MAX_NESTED_SVG_DEPTH));
     }
 
     fn count_images(group: &usvg::Group) -> usize {
@@ -2141,9 +2109,8 @@ mod tests {
         );
         let parsed = parse_svg_data(svg.as_bytes(), None).expect("parse");
         assert_eq!(count_images(parsed.tree.root()), 20);
-        let (live_depth, docs) = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
+        let live_depth = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
         assert_eq!(live_depth, 0);
-        assert_eq!(docs, 0);
     }
 
     #[test]

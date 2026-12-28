@@ -38,10 +38,6 @@ use text::{bounds_of, length_of, unit_at, TextLayout, Unit};
 /// Drawing gives up on both long before this.
 const MAX_DEPTH: usize = 128;
 
-/// References to groups of references multiply what a box is made of, so a few elements can ask
-/// for more work than the page could ever wait for.
-const MAX_VISITS: usize = 1 << 20;
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEXT_LAYOUTS: Cell<usize> = const { Cell::new(0) };
@@ -165,7 +161,6 @@ struct Reader<'a> {
     wants_layout: Cell<bool>,
     has_references: bool,
     depth: usize,
-    visits: usize,
     measured: Measured,
     path: Rc<MeasuredPath>,
 }
@@ -387,12 +382,11 @@ impl<'a> Reader<'a> {
         if let Some(&known) = self.measured.boxes.get(&node) {
             return known;
         }
-        if self.depth == MAX_DEPTH || self.visits == MAX_VISITS {
+        if self.depth == MAX_DEPTH {
             return None;
         }
         let had_references = std::mem::take(&mut self.has_references);
         self.depth += 1;
-        self.visits += 1;
         let bounds = self.measure(node);
         self.depth -= 1;
         if !self.has_references {
@@ -551,7 +545,6 @@ fn read_with(
         wants_layout: Cell::new(false),
         has_references: false,
         depth: 0,
-        visits: 0,
         measured: Measured::default(),
         path,
     };
