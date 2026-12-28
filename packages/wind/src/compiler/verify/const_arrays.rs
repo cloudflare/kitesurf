@@ -7,7 +7,8 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::{
-    ChunkBody, ClassMember, ClassMemberKind, Opcode, TYPEOF_SWITCH_TABLE, decode_op, decode_sjx,
+    ChunkBody, ClassMember, ClassMemberKind, IcKind, Opcode, PicEntry, PicTable,
+    TYPEOF_SWITCH_TABLE, decode_op, decode_sjx,
 };
 use crate::compiler::case_table::strict_key;
 use crate::error::push_u64;
@@ -46,6 +47,59 @@ pub(super) fn verify_const_arrays(body: &ChunkBody) -> Result<(), JsError> {
             if !consts.contains(&value.to_bits()) {
                 return Err(invalid("const array string is not a constant"));
             }
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[optimize(size)]
+pub(crate) fn verify_pic_table(table: &PicTable) -> Result<(), &'static str> {
+    const UNINIT: u8 = IcKind::Uninitialized as u8;
+    const OWN_INLINE: u8 = IcKind::OwnInline as u8;
+    const OWN_OVERFLOW: u8 = IcKind::OwnOverflow as u8;
+    const PROTO_CONST: u8 = IcKind::ProtoConst as u8;
+    const TRANSITION_INLINE: u8 = IcKind::TransitionInline as u8;
+    const ARRAY_LENGTH: u8 = IcKind::ArrayLength as u8;
+    const STRING_LENGTH: u8 = IcKind::StringLength as u8;
+    const DICTIONARY: u8 = IcKind::Dictionary as u8;
+    const ACCESSOR: u8 = IcKind::Accessor as u8;
+    const TYPED_LENGTH: u8 = IcKind::TypedLength as u8;
+    const TRANSITION_OVERFLOW: u8 = IcKind::TransitionOverflow as u8;
+    const OWN_ACCESSOR: u8 = IcKind::OwnAccessor as u8;
+    const OVERFLOW_BIT: u32 = 1 << 31;
+
+    let mut empty = false;
+    for index in 0..table.shape_aux.len() {
+        let shape_aux = table.shape_aux[index];
+        let slot_or_target = table.slot_or_target[index];
+        if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
+            if slot_or_target != 0 {
+                return Err("empty pic sentinel has non-zero target");
+            }
+            empty = true;
+            continue;
+        }
+        if empty {
+            return Err("pic entry after empty sentinel");
+        }
+        let aux = (shape_aux >> 32) as u32;
+        let raw_kind = (aux & 0xFF) as u8;
+        let meta = aux >> 8;
+        let valid = match raw_kind {
+            UNINIT => meta == 0,
+            OWN_INLINE => meta <= 1 && slot_or_target <= 0x7FFF,
+            OWN_OVERFLOW => meta <= 1 && (slot_or_target & !OVERFLOW_BIT) <= u32::from(u16::MAX),
+            PROTO_CONST | TRANSITION_OVERFLOW => meta <= u32::from(u16::MAX),
+            TRANSITION_INLINE => meta <= 0xFF,
+            ARRAY_LENGTH | STRING_LENGTH | DICTIONARY => meta == 0 && slot_or_target == 0,
+            ACCESSOR => meta <= 1,
+            TYPED_LENGTH => meta <= 2 && slot_or_target == 0,
+            OWN_ACCESSOR => meta <= 1 && slot_or_target <= u32::from(u16::MAX),
+            _ => false,
+        };
+        if !valid {
+            return Err("invalid pic entry kind or metadata");
         }
     }
     Ok(())
