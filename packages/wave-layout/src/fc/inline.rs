@@ -12,16 +12,12 @@ mod inner {
 mod ellipsis;
 mod justify;
 mod prepared;
-mod quick;
-mod quick_cjk;
-mod quick_cjk_cache;
 mod ruby_lines;
 mod spacing_trim;
 mod word_pieces;
 mod wrap_style;
 use ellipsis::{Cut, Room, Shown, ShownGlyphs};
 pub(crate) use prepared::PreparedInlines;
-pub(crate) use quick::{Lines, QuickState};
 use prepared::{prepare, ContentKey, SizeUse};
 use word_pieces::WordPieces;
 use super::baseline::{Alignment, BaselineShift, BoxExtents, ParentMetrics};
@@ -1136,123 +1132,6 @@ fn quirks_fill_block(
     let basis = space.available.block;
     Some((basis - edges.margin_logical.block_start - edges.margin_logical.block_end - pb_block).max(0.0))
 }
-/// Stage 1A: try the quick path for an evicted plain paragraph.
-#[rustfmt::skip]
-#[allow(clippy::too_many_arguments)]
-fn quick_try(ctx: &mut LayoutCtx<'_>, box_id: BoxId, root: &BoxNode, style: &BoxStyle, space: &ConstraintSpace, exclusions: &ExclusionSpace, inline: f32, mode: WritingMode, direction: Direction, strut_quirks: bool) -> Option<Lines> {
-    let (doc, node) = (ctx.doc?, root.node_id?);
-    let (trim_start, trim_end) = crate::fc::text_box::asks(style, space);
-    let ok = root.is_inline_dom_direct() && mode == WritingMode::HorizontalTb && direction == Direction::Ltr && std::ptr::eq(style, ctx.boxes.style_by_id(root.style_id)) && !strut_quirks && !trim_start && !trim_end && !ctx.first_line_sources.contains_key(&box_id) && !ctx.boxes.subtree_has_ruby_or_split(box_id) && ctx.line_marker(box_id).is_none() && exclusions.is_empty() && space.annotation_space == 0.0 && space.fragmentainer_block_size.is_none() && space.span_inline.is_none() && !space.keeps_inline_block(space.abs_block_y, 0.0) && style.position == PositionKind::Static && style.float == FloatSide::None && matches!(style.text_wrap, TextWrapStyle::Auto) && !style.text_spacing_trim() && matches!(computed_unicode_bidi(ctx.doc, root.node_id), UnicodeBidi::Normal) && matches!(style.text_align, TextAlign::Start | TextAlign::Left) && matches!(style.text_align_last(), None | Some(TextAlign::Start) | Some(TextAlign::Left)) && !crate::fc::text_box::ignores(ctx, box_id) && !crate::fc::text_box::placeholder_line(ctx.boxes, box_id);
-    if !ok { return None; }
-    let (cache, text, boxes) = (&mut *ctx.cache, &mut *ctx.text, ctx.boxes);
-    let cached = if ctx.cache_enabled && !ctx.suppress_cache { cache.quick.lines(box_id, inline) } else { cache.quick.begin_pass(); cache.quick.forget(box_id); None };
-    let lines = cached.or_else(|| cache.quick.find_plain(text, boxes, doc, style, root.style_id, node, inline))?;
-    if ctx.cache_enabled && !ctx.suppress_cache && lines.count > 0 && lines.height > 0.0 && cache.quick.text_only(doc) { cache.quick.record(box_id, &lines); }
-    Some(lines)
-}
-
-/// The content height of a quick paragraph, from its lines and constraints.
-#[rustfmt::skip]
-#[allow(clippy::too_many_arguments)]
-fn quick_content(style: &BoxStyle, space: &ConstraintSpace, height: f32, mode: WritingMode, pb_block: f32, block_basis: Option<f32>, block_sizing: BoxSizing, min_h: f32, max_h: f32, definite_block: Option<f32>, ratio_derived: Option<f32>, is_cell: bool) -> f32 {
-    let auto_content = height.max(root_block_size(style, space, pb_block, mode, block_sizing));
-    let ratio_auto_min = if style.min_height().is_auto_sizing() && matches!(style.overflow_y, OverflowMode::Visible | OverflowMode::Clip) { auto_content } else { 0.0 };
-    let calc_auto_height = |content: f32| style.height.calc_size_auto(content, pb_block, block_sizing, block_basis);
-    let mut content_block = if style.height.is_auto_sizing() {
-        ratio_derived.map_or_else(|| { let auto = calc_auto_height(auto_content); let content_block = space.used_block.map_or(auto.max(min_h).min(max_h).max(0.0), |used| used.max(0.0)); definite_block.map_or(content_block, |block| block.max(0.0)) }, |derived| calc_auto_height(derived.max(ratio_auto_min)).max(min_h).min(max_h).max(0.0))
-    } else {
-        let content_block = space.used_block.map_or(auto_content.max(min_h).min(max_h).max(0.0), |used| used.max(0.0));
-        let content_block = definite_block.map_or(content_block, |block| block.max(0.0));
-        if is_cell && space.used_block.is_none() { content_block.max(height).min(max_h) } else { content_block }
-    };
-    if style.has_size_containment() && style.height.is_auto_sizing() { content_block = style.contain_intrinsic_block(mode).max(min_h).min(max_h).max(0.0); }
-    content_block
-}
-
-/// Build the evicted fragment of a quick paragraph.
-#[rustfmt::skip]
-#[allow(clippy::too_many_arguments)]
-fn quick_fragment(ctx: &mut LayoutCtx<'_>, box_id: BoxId, node_id: Option<NodeId>, style: &BoxStyle, space: &ConstraintSpace, edges: Edges, inline: f32, pb_inline: f32, content_block: f32, border_block: f32, mode: WritingMode, direction: Direction, is_root_box: bool, lines: Lines) -> FragmentId {
-    let mut qedges = edges;
-    qedges.logical.block_start += align_content_shift(style, content_block - lines.height);
-    let size = LogicalSize { inline: inline + pb_inline, block: border_block }.to_physical(mode);
-    style.resolve_deferred_transform(size.width, size.height);
-    let container = PhysicalSize { width: size.width, height: size.height };
-    let mut scroll = container;
-    scroll.width = scroll.width.max(qedges.logical.inline_start + lines.scroll.x + lines.scroll.width);
-    scroll.height = scroll.height.max(qedges.logical.block_start + lines.scroll.y + lines.scroll.height);
-    let first_baseline = (lines.count > 0).then(|| qedges.logical.block_start + lines.first.0 + lines.first.1);
-    let last_baseline = (lines.count > 0).then(|| qedges.logical.block_start + lines.last.0 + lines.last.1);
-    let ink = PhysicalRect { x: 0.0, y: 0.0, width: size.width, height: size.height };
-    let mut rect = ink;
-    if is_root_box {
-        let containing = if space.writing_mode.is_vertical() { PhysicalSize { width: space.available.block, height: space.available.inline } } else { PhysicalSize { width: space.available.inline, height: space.available.block } };
-        let margins = qedges.margin_logical;
-        let placed = logical_place(containing, (0.0, 0.0), mode, direction, margins.inline_start, margins.block_start, inline + pb_inline, border_block);
-        rect.x = placed.x; rect.y = placed.y;
-    }
-    let stacking = ctx.creates_stacking_context(box_id);
-    let fragment = ctx.fragments.alloc_fragment(FragmentInit::new(box_id, node_id, rect).padding(qedges.padding).border(qedges.border).margin(qedges.margin).scroll_overflow(scroll).baselines(first_baseline, last_baseline).z_index(style.z_index()).stacking_context(stacking).positioned(false).float(false).ink_overflow(ink).clips_overflow(style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain()).payload(FragmentPayload::EvictedInline { line_count: lines.count }));
-    if space.keep_inline_band.0 > f32::NEG_INFINITY { ctx.fragments.keep_evicted_layout(fragment, space, qedges.logical.block_start + lines.height); }
-    if ctx.cache.quick.visited().is_empty() {
-        if let (Some(doc), Some(node)) = (ctx.doc, node_id) {
-            let mut children = Vec::new();
-            for_each_flat_child(doc, node, |child| { if doc.links(child).is_some_and(|links| links.kind == NodeKind::Text) { children.push(child); } });
-            for child in children { ctx.fragments.register_inline_node(child, fragment); if ctx.boxes.is_split_inline(child) { ctx.fragments.register_split_part(child, fragment); } }
-        }
-    } else {
-        for index in 0..ctx.cache.quick.visited().len() {
-            let node = ctx.cache.quick.visited()[index];
-            ctx.fragments.register_inline_node(node, fragment);
-            if ctx.boxes.is_split_inline(node) { ctx.fragments.register_split_part(node, fragment); }
-        }
-        let offset = (qedges.logical.inline_start, qedges.logical.block_start);
-        for index in 0..ctx.cache.quick.spans().len() {
-            let (node, local) = ctx.cache.quick.spans()[index];
-            let rect = PhysicalRect { x: offset.0 + local.x, y: offset.1 + local.y, width: local.width, height: local.height };
-            let child = ctx.fragments.alloc_fragment(FragmentInit::new(box_id, Some(node), rect));
-            if let Some(slot) = ctx.fragments.get_mut(child) { slot.parent = Some(fragment); }
-        }
-    }
-    fragment
-}
-
-/// Compare the old layout of a quick paragraph with what the quick path would have built.
-#[cfg(debug_assertions)]
-#[rustfmt::skip]
-#[allow(clippy::too_many_arguments)]
-fn quick_parity(ctx: &LayoutCtx<'_>, fragment: FragmentId, lines: Lines, border_block: f32, edges: Edges, container: PhysicalSize, node_id: Option<NodeId>) {
-    let old = ctx.fragments.get(fragment).expect("fragment");
-    assert!((old.border_rect.height - border_block).abs() < 0.01, "quick height {} vs {}", lines.height, old.border_rect.height);
-    let first = (lines.count > 0).then(|| edges.logical.block_start + lines.first.0 + lines.first.1);
-    let last = (lines.count > 0).then(|| edges.logical.block_start + lines.last.0 + lines.last.1);
-    let close = |a: Option<f32>, b: Option<f32>| match (a, b) { (Some(a), Some(b)) => (a - b).abs() < 0.01, (None, None) => true, _ => false };
-    assert!(close(old.first_baseline(), first) && close(old.last_baseline(), last), "quick baselines {:?}/{:?} vs {:?}/{:?}", old.first_baseline(), old.last_baseline(), first, last);
-    let mut scroll = container;
-    scroll.width = scroll.width.max(edges.logical.inline_start + lines.scroll.x + lines.scroll.width);
-    scroll.height = scroll.height.max(edges.logical.block_start + lines.scroll.y + lines.scroll.height);
-    let got = old.scroll_overflow(ctx.fragments);
-    assert!((got.width - scroll.width).abs() < 0.01 && (got.height - scroll.height).abs() < 0.01, "quick scroll {got:?} vs {scroll:?}");
-    assert!(matches!(old.payload(), FragmentPayload::EvictedInline { line_count } if line_count == lines.count), "quick line count {}", lines.count);
-    if let Some(doc) = ctx.doc {
-        let (mut text_nodes, mut old_nodes) = (0usize, 0usize);
-        for &child in ctx.cache.quick.visited() {
-            if doc.links(child).is_some_and(|links| links.kind == NodeKind::Text) {
-                text_nodes += 1;
-                old_nodes += usize::from(ctx.fragments.inline_fragments_for_node(child).any(|id| id == fragment));
-            } else {
-                assert!(ctx.fragments.inline_fragments_for_node(child).any(|id| id == fragment), "quick registers element {child:?}");
-            }
-        }
-        assert!(old_nodes <= text_nodes && (old_nodes > 0 || lines.count == 0), "quick registers {text_nodes} text nodes, old {old_nodes}");
-        for &(span, local) in ctx.cache.quick.spans() {
-            let want = PhysicalRect { x: edges.logical.inline_start + local.x, y: edges.logical.block_start + local.y, width: local.width, height: local.height };
-            let near = |id: FragmentId| ctx.fragments.get(id).is_some_and(|f| (f.border_rect.x - want.x).abs() < 0.01 && (f.border_rect.y - want.y).abs() < 0.01 && (f.border_rect.width - want.width).abs() < 0.01 && (f.border_rect.height - want.height).abs() < 0.01);
-            assert!(ctx.fragments.fragments_for_node(span).iter().any(|&id| near(id)), "quick span {span:?} at {want:?} vs old");
-        }
-    }
-    let _ = node_id;
-}
 
 #[cold]
 #[inline(never)]
@@ -1530,18 +1409,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let exclusions: &mut ExclusionSpace = if establishes_bfc { &mut local_exclusions } else { exclusions };
     let strut_quirks = space.quirks_mode
         || ctx.doc.is_some_and(|d| d.quirks_mode() != style::context::QuirksMode::NoQuirks);
-    let quick_lines = quick_try(ctx, box_id, root, style, space, exclusions, inline, mode, direction, strut_quirks);
-    let quick_fit = quick_lines.as_ref().and_then(|lines| {
-        let content_block = quick_content(style, space, lines.height, mode, pb_block, block_basis, block_sizing, min_h, max_h, definite_block, ratio_derived_block, root.kind == BoxKind::TableCell);
-        let border_block = content_block + pb_block;
-        (!space.keeps_inline_block(space.abs_block_y, border_block)).then_some((content_block, border_block))
-    });
-    #[cfg(not(debug_assertions))]
-    if let (Some(lines), Some((content_block, border_block))) = (quick_lines.as_ref(), quick_fit) {
-        return quick_fragment(ctx, box_id, node_id, style, space, edges, inline, pb_inline, content_block, border_block, mode, direction, is_root_box, *lines);
-    }
-    #[cfg(debug_assertions)]
-    let quick_check = quick_lines.as_ref().zip(quick_fit);
     let mut s = ctx.inline_scratch.take().unwrap_or_else(new_inline_scratch);
     s.clear_for_pass();
     s.central_baseline = style.uses_central_baseline();
@@ -2037,10 +1904,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let cb_frag = ctx.ancestor_fragment(box_id);
         let scroll_frag = ctx.scroll_container_fragment(box_id);
         crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment, style, cb, cb_frag, scroll_frag);
-    }
-    #[cfg(debug_assertions)]
-    if let Some((lines, (_, border_block))) = quick_check {
-        quick_parity(ctx, fragment, *lines, border_block, edges, container, node_id);
     }
     s.trim_large();
     ctx.inline_scratch = Some(s);
@@ -8115,7 +7978,7 @@ mod tests {
             assert_eq!(new, old);
         }
     }
-    fn quick_page(body: &str, width: f32, height: f32) -> (wave_dom::Document, TextContext, crate::LayoutEngine) {
+    fn evicted_page(body: &str, width: f32, height: f32) -> (wave_dom::Document, TextContext, crate::LayoutEngine) {
         let mut doc = wave_dom::Document::from_html(&format!("<!doctype html><html><head><style>body,p{{margin:0}}</style></head><body>{body}</body></html>"));
         doc.set_viewport(wave_dom::Viewport { width, height, hidpi_scale: 1.0 });
         doc.resolve_styles();
@@ -8129,8 +7992,8 @@ mod tests {
     fn qrect(doc: &wave_dom::Document, engine: &crate::LayoutEngine, sel: &str) -> PhysicalRect { engine.bounding_client_rect(qnode(doc, sel)).expect("rect") }
     fn qfresh(doc: &wave_dom::Document) -> crate::LayoutEngine { let mut fresh = crate::LayoutEngine::new(); fresh.set_inline_eviction_enabled(true); let _ = fresh.layout_document(doc, &mut TextContext::new()); fresh }
     fn qevicted(engine: &crate::LayoutEngine, sel_node: NodeId) -> bool { engine.fragments().fragments_for_node(sel_node).first().and_then(|&id| engine.fragments().get(id)).is_some_and(|f| matches!(f.payload(), FragmentPayload::EvictedInline { .. })) }
-    #[test] fn quick_edit_while_ineligible_then_resize() {
-        let (mut doc, mut text, mut engine) = quick_page("<div style='height:200px'></div><p id='p' style='width:150px'>one two three four five six seven eight nine ten</p>", 800.0, 400.0);
+    #[test] fn evicted_edit_while_ineligible_then_resize() {
+        let (mut doc, mut text, mut engine) = evicted_page("<div style='height:200px'></div><p id='p' style='width:150px'>one two three four five six seven eight nine ten</p>", 800.0, 400.0);
         let p = qnode(&doc, "#p"); let tn = qtext(&doc, p);
         assert!(!qevicted(&engine, p));
         assert!(doc.set_text(tn, "alpha beta gamma delta epsilon zeta eta theta"));
@@ -8143,8 +8006,8 @@ mod tests {
         let fresh = qfresh(&doc);
         assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
     }
-    #[test] fn quick_offscreen_link_keeps_its_rects() {
-        let (doc, _text, engine) = quick_page("<div style='height:3000px'></div><p id='p'>read <a id='a' href='#'>the link</a> now</p>", 800.0, 720.0);
+    #[test] fn evicted_offscreen_link_keeps_its_rects() {
+        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='p'>read <a id='a' href='#'>the link</a> now</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p"); let a = qnode(&doc, "#a");
         assert!(qevicted(&engine, p));
         assert!(!engine.fragments().fragments_for_node(a).is_empty());
@@ -8152,12 +8015,12 @@ mod tests {
         assert_eq!(qrect(&doc, &engine, "#a"), qrect(&doc, &fresh, "#a"));
         assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
     }
-    #[test] fn quick_in_place_text_edit_after_quick_layout() {
-        let (mut doc, mut text, mut engine) = quick_page("<div style='height:3000px'></div><p id='p' style='width:150px'>word word word word word word word word</p>", 800.0, 720.0);
+    #[test] fn evicted_in_place_text_edit_after_evicted_layout() {
+        let (mut doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:150px'>word word word word word word word word</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p"); let tn = qtext(&doc, p);
         assert!(qevicted(&engine, p));
         let frag = engine.fragments().fragments_for_node(p)[0];
-        assert!(engine.fragments().inline_fragments_for_node(tn).any(|id| id == frag), "quick registers the text node");
+        assert!(engine.fragments().inline_fragments_for_node(tn).any(|id| id == frag), "eviction registers the text node");
         assert!(doc.set_text(tn, "new words that wrap over more than one line here"));
         doc.resolve_styles();
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
@@ -8167,8 +8030,8 @@ mod tests {
         let fresh = qfresh(&doc);
         assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
     }
-    #[test] fn quick_plain_elements_match_full_layout() {
-        let (doc, _text, engine) = quick_page("<div style='height:3000px'></div><p id='p' style='width:120px'>read <a id='a' href='#'>the link</a> and <code id='c'>code()</code> then <span id='s'>a span</span> end</p>", 800.0, 720.0);
+    #[test] fn evicted_plain_elements_match_full_layout() {
+        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:120px'>read <a id='a' href='#'>the link</a> and <code id='c'>code()</code> then <span id='s'>a span</span> end</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p");
         assert!(qevicted(&engine, p));
         for sel in ["#a", "#c", "#s"] {
@@ -8180,8 +8043,8 @@ mod tests {
         let fresh = qfresh(&doc);
         for sel in ["#p", "#a", "#c", "#s"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
     }
-    #[test] fn quick_width_resize_keeps_evicted_rects() {
-        let (mut doc, mut text, mut engine) = quick_page("<div style='height:3000px'></div><p id='p'>short single line</p>", 800.0, 720.0);
+    #[test] fn evicted_width_resize_keeps_evicted_rects() {
+        let (mut doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p'>short single line</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p");
         assert!(qevicted(&engine, p));
         for width in [760.0, 800.0] {
@@ -8189,13 +8052,13 @@ mod tests {
             doc.resolve_styles();
             let _ = engine.layout_document_incremental(&mut doc, &mut text);
             let p2 = qnode(&doc, "#p");
-            assert!(qevicted(&engine, p2), "width {width} keeps the quick fragment");
+            assert!(qevicted(&engine, p2), "width {width} keeps the evicted fragment");
             let fresh = qfresh(&doc);
             assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"), "width {width}");
         }
     }
-    #[test] fn quick_edit_inside_link_invalidates() {
-        let (mut doc, mut text, mut engine) = quick_page("<div style='height:3000px'></div><p id='p' style='width:150px'>before <a id='a' href='#'>the link</a> after</p>", 800.0, 720.0);
+    #[test] fn evicted_edit_inside_link_invalidates() {
+        let (mut doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:150px'>before <a id='a' href='#'>the link</a> after</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p"); let a = qnode(&doc, "#a"); let tn = qtext(&doc, a);
         assert!(qevicted(&engine, p));
         assert!(doc.set_text(tn, "a much longer link text that wraps"));
@@ -8208,24 +8071,33 @@ mod tests {
         let fresh = qfresh(&doc);
         for sel in ["#p", "#a"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
     }
-    #[test] fn quick_refusal_falls_back_to_full_layout() {
-        let (doc, _text, engine) = quick_page("<div style='height:3000px'></div><p id='center' style='text-align:center'>centered words in a paragraph</p><p id='wide'>ascii then 中文 then more words</p><p id='link'>a <b id='b'>bold</b> word</p>", 800.0, 720.0);
+    #[test] fn evicted_paragraphs_match_full_layout() {
+        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='center' style='text-align:center'>centered words in a paragraph</p><p id='wide'>ascii then 中文 then more words</p><p id='link'>a <b id='b'>bold</b> word</p>", 800.0, 720.0);
         let fresh = qfresh(&doc);
         for sel in ["#center", "#wide", "#link", "#b"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
         let p = qnode(&doc, "#link");
         assert!(qevicted(&engine, p));
     }
+    #[test] fn evicted_space_all_matches_layout_without_eviction() {
+        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:120px;text-spacing-trim:space-all'>，，，，，，，，，，，，，，，，，，，，</p>", 800.0, 720.0);
+        let p = qnode(&doc, "#p");
+        assert!(qevicted(&engine, p));
+        let mut fresh = crate::LayoutEngine::new();
+        fresh.set_inline_eviction_enabled(false);
+        let _ = fresh.layout_document(&doc, &mut TextContext::new());
+        assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
+    }
     #[test] fn closed_dialog_in_dom_direct_inline_does_not_recurse() {
-        let (doc, _t, engine) = quick_page("<style>.box{width:100px;height:100px}.hidden{content-visibility:hidden}</style><div id='c' class='box hidden'>content<dialog id='d'>dialog<div id='inner'></div></dialog></div>text", 800.0, 600.0);
+        let (doc, _t, engine) = evicted_page("<style>.box{width:100px;height:100px}.hidden{content-visibility:hidden}</style><div id='c' class='box hidden'>content<dialog id='d'>dialog<div id='inner'></div></dialog></div>text", 800.0, 600.0);
         assert!(qrect(&doc, &engine, "#c").width >= 100.0);
-        let (doc2, _t2, engine2) = quick_page("<body>\n  <dialog id='target'></dialog>\n</body>", 800.0, 600.0);
+        let (doc2, _t2, engine2) = evicted_page("<body>\n  <dialog id='target'></dialog>\n</body>", 800.0, 600.0);
         let _ = qrect(&doc2, &engine2, "body");
-        let (doc3, _t3, engine3) = quick_page("<dialog id='open' open>shown</dialog>", 800.0, 600.0);
+        let (doc3, _t3, engine3) = evicted_page("<dialog id='open' open>shown</dialog>", 800.0, 600.0);
         assert!(qrect(&doc3, &engine3, "#open").height > 0.0);
     }
 }
 }
-pub(crate) use inner::{Lines, PreparedInlines, QuickState};
+pub(crate) use inner::PreparedInlines;
 pub(crate) use inner::{
     central_split, computed_unicode_bidi, control_baseline, control_text_size, has_native_look,
     leading_extents, node_language, resolve_style_font, rounded_metrics, run_font_box,

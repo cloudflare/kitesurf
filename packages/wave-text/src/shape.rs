@@ -246,7 +246,6 @@ impl ShapeContext<'_> {
 struct MeasureOpts<'a> {
     context: ShapeContext<'a>,
     known_single_word: bool,
-    bypass: bool,
 }
 
 /// Parameters for shaping one run of text.
@@ -834,14 +833,12 @@ impl Shaper {
         trim_local_offset: usize,
         known_single_word: bool,
         scratch: &mut ShapedBuffer,
-        bypass: bool,
     ) -> Option<(f32, f32)> {
         let mut sink = MeasureCapsSink {
             scratch,
             known_single_word,
             total: 0.0,
             trailing: 0.0,
-            bypass,
         };
         run_caps_segments(self, params, features, trim_local_offset, &mut sink)
     }
@@ -1043,7 +1040,6 @@ impl Shaper {
         let opts = MeasureOpts {
             context,
             known_single_word,
-            bypass: false,
         };
         self.measure(params, features, trim_local_offset, opts, scratch)
     }
@@ -1070,11 +1066,7 @@ impl Shaper {
         }
         let joined = self.join_context(params.text, opts.context);
         let trim = trim_local_offset.min(params.text.len());
-        let measured = if opts.bypass {
-            self.measure_joined_bypass(params, opts.context, &joined, trim, features, scratch)
-        } else {
-            self.measure_joined(params, opts.context, &joined, trim, features, scratch)
-        };
+        let measured = self.measure_joined(params, opts.context, &joined, trim, features, scratch);
         self.context_text = joined;
         measured
     }
@@ -1095,7 +1087,6 @@ impl Shaper {
                 trim_local_offset,
                 opts.known_single_word,
                 scratch,
-                opts.bypass,
             ) {
                 return measured;
             }
@@ -1105,7 +1096,6 @@ impl Shaper {
             features,
             trim_local_offset,
             opts.known_single_word,
-            opts.bypass,
             scratch,
         )
     }
@@ -1117,7 +1107,6 @@ impl Shaper {
         features: &ShapeFeatures,
         trim_local_offset: usize,
         known_single_word: bool,
-        bypass: bool,
         scratch: &mut ShapedBuffer,
     ) -> (f32, f32) {
         if !has_font_data(&params) {
@@ -1127,9 +1116,6 @@ impl Shaper {
             self.measure_ascii_direct(&params, features, trim_local_offset, known_single_word)
         {
             return measured;
-        }
-        if bypass {
-            return self.measure_uncached_advance(params, features, trim_local_offset, scratch);
         }
         let Some((key, variation)) = self.cache_entry_params(&params, features, known_single_word)
         else {
@@ -1207,58 +1193,6 @@ impl Shaper {
         );
         scratch.glyphs.truncate(mark);
         scratch.runs.truncate(run_mark);
-        (advance, trailing)
-    }
-
-    /// Measure a run for a caller with its own width cache, touching no word-shape cache.
-    /// ASCII runs use the OpenType-proven ASCII table; other runs shape between context.
-    pub fn measure_run_advance_bypass(
-        &mut self,
-        params: ShapeRunParams<'_>,
-        context: ShapeContext<'_>,
-        features: &ShapeFeatures,
-        trim_local_offset: usize,
-        known_single_word: bool,
-        scratch: &mut ShapedBuffer,
-    ) -> (f32, f32) {
-        let opts = MeasureOpts {
-            context,
-            known_single_word,
-            bypass: true,
-        };
-        self.measure(params, features, trim_local_offset, opts, scratch)
-    }
-
-    fn measure_joined_bypass(
-        &mut self,
-        params: ShapeRunParams<'_>,
-        context: ShapeContext<'_>,
-        joined: &str,
-        trim: usize,
-        features: &ShapeFeatures,
-        scratch: &mut ShapedBuffer,
-    ) -> (f32, f32) {
-        let joined_params = ShapeRunParams {
-            text: joined,
-            ..params
-        };
-        let mark = scratch.glyphs.len();
-        self.shape_unit_glyphs_in_context(
-            &joined_params,
-            context.before.len(),
-            &params,
-            features,
-            scratch,
-        );
-        let advance = scale_glyphs(&mut scratch.glyphs[mark..], params);
-        let trailing = trailing_unit_advance(
-            &scratch.glyphs[mark..],
-            params.source_offset,
-            trim,
-            params.text.len(),
-            params.is_vertical,
-        );
-        scratch.glyphs.truncate(mark);
         (advance, trailing)
     }
 
@@ -2249,7 +2183,6 @@ struct MeasureCapsSink<'a> {
     known_single_word: bool,
     total: f32,
     trailing: f32,
-    bypass: bool,
 }
 
 impl MeasureCapsSink<'_> {
@@ -2265,7 +2198,6 @@ impl MeasureCapsSink<'_> {
             features,
             trim,
             self.known_single_word,
-            self.bypass,
             &mut *self.scratch,
         )
     }

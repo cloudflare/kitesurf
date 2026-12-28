@@ -7,7 +7,7 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::fc::inline::{PreparedInlines, QuickState};
+use crate::fc::inline::PreparedInlines;
 use crate::fc::measure_cache::MeasureCache;
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
@@ -110,7 +110,6 @@ pub struct LayoutCache {
     is_open: bool,
     pub(crate) measures: MeasureCache,
     pub(crate) prepared: PreparedInlines,
-    pub(crate) quick: QuickState,
 }
 
 impl LayoutCache {
@@ -143,7 +142,6 @@ impl LayoutCache {
             self.laid_out = Vec::new();
             self.trial_copies = Vec::new();
         }
-        self.quick.begin_pass();
         self.is_open = true;
     }
 
@@ -170,8 +168,6 @@ impl LayoutCache {
                 self.measures.lose_requests(box_id);
             }
         }
-        self.quick.end_pass();
-        self.quick.retain(|id| self.last.get(id).is_some());
     }
 
     /// Take over a layout of this pass. If the box was copied first and laid out later, the copy
@@ -268,7 +264,6 @@ impl LayoutCache {
     /// Drop the layout of a box, but keep what was measured of it.
     /// Its fragment is gone, and its content is the same.
     pub(crate) fn forget_layout(&mut self, box_id: BoxId) {
-        self.quick.forget(box_id);
         self.last.take(box_id);
     }
 
@@ -286,7 +281,6 @@ impl LayoutCache {
     pub(crate) fn take_back(&mut self, mark: usize) {
         for box_id in self.laid_out.drain(mark..) {
             self.current.take(box_id);
-            self.quick.forget(box_id);
         }
     }
 
@@ -295,7 +289,6 @@ impl LayoutCache {
     pub(crate) fn drop_prepared(&mut self) {
         self.measures.drop_stale();
         self.prepared = PreparedInlines::default();
-        self.quick.begin_pass();
     }
 
     /// Move the layouts of boxes to their new ids and drop the others. The ids are places in the
@@ -303,7 +296,6 @@ impl LayoutCache {
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
         self.measures.keep_boxes(&new_id);
         self.prepared = PreparedInlines::default();
-        self.quick.keep_boxes(&new_id);
         for (box_id, entry) in std::mem::take(&mut self.last).into_layouts() {
             if let Some(box_id) = new_id(box_id) {
                 self.last.put(box_id, entry);
@@ -320,7 +312,6 @@ impl LayoutCache {
 
     pub fn invalidate_box(&mut self, box_id: BoxId) {
         self.measures.invalidate(box_id);
-        self.quick.forget(box_id);
         self.last.take(box_id);
     }
 
