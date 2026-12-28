@@ -551,15 +551,23 @@ pub(super) fn closure_is_async(vm: &Vm, closure: Option<ObjectId>) -> bool {
     chunk_is_async(vm, chunk)
 }
 
-pub(super) fn run_generator_loop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, guarded: bool) -> GenRun {
-    if guarded { return run_generator_loop_inner(vm, host); }
+pub(super) fn run_generator_loop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    guarded: bool,
+) -> GenRun {
+    if guarded {
+        return run_generator_loop_inner(vm, host);
+    }
     let Some(guard) = crate::vm::NativeCallGuard::enter(vm) else {
         crate::vm::call::pop_frame_for_unwind(vm);
         return GenRun::Error(stack_error());
     };
     let vm = &mut *guard.vm;
-    if let Some(frame) = vm.frames.last_mut() { frame.add_flags(FRAME_IS_GUARDED); }
-    run_generator_loop_inner(vm, host)
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.add_flags(FRAME_IS_GUARDED);
+    }
+    crate::vm::VmRunGuard::run_with_top(vm, |vm| run_generator_loop_inner(vm, host))
 }
 #[cold]
 #[inline(never)]
@@ -586,7 +594,7 @@ fn run_async_gen_loop_unguarded(
     if let Some(frame) = vm.frames.last_mut() {
         frame.add_flags(FRAME_IS_GUARDED);
     }
-    crate::vm::VmRunGuard::run(vm, |vm| run_async_gen_loop(vm, host, true))
+    crate::vm::VmRunGuard::run_with_top(vm, |vm| run_async_gen_loop(vm, host, true))
 }
 
 pub(super) fn run_async_gen_loop(
