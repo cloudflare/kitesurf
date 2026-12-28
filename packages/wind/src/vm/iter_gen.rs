@@ -884,9 +884,21 @@ fn build_prologue_chunk(
     spans.resize(end, Span::default());
     spans.resize(end + 3, body.source_span);
     let (spans, span_index) = SpanTable::pack_indexed(&spans);
+    // Body handlers start at or after `end` and do not belong to the prologue slice.
+    // Filtering keeps only parameter-setup handlers so the shortened chunk verifies.
+    let handlers = body
+        .handlers()
+        .iter()
+        .copied()
+        .filter(|h| {
+            (h.try_start as usize) < end
+                && (h.try_end as usize) <= end
+                && (h.handler_pc as usize) < end
+        })
+        .collect();
     let cold = ChunkBody::pack_cold(
         body.atoms().to_vec(),
-        body.handlers().into(),
+        handlers,
         body.child_chunks().to_vec(),
         body.const_arrays().into(),
         span_index,
@@ -895,7 +907,7 @@ fn build_prologue_chunk(
     let mut chunk = ChunkBody {
         name: body.name,
         inferred_name: body.inferred_name,
-        flags: ChunkFlags(body.flags.0 | PROLOGUE_CHUNK_FLAG),
+        flags: ChunkFlags((body.flags.0 & !ChunkFlags::SCAN_MASK) | PROLOGUE_CHUNK_FLAG),
         param_count: body.param_count,
         length: body.length,
         max_regs: body.max_regs,
@@ -913,6 +925,8 @@ fn build_prologue_chunk(
         source_id: 0,
     };
     chunk.set_class_defs(body.class_defs().into());
+    crate::compiler::verify::verify_chunk_inner(&chunk)
+        .map_err(crate::parser::PError::into_inner)?;
     let sid = vm.chunks.source_id_of(original);
     let id = vm.chunks.push(chunk);
     vm.chunks.set_chunk_source_id(id, sid);
