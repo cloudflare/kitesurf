@@ -279,6 +279,8 @@ impl GlContext {
         let target_cap = buffer_target_capacity(old, len);
         if let Some(buffer) = self.buffers.get_mut(&id) {
             if buffer.data.capacity() != target_cap {
+                // Free the old store first, so replacing it never holds both at once.
+                buffer.data = Vec::new();
                 buffer.data = Vec::with_capacity(target_cap);
             } else {
                 buffer.data.clear();
@@ -445,11 +447,17 @@ impl GlContext {
         self.bump_ubo_generation();
     }
 
-    /// Stores one indexed transform feedback binding on the bound feedback object.
+    /// Stores one indexed transform feedback binding on the bound feedback object, then frees
+    /// the buffer it replaced if that was the last reference to a deleted one.
     fn set_tf_binding(&mut self, index: u32, binding: TfBinding) {
         let bound = self.bound_transform_feedback;
-        if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
-            tf.bindings[index as usize] = binding;
+        let Some(tf) = self.transform_feedbacks.get_mut(&bound) else {
+            return;
+        };
+        let new = binding.buffer;
+        let old = std::mem::replace(&mut tf.bindings[index as usize], binding).buffer;
+        if old != new {
+            self.release_unreferenced_buffer(old);
         }
     }
 

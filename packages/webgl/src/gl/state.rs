@@ -123,7 +123,10 @@ pub struct GlContext {
     pub(super) logical_height: u32,
     /// CSS box the canvas is displayed in, when the shim reported one.
     pub(super) display_size: Option<(u32, u32)>,
+    /// Bytes this context may hold now, after what its neighbours in the isolate hold.
     pub(super) max_memory_bytes: usize,
+    /// The creation budget. The size limits a page reads come from it, so they never change.
+    pub(super) advertised_memory_bytes: usize,
     /// Opt-in quality/performance knobs; `GlQuality::exact()` by default.
     pub(super) quality: GlQuality,
     /// Extensions enabled through `getExtension`, defaulting to none.
@@ -397,6 +400,7 @@ impl GlContext {
             logical_height: height,
             display_size: None,
             max_memory_bytes,
+            advertised_memory_bytes: max_memory_bytes,
             quality: GlQuality::exact(),
             enabled_extensions: EnabledExtensions::default(),
             memory_bytes,
@@ -1006,7 +1010,7 @@ impl GlContext {
     /// Largest power-of-two side whose RGBA8 footprint, `bytes` per side, fits half the
     /// budget; `floor` is the minimum WebGL 2 advertises for the query.
     fn max_side(&self, floor: u32, bytes: impl Fn(u32) -> usize) -> u32 {
-        let budget = self.max_memory_bytes / 2;
+        let budget = self.advertised_memory_bytes / 2;
         let mut side = 1u32;
         while side < MAX_TEXTURE_DIM {
             let next = side * 2;
@@ -1864,12 +1868,42 @@ impl GlContext {
         self.dirty = true;
     }
 
-    /// Simulates `WEBGL_lose_context.restoreContext()`: the flag clears and polling resumes.
+    /// `WEBGL_lose_context.restoreContext()`: starts over with the creation attributes, because no
+    /// object survives a loss and nothing could delete them afterwards.
     pub fn restore_context(&mut self) {
-        self.context_lost = false;
-        self.error = constants::NO_ERROR;
-        self.enabled_extensions = EnabledExtensions::default();
-        self.dirty = true;
+        let config = ContextConfig {
+            width: self.logical_width,
+            height: self.logical_height,
+            api: self.api,
+            depth: self.default_target.depth.is_some(),
+            stencil: self.default_target.stencil.is_some(),
+            alpha: self.alpha,
+            premultiplied_alpha: self.premultiplied_alpha,
+            preserve_drawing_buffer: self.preserve_drawing_buffer,
+            max_memory_bytes: self.advertised_memory_bytes,
+        };
+        let (next_id, antialias, quality) = (self.next_id, self.antialias, self.quality);
+        let (display_size, memory_limit) = (self.display_size, self.max_memory_bytes);
+        // The old objects go first, so the restore never holds both sets.
+        for (width, height) in [(1, 1), (config.width, config.height)] {
+            let Ok(fresh) = Self::new(ContextConfig {
+                width,
+                height,
+                ..config
+            }) else {
+                self.force_context_loss();
+                return;
+            };
+            *self = fresh;
+        }
+        // Ids stay unique across the loss, so a stale wrapper can never name a new object.
+        self.next_id = next_id;
+        self.set_memory_limit(memory_limit);
+        self.set_quality(quality);
+        if let Some((width, height)) = display_size {
+            self.set_display_size(width, height);
+        }
+        self.set_antialias(antialias);
     }
 
     /// True while the context is lost, so an entry point can short-circuit before mutating.
@@ -1924,6 +1958,11 @@ impl GlContext {
 
     pub fn memory_used_bytes(&self) -> usize {
         self.memory_bytes
+    }
+
+    /// Sets what this context may hold while other contexts share its memory.
+    pub fn set_memory_limit(&mut self, bytes: usize) {
+        self.max_memory_bytes = bytes.min(self.advertised_memory_bytes);
     }
 
     /// Replaces `old` retained bytes with `new` in the O(1) counter.

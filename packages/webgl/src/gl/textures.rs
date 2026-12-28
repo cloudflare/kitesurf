@@ -170,7 +170,8 @@ fn required_unpack_bytes(
     };
     let row_bytes = row_texels.saturating_mul(texel_bytes);
     let alignment = unpack.alignment.max(1);
-    let stride = row_bytes.div_ceil(alignment) * alignment;
+    // A page-chosen row length can overflow here, and a wrapped stride would pass the size check.
+    let stride = row_bytes.div_ceil(alignment).checked_mul(alignment)?;
     let (image_height, skip_images) = if is_3d {
         (unpack.image_height as usize, unpack.skip_images as usize)
     } else {
@@ -1058,7 +1059,16 @@ impl GlContext {
         } else {
             Texture::estimate_stored_bytes(width, height, depth, fmt, format, dtype)
         };
-        if !self.fits_after_eviction(old, new, None) {
+        // Depth decodes through four floats per texel before it packs.
+        let decode_bytes = if fmt.is_depth() && data.is_some() {
+            Self::volume_bytes(width, height, depth, 16)
+        } else {
+            0
+        };
+        // The decoded floats live beside everything already stored, so they share its budget.
+        if (decode_bytes > 0 && !self.fits_after_eviction(0, decode_bytes, None))
+            || !self.fits_after_eviction(old, new, None)
+        {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }

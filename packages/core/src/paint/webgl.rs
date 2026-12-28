@@ -34,6 +34,10 @@ const WEBGL_ISOLATE_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
 /// live context is evicted to make room.
 const WEBGL_MIN_CONTEXT_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 
+/// Live contexts one page may hold, as in Chrome. The memory budget does not see the fixed state
+/// each context holds outside its GL objects.
+const WEBGL_MAX_CONTEXTS: usize = 16;
+
 /// Allocations one transient decode may make: the RGBA output plus decoder state.
 const MAX_DECODE_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
 
@@ -72,6 +76,27 @@ impl WebGlRegistry {
         self.last_present.remove(&node_id);
         self.tainted.remove(&node_id);
         clear_presented_hash();
+        #[cfg(target_arch = "wasm32")]
+        crate::js::webgl_fastpath::release(node_id);
+        // `context_mut` narrows the limit again while the survivors still share memory.
+        for ctx in self.contexts.values_mut() {
+            ctx.set_memory_limit(WEBGL_MAX_MEMORY_BYTES);
+        }
+    }
+
+    /// The context for `node_id`, limited to the isolate memory its neighbours leave free.
+    pub(crate) fn context_mut(&mut self, node_id: u32) -> Option<&mut GlContext> {
+        if self.contexts.len() > 1 {
+            let others: usize = self
+                .contexts
+                .iter()
+                .filter(|(id, _)| **id != node_id)
+                .map(|(_, ctx)| ctx.memory_used_bytes())
+                .sum();
+            let limit = WEBGL_ISOLATE_MAX_MEMORY_BYTES.saturating_sub(others);
+            self.contexts.get_mut(&node_id)?.set_memory_limit(limit);
+        }
+        self.contexts.get_mut(&node_id).map(Box::as_mut)
     }
 
     /// Oldest context other than `node_id` that can be evicted to free isolate memory.
@@ -258,12 +283,12 @@ fn with_context<R>(
     f: impl FnOnce(&mut GlContext) -> R,
 ) -> Option<R> {
     let mut registry = handle.webgl.try_borrow_mut().ok()?;
-    let ctx = registry.contexts.get_mut(&node_id)?;
+    let ctx = registry.context_mut(node_id)?;
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| f(ctx)));
     match result {
         Ok(value) => Some(value),
         Err(_) => {
-            registry.contexts.remove(&node_id);
+            registry.release(node_id);
             None
         }
     }
@@ -334,10 +359,9 @@ fn webgl_tex_image_2d_boa_impl(
         Ok(registry) => registry,
         Err(_) => return -2,
     };
-    let Some(ctx) = registry.contexts.get_mut(&node_id) else {
+    let Some(ctx) = registry.context_mut(node_id) else {
         return -1;
     };
-    let ctx: &mut GlContext = ctx;
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         crate::js::boa_bridge::boa_with_buffer_bytes(value, elem_offset as usize, |bytes| {
             ctx.tex_image_2d(
@@ -388,10 +412,9 @@ fn webgl_tex_sub_image_2d_boa_impl(
         Ok(registry) => registry,
         Err(_) => return -2,
     };
-    let Some(ctx) = registry.contexts.get_mut(&node_id) else {
+    let Some(ctx) = registry.context_mut(node_id) else {
         return -1;
     };
-    let ctx: &mut GlContext = ctx;
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         crate::js::boa_bridge::boa_with_buffer_bytes(value, elem_offset as usize, |bytes| {
             ctx.tex_sub_image_2d(target, level, x, y, width, height, format, ty, bytes);
@@ -1235,13 +1258,12 @@ impl DomHandle {
                 .map(|(_, ctx)| ctx.memory_used_bytes())
                 .sum();
             let remaining = WEBGL_ISOLATE_MAX_MEMORY_BYTES.saturating_sub(used);
-            if remaining < WEBGL_MIN_CONTEXT_MEMORY_BYTES {
+            let full = registry.contexts.len() >= WEBGL_MAX_CONTEXTS;
+            if full || remaining < WEBGL_MIN_CONTEXT_MEMORY_BYTES {
                 let Some(victim) = registry.oldest_other_context(node_id) else {
                     return false;
                 };
                 registry.release(victim);
-                #[cfg(target_arch = "wasm32")]
-                crate::js::webgl_fastpath::release(victim);
                 continue;
             }
             let max_memory_bytes = WEBGL_MAX_MEMORY_BYTES.min(remaining);
@@ -1250,8 +1272,6 @@ impl DomHandle {
                 match registry.oldest_other_context(node_id) {
                     Some(victim) => {
                         registry.release(victim);
-                        #[cfg(target_arch = "wasm32")]
-                        crate::js::webgl_fastpath::release(victim);
                         continue;
                     }
                     // No context can be freed: fall back to the smaller advertised side.
@@ -1292,8 +1312,6 @@ impl DomHandle {
                         return false;
                     };
                     registry.release(victim);
-                    #[cfg(target_arch = "wasm32")]
-                    crate::js::webgl_fastpath::release(victim);
                 }
             }
         }
@@ -1329,18 +1347,19 @@ impl DomHandle {
         let Ok(mut registry) = self.webgl.try_borrow_mut() else {
             return -2;
         };
-        let result = match registry.contexts.get_mut(&node_id) {
+        let result = match registry.context_mut(node_id) {
             Some(ctx) => {
-                let ctx: &mut GlContext = ctx;
                 panic::catch_unwind(panic::AssertUnwindSafe(|| execute_commands(ctx, cmds)))
             }
             None => return -1,
         };
         match result {
             Ok(Ok(_)) => 0,
-            Ok(Err(_)) => -2,
-            Err(_) => {
-                registry.contexts.remove(&node_id);
+            // The shim always encodes whole commands. After a malformed one, neither the rest of
+            // the batch nor the shim's shadow state can be trusted, so the context ends as after
+            // a panic.
+            Ok(Err(_)) | Err(_) => {
+                registry.release(node_id);
                 -3
             }
         }
@@ -1366,10 +1385,9 @@ impl DomHandle {
             .last_present
             .get(&node_id)
             .map(|(w, h, hash, frame)| (*w, *h, *hash, frame.clone()));
-        let Some(ctx) = registry.contexts.get_mut(&node_id) else {
+        let Some(ctx) = registry.context_mut(node_id) else {
             return -1;
         };
-        let ctx: &mut GlContext = ctx;
         // Keep one catch_unwind in `webgl_present` so wasm32 CFGStackify never sees two regions.
         let rendered = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let dirty = ctx.take_dirty();
@@ -1383,7 +1401,7 @@ impl DomHandle {
         let rendered = match rendered {
             Ok(rendered) => rendered,
             Err(_) => {
-                registry.contexts.remove(&node_id);
+                registry.release(node_id);
                 return -3;
             }
         };
@@ -1401,9 +1419,6 @@ impl DomHandle {
             return 2;
         };
         let rgba = Arc::new(rgba);
-        registry
-            .last_present
-            .insert(node_id, (width, height, hash, Arc::downgrade(&rgba)));
         drop(registry);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
@@ -1412,6 +1427,11 @@ impl DomHandle {
         let rc = doc.kitesurf_set_canvas_image(internal_id, width, height, Arc::clone(&rgba));
         drop(doc);
         if rc >= 0 {
+            // Only a published frame counts as the last one, or its next copy would be skipped.
+            if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+                let frame = (width, height, hash, Arc::downgrade(&rgba));
+                registry.last_present.insert(node_id, frame);
+            }
             let ptr = rgba.as_ptr() as usize;
             let len = rgba.len();
             remember_presented_hash(ptr, len, hash, rgba);
@@ -1444,8 +1464,6 @@ impl DomHandle {
         if let Ok(mut registry) = self.webgl.try_borrow_mut() {
             registry.release(node_id);
         }
-        #[cfg(target_arch = "wasm32")]
-        crate::js::webgl_fastpath::release(node_id);
     }
 
     /// Registers one live context with the Boa fast path: `flush` drains the queued
@@ -2091,9 +2109,14 @@ impl DomHandle {
         with_context(self, node_id, |ctx| ctx.force_context_loss());
     }
 
+    /// False when no context is left to restore: a crash dropped it, so it stays lost.
     #[wasm_bindgen(js_name = "webglRestoreContext")]
-    pub fn webgl_restore_context(&self, node_id: u32) {
-        with_context(self, node_id, |ctx| ctx.restore_context());
+    pub fn webgl_restore_context(&self, node_id: u32) -> bool {
+        with_context(self, node_id, |ctx| {
+            ctx.restore_context();
+            !ctx.is_context_lost()
+        })
+        .unwrap_or(false)
     }
 
     #[wasm_bindgen(js_name = "webglGetTexParameter")]
@@ -2215,8 +2238,15 @@ impl DomHandle {
                 return 0;
             }
         }
-        let available = (dst.length() as usize).min(WEBGL_MAX_MEMORY_BYTES);
-        let mut bytes = dst.subarray(0, available as u32).to_vec();
+        // Copies in only the bytes the read can write, not the whole view the page passed.
+        let limit = (dst.length() as usize).min(WEBGL_MAX_MEMORY_BYTES);
+        let needed = with_context(self, node_id, |ctx| {
+            ctx.read_pixels_required_bytes(w, h, format, ty)
+        });
+        let Some(needed) = needed.flatten() else {
+            return 0;
+        };
+        let mut bytes = dst.subarray(0, limit.min(needed) as u32).to_vec();
         let written = with_context(self, node_id, |ctx| {
             ctx.read_pixels_into(x, y, w, h, format, ty, &mut bytes)
         })
@@ -3080,8 +3110,8 @@ mod tests {
         assert!(pixels.as_slice().is_empty());
     }
 
-    fn present_test_context(width: u32, height: u32, premultiplied_alpha: bool) -> GlContext {
-        GlContext::new(ContextConfig {
+    fn present_test_config(width: u32, height: u32, premultiplied_alpha: bool) -> ContextConfig {
+        ContextConfig {
             width,
             height,
             api: GlApi::WebGl1,
@@ -3091,8 +3121,36 @@ mod tests {
             premultiplied_alpha,
             preserve_drawing_buffer: true,
             max_memory_bytes: 1 << 20,
-        })
-        .expect("test context")
+        }
+    }
+
+    fn present_test_context(width: u32, height: u32, premultiplied_alpha: bool) -> GlContext {
+        GlContext::new(present_test_config(width, height, premultiplied_alpha))
+            .expect("test context")
+    }
+
+    #[test]
+    fn contexts_share_one_memory_budget_after_creation() {
+        let upload = |registry: &mut super::WebGlRegistry, node_id: u32| {
+            let ctx = registry.context_mut(node_id).expect("live context");
+            let buffer = ctx.create_buffer();
+            ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
+            ctx.buffer_data(constants::ARRAY_BUFFER, &vec![0; 60 << 20]);
+            ctx.get_error()
+        };
+        let mut registry = super::WebGlRegistry::default();
+        for node_id in [1, 2] {
+            let config = ContextConfig {
+                max_memory_bytes: super::WEBGL_MAX_MEMORY_BYTES,
+                ..present_test_config(4, 4, true)
+            };
+            let ctx = GlContext::new(config).expect("test context");
+            registry.contexts.insert(node_id, Box::new(ctx));
+        }
+        assert_eq!(upload(&mut registry, 1), constants::NO_ERROR);
+        assert_eq!(upload(&mut registry, 2), constants::OUT_OF_MEMORY);
+        registry.release(1);
+        assert_eq!(upload(&mut registry, 2), constants::NO_ERROR);
     }
 
     #[test]

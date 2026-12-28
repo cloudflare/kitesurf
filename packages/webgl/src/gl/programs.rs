@@ -102,17 +102,22 @@ fn write_depth_range_uniforms(program: &mut ProgramObject, near: f32, far: f32) 
         offsets
     };
     let values = [near, far, far - near];
-    for (index, &(vs_offset, fs_offset)) in offsets.iter().enumerate() {
-        if let Some(offset) = vs_offset {
-            if let Some(slot) = program.vs_uniforms.get_mut(usize::from(offset)) {
-                *slot = values[index];
-            }
+    let mut vs_changed = false;
+    for (value, (vs_offset, fs_offset)) in values.into_iter().zip(offsets) {
+        let vs_slot = vs_offset.and_then(|o| program.vs_uniforms.get_mut(usize::from(o)));
+        if let Some(slot) = vs_slot {
+            vs_changed |= slot.to_bits() != value.to_bits();
+            *slot = value;
         }
-        if let Some(offset) = fs_offset {
-            if let Some(slot) = program.fs_uniforms.get_mut(usize::from(offset)) {
-                *slot = values[index];
-            }
+        let fs_slot = fs_offset.and_then(|o| program.fs_uniforms.get_mut(usize::from(o)));
+        if let Some(slot) = fs_slot {
+            *slot = value;
         }
+    }
+    // Cached vertex output is keyed by these counters, so it must not outlive the old range.
+    if vs_changed {
+        program.uniform_gen = program.uniform_gen.wrapping_add(1);
+        program.vs_uniform_gen = program.vs_uniform_gen.wrapping_add(1);
     }
 }
 

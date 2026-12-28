@@ -419,6 +419,10 @@ fn plane_texture(
             texture.target,
             TextureTarget::Tex2DArray | TextureTarget::Tex3D
         );
+    // A level specified again with fewer layers must not grow back to hold a stale plane.
+    if layered && layer >= texture.level_depth(face, level) as usize {
+        return None;
+    }
     Some((texture, level, layered))
 }
 
@@ -2774,6 +2778,8 @@ impl GlContext {
         if let Some(renderbuffer) = self.renderbuffers.get_mut(&id) {
             renderbuffer.width = width as u32;
             renderbuffer.height = height as u32;
+            // Free the old store first, so replacing it never holds both at once.
+            renderbuffer.data = Vec::new();
             renderbuffer.data = vec![0; bytes];
             renderbuffer.is_float = is_float;
             renderbuffer.is_depth = is_depth;
@@ -4802,6 +4808,29 @@ impl GlContext {
                 Vec::new()
             }
         }
+    }
+
+    /// Destination bytes a `read_pixels_into` call needs, or 0 when that call will report an
+    /// error. `None`, with `OUT_OF_MEMORY` set, when a copy of them does not fit the budget.
+    pub fn read_pixels_required_bytes(
+        &mut self,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+    ) -> Option<usize> {
+        let Some(texel) = Self::read_pixel_texel_bytes(format, ty) else {
+            return Some(0);
+        };
+        let Ok(layout) = self.pack_layout(width, height, texel) else {
+            return Some(0);
+        };
+        let required = Self::pack_layout_required_bytes(&layout, texel);
+        if !self.fits_after_eviction(0, required, Some(self.bound_read_fbo)) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return None;
+        }
+        Some(required)
     }
 
     /// `glReadPixels` into a client slice, preserving skipped and padding bytes.

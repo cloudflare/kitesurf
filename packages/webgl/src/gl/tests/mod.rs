@@ -13,6 +13,7 @@ mod conformance_wave2;
 mod drawing;
 mod framebuffer_tests;
 mod renderer_conformance;
+mod security;
 mod state_tests;
 mod texture_tests;
 mod transform_feedback;

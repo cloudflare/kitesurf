@@ -3243,6 +3243,7 @@ impl GlContext {
                 .and_then(|tf| self.programs.get(&tf.program))
                 .and_then(|program| program.tf_layout.clone());
             if let Some(layout) = layout {
+                let mut captured = false;
                 for group_index in 0..self.tf_staged_groups.len() {
                     let (start, vertex_count, instance_count, stride) =
                         self.tf_staged_groups[group_index];
@@ -3263,9 +3264,21 @@ impl GlContext {
                         &mut self.buffers,
                     );
                     if written > 0 {
+                        captured = true;
                         self.tf_primitives_written_counter =
                             self.tf_primitives_written_counter.saturating_add(written);
                     }
+                }
+                // A capture writes the buffers directly, so later draws must not reuse vertices
+                // or uniform blocks cached from the old bytes.
+                let bindings = self.transform_feedbacks.get(&bound).map(|tf| tf.bindings);
+                for binding in bindings
+                    .iter()
+                    .flatten()
+                    .filter(|b| captured && b.buffer != 0)
+                {
+                    self.bump_buffer_version(binding.buffer);
+                    self.note_buffer_mutation(binding.buffer, constants::TRANSFORM_FEEDBACK_BUFFER);
                 }
             }
         }

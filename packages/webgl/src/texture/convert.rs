@@ -511,9 +511,12 @@ pub(super) fn pack_decoded(
         let TexelData::F32(d) = &data else {
             return data;
         };
+        // Compares bits: a NaN depth must pack too, or it stores four times what was charged.
         let packed = d.len() >= texels * 4
-            && d.chunks_exact(4)
-                .all(|px| px[0] == px[1] && px[0] == px[2] && px[3] == 1.0);
+            && d.chunks_exact(4).all(|px| {
+                let depth = px[0].to_bits();
+                depth == px[1].to_bits() && depth == px[2].to_bits() && px[3] == 1.0
+            });
         if !packed {
             return data;
         }

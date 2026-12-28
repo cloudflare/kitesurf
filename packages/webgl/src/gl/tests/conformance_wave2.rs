@@ -1406,6 +1406,61 @@ fn vrs_sampler_helper_flags_nearest_compare_and_integer_samplers() {
     );
 }
 
+#[test]
+fn a_feedback_capture_drops_vertices_cached_from_the_buffer_it_wrote() {
+    let mut ctx = context(GlApi::WebGl2);
+    let draw_vs = "#version 300 es\nlayout(location = 0) in vec2 a_pos;\n\
+        void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }";
+    let draw = link(&mut ctx, draw_vs, TF_FS);
+    let capture_vs = "#version 300 es\nout vec2 moved;\n\
+        void main(){ moved = vec2(-2.0); gl_Position = vec4(0.0); }";
+    let capture = tf_program(
+        &mut ctx,
+        capture_vs,
+        &["moved"],
+        constants::SEPARATE_ATTRIBS,
+    );
+    let points: Vec<u8> = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    ctx.buffer_data(constants::ARRAY_BUFFER, &points);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 0, 0);
+    let frame = |ctx: &mut GlContext| {
+        ctx.use_program(draw);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.read_pixels(2, 2, 1, 1)
+    };
+    assert_eq!(frame(&mut ctx), vec![255; 4]);
+    assert_eq!(frame(&mut ctx), vec![255; 4]);
+    assert_eq!(ctx.clip_cache_hits, 1, "the unchanged buffer is reused");
+
+    let empty = ctx.create_vertex_array();
+    ctx.bind_vertex_array(empty);
+    ctx.bind_buffer(constants::ARRAY_BUFFER, 0);
+    let feedback = ctx.create_transform_feedback();
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, feedback);
+    ctx.bind_buffer_base(constants::TRANSFORM_FEEDBACK_BUFFER, 0, vbo);
+    ctx.use_program(capture);
+    ctx.enable(constants::RASTERIZER_DISCARD);
+    ctx.begin_transform_feedback(constants::POINTS);
+    ctx.draw_arrays(constants::POINTS, 0, 3);
+    ctx.end_transform_feedback();
+    ctx.disable(constants::RASTERIZER_DISCARD);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_buffer(constants::TRANSFORM_FEEDBACK_BUFFER, 0);
+    ctx.bind_transform_feedback(constants::TRANSFORM_FEEDBACK, 0);
+    ctx.bind_vertex_array(0);
+
+    assert_eq!(frame(&mut ctx), vec![0, 0, 0, 255]);
+}
+
 const TF_FS: &str = "#version 300 es\nprecision mediump float;\n\
     out vec4 out_color;\nvoid main(void) { out_color = vec4(1.0); }";
 

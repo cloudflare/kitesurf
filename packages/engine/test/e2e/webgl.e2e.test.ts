@@ -586,3 +586,43 @@ test.for(["image", "bitmap", "canvas"] as const)(
     expect(await uploadedTexel(page, redirect("https://ks-other.invalid"), path)).toBeNull();
   },
 );
+
+test("a page that creates too many contexts loses the oldest one", async ({ page }) => {
+  await setContent(page, CANVAS_HTML);
+  const lost = await page.evaluate(() => {
+    const create = (): WebGLRenderingContext => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const gl = canvas.getContext("webgl");
+      if (!gl) throw new Error("WebGL 1 context is unavailable");
+      return gl;
+    };
+    const contexts = Array.from({ length: 16 }, create);
+    const before = contexts.map((gl) => gl.isContextLost());
+    contexts.push(create());
+    return { before, after: contexts.map((gl) => gl.isContextLost()) };
+  });
+  expect(lost.before).toEqual(Array(16).fill(false));
+  expect(lost.after).toEqual([true, ...Array(16).fill(false)]);
+});
+
+test("readPixels writes only the rows it reads into a larger view", async ({ page }) => {
+  await setContent(page, CANVAS_HTML);
+  const read = await page.evaluate(() => {
+    const gl = document.createElement("canvas").getContext("webgl");
+    if (!gl) throw new Error("WebGL 1 context is unavailable");
+    gl.clearColor(1, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const view = new Uint8Array(64).fill(7);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 8);
+    gl.readPixels(0, 0, 1, 2, gl.RGBA, gl.UNSIGNED_BYTE, view);
+    return { error: gl.getError(), head: Array.from(view.subarray(0, 13)), tail: view[63] };
+  });
+  // The row stride is 8, so bytes 4 to 7 are padding and keep their values.
+  expect(read).toEqual({
+    error: 0,
+    head: [255, 0, 0, 255, 7, 7, 7, 7, 255, 0, 0, 255, 7],
+    tail: 7,
+  });
+});

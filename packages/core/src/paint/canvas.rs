@@ -145,8 +145,6 @@ impl DomHandle {
         if let Ok(mut reg) = self.webgl.try_borrow_mut() {
             reg.release(node_id);
         }
-        #[cfg(target_arch = "wasm32")]
-        crate::js::webgl_fastpath::release(node_id);
     }
 
     #[wasm_bindgen(

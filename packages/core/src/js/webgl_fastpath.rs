@@ -757,9 +757,8 @@ fn run_gl_fast_dyn(node_id: u32, f: &mut dyn FnMut(&mut GlContext)) -> Option<()
             .and_then(|binding| binding.webgl.upgrade())
     })?;
     let mut registry = registry.try_borrow_mut().ok()?;
-    let result = match registry.contexts.get_mut(&node_id) {
+    let result = match registry.context_mut(node_id) {
         Some(ctx) if !ctx.is_context_lost() => {
-            let ctx: &mut GlContext = ctx;
             panic::catch_unwind(panic::AssertUnwindSafe(|| f(ctx)))
         }
         _ => return None,
@@ -767,7 +766,7 @@ fn run_gl_fast_dyn(node_id: u32, f: &mut dyn FnMut(&mut GlContext)) -> Option<()
     match result {
         Ok(()) => Some(()),
         Err(_) => {
-            registry.contexts.remove(&node_id);
+            registry.release(node_id);
             None
         }
     }

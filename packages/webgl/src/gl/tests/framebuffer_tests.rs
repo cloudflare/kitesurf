@@ -2849,6 +2849,7 @@ fn force_context_loss_stops_draws_until_restored() {
     );
     ctx.restore_context();
     assert!(!ctx.is_context_lost());
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
     ctx.clear(constants::COLOR_BUFFER_BIT);
     assert_eq!(&ctx.framebuffer_rgba8()[0..3], &[255, 0, 0]);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);

@@ -37,17 +37,18 @@ impl BuildHasher for IdBuildHasher {
 }
 
 /// Object-id registry, avoiding SipHash on sequential internal ids in hot draw lookups.
-/// Ids `1..=MAX_FLAT_ID` hit a flat slab; id 0 and synthetic ids use a sparse map.
+/// Ids `1..=MAX_FLAT_ID` hit a flat slab; id 0 and synthetic ids use a sparse map. Ids are never
+/// reused, so values are boxed: a deleted object keeps one pointer here, not its full size.
 #[derive(Clone, Debug)]
 pub(super) struct IdMap<V> {
-    slots: Vec<Option<(u32, V)>>,
+    slots: Vec<Option<Box<(u32, V)>>>,
     len: usize,
     // Boxed so the rare overflow costs `IdMap` one pointer.
     #[allow(clippy::box_collection)]
     overflow: Option<Box<HashMap<u32, V, IdBuildHasher>>>,
 }
 
-const MAX_FLAT_ID: u32 = 131_072;
+const MAX_FLAT_ID: u32 = 32_768;
 
 const fn flat_index(id: u32) -> Option<usize> {
     if id == 0 || id > MAX_FLAT_ID {
@@ -70,7 +71,7 @@ impl<V> IdMap<V> {
     #[inline(always)]
     pub(super) fn get(&self, id: &u32) -> Option<&V> {
         match flat_index(*id) {
-            Some(index) => self.slots.get(index)?.as_ref().map(|(_, value)| value),
+            Some(index) => self.slots.get(index)?.as_deref().map(|(_, value)| value),
             None => self.overflow.as_ref()?.get(id),
         }
     }
@@ -78,7 +79,11 @@ impl<V> IdMap<V> {
     #[inline(always)]
     pub(super) fn get_mut(&mut self, id: &u32) -> Option<&mut V> {
         match flat_index(*id) {
-            Some(index) => self.slots.get_mut(index)?.as_mut().map(|(_, value)| value),
+            Some(index) => self
+                .slots
+                .get_mut(index)?
+                .as_deref_mut()
+                .map(|(_, value)| value),
             None => self.overflow.as_mut()?.get_mut(id),
         }
     }
@@ -98,20 +103,25 @@ impl<V> IdMap<V> {
         if index >= self.slots.len() {
             self.slots.resize_with(index + 1, || None);
         }
-        let previous = self.slots[index].replace((id, value));
+        let previous = self.slots[index].replace(Box::new((id, value)));
         self.len += usize::from(previous.is_none());
-        previous.map(|(_, value)| value)
+        previous.map(|entry| entry.1)
     }
 
     pub(super) fn remove(&mut self, id: &u32) -> Option<V> {
         let Some(index) = flat_index(*id) else {
-            let removed = self.overflow.as_mut()?.remove(id);
-            self.len -= usize::from(removed.is_some());
-            return removed;
+            let map = self.overflow.as_mut()?;
+            let removed = map.remove(id)?;
+            // Deleted objects are no longer charged, so their buckets must go too.
+            if map.capacity() > 64 && map.len() < map.capacity() / 4 {
+                map.shrink_to(map.len() * 2);
+            }
+            self.len -= 1;
+            return Some(removed);
         };
-        let (_, value) = self.slots.get_mut(index)?.take()?;
+        let entry = self.slots.get_mut(index)?.take()?;
         self.len -= 1;
-        Some(value)
+        Some(entry.1)
     }
 
     #[inline(always)]
@@ -124,6 +134,12 @@ impl<V> IdMap<V> {
         self.len == 0
     }
 
+    /// Bytes the flat slab itself holds, which grow with every id ever issued.
+    #[cfg(test)]
+    pub(super) fn slab_bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<Option<Box<(u32, V)>>>()
+    }
+
     #[allow(dead_code)]
     pub(super) fn clear(&mut self) {
         self.slots.clear();
@@ -132,13 +148,17 @@ impl<V> IdMap<V> {
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
-        let flat = self.slots.iter().flatten().map(|(id, v)| (id, v));
+        let flat = self
+            .slots
+            .iter()
+            .flatten()
+            .map(|entry| (&entry.0, &entry.1));
         flat.chain(self.overflow.iter().flat_map(|map| map.iter()))
     }
 
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut V)> {
         let flat = self.slots.iter_mut().filter_map(|slot| {
-            let (id, value) = slot.as_mut()?;
+            let (id, value) = slot.as_deref_mut()?;
             Some((&*id, value))
         });
         flat.chain(self.overflow.iter_mut().flat_map(|map| map.iter_mut()))
@@ -158,7 +178,7 @@ impl<V> IdMap<V> {
 }
 
 pub(super) struct IdMapIter<'a, V> {
-    flat: core::slice::Iter<'a, Option<(u32, V)>>,
+    flat: core::slice::Iter<'a, Option<Box<(u32, V)>>>,
     overflow: Option<std::collections::hash_map::Iter<'a, u32, V>>,
 }
 
@@ -170,7 +190,7 @@ impl<'a, V> Iterator for IdMapIter<'a, V> {
             .by_ref()
             .flatten()
             .next()
-            .map(|(id, value)| (id, value))
+            .map(|entry| (&entry.0, &entry.1))
             .or_else(|| self.overflow.as_mut().and_then(Iterator::next))
     }
 }
@@ -1905,9 +1925,14 @@ pub(super) fn fs_spec_slots(
 /// Heap bytes retained by one optimized shader's opcode, initializer, constant and reflection
 /// vectors.
 pub(super) fn compiled_shader_bytes(shader: &CompiledShader) -> usize {
+    // The VM grows its register file past the fixed slots to fit the largest shader.
+    let extra_regs = shader
+        .num_regs
+        .saturating_sub(crate::shader::vm::FAST_REG_CAP);
     shader.compiled_op_bytes()
         + shader.const_pool.capacity() * size_of::<u32>()
         + reflection_bytes(&shader.reflection)
+        + extra_regs * size_of::<Lane16>()
 }
 
 /// Heap bytes retained by one linked program's bytecode and link tables, names included.
@@ -2437,6 +2462,20 @@ impl ClipKey {
 #[cfg(test)]
 mod tests {
     use super::IdMap;
+
+    #[test]
+    fn deleting_sparse_ids_returns_their_buckets() {
+        let mut map: IdMap<[u64; 8]> = IdMap::default();
+        let ids = super::MAX_FLAT_ID + 1..super::MAX_FLAT_ID + 10_001;
+        for id in ids.clone() {
+            map.insert(id, [u64::from(id); 8]);
+        }
+        for id in ids.clone().skip(1) {
+            assert_eq!(map.remove(&id), Some([u64::from(id); 8]));
+        }
+        assert_eq!(map.get(&ids.start), Some(&[u64::from(ids.start); 8]));
+        assert!(map.overflow.is_some_and(|map| map.capacity() <= 64));
+    }
 
     #[test]
     fn flat_ids_round_trip_and_sparse_ids_overflow() {
