@@ -29,13 +29,16 @@ pub(super) fn array_from(
     let plain_target =
         this.as_object() == vm.intrinsics.array_ctor || !value_is_constructor(vm, this);
     if mapfn.is_undefined() && plain_target {
-        let collected = with_roots(vm, |vm| {
-            vm.root_temp(items);
-            crate::vm::collect_plain(vm, host, items)
-        })?;
-        if let Some(array) = collected {
-            return Ok(array);
+        if can_collect_plain(vm, items) {
+            let collected = with_roots(vm, |vm| {
+                vm.root_temp(items);
+                crate::vm::collect_plain(vm, host, items)
+            })?;
+            if let Some(array) = collected {
+                return Ok(array);
+            }
         }
+        return from_plain_unmapped(vm, host, items, this);
     }
     if let Some(set_id) = items.as_object()
         && !mapfn.is_undefined()
@@ -59,38 +62,6 @@ pub(super) fn array_from(
         }
         if !method.is_nullish() {
             vm.root_temp(method);
-            if mapfn.is_undefined() && plain_target {
-                let iterator = vm.call_value(method, items, &[], host)?;
-                vm.root_temp(iterator);
-                if !iterator.is_object() {
-                    return Err(err(ErrorKind::TypeError, "iterator is not an object"));
-                }
-                let next = get_property(vm, host, iterator, Atom::NEXT)?;
-                if !is_callable(vm, next) {
-                    return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
-                }
-                vm.root_temp(next);
-                let mut out = Vec::new();
-                if crate::vm::collect_js_iterator(vm, host, iterator, next, &mut out)? {
-                    let kind = array_ops::kind_from_values_owned(out);
-                    // `new_array` allocates the array after its elements, so values in `kind`
-                    // must stay rooted here even if `collect_js_iterator` popped its roots.
-                    root_kind_values(vm, &kind);
-                    return Ok(crate::vm::new_array(vm, kind));
-                }
-                let target = array_with_len(vm, 0)?;
-                vm.root_temp(target);
-                from_iterable_loop(
-                    vm,
-                    host,
-                    iterator,
-                    next,
-                    Value::UNDEFINED,
-                    Value::UNDEFINED,
-                    target,
-                )?;
-                return Ok(target);
-            }
             let target = if value_is_constructor(vm, this) {
                 construct_value_inner(vm, host, this, &[])?
             } else {
@@ -103,6 +74,77 @@ pub(super) fn array_from(
             return Ok(target);
         }
         from_array_like(vm, host, items, mapfn, this_arg, this)
+    })
+}
+
+/// Rejects ordinary objects without elements or built-in iterator shapes so custom iterables
+/// skip `collect_plain`'s five built-in checks before entering the iterator protocol.
+#[inline(always)]
+pub(crate) fn can_collect_plain(vm: &Vm, items: Value) -> bool {
+    let Some(id) = items.as_object() else {
+        return items.as_string().is_some();
+    };
+    let header = vm.heap.header(id);
+    header.kind != crate::heap::ObjectKind::Ordinary
+        || header.shape == crate::value::ShapeId::DICT
+        || Some(header.shape) == vm.intrinsics.array_iterator_shape
+        || header.elements.is_some()
+}
+
+/// Handles unmapped `Array.from(items)` for a plain target after `collect_plain` did not
+/// apply, so `start_array_from` avoids falling back through `call_native_slow`.
+#[inline(never)]
+pub(crate) fn from_plain_unmapped(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    this: Value,
+) -> R<Value> {
+    with_roots(vm, |vm| {
+        vm.root_temp(items);
+        vm.root_temp(this);
+        let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
+        let method = get_property(vm, host, items, iterator_atom)?;
+        if !method.is_nullish() && !is_callable(vm, method) {
+            return Err(err(
+                ErrorKind::TypeError,
+                "iterator method is not a function",
+            ));
+        }
+        if !method.is_nullish() {
+            vm.root_temp(method);
+            let iterator = vm.call_value(method, items, &[], host)?;
+            vm.root_temp(iterator);
+            if !iterator.is_object() {
+                return Err(err(ErrorKind::TypeError, "iterator is not an object"));
+            }
+            let next = get_property(vm, host, iterator, Atom::NEXT)?;
+            if !is_callable(vm, next) {
+                return Err(err(ErrorKind::TypeError, "iterator next is not callable"));
+            }
+            vm.root_temp(next);
+            let mut out = Vec::new();
+            if crate::vm::collect_js_iterator(vm, host, iterator, next, &mut out)? {
+                let kind = array_ops::kind_from_values_owned(out);
+                // `new_array` allocates the array after its elements, so values in `kind`
+                // must stay rooted here even if `collect_js_iterator` popped its roots.
+                root_kind_values(vm, &kind);
+                return Ok(crate::vm::new_array(vm, kind));
+            }
+            let target = array_with_len(vm, 0)?;
+            vm.root_temp(target);
+            from_iterable_loop(
+                vm,
+                host,
+                iterator,
+                next,
+                Value::UNDEFINED,
+                Value::UNDEFINED,
+                target,
+            )?;
+            return Ok(target);
+        }
+        from_array_like(vm, host, items, Value::UNDEFINED, Value::UNDEFINED, this)
     })
 }
 
@@ -926,6 +968,33 @@ mod tests {
         ].join("|")
         "#,
             "item:0,item:1,item:2,item:3|only:3|obj:0,obj:1,obj:2,obj:3",
+        );
+    }
+
+    #[test]
+    fn array_from_shortcut_handles_custom_iterators_array_likes_and_errors() {
+        check(
+            r#"const range = {
+            [Symbol.iterator]: () => {
+                let i = 0;
+                return { next: () => (i < 12 ? { value: i++, done: false } : { done: true }) };
+            },
+        };
+        const direct = Array.from(range).join(","), un = Array.from(range, undefined).join(",");
+        const bare = Array.from({ length: 3 });
+        const like = bare.length + ":" + (0 in bare && bare[0] === undefined && 2 in bare);
+        const withElements = Array.from({ 0: "x", 1: "y", length: 2 }).join(",");
+        let nonCallable = "", throwing = "";
+        try { Array.from({ [Symbol.iterator]: 123 }); } catch (e) { nonCallable = e.name; }
+        const badNext = { [Symbol.iterator]: () => ({ next() { throw new RangeError("stop"); } }) };
+        try { Array.from(badNext); } catch (e) { throwing = e.name + ":" + e.message; }
+        const generator = { [Symbol.iterator]: () => (function* () { yield "a"; yield "b"; })() };
+        const primitives = Array.from(42).length + ":" + Array.from("hi").join(",");
+        [direct, un, like, withElements, nonCallable, throwing,
+            Array.from(generator).join(","), primitives].join("|")
+        "#,
+            "0,1,2,3,4,5,6,7,8,9,10,11|0,1,2,3,4,5,6,7,8,9,10,11|\
+             3:true|x,y|TypeError|RangeError:stop|a,b|0:h,i",
         );
     }
 }
