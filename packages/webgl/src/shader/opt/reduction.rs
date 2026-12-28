@@ -664,15 +664,13 @@ fn pack_seed_block(
         return Some(base);
     }
     let total = u16::try_from(key.len()).ok()?;
-    let end = u32::from(*fresh).checked_add(u32::from(total))?;
-    if end > u32::from(u16::MAX) + 1 {
-        return None;
-    }
+    // The next free register must stay representable, or a later block would reuse register 0.
+    let end = fresh.checked_add(total)?;
     let base = *fresh;
-    for (k, &bits) in key.iter().enumerate() {
-        created.push((base.wrapping_add(k as u16), f32::from_bits(bits)));
+    for (register, &bits) in (base..end).zip(key) {
+        created.push((register, f32::from_bits(bits)));
     }
-    *fresh = base.wrapping_add(total);
+    *fresh = end;
     packed.insert(key.to_vec(), base);
     Some(base)
 }

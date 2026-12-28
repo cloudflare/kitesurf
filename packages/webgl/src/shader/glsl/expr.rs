@@ -208,7 +208,7 @@ impl Compiler {
         if self.is_void_value(v) {
             return Err("',' cannot operate on void".into());
         }
-        if self.type_contains_array(&v.ty) {
+        if self.b.type_contains_array(&v.ty) {
             return Err(format!("',' cannot operate on {}", v.ty));
         }
         Ok(())
@@ -256,12 +256,12 @@ impl Compiler {
                 let rhs = self.assign()?;
                 match op {
                     AssignOp::Plain => {
-                        if self.type_contains_sampler(&place.ty()) {
+                        if self.b.type_contains_sampler(&place.ty()) {
                             return Err("a struct containing a sampler cannot be assigned".into());
                         }
                         if self.version == Version::Essl100
                             && matches!(place.ty(), Ty::Struct { .. })
-                            && self.type_contains_array(&place.ty())
+                            && self.b.type_contains_array(&place.ty())
                         {
                             return Err(
                                 "a struct containing an array cannot be assigned in GLSL ES 1.00"
@@ -540,7 +540,7 @@ impl Compiler {
         if self.is_void_value(v) {
             return Err("'?:' cannot operate on void".into());
         }
-        if self.type_contains_array(&v.ty) {
+        if self.b.type_contains_array(&v.ty) {
             return Err(format!("'?:' cannot operate on {}", v.ty));
         }
         Ok(())
@@ -813,13 +813,13 @@ impl Compiler {
             if lhs.ty != rhs.ty {
                 return Err(err_compare_types(&lhs.ty, &rhs.ty));
             }
-            if self.type_contains_sampler(&lhs.ty) {
+            if self.b.type_contains_sampler(&lhs.ty) {
                 return Err(format!(
                     "'==' and '!=' cannot compare a value containing a sampler ({})",
                     lhs.ty
                 ));
             }
-            if self.version != Version::Essl300 && self.type_contains_array(&lhs.ty) {
+            if self.version != Version::Essl300 && self.b.type_contains_array(&lhs.ty) {
                 return Err(format!("'==' and '!=' cannot compare {}", lhs.ty));
             }
             lhs = self.compare_values(cmp, &lhs, &rhs)?;
@@ -1611,10 +1611,11 @@ impl Compiler {
             .get(open + 1..name.len() - 1)
             .and_then(|text| text.parse::<i64>().ok())
             .ok_or_else(|| err_unknown_sampler(name))?;
-        if i < 0 || i as u32 >= len {
-            return Err(err_sampler_index(i, base_name));
-        }
-        let slot = base.checked_add(i as u8).ok_or("too many samplers")?;
+        let index = u8::try_from(i)
+            .ok()
+            .filter(|&index| u32::from(index) < len)
+            .ok_or_else(|| err_sampler_index(i, base_name))?;
+        let slot = base.checked_add(index).ok_or("too many samplers")?;
         Ok((slot, kind))
     }
 
@@ -1695,7 +1696,7 @@ impl Compiler {
                 continue;
             }
             args.push(match param.qual {
-                ParamQual::In if self.type_contains_sampler(&param.ty) => {
+                ParamQual::In if self.b.type_contains_sampler(&param.ty) => {
                     let start = self.toks.pos;
                     let path = self.consume_sampler_name()?;
                     let end = self.toks.pos;
@@ -1822,12 +1823,17 @@ impl Compiler {
                             &place.ty(),
                         ));
                     }
-                    let temp = self.b.alloc(&param.ty);
-                    if param.qual != ParamQual::Out {
+                    // Registers keep the previous draw's values, so an `out` parameter the
+                    // function never writes starts at zero. `declare` copies into fresh ones.
+                    let temp = if param.qual == ParamQual::Out {
+                        self.b.zero(&param.ty)
+                    } else {
+                        let temp = self.b.alloc(&param.ty);
                         let initial = self.b.load(&place)?;
                         let temp_place = self.b.place_of(&temp);
                         self.b.store(&temp_place, &initial)?;
-                    }
+                        temp
+                    };
                     let binding = self.b.declare(param.name.clone(), temp, true);
                     if param.unsigned {
                         self.mark_unsigned(&binding.val);

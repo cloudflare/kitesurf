@@ -197,7 +197,7 @@ impl Compiler {
             validate_user_ident(&name, self.version, self.ident_limit)?;
         }
         if let Some(ret) = &ret {
-            if self.version == Version::Essl100 && self.type_contains_array(ret) {
+            if self.version == Version::Essl100 && self.b.type_contains_array(ret) {
                 return Err(format!(
                     "a GLSL ES 1.00 function cannot return '{name}' type {ret}: it contains an array"
                 ));
@@ -1236,7 +1236,7 @@ impl Compiler {
                     ));
                 }
                 Ty::Struct { .. }
-                    if matches!(ty, Ty::Array { .. }) || self.type_contains_array(elem) =>
+                    if matches!(ty, Ty::Array { .. }) || self.b.type_contains_array(elem) =>
                 {
                     return Err(format!(
                         "a struct varying {direction} cannot be an array or contain one"
@@ -2035,7 +2035,7 @@ impl Compiler {
         if self.version == Version::Essl100 {
             let depth = 1 + fields
                 .iter()
-                .map(|f| self.type_struct_depth(&f.ty))
+                .map(|f| self.b.struct_depth(&f.ty))
                 .max()
                 .unwrap_or(0);
             if depth > 4 {
@@ -2474,24 +2474,6 @@ impl Compiler {
         explicit
             .or(self.current_precision().samplers[kind as usize])
             .ok_or_else(|| format!("sampler type '{type_name}' needs a precision qualifier"))
-    }
-
-    /// Number of nested struct levels in `ty`; a non-struct type has depth 0.
-    fn type_struct_depth(&self, ty: &Ty) -> u16 {
-        let mut elem = ty;
-        while let Ty::Array { elem: inner, .. } = elem {
-            elem = inner;
-        }
-        let Some(def) = self.b.struct_def(elem) else {
-            return 0;
-        };
-        let inner = def
-            .fields
-            .iter()
-            .map(|field| self.type_struct_depth(&field.ty))
-            .max()
-            .unwrap_or(0);
-        1 + inner
     }
 
     pub(crate) fn is_qualifier(word: &[u8], version: Version) -> bool {

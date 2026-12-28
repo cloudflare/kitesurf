@@ -6,6 +6,9 @@
 
 use super::*;
 
+/// Most `u64` words the span dataflow may hold, which is 8 MiB.
+const MAX_UNIFORM_STATE_WORDS: usize = 1 << 20;
+
 /// Buffers the passes reuse across one compile. Each pass resets the buffer it borrows, so a
 /// shader that runs thirty passes allocates one register-sized table instead of thirty and
 /// `dlmalloc` keeps fewer freed chunks live in the wasm heap.
@@ -284,6 +287,10 @@ pub(super) fn emit_uniform_spans(shader: &mut CompiledShader, scratch: &mut Scra
     // 2. Greatest fixed point: constants, uniforms and setup outputs start uniform; every write
     //    that is not a uniform-preserving op over uniform reads under uniform conditions clears it.
     let words = shader.num_regs.div_ceil(64);
+    // The table is quadratic in the shader size, so a huge shader runs without spans instead.
+    if blocks.len().saturating_mul(words) > MAX_UNIFORM_STATE_WORDS {
+        return;
+    }
     let mut regs = vec![false; shader.num_regs];
     for &(r, _) in &shader.const_inits {
         set_flag(&mut regs, r, true);

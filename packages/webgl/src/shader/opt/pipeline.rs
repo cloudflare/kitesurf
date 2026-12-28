@@ -683,15 +683,17 @@ pub(super) fn reduce_uniform_divs(shader: &mut CompiledShader) {
                 let one = match one_reg {
                     Some(r) => r,
                     None => {
-                        let r = next as u16;
-                        next += 1;
+                        let Some(r) = alloc_fresh(&mut next, 1) else {
+                            break;
+                        };
                         shader.const_inits.push((r, 1.0));
                         one_reg = Some(r);
                         r
                     }
                 };
-                let r = next as u16;
-                next += 1;
+                let Some(r) = alloc_fresh(&mut next, 1) else {
+                    break;
+                };
                 shader.setup_ops.push(Op::Div { dst: r, a: one, b });
                 inv_cache.insert(b, r);
                 r

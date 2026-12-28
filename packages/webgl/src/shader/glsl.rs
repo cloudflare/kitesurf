@@ -723,32 +723,6 @@ impl Compiler {
         self.prelude_depth > 0
     }
 
-    /// True when `ty` is an array or a struct containing an array field, recursively.
-    pub(super) fn type_contains_array(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Array { .. } => true,
-            Ty::Struct { .. } => self.b.struct_def(ty).is_some_and(|def| {
-                def.fields
-                    .iter()
-                    .any(|field| self.type_contains_array(&field.ty))
-            }),
-            _ => false,
-        }
-    }
-
-    /// True when `ty` is a struct or array that contains a sampler field at any depth.
-    pub(super) fn type_contains_sampler(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Array { elem, .. } => self.type_contains_sampler(elem),
-            Ty::Struct { .. } => self.b.struct_def(ty).is_some_and(|def| {
-                def.fields
-                    .iter()
-                    .any(|field| field.sampler.is_some() || self.type_contains_sampler(&field.ty))
-            }),
-            _ => false,
-        }
-    }
-
     /// Enters one nesting level; the caller must pair it with `leave_depth`.
     pub(super) fn enter_depth(&mut self) -> Result<(), String> {
         if self.depth >= MAX_PARSE_DEPTH {

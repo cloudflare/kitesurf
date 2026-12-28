@@ -47,6 +47,15 @@ pub enum Ty {
 }
 
 impl Ty {
+    /// The element type under every array level of this type.
+    fn innermost(&self) -> &Ty {
+        let mut ty = self;
+        while let Ty::Array { elem, .. } = ty {
+            ty = elem;
+        }
+        ty
+    }
+
     pub const FLOAT: Ty = Ty::Vec(Kind::Float, 1);
     pub const INT: Ty = Ty::Vec(Kind::Int, 1);
     pub const BOOL: Ty = Ty::Vec(Kind::Bool, 1);
@@ -400,6 +409,9 @@ pub struct StructFieldInit {
     pub sampler: Option<SamplerKind>,
 }
 
+/// Most struct levels in one type, so code that walks a type cannot overflow the stack.
+const MAX_STRUCT_DEPTH: u16 = 32;
+
 #[derive(Clone, Debug)]
 pub struct StructDef {
     pub name: String,
@@ -407,6 +419,11 @@ pub struct StructDef {
     pub lanes: usize,
     /// Source token index where the struct was declared; zero for builtins.
     pub decl_pos: usize,
+    /// Struct levels including this one. This and the flags below cover every nested field, so
+    /// no caller has to walk the type.
+    depth: u16,
+    contains_array: bool,
+    contains_sampler: bool,
 }
 
 #[derive(Clone)]
@@ -912,10 +929,16 @@ impl Builder {
         decl_pos: usize,
     ) -> Result<(Ty, u16), String> {
         let mut offset = 0;
+        let mut depth = 1;
+        let mut contains_array = false;
+        let mut contains_sampler = false;
         let mut resolved = Vec::with_capacity(fields.len());
         for field in fields {
             let start = offset;
             offset += field.ty.lanes();
+            depth = depth.max(1 + self.struct_depth(&field.ty));
+            contains_array |= self.type_contains_array(&field.ty);
+            contains_sampler |= field.sampler.is_some() || self.type_contains_sampler(&field.ty);
             resolved.push(StructField {
                 name: field.name,
                 ty: field.ty,
@@ -925,16 +948,41 @@ impl Builder {
                 sampler: field.sampler,
             });
         }
+        if depth > MAX_STRUCT_DEPTH {
+            return Err(format!(
+                "struct '{name}' nesting depth {depth} exceeds the maximum of {MAX_STRUCT_DEPTH}"
+            ));
+        }
         let lanes = u16::try_from(offset)
             .map_err(|_| format!("struct '{name}' needs {offset} scalars; the limit is 65535"))?;
-        let id = self.structs.len() as u16;
+        let id = u16::try_from(self.structs.len())
+            .map_err(|_| format!("struct '{name}' is past the limit of 65536 structs"))?;
         self.structs.push(StructDef {
             name: name.to_string(),
             fields: resolved,
             lanes: offset,
             decl_pos,
+            depth,
+            contains_array,
+            contains_sampler,
         });
         Ok((Ty::Struct { id, lanes }, id))
+    }
+
+    /// Struct levels in `ty`; a type without structs has depth 0.
+    pub fn struct_depth(&self, ty: &Ty) -> u16 {
+        self.struct_def(ty.innermost()).map_or(0, |def| def.depth)
+    }
+
+    /// True when `ty` is an array or a struct with an array at any depth.
+    pub fn type_contains_array(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Array { .. }) || self.struct_def(ty).is_some_and(|def| def.contains_array)
+    }
+
+    /// True when `ty` is, or is an array of, a struct with a sampler at any depth.
+    pub fn type_contains_sampler(&self, ty: &Ty) -> bool {
+        self.struct_def(ty.innermost())
+            .is_some_and(|def| def.contains_sampler)
     }
 
     pub fn struct_named(&self, name: &str) -> Option<Ty> {

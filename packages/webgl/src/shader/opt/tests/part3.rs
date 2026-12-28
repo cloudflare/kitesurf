@@ -1848,6 +1848,24 @@ pub(super) fn reduces_a_division_by_a_setup_computed_value() {
 }
 
 #[test]
+pub(super) fn reciprocals_stop_at_the_end_of_the_register_space() {
+    let divide = |dst, b| Op::Div { dst, a: 1, b };
+    let mut shader = compiled(
+        vec![divide(10, 5), divide(11, 6), divide(12, 7)],
+        65_534,
+        Vec::new(),
+    );
+    shader.uniform_inits = vec![(5, 0), (6, 1), (7, 2)];
+
+    super::pipeline::reduce_uniform_divs(&mut shader);
+
+    assert_eq!(shader.num_regs, 65_536);
+    let divisions = |ops: &[Op]| ops.iter().filter(|op| matches!(op, Op::Div { .. })).count();
+    assert_eq!(divisions(&shader.setup_ops), 1);
+    assert_eq!(divisions(&shader.ops), 2, "{:?}", shader.ops);
+}
+
+#[test]
 pub(super) fn division_by_a_setup_value_matches_the_unoptimized_shader() {
     // d = u0 * u1 is hoisted; out = v0 / d.
     let mut body = vec![
