@@ -5926,10 +5926,20 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    if (pixels === null || typeof pixels !== "object") return;
+    if (pixels === null) {
+      this.#setError(C1.INVALID_VALUE);
+      return;
+    }
+    if (typeof pixels !== "object") return;
     const destinationOffset = toIndex(dstOffset);
     const view = ArrayBuffer.isView(pixels) ? pixels : null;
-    if (view !== null && !viewMatchesGlType(view, toInt(type), this.#webgl2)) {
+    const glType = toInt(type);
+    // Color reads never accept the combined depth-stencil types, whatever the view.
+    if (glType === C2.UNSIGNED_INT_24_8 || glType === C2.FLOAT_32_UNSIGNED_INT_24_8_REV) {
+      this.#setError(C1.INVALID_ENUM);
+      return;
+    }
+    if (view !== null && !viewMatchesGlType(view, glType, this.#webgl2)) {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }

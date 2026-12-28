@@ -5740,6 +5740,19 @@ it("wires uniform block reflection and fragment output queries to the bridge", (
   expect(names).toEqual(["outColor", "gl_FragColor"]);
 });
 
+it("rejects a null readPixels destination and the combined depth-stencil read types", () => {
+  const gl = context();
+  const read = (type: number, pixels: ArrayBufferView | null): number => {
+    gl.readPixels(0, 0, 1, 1, 6408, type, pixels);
+    return gl.getError();
+  };
+  expect(read(5121, null)).toBe(constant(gl, "INVALID_VALUE"));
+  expect(read(0x8dad, new Uint8Array(32))).toBe(constant(gl, "INVALID_ENUM"));
+  expect(read(0x84fa, new Uint32Array(1))).toBe(constant(gl, "INVALID_ENUM"));
+  expect(read(5121, new Float32Array(1))).toBe(constant(gl, "INVALID_OPERATION"));
+  expect(read(5121, new Uint8Array(4))).toBe(constant(gl, "NO_ERROR"));
+});
+
 it("dispatches readPixels to a PBO offset or a client destination", () => {
   const gl2 = context();
   const pack = constant(gl2, "PIXEL_PACK_BUFFER");
