@@ -158,6 +158,21 @@ pub(super) fn growth(len: usize, additional: usize) -> usize {
 }
 
 const LARGE_ROOM_MIN: usize = 128 * 1024;
+/// Cap on the 6x AST-init parse-room floor, matching `AstArena::reserve_for_source`'s
+/// adaptive cap so huge lazy-parsed bundles do not over-slide `Heap::cells`.
+const AST_INIT_ROOM: usize = 1280 * 1024;
+
+pub(super) fn parse_room_bytes(source_len: usize, cells_bytes: usize) -> usize {
+    if source_len < LARGE_ROOM_MIN {
+        return 0;
+    }
+    let gate = source_len.saturating_mul(2);
+    if cells_bytes < gate {
+        return 0;
+    }
+    gate.max(source_len.saturating_mul(6).min(AST_INIT_ROOM))
+        .min(cells_bytes)
+}
 
 fn string_flatten_room(strings: &StringArena, id: StringId) -> usize {
     if !id.is_gc_managed() {
@@ -556,14 +571,12 @@ impl Heap {
         }
     }
 
-    /// Reserves room below `Heap::cells` before a large parse when the cell table is already
-    /// larger than the expected AST, preventing temporary ASTs from forcing a full table copy.
+    /// Reserves room below `Heap::cells` before a large parse when `cells` is at least twice the
+    /// source, covering the initial AST reservation up to `AST_INIT_ROOM` without over-sliding.
     pub(crate) fn ensure_parse_room(&mut self, source_len: usize) {
-        if source_len < LARGE_ROOM_MIN {
-            return;
-        }
-        let need = source_len.saturating_mul(2);
-        if self.cells.capacity().saturating_mul(GRANULE_BYTES) >= need {
+        let cells_bytes = self.cells.capacity().saturating_mul(GRANULE_BYTES);
+        let need = parse_room_bytes(source_len, cells_bytes);
+        if need > 0 {
             self.ensure_room_below(need);
         }
     }

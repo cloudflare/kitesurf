@@ -983,3 +983,23 @@ fn dense_array_push_and_append_preserve_values_across_large_growth() {
         "16400|0|16399|16402|16399|1.5|x|8200|y|8199.5|16398,16399,1.5,x|10,20,30,40"
     );
 }
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn parse_room_bytes_covers_ast_init_without_oversliding_large_bundles() {
+    assert_eq!(room::parse_room_bytes(64 * 1024, 4 * 1024 * 1024), 0);
+    assert_eq!(room::parse_room_bytes(200_000, 300_000), 0);
+    assert_eq!(room::parse_room_bytes(200_000, 512 * 1024), 512 * 1024);
+    assert_eq!(
+        room::parse_room_bytes(195_104, 3 * 1024 * 1024),
+        195_104 * 6
+    );
+    assert_eq!(
+        room::parse_room_bytes(280_507, 3 * 1024 * 1024),
+        1280 * 1024
+    );
+    assert_eq!(
+        room::parse_room_bytes(755_683, 4 * 1024 * 1024),
+        755_683 * 2
+    );
+}
