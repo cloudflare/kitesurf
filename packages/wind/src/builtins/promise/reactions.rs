@@ -277,7 +277,11 @@ pub(super) fn run(
             Ok(())
         }
         Reaction::Await { frame, promise } => {
-            resume_async_fn(vm, host, frame, promise, outcome, guarded);
+            let (rejected, result) = match outcome {
+                Ok(value) => (false, value),
+                Err(reason) => (true, reason),
+            };
+            resume_async_fn(vm, host, frame, promise, rejected, result, guarded);
             Ok(())
         }
         Reaction::AsyncGenerator { generator, stage } => {

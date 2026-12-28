@@ -648,3 +648,29 @@ async function* top() { for await (const v of mid()) yield v + 1; }
     collect_both(&mut engine);
     assert_eq!(engine.eval_script("out").expect("out"), "11,21");
 }
+
+#[test]
+fn guarded_async_resume_restores_active_frame_and_handles_rejections() {
+    let body = r#"
+async function inner(x) { return x * 3; }
+async function caught() {
+  try {
+    await Promise.reject('boom');
+    return 'missed';
+  } catch (e) {
+    const v = await inner(4);
+    return e + ':' + v;
+  }
+}
+async function uncaught() {
+  await Promise.reject('fatal');
+}
+const results = await Promise.all([
+  caught(),
+  uncaught().catch(e => 'caught:' + e),
+  Promise.resolve(5).then(x => inner(x)),
+]);
+return results.join('|');
+"#;
+    assert_eq!(run_async(body), "boom:12|caught:fatal|15");
+}
