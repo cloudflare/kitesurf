@@ -738,7 +738,9 @@ fn collect_js_loop(
                 return Err(err);
             }
         };
-        drain_handles(vm, first, out)?;
+        if vm.handle_stack.len() != first {
+            drain_handles(vm, first, out)?;
+        }
         if step.is_empty() {
             return Ok(());
         }
@@ -827,9 +829,12 @@ fn read_step_properties(
     super::super::iter::step_property(vm, host, step, crate::atom::Atom::VALUE).map(Some)
 }
 
+#[inline(always)]
 fn push_collected(vm: &mut Vm, out: &mut Vec<Value>, value: Value) -> Result<(), JsError> {
     vm.charge_work(NATIVE_WORK_PER_STEP)?;
-    reserve_out(out, 1)?;
+    if out.len() == out.capacity() || out.len() >= u32::MAX as usize {
+        reserve_out(out, 1)?;
+    }
     if value.is_gc_managed() {
         vm.root_temp(value);
     }

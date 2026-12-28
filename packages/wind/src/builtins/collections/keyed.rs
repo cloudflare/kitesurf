@@ -41,15 +41,33 @@ pub(super) fn store_in_table<E: Entry>(
     bigints: &Arena<crate::bigint::BigInt>,
 ) -> Option<usize> {
     let key = entry.key();
-    let (at, mut hash) = locate_in(table, key, strings, bigints);
-    if let Some(at) = at {
+    if table.is_indexed() {
+        let hash = hash_parts(key, strings, bigints);
+        return match table.probe_or_empty(hash, |stored| {
+            same_value_zero_parts(stored, key, strings, bigints)
+        }) {
+            Ok(at) => {
+                table.update(at, entry);
+                entry.update_writes_gc_ref().then_some(at)
+            }
+            Err(empty_bucket) => {
+                let end = table
+                    .try_push_indexed_at(entry, hash, empty_bucket)
+                    .unwrap_or_else(|| table.push_indexed_grow(entry, hash, empty_bucket));
+                entry.has_gc_ref().then_some(end)
+            }
+        };
+    }
+    if let Some(at) = table.scan(|stored| same_value_zero_parts(stored, key, strings, bigints)) {
         table.update(at, entry);
         return entry.update_writes_gc_ref().then_some(at);
     }
-    if table.needs_index() {
+    let hash = if table.needs_index() {
         table.build_index(|stored| hash_parts(stored, strings, bigints));
-        hash = Some(hash_parts(key, strings, bigints));
-    }
+        Some(hash_parts(key, strings, bigints))
+    } else {
+        None
+    };
     let end = table.entries().len();
     table.push(entry, hash);
     entry.has_gc_ref().then_some(end)
@@ -219,7 +237,7 @@ fn store_indexed_grow<E: Entry>(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn store_payload<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let Some(table) = arena.slot_mut(payload) else {

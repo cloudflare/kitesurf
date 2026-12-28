@@ -264,12 +264,13 @@ pub(super) fn array_like_undef(
         .then_some(Value::UNDEFINED)
 }
 
-/// Collects a plain built-in iterable inside the `Array.from` shortcut without falling
-/// through `call_native_slow`. Returns `EMPTY` so JS iterators and array-likes fall back.
+/// Handles unmapped `Array.from(items)` inside the shortcut without falling through
+/// `call_native_slow` or running `collect_plain` twice on custom JS iterables.
 #[inline(always)]
 fn collect_array_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
+    this_ctor: Value,
     items: Value,
     instr_pc: u32,
     resume_pc: u32,
@@ -277,13 +278,19 @@ fn collect_array_from(
     if let Some(caller) = vm.frames.last_mut() {
         caller.set_pc(resume_pc);
     }
-    let base = vm.enter_roots();
-    vm.root_temp(items);
-    let collected = crate::vm::collect_plain(vm, host, items);
-    vm.exit_roots(base);
-    match collected {
-        Ok(Some(array)) => array.to_bits(),
-        Ok(None) => Value::EMPTY.to_bits(),
+    if crate::builtins::array::from::can_collect_plain(vm, items) {
+        let base = vm.enter_roots();
+        vm.root_temp(items);
+        let collected = crate::vm::collect_plain(vm, host, items);
+        vm.exit_roots(base);
+        match collected {
+            Ok(Some(array)) => return array.to_bits(),
+            Ok(None) => {}
+            Err(error) => return Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+        }
+    }
+    match crate::builtins::array::from::from_plain_unmapped(vm, host, items, this_ctor) {
+        Ok(array) => array.to_bits(),
         Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
     }
 }
@@ -311,7 +318,7 @@ pub(super) fn start_array_from(
         if items.is_nullish() {
             return Value::EMPTY.to_bits();
         }
-        return collect_array_from(vm, host, items, instr_pc, resume_pc);
+        return collect_array_from(vm, host, this_ctor, items, instr_pc, resume_pc);
     }
     let Some(frame) = vm.frames.last() else {
         return Value::EMPTY.to_bits();

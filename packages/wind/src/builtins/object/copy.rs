@@ -352,6 +352,7 @@ pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) ->
 
 /// Reads entries directly from an intact `Map` with non-index string or symbol keys so callers
 /// avoid allocating a map iterator, pair arrays, and step objects for every entry.
+#[inline(never)]
 fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<Value> {
     if !crate::vm::is_plain_map(vm, id) {
         return None;
@@ -369,44 +370,38 @@ fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<V
     if len > usize::from(MAX_SHAPE_PROPS) {
         return None;
     }
-    let mut pairs: SmallVec<[(Atom, Value); 8]> = SmallVec::with_capacity(len);
-    if !collect_map_atom_entries(vm, payload, &mut pairs) {
-        return None;
-    }
-    let mut shape = ShapeId::EMPTY;
-    for &(atom, _) in &pairs {
-        let next = vm
-            .heap
-            .shapes
-            .transition_bounded(shape, atom, PropertyFlags::DEFAULT);
-        if next == ShapeId::DICT {
-            return None;
-        }
-        shape = next;
-    }
-    alloc_shaped_from_entries(vm, iterable, shape, &pairs)
+    let mut values: SmallVec<[Value; 16]> = SmallVec::with_capacity(len);
+    let shape = collect_map_shape_and_values(vm, payload, &mut values)?;
+    alloc_shaped_from_values(vm, iterable, shape, &values)
 }
 
-fn collect_map_atom_entries(
+fn collect_map_shape_and_values(
     vm: &mut Vm,
     payload: u32,
-    out: &mut SmallVec<[(Atom, Value); 8]>,
-) -> bool {
-    let Heap { maps, strings, .. } = &mut vm.heap;
+    out: &mut SmallVec<[Value; 16]>,
+) -> Option<ShapeId> {
+    let Heap {
+        maps,
+        strings,
+        shapes,
+        ..
+    } = &mut vm.heap;
     let atoms = &mut vm.atoms;
-    let Some(table) = maps.get_raw(payload) else {
-        return false;
-    };
+    let table = maps.get_raw(payload)?;
+    let mut shape = ShapeId::EMPTY;
     for &(key, value) in table.entries() {
         if key.is_empty() {
             continue;
         }
-        let Some(atom) = map_key_atom(strings, atoms, key) else {
-            return false;
-        };
-        out.push((atom, value));
+        let atom = map_key_atom(strings, atoms, key)?;
+        let next = shapes.transition_bounded(shape, atom, PropertyFlags::DEFAULT);
+        if next == ShapeId::DICT {
+            return None;
+        }
+        shape = next;
+        out.push(value);
     }
-    true
+    Some(shape)
 }
 
 /// Restricts the fast path to non-index string and symbol keys because `Map` deduplicates them
@@ -434,13 +429,13 @@ fn map_key_atom(strings: &mut StringArena, atoms: &mut AtomTable, key: Value) ->
 
 /// Allocates the result at its final slab class and writes slots directly before setting the
 /// shape, rooting `iterable` under `gc_zeal` so every copied map value stays alive.
-fn alloc_shaped_from_entries(
+fn alloc_shaped_from_values(
     vm: &mut Vm,
     iterable: Value,
     shape: ShapeId,
-    pairs: &[(Atom, Value)],
+    values: &[Value],
 ) -> Option<Value> {
-    let len = pairs.len();
+    let len = values.len();
     let class = SlabClass::for_prop_count(len as u16);
     #[cfg(feature = "gc_zeal")]
     let result_id = {
@@ -456,13 +451,13 @@ fn alloc_shaped_from_entries(
         vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto)
     };
     let inline_cap = usize::from(class.inline_slots());
-    for (slot, &(_, value)) in pairs.iter().take(inline_cap).enumerate() {
+    for (slot, &value) in values.iter().take(inline_cap).enumerate() {
         vm.heap.set_inline_fresh(result_id, slot as u8, value);
     }
     if len > inline_cap {
         let extra = len - inline_cap;
         vm.heap.reserve_outside_exact(result_id, extra)?;
-        for (idx, &(_, value)) in pairs[inline_cap..].iter().enumerate() {
+        for (idx, &value) in values[inline_cap..].iter().enumerate() {
             vm.heap.set_outside_admitted(result_id, idx as u32, value);
         }
     }

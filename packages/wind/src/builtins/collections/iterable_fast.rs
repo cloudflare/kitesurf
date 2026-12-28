@@ -295,11 +295,14 @@ const EAGER_INDEX: usize = 8;
 fn copy_plain_source_into_map(vm: &mut Vm, map_id: ObjectId, source: ObjectId) -> bool {
     if crate::vm::is_plain_map(vm, source) {
         let payload = vm.heap.header(source).payload as u32;
-        let mut pairs: SmallVec<[(Value, Value); 8]> = SmallVec::new();
-        let mut cursor = 0;
+        let mut pairs: SmallVec<[(Value, Value); 16]> = SmallVec::new();
         if let Some(table) = vm.heap.maps.get_raw(payload) {
-            while let Some(pair) = table.next_live(&mut cursor) {
-                pairs.push(pair);
+            pairs.reserve(table.len());
+            for &(key, value) in table.entries() {
+                if key.is_empty() {
+                    continue;
+                }
+                pairs.push((key, value));
             }
         }
         insert_pairs(vm, map_id, &pairs);
@@ -313,7 +316,7 @@ fn copy_plain_source_into_map(vm: &mut Vm, map_id: ObjectId, source: ObjectId) -
 }
 
 /// The entry pairs of a plain array whose elements are all two-element dense arrays.
-fn dense_entry_pairs(vm: &mut Vm, id: ObjectId) -> Option<SmallVec<[(Value, Value); 8]>> {
+fn dense_entry_pairs(vm: &mut Vm, id: ObjectId) -> Option<SmallVec<[(Value, Value); 16]>> {
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Array
         || header.shape != ShapeId::DENSE_ARRAY

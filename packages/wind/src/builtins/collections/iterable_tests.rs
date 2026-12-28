@@ -225,3 +225,39 @@ fn set_and_map_constructors_respect_overrides_subclasses_and_holes() {
         assert_eq!(&eval_fresh_text(script), expected, "{script}");
     }
 }
+
+#[test]
+fn bulk_map_and_set_constructors_handle_tombstones_duplicates_and_growth() {
+    let script = r#"(function(){
+        var pairs12=[];
+        for(var i=0;i<12;i++)pairs12.push(['k'+i,i]);
+        pairs12.push(['k2',99],[-0,'z'],[0,'z2']);
+        var m12=new Map(pairs12);
+        var keys12=[...m12.keys()].join(',');
+        var order0=Object.is([...m12.keys()][12],0);
+        var src=new Map();
+        for(var j=0;j<12;j++)src.set('a'+j,j);
+        src.delete('a0');src.delete('a5');src.set('a5',555);
+        var copy=new Map(src);
+        var copyKeys=[...copy.keys()].join(',');
+        var bigPairs=new Map(Array.from({length:20},function(_,i){return ['b'+i,{n:i}]}));
+        var bigCopy=new Map(bigPairs);
+        var s6=new Set([1,2,3,4,5,6]);
+        var s11=new Set([1,2,3,4,5,6,2,-0,0,NaN,NaN]);
+        var s20=new Set(Array.from({length:20},function(_,i){return 's'+i}));
+        return [
+            m12.size,m12.get('k2'),m12.get(0),order0,keys12,
+            copy.size,copyKeys,copy.get('a5'),copy.has('a0'),
+            bigPairs.size,bigCopy.size,bigPairs.get('b19').n,
+            bigCopy.get('b0').n,bigCopy.get('b19').n,
+            s6.size+':'+[...s6].join(','),s11.size,
+            s20.size,s20.has('s0'),s20.has('s19')
+        ].join('|');
+    })()"#;
+    let expected = concat!(
+        "13|99|z2|true|k0,k1,k2,k3,k4,k5,k6,k7,k8,k9,k10,k11,0|",
+        "11|a1,a2,a3,a4,a6,a7,a8,a9,a10,a11,a5|555|false|",
+        "20|20|19|0|19|6:1,2,3,4,5,6|8|20|true|true"
+    );
+    assert_eq!(&eval_fresh_text(script), expected, "{script}");
+}
