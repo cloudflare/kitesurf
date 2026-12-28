@@ -826,3 +826,108 @@ fn pure_literal_generator_defaults_skip_prologue_and_match_v8() {
         "2|0,1,2,3,4|0,1,2,3,4|0,2,4|0,2,4|5,4|hi:false:null:2|11|99:true:true|e1|def,after,body|7|5|5"
     );
 }
+
+#[test]
+fn packed_array_inline_for_of_mutations_holes_and_proto() {
+    let script = r#"
+(() => {
+  const grow = [1, 2, 3, 4, 5];
+  const growOut = [];
+  for (const x of grow) {
+    growOut.push(x);
+    if (x === 2) grow.push(6);
+  }
+  const shrink = [1, 2, 3, 4, 5];
+  const shrinkOut = [];
+  for (const x of shrink) {
+    shrinkOut.push(x);
+    if (x === 3) shrink.length = 3;
+  }
+  const promote = [1, 2, 3, 4, 5];
+  const promoteOut = [];
+  for (const x of promote) {
+    promoteOut.push(x);
+    if (x === 1) promote[2] = 2.5;
+    if (x === 2.5) promote[4] = "z";
+  }
+  const floatOut = [];
+  for (const x of [1.5, -0, 2.5, NaN, 4.5]) {
+    floatOut.push(Object.is(x, -0) ? "-0" : String(x));
+  }
+  let fillSum = 0;
+  for (const x of Array(5).fill(1)) fillSum += x;
+  const valOut = [];
+  for (const x of ["a", "b", "c", "d", "e"].values()) valOut.push(x);
+  const hole = ["a", "b", "c", "d", "e"];
+  const holeOut = [];
+  Array.prototype[2] = "P";
+  try {
+    for (const x of hole) {
+      holeOut.push(x);
+      if (x === "b") delete hole[2];
+    }
+  } finally {
+    delete Array.prototype[2];
+  }
+  const getter = ["a", "b", "c", "d", "e"];
+  let getterHits = 0;
+  const getterOut = [];
+  for (const x of getter) {
+    getterOut.push(x);
+    if (x === "b") {
+      Object.defineProperty(getter, 2, {
+        get() { getterHits++; return "G"; },
+        configurable: true,
+      });
+    }
+  }
+  const dict = [10, 20, 30, 40, 50];
+  Object.defineProperty(dict, "length", { writable: false });
+  const dictOut = [];
+  for (const x of dict) dictOut.push(x);
+  const origIter = Array.prototype[Symbol.iterator];
+  const repIter = [];
+  const restIter = [];
+  try {
+    Array.prototype[Symbol.iterator] = function* () { yield 9; yield 8; };
+    for (const x of [1, 2, 3, 4, 5]) repIter.push(x);
+  } finally {
+    Array.prototype[Symbol.iterator] = origIter;
+  }
+  for (const x of [1, 2, 3, 4, 5]) restIter.push(x);
+  const iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+  const origNext = iterProto.next;
+  const repNext = [];
+  const restNext = [];
+  try {
+    iterProto.next = function () {
+      const r = origNext.call(this);
+      return r.done ? r : { value: r.value * 10, done: false };
+    };
+    for (const x of [1, 2, 3, 4]) repNext.push(x);
+  } finally {
+    iterProto.next = origNext;
+  }
+  for (const x of [1, 2, 3, 4]) restNext.push(x);
+  return [
+    growOut.join(","),
+    shrinkOut.join(","),
+    promoteOut.join(","),
+    floatOut.join(","),
+    `${fillSum}:${valOut.join(",")}`,
+    holeOut.join(","),
+    `${getterOut.join(",")}:${getterHits}`,
+    dictOut.join(","),
+    `${repIter.join(",")}:${restIter.join(",")}`,
+    `${repNext.join(",")}:${restNext.join(",")}`,
+  ].join("|");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("packed inline for-of"),
+        concat!(
+            "1,2,3,4,5,6|1,2,3|1,2,2.5,4,z|1.5,-0,2.5,NaN,4.5|5:a,b,c,d,e|",
+            "a,b,P,d,e|a,b,G,d,e:1|10,20,30,40,50|9,8:1,2,3,4,5|10,20,30,40:1,2,3,4"
+        )
+    );
+}

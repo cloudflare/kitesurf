@@ -9,6 +9,7 @@ use crate::builtins::generator::GENERATOR_PROTO_GLOBAL;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
 use crate::compiler::bytecode::{
     CHECK_ASYNC_ITERATOR, CHECK_ITERATOR, CHECK_STEP_RESULT, ChunkFlags, YIELD_RETURN_PATH,
+    decode_bx,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::data::{
@@ -65,6 +66,45 @@ pub(crate) use resume::{
 mod result;
 pub(crate) use result::{iter_result_shape, make_iter_result, make_iter_result_raw};
 
+/// Steps an in-bounds packed array cursor inline in `run_u32` to avoid calling
+/// `step_array_iter` on every round of a `for-of` loop.
+#[inline(always)]
+fn step_packed_array_inline(vm: &Vm, pin: Pin, word: u32, payload: u32, iter_val: Value) -> i32 {
+    let pos = iter_val.as_i32_unchecked();
+    if pos < 0 {
+        return 0;
+    }
+    let arg0 = decode_bx(word);
+    let iter_reg = usize::from(arg0 >> 8);
+    let Some(id) = pin.reg(iter_reg + 1).as_object() else {
+        return 0;
+    };
+    let Some(eid) = vm.heap.elements_of(id) else {
+        return 0;
+    };
+    let Some(kind) = vm.heap.elements.get(eid) else {
+        return 0;
+    };
+    let index = pos as usize;
+    let value = if let ElementsKind::PackedValues(data) = kind {
+        data.get(index).copied().filter(|v| !v.is_empty())
+    } else if let ElementsKind::PackedI32(data) = kind {
+        data.get(index).map(|&v| Value::from_i32(v))
+    } else {
+        None
+    };
+    let Some(value) = value else {
+        return 0;
+    };
+    let step = 2 + super::sign_extend_24(payload) as i32 + ((payload >> 24) & 1) as i32;
+    if step == 0 {
+        return 0;
+    }
+    pin.set_reg(iter_reg, Value::from_i32(pos + 1));
+    pin.set_reg(usize::from(arg0 as u8), value);
+    step
+}
+
 #[inline(always)]
 pub(crate) fn step_iter_fast(
     vm: &mut Vm,
@@ -75,6 +115,10 @@ pub(crate) fn step_iter_fast(
     iter_val: Value,
 ) -> i32 {
     if iter_val.is_i32() {
+        let step = step_packed_array_inline(vm, pin, word, payload, iter_val);
+        if step != 0 {
+            return step;
+        }
         return match builtin::step_array_iter(vm, pin, word, payload, iter_val) {
             Some(step) => step.get(),
             None => 0,
