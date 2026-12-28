@@ -522,6 +522,17 @@ let evalPatched = false;
 // but every call re-wraps HTMLElement, so both must see the same map.
 const ctorTagNames = new WeakMap<object, string>();
 
+// IsConstructor, without invoking the candidate or its prototype getter.
+function isConstructor(value: unknown): boolean {
+  if (typeof value !== "function") return false;
+  try {
+    Reflect.construct(Function, [], value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
 // WPT runner serves every test from http://web-platform.test:8000, including its .https.any
 // cases, so that host counts as trustworthy over http while a real http origin does not.
@@ -3290,6 +3301,12 @@ export function installGlobals(
         },
         get(tagName) {
           return registry.get(tagName);
+        },
+        getName(constructor) {
+          if (!isConstructor(constructor)) {
+            throw new TypeError("customElements.getName: parameter 1 is not a constructor.");
+          }
+          return ctorTagNames.get(constructor) ?? null;
         },
         whenDefined(tagName) {
           if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
