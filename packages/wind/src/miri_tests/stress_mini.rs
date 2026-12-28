@@ -42,7 +42,13 @@ fn mini_reentry() {
     assert_eq!(
         eval_i32(
             &mut vm,
-            "function addSite(o) { return o + 12233; }
+            "function addSite(o) {
+                let a = 1, b = 2, c = 3, d = 4;
+                const s = o + 10;
+                let t = a; a = b; b = c; c = d; d = t;
+                const r = { k: s };
+                return r.k * 1000 + a * 100 + b * 10 + c + d;
+            }
             addSite({ valueOf() { return tick(2); } })",
         ),
         12235
@@ -50,12 +56,14 @@ fn mini_reentry() {
     assert_eq!(
         eval_i32(
             &mut vm,
-            "function loopSite(o) {
-                let s = 300;
-                for (let i = 0; i < 3; i++) {
-                    s = s + o - 2 + i + 1;
+            "function loopSite(lim) {
+                let s = 0;
+                for (let i = 0; i < lim; i++) s += i * 2 + 1;
+                switch (lim - 0) {
+                    case 1: return s + 100;
+                    case 3: return s + 300;
+                    default: return -1;
                 }
-                return s;
             }
             loopSite({ valueOf() { return tick(3); } })",
         ),
@@ -64,25 +72,27 @@ fn mini_reentry() {
     assert_eq!(
         eval_i32(
             &mut vm,
-            "function accSite(acc) {
-                let total = 0;
-                for (let i = 0; i < 3; i++) total = total + acc.v;
-                return total;
+            "var acc = {
+                raw: 5,
+                get v() { return tick(this.raw) + 1; },
+                set v(n) { this.raw = tick(n) * 2; }
+            };
+            function accSite(o) {
+                const k = 7;
+                o.v = o.v + k;
+                return o.raw + k + o.v;
             }
-            accSite({ get v() { return tick(20); } })",
+            accSite(acc)",
         ),
         60
     );
     assert_eq!(
         eval_i32(
             &mut vm,
-            "function keySite(arr) {
-                let s = 0;
-                for (let i = 0; i < 3; i++) {
-                    const k = { toString() { return '' + tick(i); } };
-                    s = s + arr[k];
-                }
-                return s - 5;
+            "function keySite(a) {
+                const i = { toString() { return tick('1'); } };
+                a[i] = a[i] + 5;
+                return a[1] + a[2];
             }
             keySite([10, 20, 30])",
         ),
@@ -92,9 +102,10 @@ fn mini_reentry() {
         eval_i32(
             &mut vm,
             "function throwSite(o) {
-                let s = o.ok;
-                try { s = s + o.bad; } catch (e) { s = s + e; }
-                return s + 11;
+                const tag = 't';
+                let n = 1;
+                try { n = o.bad; } catch (e) { n = e + 10; } finally { n += tag.length; }
+                return n + o.ok;
             }
             throwSite({ ok: 3, get bad() { tick(0); throw 30; } })",
         ),
@@ -104,9 +115,12 @@ fn mini_reentry() {
         eval_i32(
             &mut vm,
             "function panicSite() {
-                let a = 123;
-                let r = survive(function () { boom(); });
-                return a + r;
+                const a = 4, b = 6;
+                const hit = survive(function () {
+                    const pad = [1, 2, 3];
+                    return pad.length + boom();
+                });
+                return hit * 100 + a * b;
             }
             panicSite()",
         ),
@@ -116,8 +130,9 @@ fn mini_reentry() {
         eval_i32(
             &mut vm,
             "function rec(n) {
-                if (n <= 0) return 0;
-                return n * 3 + 1 + call(rec, n - 1);
+                const k = 3;
+                if (n === 0) return tick(0) + k;
+                return call(rec, n - 1) + k * n;
             }
             rec(3)",
         ),
@@ -165,12 +180,12 @@ fn mini_code_writes() {
 
     eval_i32(
         &mut vm,
-        "var g1 = 10, g2 = 20;
+        "delete (globalThis.tmp = 1, globalThis).tmp;
+        var g1 = 10, g2 = 20;
         function gq(x) {
-            tick(0);
             if (x === 0) {
-                gq(1);
-                let o = { valueOf() { return gq(2); } };
+                call(gq, 1);
+                const o = { valueOf() { return gq(2); } };
                 return (o + g1) + g2;
             }
             g2 = g2 + x;
@@ -198,16 +213,23 @@ fn mini_code_writes() {
     assert_eq!(
         eval_i32(
             &mut vm,
-            "function site(o) {
-                tick(0);
-                return o.a0 + o.a1 + o.a2 + o.a3 + o.a4 + o.a5 + o.a6 + o.a7 + o.a8;
-            }
-            var hot = { a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9 };
-            var alt = { z: 0, a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9 };
-            site(hot);
-            site(alt);
-            site(hot);
-            site(alt);
+            "var depth = 0;
+            var shapes = [
+                { k: 1 }, { a: 0, k: 2 }, { b: 0, k: 3 }, { c: 0, k: 4 },
+                { d: 0, k: 5 }, { e: 0, k: 6 }, { f: 0, k: 7 }, { g: 0, k: 8 },
+                { h: 0, k: 9 },
+            ];
+            function site(o) { return o.k; }
+            var hot = {
+                get k() {
+                    if (depth < 9) {
+                        const s = shapes[depth++];
+                        tick(0);
+                        return site(s) + site(hot);
+                    }
+                    return 0;
+                }
+            };
             site(hot)",
         ),
         45
@@ -217,14 +239,17 @@ fn mini_code_writes() {
         eval_i32(
             &mut vm,
             "function mkP() {
-                class P {
+                return class {
                     #p = 1;
-                    inc() { this.#p = this.#p + 1; return this.#p; }
-                }
-                return new P().inc();
+                    read(cb) {
+                        const a = this.#p;
+                        cb();
+                        return a + this.#p;
+                    }
+                };
             }
-            mkP();
-            mkP()",
+            var PA = mkP();
+            new PA().read(() => { new (mkP())().read(() => 0); new (mkP())(); })",
         ),
         2
     );
@@ -233,15 +258,14 @@ fn mini_code_writes() {
         eval_i32(
             &mut vm,
             "class Base {
-                a = 100;
-                constructor() { tick(0); this.a = this.a + 1; }
+                b = tick(1);
+                constructor(x) { this.x = x; }
             }
             class Sub extends Base {
-                b = 50;
-                constructor() { super(); tick(0); this.b = this.b + 3; }
+                s = tick(this.x) + 1;
             }
-            let sub = new Sub();
-            sub.a + sub.b",
+            var sub = new Sub(4);
+            sub.b * 100 + sub.s * 10 + sub.x",
         ),
         154
     );
@@ -394,7 +418,14 @@ fn mini_suspend_evict() {
     assert_eq!(
         eval_i32(
             &mut vm,
-            "function outerS(f) { let x = 43; return x + f(); }
+            "function outerS(s) {
+                let cap = 10;
+                const rd = () => cap;
+                const kept = { tag: 32 };
+                const inner = s();
+                cap += 1;
+                return kept.tag + rd() + inner;
+            }
             outerS(suspend)",
         ),
         83
