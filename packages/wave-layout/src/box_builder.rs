@@ -60,6 +60,8 @@ pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text,
 /// The parser keeps 512 levels of elements, as Chrome does, and the last one can hold text.
 const MAX_BOX_DEPTH: usize = 514;
 pub(crate) const PRESCAN_BUDGET: usize = 100_000;
+/// Most bytes of `content` text one box build keeps; once spent, further text is empty.
+pub(crate) const GENERATED_TEXT_BUDGET: usize = 16 * 1024 * 1024;
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
@@ -161,6 +163,7 @@ struct Builder<'a> {
     current_ordinal: i32,
     quote_depth: u32,
     prescan_budget: usize,
+    generated_text_budget: usize,
     first_letter: first_letter::FirstLetterState,
     inline_split: inline_split::InlineSplitState,
     has_first_line: bool,
@@ -209,6 +212,7 @@ impl<'a> Builder<'a> {
             current_ordinal: 0,
             quote_depth: 0,
             prescan_budget: PRESCAN_BUDGET,
+            generated_text_budget: GENERATED_TEXT_BUDGET,
             first_letter: first_letter::FirstLetterState::new(doc),
             inline_split: inline_split::InlineSplitState::default(),
             has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
@@ -1854,15 +1858,31 @@ impl Builder<'_> {
         quotes.unwrap_or_else(|| element_quotes(self.doc, node))
     }
 
+    /// Keep generated text up to the remaining budget, which ends the build's text once spent.
+    fn take_generated_text(&mut self, text: String) -> String {
+        if text.len() <= self.generated_text_budget {
+            self.generated_text_budget -= text.len();
+            return text;
+        }
+        let mut end = self.generated_text_budget;
+        self.generated_text_budget = 0;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_string()
+    }
+
     /// The text of a `content` value, or `None` for `normal`. The names of counter styles in it are
     /// looked up from `scope`, the tree that declares the value.
     fn eval_content(&mut self, style: &BoxStyle, quotes: &Quotes, scope: NodeId) -> Option<String> {
         let pieces = style.content_pieces();
         if pieces.is_empty() {
-            return style.content_text().map(str::to_string);
+            let text = style.content_text()?.to_string();
+            return Some(self.take_generated_text(text));
         }
         if let [ContentPiece::String(text)] = pieces {
-            return Some(text.clone());
+            let text = text.clone();
+            return Some(self.take_generated_text(text));
         }
         let runs = self.eval_content_runs(style, quotes, scope)?;
         let mut out = String::new();
@@ -1883,11 +1903,13 @@ impl Builder<'_> {
         let pieces = style.content_pieces();
         if let [ContentPiece::String(value)] = pieces {
             let mut runs = SmallVec::new();
-            runs.push(GeneratedContent::Text(value.clone()));
+            let text = self.take_generated_text(value.clone());
+            runs.push(GeneratedContent::Text(text));
             return Some(runs);
         }
         if pieces.is_empty() {
             let text = style.content_text()?.to_string();
+            let text = self.take_generated_text(text);
             let mut runs = SmallVec::new();
             runs.push(GeneratedContent::Text(text));
             return Some(runs);
@@ -1900,7 +1922,8 @@ impl Builder<'_> {
                 ContentPiece::String(value) => text.push_str(value),
                 ContentPiece::Image(url) => {
                     if !text.is_empty() {
-                        runs.push(GeneratedContent::Text(std::mem::take(&mut text)));
+                        let text = std::mem::take(&mut text);
+                        runs.push(GeneratedContent::Text(self.take_generated_text(text)));
                     }
                     runs.push(GeneratedContent::Image(url.clone()));
                 }
@@ -1924,7 +1947,7 @@ impl Builder<'_> {
             }
         }
         if !text.is_empty() || runs.is_empty() {
-            runs.push(GeneratedContent::Text(text));
+            runs.push(GeneratedContent::Text(self.take_generated_text(text)));
         }
         Some(runs)
     }
