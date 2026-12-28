@@ -9,6 +9,7 @@ use crate::Engine;
 use crate::counters::{Event, total};
 
 mod accessors;
+mod clean_add;
 mod code_epoch_wrap;
 mod invalidation;
 mod missing;

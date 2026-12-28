@@ -402,6 +402,8 @@ fn populate_set_ic(
     let can_add = vm.global_object != Some(id)
         && header.shape.is_dynamic()
         && header.flags & crate::heap::FLAG_IS_PROTO == 0
+        && !is_private_atom(atom)
+        && vm.atoms.resolve(atom) != Some("__proto__")
         && super::property_cold::atom_index(vm, atom).is_none();
     if can_add && let Some(shape) = vm.heap.shapes.shape(header.shape) {
         let slot = shape.last_slot();

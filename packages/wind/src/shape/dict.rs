@@ -68,6 +68,7 @@ impl super::ShapeTable {
             shapes_for_deletes: super::MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
             plain_array_word0: super::INVALID_PLAIN_ARRAY_WORD0,
+            clean_add: super::flags::CleanAddProtos::EMPTY,
             pending_computed: [(ShapeId::EMPTY, Atom::INVALID); super::PENDING_COMPUTED_LEN],
             pending_next: 0,
         }

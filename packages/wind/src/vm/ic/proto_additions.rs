@@ -23,6 +23,94 @@ pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom
     }
     check_addition(vm, start, atom, index)
 }
+fn own_allows_clean_add(vm: &Vm, header: ObjHeader, is_obj_proto: bool) -> bool {
+    if header.shape == ShapeId::EMPTY {
+        return true;
+    }
+    if header.shape == ShapeId::DICT {
+        let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
+            return false;
+        };
+        for entry in dict.slots() {
+            if crate::vm::is_private_atom(entry.atom) {
+                continue;
+            }
+            if is_obj_proto && vm.atoms.resolve(entry.atom) == Some("__proto__") {
+                continue;
+            }
+            if entry.flags.is_accessor() || !entry.flags.is_writable() {
+                return false;
+            }
+        }
+        return true;
+    }
+    if !header.shape.is_dynamic() {
+        return false;
+    }
+    if vm.heap.shapes.is_all_writable_data(header.shape) {
+        return true;
+    }
+    if !is_obj_proto {
+        return false;
+    }
+    let mut cursor = header.shape;
+    while cursor.is_dynamic() {
+        let Some(data) = vm.heap.shapes.shape(cursor) else {
+            return false;
+        };
+        let atom = data.last_atom();
+        let flags = data.last_slot().flags;
+        let skipped =
+            crate::vm::is_private_atom(atom) || vm.atoms.resolve(atom) == Some("__proto__");
+        if !skipped && (flags.is_accessor() || !flags.is_writable()) {
+            return false;
+        }
+        cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+    }
+    true
+}
+
+fn is_clean_add_chain(vm: &Vm, start: ObjectId) -> bool {
+    let mut current = Some(start);
+    let mut hops = 0u32;
+    while let Some(id) = current {
+        hops += 1;
+        if hops > 64 {
+            return false;
+        }
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Ordinary
+            || is_global(vm, id)
+            || header.shape == ShapeId::PROXY
+            || header.elements.is_some()
+            || header.flags & crate::heap::FLAG_FROZEN != 0
+        {
+            return false;
+        }
+        let is_obj_proto = Some(id) == vm.intrinsics.object_proto;
+        if !own_allows_clean_add(vm, header, is_obj_proto) {
+            return false;
+        }
+        current = header.proto;
+    }
+    true
+}
+
+/// Watches and caches `start` as clean or dirty at most once per prototype epoch.
+/// Dynamic non-`Object.prototype` shapes check `SHAPE_ALL_WRITABLE_DATA` in O(1) without walks.
+#[cold]
+#[inline(never)]
+fn try_mark_clean_add_proto(vm: &mut Vm, start: ObjectId) {
+    if vm.heap.shapes.is_known_add_proto(start.raw()) {
+        return;
+    }
+    if !is_clean_add_chain(vm, start) {
+        vm.heap.shapes.insert_dirty_add_proto(start);
+        return;
+    }
+    watch(vm, start, None);
+    vm.heap.shapes.insert_clean_add_proto(start);
+}
 #[inline(never)]
 fn check_root_addition(
     vm: &mut Vm,
@@ -82,6 +170,7 @@ fn check_root_addition(
         subject: subject(start.raw(), atom),
         epoch,
     };
+    try_mark_clean_add_proto(vm, start);
     true
 }
 
@@ -132,5 +221,6 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
         subject: subject(start.raw(), atom),
         epoch,
     };
+    try_mark_clean_add_proto(vm, start);
     true
 }

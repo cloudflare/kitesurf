@@ -551,3 +551,57 @@ fn small_transitions_scan_up_to_six_then_promote_to_table() {
     let cloned = table.clone();
     assert_eq!(cloned.key_bloom, table.key_bloom);
 }
+
+#[test]
+fn clean_add_protos_and_writable_data_shape_flag() {
+    let mut table = ShapeTable::new();
+    assert!(table.is_all_writable_data(ShapeId::EMPTY));
+    let s1 = table.transition(ShapeId::EMPTY, atom(1), PropertyFlags::DEFAULT);
+    let s2 = table.transition(s1, atom(2), PropertyFlags::WRITABLE);
+    assert!(table.is_all_writable_data(s1));
+    assert!(table.is_all_writable_data(s2));
+    let acc = table.transition(
+        s2,
+        atom(3),
+        PropertyFlags::DEFAULT.union(PropertyFlags::ACCESSOR),
+    );
+    let after_acc = table.transition(acc, atom(4), PropertyFlags::DEFAULT);
+    assert!(!table.is_all_writable_data(acc));
+    assert!(!table.is_all_writable_data(after_acc));
+    let ro = table.transition(
+        s2,
+        atom(5),
+        PropertyFlags::ENUMERABLE.union(PropertyFlags::CONFIGURABLE),
+    );
+    let after_ro = table.transition(ro, atom(6), PropertyFlags::DEFAULT);
+    assert!(!table.is_all_writable_data(ro));
+    assert!(!table.is_all_writable_data(after_ro));
+
+    let p1 = ObjectId::from_raw(10).expect("nonzero");
+    let p2 = ObjectId::from_raw(15).expect("nonzero");
+    assert!(!table.is_clean_add_proto(p1.raw()));
+    assert!(!table.is_known_add_proto(p1.raw()));
+    assert!(table.is_clean_add_proto(0));
+    table.insert_clean_add_proto(p1);
+    table.insert_dirty_add_proto(p2);
+    assert!(table.is_clean_add_proto(p1.raw()));
+    assert!(table.is_known_add_proto(p1.raw()));
+    assert!(!table.is_clean_add_proto(p2.raw()));
+    assert!(table.is_known_add_proto(p2.raw()));
+    for kind in 0..4 {
+        table.insert_clean_add_proto(p1);
+        table.insert_dirty_add_proto(p2);
+        match kind {
+            0 => {
+                let _ = table.bump_proto_epoch(0);
+            }
+            1 => table.bump_all_proto_epochs(),
+            2 => table.bump_gc_proto_epochs(),
+            _ => table.reset_saturated_proto_epochs(),
+        }
+        assert!(!table.is_clean_add_proto(p1.raw()));
+        assert!(!table.is_known_add_proto(p1.raw()));
+        assert!(!table.is_clean_add_proto(p2.raw()));
+        assert!(!table.is_known_add_proto(p2.raw()));
+    }
+}
