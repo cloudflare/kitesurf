@@ -111,6 +111,18 @@ pub(super) fn active_upvals_len() -> u32 {
     ACTIVE_UPVALS_LEN.with(Cell::get)
 }
 
+/// Captures the four active-frame thread-local cells for unwind restoration assertions.
+/// Compiled only in tests so production builds emit no extra accessor code.
+#[cfg(test)]
+pub(crate) fn active_snapshot() -> (usize, usize, usize, u32) {
+    (
+        active_body(),
+        active_code(),
+        active_upvals(),
+        active_upvals_len(),
+    )
+}
+
 /// Returns the constant address of the thread-local VM slot for pointer-equality checks.
 /// Shared by `run_bytecode` and any future helper specialized on the active slot.
 #[inline(always)]

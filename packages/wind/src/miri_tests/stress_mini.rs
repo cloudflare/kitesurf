@@ -1,0 +1,437 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
+use crate::counters::{Event, total};
+use crate::error::JsError;
+use crate::host::{HostHandle, HostHooks};
+use crate::value::Value;
+use crate::{DefaultHost, Vm};
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
+use super::stress::with_armed_table;
+use super::stress::{
+    MemStore, eval_i32, eval_str_vm, install_stress_natives, mini_vm, move_cells, move_regs,
+    reset_stress, stress_counts,
+};
+
+#[test]
+fn mini_reentry() {
+    let mut vm = mini_vm();
+    install_stress_natives(&mut vm);
+    reset_stress(3, 4, &[], None);
+
+    let gc_before = vm.heap.gc_count();
+    let cap_before = vm.regs.capacity();
+    let deep = eval_i32(
+        &mut vm,
+        "function deep110(n) {
+            const k0 = 1, k1 = 2, k2 = 3, k3 = 4, k4 = 5, k5 = 6, k6 = 7, k7 = 8;
+            if (n <= 0) return k0 + k1 + k2 + k3 + k4 + k5 + k6 + k7;
+            return deep110(n - 1) + 1;
+        }
+        deep110(110)",
+    );
+    assert_eq!(deep, 146);
+    assert!(vm.regs.capacity() > cap_before);
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function addSite(o) { return o + 12233; }
+            addSite({ valueOf() { return tick(2); } })",
+        ),
+        12235
+    );
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function loopSite(o) {
+                let s = 300;
+                for (let i = 0; i < 3; i++) {
+                    s = s + o - 2 + i + 1;
+                }
+                return s;
+            }
+            loopSite({ valueOf() { return tick(3); } })",
+        ),
+        309
+    );
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function accSite(acc) {
+                let total = 0;
+                for (let i = 0; i < 3; i++) total = total + acc.v;
+                return total;
+            }
+            accSite({ get v() { return tick(20); } })",
+        ),
+        60
+    );
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function keySite(arr) {
+                let s = 0;
+                for (let i = 0; i < 3; i++) {
+                    const k = { toString() { return '' + tick(i); } };
+                    s = s + arr[k];
+                }
+                return s - 5;
+            }
+            keySite([10, 20, 30])",
+        ),
+        55
+    );
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function throwSite(o) {
+                let s = o.ok;
+                try { s = s + o.bad; } catch (e) { s = s + e; }
+                return s + 11;
+            }
+            throwSite({ ok: 3, get bad() { tick(0); throw 30; } })",
+        ),
+        44
+    );
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function panicSite() {
+                let a = 123;
+                let r = survive(function () { boom(); });
+                return a + r;
+            }
+            panicSite()",
+        ),
+        124
+    );
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function rec(n) {
+                if (n <= 0) return 0;
+                return n * 3 + 1 + call(rec, n - 1);
+            }
+            rec(3)",
+        ),
+        21
+    );
+    let for_in = eval_i32(
+        &mut vm,
+        "function forInMut() {
+            let o = { a: 1, b: 2, c: 3, d: 4 };
+            let s = 0;
+            for (let k in o) {
+                tick(0);
+                if (k === 'b') { delete o.c; o.e = 0; }
+                if (o[k] !== undefined) s = s + o[k];
+            }
+            return s;
+        }
+        forInMut()",
+    );
+    assert_eq!(for_in, 7);
+    let rest = eval_i32(
+        &mut vm,
+        "function sumRest(a, b, ...rest) {
+            let s = arguments.length;
+            for (let i = 0; i < rest.length; i++) s = s + rest[i];
+            return s + a + b;
+        }
+        sumRest(10, 20, 30)",
+    );
+    assert_eq!(rest, 63);
+    assert_eq!(for_in + rest, 70);
+
+    let (ticks, cell_moves, reg_moves, _, _) = stress_counts();
+    assert!(ticks > 0);
+    assert!(cell_moves > 0);
+    assert!(reg_moves > 0);
+    assert!(vm.heap.gc_count() > gc_before);
+}
+
+#[test]
+fn mini_code_writes() {
+    let mut vm = mini_vm();
+    install_stress_natives(&mut vm);
+    reset_stress(4, 0, &[], None);
+
+    eval_i32(
+        &mut vm,
+        "var g1 = 10, g2 = 20;
+        function gq(x) {
+            tick(0);
+            if (x === 0) {
+                gq(1);
+                let o = { valueOf() { return gq(2); } };
+                return (o + g1) + g2;
+            }
+            g2 = g2 + x;
+            return g1 + g2;
+        }
+        0",
+    );
+    assert_eq!(eval_i32(&mut vm, "gq(0)"), 66);
+    assert_eq!(eval_i32(&mut vm, "gq(1)"), 34);
+    assert_eq!(eval_i32(&mut vm, "gq(1)"), 35);
+    assert_eq!(eval_i32(&mut vm, "(0, eval)('let g1 = 1; g1')"), 1);
+    assert_eq!(eval_i32(&mut vm, "gq(1)"), 36);
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "globalThis.sg = 5;
+            function readSg() { return sg; }
+            readSg() + readSg()",
+        ),
+        10
+    );
+    assert_eq!(eval_i32(&mut vm, "let sg = 7; readSg()"), 7);
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function site(o) {
+                tick(0);
+                return o.a0 + o.a1 + o.a2 + o.a3 + o.a4 + o.a5 + o.a6 + o.a7 + o.a8;
+            }
+            var hot = { a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9 };
+            var alt = { z: 0, a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9 };
+            site(hot);
+            site(alt);
+            site(hot);
+            site(alt);
+            site(hot)",
+        ),
+        45
+    );
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function mkP() {
+                class P {
+                    #p = 1;
+                    inc() { this.#p = this.#p + 1; return this.#p; }
+                }
+                return new P().inc();
+            }
+            mkP();
+            mkP()",
+        ),
+        2
+    );
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "class Base {
+                a = 100;
+                constructor() { tick(0); this.a = this.a + 1; }
+            }
+            class Sub extends Base {
+                b = 50;
+                constructor() { super(); tick(0); this.b = this.b + 3; }
+            }
+            let sub = new Sub();
+            sub.a + sub.b",
+        ),
+        154
+    );
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function tagSite() {
+                tick(0);
+                function tag(strings) { return strings.length; }
+                return tag`a${1}b`;
+            }
+            tagSite() + tagSite()",
+        ),
+        4
+    );
+
+    let (ticks, cell_moves, reg_moves, _, _) = stress_counts();
+    assert!(ticks > 0);
+    assert!(cell_moves > 0);
+    assert!(reg_moves > 0);
+}
+
+#[test]
+fn mini_ic_moves() {
+    let mut vm = mini_vm();
+    install_stress_natives(&mut vm);
+    reset_stress(0, 0, &[], None);
+
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
+    {
+        eval_i32(
+            &mut vm,
+            "function setOwn(o, v) { o.a = v; }
+            function setPic(o, v) { o.a = v; }
+            function setTrans(o, v) { o.b = v; }
+            var w1 = { a: 1 }, w2 = { a: 1 }, w3 = { b: 1, a: 2 }, w4 = { c: 1 }, w5 = { a: 1 };
+            setOwn(w1, 2); setPic(w2, 3); setPic(w3, 4); setPic(w4, 5); setTrans(w5, 6);
+            setOwn(w1, 7); setPic(w2, 8); setPic(w3, 9); setPic(w4, 10); setTrans(w5, 11);
+            var ownObj = { a: 1 }, picOwn = { b: 1, a: 2 }, picTrans = { c: 1 }, transObj = { a: 1 };
+            function setMonoP(o, v) { o.b = v; }
+            function setPicP(o, v) { o.b = v; }
+            var warm = { z: 1 }, first = { z: 2 }, second = { z: 3 };
+            for (let i = 0; i < 3; i++) {
+                setMonoP({ __proto__: warm }, i);
+                setPicP({ __proto__: warm }, i);
+                setPicP({ c: 1 }, i);
+            }
+            0",
+        );
+        vm.collect_garbage(&mut DefaultHost);
+        eval_i32(
+            &mut vm,
+            "var mono = { __proto__: first }, pic = { __proto__: second }; 0",
+        );
+        for (call, read, expected) in [
+            ("setOwn(ownObj, 42)", "ownObj.a", 42),
+            ("setPic(picOwn, 77)", "picOwn.a", 77),
+            ("setPic(picTrans, 88)", "picTrans.a", 88),
+            ("setTrans(transObj, 99)", "transObj.b", 99),
+            ("setMonoP(mono, 42)", "mono.b", 42),
+            ("setPicP(pic, 77)", "pic.b", 77),
+        ] {
+            with_armed_table(&mut vm, |vm| {
+                let misses_before = total(Event::WriteMiss);
+                let _ = vm.eval_source(call, &mut DefaultHost).expect("write");
+                assert_eq!(total(Event::WriteMiss), misses_before, "{call}");
+            });
+            assert_eq!(eval_i32(&mut vm, read), expected, "{call}");
+        }
+    }
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "var arr5 = [1, 2, 3, 4, 5];
+            var dict = { tmp: 1, x: 9 };
+            delete dict.tmp;
+            var fi = { x: 1, y: 2, z: 3 };
+            var protoP = { v: 7 };
+            var protoChild = { __proto__: protoP };
+            var big = {
+                p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7, p8: 8,
+                p9: 9, p10: 10, p11: 11, p12: 12, p13: 13, p14: 14, p15: 15, p16: 16,
+                p17: 17, a: 20
+            };
+            function readLen(a) { return a.length; }
+            function readDict(o) { return o.x; }
+            function readForIn(o) {
+                let s = 0;
+                for (let k in o) s = s + o[k];
+                return s;
+            }
+            function readProto(o) { return o.v; }
+            function readBig(o) { return o.a; }
+            readLen(arr5); readDict(dict); readForIn(fi); readProto(protoChild); readBig(big);
+            readLen(arr5); readDict(dict); readForIn(fi); readProto(protoChild); readBig(big);
+            tick(0);
+            readLen(arr5) + readDict(dict) + readForIn(fi) + readProto(protoChild) + readBig(big)",
+        ),
+        47
+    );
+
+    let mut vm2 = mini_vm();
+    vm2.enable_lazy_compilation_forced();
+    assert_eq!(
+        eval_i32(
+            &mut vm2,
+            "var lo = { _v: 42, get v() { return this._v; }, set v(x) { this._v = x; } }; lo.v",
+        ),
+        42
+    );
+    assert_eq!(eval_i32(&mut vm2, "lo.v = 77; lo.v"), 77);
+}
+
+struct TwoVmHost {
+    other: Vm,
+}
+
+impl HostHooks<Vm> for TwoVmHost {
+    fn host_call(
+        &mut self,
+        vm: &mut Vm,
+        _h: HostHandle,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        let sum = eval_i32(
+            &mut self.other,
+            "let s = 0; for (let i = 1; i <= 10; i++) s += i; s",
+        );
+        move_cells(&mut self.other);
+        move_regs(&mut self.other);
+        self.other.collect_garbage(&mut DefaultHost);
+        move_cells(vm);
+        move_regs(vm);
+        vm.collect_garbage(&mut DefaultHost);
+        Ok(Value::from_i32(sum))
+    }
+}
+
+#[test]
+fn mini_suspend_evict() {
+    let mut vm = mini_vm();
+    install_stress_natives(&mut vm);
+    let store = Arc::new(MemStore::default());
+    vm.set_code_store(store.clone());
+    reset_stress(0, 0, &[], Some(store));
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function outerS(f) { let x = 43; return x + f(); }
+            outerS(suspend)",
+        ),
+        83
+    );
+    assert_eq!(eval_i32(&mut vm, "outerS(suspendBoom)"), 42);
+
+    assert_eq!(
+        eval_i32(
+            &mut vm,
+            "function he(x) { return x * 3 + 1; }
+            function readE(o) { return o.v; }
+            var ea = { k: 1, get v() { if (evict(readE)) throw 1; evictAll(); return he(this.k); } };
+            var eb = { m: 2, k: 4, get v() { if (evict(readE)) throw 2; evictAll(); return he(this.k) + this.m; } };
+            readE(ea) + readE(eb)",
+        ),
+        19
+    );
+    let (_, _, _, evict_refused_live, evict_succeeded) = stress_counts();
+    assert!(evict_refused_live > 0);
+    assert!(evict_succeeded > 0);
+    assert!(vm.chunks.evictions() > 0);
+
+    let host_sum = vm.alloc_host_object(HostHandle::new(1), true);
+    let atom = vm.intern("hostSum");
+    vm.declare_global(atom, host_sum, true);
+    let mut two_host = TwoVmHost { other: mini_vm() };
+    let text = eval_str_vm(
+        &mut vm,
+        &mut two_host,
+        "function outerX() { let x = 7; const tag = 'outer'; const r = hostSum(); return tag + ':' + r + ':' + (x + 3); } outerX()",
+    );
+    assert_eq!(text, "outer:55:10");
+
+    let cold_panic = catch_unwind(AssertUnwindSafe(|| {
+        let mut cold = crate::Cold::new(vec![1u64, 2, 3, 4]);
+        cold.push(5);
+        panic!("cold drop boom");
+    }));
+    assert!(cold_panic.is_err());
+}

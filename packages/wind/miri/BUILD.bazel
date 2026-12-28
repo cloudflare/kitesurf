@@ -156,3 +156,85 @@ miri_wind_test(
         "--exact",
     ],
 )
+
+_BARE_VM_TESTS = [
+    "vm::tests::a_plain_run_leaves_the_cold_table_untouched",
+    "vm::tests::arithmetic_ops_and_negative_zero_behave",
+    "vm::tests::overlapping_js_call_and_return_windows",
+    "vm::tests::construct_window_supplies_new_instance_and_returns_it",
+    "vm::tests::try_catch_captures_thrown_value",
+    "vm::tests::finally_handler_rethrows_original_completion",
+    "vm::tests::upvalues_stay_open_across_calls_then_close",
+    "vm::tests::get_prop_ic_own_inline_overflow_transition_and_proto",
+    "vm::tests::array_and_string_length_ics",
+    "vm::tests::polymorphic_pic_upgrades_then_falls_back_to_megamorphic",
+    "vm::tests::host_direct_ic_call_and_element_hooks",
+    "vm::tests::elem_fast_paths_cover_packed_i32_f64_and_values",
+    "vm::tests::global_declarations_ic_and_tdz",
+    "vm::tests::for_in_enumerates_values",
+    "vm::tests::native_table_call_construct_and_collect_roots",
+    "vm::tests::vm_run_guard_restores_state_after_panic",
+]
+
+miri_wind_test(
+    name = "wind_stress_reentry",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_reentry",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_code_writes",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_code_writes",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_ic_moves",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_ic_moves",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_suspend_evict",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_suspend_evict",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_mini_i686",
+    expect_output = "4 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_mini::mini_",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_vm_bare_i686",
+    expect_output = "16 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = _BARE_VM_TESTS + [
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_zeal",
+    expect_output = "16 passed; 0 failed",
+    features = "annex-b,local-unicode-normalize,local-date-parse,local-number-formatters,local-uri,local-base64-hex,local-math-cold,local-disposable,gc_zeal",
+    test_args = _BARE_VM_TESTS + [
+        "--exact",
+    ],
+)

@@ -5,12 +5,18 @@
 //! Miri stress scenarios exercising Wind's raw-pointer aliasing and lifetime transitions.
 //! Uses a minimal bootstrap realm so GC, eviction, and slab checks run fast under Miri.
 
+use core::num::NonZeroU32;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::error::JsError;
-use crate::host::{HostHandle, HostHooks};
-use crate::value::Value;
+use crate::error::{ErrorKind, JsError};
+use crate::heap::SlabClass;
+use crate::host::{CodeStore, HostHandle, HostHooks};
+use crate::value::{ChunkId, Value};
 use crate::{DefaultHost, Vm};
 
 fn native_gc_full(
@@ -23,7 +29,7 @@ fn native_gc_full(
     Ok(Value::UNDEFINED)
 }
 
-fn mini_vm() -> Vm {
+pub(super) fn mini_vm() -> Vm {
     let mut vm = Vm::new();
     crate::builtins::bootstrap::install(&mut vm, &mut DefaultHost).expect("core realm");
     let atom = vm.intern("gcFull");
@@ -32,7 +38,7 @@ fn mini_vm() -> Vm {
     vm
 }
 
-fn eval_i32(vm: &mut Vm, source: &str) -> i32 {
+pub(super) fn eval_i32(vm: &mut Vm, source: &str) -> i32 {
     let value = vm
         .eval_source(source, &mut DefaultHost)
         .unwrap_or_else(|error| panic!("eval failed for {source:?}: {error}"));
@@ -240,4 +246,376 @@ fn resolve_globals_nested() {
         )
         .expect("eval");
     assert_eq!(got.as_i32(), Some(131));
+}
+
+pub(super) struct MemStore {
+    entries: Mutex<HashMap<u32, Vec<u8>>>,
+    next: AtomicU32,
+}
+
+impl Default for MemStore {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            next: AtomicU32::new(0),
+        }
+    }
+}
+
+impl CodeStore for MemStore {
+    fn min_bytes(&self) -> usize {
+        1
+    }
+
+    fn put(&self, bytes: &[u8]) -> Option<u32> {
+        let key = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        self.entries
+            .lock()
+            .expect("entries")
+            .insert(key, bytes.to_vec());
+        Some(key)
+    }
+
+    fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+        let entries = self.entries.lock().expect("entries");
+        let Some(bytes) = entries.get(&key) else {
+            return false;
+        };
+        let Some(slice) = bytes.get(offset..offset.saturating_add(len)) else {
+            return false;
+        };
+        out.clear();
+        out.extend_from_slice(slice);
+        true
+    }
+
+    fn release(&self, key: u32, _len: usize) {
+        self.entries.lock().expect("entries").remove(&key);
+    }
+}
+
+#[derive(Default)]
+struct StressState {
+    ticks: u32,
+    cell_moves: u32,
+    reg_moves: u32,
+    full_every: u32,
+    young_every: u32,
+    full_at: &'static [u32],
+    store: Option<Arc<MemStore>>,
+    evict_refused_live: u32,
+    evict_succeeded: u32,
+}
+
+thread_local! {
+    static STATE: RefCell<StressState> = RefCell::new(StressState::default());
+}
+
+pub(super) fn reset_stress(
+    full_every: u32,
+    young_every: u32,
+    full_at: &'static [u32],
+    store: Option<Arc<MemStore>>,
+) {
+    STATE.with(|state| {
+        *state.borrow_mut() = StressState {
+            full_every,
+            young_every,
+            full_at,
+            store,
+            ..StressState::default()
+        };
+    });
+}
+
+pub(super) fn stress_counts() -> (u32, u32, u32, u32, u32) {
+    STATE.with(|state| {
+        let state = state.borrow();
+        (
+            state.ticks,
+            state.cell_moves,
+            state.reg_moves,
+            state.evict_refused_live,
+            state.evict_succeeded,
+        )
+    })
+}
+
+pub(super) fn move_cells(vm: &mut Vm) {
+    let old = vm.heap.cells.as_ptr();
+    let mut next = Vec::with_capacity(vm.heap.cells.capacity() + 16);
+    next.extend_from_slice(&vm.heap.cells);
+    vm.heap.cells = next;
+    assert_ne!(vm.heap.cells.as_ptr(), old);
+    STATE.with(|state| state.borrow_mut().cell_moves += 1);
+}
+
+pub(super) fn move_regs(vm: &mut Vm) {
+    vm.drop_unused_registers();
+    let old = vm.regs.as_ptr();
+    let mut next = Vec::with_capacity(vm.regs.len().max(1) + 16);
+    next.extend_from_slice(&vm.regs);
+    vm.regs = next;
+    vm.drop_unused_registers();
+    assert_ne!(vm.regs.as_ptr(), old);
+    STATE.with(|state| state.borrow_mut().reg_moves += 1);
+}
+
+// Miri places each local in a separate allocation, so stack-distance checks would false-trip.
+// Resetting stack_base on native re-entry keeps nested callbacks under the recursion guard.
+pub(super) fn rebase_stack(vm: &mut Vm) {
+    if cfg!(miri) && vm.native_depth > 0 {
+        let probe = 0u8;
+        vm.stack_base = core::ptr::from_ref(&probe).addr();
+    }
+}
+
+fn native_tick(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let base = vm.enter_roots();
+    vm.root_temp(value);
+    let (ticks, full_every, young_every, full_at) = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.ticks += 1;
+        (
+            state.ticks,
+            state.full_every,
+            state.young_every,
+            state.full_at,
+        )
+    });
+    move_cells(vm);
+    move_regs(vm);
+    if (full_every > 0 && ticks % full_every == 0) || full_at.contains(&ticks) {
+        vm.collect_garbage(host);
+    } else if young_every > 0 && ticks % young_every == 0 {
+        vm.collect_young(host);
+    }
+    let proto = vm.intrinsics.object_proto;
+    for i in 0..8 {
+        let class = match i % 3 {
+            0 => SlabClass::Class0,
+            1 => SlabClass::Class1,
+            _ => SlabClass::Class2,
+        };
+        let _ = vm.alloc_ordinary_empty(class, proto);
+    }
+    rebase_stack(vm);
+    vm.exit_roots(base);
+    Ok(value)
+}
+
+fn native_call(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(&callee) = args.first() else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "call requires a function",
+        ));
+    };
+    vm.call_value(callee, Value::UNDEFINED, &args[1..], host)
+}
+
+fn native_survive(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(&callee) = args.first() else {
+        return Err(JsError::new(
+            ErrorKind::TypeError,
+            "survive requires a function",
+        ));
+    };
+    let frames_len = vm.frames.len();
+    let active = crate::vm::slot::active_snapshot();
+    let root_base = vm.enter_roots();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        vm.call_value(callee, Value::UNDEFINED, &[], host)
+    }));
+    vm.exit_roots(root_base);
+    match result {
+        Err(_) => {
+            assert_eq!(vm.frames.len(), frames_len);
+            assert_eq!(crate::vm::slot::active_snapshot(), active);
+            Ok(Value::from_i32(1))
+        }
+        Ok(result) => result.map(|_| Value::from_i32(0)),
+    }
+}
+
+fn native_boom(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    panic!("stress host boom")
+}
+
+fn native_evict_all(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let store = STATE.with(|state| state.borrow().store.clone());
+    let Some(store) = store else {
+        return Ok(Value::from_i32(0));
+    };
+    let count = vm.chunks.len() as u32;
+    let mut evicted_count = 0;
+    for raw in 1..=count {
+        let chunk = ChunkId::new(NonZeroU32::new(raw).expect("nonzero"));
+        let is_live = vm.frames.iter().any(|fr| fr.chunk() == chunk);
+        let evicted = vm.evict_chunk(chunk, store.as_ref())?;
+        if is_live {
+            assert!(!evicted);
+            STATE.with(|state| state.borrow_mut().evict_refused_live += 1);
+        } else if evicted {
+            STATE.with(|state| state.borrow_mut().evict_succeeded += 1);
+            evicted_count += 1;
+        }
+    }
+    Ok(Value::from_i32(evicted_count))
+}
+
+fn native_evict(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(id) = args.first().and_then(|value| value.as_object()) else {
+        return Ok(Value::FALSE);
+    };
+    let Some(chunk) = crate::vm::upvalue::closure_chunk_of_id(vm, id) else {
+        return Ok(Value::FALSE);
+    };
+    let store = STATE.with(|state| state.borrow().store.clone());
+    let Some(store) = store else {
+        return Ok(Value::FALSE);
+    };
+    let is_live = vm.frames.iter().any(|fr| fr.chunk() == chunk);
+    let evicted = vm.evict_chunk(chunk, store.as_ref())?;
+    if is_live {
+        assert!(!evicted);
+        STATE.with(|state| state.borrow_mut().evict_refused_live += 1);
+    } else if evicted {
+        STATE.with(|state| state.borrow_mut().evict_succeeded += 1);
+    }
+    Ok(if evicted { Value::TRUE } else { Value::FALSE })
+}
+
+fn native_suspend(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let store = STATE.with(|state| state.borrow().store.clone());
+    vm.with_suspended_exec_state(|vm| -> Result<Value, JsError> {
+        assert!(vm.frames.is_empty());
+        assert!(vm.regs.is_empty());
+        if let Some(store) = store.as_ref() {
+            for raw in 1..=vm.chunks.len() as u32 {
+                let chunk = ChunkId::new(NonZeroU32::new(raw).expect("nonzero"));
+                assert!(!vm.evict_chunk(chunk, store.as_ref())?);
+            }
+        }
+        let value = vm.eval_source(
+            "const deep = (n) => { const a = n, b = n + 1, c = n + 2, d = n + 3; return n === 0 ? 0 : deep(n - 1) + (a + b + c + d - 4 * n - 6) + 1; }; deep(40)",
+            host,
+        )?;
+        vm.collect_garbage(host);
+        Ok(value)
+    })
+}
+
+fn native_suspend_boom(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let store = STATE.with(|state| state.borrow().store.clone());
+    let frames_len = vm.frames.len();
+    let roots_len = vm.heap.roots.len();
+    let active = crate::vm::slot::active_snapshot();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        vm.with_suspended_exec_state(|vm| {
+            assert!(vm.frames.is_empty());
+            assert!(vm.regs.is_empty());
+            if let Some(store) = store.as_ref() {
+                for raw in 1..=vm.chunks.len() as u32 {
+                    let chunk = ChunkId::new(NonZeroU32::new(raw).expect("nonzero"));
+                    assert!(!vm.evict_chunk(chunk, store.as_ref()).expect("evict"));
+                }
+            }
+            let _ = vm
+                .eval_source(
+                    "const deep = (n) => { const a = n, b = n + 1, c = n + 2, d = n + 3; return n === 0 ? 0 : deep(n - 1) + (a + b + c + d - 4 * n - 6) + 1; }; deep(20)",
+                    host,
+                )
+                .expect("eval");
+            panic!("suspend boom");
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(vm.suspended_exec_depth, 0);
+    assert_eq!(vm.frames.len(), frames_len);
+    assert_eq!(vm.heap.roots.len(), roots_len);
+    assert_eq!(crate::vm::slot::active_snapshot(), active);
+    Ok(Value::from_i32(-1))
+}
+
+fn declare_native(vm: &mut Vm, name: &str, func: crate::vm::NativeFnPtr) {
+    let atom = vm.intern(name);
+    let value = vm.register_native(atom, func);
+    vm.declare_global(atom, value, true);
+}
+
+pub(super) fn install_stress_natives(vm: &mut Vm) {
+    declare_native(vm, "tick", native_tick);
+    declare_native(vm, "call", native_call);
+    declare_native(vm, "survive", native_survive);
+    declare_native(vm, "boom", native_boom);
+    declare_native(vm, "evictAll", native_evict_all);
+    declare_native(vm, "evict", native_evict);
+    declare_native(vm, "suspend", native_suspend);
+    declare_native(vm, "suspendBoom", native_suspend_boom);
+}
+
+pub(super) fn eval_str_vm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: &str) -> String {
+    let value = vm
+        .eval_source(source, host)
+        .unwrap_or_else(|error| panic!("eval failed for {source:?}: {error}"));
+    let text = crate::vm::ops::to_string_value_with_host(vm, host, value).expect("to_string");
+    let id = text.as_string().expect("string value");
+    vm.heap.strings.to_rust_string_lossy(id)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
+pub(super) fn with_armed_table<T>(vm: &mut Vm, run: impl FnOnce(&mut Vm) -> T) -> T {
+    let _guard = super::ForceMoveGuard::enable();
+    let real = core::mem::take(&mut vm.heap.written);
+    vm.heap.written = vec![crate::value::ObjectId::from_raw(1024).expect("id"); 32_768];
+    vm.heap.reset_room_request();
+    let before = vm.heap.cells.as_ptr();
+    let result = run(vm);
+    assert_ne!(vm.heap.cells.as_ptr(), before);
+    let added = vm.heap.written.split_off(32_768);
+    vm.heap.written = real;
+    vm.heap.written.extend(added);
+    result
 }
