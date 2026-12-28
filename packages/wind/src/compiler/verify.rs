@@ -7,19 +7,21 @@
 use smallvec::SmallVec;
 
 use crate::compiler::bytecode::decode::sign_extend_24;
+use crate::compiler::bytecode::entry::{SCAN_EXTRA_ARGS, scan_ext};
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
-    ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH,
-    PRIM_TYPE, PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT,
-    RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE,
-    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
-    decode_op, decode_sbx, decode_sjx,
+    BINARY_CONST_LEFT, BinaryConstOp, CALL_ITER_NEXT, ChunkBody, ChunkFlags, CompareTest, ExtOp,
+    HAS_THROUGH_CACHE, IcKind, ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, Opcode,
+    PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, REGEXP_REPLACE_LIT,
+    REGEXP_TEST_LIT, RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE,
+    SPREAD_TAIL_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
+    decode_imm8, decode_op, decode_sbx, decode_sjx,
 };
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
 use crate::parser::PError as JsError;
 use crate::tuning;
 
 mod const_arrays;
+pub(crate) use const_arrays::verify_pic_table;
 use const_arrays::{is_strict_key, verify_class_defs, verify_const_arrays, verify_switch};
 
 #[optimize(size)]
@@ -232,6 +234,9 @@ fn verify_ext(
         }
         ExtOp::DeleteProp | ExtOp::GetSuperProp => {
             check_reg2(arg0 as u8, b0, max)?;
+            if atom_idx > u32::from(u16::MAX) {
+                return Err(invalid("atom index exceeds 16-bit operand"));
+            }
             check_index(atom_idx, body.atoms().len(), "atom")?;
         }
         ExtOp::HasPrivateKey if (payload >> 24) as u8 == HAS_THROUGH_CACHE => {
@@ -351,13 +356,18 @@ fn verify_ext(
         | ExtOp::DynamicImport
         | ExtOp::CallSpread
         | ExtOp::ConstructSpread => {
-            check_reg2(arg0 as u8, (payload >> 24) as u8, max)?;
+            if op == ExtOp::CallSpread {
+                check_window(arg0 as u8, 2, max)?;
+                check_reg((payload >> 24) as u8, max)?;
+            } else {
+                check_reg2(arg0 as u8, (payload >> 24) as u8, max)?;
+            }
             let is_spread = matches!(op, ExtOp::CallSpread | ExtOp::ConstructSpread);
             if is_spread && b2 == SPREAD_REST_MODE {
                 check_reg((arg0 >> 8) as u8, max)?;
             }
             let extra = u16::from(is_spread && b2 == SPREAD_TAIL_MODE);
-            check_window(b0, u16::from(b1) + extra, max)?;
+            check_window(b0, (u16::from(b1) + extra).max(1), max)?;
         }
         ExtOp::CallDirectEval => {
             check_reg(arg0 as u8, max)?;
@@ -378,6 +388,9 @@ fn verify_ext(
             check_index(payload & 0xFFFF, limit, "class")?;
             let heritage = payload >> 16;
             if heritage != 0xFFFF {
+                if heritage > u32::from(u8::MAX) {
+                    return Err(invalid("class heritage register out of range"));
+                }
                 check_reg(heritage as u8, max)?;
             }
         }
@@ -400,11 +413,15 @@ fn verify_ext(
                 check_reg(b0, max)?;
             }
         }
-        ExtOp::RestParams | ExtOp::TemplateConcat | ExtOp::AddJoin => {
+        ExtOp::RestParams => {
             check_reg(arg0 as u8, max)?;
-            if matches!(op, ExtOp::TemplateConcat | ExtOp::AddJoin) {
-                check_window(b0, u16::from(b1), max)?;
+            if payload & (1 << 31) != 0 {
+                check_reg(b1, max)?;
             }
+        }
+        ExtOp::TemplateConcat | ExtOp::AddJoin => {
+            check_reg(arg0 as u8, max)?;
+            check_window(b0, u16::from(b1), max)?;
         }
         ExtOp::JmpIfNullish | ExtOp::JmpIfNotNullish => {
             check_reg(arg0 as u8, max)?;
@@ -447,6 +464,8 @@ fn verify_instruction_slow(
     pc: usize,
     word: u32,
     jumps: &mut SmallVec<[(usize, i64); 8]>,
+    scan_bits: &mut u8,
+    last_iter_step: &mut usize,
 ) -> Result<usize, JsError> {
     let op = decode_op(word);
     let max = body.max_regs;
@@ -473,6 +492,7 @@ fn verify_instruction_slow(
         Opcode::ApplyArguments => {
             check_window(a, 4, max)?;
             check_reg(b, max)?;
+            *scan_bits |= SCAN_EXTRA_ARGS;
         }
         Opcode::LtJmpFalseImm | Opcode::LeJmpFalseImm | Opcode::EqJmpFalseImm => {
             let payload = second_word(body, pc, "truncated fused immediate compare")?;
@@ -546,6 +566,10 @@ fn verify_instruction_slow(
         Opcode::Ext => {
             let payload = second_word(body, pc, "truncated Ext instruction")?;
             verify_ext(body, word, payload, pc, jumps)?;
+            *scan_bits |= scan_ext(a);
+            if a == ExtOp::IterStep as u8 {
+                *last_iter_step = pc;
+            }
             return Ok(pc + 2);
         }
         _ => return Ok(pc + 1),
@@ -609,6 +633,8 @@ fn verify_instructions(
     let upvalues_len = body.upvalues.len();
     let atoms_len = body.atoms().len();
     let mut last = None;
+    let mut scan_bits = 0u8;
+    let mut last_iter_step = usize::MAX;
     let mut pc = 0usize;
     while pc < code_len {
         mark(pc);
@@ -629,7 +655,10 @@ fn verify_instructions(
                     }));
                 }
             }
-            Opcode::KeepArguments => check_reg2(a, b, max)?,
+            Opcode::KeepArguments => {
+                check_reg2(a, b, max)?;
+                scan_bits |= SCAN_EXTRA_ARGS;
+            }
             Opcode::LoadConst => {
                 check_reg(a, max)?;
                 check_index(u32::from(decode_bx(word)), consts_len, "const")?;
@@ -705,6 +734,13 @@ fn verify_instructions(
                 check_window(a, u16::from(b) + 2, max)?;
                 if op == Opcode::CallMethodIc {
                     check_index(u32::from(c), ic_count, "ic")?;
+                } else if c == CALL_ITER_NEXT
+                    && (pc < 4
+                        || last_iter_step != pc - 4
+                        || decode_op(code[pc - 2]) != Opcode::Mov
+                        || decode_op(code[pc - 1]) != Opcode::Mov)
+                {
+                    return Err(invalid("CALL_ITER_NEXT must follow IterStep and two Movs"));
                 }
             }
             Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
@@ -725,7 +761,14 @@ fn verify_instructions(
                 }
             }
             _ => {
-                pc = verify_instruction_slow(body, pc, word, &mut *jumps)?;
+                pc = verify_instruction_slow(
+                    body,
+                    pc,
+                    word,
+                    &mut *jumps,
+                    &mut scan_bits,
+                    &mut last_iter_step,
+                )?;
                 continue;
             }
         }
@@ -741,6 +784,9 @@ fn verify_instructions(
     });
     if !ends_safely {
         return Err(invalid("code does not end with a return or throw"));
+    }
+    if body.flags.has(ChunkFlags::SCAN_VALID) && ((body.flags.0 >> 11) & 0b111) as u8 != scan_bits {
+        return Err(invalid("cached scan flags do not match bytecode"));
     }
     Ok(())
 }
@@ -815,14 +861,7 @@ fn verify_tail(
         }
     }
     for pic in &body.pics {
-        let mut empty = false;
-        for &shape_aux in &pic.shape_aux {
-            if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
-                empty = true;
-            } else if empty {
-                return Err(invalid("pic entry after empty sentinel"));
-            }
-        }
+        verify_pic_table(pic).map_err(invalid)?;
     }
     Ok(())
 }

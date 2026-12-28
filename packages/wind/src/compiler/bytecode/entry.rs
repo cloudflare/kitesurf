@@ -369,7 +369,7 @@ pub(crate) fn scan_code(code: &[u32]) -> Option<u8> {
     safe.then_some(bits)
 }
 
-fn scan_ext(op: u8) -> u8 {
+pub(crate) fn scan_ext(op: u8) -> u8 {
     if op == ExtOp::Await as u8 {
         return SCAN_AWAIT;
     }

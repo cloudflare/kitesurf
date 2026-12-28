@@ -10,8 +10,8 @@ use core::ops::Deref;
 use crate::atom::Atom;
 use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, IcKind, InlineCache, Opcode, PicEntry, PicTable, decode_a,
-    decode_bx, decode_op, encode_abx,
+    ChunkBody, ChunkFlags, ExtOp, IcKind, InlineCache, Opcode, PicTable, decode_a, decode_bx,
+    decode_op, encode_abx,
 };
 use crate::compiler::verify::{verify_chunk, verify_chunk_inner};
 use crate::error::{JsError, Span};
@@ -22,15 +22,7 @@ use crate::vm::GlobalBinding;
 #[cold]
 #[optimize(size)]
 fn pic_table_valid(table: &PicTable) -> bool {
-    let mut empty = false;
-    for &shape_aux in &table.shape_aux {
-        if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
-            empty = true;
-        } else if empty {
-            return false;
-        }
-    }
-    true
+    crate::compiler::verify::verify_pic_table(table).is_ok()
 }
 
 /// Bytecode payload accepted by the verifier; its inner body stays private to this module.
@@ -366,7 +358,7 @@ impl VerifiedChunkBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::bytecode::{Opcode, encode_abx};
+    use crate::compiler::bytecode::{Opcode, PicEntry, encode_abx};
 
     #[test]
     fn unverified_body_is_rejected_by_verified_chunk_body() {

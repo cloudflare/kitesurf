@@ -436,12 +436,14 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     let body = vm.chunks.get(caller_chunk)?.as_resident()?;
     let call_word = *body.code.get(caller_pc - 1)?;
     let mov_word = *body.code.get(caller_pc - 2)?;
+    let mov0_word = *body.code.get(caller_pc - 3)?;
     let step_word = *body.code.get(caller_pc - 5)?;
     let step_payload = *body.code.get(caller_pc - 4)?;
     if decode_op(call_word) != Opcode::Call
         || decode_c(call_word) != CALL_ITER_NEXT
         || u16::from(decode_a(call_word)) != ret_dst
         || decode_op(mov_word) != Opcode::Mov
+        || decode_op(mov0_word) != Opcode::Mov
         || decode_op(step_word) != Opcode::Ext
         || decode_a(step_word) != ExtOp::IterStep as u8
     {
@@ -453,6 +455,11 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     let step_bx = decode_bx(step_word);
     let target_val_reg = usize::from(step_bx as u8);
     let target_iter_reg = usize::from(step_bx >> 8);
+    if target_val_reg >= usize::from(body.max_regs)
+        || target_iter_reg + 2 >= usize::from(body.max_regs)
+    {
+        return None;
+    }
     let stepped = (caller_pc as i64 - 5) + 2 + super::super::sign_extend_24(step_payload);
     let stepped_pc = usize::try_from(stepped).ok()?;
     if stepped_pc >= body.code.len() {

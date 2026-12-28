@@ -7,8 +7,9 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::decode::{instruction_words, jump_target};
 use crate::compiler::bytecode::{
-    BinaryConstOp, ChunkBody, ClassDef, ConstArray, ExceptionHandler, ExtOp, InlineCache, Opcode,
-    PrimKind, RETURN_ITER_RESULT, UpvalueDesc, encode_abc, encode_abci, encode_abx, encode_sjx,
+    BinaryConstOp, CALL_ITER_NEXT, ChunkBody, ChunkFlags, ClassDef, ConstArray, ExceptionHandler,
+    ExtOp, IcKind, InlineCache, Opcode, PicEntry, PicTable, PrimKind, RETURN_ITER_RESULT,
+    UpvalueDesc, VerifiedChunkBody, encode_abc, encode_abci, encode_abx, encode_sjx,
 };
 use crate::compiler::verify::verify_recorded_jumps;
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
@@ -404,7 +405,7 @@ fn verify_split_handles_63_64_and_512_word_boundaries_and_damage() {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Filled from the assertion message when the verifier changes on purpose.
-const EXPECTED_VERIFY_HASH: u64 = 0x5632_e2b4_5a90_14c2;
+const EXPECTED_VERIFY_HASH: u64 = 0xb0aa_0119_a3bb_9a48;
 const MAX_REGS: u16 = 4;
 
 // Operand words above the opcode byte: register, index and jump boundaries.
@@ -560,4 +561,294 @@ fn instruction_shapes_keep_their_verifier_outcomes() {
         hash, EXPECTED_VERIFY_HASH,
         "verifier outcomes hash to {hash:#018x}; update EXPECTED_VERIFY_HASH"
     );
+}
+
+#[test]
+fn verified_chunk_body_rejects_stale_scan_flags() {
+    let make = |max_regs: u16, code: Vec<u32>, flags: u16| ChunkBody {
+        max_regs,
+        flags: ChunkFlags(flags),
+        code: code.into_boxed_slice(),
+        ..ChunkBody::default()
+    };
+    let ret = encode_abx(Opcode::Return, 0, 0);
+    let ext = |op: ExtOp| encode_abx(Opcode::Ext, op as u8, 0);
+    let await_code = vec![ext(ExtOp::Await), 0, ret];
+    assert!(
+        VerifiedChunkBody::verify(make(2, await_code.clone(), ChunkFlags::SCAN_VALID)).is_err()
+    );
+    assert!(
+        VerifiedChunkBody::verify(make(
+            2,
+            await_code.clone(),
+            ChunkFlags::SCAN_VALID | ChunkFlags::SCAN_AWAIT,
+        ))
+        .is_ok()
+    );
+    assert!(VerifiedChunkBody::verify(make(2, await_code, 0)).is_ok());
+
+    let new_target_code = vec![ext(ExtOp::GetNewTarget), 0, ret];
+    assert!(
+        VerifiedChunkBody::verify(make(2, new_target_code.clone(), ChunkFlags::SCAN_VALID))
+            .is_err()
+    );
+    assert!(
+        VerifiedChunkBody::verify(make(
+            2,
+            new_target_code,
+            ChunkFlags::SCAN_VALID | ChunkFlags::SCAN_NEW_TARGET,
+        ))
+        .is_ok()
+    );
+
+    let extra_code = vec![encode_abc(Opcode::KeepArguments, 0, 0, 0), ret];
+    assert!(
+        VerifiedChunkBody::verify(make(2, extra_code.clone(), ChunkFlags::SCAN_VALID)).is_err()
+    );
+    assert!(
+        VerifiedChunkBody::verify(make(
+            2,
+            extra_code,
+            ChunkFlags::SCAN_VALID | ChunkFlags::SCAN_EXTRA_ARGS,
+        ))
+        .is_ok()
+    );
+
+    assert!(
+        VerifiedChunkBody::verify(make(
+            1,
+            vec![ret],
+            ChunkFlags::SCAN_VALID | ChunkFlags::SCAN_AWAIT,
+        ))
+        .is_err()
+    );
+    assert!(
+        VerifiedChunkBody::verify(make(
+            1,
+            vec![encode_abx(Opcode::Mov, 0, 0)],
+            ChunkFlags::SCAN_VALID,
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn call_iter_next_requires_preceding_iter_step_and_two_movs() {
+    let body = |max_regs: u16, code: Vec<u32>| ChunkBody {
+        max_regs,
+        code: code.into_boxed_slice(),
+        ..ChunkBody::default()
+    };
+    let ret = encode_abx(Opcode::Return, 0, 0);
+    let step = encode_abx(Opcode::Ext, ExtOp::IterStep as u8, 1 << 8);
+    let call = encode_abc(Opcode::Call, 3, 0, CALL_ITER_NEXT);
+    let forged = body(
+        4,
+        vec![
+            encode_abx(Opcode::Ext, ExtOp::Nop as u8, 0),
+            0,
+            encode_abx(Opcode::Ext, ExtOp::IterStep as u8, 0xFFFF),
+            encode_abx(Opcode::LoadPrim, 0, 0),
+            encode_abx(Opcode::Mov, 0, 0),
+            encode_abx(Opcode::Mov, 1, 0),
+            encode_abc(Opcode::Call, 0, 0, CALL_ITER_NEXT),
+            ret,
+        ],
+    );
+    assert!(verify_chunk(&forged).is_err());
+    let at_zero = body(2, vec![encode_abc(Opcode::Call, 0, 0, CALL_ITER_NEXT), ret]);
+    assert!(verify_chunk(&at_zero).is_err());
+    let no_second_mov = body(
+        5,
+        vec![
+            step,
+            3,
+            encode_abx(Opcode::LoadPrim, 3, 0),
+            encode_abx(Opcode::Mov, 4, 1),
+            call,
+            ret,
+        ],
+    );
+    assert!(verify_chunk(&no_second_mov).is_err());
+    let no_first_mov = body(
+        5,
+        vec![
+            step,
+            3,
+            encode_abx(Opcode::Mov, 3, 2),
+            encode_abx(Opcode::LoadPrim, 4, 0),
+            call,
+            ret,
+        ],
+    );
+    assert!(verify_chunk(&no_first_mov).is_err());
+    let valid = body(
+        5,
+        vec![
+            step,
+            3,
+            encode_abx(Opcode::Mov, 3, 2),
+            encode_abx(Opcode::Mov, 4, 1),
+            call,
+            ret,
+        ],
+    );
+    assert!(verify_chunk(&valid).is_ok());
+}
+
+#[test]
+fn verify_rejects_malformed_pic_entries() {
+    let check = |table: PicTable, ok: bool| {
+        let body = ChunkBody {
+            max_regs: 1,
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ics: Box::from([InlineCache::with_fields(
+                Atom(1),
+                ShapeId::EMPTY,
+                0,
+                IcKind::Polymorphic as u32,
+            )]),
+            pics: Box::from([table]),
+            ..ChunkBody::default()
+        };
+        assert_eq!(VerifiedChunkBody::verify(body).is_ok(), ok);
+    };
+    let table_with = |kind: u32, meta: u32, slot: u32| {
+        let mut table = PicTable::default();
+        let aux = kind | (meta << 8);
+        table.set_entry(0, PicEntry::new(ShapeId(1), slot, aux));
+        table
+    };
+    let reject = |table: PicTable| check(table, false);
+    let accept = |table: PicTable| check(table, true);
+
+    for raw in [19u32, 255] {
+        reject(table_with(raw, 0, 0));
+    }
+    for kind in [
+        IcKind::Polymorphic,
+        IcKind::Megamorphic,
+        IcKind::HostDirect,
+        IcKind::StringMember,
+        IcKind::NumberMember,
+        IcKind::ProtoShortcut,
+        IcKind::OwnShortcut,
+    ] {
+        reject(table_with(kind as u32, 0, 0));
+    }
+    reject(table_with(IcKind::Uninitialized as u32, 1, 0));
+    reject(table_with(IcKind::OwnInline as u32, 0, 0x8000));
+    reject(table_with(IcKind::OwnInline as u32, 2, 0));
+    reject(table_with(IcKind::OwnOverflow as u32, 0, 0x1_0000));
+    reject(table_with(
+        IcKind::OwnOverflow as u32,
+        0,
+        (1 << 31) | 0x1_0000,
+    ));
+    reject(table_with(IcKind::OwnOverflow as u32, 2, 0));
+    reject(table_with(IcKind::ProtoConst as u32, 0x1_0000, 0));
+    reject(table_with(IcKind::TransitionInline as u32, 256, 0));
+    reject(table_with(IcKind::TransitionOverflow as u32, 0x1_0000, 0));
+    for kind in [
+        IcKind::ArrayLength,
+        IcKind::StringLength,
+        IcKind::Dictionary,
+    ] {
+        reject(table_with(kind as u32, 1, 0));
+        reject(table_with(kind as u32, 0, 1));
+    }
+    reject(table_with(IcKind::Accessor as u32, 2, 0));
+    reject(table_with(IcKind::TypedLength as u32, 3, 0));
+    reject(table_with(IcKind::TypedLength as u32, 0, 1));
+    reject(table_with(IcKind::OwnAccessor as u32, 2, 0));
+    reject(table_with(IcKind::OwnAccessor as u32, 0, 0x1_0000));
+    let mut bad_empty = PicTable::default();
+    bad_empty.set_entry(
+        0,
+        PicEntry {
+            shape_aux: PicEntry::EMPTY_SHAPE_AUX,
+            slot_or_target: 1,
+        },
+    );
+    reject(bad_empty);
+
+    for (kind, meta, slot) in [
+        (IcKind::OwnInline, 1, 0x7FFF),
+        (IcKind::OwnOverflow, 1, (1 << 31) | 12),
+        (IcKind::OwnOverflow, 1, 0x8001),
+        (IcKind::ProtoConst, 0xFFFF, 0),
+        (IcKind::TransitionInline, 0xFF, 0),
+        (IcKind::TransitionOverflow, 600, 0),
+        (IcKind::ArrayLength, 0, 0),
+        (IcKind::Dictionary, 0, 0),
+        (IcKind::Accessor, 1, 0),
+        (IcKind::TypedLength, 2, 0),
+        (IcKind::OwnAccessor, 1, 5),
+    ] {
+        accept(table_with(kind as u32, meta, slot));
+    }
+    let mut string_length = PicTable::default();
+    string_length.set_entry(
+        0,
+        PicEntry::new(ShapeId::EMPTY, 0, IcKind::StringLength as u32),
+    );
+    accept(string_length);
+}
+
+#[test]
+fn verify_enforces_ext_operand_bounds_and_widths() {
+    let ret = encode_abx(Opcode::Return, 0, 0);
+    let ext_body = |max_regs: u16, op: ExtOp, arg0: u16, payload: u32| ChunkBody {
+        max_regs,
+        code: Box::from([encode_abx(Opcode::Ext, op as u8, arg0), payload, ret]),
+        ..ChunkBody::default()
+    };
+    let check = |body: ChunkBody, ok: bool| assert_eq!(verify_chunk(&body).is_ok(), ok);
+
+    check(ext_body(2, ExtOp::DynamicImport, 0, 2), false);
+    check(ext_body(2, ExtOp::DynamicImport, 0, 1), true);
+    check(ext_body(2, ExtOp::SuperConstruct, 0, 2 | (1 << 16)), false);
+    check(ext_body(2, ExtOp::SuperConstruct, 0, 1 | (1 << 16)), true);
+    check(ext_body(3, ExtOp::CallSpread, 0, 3 | (1 << 16)), false);
+    check(ext_body(3, ExtOp::CallSpread, 0, 2 | (1 << 16)), true);
+    check(ext_body(2, ExtOp::ConstructSpread, 0, 2 | (1 << 16)), false);
+    check(ext_body(2, ExtOp::ConstructSpread, 0, 1 | (1 << 16)), true);
+
+    check(ext_body(2, ExtOp::CallSpread, 1, 0), false);
+    check(ext_body(256, ExtOp::CallSpread, 255, 0), false);
+    check(ext_body(3, ExtOp::CallSpread, 1, 0), true);
+    check(ext_body(2, ExtOp::ConstructSpread, 1, 0), true);
+
+    check(
+        ext_body(2, ExtOp::RestParams, 0, (1 << 31) | (2 << 8)),
+        false,
+    );
+    check(
+        ext_body(2, ExtOp::RestParams, 0, (1 << 31) | (1 << 8)),
+        true,
+    );
+    check(ext_body(2, ExtOp::RestParams, 0, 2 << 8), true);
+
+    for op in [ExtOp::DeleteProp, ExtOp::GetSuperProp] {
+        let mut bad = ext_body(2, op, 0, 1 << 24);
+        bad.atoms_mut().resize(65_537, Atom(1));
+        check(bad, false);
+        let mut good = ext_body(2, op, 0, 0xFFFF << 8);
+        good.atoms_mut().resize(65_537, Atom(1));
+        check(good, true);
+    }
+
+    for op in [ExtOp::CreateClass, ExtOp::DefineClass] {
+        let make = |payload: u32| {
+            let mut body = ext_body(2, op, 0, payload);
+            body.set_child_chunks(vec![ChunkId::from_index(0)]);
+            if op == ExtOp::DefineClass {
+                body.set_class_defs(Box::from([class_def()]));
+            }
+            body
+        };
+        check(make(0x0100_0000), false);
+        check(make(0xFFFF_0000), true);
+        check(make(0x0001_0000), true);
+    }
 }
