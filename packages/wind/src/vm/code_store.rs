@@ -75,17 +75,37 @@ impl Vm {
     }
 
     /// Evicts a chunk into `store`, naming its resolved globals in the stored bytes.
+    /// Clears caches holding chunk pointers or eviction epochs whenever a chunk leaves memory.
     pub fn evict_chunk(&mut self, id: ChunkId, store: &dyn CodeStore) -> Result<bool, JsError> {
         if self.suspended_exec_depth > 0 {
             return Ok(false);
         }
-        crate::compiler::swap::evict_chunk_named(
+        let evicted = crate::compiler::swap::evict_chunk_named(
             &mut self.chunks,
             &self.frames,
             id,
             store,
             Some(&self.globals),
-        )
+        )?;
+        if evicted {
+            self.clear_evicted_code_caches();
+        }
+        Ok(evicted)
+    }
+
+    /// Drops cached chunk pointers and eviction-keyed tables after a chunk is swapped out.
+    /// Kept cold so swap-out clearing adds no code to hot call or property lookup paths.
+    #[cold]
+    #[inline(never)]
+    fn clear_evicted_code_caches(&mut self) {
+        self.call_cache.clear();
+        self.proto_cache.clear_getters();
+        super::instance_of::clear_code_caches(self);
+        if self.parked_gen.is_some() {
+            super::iter::spill_parked(self);
+        }
+        self.source_tables.clear_pos_cache();
+        self.heap.literal_settled = None;
     }
 
     /// One pressure round's attempt to evict `id`, sparing chunks just restored.

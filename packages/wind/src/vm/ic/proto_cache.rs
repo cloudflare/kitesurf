@@ -266,6 +266,14 @@ impl ProtoCache {
     pub(crate) fn clear_additions(&mut self) {
         clear_table(&mut self.additions, Addition::EMPTY);
     }
+
+    /// Empties cached accessor entries when code is swapped out or freed.
+    /// Leaves unrelated prototype tables and miss counters intact.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_getters(&mut self) {
+        clear_table(&mut self.getters, AccessorEntry::EMPTY);
+    }
     #[inline]
     pub(crate) fn bump_root_additions(&mut self) {
         let next = self.root_addition_epoch.wrapping_add(1);

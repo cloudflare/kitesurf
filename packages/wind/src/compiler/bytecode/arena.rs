@@ -316,6 +316,11 @@ impl ChunkArena {
         self.compiled
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_evictions_for_test(&mut self, evictions: u32) {
+        self.evictions = evictions;
+    }
+
     #[inline(always)]
     pub(crate) fn evictions(&self) -> u32 {
         self.evictions
