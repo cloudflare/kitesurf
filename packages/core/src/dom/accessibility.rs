@@ -27,6 +27,9 @@ const ROOT_WEB_AREA_ROLE_ID: u32 = 144;
 const AX_REPLY_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 // Rows nested deeper than this no longer mark a table as a layout table.
 const LAYOUT_TABLE_MAX_DEPTH: usize = 4;
+// The engine Worker, which other sessions share, builds names from page content as a fallback.
+const MAX_ARIA_REFS: usize = 64;
+const MAX_AX_NAME_BYTES: usize = 64 * 1024;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) trait JsonSink {
@@ -123,6 +126,28 @@ pub(crate) fn collapse(value: &str) -> String {
             if space {
                 out.push(' ');
                 space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+// Like collapse(&parts.join(" ")), but stops at the byte budget; whitespace costs none.
+fn collapse_parts(parts: &[&str], budget: usize) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let mut space = !out.is_empty();
+        for ch in part.chars() {
+            if js_ws(ch) {
+                space = !out.is_empty();
+                continue;
+            }
+            if out.len() + usize::from(space) + ch.len_utf8() > budget {
+                return out;
+            }
+            if std::mem::take(&mut space) {
+                out.push(' ');
             }
             out.push(ch);
         }
@@ -1851,6 +1876,15 @@ fn focusable(doc: &Document, id: NodeId, name: &str) -> bool {
 
 impl<'a> Context<'a> {
     fn text_from_subtree(&self, node: NodeId, exclude: Option<NodeId>) -> String {
+        self.text_from_subtree_bounded(node, exclude, MAX_AX_NAME_BYTES)
+    }
+
+    fn text_from_subtree_bounded(
+        &self,
+        node: NodeId,
+        exclude: Option<NodeId>,
+        budget: usize,
+    ) -> String {
         let doc = self.doc;
         let mut parts = Vec::new();
         let mut stack: Vec<NodeId> = doc.children(node).into_iter().rev().collect();
@@ -1895,27 +1929,41 @@ impl<'a> Context<'a> {
                 _ => {}
             }
         }
-        collapse(&parts.join(" "))
+        collapse_parts(&parts, budget)
     }
 
     fn referenced_text(&self, value: &str) -> String {
         let mut out = String::new();
         let mut seen: FxHashSet<NodeId> = FxHashSet::default();
         for id in split_js_ws(value) {
+            if seen.len() >= MAX_ARIA_REFS || out.len() >= MAX_AX_NAME_BYTES {
+                break;
+            }
             let Some(&node) = self.index.id_to_node.get(id) else {
                 continue;
             };
             if !seen.insert(node) || self.doc.links(node).is_none() {
                 continue;
             }
-            let text = self.text_from_subtree(node, None);
+            let budget = MAX_AX_NAME_BYTES.saturating_sub(out.len() + usize::from(!out.is_empty()));
+            let text = self.text_from_subtree_bounded(node, None, budget);
             if text.is_empty() {
                 continue;
             }
             if !out.is_empty() {
                 out.push(' ');
             }
-            out.push_str(&text);
+            let remaining = MAX_AX_NAME_BYTES.saturating_sub(out.len());
+            if text.len() <= remaining {
+                out.push_str(&text);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&text[..end]);
+                break;
+            }
         }
         js_trim(&out).to_string()
     }
