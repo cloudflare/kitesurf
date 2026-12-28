@@ -806,6 +806,7 @@ impl StringArena {
 
     /// Joins the parts of an addition chain when all are short ASCII primitives.
     /// Falls back to `join_add_slow` for longer text or any other kind of value.
+    #[inline(never)]
     pub(crate) fn join_add_fast(&mut self, parts: &[Value]) -> Option<StringId> {
         let mut scratch = core::mem::take(&mut self.scratch);
         if scratch.len() < SHORT_TEMPLATE {
@@ -854,6 +855,7 @@ impl StringArena {
 
     /// Joins the parts of a template directly in an inline buffer when all parts are short
     /// ASCII or integers, falling back to `TextBuilder` otherwise.
+    #[inline(never)]
     pub(crate) fn short_template(&mut self, parts: &[Value]) -> Option<StringId> {
         let mut bytes = [0u8; TEMPLATE_INLINE];
         let mut len = 0usize;

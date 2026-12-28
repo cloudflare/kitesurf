@@ -264,6 +264,7 @@ fn new_const_array_miss(vm: &mut Vm, pin: Pin, chunk: ChunkId, payload: u32) -> 
     Some(result)
 }
 
+#[inline(never)]
 fn append_local_in_loop(vm: &mut Vm, base: usize, dst: u8, rhs: u8) -> Option<NonZeroI32> {
     let left = vm.regs.get(base + usize::from(dst)).copied()?;
     let right = vm.regs.get(base + usize::from(rhs)).copied()?;
