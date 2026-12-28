@@ -938,3 +938,41 @@ fn shaped_pair_setter_cache_invalidates_after_gc() {
     }
     check_shaped_pair_setter_after_gc(true);
 }
+
+#[test]
+fn eval_own_reloads_cells_after_fill_shape_getter_on_lazy_own_field_getter() {
+    let source = r#"(() => {
+        function make(v, w) {
+            const o = {};
+            Object.defineProperty(o, 'v', {
+                get: function () { return this._v; },
+                configurable: true,
+            });
+            o._v = v;
+            Object.defineProperty(o, 'w', {
+                get: function () { return this._w; },
+                set: function (x) { this._w = x; },
+                configurable: true,
+            });
+            o._w = w;
+            return o;
+        }
+        function read(o) { return o.v; }
+        function readPair(o) { return o.w; }
+        const a = make(10, 20);
+        for (let i = 0; i < 4; i++) {
+            read(a);
+            readPair(a);
+        }
+        const b = make(42, 99);
+        const first = [read(b), readPair(b)];
+        b._v = 77;
+        b._w = 88;
+        const second = [read(b), readPair(b)];
+        return first.concat(second).join();
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("eval own reload"),
+        "42,99,77,88"
+    );
+}
