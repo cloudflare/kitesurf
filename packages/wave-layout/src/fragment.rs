@@ -981,49 +981,11 @@ impl FragmentTree {
         self.lines.shrink_to_fit();
         self.line_items.shrink_to_fit();
         self.shaped_glyphs.shrink_to_fit();
-        self.sticky_constraints.shrink_to_fit();
-        self.grid_infos.shrink_to_fit();
-        self.column_infos.shrink_to_fit();
         self.inline_log.shrink_to_fit();
         self.alloc_order.shrink_to_fit();
-        self.transforms.shrink_to_fit();
         self.extras.shrink_to_fit();
-        for record in self.extras.values_mut() {
-            if let Some(baselines) = record.subgrid_baselines.as_mut() {
-                baselines.shrink_to_fit();
-            }
-        }
-        self.wide_spans.shrink_to_fit();
         self.node_first_fragment.shrink_to_fit();
-        self.node_extra_fragments.shrink_to_fit();
-        for ids in self.node_extra_fragments.values_mut() {
-            ids.shrink_to_fit();
-        }
         self.inline_node_fragment.shrink_to_fit();
-        self.inline_node_extra.shrink_to_fit();
-        self.inline_extra_seen.shrink_to_fit();
-        for ids in self.inline_node_extra.values_mut() {
-            ids.shrink_to_fit();
-        }
-        self.letter_fragments.shrink_to_fit();
-        self.split_blocks.shrink_to_fit();
-        self.split_parts.shrink_to_fit();
-        for parts in self.split_parts.values_mut() {
-            parts.shrink_to_fit();
-        }
-        self.replaced.shrink_to_fit();
-        self.evicted_text.shrink_to_fit();
-        self.slices.shrink_to_fit();
-        for slices in self.slices.values_mut() {
-            slices.shrink_to_fit();
-        }
-        self.evicted_layouts.shrink_to_fit();
-        self.flows.shrink_to_fit();
-        self.pending_oofs.shrink_to_fit();
-        for oofs in self.pending_oofs.values_mut() {
-            oofs.shrink_to_fit();
-        }
-        self.left_floats.shrink_to_fit();
         self.invalidate_child_index();
     }
     /// Make room for a tree about as large as `other`. After a small change most of it is copied,

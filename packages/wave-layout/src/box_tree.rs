@@ -421,13 +421,6 @@ impl BoxNode {
     }
 }
 
-/// Shrink a string only when the slack pays for the copy; tiny marker strings keep their room.
-fn shrink_string(string: &mut String) {
-    if string.capacity().saturating_sub(string.len()) >= 64 {
-        string.shrink_to_fit();
-    }
-}
-
 /// Boxes in one arena chunk. A chunk is one 8 KiB allocation, so growing the arena never copies
 /// the boxes that came before it and never holds the old and the new room at the same time.
 const BOX_CHUNK_LEN: usize = 256;
@@ -562,25 +555,6 @@ impl BoxTree {
         self.styles.shrink();
         self.style_is_ruby.shrink_to_fit();
         self.computed_style_ids.shrink_to_fit();
-        self.meta_table.shrink_to_fit();
-        self.synthetic_texts.shrink_to_fit();
-        for text in self.synthetic_texts.as_mut_slice() {
-            shrink_string(text);
-        }
-        self.text_slices.shrink_to_fit();
-        self.pseudo_sources.shrink_to_fit();
-        self.content_images.shrink_to_fit();
-        for url in self.content_images.values_mut() {
-            shrink_string(url);
-        }
-        self.first_line_boxes.shrink_to_fit();
-        self.synthetic_non_ascii.shrink_to_fit();
-        self.split_blocks.shrink_to_fit();
-        self.split_nodes.shrink_to_fit();
-        self.form_controls.shrink_to_fit();
-        self.auto_nodes.shrink_to_fit();
-        self.auto_skipped.shrink_to_fit();
-        self.auto_sizes.shrink_to_fit();
     }
 
     /// Record an element whose computed `content-visibility` is `auto`.
