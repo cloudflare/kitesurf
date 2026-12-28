@@ -807,20 +807,20 @@
     "reason": "times out"
   },
   "page-drop.spec.ts::should drop a file by local path": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-drop.spec.ts::should drop a file payload": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-drop.spec.ts::should drop files and data together": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-drop.spec.ts::should drop multiple file payloads": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-emulate-media.spec.ts::should change the actual colors in css": {
     "expected": "PASS",
