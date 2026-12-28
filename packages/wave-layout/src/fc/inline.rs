@@ -3943,8 +3943,16 @@ fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option
         };
         let word_start = previous_is_word_boundary(input, start);
         let (font, weight) = resolve_piece_font(input, base, word_start);
-        shape_piece_with_font(input, start, end, tab, font, weight);
-        return;
+        let covers = !(is_ascii && tab.is_none() && input.fonts.len() > 1)
+            || font.is_some_and(|id| {
+                source
+                    .get(start..end)
+                    .is_some_and(|text| input.fonts.covers_ascii_text(id, text))
+            });
+        if covers {
+            shape_piece_with_font(input, start, end, tab, font, weight);
+            return;
+        }
     }
     let Some(slice) = source.get(start..end) else { return };
     let boundaries = grapheme_boundaries(slice);
@@ -7367,6 +7375,26 @@ mod tests {
         let (frags, id) = run_with_text(&tree, root_id, 200.0, &mut ExclusionSpace::new(), &mut tx);
         let ids: Vec<u32> = frags.line_items(&lines(&frags, id)[0]).iter().filter_map(|item| if let LineItem::TextRun { font_id, .. } = item { Some(*font_id) } else { None }).collect();
         assert_eq!(ids, vec![0, 1], "mixed script should split by font");
+    }
+    #[test] fn mixed_ascii_word_uses_the_font_of_each_letter() {
+        use std::sync::Arc;
+        use wave_text::fonts::{FontRegistry, GenericFamily, UnicodeRange};
+        let bytes = real_font_bytes("Arimo.ttf");
+        let mut fonts = FontRegistry::new();
+        fonts.register_font_bytes(bytes.clone(), Some("Digits"), vec![UnicodeRange { start: 0x30, end: 0x39 }]).expect("digits");
+        fonts.register_font_bytes(bytes, Some("Letters"), vec![UnicodeRange { start: 0x61, end: 0x7A }]).expect("letters");
+        let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), generic_family: GenericFamily::SansSerif, font_families: vec![FontFamilyEntry::Named(Arc::from("Digits")), FontFamilyEntry::Named(Arc::from("Letters"))].into(), ..BoxStyle::default() };
+        let ids = |fonts: FontRegistry, content: &str| {
+            let mut tree = BoxTree::new();
+            let root_id = root(&mut tree, style.clone());
+            text(&mut tree, root_id, content, style.clone());
+            let mut tx = TextContext::new();
+            tx.fonts = fonts;
+            let (frags, id) = run_with_text(&tree, root_id, 200.0, &mut ExclusionSpace::new(), &mut tx);
+            frags.line_items(&lines(&frags, id)[0]).iter().filter_map(|item| if let LineItem::TextRun { font_id, .. } = item { Some(*font_id) } else { None }).collect::<Vec<u32>>()
+        };
+        assert_eq!(ids(fonts.clone(), "1a"), vec![0, 1], "mixed ASCII should split by font");
+        assert_eq!(ids(fonts, "12"), vec![0], "a covered ASCII word keeps one run");
     }
     #[test] fn measure_inline_applies_root_width_bounds() {
         let mut tree = BoxTree::new();

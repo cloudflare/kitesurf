@@ -24,7 +24,7 @@ use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
 use smallvec::SmallVec;
 
-use self::face_memo::{resolved_key, FaceQuery, SharedMemo};
+use self::face_memo::{FaceQuery, SharedMemo};
 use crate::ascii_shape::{ASCII_COUNT, ASCII_MAX, ASCII_MIN};
 
 const _: () = assert!(size_of::<FontId>() == 4);
@@ -533,7 +533,7 @@ impl FontRegistry {
                 blob: blob.clone(),
                 face_index,
                 family: family.clone(),
-                family_lower: family.to_lowercase(),
+                family_lower: family.to_ascii_lowercase(),
                 weight_min,
                 weight_max,
                 style,
@@ -555,13 +555,13 @@ impl FontRegistry {
     }
 
     pub fn set_generic_family(&mut self, generic: GenericFamily, family_name: &str) {
-        self.generic_families[generic as usize] = Some(family_name.to_lowercase());
+        self.generic_families[generic as usize] = Some(family_name.to_ascii_lowercase());
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// Map an alias family name to a registered family name.
     pub fn register_family_alias(&mut self, alias: &str, target: &str) {
-        let alias_lower = alias.to_lowercase();
+        let alias_lower = alias.to_ascii_lowercase();
         if let Some(existing) = self
             .family_aliases
             .iter_mut()
@@ -921,7 +921,7 @@ impl FontRegistry {
         self.resolve_core(families, weight, style, stretch, ch, options)
     }
 
-    /// Shared family resolution with memoized results for every public entry point.
+    /// Shared family resolution for every public entry point.
     fn resolve_core(
         &self,
         families: &[FontFamilyRef<'_>],
@@ -937,15 +937,6 @@ impl FontRegistry {
         }
         if count == 1 {
             return self.single_font_resolved(weight, style, ch);
-        }
-        let query = FaceQuery {
-            weight,
-            style,
-            stretch,
-        };
-        let key = resolved_key(families, query, ch, options);
-        if let Some(cached) = self.cached_resolved(key, ch) {
-            return cached.and_then(|id| self.resolved_from_id(id, weight, style));
         }
         let mut selected = None;
         if options.emoji_presentation == Some(true) {
@@ -970,7 +961,6 @@ impl FontRegistry {
         }
         selected = selected.or_else(|| self.implicit_fallback(ch, weight, style, stretch, options));
         let face = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch));
-        self.store_resolved(key, ch, face);
         face.and_then(|id| self.resolved_from_id(id, weight, style))
     }
 
@@ -1075,19 +1065,6 @@ impl FontRegistry {
                 && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
             synthetic_oblique: synthetic_oblique_for(face, style),
         })
-    }
-
-    fn cached_resolved(&self, key: u64, ch: Option<char>) -> Option<Option<FontId>> {
-        let mut memo = self.memo.lock();
-        let memo = memo.at_generation(self.generation);
-        memo.resolved_face(key, ch)
-            .map(|face| face.and_then(FontId::from_index))
-    }
-
-    fn store_resolved(&self, key: u64, ch: Option<char>, face: Option<FontId>) {
-        let mut memo = self.memo.lock();
-        let memo = memo.at_generation(self.generation);
-        memo.store_resolved(key, ch, face.map(FontId::index));
     }
 
     fn resolved_from_id(&self, id: FontId, weight: f32, style: FontStyle) -> Option<ResolvedFont> {
@@ -1347,6 +1324,16 @@ impl FontRegistry {
         let mut memo = self.memo.lock();
         let memo = memo.at_generation(self.generation);
         memo.covers(&self.fonts, index as u32, ch)
+    }
+
+    /// Whether the face covers every ASCII graphic byte of `text`.
+    pub fn covers_ascii_text(&self, id: FontId, text: &str) -> bool {
+        let Some(face) = self.active_font(id) else {
+            return false;
+        };
+        text.bytes()
+            .filter(u8::is_ascii_graphic)
+            .all(|byte| face.accepts(char::from(byte)) && face.covers_ascii(u32::from(byte)))
     }
 
     fn best_across_registered(
@@ -2121,6 +2108,27 @@ mod tests {
             .register_font_bytes(real_font_bytes("Arimo.ttf"), Some(long), Vec::new())
             .expect("long family registers")[0];
         assert_eq!(hit(&registry, long, 'a'), Some(long_face));
+    }
+
+    #[test]
+    fn family_names_match_ascii_case_insensitively() {
+        let bytes = real_font_bytes("Arimo.ttf");
+        let mut registry = FontRegistry::new();
+        let face = registry
+            .register_font_bytes(bytes, Some("Éclair"), Vec::new())
+            .expect("font registers")[0];
+        assert_eq!(
+            registry.best_in_family("Éclair", 400.0, Normal, 100.0, Some('a')),
+            Some(face)
+        );
+        assert_eq!(
+            registry.best_in_family("ÉCLAIR", 400.0, Normal, 100.0, Some('a')),
+            Some(face)
+        );
+        assert_eq!(
+            registry.best_in_family("éclair", 400.0, Normal, 100.0, Some('a')),
+            None
+        );
     }
 
     #[test]
