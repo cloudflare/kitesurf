@@ -575,6 +575,7 @@ pub(crate) fn spill_parked(vm: &mut Vm) {
             .generators
             .get_raw_mut_storing(payload, Value::UNDEFINED)
         {
+            debug_assert!(!data.saved_stale);
             data.state = GeneratorState::SuspendedYield;
             data.pc = pc;
             data.reg = reg;
@@ -586,6 +587,7 @@ pub(crate) fn spill_parked(vm: &mut Vm) {
             vm.heap.generators.note_write(payload);
         }
     } else if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        debug_assert!(!data.saved_stale);
         data.state = GeneratorState::SuspendedYield;
         data.pc = pc;
         data.reg = reg;

@@ -141,7 +141,7 @@ pub(super) fn resume_async_fn_turn(
     outcome: Result<Value, Value>,
 ) -> Turn {
     let callers = vm.frames.len();
-    let (base, reg) = match unpark(vm, record) {
+    let (base, reg) = match unpark(vm, vm.heap.kind_payload_of(record).1) {
         Some(packed) => ((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as u16),
         None => {
             let error = unpark_error(vm);

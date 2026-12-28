@@ -247,7 +247,9 @@ impl Trace for GeneratorData {
         if let Some(this) = self.inline_this() {
             edges.value(this);
         }
-        self.saved.trace(edges);
+        if !self.saved_stale {
+            self.saved.trace(edges);
+        }
         if let Some(extra) = self.extra.as_deref() {
             edges.value(extra.yielded);
             edges.value(extra.delegate);
@@ -685,9 +687,19 @@ impl Heap {
             revisit(proxies, full, &mut edges);
             revisit(promises, full, &mut edges);
             revisit(native_slots, full, &mut edges);
-            revisit(generators, full, &mut edges);
             revisit(arguments, full, &mut edges);
             revisit(stack_traces, full, &mut edges);
+        }
+        {
+            let (str_clean, str_compound) = strings.mark_parts();
+            crate::gc::revisit_generators(
+                marks.words_mut(),
+                str_clean,
+                str_compound,
+                generators,
+                work,
+                full,
+            );
         }
         weak_maps.begin_collection(full, |raw, _| work.weak_maps.push(raw));
         weak_sets.begin_collection(full, |raw, _| work.weak_sets.push(raw));

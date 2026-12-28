@@ -26,7 +26,7 @@ use super::code::ReachedCode;
 
 #[path = "filtered.rs"]
 mod filtered;
-pub(crate) use filtered::FilteredEdges;
+pub(crate) use filtered::{FilteredEdges, revisit_generators};
 
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
@@ -848,7 +848,7 @@ fn scan_marked_object<const FULL: bool>(
         );
         return None;
     }
-    if !FULL && word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_GENERATOR {
+    if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_GENERATOR {
         *visited += 1;
         filtered::scan_generator_fast(
             marks,

@@ -341,6 +341,132 @@ f(1).then(v => { out = 'gs:' + v; });
 }
 
 #[test]
+fn async_fn_gc_while_executing_and_across_multi_await_resumes() {
+    let mut engine = Engine::new().expect("engine");
+    let junk = if cfg!(feature = "gc_zeal") {
+        40
+    } else {
+        30_000
+    };
+    let source = r#"
+var gates = [], extraGates = [], finallyLog = [], out = 'pending';
+const gate = () => new Promise(r => gates.push(r));
+const egate = () => new Promise(r => extraGates.push(r));
+async function leafObj(tag) { return { tag }; }
+async function leafPrim(n) { return n + 1; }
+async function worker(seed) {
+  const kept = { a: seed };
+  const s = 'k-' + seed + '-' + 'z'.repeat(32);
+  const g1 = await gate();
+  const mid = { b: g1 + kept.a, text: s + '!' };
+  const h1 = await leafPrim(mid.b);
+  const h2 = await leafObj(mid.text);
+  const g2 = await gate();
+  return h1 + ':' + h2.tag + ':' + g2;
+}
+async function failing(seed) {
+  const held = { v: seed };
+  await gate();
+  const tmp = { x: held.v };
+  throw new Error('fail:' + tmp.x);
+}
+async function* seq() { yield 'g1'; yield 'g2'; }
+async function forAwaitWorker() {
+  let captured = 'before';
+  const read = () => captured;
+  const acc = [];
+  for await (const v of seq()) {
+    captured = v + '!';
+    const g = await egate();
+    const junk = [];
+    for (let i = 0; i < JUNK; i++) junk.push({ i });
+    acc.push(read() + ':' + g + ':' + junk.length);
+  }
+  return acc.join(',');
+}
+async function finallyWorker() {
+  let captured = 'before';
+  const read = () => captured;
+  try {
+    await egate();
+    captured = 'thrown';
+    throw new Error('fw');
+  } finally {
+    const g = await egate();
+    captured = captured + ':' + g;
+    const junk = [];
+    for (let i = 0; i < JUNK; i++) junk.push({ i });
+    finallyLog.push(read() + ':' + junk.length);
+  }
+}
+async function growWorker() {
+  let captured = 'first';
+  const read = () => captured;
+  const head = { h: 'head' };
+  const g1 = await egate();
+  const v0 = { n: 0 }, v1 = { n: 1 }, v2 = { n: 2 }, v3 = { n: 3 };
+  const v4 = { n: 4 }, v5 = { n: 5 }, v6 = { n: 6 }, v7 = { n: 7 };
+  const v8 = { n: 8 }, v9 = { n: 9 }, v10 = { n: 10 }, v11 = { n: 11 };
+  captured = 'second';
+  const tail = { t: 'tail' };
+  const g2 = await egate();
+  const junk = [];
+  for (let i = 0; i < JUNK; i++) junk.push({ i });
+  return [head.h, g1, read(), tail.t, g2,
+          v0.n+v1.n+v2.n+v3.n+v4.n+v5.n+v6.n+v7.n+v8.n+v9.n+v10.n+v11.n,
+          junk.length].join(':');
+}
+Promise.all([
+  worker(5),
+  failing(9).catch(e => e.message),
+  forAwaitWorker(),
+  finallyWorker().catch(e => e.message + '|' + finallyLog.join(',')),
+  growWorker(),
+]).then(v => { out = v.join('|'); });
+0
+"#
+    .replace("JUNK", &junk.to_string());
+    assert_eq!(engine.eval_script(&source).expect("start"), "0");
+    collect_both(&mut engine);
+    assert_eq!(
+        engine.eval_script("gates.shift()(10); 0").expect("gate1"),
+        "0"
+    );
+    collect_both(&mut engine);
+    assert_eq!(
+        engine.eval_script("gates.shift()(); 0").expect("gate2"),
+        "0"
+    );
+    collect_both(&mut engine);
+    assert_eq!(
+        engine.eval_script("gates.shift()(77); 0").expect("gate3"),
+        "0"
+    );
+    collect_both(&mut engine);
+    for (value, label) in [
+        (10, "extra1"),
+        (20, "extra2"),
+        (30, "extra3"),
+        (40, "extra4"),
+        (50, "extra5"),
+        (60, "extra6"),
+    ] {
+        let script = format!("extraGates.shift()({value}); 0");
+        assert_eq!(engine.eval_script(&script).expect(label), "0");
+        collect_both(&mut engine);
+    }
+    assert_eq!(
+        engine.eval_script("out").expect("out"),
+        concat!(
+            "16:k-5-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz!:77|fail:9|",
+            "g1!:30:JUNK,g2!:60:JUNK|fw|thrown:40:JUNK|",
+            "head:20:second:tail:50:66:JUNK"
+        )
+        .replace("JUNK", &junk.to_string())
+    );
+}
+
+#[test]
 fn async_fn_handoff_via_call_async_fn_and_thenables() {
     let body = r#"
 const log = [];

@@ -70,11 +70,51 @@ pub(super) fn scan_generator_fast(
     if generator.flags & GEN_FLAG_INLINE_THIS != 0 {
         push_obj_raw(marks, &mut work.gray, next, generator.pc);
     }
-    for &value in &generator.saved {
-        push_slot_words(marks, str_clean, str_compound, work, next, value);
+    if !generator.saved_stale {
+        for &value in &generator.saved {
+            push_slot_words(marks, str_clean, str_compound, work, next, value);
+        }
     }
     if let Some(extra) = generator.extra.as_deref() {
         trace_gen_extra(extra, work);
+    }
+}
+
+// Marks remembered generators straight into `marks`/`str_clean`/`work.gray` with a cached
+// closure id, avoiding `FilteredEdges` indirection and duplicate `work.values` queueing.
+#[inline(never)]
+pub(crate) fn revisit_generators(
+    marks: &mut [u64],
+    str_clean: &mut [u64],
+    str_compound: &[u64],
+    generators: &mut Arena<GeneratorData>,
+    work: &mut Work,
+    full: bool,
+) {
+    let mut next = 0u32;
+    let mut last_closure = 0u32;
+    generators.begin_collection(full, |_, generator| {
+        if let Some(closure) = generator.closure {
+            let raw = closure.raw();
+            if raw != last_closure {
+                last_closure = raw;
+                push_obj_raw(marks, &mut work.gray, &mut next, raw);
+            }
+        }
+        if generator.flags & GEN_FLAG_INLINE_THIS != 0 {
+            push_obj_raw(marks, &mut work.gray, &mut next, generator.pc);
+        }
+        if !generator.saved_stale {
+            for &value in &generator.saved {
+                push_slot_words(marks, str_clean, str_compound, work, &mut next, value);
+            }
+        }
+        if let Some(extra) = generator.extra.as_deref() {
+            trace_gen_extra(extra, work);
+        }
+    });
+    if next != 0 {
+        work.gray.push(next);
     }
 }
 
