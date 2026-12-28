@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 17:31:22 +0000
+Subject: [PATCH] Walk a subtree for :has() without recursion
+
+The search and its bloom filter recursed once per level, so a script that nests elements deeply overflowed the stack. Walk in the same order and keep the open ancestors in a list.
+---
+ matching.rs                 | 35 ++++++++++++++++++++++++++++++-----
+ relative_selector/filter.rs | 10 ++++++----
+ 2 files changed, 36 insertions(+), 9 deletions(-)
+
+diff --git a/matching.rs b/matching.rs
+index 636f188..023c26f 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -754,6 +754,7 @@ fn matches_relative_selector_subtree<E: Element>(
+     context: &mut MatchingContext<E::Impl>,
+     rightmost: SubjectOrPseudoElement,
+ ) -> bool {
++    let mut walk = SubtreeWalk::new();
+     let mut current = element.first_element_child();
+
+     while let Some(el) = current {
+@@ -766,16 +767,40 @@ fn matches_relative_selector_subtree<E: Element>(
+             return true;
+         }
+
+-        if matches_relative_selector_subtree(selector, el, context, rightmost) {
+-            return true;
+-        }
+-
+-        current = el.next_sibling_element();
++        current = walk.after(el);
+     }
+
+     false
+ }
+
++/// A preorder walk of the elements below one. A script can nest elements without a limit, so this
++/// must not recurse. It keeps the way back up, because a parent link can lead out of the walk.
++pub(crate) struct SubtreeWalk<E> {
++    open: SmallVec<[E; 16]>,
++}
++
++impl<E: Element> SubtreeWalk<E> {
++    pub(crate) fn new() -> Self {
++        Self {
++            open: SmallVec::new(),
++        }
++    }
++
++    /// The element after `current`, which the walk is at.
++    pub(crate) fn after(&mut self, mut current: E) -> Option<E> {
++        if let Some(child) = current.first_element_child() {
++            self.open.push(current);
++            return Some(child);
++        }
++        loop {
++            if let Some(sibling) = current.next_sibling_element() {
++                return Some(sibling);
++            }
++            current = self.open.pop()?;
++        }
++    }
++}
++
+ /// Whether the :hover and :active quirk applies.
+ ///
+ /// https://quirks.spec.whatwg.org/#the-active-and-hover-quirk
+diff --git a/relative_selector/filter.rs b/relative_selector/filter.rs
+index 6bcbbaa..20b4ab1 100644
+--- a/relative_selector/filter.rs
++++ b/relative_selector/filter.rs
+@@ -8,6 +8,7 @@ use crate::FxHashMap;
+ use crate::SelectorImpl;
+ use crate::bloom::BloomFilter;
+ use crate::context::QuirksMode;
++use crate::matching::SubtreeWalk;
+ use crate::parser::{RelativeSelector, RelativeSelectorMatchHint, collect_selector_hashes};
+ use crate::tree::{Element, OpaqueElement};
+
+@@ -28,15 +29,16 @@ enum TraversalKind {
+ }
+
+ fn add_to_filter<E: Element>(element: E, filter: &mut BloomFilter, kind: TraversalKind) -> bool {
++    let mut walk = SubtreeWalk::new();
+     let mut child = element.first_element_child();
+     while let Some(e) = child {
+         if !e.add_element_unique_hashes(filter) {
+             return false;
+         }
+-        if kind == TraversalKind::Descendants && !add_to_filter(e, filter, kind) {
+-            return false;
+-        }
+-        child = e.next_sibling_element();
++        child = match kind {
++            TraversalKind::Children => e.next_sibling_element(),
++            TraversalKind::Descendants => walk.after(e),
++        };
+     }
+     true
+ }
