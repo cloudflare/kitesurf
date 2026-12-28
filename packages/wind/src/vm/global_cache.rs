@@ -9,8 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::decode::instruction_words;
-use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abx};
+use crate::compiler::bytecode::Opcode;
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ShapeId, Value};
 
@@ -273,16 +272,22 @@ impl Vm {
 
     /// Lets the running instruction at `pc` keep `slot` instead of a name.
     pub(super) fn hold_global(&mut self, pc: u32, op: Opcode, reg: u8, slot: u16) {
-        let chunk = self.frames.last().map(|frame| frame.chunk());
-        let body = chunk
-            .and_then(|chunk| self.chunks.get_mut(chunk))
-            .and_then(|entry| entry.as_resident_mut());
-        let word = body.and_then(|body| body.code.get_mut(pc as usize));
-        let (Some(word), Some(binding)) = (word, self.globals.get_mut(usize::from(slot))) else {
+        let Some(chunk) = self.frames.last().map(|frame| frame.chunk()) else {
             return;
         };
-        *word = encode_abx(op, reg, slot);
-        binding.held = true;
+        let Some(body) = self
+            .chunks
+            .get_mut(chunk)
+            .and_then(|entry| entry.as_verified_mut())
+        else {
+            return;
+        };
+        let Some(binding) = self.globals.get_mut(usize::from(slot)) else {
+            return;
+        };
+        if body.hold_global_word(pc as usize, op, reg, slot) {
+            binding.held = true;
+        }
     }
 
     /// Makes every access to `atom` look the name up, now that something other than its
@@ -316,8 +321,8 @@ impl Vm {
         }
         self.global_cache.free.clear();
         self.global_cache.vacated.clear();
-        for body in self.chunks.resident_mut() {
-            name_globals(body, &self.globals);
+        for body in self.chunks.verified_mut() {
+            body.name_globals(&self.globals);
         }
         for binding in &mut self.globals {
             binding.held = false;
@@ -332,9 +337,9 @@ impl Vm {
         if let Some(body) = self
             .chunks
             .get_mut(chunk)
-            .and_then(|entry| entry.as_resident_mut())
+            .and_then(|entry| entry.as_verified_mut())
         {
-            name_globals(body, &self.globals);
+            body.name_globals(&self.globals);
         }
     }
 }
@@ -374,16 +379,6 @@ fn set_global_property_at_body(vm: &mut Vm, slot: u16, value: Value) -> bool {
     }
     binding.value = value;
     true
-}
-
-pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
-    let mut pc = 0;
-    while pc < body.code.len() {
-        let word = body.code[pc];
-        let named = crate::compiler::swap::stored_word(body, word, globals);
-        body.code[pc] = named;
-        pc += instruction_words(word);
-    }
 }
 
 #[cfg(test)]

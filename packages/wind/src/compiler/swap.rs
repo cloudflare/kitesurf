@@ -299,8 +299,10 @@ pub(crate) fn stored_word(body: &ChunkBody, word: u32, globals: &[GlobalBinding]
     } else if op == Opcode::GetGlobalSlot {
         let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
         let index = body.atoms().iter().position(|&atom| Some(atom) == name);
-        let index = index.and_then(|index| u16::try_from(index).ok());
-        encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default())
+        match index.and_then(|index| u16::try_from(index).ok()) {
+            Some(index) => encode_abx(Opcode::GetGlobalIc, reg, index),
+            None => word,
+        }
     } else {
         word
     }
@@ -712,7 +714,7 @@ pub(crate) fn evict_chunk_named(
     if frames.iter().any(|frame| frame.chunk() == id) {
         return Ok(false);
     }
-    let ChunkStorage::Resident(body) = &mut chunk.storage else {
+    let ChunkStorage::Resident(body) = &chunk.storage else {
         return Ok(false);
     };
     if body
@@ -729,7 +731,6 @@ pub(crate) fn evict_chunk_named(
     let Some(key) = store.put(&bytes) else {
         return Ok(false);
     };
-    clear_swap_caches(body.as_body_mut());
     let digest = chunk_digest(swap_key, &bytes);
     let byte_len = bytes.len() as u32;
     chunk.storage = ChunkStorage::Swapped(Box::new(SwappedChunk {
@@ -758,15 +759,6 @@ pub(crate) fn evict_chunk_named(
 
 /// Pressure rounds that spare a chunk after it was restored, so it does not go out again at once.
 pub(crate) const SPARE_ROUNDS: u8 = 4;
-
-/// Empties everything that a chunk carries from running: inline caches, polymorphic tables and
-/// private keys. Stored code must start without them.
-fn clear_swap_caches(body: &mut ChunkBody) {
-    for cache in &mut body.ics {
-        *cache = InlineCache::new(cache.atom);
-    }
-    body.pics = Box::default();
-}
 
 /// A constant that is not managed by the collector must be a real value with canonical bits.
 fn valid_constant(value: Value) -> bool {
