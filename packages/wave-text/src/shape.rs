@@ -1459,7 +1459,8 @@ impl Shaper {
             return shape_fallback_units(params, out);
         }
         if Self::glyph_count_exceeds_limit(params.text.len(), self.buffer.glyph_infos().len()) {
-            self.buffer.clear();
+            // Clearing keeps the capacity, which a hostile font can grow to hundreds of megabytes.
+            self.buffer = Buffer::new();
             return shape_fallback_units(params, out);
         }
         let unit_scale = 1.0 / f32::from(units_per_em);
