@@ -18,7 +18,7 @@ use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::dispatch_cold::Pin;
 use crate::vm::{Vm, iter, keyed, ops, upvalue};
 
-use super::{ExtArgs, skip_empty_scope_step};
+use super::skip_empty_scope_step;
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
@@ -28,13 +28,12 @@ const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 pub(super) fn fast_step(
     vm: &mut Vm,
     pin: Pin,
-    op: ExtOp,
-    args: ExtArgs,
+    op_byte: u8,
     word: u32,
+    payload: u32,
     instr_pc: u32,
-    base: usize,
 ) -> Option<i32> {
-    let payload = args.payload;
+    let op = crate::vm::decode_extop(op_byte)?;
     match op {
         ExtOp::ForInNext => {
             let arg0 = decode_bx(word);
@@ -58,33 +57,39 @@ pub(super) fn fast_step(
         ExtOp::NewArray => Some(new_array_in_loop(vm, pin, word, payload).get()),
         ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),
         ExtOp::GetSuperProp => get_super_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
-        ExtOp::AppendLocal => append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8)
-            .map(NonZeroI32::get),
+        ExtOp::AppendLocal => {
+            let base = vm.top_reg_base();
+            append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8)
+                .map(NonZeroI32::get)
+        }
         ExtOp::SealTail => {
             vm.heap.strings.seal_tail();
             Some(2)
         }
         ExtOp::NewConstArray => {
+            let base = vm.top_reg_base();
             new_const_array_in_loop(vm, pin, base, word, payload).map(NonZeroI32::get)
         }
         ExtOp::AsyncIterOpen => {
+            let base = vm.top_reg_base();
             Some(iter::builtin::open_async_iter_fast(vm, base, word, payload).get())
         }
         ExtOp::NewClosure => {
+            let base = vm.top_reg_base();
             upvalue::new_closure_in_loop(vm, pin, base, word, payload).then_some(2)
         }
         ExtOp::CloseUpvals => {
+            let base = vm.top_reg_base();
             upvalue::close_scope_upvalues(vm, base as u32, decode_bx(word) as u8, payload);
             Some(2)
         }
-        ExtOp::NewRegExp => new_regexp_in_loop(vm, base, word, payload).then_some(2),
+        ExtOp::NewRegExp => {
+            let base = vm.top_reg_base();
+            new_regexp_in_loop(vm, base, word, payload).then_some(2)
+        }
         ExtOp::RestParams => rest_in_loop(vm, word, payload).then_some(2),
         ExtOp::BitNot => {
-            let value = vm
-                .regs
-                .get(base + usize::from(payload as u8))
-                .copied()
-                .unwrap_or(Value::UNDEFINED);
+            let value = pin.reg(usize::from(payload as u8));
             let int = if value.is_i32() {
                 value.as_i32_unchecked()
             } else if value.is_f64() {
@@ -92,29 +97,33 @@ pub(super) fn fast_step(
             } else {
                 return None;
             };
-            put_reg(vm, base, decode_bx(word) as u8, Value::from_i32(!int))
+            pin.set_reg(usize::from(decode_bx(word) as u8), Value::from_i32(!int));
+            Some(2)
         }
-        ExtOp::FindScope => skip_empty_scope_step(vm, base, word, payload).map(NonZeroI32::get),
+        ExtOp::FindScope => {
+            let base = vm.top_reg_base();
+            skip_empty_scope_step(vm, base, word, payload).map(NonZeroI32::get)
+        }
         ExtOp::ToAddPrim => {
-            let val = vm
-                .regs
-                .get(base + usize::from(payload as u8))
-                .copied()
-                .unwrap_or(Value::UNDEFINED);
+            let val = pin.reg(usize::from(payload as u8));
             (!val.is_object() && !val.is_symbol()).then_some(2)
         }
         ExtOp::TemplateConcat => {
+            let base = vm.top_reg_base();
             iter::short_template(vm, base, payload as u8, (payload >> 8) as u8)
                 .and_then(|value| put_reg(vm, base, decode_bx(word) as u8, value))
         }
-        ExtOp::AddJoin => iter::short_add_join(vm, base, payload as u8, (payload >> 8) as u8)
-            .and_then(|value| put_reg(vm, base, decode_bx(word) as u8, value)),
+        ExtOp::AddJoin => {
+            let base = vm.top_reg_base();
+            iter::short_add_join(vm, base, payload as u8, (payload >> 8) as u8)
+                .and_then(|value| put_reg(vm, base, decode_bx(word) as u8, value))
+        }
         ExtOp::Throw => throw_in_loop(vm, pin, word, payload, instr_pc).map(NonZeroI32::get),
         ExtOp::DeleteProp => delete_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::TypeOf => {
-            let source = vm.regs.get(base + usize::from(payload as u8)).copied();
-            let value = ops::typeof_value(vm, source.unwrap_or(Value::UNDEFINED));
-            put_reg(vm, base, decode_bx(word) as u8, value)
+            let value = ops::typeof_value(vm, pin.reg(usize::from(payload as u8)));
+            pin.set_reg(usize::from(decode_bx(word) as u8), value);
+            Some(2)
         }
         _ => None,
     }
