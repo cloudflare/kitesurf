@@ -25,14 +25,13 @@ const XHTML = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://
  </body>
 </html>`;
 
-test("DOCTYPE-first XHTML keeps the XML parser and its CDATA stylesheet", async ({ page }) => {
+test("setContent parses XHTML markup as HTML, like Chrome", async ({ page }) => {
   await setContent(page, XHTML);
   const r = await page.evaluate(() => {
     const div = document.querySelector("div")!;
     const rect = div.getBoundingClientRect();
     const cs = getComputedStyle(div);
     return {
-      width: rect.width,
       height: rect.height,
       background: cs.backgroundColor,
       styleText: document.querySelector("style")!.textContent ?? "",
@@ -41,10 +40,9 @@ test("DOCTYPE-first XHTML keeps the XML parser and its CDATA stylesheet", async 
     };
   });
 
-  expect(r.width).toBe(100);
-  expect(r.height).toBe(100);
-  expect(r.background).toBe("rgb(0, 128, 0)");
-  expect(r.styleText).not.toContain("CDATA");
+  expect(r.height).toBe(0);
+  expect(r.background).toBe("rgba(0, 0, 0, 0)");
+  expect(r.styleText).toContain("<![CDATA[");
   expect(r.firstChildIsDoctype).toBe(true);
   expect(r.childTypes).toEqual([10, 1]);
 });
@@ -77,14 +75,14 @@ const COMMENTED_XHTML =
   `<!DOCTYPE html><!-- <svg> --><html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title>` +
   `<style><![CDATA[ div { width: 100px; height: 10px; } ]]></style></head><body><div></div></body></html>`;
 
-test("a tag inside a prolog comment does not end the XHTML sniff", async ({ page }) => {
+test("setContent ignores an XHTML namespace on the root", async ({ page }) => {
   await setContent(page, COMMENTED_XHTML);
   const r = await page.evaluate(() => ({
     styleText: document.querySelector("style")?.textContent ?? "",
-    width: document.querySelector("div")?.getBoundingClientRect().width,
+    height: document.querySelector("div")?.getBoundingClientRect().height,
   }));
-  expect(r.styleText).not.toContain("CDATA");
-  expect(r.width).toBe(100);
+  expect(r.styleText).toContain("<![CDATA[");
+  expect(r.height).toBe(0);
 });
 
 const SELF_CLOSED_SCRIPT_HEAD =
@@ -148,7 +146,7 @@ async function loadIntercepted(
   await page.goto(`https://ks.invalid${path}`, { waitUntil: "load", timeout: 30_000 });
 }
 
-test("an application/xhtml+xml HTML doctype document still gets the XML prolog", async ({
+test("an application/xhtml+xml document uses the XML parser", async ({
   page,
 }) => {
   const pageErrors: string[] = [];
@@ -178,6 +176,34 @@ test("an application/xhtml+xml HTML doctype document still gets the XML prolog",
   expect(r.styleText).not.toContain("CDATA");
   expect(r.scriptRan).toBe(true);
   expect(pageErrors.filter((message) => message.includes("SyntaxError"))).toEqual([]);
+});
+
+test("an application/xhtml+xml strict document keeps the XML parser", async ({ page }) => {
+  await loadIntercepted(page, "/xhtml-strict.xhtml", "application/xhtml+xml", XHTML);
+  const r = await page.evaluate(() => {
+    const div = document.querySelector("div")!;
+    const rect = div.getBoundingClientRect();
+    return {
+      width: rect.width,
+      height: rect.height,
+      background: getComputedStyle(div).backgroundColor,
+      styleText: document.querySelector("style")!.textContent ?? "",
+    };
+  });
+  expect(r.width).toBe(100);
+  expect(r.height).toBe(100);
+  expect(r.background).toBe("rgb(0, 128, 0)");
+  expect(r.styleText).not.toContain("CDATA");
+});
+
+test("the same strict XHTML document served as text/html stays HTML", async ({ page }) => {
+  await loadIntercepted(page, "/xhtml-strict.html", "text/html", XHTML);
+  const r = await page.evaluate(() => ({
+    height: document.querySelector("div")!.getBoundingClientRect().height,
+    styleText: document.querySelector("style")!.textContent ?? "",
+  }));
+  expect(r.height).toBe(0);
+  expect(r.styleText).toContain("<![CDATA[");
 });
 
 test("the same HTML doctype document served as text/html stays HTML", async ({ page }) => {

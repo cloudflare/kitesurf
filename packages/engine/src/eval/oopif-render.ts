@@ -44,8 +44,7 @@ import { localTraceParentProps } from "../tracing-local.ts";
 import { schemefulSite } from "../public-suffix.ts";
 import { scanDocument } from "../wasm.ts";
 import { documentBaseUrl } from "./script-gate.ts";
-import { committedOriginOfUrl, embeddingPolicyVerdict } from "@kitesurf/script-gate";
-import { needsXhtmlXmlProlog } from "@kitesurf/script-gate/doctype";
+import { committedOriginOfUrl, embeddingPolicyVerdict, isXhtmlType } from "@kitesurf/script-gate";
 import { modulePreloadSeeds } from "./walk-module-graph.ts";
 
 const OOPIF_DOC_WALK_BUDGET_MS = 15_000;
@@ -360,12 +359,6 @@ export async function prespawnFrameIsolate(
         return { ok: false, error: `frame body ${body.failure}` };
       }
       html = body.text;
-      if (contentType.toLowerCase().includes("application/xhtml")) {
-        const sniffHead = html.slice(0, 512).trimStart();
-        if (needsXhtmlXmlProlog(sniffHead)) {
-          html = `<?xml version="1.0" encoding="UTF-8"?>\n${html}`;
-        }
-      }
     } else {
       const body = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, args.connectionId);
       if (!body.ok) {
@@ -399,7 +392,7 @@ export async function prespawnFrameIsolate(
   let modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
   let source: NavigateSourceScan | undefined;
   try {
-    const scan = scanDocument(html);
+    const scan = scanDocument(html, isXhtmlType(contentType));
     metaCsp = scan.metaCsp;
     source = scan.source;
     modulePreloadPins = modulePreloadSeeds(

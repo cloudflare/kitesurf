@@ -19,9 +19,9 @@ use wave_dom::parse::{shared_tokenizer, SharedSink, SharedTokenizer, WaveHandle}
 mod integration_html;
 use integration_html::IntegrationHtml;
 
-/// Initial byte slice size used to settle XHTML sniffing, BOM stripping, and leading DOCTYPE
-/// before feeding the rest of a chunk through the tokenizer without extra prefix copies.
-const INITIAL_SNIFF_STEP_BYTES: usize = 512;
+/// Initial byte slice size used to settle BOM stripping and leading DOCTYPE before feeding the
+/// rest of a chunk through the tokenizer without extra prefix copies.
+const INITIAL_STEP_BYTES: usize = 512;
 const MAX_UTF8_CONT_BACKUP_BYTES: usize = 3;
 const UTF8_CONT_MASK: u8 = 0xC0;
 const UTF8_CONT_TAG: u8 = 0x80;
@@ -1533,8 +1533,8 @@ fn str_chunks(mut text: &str, chunk_bytes: usize) -> impl Iterator<Item = &str> 
 }
 
 #[cfg(test)]
-pub(crate) fn scan_document_in_chunks(html: &str, chunk_bytes: usize) -> ScanResult {
-    let mut scanner = DocScanner::new();
+pub(crate) fn scan_document_in_chunks(html: &str, chunk_bytes: usize, xml: bool) -> ScanResult {
+    let mut scanner = DocScanner::new(xml);
     for chunk in str_chunks(html, chunk_bytes) {
         scanner.push_str(chunk);
     }
@@ -1548,11 +1548,6 @@ pub struct DocScanner {
     tokenizer: SharedTokenizer,
     sink: Rc<ScanSink>,
     input: BufferQueue,
-    /// The page's start, held until it settles whether the page is XHTML, which decides how
-    /// its tokens are read. `None` once the tokenizer has started.
-    pending: Option<String>,
-    /// Pending length at which the sniff runs next; doubling keeps a long prolog linear.
-    next_sniff: usize,
     /// Whether the document's own leading U+FEFF is still to be dropped.
     strip_bom: bool,
     doctype: DoctypeScanner,
@@ -1564,28 +1559,21 @@ pub struct DocScanner {
 impl std::panic::RefUnwindSafe for DocScanner {}
 impl std::panic::UnwindSafe for DocScanner {}
 
-impl Default for DocScanner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[wasm_bindgen]
 impl DocScanner {
     #[wasm_bindgen(constructor)]
-    pub fn new() -> DocScanner {
+    pub fn new(xml: bool) -> DocScanner {
         let opts = TokenizerOpts {
             exact_errors: false,
             discard_bom: false,
             ..Default::default()
         };
         let sink = Rc::new(ScanSink::default());
+        sink.state.borrow_mut().is_xhtml = xml;
         DocScanner {
             tokenizer: shared_tokenizer(SharedSink::external(sink.clone()), opts),
             sink,
             input: BufferQueue::default(),
-            pending: Some(String::new()),
-            next_sniff: 0,
             strip_bom: true,
             doctype: DoctypeScanner::default(),
             serif: SerifScanner::default(),
@@ -1594,12 +1582,12 @@ impl DocScanner {
 
     /// Adds the next part of the page as UTF-8. A part must not split a character.
     pub fn push(&mut self, chunk: &[u8]) {
-        // Settle XHTML sniffing, BOM stripping, and leading DOCTYPE on a small prefix first so a
-        // large initial chunk avoids full-buffer `pending` copying.
+        // Settle BOM stripping and the leading DOCTYPE on a small prefix first so a large
+        // initial chunk avoids extra prefix copies.
         let mut offset = 0;
-        let mut step = INITIAL_SNIFF_STEP_BYTES;
+        let mut step = INITIAL_STEP_BYTES;
         while offset < chunk.len() {
-            if self.pending.is_none() && self.doctype.is_done() && !self.strip_bom {
+            if self.doctype.is_done() && !self.strip_bom {
                 let rest = &chunk[offset..];
                 self.serif.push(rest);
                 let text = crate::simd_from_utf8_lossy(rest);
@@ -1693,32 +1681,11 @@ impl DocScanner {
         } else {
             chunk
         };
-        let Some(pending) = &mut self.pending else {
-            self.feed_str(chunk);
-            return;
-        };
-        pending.push_str(chunk);
-        if pending.len() < self.next_sniff {
-            return;
-        }
-        match wave_dom::is_xhtml_document_prefix(pending) {
-            Some(is_xhtml) => self.start(is_xhtml),
-            None => self.next_sniff = pending.len() * 2,
-        }
-    }
-
-    fn start(&mut self, is_xhtml: bool) {
-        let pending = self.pending.take().unwrap_or_default();
-        self.sink.state.borrow_mut().is_xhtml = is_xhtml;
-        self.feed_str(&pending);
+        self.feed_str(chunk);
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn finish_scan(mut self) -> ScanResult {
-        if let Some(pending) = &self.pending {
-            let is_xhtml = wave_dom::is_xhtml_document(pending);
-            self.start(is_xhtml);
-        }
+    fn finish_scan(self) -> ScanResult {
         let DocScanner {
             tokenizer,
             sink,

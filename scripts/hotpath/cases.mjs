@@ -136,7 +136,7 @@ export default {
     run(
       "dom.scan",
       () => {
-        const scanner = new core.DocScanner();
+        const scanner = new core.DocScanner(false);
         for (let start = 0; start < articleBytes.length;) {
           const end = scanChunkEnd(articleBytes, start);
           scanner.push(articleBytes.subarray(start, end));

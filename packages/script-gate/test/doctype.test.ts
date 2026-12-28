@@ -7,11 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import {
-  leadingDoctypeOf,
-  needsXhtmlXmlProlog,
-  parseLeadingDoctype,
-} from "../src/doctype.ts";
+import { leadingDoctypeOf, parseLeadingDoctype } from "../src/doctype.ts";
 
 test("parseLeadingDoctype normalises PUBLIC and SYSTEM doctypes", () => {
   const pub = '<!DOCTYPE HTML PUBLIC "Pub" "Sys">';
@@ -74,16 +70,4 @@ test("parseLeadingDoctype rejects missing or broken doctypes", () => {
     assert.equal(parseLeadingDoctype(html), null, html);
     assert.equal(leadingDoctypeOf(html), null, html);
   }
-});
-
-test("needsXhtmlXmlProlog recognises declarations and doctype prologs", () => {
-  assert.equal(needsXhtmlXmlProlog(""), false);
-  assert.equal(needsXhtmlXmlProlog('<?xml version="1.0"?><html xmlns="x">'), false);
-  assert.equal(needsXhtmlXmlProlog('<?xml-stylesheet type="text/xsl"?><html xmlns="x">'), true);
-  assert.equal(needsXhtmlXmlProlog('<?xml-model href="x"?><html xmlns="x">'), true);
-  assert.equal(needsXhtmlXmlProlog('<!DOCTYPE html><html xmlns="x">'), true);
-  assert.equal(needsXhtmlXmlProlog('<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0//EN">'), false);
-  assert.equal(needsXhtmlXmlProlog('<!DOCTYPE html SYSTEM "about:legacy-compat">'), false);
-  assert.equal(needsXhtmlXmlProlog("<!DOCTYPE html [ <!ENTITY x 'y'> ]>"), false);
-  assert.equal(needsXhtmlXmlProlog('<html xmlns="http://www.w3.org/1999/xhtml">'), true);
 });

@@ -2341,7 +2341,7 @@ mod tests {
     use serde_json::Value;
 
     fn scan_source(html: &str) -> Value {
-        let mut scanner = crate::dom::scan::DocScanner::new();
+        let mut scanner = crate::dom::scan::DocScanner::new(false);
         scanner.push(html.as_bytes());
         let scan: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
         scan["source"].clone()

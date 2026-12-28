@@ -171,8 +171,8 @@ import { walkRedirects } from "../eval/redirect-walk.ts";
 import { navigationFetchMetadata } from "../fetch-metadata.ts";
 import { schemefulSite } from "../public-suffix.ts";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
-import { leadingDoctypeOf, needsXhtmlXmlProlog } from "@kitesurf/script-gate/doctype";
-import { mimeMediaType } from "@kitesurf/script-gate/mime";
+import { leadingDoctypeOf } from "@kitesurf/script-gate/doctype";
+import { isXhtmlType, mimeMediaType } from "@kitesurf/script-gate/mime";
 import { PageRendererManager, withTimeout } from "../eval/page-renderer.ts";
 import { headersToRecord, type NetworkEventTracker } from "./network-events.ts";
 import { effectiveExtraHeaders } from "./network.ts";
@@ -1141,7 +1141,7 @@ export const pageDomain = defineDomain("Page", {
       target.crossOriginIsolated = false;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
-      target.docScan = scanDocument(html);
+      target.docScan = scanDocument(html, isXhtmlType(target.docContentType));
       target.title = target.docScan.title;
       target.historyNavigation = undefined;
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
@@ -1883,7 +1883,7 @@ async function navigatePage(
     target.fallbackHtmlReleased = false;
     const blitzUrl = sanitizeBaseUrl(url);
     try {
-      target.dom = createDom(html, blitzUrl, true);
+      target.dom = createDom(html, blitzUrl, true, isXhtmlType(target.docContentType));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.warn("kitesurf: navigate(about:blank) createDom trap:", msg);
@@ -2230,17 +2230,9 @@ async function navigatePage(
         abortEarlyPrefetch();
         throw err;
       }
-      let html = decoded.html;
+      const html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
-      let xhtmlPrologAdded = false;
-      if (ct.includes("application/xhtml")) {
-        const sniffHead = html.replace(/^\uFEFF?\s*/, "");
-        if (needsXhtmlXmlProlog(sniffHead)) {
-          html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
-          xhtmlPrologAdded = true;
-        }
-      }
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
@@ -2248,16 +2240,9 @@ async function navigatePage(
       // kept after its BOM stripping. When the buffer is owned whole, reuse the same bytes as the
       // HTML parse input so PageScript also skips TextEncoder and can still detach it.
       const scanInput =
-        decoded.charset === "utf-8" && !xhtmlPrologAdded && decoded.utf8Bytes !== undefined
-          ? decoded.utf8Bytes
-          : html;
+        decoded.charset === "utf-8" && decoded.utf8Bytes !== undefined ? decoded.utf8Bytes : html;
       let earlyDocScan: DocScan | null = null;
-      if (
-        earlyScan.isScanning &&
-        decoded.charset === "utf-8" &&
-        decoded.utf8Bytes === buf &&
-        !xhtmlPrologAdded
-      ) {
+      if (earlyScan.isScanning && decoded.charset === "utf-8" && decoded.utf8Bytes === buf) {
         try {
           earlyDocScan = traceSpan(
             ctx.env.HOST_TRACER,
@@ -2274,9 +2259,12 @@ async function navigatePage(
       }
       target.docScan =
         earlyDocScan ??
-        traceSpan(ctx.env.HOST_TRACER, "navigate.scan_document", () => scanDocument(scanInput), {
-          bytes: html.length,
-        });
+        traceSpan(
+          ctx.env.HOST_TRACER,
+          "navigate.scan_document",
+          () => scanDocument(scanInput, isXhtmlType(ct)),
+          { bytes: html.length },
+        );
       target.title = target.docScan.title;
       pageHtml = html;
       if (
@@ -2313,7 +2301,7 @@ async function navigatePage(
               : `<html><head></head><body><pre>${escapeHtml(text)}</pre></body></html>`;
       }
       releaseTargetDom(target);
-      target.docScan = scanDocument(wrapper);
+      target.docScan = scanDocument(wrapper, false);
       target.html = wrapper;
       target.fallbackHtmlReleased = false;
       pageHtml = wrapper;
@@ -2534,7 +2522,7 @@ async function pushNavigateToPageScriptInner(
   htmlUtf8?: Uint8Array,
   earlyStylesheetPrefetch?: EarlyStylesheetPrefetch | null,
 ): Promise<NavigatePushResult> {
-  const docScan = target.docScan ?? scanDocument(html);
+  const docScan = target.docScan ?? scanDocument(html, isXhtmlType(target.docContentType));
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
   const preloadSeeds = modulePreloadSeeds(docScan.modulePreloads, scriptBaseUrl);
   target.wheelTeardownDepth += 1;
@@ -6387,6 +6375,7 @@ async function loadChildFrame(
   childFrameDoctypes.set(frame, leadingDoctypeOf(html));
   const strip = stripIframeScripts(html, frame.url);
   html = strip.html;
+  let xml = false;
   if (frame.mimeType) {
     const m = frame.mimeType.toLowerCase();
     if (
@@ -6396,12 +6385,8 @@ async function loadChildFrame(
       m === "image/svg+xml"
     ) {
       html = html.replace(/\s+$/, "");
-      if (m === "application/xhtml+xml") {
-        const sniffHead = html.replace(/^\uFEFF?\s*/, "");
-        if (needsXhtmlXmlProlog(sniffHead)) {
-          html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
-        }
-      }
+      // An SVG frame keeps the XML parser only when it opens with an XML declaration.
+      xml = m !== "image/svg+xml" || /^\uFEFF?\s*<\?xml/.test(html);
     }
   }
   if (frame.detached || target.frames.get(frame.frameId) !== frame) {
@@ -6431,7 +6416,7 @@ async function loadChildFrame(
     return;
   }
   try {
-    frame.dom = createDom(html, docBaseUrl, false, defaultStyle);
+    frame.dom = createDom(html, docBaseUrl, false, xml, defaultStyle);
     budget.bytes += docBytes;
     frame.domBytes = docBytes;
     frame.domBudget = budget;

@@ -22,7 +22,7 @@ fn open(head: &str) -> DomHandle {
 
 fn open_with_default_style(head: &str, default_style: &str) -> DomHandle {
     let html = format!("<!DOCTYPE html><html><head>{head}</head><body><p>text</p></body></html>");
-    let mut parse = DomParse::new("https://test.example/", false, Some(800), Some(600));
+    let mut parse = DomParse::new("https://test.example/", false, false, Some(800), Some(600));
     parse.set_default_style(default_style);
     parse.feed(html.as_bytes());
     parse.finish()

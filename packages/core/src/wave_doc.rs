@@ -231,14 +231,25 @@ pub struct DocumentStream {
 
 impl DocumentStream {
     /// Open a parse of a document served from `base_url`, in the given viewport and color scheme.
-    pub fn open(base_url: &str, scripting: bool, width: u32, height: u32, dark: bool) -> Self {
+    pub fn open(
+        base_url: &str,
+        scripting: bool,
+        xml: bool,
+        width: u32,
+        height: u32,
+        dark: bool,
+    ) -> Self {
         let viewport = Viewport {
             width: width.max(1) as f32,
             height: height.max(1) as f32,
             hidpi_scale: 1.0,
         };
-        let stream =
-            wave_dom::parse::ParseStream::new(resolve_document_url(base_url), viewport, scripting);
+        let stream = wave_dom::parse::ParseStream::new(
+            resolve_document_url(base_url),
+            viewport,
+            scripting,
+            xml,
+        );
         Self {
             stream,
             dark,

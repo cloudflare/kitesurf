@@ -119,6 +119,11 @@ export function mediaTypeEssence(contentType: string | null | undefined): string
   return essence || null;
 }
 
+/** Whether a Content-Type is the XHTML XML media type, which selects the XML parser. */
+export function isXhtmlType(contentType: string | null | undefined): boolean {
+  return mediaTypeEssence(contentType) === "application/xhtml+xml";
+}
+
 export type DomParserMime =
   | "text/html"
   | "application/xhtml+xml"

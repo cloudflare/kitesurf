@@ -3954,11 +3954,12 @@ const PARSE_FEED_BYTES = 64 * 1024;
 function parseScriptedUtf8(
   bytes: Uint8Array,
   baseUrl: string,
+  xml: boolean,
   viewportWidth: number | undefined,
   viewportHeight: number | undefined,
   defaultStyle: string | undefined,
 ): DomHandle {
-  const parse = new DomParse(baseUrl, true, viewportWidth, viewportHeight);
+  const parse = new DomParse(baseUrl, true, xml, viewportWidth, viewportHeight);
   try {
     if (defaultStyle) {
       parse.setDefaultStyle(defaultStyle);
@@ -4247,6 +4248,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     const navigateDom = parseScriptedUtf8(
       source.utf8,
       safeUrl,
+      docContentType === "application/xhtml+xml",
       initialViewportW,
       initialViewportH,
       defaultStyle,

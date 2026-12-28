@@ -92,7 +92,7 @@ export class EarlyDocumentScan {
   }
 
   private startScanning(): void {
-    const stream = new DocumentScanStream();
+    const stream = new DocumentScanStream(false);
     this.stream = stream;
     this.state = "scanning";
     for (const chunk of this.buffered) {

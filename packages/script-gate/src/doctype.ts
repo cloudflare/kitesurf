@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Canonical leading-doctype sniffer and XHTML prolog check for the engine and page isolate.
+// Canonical leading-doctype reader for the engine and page isolate.
 
 export interface LeadingDoctype {
   markup: string;
@@ -134,15 +134,4 @@ export function leadingDoctypeOf(html: string): DoctypeIdentifiers | null {
   const doctype = parseLeadingDoctype(html);
   if (!doctype) return null;
   return { name: doctype.name, publicId: doctype.publicId, systemId: doctype.systemId };
-}
-
-// blitz-html already routes XHTML PUBLIC/SYSTEM doctypes to its XML parser. A bare
-// `<html xmlns=...>` or a plain `<!DOCTYPE html>` before it still needs the prolog. A
-// PUBLIC/SYSTEM doctype or internal subset must keep its position: the prolog becomes a
-// synthetic empty comment before it, and the HTML doctype scan only matches `^<!doctype`.
-export function needsXhtmlXmlProlog(sniffHead: string): boolean {
-  // Only an XML declaration counts as a prolog: `<?xml-stylesheet ...?>` and `<?xml-model ...?>`
-  // are processing instructions, and XHTML served without a declaration still needs one.
-  if (sniffHead.length === 0 || /^<\?xml(?:\s|\?>)/.test(sniffHead)) return false;
-  return !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead);
 }

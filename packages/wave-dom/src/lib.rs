@@ -57,7 +57,7 @@ use element::{
 };
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
-pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
+pub use parse::{ParseMode, ParseOptions};
 use child_lists::{ChildChange, Neighbors};
 use fragment_index::FragmentIndex;
 use rustc_hash::{FxHashMap, FxHashSet};

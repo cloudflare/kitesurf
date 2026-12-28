@@ -47,6 +47,7 @@ export {
   isJsonMime,
   isModuleMime,
   mediaTypeEssence,
+  isXhtmlType,
   mimeCharset,
   mimeEssence,
   mimeMediaType,
@@ -59,7 +60,6 @@ export {
 } from "./mime.ts";
 export {
   leadingDoctypeOf,
-  needsXhtmlXmlProlog,
   parseLeadingDoctype,
   type DoctypeIdentifiers,
   type LeadingDoctype,

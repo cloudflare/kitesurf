@@ -86,12 +86,13 @@ function parseDom(
   html: string,
   baseUrl: string,
   scripting: boolean,
+  xml: boolean,
   width?: number,
   height?: number,
   defaultStyle?: string,
 ): DomHandle {
   ensureInit();
-  const parse = new DomParse(baseUrl, scripting, width, height);
+  const parse = new DomParse(baseUrl, scripting, xml, width, height);
   try {
     if (defaultStyle) parse.setDefaultStyle(defaultStyle);
     const bytes = new TextEncoder().encode(html);
@@ -110,9 +111,10 @@ export function createDom(
   html: string,
   baseUrl: string,
   scripting: boolean,
+  xml: boolean,
   defaultStyle?: string,
 ): DomHandle {
-  return parseDom(html, baseUrl, scripting, undefined, undefined, defaultStyle);
+  return parseDom(html, baseUrl, scripting, xml, undefined, undefined, defaultStyle);
 }
 
 // A scripted document at an explicit viewport, for frames recorded without a page document.
@@ -122,10 +124,10 @@ export function createSizedDom(
   width: number,
   height: number,
 ): DomHandle {
-  return parseDom(html, baseUrl, true, width, height);
+  return parseDom(html, baseUrl, true, false, width, height);
 }
 
-setDomFactory((html, baseUrl) => createDom(html, baseUrl, true));
+setDomFactory((html, baseUrl) => createDom(html, baseUrl, true, false));
 
 // zstd reads may overshoot the cap by up to this much before the exact check refuses them.
 const ZSTD_DECODE_SLACK_BYTES = 20_000;
@@ -245,9 +247,9 @@ export class DocumentScanStream {
   private scanner: DocScanner | null;
   private carry: Uint8Array | null = null;
 
-  constructor() {
+  constructor(xml: boolean) {
     ensureInit();
-    this.scanner = new DocScanner();
+    this.scanner = new DocScanner(xml);
   }
 
   push(bytes: Uint8Array): void {
@@ -319,8 +321,8 @@ export class DocumentScanStream {
  * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
  * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
  */
-export function scanDocument(html: string | Uint8Array): DocScan {
-  const stream = new DocumentScanStream();
+export function scanDocument(html: string | Uint8Array, xml: boolean): DocScan {
+  const stream = new DocumentScanStream(xml);
   try {
     if (typeof html === "string") {
       forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => stream.push(bytes));

@@ -25,8 +25,6 @@ use xml5ever::driver::XmlParseOpts;
 use crate::element::{NamespaceId, ShadowRootMode, ShadowRootOptions};
 use crate::{CloneOptions, Document, InlineStyleCache, NodeId, NodeKind, Viewport};
 
-const XHTML_NAMESPACE: &[u8] = b"http://www.w3.org/1999/xhtml";
-const DOCTYPE: &[u8] = b"<!DOCTYPE";
 const PARSE_CHUNK_BYTES: usize = 64 * 1024;
 const ATTR_RESERVE_CAP: usize = 64 * 1024;
 
@@ -323,8 +321,6 @@ pub enum ParseMode {
     Html,
     /// Always use the XML parser.
     Xml,
-    /// Sniff XHTML inputs and route them to the XML parser, otherwise HTML5.
-    AutoSniff,
 }
 
 /// Parsing mode and scripting behavior for [`parse_with_options`].
@@ -353,7 +349,6 @@ pub fn parse_with_options(
     let xml = match opts.mode {
         ParseMode::Html => false,
         ParseMode::Xml => true,
-        ParseMode::AutoSniff => is_xhtml_document(input),
     };
     parse_parts(&[input], base_url, viewport, opts.scripting_enabled, xml)
 }
@@ -368,15 +363,14 @@ pub fn parse_xml(xml: &str, base_url: Url, viewport: Viewport) -> Document {
     parse_parts(&[xml], base_url, viewport, true, true)
 }
 
-/// Parse one or more HTML/XHTML UTF-8 slices without concatenating them.
+/// Parse one or more HTML UTF-8 slices without concatenating them.
 pub fn parse_html_parts_deferred(
     parts: &[&str],
     base_url: Url,
     viewport: Viewport,
     scripting: bool,
 ) -> Document {
-    let xml = is_xhtml_document_parts(parts);
-    parse_parts(parts, base_url, viewport, scripting, xml)
+    parse_parts(parts, base_url, viewport, scripting, false)
 }
 
 pub fn parse_html_owned_deferred(
@@ -385,8 +379,7 @@ pub fn parse_html_owned_deferred(
     viewport: Viewport,
     scripting: bool,
 ) -> Document {
-    let xml = is_xhtml_document(&html);
-    parse_owned(html, base_url, viewport, scripting, xml)
+    parse_owned(html, base_url, viewport, scripting, false)
 }
 
 /// The empty document a parse fills, with its scripting flag and pool reservation.
@@ -484,23 +477,18 @@ fn parse_owned(
 /// A piece may end inside a character: its bytes wait for the next piece, so the parser sees the
 /// same text as for the whole source, lossy decoding included.
 pub struct ParseStream {
-    base_url: Url,
-    viewport: Viewport,
-    scripting: bool,
     /// The bytes of a character cut at the end of the previous piece.
     carry: Vec<u8>,
     /// Reused buffer for a piece that needs the carried bytes in front of it.
     scratch: Vec<u8>,
     stripped_bom: bool,
-    /// Decoded text held while the HTML or XML sniff can still go either way.
-    prefix: String,
-    parser: Option<StreamParser>,
+    parser: StreamParser,
     /// Parsed inline `<style>` sheets, shared with documents that re-parse the same HTML.
     style_cache: Rc<RefCell<InlineStyleCache>>,
 }
 
-/// The parser the sniff chose once it decided. The parsers are boxed: the XML one is much
-/// smaller than the HTML one.
+/// The parser the caller chose. The parsers are boxed: the XML one is much smaller than the
+/// HTML one.
 enum StreamParser {
     Html(Box<HtmlParser>),
     Xml(Box<xml5ever::driver::XmlParser<WaveTreeSink>>),
@@ -523,18 +511,18 @@ impl StreamParser {
 }
 
 impl ParseStream {
-    /// Open a parse of a document served from `base_url` in the given viewport.
-    pub fn new(base_url: Url, viewport: Viewport, scripting_enabled: bool) -> Self {
+    /// Open a parse of a document served from `base_url` in the given viewport. `xml` picks the
+    /// parser, as the content type does.
+    pub fn new(base_url: Url, viewport: Viewport, scripting_enabled: bool, xml: bool) -> Self {
+        let style_cache = Rc::new(RefCell::new(InlineStyleCache::default()));
+        let mut doc = parse_document_base(base_url, viewport, scripting_enabled, xml, 0);
+        doc.set_inline_style_cache(Rc::clone(&style_cache));
         Self {
-            base_url,
-            viewport,
-            scripting: scripting_enabled,
             carry: Vec::new(),
             scratch: Vec::new(),
             stripped_bom: false,
-            prefix: String::new(),
-            parser: None,
-            style_cache: Rc::new(RefCell::new(InlineStyleCache::default())),
+            parser: open_parser(xml, doc, scripting_enabled),
+            style_cache,
         }
     }
 
@@ -579,31 +567,7 @@ impl ParseStream {
             self.carry.clear();
             self.push_text(&tail);
         }
-        let parser = match self.parser.take() {
-            Some(parser) => parser,
-            None => {
-                let is_xml = is_xhtml_document(&self.prefix);
-                open_parser(
-                    is_xml,
-                    self.new_document(is_xml),
-                    self.scripting,
-                    &self.prefix,
-                )
-            }
-        };
-        finish_parsed(parser.finish())
-    }
-
-    fn new_document(&self, is_xml: bool) -> Document {
-        let mut doc = parse_document_base(
-            self.base_url.clone(),
-            self.viewport,
-            self.scripting,
-            is_xml,
-            0,
-        );
-        doc.set_inline_style_cache(Rc::clone(&self.style_cache));
-        doc
+        finish_parsed(self.parser.finish())
     }
 
     /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
@@ -618,56 +582,24 @@ impl ParseStream {
             text.strip_prefix('\u{feff}').unwrap_or(text)
         };
         if !text.is_empty() {
-            self.feed_decoded(text);
+            self.parser.process(StrTendril::from_slice(text));
         }
-    }
-
-    fn feed_decoded(&mut self, text: &str) {
-        if self.process(text) {
-            return;
-        }
-        self.prefix.push_str(text);
-        if let Some(is_xml) = is_xhtml_document_prefix(&self.prefix) {
-            self.start_parser(is_xml);
-        }
-    }
-
-    /// Feed `text` to the open parser, or answer false while the sniff has chosen none yet.
-    fn process(&mut self, text: &str) -> bool {
-        match self.parser.as_mut() {
-            Some(parser) => {
-                parser.process(StrTendril::from_slice(text));
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Open the parser the sniff chose and feed it the text held so far.
-    fn start_parser(&mut self, is_xml: bool) {
-        let parser = open_parser(
-            is_xml,
-            self.new_document(is_xml),
-            self.scripting,
-            &self.prefix,
-        );
-        self.prefix = String::new();
-        self.parser = Some(parser);
     }
 }
 
-/// Open a parser for `doc` and feed it `prefix`, the text decoded before the sniff decided.
-fn open_parser(is_xml: bool, doc: Document, scripting: bool, prefix: &str) -> StreamParser {
+/// Open the parser for `doc`, which is HTML or XML as the caller chose.
+fn open_parser(is_xml: bool, doc: Document, scripting: bool) -> StreamParser {
     let sink = WaveTreeSink::new(Box::new(doc));
-    let mut stripped_bom = true;
     if is_xml {
-        let mut parser = xml5ever::driver::parse_document(sink, xml_parse_opts());
-        feed_parts(&mut parser, &[prefix], &mut stripped_bom);
-        StreamParser::Xml(Box::new(parser))
+        StreamParser::Xml(Box::new(xml5ever::driver::parse_document(
+            sink,
+            xml_parse_opts(),
+        )))
     } else {
-        let mut parser = parse_html_document(sink, html_parse_opts(scripting));
-        feed_parts(&mut parser, &[prefix], &mut stripped_bom);
-        StreamParser::Html(Box::new(parser))
+        StreamParser::Html(Box::new(parse_html_document(
+            sink,
+            html_parse_opts(scripting),
+        )))
     }
 }
 
@@ -834,267 +766,6 @@ fn feed_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(
             rest = tail;
         }
     }
-}
-
-/// Set when the sniff reads past the end of its input.
-type RanOut = Cell<bool>;
-
-fn starts_with_or_ran_out(bytes: &[u8], literal: &[u8], ran_out: &RanOut) -> bool {
-    if bytes.len() < literal.len() && literal.starts_with(bytes) {
-        ran_out.set(true);
-    }
-    bytes.starts_with(literal)
-}
-
-fn contains_xhtml_marker(source: &[u8]) -> bool {
-    source
-        .windows(5)
-        .any(|window| window == b"XHTML" || window == b"xhtml")
-}
-
-fn doctype_info(source: &[u8], ran_out: &RanOut) -> Option<(usize, bool)> {
-    if !source.starts_with(DOCTYPE) {
-        return None;
-    }
-    let mut i = DOCTYPE.len();
-    let mut segment_start = i;
-    let mut subset_depth = 0usize;
-    let mut quote = None;
-    let mut mentions_xhtml = false;
-    while i < source.len() {
-        if let Some(quote_char) = quote {
-            if source[i] == quote_char {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if starts_with_or_ran_out(&source[i..], b"<!--", ran_out) {
-            mentions_xhtml |= contains_xhtml_marker(&source[segment_start..i]);
-            i = skip_past(source, i + 4, b"-->", ran_out)?;
-            segment_start = i;
-            continue;
-        }
-        if starts_with_or_ran_out(&source[i..], b"<?", ran_out) {
-            mentions_xhtml |= contains_xhtml_marker(&source[segment_start..i]);
-            i = skip_past(source, i + 2, b"?>", ran_out)?;
-            segment_start = i;
-            continue;
-        }
-        match source[i] {
-            b'"' | b'\'' => quote = Some(source[i]),
-            b'[' => subset_depth += 1,
-            b']' => subset_depth = subset_depth.saturating_sub(1),
-            b'>' if subset_depth == 0 => {
-                mentions_xhtml |= contains_xhtml_marker(&source[segment_start..i]);
-                return Some((i + 1, mentions_xhtml));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    ran_out.set(true);
-    None
-}
-
-fn is_xml_whitespace(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
-}
-
-fn skip_xml_whitespace(bytes: &[u8], mut i: usize, ran_out: &RanOut) -> usize {
-    while bytes.get(i).is_some_and(|byte| is_xml_whitespace(*byte)) {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        ran_out.set(true);
-    }
-    i
-}
-
-fn skip_past(bytes: &[u8], from: usize, terminator: &[u8], ran_out: &RanOut) -> Option<usize> {
-    let end = bytes.get(from..).and_then(|rest| {
-        rest.windows(terminator.len())
-            .position(|window| window == terminator)
-    });
-    let Some(end) = end else {
-        ran_out.set(true);
-        return None;
-    };
-    Some(from + end + terminator.len())
-}
-
-fn root_element_has_xhtml_namespace(source: &str, start: usize, ran_out: &RanOut) -> bool {
-    let bytes = source.as_bytes();
-    let Some(tag_start) = skip_prolog_misc(source, start, ran_out) else {
-        return false;
-    };
-    if bytes.get(tag_start) != Some(&b'<') {
-        return false;
-    }
-    let name_start = tag_start + 1;
-    let mut i = name_start;
-    while bytes
-        .get(i)
-        .is_some_and(|byte| !is_xml_whitespace(*byte) && !matches!(byte, b'/' | b'>'))
-    {
-        i += 1;
-    }
-    if i == bytes.len() {
-        ran_out.set(true);
-    }
-    if !bytes[name_start..i].eq_ignore_ascii_case(b"html") {
-        return false;
-    }
-    let mut quote = None;
-    let mut has_xhtml = false;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if let Some(quote_char) = quote {
-            if byte == quote_char {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match byte {
-            b'"' | b'\'' => {
-                quote = Some(byte);
-                i += 1;
-            }
-            b'>' => return has_xhtml,
-            b'/' | b'=' => i += 1,
-            _ if is_xml_whitespace(byte) => i += 1,
-            _ => {
-                let attr_start = i;
-                while bytes.get(i).is_some_and(|byte| {
-                    !is_xml_whitespace(*byte) && !matches!(byte, b'=' | b'/' | b'>')
-                }) {
-                    i += 1;
-                }
-                let name = &bytes[attr_start..i];
-                while bytes.get(i).is_some_and(|byte| is_xml_whitespace(*byte)) {
-                    i += 1;
-                }
-                let mut value = None;
-                if bytes.get(i) == Some(&b'=') {
-                    i += 1;
-                    while bytes.get(i).is_some_and(|byte| is_xml_whitespace(*byte)) {
-                        i += 1;
-                    }
-                    let Some(&quote_char) = bytes.get(i) else {
-                        ran_out.set(true);
-                        return false;
-                    };
-                    if !matches!(quote_char, b'"' | b'\'') {
-                        return false;
-                    }
-                    i += 1;
-                    let value_start = i;
-                    while bytes.get(i).is_some_and(|byte| *byte != quote_char) {
-                        i += 1;
-                    }
-                    if bytes.get(i) != Some(&quote_char) {
-                        ran_out.set(true);
-                        return false;
-                    }
-                    value = Some(&bytes[value_start..i]);
-                    i += 1;
-                }
-                if name == b"xmlns" && value == Some(XHTML_NAMESPACE) {
-                    has_xhtml = true;
-                }
-            }
-        }
-    }
-    ran_out.set(true);
-    false
-}
-
-fn skip_prolog_misc(source: &str, mut i: usize, ran_out: &RanOut) -> Option<usize> {
-    let bytes = source.as_bytes();
-    loop {
-        i = skip_xml_whitespace(bytes, i, ran_out);
-        let rest = bytes.get(i..)?;
-        if starts_with_or_ran_out(rest, b"<!--", ran_out) {
-            i = skip_past(bytes, i + 4, b"-->", ran_out)?;
-        } else if starts_with_or_ran_out(rest, b"<?", ran_out) {
-            i = skip_past(bytes, i + 2, b"?>", ran_out)?;
-        } else {
-            return Some(i);
-        }
-    }
-}
-
-/// Whether the source should use the XML parser based on its XML declaration,
-/// doctype text, or the default namespace on its root `<html>` tag.
-pub fn is_xhtml_document(html: &str) -> bool {
-    sniff_xhtml_with_ran_out(html, &RanOut::new(false))
-}
-
-/// [`is_xhtml_document`] for every document starting with `prefix`, or `None`
-/// while the answer could still depend on what follows it.
-pub fn is_xhtml_document_prefix(prefix: &str) -> Option<bool> {
-    let ran_out = RanOut::new(false);
-    let is_xhtml = sniff_xhtml_with_ran_out(prefix, &ran_out);
-    (!ran_out.get()).then_some(is_xhtml)
-}
-
-fn starts_with_xml_declaration(bytes: &[u8], ran_out: &RanOut) -> bool {
-    if !starts_with_or_ran_out(bytes, b"<?xml", ran_out) {
-        return false;
-    }
-    let Some(&next) = bytes.get(5) else {
-        ran_out.set(true);
-        return false;
-    };
-    next.is_ascii_whitespace() || next == b'?'
-}
-
-fn sniff_xhtml_with_ran_out(html: &str, ran_out: &RanOut) -> bool {
-    if html.is_empty() {
-        ran_out.set(true);
-    }
-    let html = html.strip_prefix('\u{feff}').unwrap_or(html);
-    let bytes = html.as_bytes();
-    if starts_with_xml_declaration(bytes, ran_out) {
-        return true;
-    }
-    let Some(prolog_start) = skip_prolog_misc(html, 0, ran_out) else {
-        return false;
-    };
-    if !starts_with_or_ran_out(&bytes[prolog_start..], DOCTYPE, ran_out) {
-        return root_element_has_xhtml_namespace(html, prolog_start, ran_out);
-    }
-    let Some((doctype_end, mentions_xhtml)) = doctype_info(&bytes[prolog_start..], ran_out) else {
-        return false;
-    };
-    let root_search_start = prolog_start + doctype_end;
-    let root_on_doctype_line = skip_prolog_misc(html, root_search_start, ran_out)
-        .is_some_and(|root_start| !html[root_search_start..root_start].contains('\n'));
-    mentions_xhtml
-        || (root_on_doctype_line
-            && root_element_has_xhtml_namespace(html, root_search_start, ran_out))
-}
-
-fn is_xhtml_document_parts(parts: &[&str]) -> bool {
-    let mut non_empty = parts.iter().copied().filter(|s| !s.is_empty());
-    let Some(first) = non_empty.next() else {
-        return false;
-    };
-    if non_empty.next().is_none() {
-        return is_xhtml_document(first);
-    }
-    if let Some(decided) = is_xhtml_document_prefix(first) {
-        return decided;
-    }
-    let mut prefix = String::new();
-    for &part in parts {
-        prefix.push_str(part);
-        if let Some(decided) = is_xhtml_document_prefix(&prefix) {
-            return decided;
-        }
-    }
-    is_xhtml_document(&prefix)
 }
 
 /// Tree sink handle pairing a node id with the element name cached for `elem_name`.
@@ -1963,8 +1634,8 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
 #[cfg(test)]
 mod tests {
     use super::{
-        is_xhtml_document, parse_html, parse_with_options, parse_xml, ParseMode, ParseOptions,
-        ParseStream, WaveTreeSink,
+        parse_html, parse_with_options, parse_xml, ParseMode, ParseOptions, ParseStream,
+        WaveTreeSink,
     };
     use crate::element::{NamespaceId, ShadowRootOptions};
     use crate::{Document, NodeId, NodeKind, Viewport};
@@ -2052,30 +1723,9 @@ mod tests {
     }
 
     #[test]
-    fn xhtml_sniff_and_parse_routing_keep_minified_html() {
-        assert!(is_xhtml_document("<?xml version=\"1.0\"?><html></html>"));
-        let root = format!("<html xmlns=\"{NS}\"></html>");
-        assert!(is_xhtml_document(&root));
-        assert!(is_xhtml_document(
-            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"><html></html>"
-        ));
-        let minified = "<!DOCTYPE html><html><body><p>xhtml</p></body></html>";
-        assert!(!is_xhtml_document(minified));
-        assert!(!is_xhtml_document(&format!(
-            "<!DOCTYPE html><html><body><p>xmlns=\"{NS}\"</p></body></html>"
-        )));
+    fn html_parse_routing_keeps_minified_html() {
         let xhtml_input =
             format!("<?xml version=\"1.0\"?><html xmlns=\"{NS}\"><body><p>hi</p></body></html>");
-        let xhtml = parse_with_options(
-            &xhtml_input,
-            base_url(),
-            Viewport::default(),
-            ParseOptions {
-                mode: ParseMode::AutoSniff,
-                ..ParseOptions::default()
-            },
-        );
-        assert!(xhtml.is_xml());
         let forced_html = parse_with_options(
             &xhtml_input,
             base_url(),
@@ -2094,6 +1744,31 @@ mod tests {
         let expected = format!("xhtml and xmlns=\"{NS}\"");
         assert_eq!(html.text(first_child(&html, p)), Some(expected.as_str()));
         assert!(parse_xml("<root><child/></root>", base_url(), Viewport::default()).is_xml());
+    }
+
+    #[test]
+    fn the_caller_picks_the_parser_not_the_text() {
+        let xhtml_text = format!(
+            "<?xml version=\"1.0\"?><html xmlns=\"{NS}\"><head><title>t</title></head>\
+             <body><p>a<p>b</body></html>"
+        );
+        let mut stream = ParseStream::new(base_url(), Viewport::default(), true, false);
+        stream.feed(xhtml_text.as_bytes());
+        let doc = stream.finish();
+        assert!(!doc.is_xml());
+        let body = find_element(&doc, "body").expect("body exists");
+        let mut ps = 0usize;
+        let mut child = doc.links(body).and_then(|links| links.first_child());
+        while let Some(id) = child {
+            if doc.is_html_tag(id, &local_name!("p")) {
+                ps += 1;
+            }
+            child = doc.links(id).and_then(|links| links.next_sibling);
+        }
+        assert_eq!(ps, 2, "Chrome keeps two sibling p elements");
+        let mut xml = ParseStream::new(base_url(), Viewport::default(), true, true);
+        xml.feed(b"<html><body><p>a</p></body></html>");
+        assert!(xml.finish().is_xml());
     }
 
     #[test]
@@ -3016,35 +2691,6 @@ mod tests {
     }
 
     #[test]
-    fn xhtml_prefix_sniff_decides_once_the_root_tag_is_read() {
-        use super::{is_xhtml_document, is_xhtml_document_prefix};
-        assert_eq!(
-            is_xhtml_document_prefix("<!DOCTYPE html><html lang=\"en\"><head>"),
-            Some(false)
-        );
-        assert_eq!(
-            is_xhtml_document_prefix("<!doctype html>\n<html>"),
-            Some(false)
-        );
-        assert_eq!(is_xhtml_document_prefix("<?xml"), None);
-        for html in [
-            "",
-            "\u{feff}",
-            "<?xml version=\"1.0\"?><html></html>",
-            "<!DOCTYPE html><html lang=\"en\"><body>",
-            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"><html></html>",
-            "<html xmlns=\"http://www.w3.org/1999/xhtml\"></html>",
-        ] {
-            let whole = is_xhtml_document(html);
-            for end in (0..=html.len()).filter(|&end| html.is_char_boundary(end)) {
-                if let Some(early) = is_xhtml_document_prefix(&html[..end]) {
-                    assert_eq!(early, whole, "{html:?} decided at byte {end}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn noscript_scripting_toggles_parse_tree_ua_rule_and_serialization() {
         use style::values::computed::Display;
         let html = "<!doctype html><html><body>\
@@ -3101,16 +2747,11 @@ mod tests {
         );
         let p = find_element(&doc, "p").expect("p");
         assert_eq!(doc.text_content(p), "hello");
-        let xhtml = parse_html_parts_deferred(
-            &[
-                "<?xml version=\"1.0\"?><html xmlns=\"",
-                NS,
-                "\"><body/></html>",
-            ],
-            base_url(),
-            Viewport::default(),
-            true,
-        );
+        let mut xhtml_stream = ParseStream::new(base_url(), Viewport::default(), true, true);
+        for part in ["<?xml version=\"1.0\"?><html xmlns=\"", NS, "\"><body/></html>"] {
+            xhtml_stream.feed(part.as_bytes());
+        }
+        let xhtml = xhtml_stream.finish();
         assert!(xhtml.is_xml());
         assert!(find_element(&xhtml, "body").is_some());
     }
@@ -3119,7 +2760,7 @@ mod tests {
     fn streamed_inline_style_parses_once_when_its_tag_closes() {
         use style::color::AbsoluteColor;
         let url = base_url();
-        let mut stream = ParseStream::new(url.clone(), Viewport::default(), false);
+        let mut stream = ParseStream::new(url.clone(), Viewport::default(), false, false);
         let cache = stream.style_cache();
         let before = crate::SHEET_PARSES.get();
         stream.feed(b"<!doctype html><html><head><style>p { color: rgb(1, 2, 3); }");

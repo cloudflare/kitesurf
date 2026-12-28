@@ -891,6 +891,7 @@ impl DomParse {
     pub fn new(
         base_url: &str,
         scripting: bool,
+        xml: bool,
         viewport_width: Option<u32>,
         viewport_height: Option<u32>,
     ) -> DomParse {
@@ -904,6 +905,7 @@ impl DomParse {
         let stream = crate::wave_doc::DocumentStream::open(
             &resolved_base,
             scripting,
+            xml,
             vw,
             vh,
             emulated_color_scheme(),

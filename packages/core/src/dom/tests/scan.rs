@@ -15,31 +15,51 @@ use wave_dom::{Document, NodeId};
 // The scan feeds the page document, which parses with scripting on; compare against that parse.
 // With scripting off, <noscript> content would come up as live elements the scan never reports.
 fn parse_full(html: &str) -> WaveDoc {
+    parse_full_with(html, false)
+}
+
+fn parse_full_with(html: &str, xml: bool) -> WaveDoc {
     crate::style::cssom::init_style_prefs();
     let base = url::Url::parse("https://example.com/").expect("base url parses");
-    let dom = Document::parse_html_parts_deferred(
-        &[html],
-        base,
-        wave_dom::Viewport {
-            width: 1280.0,
-            height: 720.0,
-            hidpi_scale: 1.0,
-        },
-        true,
-    );
+    let viewport = wave_dom::Viewport {
+        width: 1280.0,
+        height: 720.0,
+        hidpi_scale: 1.0,
+    };
+    let dom = if xml {
+        wave_dom::parse::parse_xml(html, base, viewport)
+    } else {
+        Document::parse_html_parts_deferred(&[html], base, viewport, true)
+    };
     let fonts = wave_text::fonts::FontRegistry::new();
     WaveDoc::from_document(dom, fonts)
 }
 
 fn scan_value(html: &str) -> Value {
-    let mut scanner = crate::dom::scan::DocScanner::new();
+    scan_value_with(html, false)
+}
+
+fn scan_value_with(html: &str, xml: bool) -> Value {
+    let mut scanner = crate::dom::scan::DocScanner::new(xml);
     scanner.push(html.as_bytes());
     serde_json::from_str(&scanner.finish()).expect("scan JSON parses")
 }
 
+fn scan_xml(html: &str) -> Value {
+    scan_value_with(html, true)
+}
+
 fn scan_in_chunks(html: &str, chunk_bytes: usize) -> Value {
-    let scan = crate::dom::scan::scan_document_in_chunks(html, chunk_bytes);
+    scan_in_chunks_with(html, chunk_bytes, false)
+}
+
+fn scan_in_chunks_with(html: &str, chunk_bytes: usize, xml: bool) -> Value {
+    let scan = crate::dom::scan::scan_document_in_chunks(html, chunk_bytes, xml);
     serde_json::from_str(&crate::dom::scan::write_scan_json(&scan)).expect("scan JSON parses")
+}
+
+fn scan_xml_in_chunks(html: &str, chunk_bytes: usize) -> Value {
+    scan_in_chunks_with(html, chunk_bytes, true)
 }
 
 #[test]
@@ -71,13 +91,12 @@ fn scan_is_the_same_whatever_the_input_chunking() {
     }
 }
 
-// The XHTML sniff settles only at the root tag, after the leading comment; until then the scan
-// holds the input back, since XHTML closes `<script/>` where HTML would read on as script text.
+// XHTML closes `<script/>` where HTML would read on as script text; the caller picks the parser.
 #[test]
 fn xhtml_scan_is_the_same_whatever_the_input_chunking() {
     let html = "<!-- lead é -->\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
         <title>X</title><script src=\"a.js\"/><script src=\"b.js\"></script></head><body/></html>";
-    let whole = scan_value(html);
+    let whole = scan_xml(html);
 
     assert_eq!(
         whole["scripts"].as_array().map(Vec::len),
@@ -87,11 +106,25 @@ fn xhtml_scan_is_the_same_whatever_the_input_chunking() {
 
     for chunk_bytes in [1, 2, 3, 5, 7, 64, html.len()] {
         assert_eq!(
-            scan_in_chunks(html, chunk_bytes),
+            scan_xml_in_chunks(html, chunk_bytes),
             whole,
             "chunks of {chunk_bytes} bytes"
         );
     }
+}
+
+#[test]
+fn the_caller_picks_the_scanner_not_the_text() {
+    let html = concat!(
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"x\">",
+        "<html><head><script/><title>in script</title></head></html>",
+    );
+    assert_eq!(
+        scan_value(html)["title"],
+        json!(""),
+        "HTML reads the title as script data"
+    );
+    assert_eq!(scan_xml(html)["title"], "in script");
 }
 
 fn element_local(doc: &Document, id: NodeId) -> Option<&str> {
@@ -139,7 +172,11 @@ fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 fn ground_truth(html: &str) -> Value {
-    let document = parse_full(html);
+    ground_truth_with(html, false)
+}
+
+fn ground_truth_with(html: &str, xml: bool) -> Value {
+    let document = parse_full_with(html, xml);
     let doc: &Document = &document;
     let sel =
         |s: &str| -> Vec<NodeId> { doc.query_selector_all(doc.root(), s).unwrap_or_default() };
@@ -301,15 +338,23 @@ fn ground_truth(html: &str) -> Value {
 }
 
 fn check(html: &str) {
-    let mut scan = scan_value(html);
+    check_with(html, false);
+}
+
+fn check_with(html: &str, xml: bool) {
+    let mut scan = scan_value_with(html, xml);
     if let Some(obj) = scan.as_object_mut() {
         obj.remove("source");
     }
-    let truth = ground_truth(html);
+    let truth = ground_truth_with(html, xml);
     assert_eq!(
         scan, truth,
         "scan vs full-parse mismatch for:\n{html}\nscan: {scan}\ntruth: {truth}"
     );
+}
+
+fn check_xml(html: &str) {
+    check_with(html, true);
 }
 
 fn fixture_bodies() -> Vec<String> {
@@ -539,8 +584,8 @@ fn xhtml_cdata_script_body_matches_the_xml_parse() {
         "  var x = 1 < 2;\n",
         "]]></script></body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let body = v["scripts"][0]["body"].as_str().unwrap();
     assert!(!body.contains("CDATA"), "markers survived: {body:?}");
     assert!(body.contains("var x = 1 < 2;"), "code lost: {body:?}");
@@ -554,8 +599,8 @@ fn xml_prolog_document_also_strips_cdata() {
         "</head><body><script><![CDATA[ var a = 1 < 2; ]]></script>",
         "</body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let body = v["scripts"][0]["body"].as_str().unwrap();
     assert!(!body.contains("CDATA"), "markers survived: {body:?}");
     assert!(body.contains("var a = 1 < 2;"), "code lost: {body:?}");
@@ -571,8 +616,8 @@ fn xhtml_multi_and_empty_cdata_sections() {
         "<script><![CDATA[]]></script>",
         "</body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let scripts = v["scripts"].as_array().unwrap();
     assert_eq!(scripts.len(), 1, "empty-section script must drop out");
     let body = scripts[0]["body"].as_str().unwrap();
@@ -619,8 +664,8 @@ fn internal_subset_doctype_with_xhtml_root_stays_xml() {
         "<!DOCTYPE html [<!--x-->]><html xmlns=\"http://www.w3.org/1999/xhtml\">\n",
         "<head><title>t</title><script src=\"/a.js\" /><script>b();</script></head></html>",
     );
-    check(html);
-    let scripts = scan_value(html)["scripts"].as_array().unwrap().len();
+    check_xml(html);
+    let scripts = scan_xml(html)["scripts"].as_array().unwrap().len();
     assert_eq!(
         scripts, 2,
         "self-closing script swallowed its sibling: parsed as HTML"
@@ -640,8 +685,8 @@ fn xhtml_doctype_after_prolog_misc_stays_xml() {
         "<?xml-stylesheet href=\"theme.css\"?>\n",
     ] {
         let html = format!("{prolog_misc}{doctype}{body}");
-        check(&html);
-        let scripts = scan_value(&html)["scripts"].as_array().unwrap().len();
+        check_xml(&html);
+        let scripts = scan_xml(&html)["scripts"].as_array().unwrap().len();
         assert_eq!(
             scripts, 2,
             "XHTML doctype after prolog misc was ignored: {html}"
@@ -660,14 +705,14 @@ fn start_tag_text_inside_prolog_markup_keeps_the_xhtml_root() {
             "{prolog}xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title>\
              <script src=\"/a.js\" /><script>b();</script></head></html>"
         );
-        check(&html);
-        let scripts = scan_value(&html)["scripts"].as_array().unwrap().len();
+        check_xml(&html);
+        let scripts = scan_xml(&html)["scripts"].as_array().unwrap().len();
         assert_eq!(scripts, 2, "parsed as HTML: {html}");
     }
 }
 
 #[test]
-fn html_doctype_sniff_ignores_xhtml_outside_the_doctype_and_root_namespace() {
+fn xhtml_text_outside_the_doctype_and_root_namespace_parses_as_html() {
     for html in [
         "<!DOCTYPE html><!-- XHTML --><html><head><script src=\"/a.js\" /><script>b();</script></head></html>",
         "<!DOCTYPE html><htmlish xmlns=\"http://www.w3.org/1999/xhtml\"><head><script src=\"/a.js\" /><script>b();</script></head></htmlish>",
@@ -703,8 +748,8 @@ fn xhtml_self_closing_script_does_not_swallow_siblings() {
         "<style type=\"text/css\"><![CDATA[ div { color: red } ]]></style>",
         "</head><body><script>run();</script></body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let scripts = v["scripts"].as_array().unwrap();
     assert_eq!(scripts.len(), 3, "sibling scripts lost: {scripts:?}");
     assert_eq!(scripts[1]["src"], "/resources/testharnessreport.js");
@@ -721,8 +766,8 @@ fn xhtml_self_closing_iframe_does_not_swallow_siblings() {
         "<iframe id=\"subset2\" src=\"iframe2.xml\" />",
         "</body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let iframes = v["iframes"].as_array().unwrap();
     assert_eq!(iframes.len(), 2, "second iframe swallowed: {iframes:?}");
     assert_eq!(iframes[1]["src"], "iframe2.xml");
@@ -776,8 +821,8 @@ fn xhtml_script_body_expands_char_refs() {
         "</head><body><script>if (a &lt; b &amp;&amp; c &gt; d) run(&apos;x&#41;&apos;);",
         "</script></body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let body = v["scripts"][0]["body"].as_str().unwrap();
     assert_eq!(body, "if (a < b && c > d) run('x)');");
 }
@@ -829,12 +874,15 @@ fn source_scan_outline_and_font_signals_match_contract() {
         "<svg><desc><textarea></svg></textarea></desc><text>漢</text></svg>",
         "<head><title>d</title></head><svg><title><title></svg></title><p>x</p></title><text>漢</text></svg>",
         r#"<iframe srcdoc="<svg><text>Hello</text></svg>"></iframe>"#,
-        r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>"#,
     ] {
         let f = &scan_value(non_latin_svg)["source"]["fonts"];
         assert_eq!(f["outline"], true, "{non_latin_svg}");
         assert_eq!(f["outlineNonLatin"], true, "{non_latin_svg}");
     }
+    let xhtml_script = r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>"#;
+    let f = &scan_xml(xhtml_script)["source"]["fonts"];
+    assert_eq!(f["outline"], true, "{xhtml_script}");
+    assert_eq!(f["outlineNonLatin"], true, "{xhtml_script}");
 
     // Icon-only SVG followed by HTML <text> does not request outlines.
     let icon_only = scan_value("<svg><rect/></svg><text>outside</text>");
@@ -967,15 +1015,15 @@ fn source_scan_non_latin_svg_fixtures() {
             "<iframe srcdoc>",
             r#"<iframe srcdoc="<svg><text>Hello</text></svg>"></iframe>"#,
         ),
-        (
-            "self-closing XHTML script before canvas",
-            r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>"#,
-        ),
     ] {
         let f = &scan_value(html)["source"]["fonts"];
         assert_eq!(f["outline"], true, "{label}: {html}");
         assert_eq!(f["outlineNonLatin"], true, "{label}: {html}");
     }
+    let xhtml_script = r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>"#;
+    let f = &scan_xml(xhtml_script)["source"]["fonts"];
+    assert_eq!(f["outline"], true, "{xhtml_script}");
+    assert_eq!(f["outlineNonLatin"], true, "{xhtml_script}");
 }
 
 #[test]
@@ -1206,8 +1254,8 @@ fn xhtml_cdata_content_keeps_refs_literal() {
         "</head><body><script>var a = &quot;x&quot;;<![CDATA[var b = \"&quot;\";]]>",
         "</script></body></html>",
     );
-    check(html);
-    let v = scan_value(html);
+    check_xml(html);
+    let v = scan_xml(html);
     let body = v["scripts"][0]["body"].as_str().unwrap();
     assert_eq!(body, "var a = \"x\";var b = \"&quot;\";");
 }
@@ -1220,7 +1268,7 @@ fn xhtml_ref_window_edge_lands_mid_character() {
         "</head><body><script>var s = \"&京都府京都市京都区;\" + (a &amp;&amp; b);",
         "</script></body></html>",
     );
-    let v = scan_value(html);
+    let v = scan_xml(html);
     let body = v["scripts"][0]["body"].as_str().unwrap();
     assert!(
         body.contains("\"&京都府京都市京都区;\""),
@@ -1237,7 +1285,7 @@ fn xhtml_unknown_and_bare_ampersands_survive() {
         "</head><body><script><![CDATA[if (a && b) f(&nope; &verylongentityname;);]]>",
         "</script></body></html>",
     );
-    let v = scan_value(html);
+    let v = scan_xml(html);
     let body = v["scripts"][0]["body"].as_str().unwrap();
     assert_eq!(body, "if (a && b) f(&nope; &verylongentityname;);");
 }
@@ -1584,7 +1632,7 @@ fn source_scan_review_regressions() {
         format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><?pi <![CDATA[ ?><div onclick=\"x()\"></div></script></body></html>"),
     ] {
         assert_eq!(
-            scan_value(&xhtml)["source"]["eventHandlerAttributes"],
+            scan_xml(&xhtml)["source"]["eventHandlerAttributes"],
             true,
             "{xhtml}"
         );
@@ -1593,14 +1641,18 @@ fn source_scan_review_regressions() {
         format!("{xhtml_hdr}<html><body><script><![CDATA[var s=\"<div onclick=x()>\";]]></script></body></html>"),
         format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><!-- <div onclick=\"x()\"></div> --></script></body></html>"),
         format!("{xhtml_hdr}<html><body><script type=\"text/plain\"><?pi <div onclick=\"x()\"></div> ?></script></body></html>"),
-        "<!DOCTYPE html><script>var s=\"<div onclick=x()>\";</script>".to_string(),
     ] {
         assert_eq!(
-            scan_value(&neg)["source"]["eventHandlerAttributes"],
+            scan_xml(&neg)["source"]["eventHandlerAttributes"],
             false,
             "{neg}"
         );
     }
+    let html_script = "<!DOCTYPE html><script>var s=\"<div onclick=x()>\";</script>";
+    assert_eq!(
+        scan_value(html_script)["source"]["eventHandlerAttributes"],
+        false
+    );
 
     // 15. Arabic/Hebrew/Armenian/Syriac 2-byte UTF-8 fast-skip keeps exact script flags.
     for (html, expected_scripts) in [
@@ -1720,7 +1772,7 @@ fn doc_scanner_push_split_keeps_emoji_before_orphan_continuation_byte() {
     raw.extend_from_slice("😀".as_bytes());
     raw.push(0x80);
     raw.extend_from_slice(b"</title>");
-    let mut scanner = crate::dom::scan::DocScanner::new();
+    let mut scanner = crate::dom::scan::DocScanner::new(false);
     scanner.push(&raw);
     let scan: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
     let expected = format!("{}😀\u{FFFD}", " ".repeat(501));
@@ -1908,17 +1960,21 @@ fn xhtml_cdata_text_is_scanned_for_fonts() {
         "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p><![CDATA[😀]]></p></body></html>";
     let arab =
         "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p><![CDATA[مرحبا]]></p></body></html>";
-    assert_eq!(scan_value(cjk)["source"]["fonts"]["cjk"], true);
-    assert_eq!(scan_value(emoji)["source"]["fonts"]["emoji"], true);
-    assert!(scan_value(arab)["source"]["fonts"]["scripts"]
+    assert_eq!(scan_xml(cjk)["source"]["fonts"]["cjk"], true);
+    assert_eq!(scan_xml(emoji)["source"]["fonts"]["emoji"], true);
+    assert!(scan_xml(arab)["source"]["fonts"]["scripts"]
         .as_array()
         .unwrap()
         .iter()
         .any(|script| script.as_str() == Some("Arab")));
     for html in [cjk, emoji, arab] {
-        let whole = scan_value(html);
+        let whole = scan_xml(html);
         for chunk in [1usize, 7, 64] {
-            assert_eq!(scan_in_chunks(html, chunk), whole, "{html} chunk={chunk}");
+            assert_eq!(
+                scan_xml_in_chunks(html, chunk),
+                whole,
+                "{html} chunk={chunk}"
+            );
         }
     }
 }
@@ -2279,7 +2335,7 @@ fn doc_scanner_lossy_utf8_matches_scan_of_replacement_string() {
     raw.extend_from_slice("😀".as_bytes());
     raw.extend_from_slice(&[0xF0, 0x9F, 0x98]);
     raw.extend_from_slice(b"';</script></body></html>");
-    let mut scanner = crate::dom::scan::DocScanner::new();
+    let mut scanner = crate::dom::scan::DocScanner::new(false);
     scanner.push(&raw);
     let got: Value = serde_json::from_str(&scanner.finish()).expect("scan JSON parses");
     let lossy = String::from_utf8_lossy(&raw);
@@ -2291,7 +2347,7 @@ fn doc_scanner_lossy_utf8_matches_scan_of_replacement_string() {
 
 /// Reattaches `finish_parts_raw` bodies onto the blanked scripts and serializes the result.
 fn scan_json_with_reattached_bodies(html: &str) -> String {
-    let mut scanner = crate::dom::scan::DocScanner::new();
+    let mut scanner = crate::dom::scan::DocScanner::new(false);
     scanner.push(html.as_bytes());
     let (meta_json, bodies) = scanner.finish_parts_raw();
     let mut meta: Value = serde_json::from_str(&meta_json).expect("meta JSON parses");
@@ -2317,7 +2373,7 @@ fn finish_parts_reattaches_bodies_into_the_whole_scan_json() {
         "<script>  \n\t </script>",
         "</head><body></body></html>",
     );
-    let mut whole_scanner = crate::dom::scan::DocScanner::new();
+    let mut whole_scanner = crate::dom::scan::DocScanner::new(false);
     whole_scanner.push(html.as_bytes());
     let whole = whole_scanner.finish();
     let expected: Value = serde_json::from_str(&whole).expect("whole JSON parses");
@@ -2694,15 +2750,15 @@ fn xhtml_script_in_foreign_object_keeps_cdata_script_text() {
         "window.result = 2;\n",
         "]]></script></div></foreignObject></svg></body></html>",
     );
-    check(html);
-    let value = scan_value(html);
+    check_xml(html);
+    let value = scan_xml(html);
     let scripts = value["scripts"].as_array().unwrap();
     assert_eq!(scripts.len(), 1, "{value}");
     let body = scripts[0]["body"].as_str().unwrap();
     assert!(body.contains("window.result = 1;"), "{body:?}");
     assert!(body.contains("window.result = 2;"), "{body:?}");
     for chunk in [1usize, 7, 64] {
-        assert_eq!(scan_in_chunks(html, chunk), value, "chunk={chunk}");
+        assert_eq!(scan_xml_in_chunks(html, chunk), value, "chunk={chunk}");
     }
 }
 
