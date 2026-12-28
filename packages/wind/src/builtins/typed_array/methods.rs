@@ -297,7 +297,9 @@ pub(super) fn ta_from(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         let len = set_source_length(vm, host, source)?;
         let target = construct_from_ctor(vm, host, this, len)?;
         vm.root_temp(target);
+        let step_base = vm.heap.roots.len();
         for index in 0..len {
+            vm.heap.roots.truncate(step_base);
             vm.charge_work(ELEMENT_ACCESS_WORK)?;
             let key = Value::from_number(f64::from(index));
             let value = get_element(vm, host, source, key)?;
@@ -854,7 +856,9 @@ pub(super) fn join_typed(
     with_roots(vm, |vm| {
         vm.root_temp(this);
         let mut out = String::new();
+        let step_base = vm.heap.roots.len();
         for index in 0..len {
+            vm.heap.roots.truncate(step_base);
             if index > 0 {
                 out.push_str(separator);
             }

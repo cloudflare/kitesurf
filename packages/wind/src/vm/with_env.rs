@@ -242,7 +242,9 @@ fn find_binding(
     let unscopables = Atom::from_symbol(crate::builtins::symbol::SYMBOL_UNSCOPABLES);
     let mut node = source_node(vm, base, source);
     let mut walked = 0u16;
+    let step_base = vm.heap.roots.len();
     while let Some(value) = node {
+        vm.heap.roots.truncate(step_base);
         if depth != u8::MAX && walked >= u16::from(depth) {
             break;
         }
@@ -414,7 +416,9 @@ fn variable_scope(vm: &mut Vm, base: usize, args: ExtArgs) -> Result<(), JsError
     let declare = args.b2() != 0;
     let mut node = source_node(vm, base, source);
     let mut found = Value::UNDEFINED;
+    let step_base = vm.heap.roots.len();
     while let Some(value) = node {
+        vm.heap.roots.truncate(step_base);
         vm.root_temp(value);
         let Some((obj, parent)) = scope_node(vm, value) else {
             break;
