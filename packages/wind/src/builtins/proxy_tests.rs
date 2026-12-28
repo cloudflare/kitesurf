@@ -799,3 +799,129 @@ fn proxy_trap_cache_preserves_revoked_invariants_and_nested_proxies() {
         )
     );
 }
+
+#[test]
+fn deep_trapped_proxy_internal_methods_throw_range_error() {
+    let count = if cfg!(feature = "gc_zeal") { 600 } else { 2000 };
+    let source = r#"
+(() => {
+  const hit = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name + ":" + e.message; } };
+  const wrap = (t, h) => { let p = t; for (let i = 0; i < COUNT; i++) p = new Proxy(p, h); return p; };
+  const pIsExt = wrap({}, { isExtensible() { return true; } });
+  const pGpo = wrap(Object.preventExtensions({}), {
+    getPrototypeOf() { return Object.prototype; },
+  });
+  const pSetProto = wrap(Object.preventExtensions({}), {
+    setPrototypeOf() { return true; },
+    getPrototypeOf() { return Object.prototype; },
+  });
+  const pPrevExt = wrap(Object.preventExtensions({}), {
+    preventExtensions() { return true; },
+    isExtensible() { return false; },
+  });
+  const pGopd = wrap({}, { getOwnPropertyDescriptor() { return undefined; } });
+  const pDefProp = wrap({}, {
+    defineProperty() { return true; },
+    getOwnPropertyDescriptor() { return undefined; },
+  });
+  const pOwnKeys = wrap({}, { ownKeys() { return []; } });
+  const pFnGpo = wrap(Object.preventExtensions(function () {}), {
+    getPrototypeOf() { return Function.prototype; },
+  });
+  const pFnGopd = wrap(function () {}, { getOwnPropertyDescriptor() { return undefined; } });
+  const cases = [
+    () => Object.isExtensible(pIsExt),
+    () => Object.getPrototypeOf(pGpo),
+    () => Reflect.setPrototypeOf(pSetProto, Object.prototype),
+    () => Object.preventExtensions(pPrevExt),
+    () => Object.getOwnPropertyDescriptor(pGopd, "a"),
+    () => Object.defineProperty(pDefProp, "a", { value: 1 }),
+    () => Reflect.ownKeys(pOwnKeys),
+    () => new Proxy(pGopd, { get() { return 1; } }).a,
+    () => { new Proxy(pGopd, { set() { return true; } }).a = 1; },
+    () => { pGopd.a = 1; },
+    () => "a" in new Proxy(pGopd, { has() { return false; } }),
+    () => delete new Proxy(pGopd, { deleteProperty() { return true; } }).a,
+    () => Object.prototype.toString.call(new Proxy(pGopd, { get() { return "Tag"; } })),
+    () => pGpo instanceof Object,
+    () => Function.prototype.bind.call(pFnGpo),
+    () => Function.prototype.bind.call(pFnGopd),
+    () => JSON.stringify(pOwnKeys),
+  ];
+  return cases.map(hit).join("|");
+})()
+"#
+    .replace("COUNT", &count.to_string());
+    let expected = vec!["RangeError:Maximum call stack size exceeded"; 17].join("|");
+    assert_eq!(eval(&source), expected);
+}
+
+#[test]
+fn deep_proxy_stack_overflow_recovers_engine() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let count = if cfg!(feature = "gc_zeal") { 600 } else { 2000 };
+    let source = format!(
+        "var p = {{}}; for (var i = 0; i < {count}; i++) p = new Proxy(p, {{ isExtensible() {{ return true; }} }}); \
+         Object.isExtensible(p)"
+    );
+    let error = engine.eval_script(&source).expect_err("deep chain");
+    assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
+    assert_eq!(error.message, "Maximum call stack size exceeded");
+    assert_eq!(engine.eval_script("1 + 1").expect("recovers"), "2");
+}
+
+#[test]
+fn shallow_trapped_and_deep_trapless_proxy_meta_ops_succeed() {
+    let deep = if cfg!(feature = "gc_zeal") { 200 } else { 2000 };
+    let source = r#"
+(() => {
+  const out = [];
+  const wrap = (t, h, n) => { let p = t; for (let i = 0; i < n; i++) p = new Proxy(p, h); return p; };
+  const shallow = (t, h) => wrap(t, h, 5);
+  out.push(Reflect.isExtensible(shallow({}, { isExtensible() { return true; } })));
+  out.push(Reflect.getPrototypeOf(shallow({}, {
+    getPrototypeOf() { return Object.prototype; },
+  })) === Object.prototype);
+  out.push(Reflect.setPrototypeOf(shallow({}, {
+    setPrototypeOf() { return true; },
+  }), Object.prototype));
+  out.push(Reflect.preventExtensions(shallow(Object.preventExtensions({}), {
+    preventExtensions() { return true; },
+    isExtensible() { return false; },
+  })));
+  out.push(String(Reflect.getOwnPropertyDescriptor(shallow({}, {
+    getOwnPropertyDescriptor() { return undefined; },
+  }), "a")));
+  out.push(Reflect.defineProperty(shallow({}, {
+    defineProperty() { return true; },
+  }), "a", { value: 1 }));
+  out.push(Reflect.ownKeys(shallow({}, { ownKeys() { return []; } })).length);
+  out.push(Object.prototype.toString.call(shallow({}, {})));
+  out.push(shallow({}, {}) instanceof Object);
+  out.push(Function.prototype.bind.call(shallow(function () { return 42; }, {}))());
+  out.push(JSON.stringify(shallow({}, {})));
+  const obj = wrap({}, {}, DEEP);
+  out.push(Object.getPrototypeOf(obj) === Object.prototype);
+  out.push(Object.isExtensible(obj));
+  out.push(String(Object.getOwnPropertyDescriptor(obj, "a")));
+  out.push(Reflect.ownKeys(obj).length);
+  out.push(Object.defineProperty(obj, "a", { value: 1 }) === obj);
+  out.push(Object.setPrototypeOf(obj, Object.prototype) === obj);
+  out.push(Object.preventExtensions(obj) === obj && Object.isExtensible(obj) === false);
+  out.push(Object.prototype.toString.call(obj));
+  out.push(obj instanceof Object);
+  const fn = wrap(function () { return 42; }, {}, DEEP);
+  out.push(Function.prototype.bind.call(fn)());
+  out.push(JSON.stringify(wrap({}, {}, DEEP)));
+  return out.join("|");
+})()
+"#
+    .replace("DEEP", &deep.to_string());
+    assert_eq!(
+        eval(&source),
+        concat!(
+            "true|true|true|true|undefined|true|0|[object Object]|true|42|{}|",
+            "true|true|undefined|0|true|true|true|[object Object]|true|42|{}"
+        )
+    );
+}
