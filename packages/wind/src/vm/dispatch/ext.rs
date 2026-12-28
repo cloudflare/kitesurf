@@ -2,9 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Tier one of the `Ext` dispatch, inlined into the interpreter loop: the three extended
-//! instructions that run once per value without a root scope. Everything else is one call to
-//! `vm::ext::exec`.
+//! Tier one of `Ext` dispatch inlined into `run_u32`: loop-hot checks, comparisons, and
+//! `instanceof` without a root scope. Everything else goes through `vm::ext::exec`.
 
 macro_rules! ext_arm {
     ($vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
@@ -63,6 +62,43 @@ macro_rules! ext_arm {
                     continue;
                 }
             }
+        } else if op_byte == ExtOp::FindScope as u8 && !$vm.has_dynamic_binding {
+            $pin.set_reg(usize::from(decode_bx($word) as u8), Value::UNDEFINED);
+            $pc = $ipc.wrapping_add(2 + (payload >> 24) as usize);
+            continue;
+        } else if let Some(result) = match op_byte {
+            op if op == ExtOp::Gt as u8 || op == ExtOp::Ge as u8 => {
+                let left = $pin.reg(usize::from(payload as u8));
+                let right = $pin.reg(usize::from((payload >> 8) as u8));
+                compare_fast(ext_ordered_opcode(op), right, left)
+            }
+            op if op == ExtOp::StrictNotEq as u8 => {
+                let left = $pin.reg(usize::from(payload as u8));
+                let right = $pin.reg(usize::from((payload >> 8) as u8));
+                ext_strict_not_eq(left, right)
+            }
+            op if op == ExtOp::Eq as u8 || op == ExtOp::NotEq as u8 => {
+                let left = $pin.reg(usize::from(payload as u8));
+                let right = $pin.reg(usize::from((payload >> 8) as u8));
+                loose_eq_fast($vm, left, right)
+                    .or_else(|| crate::vm::fast_ops::loose_eq_prim($vm, left, right))
+                    .map(|equal| equal == (op == ExtOp::Eq as u8))
+            }
+            op if op == ExtOp::InstanceOf as u8 => {
+                let left = $pin.reg(usize::from(payload as u8));
+                let right = $pin.reg(usize::from((payload >> 8) as u8));
+                crate::vm::instance_of::instance_of_function($vm, left, right)
+            }
+            _ => None,
+        } {
+            $pc = $ipc.wrapping_add(2);
+            $pin.set_reg(usize::from(decode_bx($word) as u8), bool_value(result));
+            continue;
+        } else if op_byte == ExtOp::CheckObject as u8
+            && $pin.reg(usize::from(decode_bx($word) as u8)).is_object()
+        {
+            $pc = $ipc.wrapping_add(2);
+            continue;
         }
         let at = $pin.index($ipc);
         // A resume that stays in this frame carries a pc the frame has not stored, so the pin
