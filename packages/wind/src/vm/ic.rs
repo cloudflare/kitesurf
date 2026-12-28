@@ -250,6 +250,9 @@ pub(crate) fn fast_pic_set(
                 if set_elsewhere_pic(vm, atom, shape_aux, slot_or_target, id, value, defines) {
                     return true;
                 }
+                // `set_elsewhere_pic` can move `vm.heap.cells` before returning `false`, so
+                // reload `cells` before any following PIC entry writes through it.
+                cells = vm.heap.cells.as_mut_ptr() as *mut u64;
             }
         }
     }

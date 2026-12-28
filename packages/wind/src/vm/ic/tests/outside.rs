@@ -211,3 +211,100 @@ fn methods_outside_the_cell_of_a_prototype_can_change() {
         "1,2,2,3,3,4,4,5,TypeError"
     );
 }
+
+/// Forces `vm.heap.cells` to reallocate inside a failing `TransitionOverflow` PIC entry so
+/// the following `OwnInline` entry for the same shape must write through a reloaded pointer.
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn fast_pic_set_reloads_cells_after_set_elsewhere_returns_false() {
+    use crate::compiler::bytecode::{
+        ChunkBody, IcKind, InlineCache, Opcode, PicEntry, PicTable, VerifiedChunkBody, encode_abc,
+        encode_abx,
+    };
+    use crate::counters::{Event, total};
+    use crate::heap::{FLAG_CLEAN, FLAG_IS_PROTO, ObjHeader, ObjectKind, SlabClass};
+    use crate::shape::PropertyFlags;
+    use crate::value::{ObjectId, ShapeId, Value};
+    use crate::vm::Vm;
+
+    let mut vm = Vm::new();
+    let mut host = crate::DefaultHost;
+    let atom_a = vm.intern("a");
+    let shape_s = vm
+        .heap
+        .shapes
+        .transition(ShapeId::EMPTY, atom_a, PropertyFlags::DEFAULT);
+
+    let proto = vm.alloc_plain_object(SlabClass::Class1, ShapeId::EMPTY);
+    let proto_id = proto.as_object().expect("proto");
+    let root_base = vm.enter_roots();
+    vm.root_temp(proto);
+    vm.collect_garbage(&mut host);
+    assert_ne!(
+        vm.heap.get_word(proto_id.raw(), 3) & u64::from(FLAG_CLEAN),
+        0
+    );
+    assert_eq!(vm.heap.header(proto_id).flags & FLAG_IS_PROTO, 0);
+
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = shape_s;
+    header.proto = Some(proto_id);
+    let target_id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    let target = Value::from_object(target_id);
+    vm.root_temp(target);
+    assert!(vm.heap.set_inline(target_id, 0, Value::from_i32(1)));
+    assert_eq!(
+        vm.heap.get_word(target_id.raw(), 3) & u64::from(FLAG_CLEAN | FLAG_IS_PROTO),
+        0
+    );
+
+    let mut table = PicTable::default();
+    table.set_entry(
+        0,
+        PicEntry::new(
+            shape_s,
+            shape_s.0,
+            InlineCache::pack_aux(IcKind::TransitionOverflow, 600),
+        ),
+    );
+    table.set_entry(
+        1,
+        PicEntry::new(shape_s, 0, InlineCache::pack_aux(IcKind::OwnInline, 1)),
+    );
+
+    let chunk_body = ChunkBody {
+        max_regs: 3,
+        code: Box::from([
+            encode_abx(Opcode::LoadSmi, 1, 99),
+            encode_abc(Opcode::SetPropIc, 0, 1, 0),
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ics: Box::from([InlineCache::with_fields(
+            atom_a,
+            ShapeId::EMPTY,
+            0,
+            InlineCache::pack_aux(IcKind::Polymorphic, 0),
+        )]),
+        pics: Box::from([table]),
+        ..ChunkBody::default()
+    };
+    let chunk_id = vm.register_chunk(VerifiedChunkBody::verified_for_test(chunk_body));
+
+    vm.heap.written = vec![ObjectId::from_raw(1024).expect("id"); 32_768];
+    vm.heap.reset_room_request();
+    let before_ptr = vm.heap.cells.as_ptr();
+    let misses_before = total(Event::WriteMiss);
+
+    crate::heap::room::set_force_move_cells(true);
+    let _guard = super::ForceMoveGuard;
+    let out = vm
+        .execute_chunk(chunk_id, target, &[], &mut host)
+        .expect("pic set");
+
+    assert_eq!(out, target);
+    assert_eq!(total(Event::WriteMiss), misses_before);
+    assert_ne!(vm.heap.cells.as_ptr(), before_ptr);
+    assert_eq!(vm.heap.shape_of(target_id), shape_s);
+    assert_eq!(vm.heap.get_inline(target_id, 0), Some(Value::from_i32(99)));
+    vm.exit_roots(root_base);
+}
