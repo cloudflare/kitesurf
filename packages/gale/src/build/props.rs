@@ -1647,6 +1647,8 @@ impl B<'_, '_> {
         });
         let tag = self.local(I32);
         self.i32c(0);
+        self.set(ptr);
+        self.i32c(0);
         self.set(len);
         self.elements(obj, e);
         self.get(e);

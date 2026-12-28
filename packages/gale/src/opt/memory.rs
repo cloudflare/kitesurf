@@ -15,8 +15,12 @@ pub enum Kind {
     Fixed,
     /// In an object's cell. `base` is the object's number.
     Cell,
+    /// Dynamic-offset inline property slot (`>= 32`) inside a cell. `base` is the object.
+    CellSlot,
     /// Properties past the inline slots. `base` is where they are among the cells.
     Over,
+    /// Dynamic-offset overflow property slot.
+    OverDyn,
     /// The record of an array's elements: kind, pointer and length. `base` is its number.
     Record,
     /// The elements themselves.
@@ -119,14 +123,7 @@ impl World {
                 _ => Pointer::No,
             },
             // Ways that meet bring the same kind of pointer.
-            Op::Phi => match g.args(v).first() {
-                Some(&a) if a != NONE => match self.pointer(g, known, a) {
-                    Pointer::At(Kind::Bytes, _) => Pointer::Start(Kind::Bytes),
-                    Pointer::At(..) => Pointer::No,
-                    p => p,
-                },
-                _ => Pointer::No,
-            },
+            Op::Phi => self.phi_pointer(g, known, v),
             Op::Two(0x6A) => {
                 let (a, b) = (g.args(v)[0], g.args(v)[1]);
                 match (self.pointer(g, known, a), self.pointer(g, known, b)) {
@@ -135,6 +132,21 @@ impl World {
                     (Pointer::At(Kind::Bytes, _), _) | (_, Pointer::At(Kind::Bytes, _)) => {
                         Pointer::At(Kind::Bytes, v)
                     }
+                    (Pointer::At(Kind::Record, _), _) if g.constant(b).is_some_and(|c| c >= 4) => {
+                        Pointer::Start(Kind::Data)
+                    }
+                    (_, Pointer::At(Kind::Record, _)) if g.constant(a).is_some_and(|c| c >= 4) => {
+                        Pointer::Start(Kind::Data)
+                    }
+                    (Pointer::At(Kind::Over, _), _) | (_, Pointer::At(Kind::Over, _)) => {
+                        Pointer::At(Kind::OverDyn, v)
+                    }
+                    (Pointer::At(Kind::Cell, obj), _) if !g.constant(b).is_some_and(|c| c < 32) => {
+                        Pointer::At(Kind::CellSlot, obj)
+                    }
+                    (_, Pointer::At(Kind::Cell, obj)) if !g.constant(a).is_some_and(|c| c < 32) => {
+                        Pointer::At(Kind::CellSlot, obj)
+                    }
                     _ => Pointer::No,
                 }
             }
@@ -142,6 +154,30 @@ impl World {
         };
         known[v as usize] = Some(p);
         p
+    }
+    /// Merges pointer kinds across all non-null arguments of a closed `Phi`.
+    fn phi_pointer(&self, g: &Graph, known: &mut Vec<Option<Pointer>>, v: Id) -> Pointer {
+        let args = g.args(v);
+        if args.len() < 2 {
+            return Pointer::No;
+        }
+        known[v as usize] = Some(Pointer::No);
+        let mut found: Option<Kind> = None;
+        for &a in args {
+            if a == NONE || g.constant(a) == Some(0) {
+                continue;
+            }
+            let k = match self.pointer(g, known, a) {
+                Pointer::Start(k) => k,
+                Pointer::At(Kind::Bytes, _) => Kind::Bytes,
+                _ => return Pointer::No,
+            };
+            if found.is_some_and(|prev| prev != k) {
+                return Pointer::No;
+            }
+            found = Some(k);
+        }
+        found.map_or(Pointer::No, Pointer::Start)
     }
     /// What a word loaded from there points to.
     fn loaded(&self, at: Place) -> Pointer {
@@ -224,7 +260,7 @@ fn within(g: &Graph, kind: Kind, index: Id, v: Id) -> Pointer {
         // Registers and frames are counted from those of this function, its first parameters.
         Kind::Regs => match parts(0x74) {
             Some((base, Some(3))) if is_param(g, base, 0) => Pointer::At(Kind::Regs, NONE),
-            _ => Pointer::No,
+            _ => Pointer::At(Kind::Regs, v),
         },
         Kind::Frames => match parts(0x6C) {
             Some((depth, Some(_))) if is_param(g, depth, 1) => Pointer::At(Kind::Frames, NONE),

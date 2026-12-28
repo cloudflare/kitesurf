@@ -144,13 +144,21 @@ impl State {
                 (_, Kind::Noted) => false,
                 (a, Kind::Listed) => matches!(a, Kind::Record | Kind::Other),
                 (Kind::Other, _) | (_, Kind::Other) => true,
+                (Kind::Data, Kind::Record) => k.offset + w > 4,
+                (Kind::Record, Kind::Data) => at.offset + width > 4,
+                (Kind::CellSlot, Kind::Cell) => {
+                    k.offset >= 32 && (k.base == at.base || !distinct(self, k.base, at.base))
+                }
+                (Kind::Cell, Kind::CellSlot) => {
+                    at.offset >= 32 && (k.base == at.base || !distinct(self, k.base, at.base))
+                }
+                (Kind::OverDyn, Kind::Over) | (Kind::Over, Kind::OverDyn) => true,
                 (a, b) if a != b => false,
                 (Kind::Cell, _) => {
                     overlaps(k, w) && (k.base == at.base || !distinct(self, k.base, at.base))
                 }
-                (Kind::Fixed | Kind::Regs | Kind::Frames | Kind::Over | Kind::Record, _) => {
-                    overlaps(k, w)
-                }
+                (Kind::Regs, _) => at.base != NONE || k.base != NONE || overlaps(k, w),
+                (Kind::Fixed | Kind::Frames | Kind::Over | Kind::Record, _) => overlaps(k, w),
                 _ => true,
             };
             if hit {

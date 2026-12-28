@@ -79,7 +79,7 @@ pub fn peel(g: &mut Graph, shape: &Shape) -> usize {
         let back = tainted(g, shape, body, &cold, |b| {
             spoils(g, b, false) || (size <= TIGHT && calls(g, b))
         });
-        let early = tainted(g, shape, body, &cold, |b| lacks(g, b));
+        let early = back.clone();
         let first = version(g, &blocks, &mut joins);
         let needs_rest = back.iter().chain(&early).any(|&(_, to)| to != *h);
         let rest = needs_rest.then(|| version(g, &blocks, &mut joins));
@@ -212,11 +212,6 @@ fn spoils(g: &Graph, b: At, everything: bool) -> bool {
         Op::Spoiled => !everything,
         _ => false,
     })
-}
-/// Whether a block says that its way lacks what others know.
-fn lacks(g: &Graph, b: At) -> bool {
-    let is = |v: &Id| g.node(*v).op == Op::Spoiled;
-    g.blocks[b].body.iter().any(is)
 }
 /// The ways on which cold code after a bad block comes back to the others.
 fn tainted(

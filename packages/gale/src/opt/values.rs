@@ -1393,7 +1393,10 @@ impl Walk<'_> {
             _ => {}
         }
         if truth && !self.is_truth(c) {
-            return;
+            let (lo, hi) = self.limits(c);
+            if lo < 0 || hi > 1 {
+                return;
+            }
         }
         let c = self.st.facts.find(c);
         if self.g.constant(c).is_none() {
@@ -1494,7 +1497,9 @@ impl Walk<'_> {
             return v;
         }
         let v = self.place(op, ty, offset, &[address]);
-        if matches!(op, Op::Load(0x28 | 0x29 | 0x2A | 0x2B | 0x2D)) {
+        if matches!(op, Op::Load(0x28 | 0x29 | 0x2A | 0x2B | 0x2D))
+            && !matches!(at.kind, Kind::CellSlot | Kind::OverDyn)
+        {
             self.st.memory.insert(at, (v, width));
         }
         v
@@ -1574,7 +1579,9 @@ impl Walk<'_> {
         if at.kind == Kind::Cell && at.offset == FLAGS && op == Op::Store(0x37) {
             let flags = self.one(WRAP, value);
             self.st.flags.insert(at.base, vec![(flags, 0)]);
-        } else if matches!(op, Op::Store(0x36..=0x39)) && at.kind != Kind::Other {
+        } else if matches!(op, Op::Store(0x36..=0x39))
+            && !matches!(at.kind, Kind::Other | Kind::CellSlot | Kind::OverDyn)
+        {
             self.st.memory.insert(at, (value, width));
         }
     }
