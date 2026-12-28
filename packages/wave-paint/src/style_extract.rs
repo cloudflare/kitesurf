@@ -46,8 +46,9 @@ use crate::borders_shadows::{
 };
 use crate::effects_replaced::EffectLayerSpec;
 use crate::reference_filter::push_reference_filter;
+use crate::stacking::union_rect;
 use crate::{
-    union_rect, BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
+    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
     PaintResourceProvider, Rgba8,
 };
 

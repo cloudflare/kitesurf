@@ -1094,24 +1094,6 @@ pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
     }
 }
 
-/// The smallest rectangle covering both inputs.
-pub(crate) fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.width).max(b.x + b.width);
-    let y1 = (a.y + a.height).max(b.y + b.height);
-    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-}
-
-/// The overlap of two rectangles, empty when they do not meet.
-pub(crate) fn intersect_rects(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.width).min(b.x + b.width);
-    let y1 = (a.y + a.height).min(b.y + b.height);
-    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-}
-
 pub(crate) fn shift_rect(rect: PhysicalRect, dx: f32, dy: f32) -> PhysicalRect {
     PhysicalRect {
         x: rect.x + dx,

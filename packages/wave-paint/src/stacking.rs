@@ -2577,16 +2577,8 @@ fn sticky_offset_for(view: LayoutView, id: Piece, scroll: &ScrollState) -> Physi
 }
 
 fn inline_ancestor_has_effects(doc: &Document, node: NodeId) -> bool {
-    use style::values::computed::basic_shape::ClipPath;
-    use style::values::computed::{Blend, Isolation};
     doc.with_computed_style(node, |cv| {
-        let effects = cv.get_effects();
-        effects.opacity < 1.0
-            || !effects.filter.0.is_empty()
-            || !effects.backdrop_filter.0.is_empty()
-            || effects.mix_blend_mode != Blend::Normal
-            || matches!(cv.get_box().isolation, Isolation::Isolate)
-            || !matches!(cv.get_svg().clip_path, ClipPath::None)
+        cv.get_effects().opacity < 1.0 || crate::backgrounds_text::inline_element_has_effects(cv)
     })
     .unwrap_or(false)
 }
@@ -2721,7 +2713,7 @@ fn rect_from_edges(lo: v128, hi: v128) -> Option<PhysicalRect> {
     })
 }
 
-fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+pub(crate) fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if let (Some(ea), Some(eb)) = (simd_rect_edges(a), simd_rect_edges(b)) {
         if let Some(rect) = rect_from_edges(f32x4_min(ea, eb), f32x4_max(ea, eb)) {

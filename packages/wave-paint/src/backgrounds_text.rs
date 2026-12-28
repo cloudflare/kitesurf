@@ -15,11 +15,12 @@ use crate::style_extract::{
     has_background_clip_text, resolve_box_element, resolve_color, resolve_element_node,
     text_run_font,
 };
+use crate::rect;
+use crate::stacking::{intersect_rect, union_rect};
 use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
     PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
-use crate::{intersect_rects, rect, union_rect};
 use rustc_hash::FxHashMap;
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -383,7 +384,7 @@ pub(crate) fn paint_backgrounds_bounded<S: PaintSink>(
                     work,
                 } => {
                     let clip_rect = clip.as_ref().map_or(border_rect, clip_bounds);
-                    let visible_clip = intersect_rects(clip_rect, viewport_clip);
+                    let visible_clip = intersect_rect(clip_rect, viewport_clip);
                     if visible_clip.width <= 0.0 || visible_clip.height <= 0.0 {
                         continue;
                     }
@@ -427,7 +428,7 @@ fn paint_gradient_tiles<S: PaintSink>(
     mut draw: impl FnMut(&mut S, PhysicalRect, f32, f32),
 ) {
     let clip_rect = clip.as_ref().map_or(border_rect, clip_bounds);
-    let visible = intersect_rects(clip_rect, viewport_clip);
+    let visible = intersect_rect(clip_rect, viewport_clip);
     if visible.width <= 0.0 || visible.height <= 0.0 {
         return;
     }
@@ -566,7 +567,7 @@ fn repeat_area(visible: PhysicalRect, tile: PhysicalRect, repeat: [bool; 2]) -> 
     } else {
         (tile.y, tile.height)
     };
-    intersect_rects(visible, rect(x, y, width, height))
+    intersect_rect(visible, rect(x, y, width, height))
 }
 
 fn tile_axis_range(
@@ -1480,7 +1481,7 @@ fn inline_ancestor_opacity(
     running.clamp(0.0, 1.0)
 }
 
-fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
+pub(crate) fn inline_element_has_effects(cv: &style::properties::ComputedValues) -> bool {
     use style::values::computed::basic_shape::ClipPath;
     use style::values::computed::{Blend, Isolation};
     let effects = cv.get_effects();
