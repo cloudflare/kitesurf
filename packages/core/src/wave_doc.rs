@@ -4610,17 +4610,22 @@ fn face_covers_text(ranges: Option<&[(u32, u32)]>, text: &str) -> bool {
 fn extract_css_import_urls(css: &str) -> Vec<String> {
     let mut urls = Vec::new();
     let mut rest = css;
+    // A terminator missing from the rest of `css` stays missing as `rest` only moves forward.
+    let (mut no_paren, mut no_double_quote, mut no_single_quote) = (false, false, false);
     while let Some(index) = rest.find("@import") {
         let after = &rest[index + "@import".len()..];
         let trimmed = after.trim_start();
         if let Some(after_url) = trimmed.strip_prefix("url(") {
-            if let Some(end) = after_url.find(')') {
-                let inner = after_url[..end].trim().trim_matches('"').trim_matches('\'');
-                if !inner.is_empty() {
-                    urls.push(inner.to_string());
+            if !no_paren {
+                if let Some(end) = after_url.find(')') {
+                    let inner = after_url[..end].trim().trim_matches('"').trim_matches('\'');
+                    if !inner.is_empty() {
+                        urls.push(inner.to_string());
+                    }
+                    rest = &after_url[end + 1..];
+                    continue;
                 }
-                rest = &after_url[end + 1..];
-                continue;
+                no_paren = true;
             }
         }
         let quote = trimmed
@@ -4628,14 +4633,26 @@ fn extract_css_import_urls(css: &str) -> Vec<String> {
             .next()
             .filter(|ch| *ch == '"' || *ch == '\'');
         if let Some(quote) = quote {
-            let after_quote = &trimmed[1..];
-            if let Some(end) = after_quote.find(quote) {
-                let inner = &after_quote[..end];
-                if !inner.is_empty() {
-                    urls.push(inner.to_string());
+            let missing = if quote == '"' {
+                no_double_quote
+            } else {
+                no_single_quote
+            };
+            if !missing {
+                let after_quote = &trimmed[1..];
+                if let Some(end) = after_quote.find(quote) {
+                    let inner = &after_quote[..end];
+                    if !inner.is_empty() {
+                        urls.push(inner.to_string());
+                    }
+                    rest = &after_quote[end + 1..];
+                    continue;
                 }
-                rest = &after_quote[end + 1..];
-                continue;
+                if quote == '"' {
+                    no_double_quote = true;
+                } else {
+                    no_single_quote = true;
+                }
             }
         }
         rest = &rest[index + 1..];
