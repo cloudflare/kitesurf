@@ -483,8 +483,13 @@ pub(crate) fn compile_lazy_entry(
             } else {
                 (0, 0, 0)
             };
-            let result =
-                compiler.compile_function_chunk_pending(fn_id, parent, extra_flags, pre_ptrs);
+            let result = compiler.compile_function_chunk_pending(
+                fn_id,
+                parent,
+                extra_flags,
+                patch_fields,
+                pre_ptrs,
+            );
             *store = compiler.lazy_store.take().unwrap_or_default();
             result
         },
@@ -502,18 +507,6 @@ pub(crate) fn compile_lazy_entry(
         body.length = entry_length;
     }
     shift_chunk_spans(chunks, first_id, delta).map_err(PError::into_inner)?;
-    if patch_fields {
-        crate::compiler::class_fields::patch_constructor_fields_chunk(
-            chunks,
-            chunk_id,
-            false,
-            Span::new(start_u32, end_u32),
-        )
-        .map_err(PError::into_inner)?;
-        if let Some(body) = chunks.get(chunk_id).and_then(|c| c.as_resident()) {
-            crate::compiler::verify::verify_chunk_inner(body).map_err(PError::into_inner)?;
-        }
-    }
     if kind == FunctionKind::Method {
         let span = Span::new(start_u32, end_u32);
         if let Some(body) = chunks.get_mut(chunk_id).and_then(|c| c.as_resident_mut()) {
@@ -738,6 +731,26 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[inline]
+    pub(crate) fn compile_constructor_function(
+        &mut self,
+        fn_id: crate::parser::ast::FnId,
+        parent: usize,
+        extra_flags: u16,
+        init_fields: bool,
+    ) -> Result<ChunkId, PError> {
+        let result = if self.lazy_store.is_some() && self.lazy_eligible(fn_id, parent, extra_flags)
+        {
+            self.make_lazy_stub(fn_id, parent, extra_flags, init_fields)
+        } else {
+            self.compile_function_chunk_with_fields(fn_id, parent, extra_flags, init_fields)
+        };
+        if result.is_err() {
+            self.unwind_child_func(parent);
+        }
+        result
+    }
+
     #[cold]
     #[inline(never)]
     fn unwind_child_func(&mut self, parent: usize) {
@@ -754,7 +767,7 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, PError> {
-        self.make_lazy_stub(fn_id, parent, extra_flags)
+        self.make_lazy_stub(fn_id, parent, extra_flags, false)
     }
 
     #[optimize(size)]
@@ -763,6 +776,7 @@ impl<'a> Compiler<'a> {
         fn_id: crate::parser::ast::FnId,
         parent: usize,
         extra_flags: u16,
+        init_fields: bool,
     ) -> Result<ChunkId, PError> {
         let func = &self.arena.functions[fn_id.0 as usize];
         let span = func.span;
@@ -860,6 +874,7 @@ impl<'a> Compiler<'a> {
         } else {
             0
         }) | (if self.proposals { CTX_PROPOSALS } else { 0 })
+            | (if init_fields { CTX_PATCH_FIELDS } else { 0 })
             | (kind_code(func_kind) << 15);
         let script = self.lazy_script;
         let Some(store) = self.lazy_store.as_mut() else {

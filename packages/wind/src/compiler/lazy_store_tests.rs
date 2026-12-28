@@ -999,6 +999,22 @@ fn large_script_defers_only_snapshot_free_short_functions() {
     }
 }
 #[test]
+fn lazy_ctor_with_fields_matches_eager() {
+    check_parity_with(
+        "class B { x = 1; constructor(a = this.x) { this.a = a; } }",
+        force(),
+        true,
+    );
+    let branch = "super();".repeat(45);
+    check_parity_with(
+        &format!(
+            "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ if (a < b) {{ {branch} }} super(); }} }}"
+        ),
+        force(),
+        true,
+    );
+}
+#[test]
 #[rustfmt::skip]
 fn lazy_entry_overflow_for_length_plan_script_and_privates() {
     let mut engine = crate::Engine::new().expect("engine");

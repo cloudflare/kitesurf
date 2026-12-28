@@ -7,9 +7,6 @@
 #[path = "class_fields.rs"]
 pub(crate) mod class_fields;
 
-#[path = "class_fields_patch.rs"]
-mod class_fields_patch;
-
 #[path = "class_def.rs"]
 mod class_def;
 
@@ -307,14 +304,11 @@ impl<'a> Compiler<'a> {
         } else {
             ChunkFlags::CONSTRUCTOR
         };
-        let explicit = ctor_func.is_some();
+        let has_fields = hidden_fields.is_some();
         let ctor_chunk = match ctor_func {
-            Some(id) => self.compile_child_function(id, parent, flags)?,
-            None => self.compile_child_empty_constructor(parent, derived, &[], span)?,
+            Some(id) => self.compile_constructor_function(id, parent, flags, has_fields)?,
+            None => self.compile_empty_constructor(parent, derived, has_fields, span)?,
         };
-        if hidden_fields.is_some() {
-            self.patch_constructor_fields(ctor_chunk, derived && !explicit, span)?;
-        }
         // A class is its constructor, so its text is the text of the whole class.
         self.chunks
             .set_text_span(ctor_chunk, self.arena.classes[class_id.0 as usize].span);
@@ -714,47 +708,6 @@ impl<'a> Compiler<'a> {
             self.finish_synthetic(span)
         })();
         self.fail_child(parent, result)
-    }
-
-    #[optimize(size)]
-    pub(crate) fn emit_instance_fields(
-        &mut self,
-        fields: &[(PropKey, ExprId)],
-        span: Span,
-    ) -> Result<(), JsError> {
-        for &(key, value) in fields {
-            let mark = self.temp_mark();
-            let this_reg = self.alloc_temp(span)?;
-            self.emit_this(this_reg, span)?;
-            let value_reg = self.alloc_temp(span)?;
-            if value.is_none() {
-                self.emit_undefined(value_reg, span);
-            } else {
-                self.compile_expr_to(value, value_reg)?;
-            }
-            let result: Result<(), JsError> = match key {
-                PropKey::Private(atom) => self.emit_private_set(this_reg, atom, value_reg, span),
-                PropKey::Computed(key_expr) => {
-                    let key_reg = self.alloc_temp(span)?;
-                    self.compile_expr_to(key_expr, key_reg)?;
-                    let payload =
-                        this_reg as u32 | ((key_reg as u32) << 8) | ((value_reg as u32) << 16);
-                    self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
-                    Ok(())
-                }
-                other => {
-                    let atom = self.key_atom(other)?;
-                    let atom_idx = self.chunk_atom_idx(atom)?;
-                    let payload =
-                        this_reg as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
-                    self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
-                    Ok(())
-                }
-            };
-            self.free_temps(mark);
-            result?;
-        }
-        Ok(())
     }
 }
 

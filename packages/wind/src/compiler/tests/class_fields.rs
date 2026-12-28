@@ -5,7 +5,15 @@
 //! A class field takes the same fast path as a property of an object literal. Unlike a literal,
 //! it can also meet an existing object, and then it still has to define and not assign.
 
+use crate::AtomTable;
 use crate::Engine;
+use crate::Heap;
+use crate::compiler::bytecode::{ChunkArena, ChunkBody, ChunkFlags, Opcode, decode_op};
+use crate::compiler::lazy_store::LazyPolicy;
+use crate::compiler::{compile_script, verify_chunk};
+use crate::parser::parse_script;
+use crate::realm::RealmOptions;
+use crate::value::ChunkId;
 
 fn check(source: &str) {
     let source = format!("(() => {{ {source} }})()");
@@ -99,4 +107,252 @@ fn instances_with_fields_share_a_shape() {
     });
     assert!(first.is_dynamic());
     assert_eq!(first, second);
+}
+
+fn eval_with(body: &str, force: bool) -> String {
+    let options = RealmOptions {
+        lazy: LazyPolicy {
+            min_bytes: 0,
+            force,
+        },
+        ..Default::default()
+    };
+    let source = format!("(() => {{ {body} }})()");
+    let mut engine = Engine::with_options(options).expect("engine");
+    engine
+        .eval_script(&source)
+        .unwrap_or_else(|error| error.to_string())
+}
+
+fn eval_both(body: &str) -> String {
+    let eager = eval_with(body, false);
+    let lazy = eval_with(body, true);
+    assert_eq!(eager, lazy, "eager and lazy differ for {body}");
+    eager
+}
+
+fn compile_resident(source: &str) -> ChunkArena {
+    let mut atoms = AtomTable::with_known_names();
+    let program = parse_script(source, &mut atoms, false).expect("parse");
+    let mut heap = Heap::new();
+    let mut chunks = ChunkArena::new();
+    compile_script(&program, &mut heap, &mut atoms, &mut chunks, false).expect("compile");
+    for index in 1..=chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = ChunkId::new(raw);
+        if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident()) {
+            verify_chunk(body).expect("verify");
+        }
+    }
+    chunks
+}
+
+fn derived_ctor(chunks: &ChunkArena) -> &ChunkBody {
+    (1..=chunks.len())
+        .filter_map(|index| {
+            let raw = core::num::NonZeroU32::new(index as u32)?;
+            let body = chunks.get(ChunkId::new(raw))?.as_resident()?;
+            body.flags.has(ChunkFlags::DERIVED_CTOR).then_some(body)
+        })
+        .next()
+        .expect("derived constructor chunk")
+}
+
+fn has_opcode(body: &ChunkBody, op: Opcode) -> bool {
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == op {
+            return true;
+        }
+        pc += crate::compiler::bytecode::decode::instruction_words(word);
+    }
+    false
+}
+
+fn run_on_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("thread")
+}
+
+#[test]
+fn derived_constructor_fused_jumps_across_word_limit() {
+    let ops = [
+        ("<", Opcode::LtJmpFalse),
+        ("<=", Opcode::LeJmpFalse),
+        ("===", Opcode::EqJmpFalse),
+    ];
+    for (op_text, opcode) in ops {
+        let compact_body = format!("{}{}", "super();".repeat(31), "t = 1;".repeat(3));
+        let expanded_body = format!("{}{}", "super();".repeat(31), "t = 1;".repeat(4));
+        for body_n in [compact_body.as_str(), expanded_body.as_str()] {
+            let body = format!(
+                "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; if (a {op_text} b) {{ {body_n} }} super(); this.t = t; this.end = 7; }} }} let o = new B(1, 0); return [o.x, o.t, o.end].join(',');"
+            );
+            assert_eq!(eval_both(&body), "1,0,7", "{op_text}");
+        }
+        for n in [31usize, 32, 45, 63, 64] {
+            let body_n = "super();".repeat(n);
+            let body = format!(
+                "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; if (a {op_text} b) {{ {body_n} }} super(); this.t = t; this.end = 7; }} }} let o = new B(1, 0); return [o.x, o.t, o.end].join(',');"
+            );
+            assert_eq!(eval_both(&body), "1,0,7", "{op_text} n={n}");
+        }
+        let taken_args = if op_text == "===" { "(0, 0)" } else { "(0, 1)" };
+        for pad in [123usize, 124] {
+            let body_n = format!("super();{}", "t = 1;".repeat(pad));
+            let body = format!(
+                "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; if (a {op_text} b) {{ {body_n} }} else {{ super(); }} this.t = t; this.end = 7; }} }} let o = new B{taken_args}; return [o.x, o.t, o.end].join(',');"
+            );
+            assert_eq!(eval_both(&body), "1,1,7", "{op_text} pad={pad}");
+        }
+        for (body_n, compact) in [(&compact_body, true), (&expanded_body, false)] {
+            let source = format!(
+                "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; if (a {op_text} b) {{ {body_n} }} super(); this.t = t; this.end = 7; }} }}"
+            );
+            let chunks = compile_resident(&source);
+            let ctor = derived_ctor(&chunks);
+            if compact {
+                assert!(has_opcode(ctor, opcode), "{op_text} compact");
+                assert!(!has_opcode(ctor, Opcode::CmpJmp), "{op_text} compact");
+            } else {
+                assert!(has_opcode(ctor, Opcode::CmpJmp), "{op_text} expanded");
+                assert!(!has_opcode(ctor, opcode), "{op_text} expanded");
+            }
+        }
+    }
+}
+
+#[test]
+fn derived_constructor_rel16_jumps_across_word_limit() {
+    run_on_stack(|| {
+        for (cond_text, call_args, opcode) in [
+            ("cond", "(1, 0)", Opcode::JmpIfFalse),
+            ("!cond", "(0, 1)", Opcode::JmpIfTrue),
+        ] {
+            for (k, compact) in [(32_727usize, true), (32_728usize, false)] {
+                let body_n = format!("{}{}", "super();".repeat(10), "t = 1;".repeat(k));
+                let class_src = format!(
+                    "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; var cond = a < b; if ({cond_text}) {{ {body_n} }} super(); this.t = t; this.end = 7; }} }}"
+                );
+                let runtime_src = format!(
+                    "(() => {{ {class_src} let o = new B{call_args}; return [o.x, o.t, o.end].join(','); }})()"
+                );
+                for force in [false, true] {
+                    let options = RealmOptions {
+                        lazy: LazyPolicy {
+                            min_bytes: 0,
+                            force,
+                        },
+                        ..Default::default()
+                    };
+                    let mut engine = Engine::with_options(options).expect("engine");
+                    let got = engine
+                        .eval_script(&runtime_src)
+                        .unwrap_or_else(|error| error.to_string());
+                    assert_eq!(got, "1,0,7", "{cond_text} k={k} force={force}");
+                }
+                let chunks = compile_resident(&class_src);
+                let ctor = derived_ctor(&chunks);
+                if compact {
+                    assert!(!has_opcode(ctor, Opcode::Jmp), "{cond_text} k={k}");
+                    assert!(has_opcode(ctor, opcode), "{cond_text} k={k}");
+                } else {
+                    assert!(has_opcode(ctor, Opcode::Jmp), "{cond_text} k={k}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn derived_constructor_jump_in_middle_and_try_around_super() {
+    for n in [20usize, 40, 45, 60] {
+        let prefix = "t = t + 1;".repeat(150);
+        let branch = "super();".repeat(n);
+        let body = format!(
+            "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; {prefix} if (a < b) {{ {branch} }} super(); this.t = t; }} }} let o = new B(1, 0); return [o.x, o.t].join(',');"
+        );
+        assert_eq!(eval_both(&body), "1,150", "n={n}");
+    }
+    let simple_try = "class A {} class B extends A { x = 1; constructor() { try { super(); throw new Error('after'); } catch (e) { this.msg = e.message; } } } let o = new B(); return String(o.x === 1 && o.msg === 'after');";
+    assert_eq!(eval_both(simple_try), "true");
+    let long_try = format!(
+        "class A {{}} class B extends A {{ x = 1; constructor(a, b) {{ var t = 0; if (a < b) {{ try {{ super(); throw new Error('after'); }} catch (e) {{ this.msg = e.message; }} {} }} super(); this.t = t; this.end = 7; }} }} let o = new B(1, 0); return [o.x, o.t, o.end].join(',');",
+        "super();".repeat(45)
+    );
+    assert_eq!(eval_both(&long_try), "1,0,7");
+    let field_try = format!(
+        "function fail() {{ throw new Error('field'); }} var caught = 'none'; class A {{}} class B extends A {{ x = fail(); constructor(a, b) {{ if (a < b) {{ {} }} try {{ super(); }} catch (e) {{ caught = e.message; }} }} }} new B(1, 0); return caught;",
+        "super();".repeat(45)
+    );
+    assert_eq!(eval_both(&field_try), "field");
+}
+
+#[test]
+fn constructor_field_init_forms_and_metadata() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "class A {} class B extends A { x = 1; constructor() { (() => super())() } } return new B().x",
+            "1",
+        ),
+        (
+            "class A {} class B extends A { x = 1; constructor() { eval('super()') } } return new B().x",
+            "1",
+        ),
+        (
+            "class A {} class B extends A { x = 1; constructor() { const s = super(); this.same = s === this && s.x === 1; } } return String(new B().same)",
+            "true",
+        ),
+        (
+            "var errs = []; class A {} class B extends A { x = 1; constructor() { for (let i = 0; i < 2; i++) { try { super(); } catch (e) { errs.push(e.name); } } } } new B(); return errs.join(',');",
+            "ReferenceError",
+        ),
+        (
+            "class A { constructor(v) { this.v = v; } } class B extends A { x = 1; constructor(flag) { flag ? super(1) : super(2); } } return [new B(true).v, new B(false).v, new B(true).x].join(',');",
+            "1,2,1",
+        ),
+        (
+            "var log = []; class A {} class B extends A { x = 1; constructor() { (log.push('a'), super(), log.push(this.x)); } } new B(); return log.join(',');",
+            "a,1",
+        ),
+        (
+            "class A {} class B extends A { x = 1; constructor(v = super()) { this.v = v === this; } } let b = new B(); return [b.x, b.v].join(',');",
+            "1,true",
+        ),
+        (
+            "var calls = 0; function key() { calls++; return 'k'; } class C { [key()] = 9; } let c = new C(); return [calls, c.k, new C().k].join(',');",
+            "1,9,9",
+        ),
+        (
+            "class A { constructor(v) { this.v = v; } } class B {} class C { x = 1; } class D extends A {} class E extends A { y = 2; } return [new B() instanceof B, new C().x, new D(3).v, new E(4).v, new E(4).y].join(',');",
+            "true,1,3,4,2",
+        ),
+        (
+            "class C { f = 5; constructor(a = this.f) { this.a = a; } } let c = new C(); return [c.f, c.a].join(',');",
+            "5,5",
+        ),
+        (
+            "class A {} class B extends A { x = 1; *g() { yield this.x; } async a() { return this.x + 1; } constructor() { super(); } } let b = new B(); return [...b.g()].join(',') + ',' + (b.a() instanceof Promise);",
+            "1,true",
+        ),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(eval_both(body), *expected, "{body}");
+    }
+    let branch = "super();".repeat(45);
+    let private_case = format!(
+        "class A {{}} class B extends A {{ #p = 1; #m() {{ return this.#p; }} x = 2; constructor(a, b) {{ if (a < b) {{ {branch} }} super(); this.v = this.#m(); }} }} let o = new B(1, 0); return [o.x, o.v].join(',');"
+    );
+    assert_eq!(eval_both(&private_case), "2,1");
+    let class_text = "class B extends A {\n  x = 1;\n  constructor() { super(); }\n}";
+    let to_string_source = format!("class A {{}}\n{class_text}\nreturn B.toString();");
+    assert_eq!(eval_both(&to_string_source), class_text);
+    let error_source = "class A {}\nclass B extends A {\n  x = 1;\n  constructor() {\n    super();\n    throw new Error('boom');\n  }\n}\nlet text = '';\ntry { new B(); } catch (e) { text = e.stack; }\nlet frame = text.split('\\n').find((line) => line.includes(':6:')) || text;\nreturn frame;";
+    let frame = eval_both(error_source);
+    assert!(frame.contains(":6:"), "{frame}");
 }
