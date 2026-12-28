@@ -34,6 +34,8 @@ packages/core/pkg/*
 # Bazel output and execution-root symlinks are local build artifacts.
 /bazel-*
 /.wasm-licenses/
+# The named modules of deployed wasm, which scripts/wasm-names.mjs reads to restore stack traces.
+/.wasm-symbols/
 # WPT editing reference implementation, fetched from a pinned WPT commit
 # and patched by packages/dom-shim/scripts/editing-implementation.mjs.
 packages/dom-shim/src/editing/implementation.js

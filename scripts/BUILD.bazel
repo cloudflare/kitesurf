@@ -274,7 +274,7 @@ js_library(
 
 js_library(
     name = "engine_deploy",
-    srcs = ["engine-deploy.mjs"],
+    srcs = ["engine-deploy.mjs", "wasm-names.mjs"],
     visibility = ["//packages/engine:__pkg__"],
 )
 

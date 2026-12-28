@@ -448,6 +448,11 @@ for example `--name <worker-name>`. Without `--name`, the Worker name is
 
 To build the deploy without an upload, run `pnpm run deploy --dry-run`.
 
+The deploy removes the function names from the engine's Wasm, which makes it about 5 MB smaller.
+It keeps the named modules in `.wasm-symbols/`. Archive that directory with each release. To put
+the names back into a stack trace that shows `wasm-function[N]`, run
+`node scripts/wasm-names.mjs .wasm-symbols/<file>.wasm < stack.txt`.
+
 To upload a version without sending traffic to it, run `pnpm run deploy:preview`.
 The command runs `wrangler versions upload`. If the Worker has Version URLs
 turned on, Wrangler prints the URL of the new version. Version URLs are public

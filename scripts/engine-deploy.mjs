@@ -25,6 +25,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { splitNames } from "./wasm-names.mjs";
+
 const SAME_ORIGIN_INSPECTOR = "/inspector/inspector.html";
 
 function wranglerFrom(dir) {
@@ -46,6 +48,25 @@ function copyTree(source, target) {
   }
   mkdirSync(target, { recursive: true });
   for (const name of readdirSync(source)) copyTree(join(source, name), join(target, name));
+}
+
+/**
+ * Removes the function names from the worker's wasm, keeping each named module in `symbols`.
+ * @param {string} worker @param {string} symbols */
+export function stripWorkerNames(worker, symbols) {
+  for (const name of readdirSync(worker)) {
+    if (!name.endsWith(".wasm")) continue;
+    const file = join(worker, name);
+    const wasm = readFileSync(file);
+    const { stripped, names } = splitNames(wasm);
+    if (!names) continue;
+    mkdirSync(symbols, { recursive: true });
+    writeFileSync(join(symbols, name), wasm);
+    writeFileSync(file, stripped);
+    console.log(
+      `[deploy] ${name}: ${wasm.length} -> ${stripped.length} bytes, names in ${symbols}`,
+    );
+  }
 }
 
 /**
@@ -93,6 +114,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const out = mkdtempSync(join(tmpdir(), "kitesurf-deploy-"));
   try {
     const staged = await stageDeploy(join(runfiles, "packages/engine"), out);
+    const checkout = process.env.BUILD_WORKSPACE_DIRECTORY ?? runfiles;
+    stripWorkerNames(staged.worker, join(checkout, ".wasm-symbols"));
     console.log(`[deploy] KITESURF_INSPECTOR_BASE_URL=${JSON.stringify(staged.inspector)}`);
     const preview = process.argv[2] === "--preview";
     const command = preview ? ["versions", "upload"] : ["deploy"];
