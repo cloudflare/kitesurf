@@ -129,21 +129,29 @@ pub(super) fn construct_typed_array_fast(
     let Some(byte_len) = len.checked_mul(kind.elem_size()) else {
         return PackedResume::NONE;
     };
+    if byte_len > crate::heap::data::MAX_ARRAY_BUFFER_BYTES {
+        return PackedResume::NONE;
+    }
     let Some(proto) = vm.intrinsics.typed_array_protos[usize::from(code)] else {
         return PackedResume::NONE;
     };
-    let bytes = if byte_len == 0 {
-        Vec::new()
+    let buffer = if (byte_len as usize) >= crate::heap::data::LAZY_BUFFER_MIN {
+        if !vm.heap.array_buffers.can_add_lazy(u64::from(byte_len)) {
+            return PackedResume::NONE;
+        }
+        crate::heap::ArrayBufferData::lazy_zero(byte_len)
+    } else if byte_len == 0 {
+        crate::heap::ArrayBufferData::new(Vec::new())
     } else {
+        if (byte_len as usize) >= 128 * 1024 {
+            vm.heap.ensure_room_below(byte_len as usize);
+        }
         let Some(bytes) = crate::heap::try_alloc_zeroed_bytes(byte_len as usize) else {
             return PackedResume::NONE;
         };
-        bytes
+        crate::heap::ArrayBufferData::new(bytes)
     };
-    let buf_raw = vm
-        .heap
-        .array_buffers
-        .alloc_raw(crate::heap::ArrayBufferData::new(bytes));
+    let buf_raw = vm.heap.array_buffers.alloc_raw(buffer);
     if vm.heap.array_buffers.has_grown() {
         vm.heap.ask_for_look();
     }

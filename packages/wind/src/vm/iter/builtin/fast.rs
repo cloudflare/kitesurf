@@ -116,7 +116,7 @@ fn open_other_fast(
             let readable = plain
                 && fast != 0
                 && (fast & 0xF) as u8 <= crate::realm::TYPED_FLOAT64
-                && vm.heap.array_buffers.bytes_raw(fast >> 4).is_some();
+                && vm.heap.array_buffers.full_bytes_raw(fast >> 4).is_some();
             readable.then_some((Value::from_i32(0), source))
         }
         ObjectKind::Ordinary => open_ordinary_fast(vm, id, source, header),

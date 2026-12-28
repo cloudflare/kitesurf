@@ -259,22 +259,25 @@ fn set_unpacked(
         .heap
         .array_buffers
         .get_raw(dst_view.data)
-        .and_then(|b| b.owned())
         .is_some_and(|b| {
-            (dst_view.length as usize)
-                .checked_mul(size)
-                .and_then(|span| (dst_view.byte_offset as usize).checked_add(span))
-                .is_some_and(|view_end| view_end <= b.len())
+            b.is_local()
+                && (dst_view.length as usize)
+                    .checked_mul(size)
+                    .and_then(|span| (dst_view.byte_offset as usize).checked_add(span))
+                    .is_some_and(|view_end| view_end <= b.len())
+                && dst_start
+                    .checked_add(byte_len)
+                    .is_some_and(|end| end <= b.committed_len())
         });
     let src_live = vm
         .heap
         .array_buffers
         .get_raw(src_view.data)
-        .and_then(|b| b.owned())
         .is_some_and(|b| {
-            src_start
-                .checked_add(byte_len)
-                .is_some_and(|view_end| view_end <= b.len())
+            b.is_local()
+                && src_start
+                    .checked_add(byte_len)
+                    .is_some_and(|end| end <= b.len() && end <= b.committed_len())
         });
     if !dst_live || !src_live {
         return Value::EMPTY;

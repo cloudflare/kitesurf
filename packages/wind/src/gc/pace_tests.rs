@@ -155,8 +155,8 @@ fn short_lived_array_and_shared_buffers_collect_in_time() {
         let mut engine = Engine::new().expect("engine");
         let vm = &mut engine.realm_mut().vm;
         let source = format!(
-            "let sum = 0; for (let i = 0; i < 32; i++) sum += \
-             new {ctor}(1024 * 1024).byteLength; sum"
+            "let sum = 0; for (let i = 0; i < 32; i++) {{ let b = new {ctor}(1024 * 1024); \
+             new Uint8Array(b)[b.byteLength - 1] = 1; sum += b.byteLength; }} sum"
         );
         assert_eq!(run(vm, &source), Value::from_i32(32 * 1024 * 1024));
         assert!(vm.heap.gc_count() > 0);
@@ -175,7 +175,11 @@ fn buffers_do_not_inflate_object_room_for_owned_or_external() {
     );
     vm.collect_garbage(&mut DefaultHost);
     let base_room = vm.heap.full_gc_threshold() - vm.heap.live_bytes();
-    run(vm, "var ab = new ArrayBuffer(32 * 1024 * 1024); 0");
+    run(
+        vm,
+        "var ab = new ArrayBuffer(32 * 1024 * 1024); \
+         new Uint8Array(ab)[ab.byteLength - 1] = 1; 0",
+    );
     vm.collect_garbage(&mut DefaultHost);
     assert_eq!(vm.heap.buffer_bytes(), 32 * 1024 * 1024);
     assert!(vm.heap.full_gc_threshold() - vm.heap.live_bytes() < base_room + 64 * 1024);
@@ -228,6 +232,7 @@ fn promoted_dead_buffers_trigger_full_collection_below_object_full_at() {
         vm,
         "for (let i = 0; i < 12; i++) {
              let b = new ArrayBuffer(2 * 1024 * 1024);
+             new Uint8Array(b)[b.byteLength - 1] = 1;
              for (let j = 0; j < 25000; j++) ({ x: j });
              prev = b;
          } prev.byteLength",

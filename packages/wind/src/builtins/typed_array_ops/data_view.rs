@@ -4,9 +4,11 @@
 
 //! DataView endian reads/writes, ArrayBuffer lifecycle helpers, and scalar codecs.
 
+use memchr::{memchr, memrchr};
+
 use super::{
-    Buf, DETACHED, Res, TypedArrayKind, TypedElement, View, element_from_bits, element_to_bits,
-    range_error, read_le, type_error, write_le,
+    Buf, DETACHED, OOB, Res, TypedArrayKind, TypedElement, View, checked_view, element_from_bits,
+    element_to_bits, range_error, read_le, type_error, write_le,
 };
 
 const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
@@ -171,14 +173,11 @@ pub(crate) fn get_value_at(
     kind: TypedArrayKind,
     little_endian: bool,
 ) -> Res<TypedElement> {
-    let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let end = start
-        .checked_add(size)
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let bytes = owned
-        .get(start..end)
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    Ok(get_value_bytes(kind, bytes, little_endian))
+    let mut bytes = [0u8; 8];
+    if !buffer.read_bytes(start, &mut bytes[..size]) {
+        return Err(type_error(DATA_VIEW_OOB));
+    }
+    Ok(get_value_bytes(kind, &bytes[..size], little_endian))
 }
 
 /// Writes a scalar into bytes the caller has already validated.
@@ -190,16 +189,16 @@ pub(crate) fn set_value_at(
     little_endian: bool,
     value: TypedElement,
 ) -> Res<()> {
-    let owned = buffer
-        .owned_mut()
+    let mut raw = [0u8; 8];
+    set_value_bytes(kind, value, &mut raw[..size], little_endian)?;
+    let need = buffer
+        .write_need_end(start, &raw[..size])
         .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let end = start
-        .checked_add(size)
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let bytes = owned
-        .get_mut(start..end)
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    set_value_bytes(kind, value, bytes, little_endian)
+    if need > 0 && !buffer.ensure_committed_local(need) {
+        return Err(range_error(ALLOC_FAILED));
+    }
+    buffer.write_into_committed(start, &raw[..size]);
+    Ok(())
 }
 
 /// Reads a DataView scalar using the requested byte order.
@@ -212,11 +211,11 @@ pub fn get_value(
 ) -> Res<TypedElement> {
     reject_clamped(kind)?;
     let (start, size) = data_view_span(buffer, view, offset, kind)?;
-    let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let bytes = owned
-        .get(start..start + size)
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    Ok(get_value_bytes(kind, bytes, little_endian))
+    let mut bytes = [0u8; 8];
+    if !buffer.read_bytes(start, &mut bytes[..size]) {
+        return Err(type_error(DATA_VIEW_OOB));
+    }
+    Ok(get_value_bytes(kind, &bytes[..size], little_endian))
 }
 
 /// Writes a DataView scalar using the requested byte order.
@@ -230,13 +229,7 @@ pub fn set_value(
 ) -> Res<()> {
     reject_clamped(kind)?;
     let (start, size) = data_view_span(buffer, view, offset, kind)?;
-    let owned = buffer
-        .owned_mut()
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let bytes = owned
-        .get_mut(start..start + size)
-        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    set_value_bytes(kind, value, bytes, little_endian)
+    set_value_at(buffer, start, size, kind, little_endian, value)
 }
 
 fn check_buffer(buffer: &Buf, new_byte_length: u32, max: Option<u32>) -> Res<()> {
@@ -258,7 +251,7 @@ pub fn detach(buffer: &mut Buf) {
 /// Rejects non-owned buffers as out-of-bounds and OOM as a JS RangeError.
 pub fn resize(buffer: &mut Buf, new_byte_length: u32, max_byte_length: Option<u32>) -> Res<()> {
     check_buffer(buffer, new_byte_length, max_byte_length)?;
-    if buffer.owned().is_none() {
+    if !buffer.is_local() {
         return Err(type_error(DATA_VIEW_OOB));
     }
     if !buffer.resize_owned(new_byte_length as usize) {
@@ -274,17 +267,221 @@ pub fn transfer(
     max_byte_length: Option<u32>,
 ) -> Res<Vec<u8>> {
     check_buffer(buffer, new_byte_length, max_byte_length)?;
+    if !buffer.is_local() {
+        return Err(type_error(DATA_VIEW_OOB));
+    }
     let new_len = new_byte_length as usize;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(new_len)
         .map_err(|_| range_error(ALLOC_FAILED))?;
-    let owned = buffer.owned().ok_or_else(|| type_error(DATA_VIEW_OOB))?;
-    let copied = owned.len().min(new_len);
-    bytes.extend_from_slice(&owned[..copied]);
+    let committed = buffer
+        .committed()
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let copied = committed.len().min(new_len);
+    bytes.extend_from_slice(&committed[..copied]);
     bytes.resize(new_len, 0);
     detach(buffer);
     Ok(bytes)
+}
+
+/// Transfers an ArrayBuffer into new backing storage, detaching the source only after success.
+/// Keeps the committed prefix lazily for large targets so trailing zeroes are not allocated.
+pub(crate) fn transfer_data(
+    buffer: &mut Buf,
+    new_byte_length: u32,
+    max_byte_length: Option<u32>,
+) -> Res<Buf> {
+    check_buffer(buffer, new_byte_length, max_byte_length)?;
+    if !buffer.is_local() {
+        return Err(type_error(DATA_VIEW_OOB));
+    }
+    let new_len = new_byte_length as usize;
+    if new_len >= crate::heap::data::LAZY_BUFFER_MIN {
+        let mut prefix = core::mem::take(&mut buffer.bytes).into_vec();
+        prefix.truncate(prefix.len().min(new_len));
+        detach(buffer);
+        return Ok(Buf::lazy_zero_with_prefix(prefix, new_byte_length));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(new_len)
+        .map_err(|_| range_error(ALLOC_FAILED))?;
+    let committed = buffer
+        .committed()
+        .ok_or_else(|| type_error(DATA_VIEW_OOB))?;
+    let copied = committed.len().min(new_len);
+    bytes.extend_from_slice(&committed[..copied]);
+    bytes.resize(new_len, 0);
+    detach(buffer);
+    Ok(Buf::new(bytes))
+}
+
+fn byte_matches(kind: TypedArrayKind, target: TypedElement) -> Option<u8> {
+    let TypedElement::Number(value) = target else {
+        return None;
+    };
+    match kind {
+        TypedArrayKind::Int8 if (-128.0..=127.0).contains(&value) && value.fract() == 0.0 => {
+            Some(value as i8 as u8)
+        }
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped
+            if (0.0..=255.0).contains(&value) && value.fract() == 0.0 =>
+        {
+            Some(value as u8)
+        }
+        _ => None,
+    }
+}
+
+fn element_equal(left: TypedElement, right: TypedElement, same_value_zero: bool) -> bool {
+    match (left, right) {
+        (TypedElement::Number(a), TypedElement::Number(b)) => {
+            a == b || (same_value_zero && a.is_nan() && b.is_nan())
+        }
+        (TypedElement::BigInt(a), TypedElement::BigInt(b)) => a == b,
+        (TypedElement::BigUint(a), TypedElement::BigUint(b)) => a == b,
+        (TypedElement::BigInt(a), TypedElement::BigUint(b)) => a >= 0 && a as u64 == b,
+        (TypedElement::BigUint(a), TypedElement::BigInt(b)) => b >= 0 && a == b as u64,
+        _ => false,
+    }
+}
+
+fn zero_matches(kind: TypedArrayKind, value: TypedElement, same_value_zero: bool) -> bool {
+    element_equal(element_from_bits(kind, 0), value, same_value_zero)
+}
+
+/// Finds the first element matching `value` in a view, scanning only committed bytes.
+/// Uncommitted bytes are zero, so their match is answered in O(1) without allocating.
+pub(super) fn search(
+    buffer: &Buf,
+    view: &View,
+    value: TypedElement,
+    from: u32,
+    same_value_zero: bool,
+) -> Res<Option<u32>> {
+    let (kind, offset, _) = checked_view(buffer, view)?;
+    if from >= view.length {
+        return Ok(None);
+    }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    let size = kind.elem_size() as usize;
+    let committed = buffer.committed_len();
+    let length = view.length as usize;
+    let full = (committed.saturating_sub(offset) / size).min(length);
+    let straddle = full < length && offset + full * size < committed;
+    let tail_start = full + usize::from(straddle);
+    let bytes = buffer.committed().ok_or_else(|| type_error(OOB))?;
+    if size == 1 {
+        let Some(byte) = byte_matches(kind, value) else {
+            return Ok(None);
+        };
+        let start = from as usize;
+        let end = (offset + length).min(committed);
+        if offset + start < end
+            && let Some(rel) = memchr(byte, &bytes[offset + start..end])
+        {
+            return Ok(Some(start as u32 + rel as u32));
+        }
+        if byte == 0 && tail_start < length {
+            return Ok(Some(from.max(tail_start as u32)));
+        }
+        return Ok(None);
+    }
+    for index in from as usize..full {
+        let start = offset + index * size;
+        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
+        if element_equal(element, value, same_value_zero) {
+            return Ok(Some(index as u32));
+        }
+    }
+    if straddle && from as usize <= full {
+        let start = offset + full * size;
+        let mut raw = [0u8; 8];
+        if !buffer.read_bytes(start, &mut raw[..size]) {
+            return Err(type_error(OOB));
+        }
+        let element = element_from_bits(kind, read_le(&raw[..size]));
+        if element_equal(element, value, same_value_zero) {
+            return Ok(Some(full as u32));
+        }
+    }
+    if tail_start < length {
+        let candidate = (from as usize).max(tail_start);
+        if candidate < length && zero_matches(kind, value, same_value_zero) {
+            return Ok(Some(candidate as u32));
+        }
+    }
+    Ok(None)
+}
+
+/// Finds the last element matching `value` in a view, scanning only committed bytes.
+/// Uncommitted bytes are zero, so their match is answered in O(1) without allocating.
+pub(super) fn reverse_search(
+    buffer: &Buf,
+    view: &View,
+    value: TypedElement,
+    from: u32,
+    same_value_zero: bool,
+) -> Res<Option<u32>> {
+    let (kind, offset, _) = checked_view(buffer, view)?;
+    if view.length == 0 {
+        return Ok(None);
+    }
+    if !buffer.is_local() {
+        return Err(type_error(OOB));
+    }
+    let last = from.min(view.length - 1);
+    let size = kind.elem_size() as usize;
+    let committed = buffer.committed_len();
+    let length = view.length as usize;
+    let full = (committed.saturating_sub(offset) / size).min(length);
+    let straddle = full < length && offset + full * size < committed;
+    let tail_start = full + usize::from(straddle);
+    let bytes = buffer.committed().ok_or_else(|| type_error(OOB))?;
+    if size == 1 {
+        let Some(byte) = byte_matches(kind, value) else {
+            return Ok(None);
+        };
+        if byte == 0 && tail_start < length && last as usize >= tail_start {
+            return Ok(Some(last));
+        }
+        let end = (offset + last as usize + 1).min(committed);
+        if offset < end
+            && let Some(rel) = memrchr(byte, &bytes[offset..end])
+        {
+            return Ok(Some(rel as u32));
+        }
+        return Ok(None);
+    }
+    if tail_start < length
+        && last as usize >= tail_start
+        && zero_matches(kind, value, same_value_zero)
+    {
+        return Ok(Some(last));
+    }
+    if straddle && last as usize >= full {
+        let start = offset + full * size;
+        let mut raw = [0u8; 8];
+        if !buffer.read_bytes(start, &mut raw[..size]) {
+            return Err(type_error(OOB));
+        }
+        let element = element_from_bits(kind, read_le(&raw[..size]));
+        if element_equal(element, value, same_value_zero) {
+            return Ok(Some(full as u32));
+        }
+    }
+    let scan_end = (last as usize + 1).min(full);
+    for index in (0..scan_end).rev() {
+        let start = offset + index * size;
+        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
+        if element_equal(element, value, same_value_zero) {
+            return Ok(Some(index as u32));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
