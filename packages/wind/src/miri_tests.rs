@@ -11,6 +11,7 @@ use crate::{Cold, Engine};
 
 mod stress;
 mod stress_mini;
+mod stress_full;
 
 pub(super) struct ForceMoveGuard;
 
@@ -29,7 +30,7 @@ impl Drop for ForceMoveGuard {
     }
 }
 
-fn eval_str(engine: &mut Engine, source: &str) -> String {
+pub(super) fn eval_str(engine: &mut Engine, source: &str) -> String {
     engine
         .eval_script(source)
         .unwrap_or_else(|error| panic!("eval failed for {source:?}: {error}"))
