@@ -109,7 +109,7 @@ pub(super) struct FaceMemo {
     generation: u32,
     families: Vec<Option<FamilyFaces>>,
     coverage: FxHashMap<(u32, u32), CoveragePage>,
-    results: [ResultSlot; RESULT_SLOTS],
+    results: Vec<ResultSlot>,
 }
 
 impl FaceMemo {
@@ -118,7 +118,7 @@ impl FaceMemo {
             self.generation = generation;
             self.families.clear();
             self.coverage.clear();
-            self.results = [ResultSlot::default(); RESULT_SLOTS];
+            self.results.clear();
         }
         self
     }
@@ -135,8 +135,7 @@ impl FaceMemo {
         let key = QueryKey::of(query);
         let ch_key = ch_key(ch);
         let cache_slot = result_slot_for(family, key, ch_key);
-        if let Some(slot) = cache_slot {
-            let entry = self.results[slot];
+        if let Some(entry) = cache_slot.and_then(|slot| self.results.get(slot)) {
             if entry.valid
                 && entry.family_len as usize == family.len()
                 && entry.family[..family.len()] == family.as_bytes()[..]
@@ -148,6 +147,9 @@ impl FaceMemo {
         }
         let face = self.find_best_face(fonts, family, query, ch, find);
         if let Some(slot) = cache_slot {
+            if self.results.is_empty() {
+                self.results.resize(RESULT_SLOTS, ResultSlot::default());
+            }
             let mut entry = ResultSlot {
                 family_len: family.len() as u8,
                 query: key,
