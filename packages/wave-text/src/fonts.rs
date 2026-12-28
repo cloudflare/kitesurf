@@ -56,16 +56,6 @@ impl FontId {
     }
 }
 
-/// CSS font weight value.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-pub struct FontWeight(pub f32);
-
-impl Default for FontWeight {
-    fn default() -> Self {
-        Self(400.0)
-    }
-}
-
 /// CSS font style with oblique angle in clockwise degrees from vertical.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum FontStyle {
@@ -138,17 +128,9 @@ pub struct FontMetrics {
     pub units_per_em: u16,
     pub x_height: f32,
     pub cap_height: f32,
-    pub underline_offset: f32,
-    pub underline_thickness: f32,
-    pub strikeout_offset: f32,
-    pub strikeout_thickness: f32,
 }
 
 impl FontMetrics {
-    pub fn line_height_normal(&self) -> f32 {
-        self.ascent + self.descent + self.line_gap
-    }
-
     #[inline]
     fn scaled(self, size_px: f32) -> Self {
         Self {
@@ -158,10 +140,6 @@ impl FontMetrics {
             units_per_em: self.units_per_em,
             x_height: self.x_height * size_px,
             cap_height: self.cap_height * size_px,
-            underline_offset: self.underline_offset * size_px,
-            underline_thickness: self.underline_thickness * size_px,
-            strikeout_offset: self.strikeout_offset * size_px,
-            strikeout_thickness: self.strikeout_thickness * size_px,
         }
     }
 }
@@ -289,8 +267,6 @@ pub struct RegisteredFont {
     has_variable_wght: bool,
     has_trusted_box: bool,
     active: bool,
-    #[allow(dead_code)]
-    generation: u32,
 }
 
 impl RegisteredFont {
@@ -341,7 +317,6 @@ pub struct FamilySummary {
     pub face_count: usize,
     pub weights: Vec<f32>,
     pub styles: Vec<FontStyle>,
-    pub has_italic: bool,
     pub has_variable_wght: bool,
 }
 
@@ -570,7 +545,6 @@ impl FontRegistry {
                 has_variable_wght,
                 has_trusted_box: false,
                 active: true,
-                generation,
             });
         }
         self.active_count += new_fonts.len();
@@ -704,7 +678,6 @@ impl FontRegistry {
         face.tables = OnceLock::new();
         face.has_variable_wght = has_variable_wght;
         face.has_trusted_box = false;
-        face.generation = generation;
         self.total_font_bytes = new_total;
         self.generation = generation;
         true
@@ -718,26 +691,6 @@ impl FontRegistry {
         }
     }
 
-    /// Remove a registered face and free its font bytes from the budget.
-    pub fn unregister_font(&mut self, font_id: FontId) -> bool {
-        let index = font_id.index() as usize;
-        let Some(face) = self.active_font(font_id) else {
-            return false;
-        };
-        let freed = self.unshared_len(&face.blob, Some(index));
-        let generation = self.generation.wrapping_add(1);
-        let Some(face) = self.fonts.get_mut(index) else {
-            return false;
-        };
-        face.active = false;
-        self.active_count = self.active_count.saturating_sub(1);
-        face.blob = Blob::from(Vec::new());
-        face.generation = generation;
-        self.total_font_bytes = self.total_font_bytes.saturating_sub(freed);
-        self.generation = generation;
-        true
-    }
-
     /// Summarize active families in registration order, including platform aliases.
     pub fn families_summary(&self) -> Vec<FamilySummary> {
         let mut grouped: Vec<(String, FamilySummary)> = Vec::new();
@@ -749,7 +702,6 @@ impl FontRegistry {
                 summary.face_count += 1;
                 summary.weights.push(face.weight_min);
                 summary.styles.push(face.style);
-                summary.has_italic |= face_is_italic(face);
                 summary.has_variable_wght |= face.has_variable_wght;
                 continue;
             }
@@ -760,7 +712,6 @@ impl FontRegistry {
                     face_count: 1,
                     weights: vec![face.weight_min],
                     styles: vec![face.style],
-                    has_italic: face_is_italic(face),
                     has_variable_wght: face.has_variable_wght,
                 },
             ));
@@ -1334,10 +1285,6 @@ impl FontRegistry {
             units_per_em: FALLBACK_UNITS_PER_EM,
             x_height: size * 0.5,
             cap_height: size * 0.7,
-            underline_offset: -size * 0.1,
-            underline_thickness: size * 0.05,
-            strikeout_offset: size * 0.3,
-            strikeout_thickness: size * 0.05,
         }
     }
 
@@ -1477,11 +1424,6 @@ fn is_latin_script(ch: char) -> bool {
     let short = PropertyNamesShort::new().get(script).unwrap_or("");
     let long = PropertyNamesLong::new().get(script).unwrap_or("");
     short.eq_ignore_ascii_case("Latn") || long.eq_ignore_ascii_case("Latin")
-}
-
-fn face_is_italic(face: &RegisteredFont) -> bool {
-    matches!(face.style, FontStyle::Italic)
-        || matches!(face.slant_range, Some((_, max)) if max >= OBLIQUE_THRESHOLD_DEG)
 }
 
 fn variation_axis(font: &FontRef<'_>, tag: Tag) -> Option<(f32, f32)> {
@@ -1698,14 +1640,8 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     }
 }
 fn metrics_from_skrifa(metrics: &Metrics, size_px: f32) -> FontMetrics {
-    let underline = metrics.underline;
-    let strikeout = metrics.strikeout;
     let x_height = metrics.x_height.unwrap_or(size_px * 0.5);
     let cap_height = metrics.cap_height.unwrap_or(size_px * 0.7);
-    let underline_offset = underline.map_or(-size_px * 0.1, |decoration| decoration.offset);
-    let underline_thickness = underline.map_or(size_px * 0.05, |decoration| decoration.thickness);
-    let strikeout_offset = strikeout.map_or(size_px * 0.3, |decoration| decoration.offset);
-    let strikeout_thickness = strikeout.map_or(size_px * 0.05, |decoration| decoration.thickness);
     FontMetrics {
         ascent: finite_or(metrics.ascent, size_px * 0.8),
         descent: finite_or(metrics.descent.abs(), size_px * 0.2),
@@ -1713,10 +1649,6 @@ fn metrics_from_skrifa(metrics: &Metrics, size_px: f32) -> FontMetrics {
         units_per_em: metrics.units_per_em,
         x_height: finite_or(x_height, size_px * 0.5),
         cap_height: finite_or(cap_height, size_px * 0.7),
-        underline_offset: finite_or(underline_offset, -size_px * 0.1),
-        underline_thickness: finite_or(underline_thickness, size_px * 0.05),
-        strikeout_offset: finite_or(strikeout_offset, size_px * 0.3),
-        strikeout_thickness: finite_or(strikeout_thickness, size_px * 0.05),
     }
 }
 fn weight_match_score(requested: f32, candidate: f32) -> f32 {
@@ -1909,7 +1841,7 @@ mod tests {
         stretch_match_score_range, style_match_score, validate_woff2_bounds, weight_match_score,
         Blob, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
-        FontWeight, GenericFamily, UnicodeRange, MAX_FONT_BYTES, MAX_TOTAL_FONT_BYTES,
+        GenericFamily, UnicodeRange, MAX_FONT_BYTES, MAX_TOTAL_FONT_BYTES,
     };
     use skrifa::instance::{LocationRef, Size};
     use skrifa::metrics::Metrics;
@@ -1928,13 +1860,11 @@ mod tests {
             end: 0x10,
         };
         assert!(!reversed.contains('A'));
-        assert_eq!(FontWeight::default().0, 400.0);
         for size in [0.0_f32, 16.0, 32.0] {
             let metrics = FontRegistry::fallback_metrics(size);
             assert!(metrics.ascent.is_finite() && metrics.descent.is_finite());
             assert!(metrics.units_per_em > 0 && metrics.x_height <= metrics.cap_height);
-            assert!((metrics.line_height_normal() - size).abs() < 1e-4);
-            assert!(metrics.underline_thickness >= 0.0);
+            assert!((metrics.ascent + metrics.descent + metrics.line_gap - size).abs() < 1e-4);
         }
         let fallback = FontRegistry::fallback_metrics;
         assert_eq!(fallback(16.0), fallback(16.0));
@@ -2093,26 +2023,6 @@ mod tests {
                 ("line_gap", got.line_gap, expected.line_gap),
                 ("x_height", got.x_height, expected.x_height),
                 ("cap_height", got.cap_height, expected.cap_height),
-                (
-                    "underline_offset",
-                    got.underline_offset,
-                    expected.underline_offset,
-                ),
-                (
-                    "underline_thickness",
-                    got.underline_thickness,
-                    expected.underline_thickness,
-                ),
-                (
-                    "strikeout_offset",
-                    got.strikeout_offset,
-                    expected.strikeout_offset,
-                ),
-                (
-                    "strikeout_thickness",
-                    got.strikeout_thickness,
-                    expected.strikeout_thickness,
-                ),
             ];
             for (name, got, expected) in pairs {
                 assert!(
@@ -2573,10 +2483,10 @@ mod tests {
         assert!(registry.replace_font_blob(ids[1], full.clone(), 0));
         assert_eq!(registry.total_font_bytes(), full.len());
         assert_eq!(registry.fonts[0].blob, registry.fonts[1].blob);
-        assert!(registry.unregister_font(ids[0]));
+        assert!(registry.replace_font_blob(ids[0], Blob::from(ttc.clone()), 0));
+        assert_eq!(registry.total_font_bytes(), full.len() + ttc.len());
+        assert!(registry.replace_font_blob(ids[0], full.clone(), 0));
         assert_eq!(registry.total_font_bytes(), full.len());
-        assert!(registry.unregister_font(ids[1]));
-        assert_eq!(registry.total_font_bytes(), 0);
         for family in ["One", "Two"] {
             registry
                 .register_font_blob(full.clone(), regular_face(family))
@@ -2630,14 +2540,19 @@ mod tests {
         assert_eq!((registry.len(), registry.generation()), (1, generation));
         assert_eq!(registry.total_font_bytes(), bytes);
 
+        let mono_len = mono.len();
+        let inter_len = inter.len();
         assert!(first.replace_font_blob(base, mono, 0));
-        assert!(second.unregister_font(base));
+        assert_eq!(first.total_font_bytes(), mono_len);
+        assert!(second.replace_font_blob(base, inter, 0));
+        assert_eq!(second.total_font_bytes(), inter_len);
         let resolve = |registry: &FontRegistry| {
             registry.resolve(&["Alias"], GenericFamily::Serif, 400.0, Normal, Some('A'))
         };
         assert_eq!(resolve(&registry), Some(base));
-        assert_eq!(resolve(&second), Some(inter_id));
+        assert_eq!(resolve(&second), Some(base));
         assert_ne!(first.font_blob(base), registry.font_blob(base));
+        assert_eq!(second.font_blob(base), second.font_blob(inter_id));
     }
 
     #[test]
@@ -3521,21 +3436,19 @@ mod tests {
         let summary = registry.families_summary();
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0].name, "Upgrade");
-        assert!(summary[0].has_variable_wght && summary[0].has_italic);
+        assert!(summary[0].has_variable_wght);
         assert!(!registry.replace_font_blob(id, Blob::from(b"bad".to_vec()), 0));
         assert_eq!(
             registry.font_data(id).expect("font data").0,
             inter.as_slice()
         );
         let unknown = FontId::from_index(99).expect("id builds");
-        assert!(!registry.replace_font_blob(unknown, inter_blob.clone(), 0));
-        assert!(registry.unregister_font(id));
-        assert!(!registry.replace_font_blob(id, inter_blob, 0));
-        assert_eq!(registry.total_font_bytes(), 0);
+        assert!(!registry.replace_font_blob(unknown, inter_blob, 0));
+        assert_eq!(registry.total_font_bytes(), inter.len());
     }
 
     #[test]
-    fn unregister_font_frees_slot_and_keeps_remaining_fonts() {
+    fn replace_font_blob_frees_bytes_and_keeps_remaining_fonts() {
         let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();
         let first = registry
@@ -3547,14 +3460,17 @@ mod tests {
         assert_eq!(registry.len(), 2);
         assert_eq!(registry.total_font_bytes(), bytes.len() * 2);
         let before = registry.generation();
-        assert!(registry.unregister_font(first));
+        let second_blob = registry.font_blob(second).expect("second blob").0.clone();
+        assert!(registry.replace_font_blob(first, second_blob.clone(), 0));
         assert_eq!(registry.generation(), before.wrapping_add(1));
-        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.len(), 2);
         assert!(!registry.is_empty());
         assert_eq!(registry.total_font_bytes(), bytes.len());
-        assert!(registry.font_data(first).is_none());
-        assert!(registry.font_blob(first).is_none());
-        assert!(registry.metrics(first, 16.0).is_none());
+        assert_eq!(registry.font_blob(first), Some((&second_blob, 0)));
+        assert_eq!(registry.font_blob(second), Some((&second_blob, 0)));
+        let unknown = FontId::from_index(99).expect("id builds");
+        assert!(!registry.replace_font_blob(unknown, second_blob, 0));
+        assert_eq!(registry.total_font_bytes(), bytes.len());
         assert_eq!(
             registry.resolve(
                 &["First"],
@@ -3563,7 +3479,7 @@ mod tests {
                 Normal,
                 Some('a')
             ),
-            Some(second)
+            Some(first)
         );
         assert_eq!(
             registry.resolve(
@@ -3574,26 +3490,6 @@ mod tests {
                 Some('a')
             ),
             Some(second)
-        );
-        assert!(registry
-            .families_summary()
-            .iter()
-            .all(|summary| summary.name != "First"));
-        assert!(!registry.unregister_font(first));
-        let unknown = FontId::from_index(99).expect("id builds");
-        assert!(!registry.unregister_font(unknown));
-        assert!(registry.unregister_font(second));
-        assert!(registry.is_empty());
-        assert_eq!(registry.total_font_bytes(), 0);
-        assert_eq!(
-            registry.resolve(
-                &["Second"],
-                GenericFamily::SansSerif,
-                400.0,
-                Normal,
-                Some('a')
-            ),
-            None
         );
     }
 
@@ -3633,12 +3529,10 @@ mod tests {
         assert_eq!(summary[0].name, "Fam");
         assert_eq!(summary[0].face_count, 2);
         assert_eq!(summary[0].weights, vec![400.0, 700.0]);
-        assert!(summary[0].has_italic);
         assert!(!summary[0].has_variable_wght);
         assert_eq!(summary[1].name, "Var");
         assert_eq!(summary[1].face_count, 1);
         assert!(summary[1].has_variable_wght);
-        assert!(!summary[1].has_italic);
     }
 
     #[test]

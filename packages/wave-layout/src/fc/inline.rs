@@ -706,7 +706,6 @@ impl Item {
     fn starts_space(&self) -> bool { matches!(self, Self::Text(text) if text.starts_space) }
 }
 const ITEM_EDGE: u8 = 1 << 0;
-const ITEM_ATOMIC: u8 = 1 << 1;
 const ITEM_BIDI: u8 = 1 << 3;
 const ITEM_BREAK_CHANCE: u8 = 1 << 4;
 const ITEM_TEXT1: u8 = 1 << 5;
@@ -745,7 +744,7 @@ fn item_soa(item: Item, parts: &[Part], atomics: &[Atomic], edges: &[Edge]) -> (
         }
         Item::Atomic(index) => {
             let width = atomics.get(index as usize).map_or(0.0, |atom| atom.inline + atom.margin_start + atom.margin_end);
-            (width, ITEM_ATOMIC | ITEM_DIRECT | ITEM_VISIBLE)
+            (width, ITEM_DIRECT | ITEM_VISIBLE)
         }
         Item::Pending(..) => (0.0, ITEM_DIRECT | ITEM_VISIBLE),
         Item::Oof(..) | Item::OofBlock(..) | Item::PendingFloat(..) | Item::Float(_) => (0.0, ITEM_DIRECT),

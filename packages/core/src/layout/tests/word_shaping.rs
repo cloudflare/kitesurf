@@ -7,8 +7,9 @@
 use crate::resources::fonts::make_font_context;
 use crate::DomHandle;
 use wave_text::fonts::{FontRegistry, FontStyle, GenericFamily};
-use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
-use wave_text::shape::{ShapeContext, ShapedGlyph};
+use wave_text::shape::{
+    ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams, ShapedBuffer, ShapedGlyph, Shaper,
+};
 
 type Glyph = (u32, u32, f32, f32, f32, f32);
 type Shaped = (Vec<Glyph>, Vec<f32>);
@@ -147,7 +148,14 @@ fn context_shaping_kerns_across_nodes_and_keeps_clusters_local() {
     assert!(kerned.glyphs[0].x_advance < alone.glyphs[0].x_advance);
     assert_eq!(keys(&kerned.glyphs), keys(&joined.glyphs[..1]));
     let mut scratch = ShapedBuffer::default();
-    let measured = shaper.measure_run_advance_in_context(head, after_a, 1, false, &mut scratch);
+    let measured = shaper.measure_run_advance_in_context_with_features(
+        head,
+        after_a,
+        1,
+        false,
+        &ShapeFeatures::default(),
+        &mut scratch,
+    );
     assert_eq!(measured, (kerned.runs[0].advance, 0.0));
     let around = ShapeContext {
         before: "P",
@@ -208,11 +216,25 @@ fn measuring_in_context_leaves_the_glyphs_for_layout() {
         after: "",
     };
     let mut out = ShapedBuffer::default();
-    let first = shaper.measure_run_advance_in_context(params, context, 3, false, &mut out);
+    let first = shaper.measure_run_advance_in_context_with_features(
+        params,
+        context,
+        3,
+        false,
+        &ShapeFeatures::default(),
+        &mut out,
+    );
     shaper.shape_run_in_context(params, context, &mut out);
     assert!((out.runs[0].advance - first.0).abs() < 1e-3);
     assert!((out.glyphs[3].x_advance - first.1).abs() < 1e-3);
-    let again = shaper.measure_run_advance_in_context(params, context, 3, false, &mut out);
+    let again = shaper.measure_run_advance_in_context_with_features(
+        params,
+        context,
+        3,
+        false,
+        &ShapeFeatures::default(),
+        &mut out,
+    );
     assert_eq!(first, again);
     assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (2, 1));
 }

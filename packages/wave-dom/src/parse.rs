@@ -224,21 +224,6 @@ impl TokenSink for SharedSink {
         }
     }
 
-    fn try_process_fast_start_tag(
-        &self,
-        name: &LocalName,
-        buf: &str,
-        attrs: &mut [(LocalName, u32, u32)],
-        self_closing: bool,
-    ) -> bool {
-        match self {
-            SharedSink::Tree(tb) => {
-                TokenSink::try_process_fast_start_tag(tb.as_ref(), name, buf, attrs, self_closing)
-            }
-            SharedSink::External(_) => false,
-        }
-    }
-
     fn end(&self) {
         if let SharedSink::Tree(tb) = self {
             TokenSink::end(tb.as_ref());
@@ -551,12 +536,6 @@ impl ParseStream {
             parser: None,
             style_cache: Rc::new(RefCell::new(InlineStyleCache::default())),
         }
-    }
-
-    /// Reuse `cache` for the inline `<style>` sheets this stream parses.
-    pub fn with_style_cache(mut self, cache: Rc<RefCell<InlineStyleCache>>) -> Self {
-        self.style_cache = cache;
-        self
     }
 
     /// The inline `<style>` cache that this stream shares with the documents it opens.
@@ -1058,11 +1037,6 @@ pub fn is_xhtml_document_prefix(prefix: &str) -> Option<bool> {
     let ran_out = RanOut::new(false);
     let is_xhtml = sniff_xhtml_with_ran_out(prefix, &ran_out);
     (!ran_out.get()).then_some(is_xhtml)
-}
-
-/// Legacy alias for [`is_xhtml_document`].
-pub fn sniff_xhtml(input: &str) -> bool {
-    is_xhtml_document(input)
 }
 
 fn starts_with_xml_declaration(bytes: &[u8], ran_out: &RanOut) -> bool {
@@ -1981,7 +1955,7 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_html, parse_with_options, parse_xml, sniff_xhtml, ParseMode, ParseOptions,
+        is_xhtml_document, parse_html, parse_with_options, parse_xml, ParseMode, ParseOptions,
         ParseStream, WaveTreeSink,
     };
     use crate::element::{NamespaceId, ShadowRootOptions};
@@ -2071,15 +2045,15 @@ mod tests {
 
     #[test]
     fn xhtml_sniff_and_parse_routing_keep_minified_html() {
-        assert!(sniff_xhtml("<?xml version=\"1.0\"?><html></html>"));
+        assert!(is_xhtml_document("<?xml version=\"1.0\"?><html></html>"));
         let root = format!("<html xmlns=\"{NS}\"></html>");
-        assert!(sniff_xhtml(&root));
-        assert!(sniff_xhtml(
+        assert!(is_xhtml_document(&root));
+        assert!(is_xhtml_document(
             "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"><html></html>"
         ));
         let minified = "<!DOCTYPE html><html><body><p>xhtml</p></body></html>";
-        assert!(!sniff_xhtml(minified));
-        assert!(!sniff_xhtml(&format!(
+        assert!(!is_xhtml_document(minified));
+        assert!(!is_xhtml_document(&format!(
             "<!DOCTYPE html><html><body><p>xmlns=\"{NS}\"</p></body></html>"
         )));
         let xhtml_input =
@@ -3119,20 +3093,6 @@ mod tests {
         let paragraph = find_element(&doc, "p").expect("paragraph");
         let color = *doc.computed_style(paragraph).expect("style").get_color();
         assert_eq!(color, AbsoluteColor::srgb_legacy(1, 2, 3, 1.0));
-
-        let mut snap = ParseStream::new(url, Viewport::default(), false).with_style_cache(cache);
-        snap.feed(
-            b"<!doctype html><html><head><style>p { color: rgb(1, 2, 3); }</style></head>\
-              <body><p>a</p></body></html>",
-        );
-        let mut snap_doc = snap.finish();
-        assert_eq!(
-            crate::SHEET_PARSES.get() - before,
-            1,
-            "a snapshot reuses the sheet"
-        );
-        assert_eq!(snap_doc.author_stylesheets.len(), 1);
-        snap_doc.resolve_styles();
     }
 
     #[test]

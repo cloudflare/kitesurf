@@ -13,7 +13,7 @@ use wave_text::bidi_segment::{
 };
 use wave_text::eviction::{BreakSegment, SummarizedInline};
 use wave_text::fonts::{FontRegistry, FontStyle, GenericFamily};
-use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
+use wave_text::shape::{ShapeFeatures, ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
 const WIDTHS: [f32; 12] = [
     0.0, 1.0, 7.5, 19.25, 47.5, 80.3, 133.7, 222.2, 384.0, 517.0, 600.0, 4000.0,
@@ -118,7 +118,12 @@ fn build_segments(
                     ..Default::default()
                 },
             };
-            shaper.measure_run_advance_split(params, trim_local, false, &mut scratch)
+            shaper.measure_run_advance_with_features(
+                params,
+                &ShapeFeatures::default(),
+                trim_local,
+                &mut scratch,
+            )
         };
         if visible_end > start || br.mandatory {
             segments.push(BreakSegment {

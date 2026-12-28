@@ -138,47 +138,6 @@ impl ShapedBuffer {
     pub fn total_advance(&self) -> f32 {
         self.runs.iter().map(|run| run.advance).sum()
     }
-
-    /// Return the source byte range covered by a glyph slice, end exclusive.
-    pub fn source_range_for_glyph_slice(
-        &self,
-        glyph_start: u32,
-        glyph_len: u32,
-    ) -> Option<(u32, u32)> {
-        if glyph_len == 0 {
-            return None;
-        }
-        let start = glyph_start as usize;
-        let end = start.checked_add(glyph_len as usize)?;
-        let slice = self.glyphs.get(start..end)?;
-        let min_cluster = slice.iter().map(|glyph| glyph.cluster).min()?;
-        let max_cluster = slice.iter().map(|glyph| glyph.cluster).max()?;
-        let mut source_end = None;
-        for run in &self.runs {
-            let run_start = run.glyph_start as usize;
-            let Some(run_end) = run_start.checked_add(run.glyph_len as usize) else {
-                continue;
-            };
-            if run_end <= start || run_start >= end {
-                continue;
-            }
-            if run_start == start && run_end == end {
-                return Some((run.source_start, run.source_end));
-            }
-            source_end = Some(source_end.unwrap_or(0).max(run.source_end));
-        }
-        let next = self
-            .glyphs
-            .iter()
-            .map(|g| g.cluster)
-            .filter(|&c| c > max_cluster)
-            .min();
-        let end_offset = next.zip(source_end).map_or_else(
-            || next.or(source_end).unwrap_or(max_cluster),
-            |(next, run_end)| next.min(run_end),
-        );
-        Some((min_cluster, end_offset))
-    }
 }
 
 /// OpenType and variation options for shaping one run.
@@ -1006,27 +965,6 @@ impl Shaper {
         out.runs.push(build_run(params, glyph_start, advance, out));
     }
 
-    /// Measure `(total_advance, trailing_advance)` of a run as [`Self::shape_run_in_context`]
-    /// places it; without context this is [`Self::measure_run_advance_split`].
-    #[inline]
-    pub fn measure_run_advance_in_context(
-        &mut self,
-        params: ShapeRunParams<'_>,
-        context: ShapeContext<'_>,
-        trim_local_offset: usize,
-        known_single_word: bool,
-        scratch: &mut ShapedBuffer,
-    ) -> (f32, f32) {
-        self.measure_run_advance_in_context_with_features(
-            params,
-            context,
-            trim_local_offset,
-            known_single_word,
-            &ShapeFeatures::default(),
-            scratch,
-        )
-    }
-
     /// Measure a run between `context` text with extra OpenType features.
     pub fn measure_run_advance_in_context_with_features(
         &mut self,
@@ -1237,29 +1175,6 @@ impl Shaper {
         )
     }
 
-    /// Measure total advance of one run, skipping the whitespace scan when the
-    /// caller already split `params.text` at every whitespace byte.
-    #[inline]
-    pub fn measure_run_advance_split(
-        &mut self,
-        params: ShapeRunParams<'_>,
-        trim_local_offset: usize,
-        known_single_word: bool,
-        scratch: &mut ShapedBuffer,
-    ) -> (f32, f32) {
-        let opts = MeasureOpts {
-            known_single_word,
-            ..MeasureOpts::default()
-        };
-        self.measure(
-            params,
-            &ShapeFeatures::default(),
-            trim_local_offset,
-            opts,
-            scratch,
-        )
-    }
-
     fn measure_uncached_advance(
         &mut self,
         params: ShapeRunParams<'_>,
@@ -1303,10 +1218,6 @@ impl Shaper {
         self.context_text = String::new();
     }
 
-    /// Return the number of cached word shapes.
-    pub fn cache_len(&self) -> usize {
-        self.cache.entries.len()
-    }
     /// Return the number of word-shape cache hits and ASCII fast-path hits.
     pub fn cache_hits(&self) -> u64 {
         self.cache.hits.saturating_add(self.ascii_hits)
@@ -2663,65 +2574,10 @@ fn push_fallback_unit_glyph(
     ratio
 }
 
-fn by_span_cluster(a: &(u32, f32, f32), b: &(u32, f32, f32)) -> std::cmp::Ordering {
-    a.0.cmp(&b.0)
-}
-
-/// Return the UTF-8 byte offset nearest `target_x` in a shaped run.
-pub fn byte_offset_at_x(glyphs: &[ShapedGlyph], text: &str, target_x: f32, is_rtl: bool) -> usize {
-    if glyphs.is_empty() || text.is_empty() {
-        return if is_rtl { text.len() } else { 0 };
-    }
-    let mut spans: Vec<(u32, f32, f32)> = Vec::new();
-    let mut pen = 0.0f32;
-    for glyph in glyphs {
-        let x0 = pen;
-        let x1 = pen + glyph.x_advance;
-        pen = x1;
-        if let Some(span) = spans.iter_mut().find(|span| span.0 == glyph.cluster) {
-            span.1 = span.1.min(x0);
-            span.2 = span.2.max(x1);
-            continue;
-        }
-        spans.push((glyph.cluster, x0, x1));
-    }
-    let compare: fn(&(u32, f32, f32), &(u32, f32, f32)) -> std::cmp::Ordering = by_span_cluster;
-    spans.sort_by(compare);
-    let start_x = |span: &(u32, f32, f32)| if is_rtl { span.2 } else { span.1 };
-    let end_x = |span: &(u32, f32, f32)| if is_rtl { span.1 } else { span.2 };
-    let last = spans.last().copied();
-    let mut candidates: Vec<(f32, usize)> = Vec::new();
-    for boundary in grapheme_boundaries(text) {
-        let boundary = boundary as usize;
-        if boundary >= text.len() {
-            if let Some(span) = last {
-                candidates.push((end_x(&span), text.len()));
-            }
-            continue;
-        }
-        if let Some(span) = spans.iter().find(|span| span.0 == boundary as u32) {
-            candidates.push((start_x(span), boundary));
-        }
-    }
-    if candidates.is_empty() {
-        return if is_rtl { text.len() } else { 0 };
-    }
-    candidates
-        .into_iter()
-        .min_by(|(ax, aoff), (bx, boff)| {
-            (ax - target_x)
-                .abs()
-                .total_cmp(&(bx - target_x).abs())
-                .then_with(|| aoff.cmp(boff))
-        })
-        .map(|(_, offset)| offset)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        build_unit_glyph, byte_offset_at_x, contains_whitespace, features_key, shape_features,
+        build_unit_glyph, contains_whitespace, features_key, shape_features,
         ShapedBuffer, ShapedGlyph, ShapeFeatures, ShapeRunOptions, ShapeRunParams, Shaper,
         WordShapeCache,
     };
@@ -2771,14 +2627,6 @@ mod tests {
         let utf8 = shape_one(&mut shaper, params("éx"));
         assert_eq!((utf8.glyphs[0].cluster, utf8.glyphs[1].cluster), (0, 2));
         assert_eq!(utf8.runs[0].source_end, 3);
-        let mut slice_params = params("ab");
-        slice_params.source_offset = 5;
-        let out = shape_one(&mut shaper, slice_params);
-        let run = out.runs[0];
-        let range = out.source_range_for_glyph_slice(run.glyph_start, run.glyph_len);
-        assert_eq!(range, Some((5, 7)));
-        assert_eq!(out.source_range_for_glyph_slice(0, 1), Some((5, 6)));
-        assert_eq!(out.source_range_for_glyph_slice(0, 0), None);
     }
     #[test]
     fn fallback_shapes_rtl_vertical_and_spacing() {
@@ -2893,7 +2741,8 @@ mod tests {
             for trim in [text.len(), text.len().min(2)] {
                 let mut p = params(text);
                 p.source_offset = 4;
-                let split = shaper.measure_run_advance_split(p, trim, true, &mut scratch);
+                let split =
+                    shaper.measure_plain(p, &ShapeFeatures::default(), trim, true, &mut scratch);
                 let unsplit = shaper.measure_run_advance_with_features(
                     p,
                     &ShapeFeatures::default(),
@@ -3096,7 +2945,7 @@ mod tests {
         );
         assert_eq!(first, second);
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (1, 1));
-        assert_eq!(shaper.cache_len(), 1);
+        assert_eq!(shaper.cache.entries.len(), 1);
         let shaped = shape_one(&mut shaper, p);
         let total: f32 = shaped.runs.iter().map(|run| run.advance).sum();
         let trailing: f32 = shaped
@@ -3130,20 +2979,20 @@ mod tests {
         assert_eq!(no_trailing.1, 0.0);
         assert_eq!(shaper.cache.entries.len(), 1);
         shaper.release_scratch();
-        assert_eq!(shaper.cache_len(), 0);
+        assert_eq!(shaper.cache.entries.len(), 0);
     }
 
     #[test]
     fn word_cache_hits_caps_and_invalidates() {
         let mut shaper = Shaper::with_cache_cap(2);
         shape_one(&mut shaper, params("hi"));
-        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (1, 1));
+        assert_eq!((shaper.cache.entries.len(), shaper.cache_misses()), (1, 1));
         shape_one(&mut shaper, params("hi"));
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (1, 1));
         shape_one(&mut shaper, params("no"));
         shape_one(&mut shaper, params("up"));
         shape_one(&mut shaper, params("hi"));
-        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (2, 4));
+        assert_eq!((shaper.cache.entries.len(), shaper.cache_misses()), (2, 4));
         let mut shifted = params("up");
         shifted.source_offset = 40;
         let out = shape_one(&mut shaper, shifted);
@@ -3152,7 +3001,7 @@ mod tests {
         let mut next_generation = params("up");
         next_generation.font_generation = 2;
         shape_one(&mut shaper, next_generation);
-        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (2, 5));
+        assert_eq!((shaper.cache.entries.len(), shaper.cache_misses()), (2, 5));
     }
     #[test]
     fn word_cache_keys_verify_font_and_direction_fields() {
@@ -3210,16 +3059,16 @@ mod tests {
         let mut spaced = params("hi");
         spaced.letter_spacing = 0.5;
         shape_one(&mut shaper, spaced);
-        assert_eq!((shaper.cache_len(), shaper.cache_misses()), (0, 0));
+        assert_eq!((shaper.cache.entries.len(), shaper.cache_misses()), (0, 0));
         shape_one(&mut shaper, params("hi"));
-        assert_eq!(shaper.cache_len(), 1);
+        assert_eq!(shaper.cache.entries.len(), 1);
         shaper.release_scratch();
-        assert_eq!(shaper.cache_len(), 0);
+        assert_eq!(shaper.cache.entries.len(), 0);
         shape_one(&mut shaper, params("hi"));
         assert_eq!((shaper.cache_misses(), shaper.cache_hits()), (2, 0));
         let mut zero = Shaper::with_cache_cap(0);
         shape_one(&mut zero, params("hi"));
-        assert_eq!(zero.cache_len(), 0);
+        assert_eq!(zero.cache.entries.len(), 0);
     }
     fn real_font_bytes(name: &str) -> Vec<u8> {
         let candidates = [
@@ -3260,7 +3109,7 @@ mod tests {
         }
         assert_eq!(
             (
-                shaper.cache_len(),
+                shaper.cache.entries.len(),
                 shaper.cache_hits(),
                 shaper.cache_misses()
             ),
@@ -3727,62 +3576,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn byte_offset_at_x_snaps_to_grapheme_and_cluster_edges() {
-        let mut shaper = Shaper::new();
-        let ltr = shape_one(&mut shaper, params("ab"));
-        assert_eq!(byte_offset_at_x(&ltr.glyphs, "ab", 0.0, false), 0);
-        assert_eq!(byte_offset_at_x(&ltr.glyphs, "ab", 4.0, false), 1);
-        assert_eq!(byte_offset_at_x(&ltr.glyphs, "ab", 100.0, false), 2);
-        let mut rtl_params = params("ab");
-        rtl_params.is_rtl = true;
-        let rtl = shape_one(&mut shaper, rtl_params);
-        assert_eq!(byte_offset_at_x(&rtl.glyphs, "ab", 0.0, true), 2);
-        assert_eq!(byte_offset_at_x(&rtl.glyphs, "ab", 6.0, true), 1);
-        assert_eq!(byte_offset_at_x(&rtl.glyphs, "ab", 12.0, true), 0);
-
-        let combining = [
-            ShapedGlyph {
-                glyph_id: 1,
-                cluster: 0,
-                x_advance: 10.0,
-                ..ShapedGlyph::default()
-            },
-            ShapedGlyph {
-                glyph_id: 2,
-                cluster: 1,
-                x_advance: 0.0,
-                ..ShapedGlyph::default()
-            },
-            ShapedGlyph {
-                glyph_id: 3,
-                cluster: 3,
-                x_advance: 10.0,
-                ..ShapedGlyph::default()
-            },
-        ];
-        assert_eq!(byte_offset_at_x(&combining, "a\u{301}b", 6.0, false), 3);
-        assert_eq!(byte_offset_at_x(&combining, "a\u{301}b", 2.0, false), 0);
-        let ligature = [
-            ShapedGlyph {
-                glyph_id: 1,
-                cluster: 0,
-                x_advance: 12.0,
-                ..ShapedGlyph::default()
-            },
-            ShapedGlyph {
-                glyph_id: 2,
-                cluster: 2,
-                x_advance: 10.0,
-                ..ShapedGlyph::default()
-            },
-        ];
-        assert_eq!(byte_offset_at_x(&ligature, "fii", 8.0, false), 2);
-        assert_eq!(byte_offset_at_x(&ligature, "fii", 3.0, false), 0);
-        assert_eq!(byte_offset_at_x(&[], "abc", 5.0, false), 0);
-        assert_eq!(byte_offset_at_x(&[], "abc", 5.0, true), 3);
-    }
-
     fn compare_shaped(got: &ShapedBuffer, want: &ShapedBuffer) {
         assert_eq!(got.glyphs.len(), want.glyphs.len());
         for (got, want) in got.glyphs.iter().zip(&want.glyphs) {
@@ -4183,8 +3976,9 @@ mod tests {
             let mut reference = Shaper::new();
             reference.ascii_disabled = true;
             let mut scratch = ShapedBuffer::default();
-            let got = fast.measure_run_advance_split(p, trim, single, &mut scratch);
-            let want = reference.measure_run_advance_split(p, trim, single, &mut scratch);
+            let got = fast.measure_plain(p, &ShapeFeatures::default(), trim, single, &mut scratch);
+            let want =
+                reference.measure_plain(p, &ShapeFeatures::default(), trim, single, &mut scratch);
             assert_eq!(got.0.to_bits(), want.0.to_bits(), "{text} total");
             assert_eq!(got.1.to_bits(), want.1.to_bits(), "{text} trailing");
         }

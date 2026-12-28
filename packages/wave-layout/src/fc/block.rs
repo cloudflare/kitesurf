@@ -34,15 +34,12 @@ use wave_dom::{Document, NodeId};
 use crate::{BoxId, FragmentId};
 
 pub use inner::{layout_block, measure_block};
-pub(crate) use inner::style_uses_room;
 
 pub(crate) use inner::{
-    align_content_shift, align_inline_margins, beside_floats_of, bound_content, cell_block_sizing,
-    establishes_bfc, explicit_block_size, finalize_intrinsic, fits_content, intrinsic_block_basis,
-    logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum, ResolvedEdges,
-    clear_flags, finished_block_init, logical_place, measure_orthogonal_block,
-    ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, record_sticky,
-    reproject_space, root_effective_mode_dir, solve_auto_margins,
+    align_content_shift, cell_block_sizing, clear_flags, establishes_bfc, fits_content,
+    intrinsic_block_basis, logical_place, measure_orthogonal_block, ratio_block_from_inline,
+    ratio_border_box, ratio_inline_from_block, record_sticky, reproject_space,
+    root_effective_mode_dir, solve_auto_margins,
 };
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.
@@ -415,7 +412,7 @@ mod inner {
         if is_balanced {
             return layout_balanced_columns(ctx, box_id, space, parent_exclusions);
         }
-        layout_block_inner(ctx, box_id, space, parent_exclusions, None).0
+        layout_block_inner(ctx, box_id, space, parent_exclusions)
     }
 
     /// How often the content of balanced columns is laid out again for the height they got.
@@ -432,7 +429,7 @@ mod inner {
         ctx.ignored_column_fill = false;
         let mut trial = ColumnTrial { box_id, height: f32::INFINITY, too_low: 0.0 };
         ctx.column_trial = Some(trial);
-        let mut fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
+        let mut fragment = layout_block_inner(ctx, box_id, space, exclusions);
         ctx.column_trial = None;
         for _ in 0..MAX_COLUMN_TRIALS {
             let height = match around_columns(ctx, fragment) {
@@ -451,7 +448,7 @@ mod inner {
             ctx.oof_candidates.truncate(oof_mark);
             forget_layouts(ctx, box_id);
             ctx.column_trial = Some(trial);
-            fragment = layout_block_inner(ctx, box_id, space, exclusions, None).0;
+            fragment = layout_block_inner(ctx, box_id, space, exclusions);
             ctx.column_trial = None;
         }
         fragment
@@ -474,9 +471,9 @@ mod inner {
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn layout_block_inner(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace, forced_inline: Option<f32>) -> (FragmentId, IntrinsicSizes) {
+    fn layout_block_inner(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace, parent_exclusions: &mut ExclusionSpace) -> FragmentId {
         let boxes = ctx.boxes;
-        let Some(node) = boxes.get(box_id) else { return (ctx.alloc_empty_fragment(box_id), IntrinsicSizes::default()) };
+        let Some(node) = boxes.get(box_id) else { return ctx.alloc_empty_fragment(box_id) };
         let style = boxes.style_by_id(node.style_id);
         let content_sized = space.content_sized_box(box_id, style);
         let (style, space) = content_sized.as_deref().map_or((style, space), |own| (&own.0, &own.1));
@@ -526,7 +523,6 @@ mod inner {
         let max_block_style = if mode.is_vertical() { style.max_width() } else { style.max_height() };
         let overflow_inline = if mode.is_vertical() { style.overflow_y } else { style.overflow_x };
         let justify_block = space.used_inline.is_none()
-            && forced_inline.is_none()
             && !space.orthogonal
             && matches!(style.position, PositionKind::Static | PositionKind::Relative)
             && style.float == FloatSide::None
@@ -547,7 +543,7 @@ mod inner {
         let (mut content_inline, mut margin_inline_start, mut margin_inline_end) = if let Some(used) = space.used_inline {
             (used.max(0.0), edges.logical.margin.inline_start.unwrap_or(0.0), edges.logical.margin.inline_end.unwrap_or(0.0))
         } else {
-            let mut plan = resolve_inline(style, space, &edges, forced_inline, intrinsic_inline, mode, justify, justify_safe);
+            let mut plan = resolve_inline(style, space, &edges, intrinsic_inline, mode, justify, justify_safe);
             if justify_block && matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch) {
                 align_in_parent(ctx, box_id, space, &edges, pb_inline, &mut plan);
             }
@@ -756,7 +752,7 @@ mod inner {
             first_baseline: None, last_baseline: None,
             baseline_in_children: false,
             ink: PhysicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
-            max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0, intrinsic: IntrinsicAccum::default(),
+            max_x: 0.0, max_y: 0.0, min_x: 0.0, min_y: 0.0,
             has_solid_child: false,
             cleared_end: false,
             waiting: Vec::new(),
@@ -770,7 +766,7 @@ mod inner {
         let legend_layout = rendered_legend.and_then(|legend| walker.lay_out_legend(legend, legend_border_block, explicit_content, max_h, mode));
         let flow_ends = walker.walk(box_id, flow_start.flatten());
         walker.finish_marker();
-        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, intrinsic, mut has_solid_child, collapse_top_open, cleared_end, collapse_bottom_allowed, mut collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
+        let Walker { ctx, exclusions, mut cursor, pending, first_baseline, last_baseline, baseline_in_children, ink, max_x, max_y, min_x, min_y, mut has_solid_child, collapse_top_open, cleared_end, collapse_bottom_allowed, mut collapsed_top, parent_margin_bottom, prev_gap, .. } = walker;
         if ctx.boxes.has_ruby() && prev_gap > 0.0 {
             ctx.fragments.set_inline_bottom_gap(fragment_id, prev_gap);
         }
@@ -886,7 +882,6 @@ mod inner {
         }
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
-        let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic, mode, false);
         let (rel_x, rel_y) = relative_offset(style, Some(basis), height_basis(space), style.direction);
         let border_phys = if vertical { PhysicalSize { width: border_block, height: border_inline } } else { PhysicalSize { width: border_inline, height: border_block } };
         let effective_logical_margins = LogicalMargins {
@@ -966,7 +961,7 @@ mod inner {
             ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
         ctx.last_block_is_solid = has_solid_child;
-        (fragment_id, intrinsic)
+        fragment_id
     }
 
     // The helpers below stay out of `layout_block_inner`: its frame is repeated for every nested
@@ -1041,7 +1036,7 @@ mod inner {
         bfc_inline_offset: f32, bfc_block_offset: f32, bfc_container_inline: f32,
         first_baseline: Option<f32>, last_baseline: Option<f32>,
         baseline_in_children: bool,
-        ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32, intrinsic: IntrinsicAccum,
+        ink: PhysicalRect, max_x: f32, max_y: f32, min_x: f32, min_y: f32,
         has_solid_child: bool,
         /// Whether the last children collapse through and one of them has clearance.
         cleared_end: bool,
@@ -1371,7 +1366,7 @@ mod inner {
                     }
                 }
             };
-            let (fragment, intrinsic) = self.layout_float_box(child, kind, &space, content_width, pb_inline, orthogonal);
+            let fragment = self.layout_float_box(child, kind, &space, content_width, pb_inline, orthogonal);
             let physical_margin = logical_to_physical_margins(margins, self.mode, self.dir);
             self.ctx.fragments.set_margin(fragment, physical_margin);
             if let Some(fragment) = self.ctx.fragments.get_mut(fragment) {
@@ -1417,17 +1412,13 @@ mod inner {
                 let scroll = self.ctx.scroll_container_fragment(child);
                 crate::fc::replaced_oof::record_sticky_constraint_in(self.ctx, fragment, style, cb_rect, Some(self.container_frag), scroll);
             }
-            let outer_m = [margins.inline_start.unwrap_or(0.0), margins.inline_end.unwrap_or(0.0)];
-            let cmin = intrinsic.min_content.max(0.0) + pb_inline;
-            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + pb_inline;
-            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(self.ctx, child, kind, style), self.dir);
             self.include_child(fragment, physical_margin, (rel_x, rel_y));
         }
 
-        fn layout_float_box(&mut self, child: BoxId, kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> (FragmentId, IntrinsicSizes) {
+        fn layout_float_box(&mut self, child: BoxId, kind: BoxKind, space: &ConstraintSpace, content_width: f32, pb_inline: f32, orthogonal: bool) -> FragmentId {
             if kind == BoxKind::Replaced {
                 // A replaced float has its own size, not a shrink-to-fit one.
-                return layout_box_intrinsic(self.ctx, child, space, self.exclusions);
+                return self.ctx.layout_among_floats(child, space, self.exclusions);
             }
             let mut space = space.clone();
             let border_width = (content_width + pb_inline).max(0.0);
@@ -1442,7 +1433,7 @@ mod inner {
                 space.fixed_inline = Some(border_width);
                 space.used_inline = Some(content_width.max(0.0));
             }
-            layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
+            self.ctx.layout_among_floats(child, &space, self.exclusions)
         }
 
         // A child of the opposite direction measures back from the context's end edge, or from its
@@ -1477,7 +1468,7 @@ mod inner {
                     measure_box(self.ctx, child, space)
                 }
             });
-            let mut plan = resolve_inline(style, space, edges, None, intrinsic, self.mode, justify, justify_safe);
+            let mut plan = resolve_inline(style, space, edges, intrinsic, self.mode, justify, justify_safe);
             if matches!(justify, AlignValue::Auto | AlignValue::Normal | AlignValue::Stretch) {
                 align_in_parent(self.ctx, child, space, edges, logical_inline_extent(edges), &mut plan);
             }
@@ -1490,15 +1481,15 @@ mod inner {
             if plan.mirrored {
                 self.exclusions.toggle_mirror(plan.space.bfc_container_inline);
             }
-            let (mut fragment, mut intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
+            let mut fragment = self.ctx.layout_among_floats(child, &plan.space, self.exclusions);
             if self.collapse_top_open && kind == BoxKind::AnonymousBlock && self.settle_before_lines(style, fragment, &plan) {
                 self.ctx.take_back(mark);
-                (fragment, intrinsic) = layout_box_intrinsic(self.ctx, child, &plan.space, self.exclusions);
+                fragment = self.ctx.layout_among_floats(child, &plan.space, self.exclusions);
             }
             if plan.mirrored {
                 self.exclusions.toggle_mirror(self.bfc_container_inline);
             }
-            self.place_in_flow(child, style, kind, &plan, mark, fragment, intrinsic);
+            self.place_in_flow(child, style, kind, &plan, mark, fragment);
         }
 
         /// Margins adjoining this block's top edge, without the ones of the child being placed.
@@ -1637,7 +1628,7 @@ mod inner {
         /// Lay out a box that is too tall for the band it got in the narrower one that is free
         /// further down, at the same block position. `None` when its minimum width does not fit.
         #[inline(never)]
-        fn layout_beside_floats(&mut self, child: BoxId, style: &BoxStyle, plan: &InFlowPlan, mark: LayoutMark, top: f32, mut block: f32) -> Option<((f32, f32, f32), FragmentId, IntrinsicSizes)> {
+        fn layout_beside_floats(&mut self, child: BoxId, style: &BoxStyle, plan: &InFlowPlan, mark: LayoutMark, top: f32, mut block: f32) -> Option<((f32, f32, f32), FragmentId)> {
             const TRIES: usize = 4;
             let limited = self.ctx.has_keyword_limits(child, style).then(|| self.ctx.with_inline_limits(child, style, &plan.space));
             let style = limited.as_deref().unwrap_or(style);
@@ -1658,10 +1649,10 @@ mod inner {
                 let needed = if left == 0 { f32::INFINITY } else { block.max(1.0) };
                 let (start, end) = self.exclusions.available_band(at, needed, self.own_band());
                 let (start, end) = self.margin_band(start, end, margins);
-                if matches!(found, Some(((_, s, e), _, _)) if (s, e) == (start, end)) { break; }
+                if matches!(found, Some(((_, s, e), _)) if (s, e) == (start, end)) { break; }
                 self.ctx.take_back(mark);
-                let (fragment, intrinsic) = self.layout_in_band(child, &plan.space, end - start + margins.0 + margins.1);
-                found = Some(((at, start, end), fragment, intrinsic));
+                let fragment = self.layout_in_band(child, &plan.space, end - start + margins.0 + margins.1);
+                found = Some(((at, start, end), fragment));
                 let rect = self.ctx.fragments.get(fragment)?.border_rect;
                 block = if self.mode.is_vertical() { rect.width } else { rect.height };
             }
@@ -1669,19 +1660,19 @@ mod inner {
         }
 
         #[inline(never)]
-        fn layout_in_band(&mut self, child: BoxId, space: &ConstraintSpace, inline: f32) -> (FragmentId, IntrinsicSizes) {
+        fn layout_in_band(&mut self, child: BoxId, space: &ConstraintSpace, inline: f32) -> FragmentId {
             let mut space = space.clone();
             space.available.inline = inline;
             space.fixed_inline = Some(inline);
             space.pct_inline = Some(inline);
-            layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
+            self.ctx.layout_among_floats(child, &space, self.exclusions)
         }
 
         #[inline(never)]
-        fn layout_with_annotation_space(&mut self, child: BoxId, space: &ConstraintSpace, annotation_space: f32) -> (FragmentId, IntrinsicSizes) {
+        fn layout_with_annotation_space(&mut self, child: BoxId, space: &ConstraintSpace, annotation_space: f32) -> FragmentId {
             let mut space = space.clone();
             space.set_annotation_space(annotation_space);
-            layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
+            self.ctx.layout_among_floats(child, &space, self.exclusions)
         }
 
         /// Empty space above a child's first line: its own padding, and the distance from its
@@ -1708,7 +1699,7 @@ mod inner {
 
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
-        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, mark: LayoutMark, mut fragment: FragmentId, mut intrinsic: IntrinsicSizes) {
+        fn place_in_flow(&mut self, child: BoxId, style: &BoxStyle, kind: BoxKind, plan: &InFlowPlan, mark: LayoutMark, mut fragment: FragmentId) {
             let child_is_solid = self.ctx.last_block_is_solid;
             let child_node = self.ctx.boxes.get(child).and_then(|node| node.node_id);
             let InFlowPlan { edges, space, avoid_floats, child_bfc, floats_before, .. } = plan;
@@ -1817,9 +1808,9 @@ mod inner {
                         self.layout_beside_floats(child, style, plan, mark, search_top, child_block)
                     };
                     let band_available = band.2 - band.1 + inline_margins.0 + inline_margins.1;
-                    let relaid = if let Some((beside_band, fragment, intrinsic)) = beside {
+                    let relaid = if let Some((beside_band, fragment)) = beside {
                         band = beside_band;
-                        Some((fragment, intrinsic))
+                        Some(fragment)
                     } else if (band_available - child_inline).abs() > FIT_SLACK {
                         self.ctx.take_back(mark);
                         Some(self.layout_in_band(child, &plan.space, band_available))
@@ -1827,7 +1818,7 @@ mod inner {
                         None
                     };
                     if let Some(relaid) = relaid {
-                        (fragment, intrinsic) = relaid;
+                        fragment = relaid;
                         if let Some(f) = self.ctx.fragments.get(fragment) {
                             margin = f.margin(self.ctx.fragments);
                             border_rect = f.border_rect;
@@ -1893,7 +1884,7 @@ mod inner {
                 let wanted = self.annotation_space_for(style, placed_border_top, edges, child_bfc);
                 if (wanted - space.annotation_space).abs() > 1e-3 {
                     self.ctx.take_back(mark);
-                    (fragment, intrinsic) = self.layout_with_annotation_space(child, space, wanted);
+                    fragment = self.layout_with_annotation_space(child, space, wanted);
                     self.ctx.fragments.set_margin(fragment, margin);
                     if let Some(f) = self.ctx.fragments.get(fragment) {
                         child_inline = if self.mode.is_vertical() { f.border_rect.height } else { f.border_rect.width };
@@ -1948,11 +1939,6 @@ mod inner {
             // negative. That adjustment only positions the box, not its overflow.
             let scroll_margin = logical_to_physical_margins(edges.logical.margin, self.mode, self.dir);
             self.include_child(fragment, scroll_margin, (rel_x, rel_y));
-            let outer_pb = logical_inline_extent(edges);
-            let outer_m = [margin_logical.inline_start.unwrap_or(0.0), margin_logical.inline_end.unwrap_or(0.0)];
-            let cmin = intrinsic.min_content.max(0.0) + outer_pb;
-            let cmax = intrinsic.max_content.max(intrinsic.min_content).max(0.0) + outer_pb;
-            self.intrinsic.add(style, outer_m, cmin, cmax, beside_floats(self.ctx, child, kind, style), self.dir);
         }
 
         /// How far a child moves so that the line of this item's marker, which shares the child's
@@ -2105,26 +2091,6 @@ mod inner {
             && edges.logical.border.block_start == 0.0 && edges.logical.border.block_end == 0.0
             && edges.logical.padding.block_start == 0.0 && edges.logical.padding.block_end == 0.0
             && !matches!(style.display, DisplayMode::Table | DisplayMode::InlineTable | DisplayMode::TableRowGroup | DisplayMode::TableRow | DisplayMode::TableCell)
-    }
-
-    fn layout_box_intrinsic(
-        ctx: &mut LayoutCtx<'_>,
-        box_id: BoxId,
-        space: &ConstraintSpace,
-        exclusions: &mut ExclusionSpace,
-    ) -> (FragmentId, IntrinsicSizes) {
-        let fragment = ctx.layout_among_floats(box_id, space, exclusions);
-        let w = ctx
-            .fragments
-            .get(fragment)
-            .map_or(0.0, |f| f.border_rect.width);
-        (
-            fragment,
-            IntrinsicSizes {
-                min_content: w,
-                max_content: w,
-            },
-        )
     }
 
     /// Height of the content box that `min-height` asks for, without percentages.
@@ -2446,7 +2412,7 @@ mod inner {
         (ms, me)
     }
 
-    fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, forced: Option<f32>, intrinsic: Option<IntrinsicSizes>, mode: WritingMode, justify: AlignValue, justify_safe: bool) -> InlinePlan {
+    fn resolve_inline(style: &BoxStyle, space: &ConstraintSpace, edges: &ResolvedEdges, intrinsic: Option<IntrinsicSizes>, mode: WritingMode, justify: AlignValue, justify_safe: bool) -> InlinePlan {
         let basis = inline_basis(space);
         let pb_inline = logical_inline_extent(edges);
         let inline_style = if mode.is_vertical() { style.height } else { style.width };
@@ -2455,9 +2421,6 @@ mod inner {
         let min = bound_auto(min_inline, Some(basis), pb_inline, style.box_sizing, 0.0, Some(basis)).unwrap_or(0.0).max(0.0);
         let max = bound_auto(max_inline, Some(basis), pb_inline, style.box_sizing, f32::INFINITY, Some(basis)).unwrap_or(f32::INFINITY).max(min);
         let (start, end) = (edges.logical.margin.inline_start, edges.logical.margin.inline_end);
-        if let Some(content) = forced {
-            return InlinePlan { content: content.max(min).min(max).max(0.0), margin_inline_start: start.unwrap_or(0.0), margin_inline_end: end.unwrap_or(0.0) };
-        }
         let orthogonal_auto = inline_style.is_auto_sizing() && space.orthogonal;
         let intrinsic_keyword = inline_style.is_intrinsic_size() || orthogonal_auto;
         let Some(explicit) = bound_content(inline_style, Some(basis), pb_inline, style.box_sizing) else {

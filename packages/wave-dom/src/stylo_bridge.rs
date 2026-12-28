@@ -2937,19 +2937,16 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
         remaining.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::COUNTERS | Damage::SLOTS);
     }
     if !animation_only {
-        if any_construct || (preserve_damage && prior_damage.contains(Damage::CONSTRUCT_BOX)) {
+        if any_construct {
             remaining.insert(Damage::CONSTRUCT_BOX);
         }
-        if any_layout || (preserve_damage && prior_damage.contains(Damage::LAYOUT)) {
+        if any_layout {
             remaining.insert(Damage::LAYOUT);
         }
-        if any_counters || (preserve_damage && prior_damage.contains(Damage::COUNTERS)) {
+        if any_counters {
             remaining.insert(Damage::COUNTERS);
         }
-        if preserve_damage && prior_damage.contains(Damage::SLOTS) {
-            remaining.insert(Damage::SLOTS);
-        }
-        if any_paint || prior_damage.contains(Damage::PAINT) {
+        if any_paint {
             remaining.insert(Damage::PAINT);
         }
     }
