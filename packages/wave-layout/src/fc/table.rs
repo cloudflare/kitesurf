@@ -2349,8 +2349,7 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
             .stacking_context(style.creates_stacking_context(false))
             .positioned(style.position != PositionKind::Static),
     );
-    ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
-    ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
+    // CSS Transforms: table columns and column groups are not transformable.
     ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
     ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
     ctx.fragments.append_child(grid_frag, frag);
@@ -3601,6 +3600,21 @@ mod tests {
             close(transform[5], height / 2.0);
         }
         assert_eq!(frags.transform(find_id(&frags, root, col)), None);
+    }
+
+    #[test]
+    fn table_columns_ignore_fixed_transforms() {
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(100.0), ..BoxStyle::default() });
+        let moved = BoxStyle::default().with_rare_field(|rare| {
+            rare.transform = Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]);
+        });
+        let col = add(&mut tree, Some(table), BoxKind::TableColumn, moved.clone());
+        let r = row(&mut tree, table, moved);
+        cell(&mut tree, r, px(100.0, 10.0), 1, 1);
+        let (frags, root) = layout(&tree, table);
+        assert_eq!(frags.transform(find_id(&frags, root, col)), None);
+        assert_eq!(frags.transform(find_id(&frags, root, r)), Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
     }
 
     #[test]

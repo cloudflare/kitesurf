@@ -972,7 +972,6 @@ impl AnchorRare {
 /// Rare style fields that most boxes with a rare style never set.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ColdRare {
-    pub transform_perspective: Option<Box<[f32; 16]>>,
     pub content_text: Option<String>,
     pub content_pieces: Box<[ContentPiece]>,
     pub content_none: bool,
@@ -1223,13 +1222,20 @@ impl DerefMut for RareBoxStyle {
     }
 }
 
-/// Deferred transform coefficients in border-box width and height.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Transform operations kept until the used border-box size is known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformOps {
+    transform: style::values::computed::Transform,
+    translate: Translate,
+    rotate: Rotate,
+    scale: Scale,
+}
+
+/// Deferred transform operations and origin, sampled once for hashing.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeferredTransform {
-    c: [f32; 16],
-    w: [f32; 16],
-    h: [f32; 16],
-    is_3d: bool,
+    ops: TransformOps,
+    sample: [f32; 16],
     origin_pct: [f32; 2],
     origin_px: [f32; 2],
 }
@@ -1248,8 +1254,8 @@ struct TransformState {
 struct DeferredSlot(Option<Box<TransformState>>);
 
 impl DeferredSlot {
-    fn deferred(&self) -> Option<DeferredTransform> {
-        self.0.as_deref().map(|state| state.deferred)
+    fn deferred(&self) -> Option<&DeferredTransform> {
+        self.0.as_deref().map(|state| &state.deferred)
     }
 }
 
@@ -1755,11 +1761,7 @@ impl BoxStyle {
     /// Full transform matrix, when it has a perspective row.
     #[inline]
     pub fn transform_perspective(&self) -> Option<[f32; 16]> {
-        let rare = self.rare.as_ref()?;
-        if let Some(resolved) = self.deferred_state(|state| state.resolved_perspective.get()) {
-            return resolved;
-        }
-        rare.transform_perspective.as_deref().copied()
+        self.deferred_state(|state| state.resolved_perspective.get())?
     }
 
     /// Transform origin as fractions of the border box.
@@ -1782,11 +1784,18 @@ impl BoxStyle {
             return;
         };
         {
-            let deferred = state.deferred;
-            let mut matrix = [0.0f32; 16];
-            for i in 0..16 {
-                matrix[i] = deferred.c[i] + deferred.w[i] * width + deferred.h[i] * height;
-            }
+            let deferred = &state.deferred;
+            let Some((matrix, is_3d)) = compose_transform_mat4(
+                &deferred.ops.transform,
+                &deferred.ops.translate,
+                &deferred.ops.rotate,
+                &deferred.ops.scale,
+                (Some(width), Some(height)),
+            ) else {
+                state.resolved.set(None);
+                state.resolved_perspective.set(None);
+                return;
+            };
             let mut origin_pct = deferred.origin_pct;
             let resolved = if matrix[3] != 0.0 || matrix[7] != 0.0 {
                 state.resolved_perspective.set(Some(conjugate_mat4_origin(
@@ -1798,7 +1807,7 @@ impl BoxStyle {
             } else {
                 state.resolved_perspective.set(None);
                 project_mat4(&matrix).map(|projected| {
-                    if deferred.is_3d {
+                    if is_3d {
                         let ox = origin_pct[0] * width + deferred.origin_px[0];
                         let oy = origin_pct[1] * height + deferred.origin_px[1];
                         origin_pct = [0.0, 0.0];
@@ -2259,7 +2268,6 @@ impl StyleHash for CounterStyle {
 
 impl Hash for ColdRare {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.transform_perspective.style_hash(state);
         self.content_text.style_hash(state);
         self.content_pieces.style_hash(state);
         self.content_none.style_hash(state);
@@ -2290,10 +2298,7 @@ impl Hash for ColdRare {
 
 impl Hash for DeferredTransform {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.c.style_hash(state);
-        self.w.style_hash(state);
-        self.h.style_hash(state);
-        self.is_3d.style_hash(state);
+        self.sample.style_hash(state);
         self.origin_pct.style_hash(state);
         self.origin_px.style_hash(state);
     }
@@ -2301,7 +2306,10 @@ impl Hash for DeferredTransform {
 
 impl Hash for DeferredSlot {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.deferred().style_hash(state);
+        self.deferred().is_some().style_hash(state);
+        if let Some(deferred) = self.deferred() {
+            deferred.style_hash(state);
+        }
     }
 }
 /// Whether an inline box paints a background, an outline or a box shadow of its own.
@@ -2595,92 +2603,47 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let (origin_px_x, origin_pct_x) = origin_parts(&transform_origin.horizontal);
     let (origin_px_y, origin_pct_y) = origin_parts(&transform_origin.vertical);
     let transform_origin_px = [origin_px_x, origin_px_y];
-    let mut transform_origin_pct = [origin_pct_x, origin_pct_y];
+    let transform_origin_pct = [origin_pct_x, origin_pct_y];
     let mut transform_state: Option<TransformState> = None;
-    let mut transform_perspective: Option<Box<[f32; 16]>> = None;
     let transform = if transform_list_has {
-        let reference_size = transform_reference_size(
-            width,
-            height,
-            &padding_values,
-            &border_values,
-            box_sizing(*cv.get_box_sizing()),
-        );
-        compose_transform_mat4(
+        let static_matrix = compose_transform_mat4(
             &box_style.transform,
             &box_style.translate,
             &box_style.rotate,
             &box_style.scale,
-            (Some(0.0), Some(0.0)),
+            (None, None),
         )
-        .and_then(|(base, is_3d)| {
-            let (width_matrix, _) = compose_transform_mat4(
-                &box_style.transform,
-                &box_style.translate,
-                &box_style.rotate,
-                &box_style.scale,
-                (Some(1.0), Some(0.0)),
-            )?;
-            let (height_matrix, _) = compose_transform_mat4(
-                &box_style.transform,
-                &box_style.translate,
-                &box_style.rotate,
-                &box_style.scale,
-                (Some(0.0), Some(1.0)),
-            )?;
-            let mut coeff_w = [0.0f32; 16];
-            let mut coeff_h = [0.0f32; 16];
-            for i in 0..16 {
-                coeff_w[i] = width_matrix[i] - base[i];
-                coeff_h[i] = height_matrix[i] - base[i];
-            }
-            let has_percent = coeff_w.iter().chain(&coeff_h).any(|&v| v != 0.0);
-            if let (Some(width), Some(height)) = reference_size {
-                let mut matrix = base;
-                for i in 0..16 {
-                    matrix[i] += coeff_w[i] * width + coeff_h[i] * height;
-                }
-                if matrix[3] != 0.0 || matrix[7] != 0.0 {
-                    transform_perspective = Some(Box::new(conjugate_mat4_origin(
-                        &matrix,
-                        transform_origin_px[0],
-                        transform_origin_px[1],
-                    )));
-                    return None;
-                }
-                let projected = project_mat4(&matrix)?;
-                if is_3d {
-                    let ox = transform_origin_pct[0] * width + transform_origin_px[0];
-                    let oy = transform_origin_pct[1] * height + transform_origin_px[1];
-                    transform_origin_pct = [0.0, 0.0];
-                    return Some(mul_matrix(
-                        [1.0, 0.0, 0.0, 1.0, ox, oy],
-                        mul_matrix(projected, [1.0, 0.0, 0.0, 1.0, -ox, -oy]),
-                    ));
-                }
-                Some(conjugate_origin_px(projected, transform_origin_px))
-            } else if has_percent || is_3d || base[3] != 0.0 || base[7] != 0.0 {
-                transform_state = Some(TransformState {
-                    deferred: DeferredTransform {
-                        c: base,
-                        w: coeff_w,
-                        h: coeff_h,
-                        is_3d,
-                        origin_pct: transform_origin_pct,
-                        origin_px: transform_origin_px,
+        .filter(|(matrix, is_3d)| !*is_3d && matrix[3] == 0.0 && matrix[7] == 0.0);
+        if let Some((matrix, _)) = static_matrix {
+            project_mat4(&matrix)
+                .map(|projected| conjugate_origin_px(projected, transform_origin_px))
+        } else if let Some((matrix, _)) = compose_transform_mat4(
+            &box_style.transform,
+            &box_style.translate,
+            &box_style.rotate,
+            &box_style.scale,
+            (Some(100.0), Some(50.0)),
+        ) {
+            transform_state = Some(TransformState {
+                deferred: DeferredTransform {
+                    ops: TransformOps {
+                        transform: box_style.transform.clone(),
+                        translate: box_style.translate.clone(),
+                        rotate: box_style.rotate.clone(),
+                        scale: box_style.scale.clone(),
                     },
-                    resolved: Cell::new(None),
-                    resolved_perspective: Cell::new(None),
-                    origin_pct: Cell::new(transform_origin_pct),
-                });
-                None
-            } else {
-                Some(conjugate_origin_px(
-                    project_mat4(&base)?,
-                    transform_origin_px,
-                ))
-            }
-        })
+                    sample: matrix,
+                    origin_pct: transform_origin_pct,
+                    origin_px: transform_origin_px,
+                },
+                resolved: Cell::new(None),
+                resolved_perspective: Cell::new(None),
+                origin_pct: Cell::new(transform_origin_pct),
+            });
+            None
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2762,7 +2725,6 @@ pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
     let break_inside_value = break_within(box_style.break_inside);
     let rare = {
         let cold = shared_cold(ColdRare {
-            transform_perspective,
             content_text,
             content_pieces,
             content_none,
@@ -3185,42 +3147,6 @@ fn mul_matrix(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     ]
 }
 
-#[inline(never)]
-fn transform_reference_size(
-    width: LengthPctAuto,
-    height: LengthPctAuto,
-    padding: &[LengthPct; 4],
-    border: &[f32; 4],
-    sizing: BoxSizing,
-) -> (Option<f32>, Option<f32>) {
-    let px = |value: LengthPct| match value {
-        LengthPct::Px(px) => Some(px),
-        LengthPct::Calc { px, pct } if pct == 0.0 => Some(px),
-        _ => None,
-    };
-    let definite = |value: LengthPctAuto| match value {
-        LengthPctAuto::Px(px) => Some(px),
-        LengthPctAuto::Calc { px, pct } if pct == 0.0 => Some(px),
-        _ => None,
-    };
-    let (Some(width), Some(height)) = (definite(width), definite(height)) else {
-        return (None, None);
-    };
-    if sizing == BoxSizing::BorderBox {
-        return (Some(width), Some(height));
-    }
-    let (Some(pl), Some(pr)) = (px(padding[3]), px(padding[1])) else {
-        return (None, None);
-    };
-    let (Some(pt), Some(pb)) = (px(padding[0]), px(padding[2])) else {
-        return (None, None);
-    };
-    (
-        Some(width + pl + pr + border[3] + border[1]),
-        Some(height + pt + pb + border[0] + border[2]),
-    )
-}
-
 pub(crate) type Mat4 = [f32; 16];
 const IDENTITY4: Mat4 = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -3313,18 +3239,9 @@ fn rotation_mat4(x: f32, y: f32, z: f32, radians: f32) -> Mat4 {
 }
 
 fn resolve_lp(lp: &LengthPercentage, basis: Option<f32>) -> Option<f32> {
-    match lp.unpack() {
-        Unpacked::Length(length) => Some(length.px()),
-        Unpacked::Percentage(percentage) => basis.map(|basis| percentage.0 * basis),
-        Unpacked::Calc(calc) => match calc_length_pct(calc) {
-            LengthPct::Px(px) => Some(px),
-            LengthPct::Percent(pct) => basis.map(|basis| pct * basis),
-            LengthPct::Calc { px, pct } if pct == 0.0 => Some(px),
-            LengthPct::Calc { px, pct } => basis.map(|basis| px + pct * basis),
-            LengthPct::MinConstPct { px, pct } => basis.map(|basis| px.min(pct * basis)),
-            LengthPct::MaxConstPct { px, pct } => basis.map(|basis| px.max(pct * basis)),
-            LengthPct::CalcExpr(index) => basis.map(|basis| resolve_calc_expr(index, basis)),
-        },
+    match basis {
+        Some(basis) => Some(lp.resolve(Length::new(basis)).px()),
+        None => lp.to_length().map(|length| length.px()),
     }
 }
 
