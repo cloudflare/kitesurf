@@ -10,7 +10,7 @@ use wind::error::JsError;
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element, get_property, is_callable, own_enumerable_keys};
+use wind::vm::{Vm, get_element, get_own_property_desc, is_callable, own_property_keys};
 
 use crate::binding_macros::IntoJs;
 use crate::idl::BindingContext;
@@ -357,16 +357,35 @@ pub(super) fn headers_from_init(
             pairs.push((name, value));
         }
     } else {
-        let keys = own_enumerable_keys(vm, host, init)?;
+        let keys = own_property_keys(vm, host, init)?;
+        let mut raw_pairs: Vec<(String, String)> = Vec::new();
         for key in keys {
-            let Some(sid) = key.as_string() else {
+            let Some(desc) = get_own_property_desc(vm, host, init, key)? else {
                 continue;
             };
-            let key_text = vm.heap.strings.to_rust_string_lossy(sid);
-            let atom = vm.intern(&key_text);
-            let prop_value = get_property(vm, host, init, atom)?;
-            let name = normalize_header_name(&key_text)?;
+            if desc.enumerable != Some(true) {
+                continue;
+            }
+            if key.is_symbol() {
+                return Err(type_error("Cannot convert a Symbol value to a string"));
+            }
+            let key_text = if let Some(sid) = key.as_string() {
+                vm.heap.strings.to_rust_string_lossy(sid)
+            } else {
+                value_to_string(vm, host, key)?
+            };
+            if key_text.chars().any(|c| (c as u32) > 0xFF) {
+                return Err(type_error("Header name contains invalid characters"));
+            }
+            let prop_value = get_element(vm, host, init, key)?;
             let raw_value = value_to_string(vm, host, prop_value)?;
+            if raw_value.chars().any(|c| (c as u32) > 0xFF) {
+                return Err(type_error("Header value contains invalid characters"));
+            }
+            raw_pairs.push((key_text, raw_value));
+        }
+        for (key_text, raw_value) in raw_pairs {
+            let name = normalize_header_name(&key_text)?;
             let value = normalize_header_value(&raw_value)?;
             pairs.push((name, value));
         }
@@ -405,10 +424,122 @@ fn is_request_guarded(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) 
         .unwrap_or(false)
 }
 
+fn is_no_cors_guarded(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> bool {
+    get_hidden(vm, host, obj, "__ks_no_cors_guard")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false)
+}
+
 fn is_response_guarded(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> bool {
     get_hidden(vm, host, obj, "__ks_response_guard")
         .map(|value| to_bool(vm, value))
         .unwrap_or(false)
+}
+
+fn is_cors_safelisted_request_header_name(name: &str) -> bool {
+    matches!(
+        name,
+        "accept" | "accept-language" | "content-language" | "content-type" | "range"
+    )
+}
+
+fn is_cors_unsafe_header_byte(byte: u8) -> bool {
+    (byte < 0x20 && byte != 0x09)
+        || matches!(
+            byte,
+            0x22 | 0x28
+                | 0x29
+                | 0x3A
+                | 0x3C
+                | 0x3E
+                | 0x3F
+                | 0x40
+                | 0x5B
+                | 0x5C
+                | 0x5D
+                | 0x7B
+                | 0x7D
+                | 0x7F
+        )
+}
+
+fn is_language_value_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'=')
+}
+
+fn is_safelisted_content_type(value: &str) -> bool {
+    let essence = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+    )
+}
+
+fn is_simple_range_header_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("bytes=") else {
+        return false;
+    };
+    let Some((start, end)) = rest.split_once('-') else {
+        return false;
+    };
+    if start.is_empty() && end.is_empty() {
+        return false;
+    }
+    if !start.bytes().all(|b| b.is_ascii_digit()) || !end.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !start.is_empty() && !end.is_empty() {
+        return match (start.parse::<u64>(), end.parse::<u64>()) {
+            (Ok(s), Ok(e)) => s <= e,
+            _ => false,
+        };
+    }
+    true
+}
+
+fn is_cors_safelisted_request_header(name: &str, value: &str) -> bool {
+    if !is_cors_safelisted_request_header_name(name) {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(value.len());
+    for ch in value.chars() {
+        if (ch as u32) > 0xFF {
+            return false;
+        }
+        bytes.push(ch as u8);
+    }
+    if bytes.len() > 128 {
+        return false;
+    }
+    match name {
+        "accept" => !bytes.iter().any(|&b| is_cors_unsafe_header_byte(b)),
+        "accept-language" | "content-language" => bytes.iter().all(|&b| is_language_value_byte(b)),
+        "content-type" => {
+            !bytes.iter().any(|&b| is_cors_unsafe_header_byte(b))
+                && is_safelisted_content_type(value)
+        }
+        "range" => is_simple_range_header_value(value),
+        _ => false,
+    }
+}
+
+fn cors_combined_value(pairs: &[(String, String)], name: &str, value: &str) -> String {
+    let existing: Vec<&str> = pairs
+        .iter()
+        .filter(|(k, _)| k.as_str() == name)
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if existing.is_empty() {
+        value.to_owned()
+    } else {
+        format!("{}, {value}", existing.join(", "))
+    }
 }
 
 fn is_forbidden_response_header_name(name: &str) -> bool {
@@ -452,6 +583,12 @@ impl HeadersIdl for HeadersBinding<'_> {
                 return Ok(());
             }
             let mut pairs = headers_entries(vm, host, obj)?;
+            if is_no_cors_guarded(vm, host, obj) {
+                let combined = cors_combined_value(&pairs, &name, &value);
+                if !is_cors_safelisted_request_header(&name, &combined) {
+                    return Ok(());
+                }
+            }
             pairs.push((name, value));
             headers_store(vm, host, obj, &pairs)
         })
@@ -465,6 +602,9 @@ impl HeadersIdl for HeadersBinding<'_> {
                 return Ok(());
             }
             if is_response_guarded(vm, host, obj) && is_forbidden_response_header_name(&name) {
+                return Ok(());
+            }
+            if is_no_cors_guarded(vm, host, obj) && !is_cors_safelisted_request_header_name(&name) {
                 return Ok(());
             }
             let mut pairs = headers_entries(vm, host, obj)?;
@@ -521,6 +661,11 @@ impl HeadersIdl for HeadersBinding<'_> {
                 return Ok(());
             }
             if is_response_guarded(vm, host, obj) && is_forbidden_response_header_name(&name) {
+                return Ok(());
+            }
+            if is_no_cors_guarded(vm, host, obj)
+                && !is_cors_safelisted_request_header(&name, &value)
+            {
                 return Ok(());
             }
             let pairs = headers_entries(vm, host, obj)?;
@@ -754,4 +899,46 @@ pub(super) fn install_headers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_data(vm, host, iter_proto, "next", next_fn, true, true, true);
     install_symbol_method(vm, host, iter_proto, "iterator", iter_self);
     let _ = registry_set(vm, host, "headersIterProto", Value::from_object(iter_proto));
+    crate::register_late_install(install_request_no_cors_marker);
 }
+
+fn install_request_no_cors_marker(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let _ = vm.eval_source(REQUEST_NO_CORS_WRAPPER_JS, host);
+}
+
+const REQUEST_NO_CORS_WRAPPER_JS: &str = r#"(function(g){
+var Orig = g.Request;
+if (typeof Orig !== "function" || Orig.__ks_no_cors_wrapped) { return; }
+function KsRequest(input, init) {
+  if (!(this instanceof KsRequest)) {
+    throw new TypeError("Failed to construct 'Request': Please use the 'new' operator");
+  }
+  var r = new Orig(input, init);
+  try {
+    if (r && r.mode === "no-cors" && r.headers) {
+      Object.defineProperty(r.headers, "__ks_no_cors_guard", {
+        value: true, configurable: true
+      });
+    }
+  } catch (e) {}
+  return r;
+}
+KsRequest.prototype = Orig.prototype;
+try {
+  Object.defineProperty(Orig.prototype, "constructor", {
+    value: KsRequest, writable: true, configurable: true
+  });
+} catch (e) {}
+Object.defineProperty(KsRequest, "name", { value: "Request", configurable: true });
+Object.defineProperty(KsRequest, "length", { value: Orig.length, configurable: true });
+var names = Object.getOwnPropertyNames(Orig);
+for (var i = 0; i < names.length; i++) {
+  var k = names[i];
+  if (k === "prototype" || k === "length" || k === "name") { continue; }
+  try {
+    Object.defineProperty(KsRequest, k, Object.getOwnPropertyDescriptor(Orig, k));
+  } catch (e) {}
+}
+Object.defineProperty(KsRequest, "__ks_no_cors_wrapped", { value: true });
+g.Request = KsRequest;
+})(globalThis);"#;

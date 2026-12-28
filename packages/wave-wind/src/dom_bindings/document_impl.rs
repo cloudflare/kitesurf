@@ -220,6 +220,8 @@ pub(super) fn implementation_create_html_document(
     set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
     let ct = str_value(vm, "text/html");
     set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    let charset = str_value(vm, "UTF-8");
+    set_internal(vm, host, doc_val, "__ks_character_set", charset);
     for child in node_children(vm, doc_node) {
         set_owner_document_recursive(vm, host, child, doc_val);
     }
@@ -300,6 +302,8 @@ pub(super) fn implementation_create_document(
     };
     let ct = str_value(vm, content_type);
     set_internal(vm, host, doc_val, "__ks_content_type", ct);
+    let charset = str_value(vm, "UTF-8");
+    set_internal(vm, host, doc_val, "__ks_character_set", charset);
     if let Some((dt_node, dt_val)) = doctype_node {
         if let Some(old_parent) = parent_of(vm, dt_node) {
             with_state_mut(|s| {
@@ -326,11 +330,7 @@ pub(super) fn implementation_create_document(
             Some(_) => NamespaceId::Custom,
             None => NamespaceId::None,
         };
-        let local_name = if ns_id == NamespaceId::Html {
-            LocalName::from(local.to_ascii_lowercase())
-        } else {
-            LocalName::from(local.as_str())
-        };
+        let local_name = LocalName::from(local.as_str());
         let prefix_atom = prefix.as_deref().map(markup5ever::Prefix::from);
         let el = with_state_mut(|s| {
             let el = s.page.doc.create_element(local_name, ns_id, prefix_atom);
@@ -348,6 +348,74 @@ pub(super) fn implementation_create_document(
         set_internal(vm, host, el_val, "__ks_owner_document", doc_val);
     }
     Ok(doc_val)
+}
+
+fn is_valid_xml_name_utf16(units: &[u16]) -> bool {
+    let mut index = 0usize;
+    let mut first = true;
+    while index < units.len() {
+        let unit = units[index];
+        let ch = if (0xD800..=0xDBFF).contains(&unit) {
+            let Some(&low) = units.get(index + 1) else {
+                return false;
+            };
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return false;
+            }
+            index += 2;
+            let code = 0x10000 + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+            char::from_u32(code).unwrap_or('\u{FFFD}')
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        } else {
+            index += 1;
+            char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')
+        };
+        if first {
+            if !super::document_nodes::is_xml_name_start(ch) {
+                return false;
+            }
+            first = false;
+        } else if !super::document_nodes::is_xml_name_char(ch) {
+            return false;
+        }
+    }
+    !first
+}
+
+pub(super) fn create_processing_instruction_checked(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if args.len() < 2 {
+        return Err(type_error(
+            "createProcessingInstruction requires 2 arguments",
+        ));
+    }
+    let target_units = super::character_data::value_to_utf16(vm, host, arg(args, 0));
+    if !is_valid_xml_name_utf16(&target_units) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The target provided is not a valid XML name.",
+        ));
+    }
+    let data_units = super::character_data::value_to_utf16(vm, host, arg(args, 1));
+    if data_units
+        .windows(2)
+        .any(|pair| pair[0] == 0x003F && pair[1] == 0x003E)
+    {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidCharacterError",
+            "The data provided contains '?>'.",
+        ));
+    }
+    super::document_nodes::doc_create_processing_instruction(vm, host, this, args)
 }
 
 pub(super) fn install_document_impl_proto(

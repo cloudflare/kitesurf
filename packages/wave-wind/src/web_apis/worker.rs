@@ -5,12 +5,14 @@
 //! Dedicated `Worker` constructor, message posting and incoming event delivery.
 
 use wind::error::JsError;
+use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
 use crate::state::{
-    WorkerOutboundEvent, install_ctor, install_method, make_proto, with_state, with_state_mut,
+    WorkerOutboundEvent, install_ctor, install_method, make_proto, type_error, with_state,
+    with_state_mut,
 };
 
 use super::helpers::{
@@ -20,6 +22,7 @@ use super::helpers::{
 use super::event_init::create_event_obj;
 use super::event_dispatch::dispatch_object_event;
 use super::dom_exception::throw_dom_exception;
+use super::messaging::clone_message_with_transfer_arg;
 
 /// One incoming worker event delivered by `__ks.deliverWorkerEvent`.
 pub(crate) struct WorkerEventDelivery<'a> {
@@ -93,9 +96,17 @@ fn record_worker_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: u32, name: 
 pub(super) fn worker_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    let constructed = this
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::NativeFn);
+    if !constructed {
+        return Err(type_error(
+            "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        ));
+    }
     if args.is_empty() {
         return Err(throw_dom_exception(
             vm,
@@ -141,12 +152,18 @@ pub(super) fn worker_post_message(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present.",
+        ));
+    }
     let obj = this_obj(this)?;
     let Some(worker_id) = worker_id_of(vm, host, obj)? else {
         return Ok(Value::UNDEFINED);
     };
     let data = arg(args, 0);
-    let data_json = json_stringify(vm, host, data).unwrap_or_else(|| "null".to_owned());
+    let cloned = clone_message_with_transfer_arg(vm, host, data, arg(args, 1))?;
+    let data_json = json_stringify(vm, host, cloned).unwrap_or_else(|| "null".to_owned());
     with_state_mut(|s| {
         s.worker_events.push(WorkerOutboundEvent::PostMessage {
             worker_id,

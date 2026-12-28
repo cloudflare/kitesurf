@@ -10,7 +10,7 @@ use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::module::runtime::{error_value, take_thrown_value};
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_own_property_desc, is_callable};
+use wind::vm::{Vm, delete_property, get_element, get_own_property_desc, is_callable};
 
 use crate::events::{TargetKey, event_category_bit, invoke_listener};
 use crate::state::{
@@ -20,9 +20,9 @@ use crate::strings::with_js_str;
 use crate::traits::{WaveElement, WaveNode};
 
 use super::helpers::{
-    arg, arg_string, bool_val, get_hidden, get_prop_bool, get_prop_named, global_object_value,
-    proto_of_global, set_hidden, set_prop_named, str_value, to_bool, value_to_string,
-    wrap_node_value,
+    arg, arg_string, array_len, bool_val, define_hidden, define_prop, get_hidden, get_prop_bool,
+    get_prop_named, global_object_value, new_object_with_proto, proto_of_global, registry_get,
+    registry_set, set_hidden, set_prop_named, str_value, to_bool, value_to_string, wrap_node_value,
 };
 use super::event_init::create_event_obj;
 use super::event_overrides::{compile_event_handler, perform_click_on_node};
@@ -131,8 +131,157 @@ pub(super) fn install_event_listener_spec_overrides(vm: &mut Vm, host: &mut dyn 
     }
 }
 
-// Reads listener options before rejecting a null callback so option getters fire per WebIDL.
-fn et_add_event_listener_spec(
+#[derive(Clone)]
+struct ListenerMeta {
+    event_type: String,
+    capture: bool,
+    once: bool,
+    passive: bool,
+    callback: Value,
+}
+
+fn read_listener_metas(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Vec<ListenerMeta>, JsError> {
+    let array = get_hidden(vm, host, obj, "__ks_listener_metas")?;
+    if !array.is_object() {
+        return Ok(Vec::new());
+    }
+    let len = array_len(vm, host, array);
+    let mut out = Vec::with_capacity(len / 5);
+    let mut i = 0;
+    while i + 4 < len {
+        let t = get_element(vm, host, array, Value::from_i32(i as i32))?;
+        let event_type = value_to_string(vm, host, t)?;
+        let c = get_element(vm, host, array, Value::from_i32((i + 1) as i32))?;
+        let o = get_element(vm, host, array, Value::from_i32((i + 2) as i32))?;
+        let p = get_element(vm, host, array, Value::from_i32((i + 3) as i32))?;
+        let callback = get_element(vm, host, array, Value::from_i32((i + 4) as i32))?;
+        out.push(ListenerMeta {
+            event_type,
+            capture: to_bool(vm, c),
+            once: to_bool(vm, o),
+            passive: to_bool(vm, p),
+            callback,
+        });
+        i += 5;
+    }
+    Ok(out)
+}
+
+fn write_listener_metas(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    metas: &[ListenerMeta],
+) -> Result<(), JsError> {
+    let mut flat = Vec::with_capacity(metas.len() * 5);
+    for meta in metas {
+        flat.push(str_value(vm, &meta.event_type));
+        flat.push(bool_val(meta.capture));
+        flat.push(bool_val(meta.once));
+        flat.push(bool_val(meta.passive));
+        flat.push(meta.callback);
+    }
+    let array = make_js_array(vm, host, &flat, None);
+    define_hidden(vm, host, obj, "__ks_listener_metas", array);
+    Ok(())
+}
+
+fn find_meta(
+    metas: &[ListenerMeta],
+    event_type: &str,
+    callback: Value,
+    capture: bool,
+) -> Option<usize> {
+    metas.iter().position(|meta| {
+        meta.event_type.as_str() == event_type
+            && meta.callback == callback
+            && meta.capture == capture
+    })
+}
+
+fn remove_listener_on_target(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: Value,
+    event_type: &str,
+    callback: Value,
+    capture: bool,
+) -> Result<(), JsError> {
+    if let Some(key) = target_key_for_value(vm, target) {
+        let atom = vm.intern(event_type);
+        with_state_mut(|s| {
+            s.events.remove_listener(key, atom, callback, capture);
+        });
+    }
+    if let Some(obj) = target.as_object() {
+        let mut metas = read_listener_metas(vm, host, obj)?;
+        if let Some(index) = find_meta(&metas, event_type, callback, capture) {
+            metas.remove(index);
+            write_listener_metas(vm, host, obj, &metas)?;
+        }
+    }
+    Ok(())
+}
+
+fn abort_listener_forward(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(obj) = this.as_object() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let target = get_hidden(vm, host, obj, "__ks_abort_target")?;
+    let type_val = get_hidden(vm, host, obj, "__ks_abort_type")?;
+    let capture_val = get_hidden(vm, host, obj, "__ks_abort_capture")?;
+    let capture = to_bool(vm, capture_val);
+    let callback = get_hidden(vm, host, obj, "__ks_abort_callback")?;
+    let event_type = value_to_string(vm, host, type_val)?;
+    remove_listener_on_target(vm, host, target, &event_type, callback, capture)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn register_abort_listener(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    signal: Value,
+    target: Value,
+    event_type: &str,
+    callback: Value,
+    capture: bool,
+) -> Result<(), JsError> {
+    let Some(signal_obj) = signal.as_object() else {
+        return Ok(());
+    };
+    let listener = new_object_with_proto(vm, None);
+    let handler_atom = vm.intern("__ks_abortForward");
+    let handler = vm.register_native(handler_atom, abort_listener_forward);
+    define_prop(vm, host, listener, "handleEvent", handler);
+    define_hidden(vm, host, listener, "__ks_abort_target", target);
+    let type_val = str_value(vm, event_type);
+    define_hidden(vm, host, listener, "__ks_abort_type", type_val);
+    define_hidden(vm, host, listener, "__ks_abort_capture", bool_val(capture));
+    define_hidden(vm, host, listener, "__ks_abort_callback", callback);
+    let listener_val = Value::from_object(listener);
+    let key = if vm.global_object == Some(signal_obj) {
+        TargetKey::Window
+    } else {
+        TargetKey::Object(signal_obj)
+    };
+    let atom = vm.intern("abort");
+    with_state_mut(|s| {
+        s.events
+            .add_listener(key, atom, "abort", listener_val, false, false, false);
+    });
+    Ok(())
+}
+
+pub(super) fn add_event_listener_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -145,30 +294,59 @@ fn et_add_event_listener_spec(
     let callback = arg(args, 1);
     let options = arg(args, 2);
     let (capture, once, passive, signal) = if options.is_object() {
-        (
-            get_prop_bool(vm, host, options, "capture"),
-            get_prop_bool(vm, host, options, "once"),
-            get_prop_bool(vm, host, options, "passive"),
-            get_prop_named(vm, host, options, "signal").unwrap_or(Value::UNDEFINED),
-        )
+        let capture = get_prop_bool(vm, host, options, "capture");
+        let once = get_prop_bool(vm, host, options, "once");
+        let passive = get_prop_bool(vm, host, options, "passive");
+        let signal = get_prop_named(vm, host, options, "signal").unwrap_or(Value::UNDEFINED);
+        (capture, once, passive, signal)
     } else {
         (to_bool(vm, options), false, false, Value::UNDEFINED)
     };
+    if !signal.is_undefined() && !signal.is_object() {
+        return Err(type_error("signal must be an AbortSignal"));
+    }
     if callback.is_nullish() || (!callback.is_object() && !is_callable(vm, callback)) {
+        return Ok(Value::UNDEFINED);
+    }
+    if event_type.is_empty() {
         return Ok(Value::UNDEFINED);
     }
     if signal.is_object() && get_prop_bool(vm, host, signal, "aborted") {
         return Ok(Value::UNDEFINED);
     }
-    let atom = vm.intern(&event_type);
-    with_state_mut(|s| {
-        s.events
-            .add_listener(key, atom, &event_type, callback, capture, once, passive);
-    });
+    let target_obj = this.as_object();
+    let mut metas = match target_obj {
+        Some(obj) => read_listener_metas(vm, host, obj)?,
+        None => Vec::new(),
+    };
+    let mut added = false;
+    if find_meta(&metas, &event_type, callback, capture).is_none() {
+        let atom = vm.intern(&event_type);
+        with_state_mut(|s| {
+            s.events
+                .add_listener(key, atom, &event_type, callback, capture, false, passive);
+        });
+        if target_obj.is_some() {
+            metas.push(ListenerMeta {
+                event_type: event_type.clone(),
+                capture,
+                once,
+                passive,
+                callback,
+            });
+            if let Some(obj) = target_obj {
+                write_listener_metas(vm, host, obj, &metas)?;
+            }
+            added = true;
+        }
+    }
+    if added && signal.is_object() {
+        register_abort_listener(vm, host, signal, this, &event_type, callback, capture)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
-fn et_remove_event_listener_spec(
+pub(super) fn remove_event_listener_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -189,7 +367,32 @@ fn et_remove_event_listener_spec(
     with_state_mut(|s| {
         s.events.remove_listener(key, atom, callback, capture);
     });
+    if let Some(obj) = this.as_object() {
+        let mut metas = read_listener_metas(vm, host, obj)?;
+        if let Some(index) = find_meta(&metas, &event_type, callback, capture) {
+            metas.remove(index);
+            write_listener_metas(vm, host, obj, &metas)?;
+        }
+    }
     Ok(Value::UNDEFINED)
+}
+
+fn et_add_event_listener_spec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    add_event_listener_impl(vm, host, this, args)
+}
+
+fn et_remove_event_listener_spec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    remove_event_listener_impl(vm, host, this, args)
 }
 
 pub(super) fn invoke_window_onerror(
@@ -229,6 +432,49 @@ pub(super) fn report_uncaught_error(
     let _ = dispatch_window_event_value(vm, host, event);
 }
 
+fn passive_noop_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+    let existing = registry_get(vm, host, "passiveNoop")?;
+    if is_callable(vm, existing) {
+        return Ok(existing);
+    }
+    let atom = vm.intern("preventDefault");
+    let func = vm.register_native(atom, passive_prevent_default_noop);
+    registry_set(vm, host, "passiveNoop", func)?;
+    Ok(func)
+}
+
+fn passive_prevent_default_noop(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+fn invoke_passive_listener(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    listener: Value,
+    current: Value,
+    event_val: Value,
+) -> Result<Value, JsError> {
+    let Some(obj) = event_val.as_object() else {
+        return invoke_event_listener(vm, host, listener, current, event_val);
+    };
+    let saved = get_prop_named(vm, host, event_val, "defaultPrevented").unwrap_or(Value::FALSE);
+    let noop = passive_noop_value(vm, host)?;
+    define_prop(vm, host, obj, "preventDefault", noop);
+    define_prop(vm, host, obj, "returnValue", bool_val(!to_bool(vm, saved)));
+    let result = invoke_event_listener(vm, host, listener, current, event_val);
+    let pd_atom = vm.intern("preventDefault");
+    let rv_atom = vm.intern("returnValue");
+    let _ = delete_property(vm, host, event_val, pd_atom);
+    let _ = delete_property(vm, host, event_val, rv_atom);
+    let _ = set_prop_named(vm, host, event_val, "defaultPrevented", saved);
+    result
+}
+
 pub(super) fn dispatch_invoke_pass(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -254,14 +500,48 @@ pub(super) fn dispatch_invoke_pass(
     } else {
         None
     };
+    let initial_metas = current
+        .as_object()
+        .and_then(|obj| read_listener_metas(vm, host, obj).ok())
+        .unwrap_or_default();
     let mut stop = false;
     for &listener in &listeners {
         if event_stop_immediate_flag(vm, host, event_val) {
             stop = true;
             break;
         }
+        let managed = find_meta(&initial_metas, event_type, listener, capture_phase).is_some();
+        let meta = if managed {
+            let fresh = current
+                .as_object()
+                .and_then(|obj| read_listener_metas(vm, host, obj).ok());
+            let active = fresh.unwrap_or_default().into_iter().find(|m| {
+                m.event_type.as_str() == event_type
+                    && m.callback == listener
+                    && m.capture == capture_phase
+            });
+            let Some(active) = active else {
+                continue;
+            };
+            if active.once {
+                let _ = remove_listener_on_target(
+                    vm,
+                    host,
+                    current,
+                    event_type,
+                    listener,
+                    capture_phase,
+                );
+            }
+            Some(active)
+        } else {
+            None
+        };
+        let passive = meta.as_ref().is_some_and(|m| m.passive);
         let result = if window_onerror == Some(listener) {
             invoke_window_onerror(vm, host, listener, event_val)
+        } else if passive {
+            invoke_passive_listener(vm, host, listener, current, event_val)
         } else {
             invoke_event_listener(vm, host, listener, current, event_val)
         };

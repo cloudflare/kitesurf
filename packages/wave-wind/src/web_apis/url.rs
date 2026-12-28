@@ -944,20 +944,28 @@ fn join_non_special_path(
     }
     push_non_special_segment(&mut path, &buffer, false);
     let mut out = String::new();
-    out.push_str(base.scheme());
-    out.push_str("://");
-    if !base.username().is_empty() {
-        out.push_str(base.username());
-        if let Some(password) = base.password() {
-            out.push(':');
-            out.push_str(password);
+    let scheme = base.scheme();
+    out.push_str(scheme);
+    out.push(':');
+    let has_authority = base
+        .as_str()
+        .get(scheme.len() + 1..)
+        .is_some_and(|rest| rest.starts_with("//"));
+    if has_authority {
+        out.push_str("//");
+        if !base.username().is_empty() {
+            out.push_str(base.username());
+            if let Some(password) = base.password() {
+                out.push(':');
+                out.push_str(password);
+            }
+            out.push('@');
         }
-        out.push('@');
-    }
-    out.push_str(base_raw_host.or_else(|| base.host_str()).unwrap_or(""));
-    if let Some(port) = base.port() {
-        out.push(':');
-        out.push_str(&port.to_string());
+        out.push_str(base_raw_host.or_else(|| base.host_str()).unwrap_or(""));
+        if let Some(port) = base.port() {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
     }
     out.push('/');
     out.push_str(&path.join("/"));
@@ -1340,10 +1348,8 @@ impl UrlIdl for UrlBinding<'_> {
     fn set_href(&self, value: String) -> Result<(), JsError> {
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
-            let current = parse_parsed_url(vm, host, obj)?;
             let input = normalize_url_input(&value);
-            let parsed = parse_url_with_base_text(&input, Some(&current))
-                .ok_or_else(|| type_error("Invalid URL"))?;
+            let parsed = parse_absolute(&input).ok_or_else(|| type_error("Invalid URL"))?;
             store_parsed_url(vm, host, obj, &parsed)
         })
     }

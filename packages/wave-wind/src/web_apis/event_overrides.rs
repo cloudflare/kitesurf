@@ -15,12 +15,13 @@ use crate::state::{WaveWindState, with_state, with_state_mut};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::helpers::{
-    arg, arg_string, get_prop_bool, get_prop_named, node_child_index, registry_get, set_hidden,
-    set_prop_named, to_bool, unwrap_node_arg, wrap_node_value,
+    arg, arg_string, node_child_index, registry_get, set_hidden, set_prop_named, unwrap_node_arg,
+    wrap_node_value,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::{
-    dispatch_event_core, node_attr, node_has_attr, node_tag_lower, target_key_for_value,
+    add_event_listener_impl, dispatch_event_core, node_attr, node_has_attr, node_tag_lower,
+    remove_event_listener_impl,
 };
 use super::range::{range_live_insert_node, range_live_pre_remove, range_live_remove_node};
 use super::node_iterator::node_iterator_pre_remove;
@@ -203,37 +204,7 @@ pub(super) fn et_add_event_listener_override(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let Some(key) = target_key_for_value(vm, this) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let event_type = arg_string(vm, host, args, 0)?;
-    let callback = arg(args, 1);
-    if callback.is_nullish() {
-        return Ok(Value::UNDEFINED);
-    }
-    if !callback.is_object() && !is_callable(vm, callback) {
-        return Ok(Value::UNDEFINED);
-    }
-    let options = arg(args, 2);
-    let (capture, once, passive, signal) = if options.is_object() {
-        (
-            get_prop_bool(vm, host, options, "capture"),
-            get_prop_bool(vm, host, options, "once"),
-            get_prop_bool(vm, host, options, "passive"),
-            get_prop_named(vm, host, options, "signal").unwrap_or(Value::UNDEFINED),
-        )
-    } else {
-        (to_bool(vm, options), false, false, Value::UNDEFINED)
-    };
-    if signal.is_object() && get_prop_bool(vm, host, signal, "aborted") {
-        return Ok(Value::UNDEFINED);
-    }
-    let atom = vm.intern(&event_type);
-    with_state_mut(|s| {
-        s.events
-            .add_listener(key, atom, &event_type, callback, capture, once, passive);
-    });
-    Ok(Value::UNDEFINED)
+    add_event_listener_impl(vm, host, this, args)
 }
 
 pub(super) fn et_remove_event_listener_override(
@@ -242,22 +213,7 @@ pub(super) fn et_remove_event_listener_override(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let Some(key) = target_key_for_value(vm, this) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let event_type = arg_string(vm, host, args, 0)?;
-    let callback = arg(args, 1);
-    let options = arg(args, 2);
-    let capture = if options.is_object() {
-        get_prop_bool(vm, host, options, "capture")
-    } else {
-        to_bool(vm, options)
-    };
-    let atom = vm.intern(&event_type);
-    with_state_mut(|s| {
-        s.events.remove_listener(key, atom, callback, capture);
-    });
-    Ok(Value::UNDEFINED)
+    remove_event_listener_impl(vm, host, this, args)
 }
 
 pub(super) fn run_node_pre_remove(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, removed: NodeId) {

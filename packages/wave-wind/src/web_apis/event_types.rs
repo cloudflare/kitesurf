@@ -5,6 +5,7 @@
 //! Event class constructors, constructor macros and the event prototype installer.
 
 use wind::error::JsError;
+use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_element};
@@ -99,9 +100,18 @@ macro_rules! event_ctor_fn {
         fn $name(
             $vm: &mut Vm,
             $host: &mut dyn HostHooks<Vm>,
-            _this: Value,
+            this: Value,
             args: &[Value],
         ) -> Result<Value, JsError> {
+            let constructed = this
+                .as_object()
+                .is_some_and(|id| $vm.heap.kind_of(id) == ObjectKind::NativeFn);
+            if !constructed {
+                return Err(type_error(&format!(
+                    "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+                    $kind
+                )));
+            }
             let event_type = if args.is_empty() {
                 String::new()
             } else {

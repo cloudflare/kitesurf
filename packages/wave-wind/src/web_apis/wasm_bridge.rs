@@ -275,6 +275,15 @@ var defProp = g.Object.defineProperty;
 var setProto = g.Object.setPrototypeOf;
 var symTag = g.Symbol && g.Symbol.toStringTag;
 
+function setFnInfo(fn, name, length) {
+  try {
+    defProp(fn, "name", { value: name, writable: false, enumerable: false, configurable: true });
+    if (typeof length === "number") {
+      defProp(fn, "length", { value: length, writable: false, enumerable: false, configurable: true });
+    }
+  } catch (e) {}
+}
+
 // Reusable IEEE-754 float64 bit-packing scratch for exact NaN / -0 / Infinity round-trips.
 var f64Scratch = new g.Float64Array(1);
 var u32Scratch = new g.Uint32Array(f64Scratch.buffer);
@@ -308,6 +317,51 @@ function registerExternRef(obj) {
 
 function isObjectOrFn(v) {
   return (v !== null && typeof v === "object") || typeof v === "function";
+}
+
+function toWasmBigInt(v) {
+  if (typeof v === "bigint") return v;
+  var prim = v;
+  if (isObjectOrFn(v)) {
+    var fn = v.valueOf;
+    if (typeof fn === "function") {
+      var r = fn.call(v);
+      if (!isObjectOrFn(r)) prim = r;
+    }
+    if (isObjectOrFn(prim)) {
+      fn = v.toString;
+      if (typeof fn === "function") {
+        var r2 = fn.call(v);
+        if (!isObjectOrFn(r2)) prim = r2;
+      }
+    }
+    if (isObjectOrFn(prim)) {
+      throw new g.TypeError("Cannot convert object to primitive value");
+    }
+  }
+  if (typeof prim === "bigint") return prim;
+  if (typeof prim === "boolean") return prim ? g.BigInt(1) : g.BigInt(0);
+  if (typeof prim === "string") return g.BigInt(prim);
+  throw new g.TypeError("Cannot convert value to a BigInt");
+}
+
+function toWasmGlobalValue(v, type) {
+  if (type === "i64") return toWasmBigInt(v);
+  if (typeof v === "bigint") {
+    throw new g.TypeError("Cannot convert a BigInt value to a number");
+  }
+  return +v;
+}
+
+function toEnforceRangeUint32(v) {
+  if (typeof v === "bigint") {
+    throw new g.TypeError("Cannot convert a BigInt value to a number");
+  }
+  var n = +v;
+  if (g.Number.isNaN(n) || !g.Number.isFinite(n) || n < 0 || n > 4294967295) {
+    throw new g.TypeError("Value is outside the range of unsigned long");
+  }
+  return n < 0 ? g.Math.ceil(n) : g.Math.floor(n);
 }
 
 function callHost(req, bin) {
@@ -654,6 +708,9 @@ Module.customSections = function(mod, name) {
   }
   return out;
 };
+setFnInfo(Module.exports, "exports", 1);
+setFnInfo(Module.imports, "imports", 1);
+setFnInfo(Module.customSections, "customSections", 2);
 
 function buildExportsObject(instId, list) {
   var exportsObj = g.Object.create(null);
@@ -676,11 +733,13 @@ function Instance(mod, importObject) {
   handleToObj[res.id] = this;
   objToHandle.set(this, res.id);
 }
+var instanceExportsGet = function() {
+  if (!(this instanceof Instance)) throw new g.TypeError("Illegal invocation");
+  return this._exports;
+};
+setFnInfo(instanceExportsGet, "get exports", 0);
 defProp(Instance.prototype, "exports", {
-  get: function() {
-    if (!(this instanceof Instance)) throw new g.TypeError("Illegal invocation");
-    return this._exports;
-  },
+  get: instanceExportsGet,
   enumerable: true,
   configurable: true,
 });
@@ -694,29 +753,39 @@ function Memory(desc) {
   objToHandle.set(this, res.id);
   trackedMemories.push(this);
 }
-defProp(Memory.prototype, "buffer", {
-  get: function() {
-    if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
-    var info = callHost({ op: "mem_len", id: this._id });
-    if (!this._buf || this._buf.byteLength !== info.len) {
-      this._buf = new g.ArrayBuffer(info.len);
-      if (info.len > 0) {
-        hostMemRead(this._id, new g.Uint8Array(this._buf), info.len);
-      }
+var memoryBufferGet = function() {
+  if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
+  var info = callHost({ op: "mem_len", id: this._id });
+  if (!this._buf || this._buf.byteLength !== info.len) {
+    this._buf = new g.ArrayBuffer(info.len);
+    if (info.len > 0) {
+      hostMemRead(this._id, new g.Uint8Array(this._buf), info.len);
     }
-    return this._buf;
-  },
+  }
+  return this._buf;
+};
+setFnInfo(memoryBufferGet, "get buffer", 0);
+defProp(Memory.prototype, "buffer", {
+  get: memoryBufferGet,
   enumerable: true,
   configurable: true,
 });
 Memory.prototype.grow = function(delta) {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
-  var d = typeof delta === "bigint" ? delta : g.Number(delta);
+  if (arguments.length < 1) {
+    throw new g.TypeError("Failed to execute 'grow' on 'WebAssembly.Memory': 1 argument required, but only 0 present.");
+  }
+  var d = toEnforceRangeUint32(delta);
   syncAllToHost();
+  var oldBuf = this._buf;
   var res = callHost({ op: "mem_grow", id: this._id, delta: encodeVal(d) });
+  if (oldBuf && typeof oldBuf.transfer === "function") {
+    try { oldBuf.transfer(0); } catch (e) {}
+  }
   this._buf = null;
   return decodeVal(res.v);
 };
+setFnInfo(Memory.prototype.grow, "grow", 1);
 Memory.prototype.toFixedLengthBuffer = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
   syncAllToHost();
@@ -741,11 +810,13 @@ function Table(desc) {
   handleToObj[res.id] = this;
   objToHandle.set(this, res.id);
 }
+var tableLengthGet = function() {
+  if (!(this instanceof Table)) throw new g.TypeError("Illegal invocation");
+  return decodeVal(callHost({ op: "table_len", id: this._id }).v);
+};
+setFnInfo(tableLengthGet, "get length", 0);
 defProp(Table.prototype, "length", {
-  get: function() {
-    if (!(this instanceof Table)) throw new g.TypeError("Illegal invocation");
-    return decodeVal(callHost({ op: "table_len", id: this._id }).v);
-  },
+  get: tableLengthGet,
   enumerable: true,
   configurable: true,
 });
@@ -765,25 +836,48 @@ Table.prototype.grow = function(delta, value) {
   if (arguments.length >= 2) req.value = encodeVal(value);
   return decodeVal(callHost(req).v);
 };
+setFnInfo(Table.prototype.get, "get", 1);
+setFnInfo(Table.prototype.set, "set", 1);
+setFnInfo(Table.prototype.grow, "grow", 1);
 
 function Global(desc) {
   if (!(this instanceof Global)) throw new g.TypeError("WebAssembly.Global must be invoked with 'new'");
-  var req = { op: "new_global", desc: encodeDescriptor(desc, ["value", "mutable"]), hasValue: arguments.length >= 2 };
-  if (arguments.length >= 2) req.value = encodeVal(arguments[1]);
+  if (!desc || (typeof desc !== "object" && typeof desc !== "function")) {
+    throw new g.TypeError("Descriptor must be an object");
+  }
+  var mutable = !!desc.mutable;
+  var valueType = String(desc.value);
+  var hasValue = arguments.length >= 2 && arguments[1] !== undefined;
+  var converted;
+  if (hasValue) converted = toWasmGlobalValue(arguments[1], valueType);
+  var req = {
+    op: "new_global",
+    desc: { value: encodeVal(valueType), mutable: encodeVal(mutable) },
+    hasValue: hasValue
+  };
+  if (hasValue) req.value = encodeVal(converted);
   var res = callHost(req);
   defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
+  defProp(this, "_immutable", { value: !mutable, writable: false, enumerable: false, configurable: false });
+  defProp(this, "_type", { value: valueType, writable: false, enumerable: false, configurable: false });
   handleToObj[res.id] = this;
   objToHandle.set(this, res.id);
 }
+var globalValueGet = function() {
+  if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
+  return decodeVal(callHost({ op: "global_get", id: this._id }).v);
+};
+setFnInfo(globalValueGet, "get value", 0);
+var globalValueSet = function(v) {
+  if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
+  if (this._immutable) throw new g.TypeError("The global is immutable");
+  var converted = toWasmGlobalValue(v, this._type);
+  callHost({ op: "global_set", id: this._id, value: encodeVal(converted) });
+};
+setFnInfo(globalValueSet, "set value", 1);
 defProp(Global.prototype, "value", {
-  get: function() {
-    if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
-    return decodeVal(callHost({ op: "global_get", id: this._id }).v);
-  },
-  set: function(v) {
-    if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
-    callHost({ op: "global_set", id: this._id, value: encodeVal(v) });
-  },
+  get: globalValueGet,
+  set: globalValueSet,
   enumerable: true,
   configurable: true,
 });
@@ -791,6 +885,7 @@ Global.prototype.valueOf = function() {
   if (!(this instanceof Global)) throw new g.TypeError("Illegal invocation");
   return this.value;
 };
+setFnInfo(Global.prototype.valueOf, "valueOf", 0);
 
 function Tag(desc) {
   if (!(this instanceof Tag)) throw new g.TypeError("WebAssembly.Tag must be invoked with 'new'");
@@ -904,6 +999,12 @@ function instantiateStreaming(source) {
     return { module: mod, instance: inst };
   });
 }
+
+setFnInfo(validate, "validate", 1);
+setFnInfo(compile, "compile", 1);
+setFnInfo(instantiate, "instantiate", 1);
+setFnInfo(compileStreaming, "compileStreaming", 1);
+setFnInfo(instantiateStreaming, "instantiateStreaming", 1);
 
 var WA = {};
 var waNonEnum = [

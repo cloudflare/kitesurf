@@ -40,6 +40,7 @@ const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 use super::mutation::{
     dom_insert_before, dom_remove_child, on_subtree_connected, parse_html_fragment_nodes,
+    validate_insert_args,
 };
 
 pub(super) fn node_type(
@@ -2491,13 +2492,6 @@ pub(super) fn element_local_name_fixed(
     let Some(local) = with_state(|s| s.page.local_name(node).cloned()) else {
         return Ok(with_state(|s| s.strings.empty_str));
     };
-    {
-        let text: &str = local.as_ref();
-        if text.contains(':') {
-            let short = text.rsplit(':').next().unwrap_or(text);
-            return Ok(str_value(vm, short));
-        }
-    }
     let value = with_state_mut(|s| {
         let id = s.strings.intern_local_name(vm, local);
         s.strings.lower_js(id)
@@ -2519,6 +2513,156 @@ fn original_hidden(vm: &mut Vm, name: &str) -> Value {
     vm.global_binding(atom)
         .map(|b| b.value)
         .unwrap_or(Value::UNDEFINED)
+}
+
+fn call_original_hidden(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    key: &str,
+) -> Result<Value, JsError> {
+    let original = original_hidden(vm, key);
+    if wind::vm::is_callable(vm, original) {
+        return vm.call_value(original, this, args, host);
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn parent_append_guarded(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    validate_insert_args(vm, host, node, args)?;
+    let key = if node_kind(vm, node) == Some(NodeKind::Element) {
+        "__ks_orig_element_append"
+    } else {
+        "__ks_orig_fragment_append"
+    };
+    call_original_hidden(vm, host, this, args, key)
+}
+
+fn parent_prepend_guarded(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    validate_insert_args(vm, host, node, args)?;
+    let key = if node_kind(vm, node) == Some(NodeKind::Element) {
+        "__ks_orig_element_prepend"
+    } else {
+        "__ks_orig_fragment_prepend"
+    };
+    call_original_hidden(vm, host, this, args, key)
+}
+
+fn parent_replace_children_guarded(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    validate_insert_args(vm, host, node, args)?;
+    let key = if node_kind(vm, node) == Some(NodeKind::Element) {
+        "__ks_orig_element_replace_children"
+    } else {
+        "__ks_orig_fragment_replace_children"
+    };
+    call_original_hidden(vm, host, this, args, key)
+}
+
+struct EncodingGuard {
+    url: String,
+    saved: Option<crate::state::FetchResponse>,
+}
+
+fn element_owner_charset(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+) -> Option<String> {
+    if is_connected(vm, node) {
+        return None;
+    }
+    if let Some(doc) = get_internal(vm, host, this, "__ks_owner_document") {
+        if super::document::is_main_doc_this(vm, doc) {
+            return None;
+        }
+        let charset = get_internal(vm, host, doc, "__ks_character_set")?;
+        return charset.is_string().then(|| str_of(vm, host, charset));
+    }
+    let main_root = with_state(|s| s.page.document_root());
+    let root = with_state(|s| s.page.get_root_node(node));
+    if root == main_root {
+        return None;
+    }
+    let doc_val = wrap_node(vm, root);
+    let charset = get_internal(vm, host, doc_val, "__ks_character_set")?;
+    charset.is_string().then(|| str_of(vm, host, charset))
+}
+
+fn enter_encoding_guard(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+) -> Option<EncodingGuard> {
+    let charset = element_owner_charset(vm, host, this, node)?;
+    let url = with_state(|s| s.url.to_string());
+    let saved = with_state_mut(|s| {
+        let old = s.preloaded_resources.remove(&url);
+        s.preloaded_resources.insert(
+            url.clone(),
+            crate::state::FetchResponse {
+                status: 200,
+                content_type: format!("text/html; charset={charset}"),
+                body: Vec::new(),
+            },
+        );
+        old
+    });
+    Some(EncodingGuard { url, saved })
+}
+
+fn leave_encoding_guard(guard: Option<EncodingGuard>) {
+    let Some(guard) = guard else {
+        return;
+    };
+    with_state_mut(|s| {
+        s.preloaded_resources.remove(&guard.url);
+        if let Some(old) = guard.saved {
+            s.preloaded_resources.insert(guard.url, old);
+        }
+    });
+}
+
+fn html_href_get_fixed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let Some(raw) = super::helpers::attr_string(vm, node, "href") else {
+        return Ok(str_value(vm, ""));
+    };
+    let guard = enter_encoding_guard(vm, host, this, node);
+    let resolved = super::anchor_url::parse_anchor_href(&raw);
+    leave_encoding_guard(guard);
+    match resolved {
+        Some(resolved) => {
+            let href = resolved.parts().href;
+            Ok(str_value(vm, &href))
+        }
+        None => Ok(str_value(vm, &raw)),
+    }
 }
 
 struct AttrItemInfo {
@@ -3544,6 +3688,85 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             "webkitMatchesSelector",
             super::element_ops::element_matches,
         );
+        for (name, key) in [
+            ("append", "__ks_orig_element_append"),
+            ("prepend", "__ks_orig_element_prepend"),
+            ("replaceChildren", "__ks_orig_element_replace_children"),
+        ] {
+            if let Ok(existing) = get_prop(vm, host, Value::from_object(element), name) {
+                let atom = vm.intern(key);
+                vm.declare_global(atom, existing, true);
+            }
+        }
+        install_method(vm, host, element, "append", parent_append_guarded);
+        install_method(vm, host, element, "prepend", parent_prepend_guarded);
+        install_method(
+            vm,
+            host,
+            element,
+            "replaceChildren",
+            parent_replace_children_guarded,
+        );
+        super::html_element::install_aria_element_reflections(vm, host, element);
+    }
+    for proto_name in ["DocumentFragment", "ShadowRoot"] {
+        if let Some(proto) = global_proto(vm, host, proto_name) {
+            for (name, key) in [
+                ("append", "__ks_orig_fragment_append"),
+                ("prepend", "__ks_orig_fragment_prepend"),
+                ("replaceChildren", "__ks_orig_fragment_replace_children"),
+            ] {
+                let atom = vm.intern(key);
+                if vm.global_binding(atom).is_none()
+                    && let Ok(existing) = get_prop(vm, host, Value::from_object(proto), name)
+                {
+                    vm.declare_global(atom, existing, true);
+                }
+            }
+            install_method(vm, host, proto, "append", parent_append_guarded);
+            install_method(vm, host, proto, "prepend", parent_prepend_guarded);
+            install_method(
+                vm,
+                host,
+                proto,
+                "replaceChildren",
+                parent_replace_children_guarded,
+            );
+        }
+    }
+    for name in ["HTMLElement", "SVGElement"] {
+        if let Some(proto) = global_proto(vm, host, name) {
+            install_accessor(
+                vm,
+                host,
+                proto,
+                "translate",
+                Some(super::html_element::html_translate_get),
+                Some(super::html_element::html_translate_set),
+            );
+        }
+    }
+    if let Some(title) = global_proto(vm, host, "HTMLTitleElement") {
+        install_accessor(
+            vm,
+            host,
+            title,
+            "text",
+            Some(super::html_element::title_element_text_get),
+            Some(super::html_element::title_element_text_set),
+        );
+    }
+    for name in ["HTMLAnchorElement", "HTMLAreaElement"] {
+        if let Some(proto) = global_proto(vm, host, name) {
+            install_accessor(
+                vm,
+                host,
+                proto,
+                "href",
+                Some(html_href_get_fixed),
+                Some(super::anchor::anchor_href_set),
+            );
+        }
     }
     if let Some(document) = global_proto(vm, host, "Document") {
         install_method(
@@ -3554,6 +3777,13 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             element_get_elements_by_tag_name_fixed,
         );
         install_method(vm, host, document, "createElementNS", create_ns_element);
+        install_method(
+            vm,
+            host,
+            document,
+            "createProcessingInstruction",
+            super::document_impl::create_processing_instruction_checked,
+        );
     }
     if let Some(collection) = global_proto(vm, host, "HTMLCollection") {
         for (method, wrapper) in [

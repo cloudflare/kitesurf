@@ -285,6 +285,22 @@ pub(super) fn args_to_nodes(
     Ok(out)
 }
 
+/// Validates a `(Node or DOMString)...` argument list before any insertion mutates the tree.
+pub(super) fn validate_insert_args(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: NodeId,
+    args: &[Value],
+) -> Result<(), JsError> {
+    for &value in args {
+        let Some(node) = WaveWindState::unwrap_node(vm, value) else {
+            continue;
+        };
+        super::node::pre_insert_validity(vm, host, parent, node, None)?;
+    }
+    Ok(())
+}
+
 /// First following sibling of `node` that is not in `exclude` (spec's viable next sibling).
 pub(super) fn viable_next_sibling(vm: &Vm, node: NodeId, exclude: &[NodeId]) -> Option<NodeId> {
     let mut cur = next_sibling_of(vm, node);
@@ -310,6 +326,20 @@ pub(super) fn insert_relative(
         return Ok(());
     };
     let nodes = args_to_nodes(vm, host, args)?;
+    if matches!(mode, RelativeInsert::Before) {
+        for &n in &nodes {
+            super::node::pre_insert_validity(vm, host, parent, n, Some(node))?;
+        }
+    } else {
+        let reference = if matches!(mode, RelativeInsert::ReplaceWith) && !nodes.contains(&node) {
+            Some(node)
+        } else {
+            viable_next_sibling(vm, node, &nodes)
+        };
+        for &n in &nodes {
+            super::node::pre_insert_validity(vm, host, parent, n, reference)?;
+        }
+    }
     match mode {
         RelativeInsert::Before => {
             for &n in &nodes {

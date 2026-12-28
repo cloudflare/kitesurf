@@ -6,23 +6,25 @@
 
 use encoding_rs::{Encoding, UTF_8};
 use wind::error::JsError;
-use wind::host::HostHooks;
+use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
-use wind::vm::Vm;
+use wind::vm::{Vm, define_own_property, is_callable};
 
 use crate::state::{
     FetchResponse, PendingXhr, install_accessor, install_ctor, install_data, install_method,
     make_js_array, make_proto, with_state, with_state_mut,
 };
+use crate::strings::intern_js_str;
 
 use super::helpers::{
     arg, arg_string, bool_val, define_hidden, define_hidden_str, define_prop, define_str_prop,
-    get_hidden, get_hidden_string, get_prop_bool, get_prop_named, global_value, json_parse,
-    new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden, set_prop_named,
-    str_value, this_obj, to_bool, value_to_number, value_to_string,
+    get_hidden, get_hidden_string, get_prop_bool, get_prop_named, global_value,
+    illegal_constructor, json_parse, new_object_with_proto, proto_of_global, registry_get,
+    registry_set, set_hidden, set_prop_named, str_value, this_obj, to_bool, value_to_number,
+    value_to_string,
 };
 use super::event_init::create_event_obj;
-use super::event_dispatch::dispatch_object_event;
+use super::event_dispatch::{dispatch_object_event, target_key_for_value};
 use super::timers::timer_schedule;
 use super::dom_exception::throw_dom_exception;
 use super::encoding::make_uint8_array;
@@ -44,6 +46,106 @@ pub(super) fn xhr_dispatch(
     let _ = dispatch_object_event(vm, host, obj, event);
 }
 
+const XHR_EVENT_HANDLERS: &[(&str, &str)] = &[
+    ("onreadystatechange", "readystatechange"),
+    ("onload", "load"),
+    ("onerror", "error"),
+    ("onloadend", "loadend"),
+    ("onprogress", "progress"),
+    ("onabort", "abort"),
+    ("ontimeout", "timeout"),
+    ("onloadstart", "loadstart"),
+];
+
+fn xhr_handler_hidden_key(event_name: &str) -> String {
+    format!("__ks_evh_{event_name}")
+}
+
+fn xhr_handler_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let Some(&(_, event_name)) = XHR_EVENT_HANDLERS.get(magic as usize) else {
+        return Ok(Value::NULL);
+    };
+    let key = xhr_handler_hidden_key(event_name);
+    let value = get_hidden(vm, host, obj, &key)?;
+    if value.is_null() || value.is_undefined() {
+        Ok(Value::NULL)
+    } else {
+        Ok(value)
+    }
+}
+
+fn xhr_handler_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let Some(&(_, event_name)) = XHR_EVENT_HANDLERS.get(magic as usize) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let hidden_key = xhr_handler_hidden_key(event_name);
+    let old = get_hidden(vm, host, obj, &hidden_key)?;
+    let key = target_key_for_value(vm, this);
+    if let Some(key) = key
+        && !old.is_nullish()
+    {
+        let atom = vm.intern(event_name);
+        with_state_mut(|s| {
+            s.events.remove_listener(key, atom, old, false);
+        });
+    }
+    let value = arg(args, 0);
+    let handler = if is_callable(vm, value) {
+        value
+    } else {
+        Value::NULL
+    };
+    define_hidden(vm, host, obj, &hidden_key, handler);
+    if let Some(key) = key
+        && !handler.is_null()
+    {
+        let atom = vm.intern(event_name);
+        with_state_mut(|s| {
+            s.events
+                .add_listener(key, atom, event_name, handler, false, false, false);
+        });
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn install_xhr_handler_accessor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: ObjectId,
+    index: usize,
+) {
+    let Some(&(name, _)) = XHR_EVENT_HANDLERS.get(index) else {
+        return;
+    };
+    let atom = vm.intern(name);
+    let get = vm.register_magic_native(atom, xhr_handler_get, index as u16);
+    let set = vm.register_magic_native(atom, xhr_handler_set, index as u16);
+    let key = intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(get),
+        set: Some(set),
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = define_own_property(vm, host, Value::from_object(proto), key, &desc);
+}
+
 /// One async XHR response delivered by `__ks.deliverXhr`.
 pub(crate) struct XhrReply<'a> {
     pub ok: bool,
@@ -61,6 +163,85 @@ fn xhr_ready_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> i3
         .ok()
         .and_then(|value| value.as_i32())
         .unwrap_or(0)
+}
+
+fn xhr_bump_generation(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<i32, JsError> {
+    let next = get_hidden(vm, host, obj, "__ks_generation")
+        .ok()
+        .and_then(|value| value.as_i32())
+        .unwrap_or(0)
+        .wrapping_add(1);
+    set_hidden(vm, host, obj, "__ks_generation", Value::from_i32(next))?;
+    Ok(next)
+}
+
+fn xhr_send_still_current(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    generation: i32,
+) -> bool {
+    let current = get_hidden(vm, host, obj, "__ks_generation")
+        .ok()
+        .and_then(|value| value.as_i32())
+        .unwrap_or(0);
+    if current != generation {
+        return false;
+    }
+    let sent = get_hidden(vm, host, obj, "__ks_sent")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    let aborted = get_hidden(vm, host, obj, "__ks_aborted")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    sent && !aborted
+}
+
+fn xhr_with_credentials_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let value = get_hidden(vm, host, obj, "__ks_with_credentials")?;
+    Ok(if to_bool(vm, value) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
+}
+
+fn xhr_with_credentials_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let ready = xhr_ready_state(vm, host, this);
+    let sent = get_hidden(vm, host, obj, "__ks_sent")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
+    if (ready != 0 && ready != 1) || sent {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Invalid state",
+        ));
+    }
+    let flag = if to_bool(vm, arg(args, 0)) {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    };
+    set_hidden(vm, host, obj, "__ks_with_credentials", flag)?;
+    Ok(Value::UNDEFINED)
 }
 
 fn xhr_response_type(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> String {
@@ -538,7 +719,7 @@ pub(super) fn xhr_apply_response(
                 resp.body,
             )
         }
-        None => (404u16, "Not Found".to_owned(), Vec::new(), Vec::new()),
+        None => (0u16, String::new(), Vec::new(), Vec::new()),
     };
     let reply = XhrReply {
         ok: true,
@@ -616,7 +797,7 @@ fn percent_decode_bytes(text: &str) -> Vec<u8> {
     out
 }
 
-fn xhr_local_response(url: &str) -> Option<FetchResponse> {
+fn xhr_local_response(method: &str, url: &str) -> Option<FetchResponse> {
     let lower = url.get(..5).unwrap_or("").to_ascii_lowercase();
     if lower == "data:" {
         let rest = &url[5..];
@@ -641,6 +822,9 @@ fn xhr_local_response(url: &str) -> Option<FetchResponse> {
         });
     }
     if url.starts_with("blob:") {
+        if method != "GET" && method != "HEAD" {
+            return None;
+        }
         let (content_type, bytes) = blob_url_lookup(url)?;
         return Some(FetchResponse {
             status: 200,
@@ -708,7 +892,7 @@ pub(super) fn xhr_finish_object(
             .map(|u| u.to_string())
             .unwrap_or_else(|| url.clone())
     });
-    let response = if let Some(local) = xhr_local_response(&resolved) {
+    let response = if let Some(local) = xhr_local_response(&method, &resolved) {
         Some(local)
     } else {
         with_state_mut(|s| s.fetch_resource(&method, &resolved))
@@ -754,22 +938,11 @@ pub(super) fn xhr_ctor(
     define_hidden(vm, host, obj, "__ks_xml_ready", Value::FALSE);
     define_hidden(vm, host, obj, "__ks_xml_doc", Value::NULL);
     define_hidden(vm, host, obj, "__ks_sent", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_with_credentials", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_generation", Value::from_i32(0));
     let empty_body = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, obj, "__ks_body_bytes", empty_body);
     define_prop(vm, host, obj, "timeout", Value::from_i32(0));
-    define_prop(vm, host, obj, "withCredentials", Value::FALSE);
-    for name in [
-        "onreadystatechange",
-        "onload",
-        "onerror",
-        "onloadend",
-        "onprogress",
-        "onabort",
-        "ontimeout",
-        "onloadstart",
-    ] {
-        define_prop(vm, host, obj, name, Value::NULL);
-    }
     define_hidden_str(vm, host, obj, "__ks_method", "GET");
     define_hidden_str(vm, host, obj, "__ks_url", "");
     define_hidden(vm, host, obj, "__ks_async", Value::TRUE);
@@ -821,6 +994,7 @@ pub(super) fn xhr_open(
     set_hidden(vm, host, obj, "__ks_aborted", Value::FALSE)?;
     set_hidden(vm, host, obj, "__ks_done", Value::FALSE)?;
     set_hidden(vm, host, obj, "__ks_sent", Value::FALSE)?;
+    let _ = xhr_bump_generation(vm, host, obj)?;
     let empty_headers = make_js_array(vm, host, &[], None);
     set_hidden(vm, host, obj, "__ks_req_headers", empty_headers)?;
     let empty_resp_headers = make_js_array(vm, host, &[], None);
@@ -850,6 +1024,18 @@ pub(super) fn xhr_set_request_header(
     let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?.trim().to_ascii_lowercase();
     let value = arg_string(vm, host, args, 1)?;
+    let ready = xhr_ready_state(vm, host, this);
+    let sent = get_hidden(vm, host, obj, "__ks_sent")
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(false);
+    if ready != 1 || sent {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Invalid state",
+        ));
+    }
     let mut flat = get_hidden_string_array(vm, host, obj, "__ks_req_headers")?;
     flat.push(name);
     flat.push(value);
@@ -957,7 +1143,10 @@ pub(super) fn xhr_send(
     let ready = get_prop_named(vm, host, this, "readyState")?
         .as_i32()
         .unwrap_or(0);
-    if ready != 1 {
+    let sent = get_hidden(vm, host, obj, "__ks_sent")
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(false);
+    if ready != 1 || sent {
         return Err(throw_dom_exception(
             vm,
             host,
@@ -966,6 +1155,11 @@ pub(super) fn xhr_send(
         ));
     }
     set_hidden(vm, host, obj, "__ks_sent", Value::TRUE)?;
+    let generation = xhr_bump_generation(vm, host, obj)?;
+    xhr_dispatch(vm, host, obj, "loadstart");
+    if !xhr_send_still_current(vm, host, obj, generation) {
+        return Ok(Value::UNDEFINED);
+    }
     let is_async = {
         let __v = get_hidden(vm, host, obj, "__ks_async")?;
         to_bool(vm, __v)
@@ -1203,12 +1397,42 @@ fn xhr_upload_getter(
 
 pub(super) fn install_xhr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let parent = with_state(|s| s.protos.event_target);
-    let proto = make_proto(vm, parent);
+    let event_target_proto = make_proto(vm, parent);
+    let _ = install_ctor(
+        vm,
+        host,
+        "XMLHttpRequestEventTarget",
+        event_target_proto,
+        illegal_constructor,
+    );
+    let proto = make_proto(vm, Some(event_target_proto));
     with_state_mut(|s| s.protos.xhr = Some(proto));
-    let upload_proto = make_proto(vm, parent);
+    let upload_proto = make_proto(vm, Some(event_target_proto));
+    let _ = install_ctor(
+        vm,
+        host,
+        "XMLHttpRequestUpload",
+        upload_proto,
+        illegal_constructor,
+    );
     let _ = registry_set(vm, host, "xhrUploadProto", Value::from_object(upload_proto));
     let ctor = install_ctor(vm, host, "XMLHttpRequest", proto, xhr_ctor);
+    for (index, &(attr, _)) in XHR_EVENT_HANDLERS.iter().enumerate() {
+        if attr == "onreadystatechange" {
+            install_xhr_handler_accessor(vm, host, proto, index);
+        } else {
+            install_xhr_handler_accessor(vm, host, event_target_proto, index);
+        }
+    }
     install_accessor(vm, host, proto, "upload", Some(xhr_upload_getter), None);
+    install_accessor(
+        vm,
+        host,
+        proto,
+        "withCredentials",
+        Some(xhr_with_credentials_get),
+        Some(xhr_with_credentials_set),
+    );
     install_method(vm, host, proto, "open", xhr_open);
     install_method(vm, host, proto, "setRequestHeader", xhr_set_request_header);
     install_method(vm, host, proto, "send", xhr_send);

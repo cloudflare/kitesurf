@@ -7,24 +7,27 @@
 use markup5ever::LocalName;
 use style::values::computed::{ContentVisibility, Display, Visibility, WhiteSpaceCollapse};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
-use wave_dom::NodeId;
+use wave_dom::{NodeId, NodeKind};
 use wave_layout::query::absolute_layout_rect;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 use crate::events::TargetKey;
-use crate::state::{install_accessor, with_state, with_state_mut};
+use crate::state::{
+    WaveWindState, install_accessor, make_js_array, type_error, with_state, with_state_mut,
+};
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::event_target::{dispatch_event_on, dispatch_simple_event, target_key_for};
 use super::form_elements::{ENTER_KEY_HINT_KEYWORDS, INPUT_MODE_KEYWORDS, enum_attr_pair};
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string,
-    element_tag, ext_dataset, ext_notify_character_data, ext_notify_child_list, ext_rel_list,
-    ext_style_decl, get_internal, next_sibling_of, parent_of, prev_sibling_of, remove_attr_raw,
-    set_attr_raw, set_bool_attr, set_internal, set_prop, str_of, str_value, this_node,
-    throw_dom_exception, wrap_node, wrap_opt,
+    bool_of, element_tag, ext_dataset, ext_notify_character_data, ext_notify_child_list,
+    ext_rel_list, ext_style_decl, get_internal, get_prop, global_value, install_magic_accessor,
+    next_sibling_of, node_kind, parent_of, prev_sibling_of, remove_attr_raw, set_attr_raw,
+    set_bool_attr, set_internal, set_prop, str_of, str_value, this_node, throw_dom_exception,
+    wrap_node, wrap_opt,
 };
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
 use super::mutation::{dom_insert_before, dom_remove_child};
@@ -95,6 +98,77 @@ pub(super) fn html_dir_get(
     Ok(str_value(vm, &canonical))
 }
 attr_string_setter!(html_dir_set, "dir");
+
+pub(super) fn html_translate_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let enabled = with_state(|s| translate_enabled(&s.page, node));
+    Ok(if enabled { Value::TRUE } else { Value::FALSE })
+}
+
+pub(super) fn html_translate_set(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = if arg_bool(vm, args, 0) { "yes" } else { "no" };
+    set_attr_raw(vm, node, "translate", value);
+    Ok(Value::UNDEFINED)
+}
+
+fn translate_enabled(page: &WavePage, node: NodeId) -> bool {
+    let attr = LocalName::from("translate");
+    let mut current = Some(node);
+    while let Some(el) = current {
+        if let Some((_, raw)) = page.get_attribute(el, &attr) {
+            if raw.is_empty() || raw.eq_ignore_ascii_case("yes") {
+                return true;
+            }
+            if raw.eq_ignore_ascii_case("no") {
+                return false;
+            }
+        }
+        current = page.parent_element(el);
+    }
+    true
+}
+
+pub(super) fn title_element_text_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let text = with_state(|s| {
+        let mut out = String::new();
+        for child in s.page.child_nodes(node) {
+            if s.page.node_type(child) == 3
+                && let Some(data) = s.page.data(child)
+            {
+                out.push_str(data);
+            }
+        }
+        out
+    });
+    Ok(str_value(vm, &text))
+}
+
+pub(super) fn title_element_text_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    super::node::node_text_content_set(vm, host, this, args)
+}
+
 bool_attr_getter!(html_hidden_get, "hidden");
 bool_attr_setter!(html_hidden_set, "hidden");
 bool_attr_getter!(html_autofocus_get, "autofocus");
@@ -306,6 +380,7 @@ struct InnerTextStyle {
 struct InnerText {
     out: String,
     pending_breaks: usize,
+    pending_hard: usize,
     pending_space: bool,
 }
 
@@ -314,6 +389,7 @@ impl InnerText {
         Self {
             out: String::new(),
             pending_breaks: 0,
+            pending_hard: 0,
             pending_space: false,
         }
     }
@@ -327,21 +403,22 @@ impl InnerText {
     }
 
     fn hard_break(&mut self) {
-        if self.out.is_empty() {
-            return;
-        }
         self.pending_space = false;
-        self.pending_breaks += 1;
+        self.pending_hard += 1;
     }
 
     fn space(&mut self) {
-        if self.out.is_empty() || self.pending_breaks > 0 {
+        if self.out.is_empty() || self.pending_hard > 0 || self.pending_breaks > 0 {
             return;
         }
         self.pending_space = true;
     }
 
     fn flush_breaks(&mut self) {
+        for _ in 0..self.pending_hard {
+            self.out.push('\n');
+        }
+        self.pending_hard = 0;
         for _ in 0..self.pending_breaks {
             self.out.push('\n');
         }
@@ -359,11 +436,26 @@ impl InnerText {
 
     fn push_raw(&mut self, text: &str) {
         self.flush_breaks();
-        if self.pending_space && !self.out.is_empty() && !text.starts_with('\n') {
-            self.out.push(' ');
+        let mut chars = text.chars().peekable();
+        let mut first = true;
+        while let Some(ch) = chars.next() {
+            let out_ch = if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                '\n'
+            } else {
+                ch
+            };
+            if first {
+                if self.pending_space && !self.out.is_empty() && out_ch != '\n' {
+                    self.out.push(' ');
+                }
+                self.pending_space = false;
+                first = false;
+            }
+            self.out.push(out_ch);
         }
-        self.pending_space = false;
-        self.out.push_str(text);
     }
 
     fn cell_separator(&mut self) {
@@ -410,7 +502,10 @@ impl InnerText {
         }
     }
 
-    fn finish(self) -> String {
+    fn finish(mut self) -> String {
+        for _ in 0..self.pending_hard {
+            self.out.push('\n');
+        }
         self.out
     }
 }
@@ -559,7 +654,7 @@ fn collect_inner_text_element(page: &WavePage, node: NodeId, out: &mut InnerText
 }
 
 fn inner_text_rendered(page: &WavePage, node: NodeId) -> String {
-    if hidden_by_closed_details(page, node) {
+    if hidden_by_closed_details(page, node) || inner_text_tag(page, node) == "br" {
         return String::new();
     }
     let Some(style) = inner_text_style(page, node) else {
@@ -1180,4 +1275,416 @@ pub(super) fn install_event_handler_props(
     install_on!("oncut", oncut_get, oncut_set);
     install_on!("onpaste", onpaste_get, onpaste_set);
     install_on!("onbeforematch", onbeforematch_get, onbeforematch_set);
+}
+
+struct AriaElementSpec {
+    idl: &'static str,
+    attr: &'static str,
+    list: bool,
+}
+
+const ARIA_ELEMENT_SPECS: &[AriaElementSpec] = &[
+    AriaElementSpec {
+        idl: "ariaActiveDescendantElement",
+        attr: "aria-activedescendant",
+        list: false,
+    },
+    AriaElementSpec {
+        idl: "ariaControlsElements",
+        attr: "aria-controls",
+        list: true,
+    },
+    AriaElementSpec {
+        idl: "ariaDescribedByElements",
+        attr: "aria-describedby",
+        list: true,
+    },
+    AriaElementSpec {
+        idl: "ariaDetailsElements",
+        attr: "aria-details",
+        list: true,
+    },
+    AriaElementSpec {
+        idl: "ariaErrorMessageElements",
+        attr: "aria-errormessage",
+        list: true,
+    },
+    AriaElementSpec {
+        idl: "ariaFlowToElements",
+        attr: "aria-flowto",
+        list: true,
+    },
+    AriaElementSpec {
+        idl: "ariaLabelledByElements",
+        attr: "aria-labelledby",
+        list: true,
+    },
+    AriaElementSpec {
+        idl: "ariaOwnsElements",
+        attr: "aria-owns",
+        list: true,
+    },
+];
+
+pub(super) fn install_aria_element_reflections(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    element: ObjectId,
+) {
+    for (idx, spec) in ARIA_ELEMENT_SPECS.iter().enumerate() {
+        let magic = idx as u16;
+        install_magic_accessor(
+            vm,
+            host,
+            element,
+            spec.idl,
+            Some((aria_element_get_magic, magic)),
+            Some((aria_element_set_magic, magic)),
+        );
+    }
+}
+
+fn aria_element_get_magic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let spec = &ARIA_ELEMENT_SPECS[magic as usize];
+    let node = this_node(vm, this)?;
+    if spec.list {
+        aria_list_get(vm, host, this, node, spec)
+    } else {
+        aria_single_get(vm, host, this, node, spec)
+    }
+}
+
+fn aria_element_set_magic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let spec = &ARIA_ELEMENT_SPECS[magic as usize];
+    let node = this_node(vm, this)?;
+    if spec.list {
+        aria_list_set(vm, host, this, node, spec, args)?;
+    } else {
+        aria_single_set(vm, host, this, node, spec, args)?;
+    }
+    Ok(Value::UNDEFINED)
+}
+
+fn aria_single_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+    spec: &AriaElementSpec,
+) -> Result<Value, JsError> {
+    let key = format!("__ks_aria_explicit_{}", spec.attr);
+    let attr_val = attr_string(vm, node, spec.attr);
+    if let Some(value) = get_internal(vm, host, this, &key) {
+        if attr_val.as_deref() == Some("") {
+            let Some(target) = decode_single_node(value) else {
+                return Ok(Value::NULL);
+            };
+            if node_kind(vm, target) != Some(NodeKind::Element) {
+                return Ok(Value::NULL);
+            }
+            if !aria_valid_scope(node, target) {
+                return Ok(Value::NULL);
+            }
+            return Ok(wrap_node(vm, target));
+        }
+        set_internal(vm, host, this, &key, Value::UNDEFINED);
+    }
+    let Some(raw) = attr_val else {
+        return Ok(Value::NULL);
+    };
+    let Some(id) = raw.split_ascii_whitespace().next() else {
+        return Ok(Value::NULL);
+    };
+    Ok(match aria_find_element_by_id(node, id) {
+        Some(target) => wrap_node(vm, target),
+        None => Value::NULL,
+    })
+}
+
+fn aria_single_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+    spec: &AriaElementSpec,
+    args: &[Value],
+) -> Result<(), JsError> {
+    let key = format!("__ks_aria_explicit_{}", spec.attr);
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        set_internal(vm, host, this, &key, Value::UNDEFINED);
+        remove_attr_raw(vm, node, spec.attr);
+        return Ok(());
+    }
+    let Some(target) = WaveWindState::unwrap_node(vm, value) else {
+        return Err(type_error(
+            "Failed to set the aria element reference: value must be an Element or null.",
+        ));
+    };
+    if node_kind(vm, target) != Some(NodeKind::Element) {
+        return Err(type_error(
+            "Failed to set the aria element reference: value must be an Element or null.",
+        ));
+    }
+    set_attr_raw(vm, node, spec.attr, "");
+    set_internal(vm, host, this, &key, Value::from_u32(target.raw()));
+    Ok(())
+}
+
+fn aria_list_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+    spec: &AriaElementSpec,
+) -> Result<Value, JsError> {
+    let attr_val = attr_string(vm, node, spec.attr);
+    let key = format!("__ks_aria_list_{}", spec.attr);
+    let mut explicit: Option<Vec<NodeId>> = None;
+    if let Some(value) = get_internal(vm, host, this, &key) {
+        if attr_val.as_deref() == Some("") {
+            explicit = Some(decode_node_list(&str_of(vm, host, value)));
+        } else {
+            set_internal(vm, host, this, &key, Value::UNDEFINED);
+        }
+    }
+    let (resolved, signature) = if let Some(raw) = explicit {
+        let mut resolved = Vec::new();
+        for target in raw.iter().copied() {
+            if node_kind(vm, target) == Some(NodeKind::Element) && aria_valid_scope(node, target) {
+                resolved.push(target);
+            }
+        }
+        let sig = format!(
+            "E:{}:{}",
+            encode_node_list(&raw),
+            encode_node_list(&resolved)
+        );
+        (resolved, sig)
+    } else {
+        let Some(raw) = attr_val else {
+            return Ok(Value::NULL);
+        };
+        let mut resolved = Vec::new();
+        for id in raw.split_ascii_whitespace() {
+            if let Some(target) = aria_find_element_by_id(node, id) {
+                resolved.push(target);
+            }
+        }
+        let sig = format!("A:{}:{}", raw, encode_node_list(&resolved));
+        (resolved, sig)
+    };
+    aria_cached_array(vm, host, this, spec, &resolved, &signature)
+}
+
+fn aria_list_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    node: NodeId,
+    spec: &AriaElementSpec,
+    args: &[Value],
+) -> Result<(), JsError> {
+    let key = format!("__ks_aria_list_{}", spec.attr);
+    let sig_key = format!("__ks_aria_sig_{}", spec.attr);
+    let arr_key = format!("__ks_aria_arr_{}", spec.attr);
+    let value = arg(args, 0);
+    if value.is_nullish() {
+        set_internal(vm, host, this, &key, Value::UNDEFINED);
+        set_internal(vm, host, this, &sig_key, Value::UNDEFINED);
+        set_internal(vm, host, this, &arr_key, Value::UNDEFINED);
+        remove_attr_raw(vm, node, spec.attr);
+        return Ok(());
+    }
+    let targets = aria_collect_elements(vm, host, value)?;
+    set_attr_raw(vm, node, spec.attr, "");
+    let encoded = str_value(vm, &encode_node_list(&targets));
+    set_internal(vm, host, this, &key, encoded);
+    set_internal(vm, host, this, &sig_key, Value::UNDEFINED);
+    set_internal(vm, host, this, &arr_key, Value::UNDEFINED);
+    Ok(())
+}
+
+fn aria_cached_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    spec: &AriaElementSpec,
+    resolved: &[NodeId],
+    signature: &str,
+) -> Result<Value, JsError> {
+    let sig_key = format!("__ks_aria_sig_{}", spec.attr);
+    let arr_key = format!("__ks_aria_arr_{}", spec.attr);
+    if let Some(prev) = get_internal(vm, host, this, &sig_key)
+        && prev.is_string()
+        && str_of(vm, host, prev).as_str() == signature
+        && let Some(arr) = get_internal(vm, host, this, &arr_key)
+        && arr.is_object()
+    {
+        return Ok(arr);
+    }
+    let items: Vec<Value> = resolved.iter().map(|n| wrap_node(vm, *n)).collect();
+    let arr = make_js_array(vm, host, &items, None);
+    aria_freeze_array(vm, host, arr);
+    let sig_val = str_value(vm, signature);
+    set_internal(vm, host, this, &sig_key, sig_val);
+    set_internal(vm, host, this, &arr_key, arr);
+    Ok(arr)
+}
+
+fn aria_freeze_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, arr: Value) {
+    let object = global_value(vm, host, "Object");
+    if !object.is_object() {
+        return;
+    }
+    let Ok(freeze) = get_prop(vm, host, object, "freeze") else {
+        return;
+    };
+    if wind::vm::is_callable(vm, freeze) {
+        let _ = vm.call_value(freeze, object, &[arr], host);
+    }
+}
+
+fn aria_collect_elements(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Vec<NodeId>, JsError> {
+    if !value.is_object() && !wind::vm::is_callable(vm, value) {
+        return Err(type_error(
+            "Failed to set the aria element list: value must be a sequence of Elements.",
+        ));
+    }
+    let symbol_ctor = global_value(vm, host, "Symbol");
+    if !symbol_ctor.is_object() {
+        return Err(type_error(
+            "Failed to set the aria element list: value must be a sequence of Elements.",
+        ));
+    }
+    let iter_key = get_prop(vm, host, symbol_ctor, "iterator")?;
+    let iter_fn = wind::vm::get_element(vm, host, value, iter_key)?;
+    if !wind::vm::is_callable(vm, iter_fn) {
+        return Err(type_error(
+            "Failed to set the aria element list: value must be a sequence of Elements.",
+        ));
+    }
+    let iterator = vm.call_value(iter_fn, value, &[], host)?;
+    if !iterator.is_object() {
+        return Err(type_error("Iterator result is not an object."));
+    }
+    let next_fn = get_prop(vm, host, iterator, "next")?;
+    if !wind::vm::is_callable(vm, next_fn) {
+        return Err(type_error("Iterator next is not callable."));
+    }
+    let mut out = Vec::new();
+    loop {
+        let step = vm.call_value(next_fn, iterator, &[], host)?;
+        if !step.is_object() {
+            return Err(type_error("Iterator result is not an object."));
+        }
+        let done = get_prop(vm, host, step, "done")?;
+        if bool_of(vm, done) {
+            break;
+        }
+        let item = get_prop(vm, host, step, "value")?;
+        let Some(node) = WaveWindState::unwrap_node(vm, item) else {
+            return Err(type_error(
+                "Failed to set the aria element list: items must be Elements.",
+            ));
+        };
+        if node_kind(vm, node) != Some(NodeKind::Element) {
+            return Err(type_error(
+                "Failed to set the aria element list: items must be Elements.",
+            ));
+        }
+        out.push(node);
+    }
+    Ok(out)
+}
+
+fn encode_node_list(nodes: &[NodeId]) -> String {
+    let mut out = String::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&node.raw().to_string());
+    }
+    out
+}
+
+fn decode_node_list(text: &str) -> Vec<NodeId> {
+    text.split(',')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u32>().ok().and_then(NodeId::from_raw))
+        .collect()
+}
+
+fn decode_single_node(value: Value) -> Option<NodeId> {
+    value
+        .as_f64()
+        .map(|number| number as u32)
+        .and_then(NodeId::from_raw)
+}
+
+fn aria_valid_scope(referrer: NodeId, referenced: NodeId) -> bool {
+    with_state(|s| {
+        let page = &s.page;
+        let referenced_root = page.get_root_node(referenced);
+        let mut root = page.get_root_node(referrer);
+        for _ in 0..64 {
+            if root == referenced_root {
+                return true;
+            }
+            let Some(data) = page.doc.shadow_root_data(root) else {
+                return false;
+            };
+            root = page.get_root_node(data.host);
+        }
+        false
+    })
+}
+
+fn aria_find_element_by_id(referrer: NodeId, id: &str) -> Option<NodeId> {
+    if id.is_empty() {
+        return None;
+    }
+    with_state(|s| {
+        let page = &s.page;
+        let root = page.get_root_node(referrer);
+        if page.node_type(root) == 1 && element_has_id(page, root, id) {
+            return Some(root);
+        }
+        let mut stack = page.child_nodes(root);
+        stack.reverse();
+        while let Some(node) = stack.pop() {
+            if page.node_type(node) != 1 {
+                continue;
+            }
+            if element_has_id(page, node, id) {
+                return Some(node);
+            }
+            let mut children = page.child_nodes(node);
+            children.reverse();
+            stack.extend(children);
+        }
+        None
+    })
+}
+
+fn element_has_id(page: &WavePage, node: NodeId, id: &str) -> bool {
+    page.get_attribute(node, &LocalName::from("id"))
+        .is_some_and(|(_, value)| value == id)
 }

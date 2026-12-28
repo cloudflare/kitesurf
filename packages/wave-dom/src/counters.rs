@@ -87,42 +87,18 @@ impl CounterResolver {
         if let Some(count) = reversed_list_count {
             self.reset_counter("list-item", count.saturating_add(1), true, depth);
         }
-
-        for op in ops {
-            self.apply_op(op, depth);
-        }
-
-        if is_list_item && !ops_handle_list_item(ops) {
-            let delta = match self.counter("list-item") {
-                Some(counter) if counter.reversed => -1,
-                _ => 1,
-            };
-            self.increment_counter("list-item", delta, depth);
-        }
+        self.apply_ops_ordered(ops, is_list_item, depth);
     }
 
-    /// Exit an element. Descendant scopes go, and the element's own scope goes when an outer
-    /// counter of the same name is still in scope, so following siblings continue that one.
+    /// Exit an element. Descendant scopes go; counters created at this depth stay in scope for
+    /// following siblings until their parent exits.
     pub fn exit_element(&mut self, node: NodeId) {
         let Some(position) = self.frames.iter().rposition(|frame| frame.node == node) else {
             return;
         };
         let depth = self.frames[position].depth;
         self.frames.truncate(position);
-        let mut index = 0;
-        while index < self.counters.len() {
-            let counter = &self.counters[index];
-            let has_outer = counter.depth == depth
-                && self
-                    .counters
-                    .iter()
-                    .any(|outer| outer.depth < depth && outer.name == counter.name);
-            if counter.depth > depth || has_outer {
-                self.counters.remove(index);
-            } else {
-                index += 1;
-            }
-        }
+        self.counters.retain(|counter| counter.depth <= depth);
     }
 
     /// Return the innermost value of `name`, or zero when no counter is in scope.
@@ -164,6 +140,35 @@ impl CounterResolver {
     pub fn clear(&mut self) {
         self.counters.clear();
         self.frames.clear();
+    }
+
+    fn apply_ops_ordered(&mut self, ops: &[CounterOp], is_list_item: bool, depth: usize) {
+        // CSS Lists resolves counters in reset, increment, then set order. The automatic
+        // list-item increment joins counter-increment unless list-item is incremented explicitly.
+        for op in ops {
+            if let CounterOp::Reset { .. } = op {
+                self.apply_op(op, depth);
+            }
+        }
+        let mut increments_list_item = false;
+        for op in ops {
+            if let CounterOp::Increment { name, .. } = op {
+                increments_list_item |= name == "list-item";
+                self.apply_op(op, depth);
+            }
+        }
+        if is_list_item && !increments_list_item {
+            let delta = match self.counter("list-item") {
+                Some(counter) if counter.reversed => -1,
+                _ => 1,
+            };
+            self.increment_counter("list-item", delta, depth);
+        }
+        for op in ops {
+            if let CounterOp::Set { .. } = op {
+                self.apply_op(op, depth);
+            }
+        }
     }
 
     fn apply_op(&mut self, op: &CounterOp, depth: usize) {
@@ -232,13 +237,6 @@ impl CounterResolver {
             reversed: false,
         });
     }
-}
-
-fn ops_handle_list_item(ops: &[CounterOp]) -> bool {
-    ops.iter().any(|op| match op {
-        CounterOp::Increment { name, .. } | CounterOp::Set { name, .. } => name == "list-item",
-        CounterOp::Reset { .. } => false,
-    })
 }
 
 /// Format `value` using a built-in CSS counter style.
@@ -380,13 +378,109 @@ mod tests {
         assert_eq!(r.value("c"), 3);
         assert_eq!(r.values("c"), vec![0, 7, 3]);
         exit(&mut r, 2);
-        assert_eq!(r.values("c"), vec![0, 7]);
+        assert_eq!(r.values("c"), vec![0, 7, 3]);
         exit(&mut r, 1);
-        assert_eq!(r.values("c"), vec![0]);
+        assert_eq!(r.values("c"), vec![0, 7]);
         enter(&mut r, 3, &[reset("c", 9)]);
         assert_eq!(r.values("c"), vec![0, 9]);
         enter(&mut r, 4, &[inc("c", 1)]);
         assert_eq!(r.values("c"), vec![0, 10]);
+    }
+
+    #[test]
+    fn reset_counter_is_inherited_by_following_siblings() {
+        let mut r = CounterResolver::new();
+        enter(&mut r, 0, &[reset("c", 0)]);
+        for index in 1..=3 {
+            enter(&mut r, index, &[inc("c", 1)]);
+            assert_eq!(r.value("c"), index as i32);
+            exit(&mut r, index);
+        }
+        enter(&mut r, 4, &[reset("c", 98)]);
+        assert_eq!(r.values("c"), vec![3, 98]);
+        exit(&mut r, 4);
+        enter(&mut r, 5, &[inc("c", 1)]);
+        assert_eq!(r.value("c"), 99);
+        assert_eq!(r.values("c"), vec![3, 99]);
+        exit(&mut r, 5);
+        exit(&mut r, 0);
+        assert_eq!(r.values("c"), vec![3]);
+    }
+
+    #[test]
+    fn reset_without_an_outer_counter_lives_for_following_siblings() {
+        let mut r = CounterResolver::new();
+        enter(&mut r, 0, &[]);
+        enter(&mut r, 1, &[reset("c", 5)]);
+        exit(&mut r, 1);
+        enter(&mut r, 2, &[]);
+        assert_eq!(r.value("c"), 5);
+        assert_eq!(r.values("c"), vec![5]);
+    }
+
+    #[test]
+    fn nested_reset_is_seen_by_following_siblings() {
+        let mut r = CounterResolver::new();
+        enter(&mut r, 0, &[reset("list-item", 0)]);
+        enter(&mut r, 1, &[inc("list-item", 1)]);
+        enter(&mut r, 2, &[reset("list-item", 0)]);
+        enter(&mut r, 3, &[inc("list-item", 1)]);
+        assert_eq!(r.format_counters("list-item", ".", Style::Decimal), "1.1");
+        exit(&mut r, 3);
+        exit(&mut r, 2);
+        enter(&mut r, 4, &[inc("list-item", 1)]);
+        assert_eq!(r.format_counters("list-item", ".", Style::Decimal), "1.2");
+    }
+
+    #[test]
+    fn increment_instantiates_a_sibling_scoped_counter() {
+        let mut r = CounterResolver::new();
+        enter(&mut r, 0, &[]);
+        enter(&mut r, 1, &[inc("n", 1)]);
+        assert_eq!(r.value("n"), 1);
+        exit(&mut r, 1);
+        enter(&mut r, 2, &[inc("n", 1)]);
+        assert_eq!(r.value("n"), 2);
+        exit(&mut r, 2);
+        exit(&mut r, 0);
+        enter(&mut r, 3, &[inc("n", 1)]);
+        assert_eq!(r.value("n"), 1);
+        exit(&mut r, 3);
+    }
+
+    #[test]
+    fn counter_ops_apply_in_reset_increment_set_order() {
+        let mut r = CounterResolver::new();
+        enter(&mut r, 0, &[set("n", 7)]);
+        assert_eq!(r.value("n"), 7);
+        exit(&mut r, 0);
+        enter(&mut r, 1, &[set("n", 6), inc("n", 2)]);
+        assert_eq!(r.value("n"), 6);
+        exit(&mut r, 1);
+        enter(&mut r, 2, &[set("n", 0), inc("n", 2)]);
+        assert_eq!(r.value("n"), 0);
+        exit(&mut r, 2);
+        enter(&mut r, 3, &[inc("n", 2), reset("n", 5)]);
+        assert_eq!(r.value("n"), 7);
+        exit(&mut r, 3);
+    }
+
+    #[test]
+    fn list_item_automatic_increment_runs_between_increment_and_set() {
+        let mut r = CounterResolver::new();
+        enter(&mut r, 0, &[reset("list-item", 0)]);
+        r.enter_element(node(1), &[set("list-item", 0)], true, None);
+        assert_eq!(r.value("list-item"), 0);
+        r.exit_element(node(1));
+        r.enter_element(node(2), &[reset("list-item", 5)], true, None);
+        assert_eq!(r.value("list-item"), 6);
+        r.exit_element(node(2));
+        r.enter_element(node(3), &[inc("list-item", 3)], true, None);
+        assert_eq!(r.value("list-item"), 9);
+        r.exit_element(node(3));
+        r.enter_element(node(4), &[inc("list-item", 0)], true, None);
+        assert_eq!(r.value("list-item"), 9);
+        r.exit_element(node(4));
     }
 
     #[test]

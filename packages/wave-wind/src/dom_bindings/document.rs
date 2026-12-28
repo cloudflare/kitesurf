@@ -12,13 +12,12 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, install_method, make_js_array, with_state, with_state_mut};
-use crate::traits::{WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::collections::{collection_refresh_if_stale, make_collection_object};
 use super::helpers::{
-    arg, arg_str, attr_string, element_children_of, get_internal, global_proto, make_plain_object,
-    noop_method, resolved_promise, set_attr_raw, set_internal, str_of, str_value, wrap_node,
-    wrap_opt,
+    arg, arg_str, attr_string, get_internal, global_proto, make_plain_object, noop_method,
+    resolved_promise, set_attr_raw, set_internal, str_of, str_value, wrap_node, wrap_opt,
 };
 use super::html_elements::style_sheet_object;
 
@@ -108,6 +107,55 @@ pub(super) fn element_ns_and_name(_vm: &Vm, node: NodeId) -> (Option<NamespaceId
     })
 }
 
+fn find_html_title(page: &WavePage, root: NodeId) -> Option<NodeId> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if page.node_type(node) == 1
+            && page.namespace(node) == Some(NamespaceId::Html)
+            && page.local_name(node).is_some_and(|name| name == "title")
+        {
+            return Some(node);
+        }
+        let mut children = page.child_nodes(node);
+        children.reverse();
+        stack.extend(children);
+    }
+    None
+}
+
+fn find_svg_title_child(page: &WavePage, root: NodeId) -> Option<NodeId> {
+    page.element_children(root).into_iter().find(|&child| {
+        page.namespace(child) == Some(NamespaceId::Svg)
+            && page.local_name(child).is_some_and(|name| name == "title")
+    })
+}
+
+fn create_title_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    doc_val: Value,
+    parent: NodeId,
+    namespace: NamespaceId,
+    prepend: bool,
+) -> NodeId {
+    let node = with_state_mut(|s| {
+        let el = s
+            .page
+            .doc
+            .create_element(LocalName::from("title"), namespace, None);
+        if prepend {
+            let first = s.page.first_child(parent);
+            s.page.insert_before(parent, el, first);
+        } else {
+            s.page.doc.append_child(parent, el);
+        }
+        el
+    });
+    let val = wrap_node(vm, node);
+    set_internal(vm, host, val, "__ks_owner_document", doc_val);
+    node
+}
+
 pub(super) fn doc_title_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -119,39 +167,18 @@ pub(super) fn doc_title_get(
         return Ok(str_value(vm, ""));
     };
     let (de_ns, de_name) = element_ns_and_name(vm, de);
-    if de_ns == Some(NamespaceId::Html) && de_name == "html" {
-        if let Some(head) = with_state(|s| s.page.head_element_of(root)) {
-            for child in element_children_of(vm, head) {
-                let (ns, name) = element_ns_and_name(vm, child);
-                if ns == Some(NamespaceId::Html) && name == "title" {
-                    let text = with_state(|s| s.page.text_content(child));
-                    return Ok(str_value(vm, &collapse_ascii_whitespace(&text)));
-                }
-            }
+    let title_node = with_state(|s| {
+        if de_ns == Some(NamespaceId::Svg) && de_name == "svg" {
+            find_svg_title_child(&s.page, de)
+        } else {
+            find_html_title(&s.page, root)
         }
+    });
+    let Some(title_node) = title_node else {
         return Ok(str_value(vm, ""));
-    }
-    if de_ns == Some(NamespaceId::Svg) {
-        if de_name == "svg" {
-            for child in element_children_of(vm, de) {
-                let (ns, name) = element_ns_and_name(vm, child);
-                if ns == Some(NamespaceId::Svg) && name == "title" {
-                    let text = with_state(|s| s.page.text_content(child));
-                    return Ok(str_value(vm, &collapse_ascii_whitespace(&text)));
-                }
-            }
-            return Ok(str_value(vm, ""));
-        }
-        let titles = with_state(|s| s.page.get_elements_by_tag_name(root, "title"));
-        for node in titles {
-            let (ns, name) = element_ns_and_name(vm, node);
-            if ns == Some(NamespaceId::Html) && name == "title" {
-                let text = with_state(|s| s.page.text_content(node));
-                return Ok(str_value(vm, &collapse_ascii_whitespace(&text)));
-            }
-        }
-    }
-    Ok(str_value(vm, ""))
+    };
+    let text = with_state(|s| s.page.text_content(title_node));
+    Ok(str_value(vm, &collapse_ascii_whitespace(&text)))
 }
 
 pub(super) fn doc_title_set(
@@ -166,51 +193,26 @@ pub(super) fn doc_title_set(
         return Ok(Value::UNDEFINED);
     };
     let (de_ns, de_name) = element_ns_and_name(vm, de);
-    if de_ns == Some(NamespaceId::Html) && de_name == "html" {
-        let Some(head) = with_state(|s| s.page.head_element_of(root)) else {
-            return Ok(Value::UNDEFINED);
+    if de_ns == Some(NamespaceId::Svg) && de_name == "svg" {
+        let existing = with_state(|s| find_svg_title_child(&s.page, de));
+        let title_node = match existing {
+            Some(node) => node,
+            None => create_title_node(vm, host, this, de, NamespaceId::Svg, true),
         };
-        let mut existing = None;
-        for child in element_children_of(vm, head) {
-            let (ns, name) = element_ns_and_name(vm, child);
-            if ns == Some(NamespaceId::Html) && name == "title" {
-                existing = Some(child);
-                break;
-            }
-        }
-        let title_node = existing.unwrap_or_else(|| {
-            with_state_mut(|s| {
-                let el =
-                    s.page
-                        .doc
-                        .create_element(LocalName::from("title"), NamespaceId::Html, None);
-                s.page.doc.append_child(head, el);
-                el
-            })
-        });
         with_state_mut(|s| s.page.set_text_content(title_node, &title));
         return Ok(Value::UNDEFINED);
     }
-    if de_ns == Some(NamespaceId::Svg) && de_name == "svg" {
-        let mut existing = None;
-        for child in element_children_of(vm, de) {
-            let (ns, name) = element_ns_and_name(vm, child);
-            if ns == Some(NamespaceId::Svg) && name == "title" {
-                existing = Some(child);
-                break;
+    if de_ns == Some(NamespaceId::Html) && de_name == "html" {
+        let existing = with_state(|s| find_html_title(&s.page, root));
+        let title_node = match existing {
+            Some(node) => node,
+            None => {
+                let Some(head) = with_state(|s| s.page.head_element_of(root)) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                create_title_node(vm, host, this, head, NamespaceId::Html, false)
             }
-        }
-        let title_node = existing.unwrap_or_else(|| {
-            with_state_mut(|s| {
-                let el =
-                    s.page
-                        .doc
-                        .create_element(LocalName::from("title"), NamespaceId::Svg, None);
-                let first = s.page.first_child(de);
-                s.page.insert_before(de, el, first);
-                el
-            })
-        });
+        };
         with_state_mut(|s| s.page.set_text_content(title_node, &title));
     }
     Ok(Value::UNDEFINED)

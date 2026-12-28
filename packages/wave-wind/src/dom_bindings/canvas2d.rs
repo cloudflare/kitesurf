@@ -3954,21 +3954,6 @@ fn raster_clear_rect(ctx: &mut RasterCtx, ctm: [f64; 6], rect: (f64, f64, f64, f
     }
 }
 
-fn raster_clear_clipped(ctx: &mut RasterCtx, alpha: f32, composite: CompositeOp) {
-    if !composite.clears_uncovered() {
-        return;
-    }
-    for y in 0..ctx.height as i32 {
-        for x in 0..ctx.width as i32 {
-            let px = f64::from(x) + 0.5;
-            let py = f64::from(y) + 0.5;
-            if ctx.clips_contain(px, py) {
-                ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn raster_draw_image(
     ctx: &mut RasterCtx,
@@ -3987,7 +3972,6 @@ fn raster_draw_image(
     let (dx, dy, dw, dh) = dest;
     let (sx, sy, sw, sh) = src;
     if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
-        raster_clear_clipped(ctx, alpha, composite);
         return;
     }
     let (source_pixels, width, height) = match source {
@@ -4012,6 +3996,9 @@ fn raster_draw_image(
             width,
             height,
         ),
+    };
+    let Some(source_pixels) = source_pixels else {
+        return;
     };
     let corners = [
         apply_mat(ctm, dx, dy),
@@ -4049,44 +4036,33 @@ fn raster_draw_image(
                 continue;
             }
             let (ux, uy) = apply_mat(inv, px, py);
-            if ux < left || ux > right || uy < top || uy > bottom {
-                if composite.clears_uncovered() {
-                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
-                }
-                continue;
-            }
             let sample_x = sx + (ux - dx) / dw * sw;
             let sample_y = sy + (uy - dy) / dh * sh;
-            if sample_x < 0.0
-                || sample_y < 0.0
-                || sample_x >= f64::from(width)
-                || sample_y >= f64::from(height)
-            {
-                if composite.clears_uncovered() {
-                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
-                }
-                continue;
-            }
-            let Some(pixels) = source_pixels.as_ref() else {
-                if composite.clears_uncovered() {
-                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
-                }
-                continue;
+            let in_bounds = ux >= left
+                && ux <= right
+                && uy >= top
+                && uy <= bottom
+                && sample_x >= 0.0
+                && sample_y >= 0.0
+                && sample_x < f64::from(width)
+                && sample_y < f64::from(height);
+            let sampled = if in_bounds {
+                let ix = sample_x.floor() as usize;
+                let iy = sample_y.floor() as usize;
+                let index = (iy * width as usize + ix) * 4;
+                source_pixels
+                    .get(index..index + 4)
+                    .map(|bytes| Rgba8::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+            } else {
+                None
             };
-            let ix = sample_x.floor() as usize;
-            let iy = sample_y.floor() as usize;
-            let index = (iy * width as usize + ix) * 4;
-            let Some(bytes) = pixels.get(index..index + 4) else {
-                if composite.clears_uncovered() {
-                    ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+            match sampled {
+                Some(pixel) if pixel.0[3] > 0 => ctx.blend(x, y, pixel, alpha, composite),
+                _ => {
+                    if composite.clears_uncovered() {
+                        ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
+                    }
                 }
-                continue;
-            };
-            let pixel = Rgba8::new(bytes[0], bytes[1], bytes[2], bytes[3]);
-            if pixel.0[3] > 0 {
-                ctx.blend(x, y, pixel, alpha, composite);
-            } else if composite.clears_uncovered() {
-                ctx.blend(x, y, Rgba8::TRANSPARENT, alpha, composite);
             }
         }
     }
@@ -6405,6 +6381,37 @@ fn blob_bytes_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> 
     Some(out)
 }
 
+fn blob_image_pixels(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: Value,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = blob_bytes_value(vm, host, source)?;
+    if let Some(decoded) = decode_image_bytes_rgba(&bytes) {
+        return Some(decoded);
+    }
+    let (width, height) = crate::resources::image_dimensions(&bytes)?;
+    Some((
+        width,
+        height,
+        vec![0u8; (width as usize) * (height as usize) * 4],
+    ))
+}
+
+fn image_asset_pixels(hash: u64, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if let Some((pixels, decoded_w, decoded_h)) = decode_resource_image_rgba(hash) {
+        return Some((decoded_w, decoded_h, pixels.as_ref().clone()));
+    }
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((
+        width,
+        height,
+        vec![0u8; (width as usize) * (height as usize) * 4],
+    ))
+}
+
 fn create_image_bitmap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -6416,11 +6423,8 @@ fn create_image_bitmap(
         if source.is_object() && get_internal(vm, host, source, "__ks_imagedata_w").is_some() {
             let (w, h, bytes) = read_image_data(vm, host, source)?;
             Some((w, h, bytes))
-        } else if let Some((w, h)) = blob_bytes_value(vm, host, source)
-            .as_deref()
-            .and_then(crate::resources::image_dimensions)
-        {
-            Some((w, h, vec![0u8; (w as usize) * (h as usize) * 4]))
+        } else if let Some(decoded) = blob_image_pixels(vm, host, source) {
+            Some(decoded)
         } else if let Some(node) = WaveWindState::unwrap_node(vm, source) {
             let tag = element_tag(vm, node).to_ascii_lowercase();
             match tag.as_str() {
@@ -6432,13 +6436,8 @@ fn create_image_bitmap(
                         .unwrap_or_else(|| vec![0u8; (w as usize) * (h as usize) * 4]);
                     Some((w, h, pixels))
                 }
-                "img" => resolve_image_resource(node).map(|(hash, w, h)| {
-                    let (dw, dh) = image_asset_bytes(hash)
-                        .and_then(|bytes| crate::resources::image_dimensions(&bytes))
-                        .unwrap_or((w, h));
-                    let bytes = vec![0u8; (dw as usize) * (dh as usize) * 4];
-                    (dw, dh, bytes)
-                }),
+                "img" => resolve_image_resource(node)
+                    .and_then(|(hash, w, h)| image_asset_pixels(hash, w, h)),
                 _ => None,
             }
         } else {
@@ -8736,17 +8735,77 @@ fn context_gradient_add_stop(
     Ok(Value::UNDEFINED)
 }
 
-fn resolve_image_resource(node: NodeId) -> Option<(u64, u32, u32)> {
-    let raw = attr_string_ro(node, "src")?;
+fn resolve_image_url(raw: &str) -> Option<(u64, u32, u32)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
     with_state(|state| {
         let url = state
-            .resolve_url(&raw)
+            .resolve_url(raw)
             .map(|value| value.to_string())
-            .unwrap_or(raw);
+            .unwrap_or_else(|| raw.to_owned());
+        if state.resources.image_failed.contains(&url) {
+            return None;
+        }
         let hash = *state.resources.image_by_url.get(&url)?;
         let asset = state.resources.images.get(&hash)?;
         Some((hash, asset.width, asset.height))
     })
+}
+
+fn image_element_incomplete(node: NodeId) -> bool {
+    with_state(|state| {
+        let raw = node.raw();
+        if state
+            .pending_image_loads
+            .iter()
+            .any(|load| load.node_raw == raw)
+        {
+            return true;
+        }
+        matches!(
+            state.page.doc.element(node).and_then(|element| element.replaced()),
+            Some(ReplacedData::Image(image)) if image.failed
+        )
+    })
+}
+
+fn resolve_image_resource(node: NodeId) -> Option<(u64, u32, u32)> {
+    if image_element_incomplete(node) {
+        return None;
+    }
+    let raw = attr_string_ro(node, "src")?;
+    resolve_image_url(&raw)
+}
+
+fn resolve_svg_image_resource(node: NodeId) -> Option<(u64, u32, u32)> {
+    let href = attr_string_ro(node, "href").or_else(|| attr_string_ro(node, "xlink:href"))?;
+    resolve_image_url(&href)
+}
+
+fn image_is_usable(hash: u64, width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && !image_asset_bytes(hash).is_some_and(|bytes| svg_zero_dimension(&bytes))
+}
+
+fn pattern_image_source(hash: u64, width: u32, height: u32) -> Option<PatternSource> {
+    image_is_usable(hash, width, height).then_some(PatternSource::Image {
+        hash,
+        width,
+        height,
+    })
+}
+
+fn pattern_image_from_resource(node: NodeId) -> Option<PatternSource> {
+    let (hash, width, height) = resolve_image_resource(node)?;
+    pattern_image_source(hash, width, height)
+}
+
+fn pattern_image_from_svg(node: NodeId) -> Option<PatternSource> {
+    let (hash, width, height) = resolve_svg_image_resource(node)?;
+    pattern_image_source(hash, width, height)
 }
 
 fn image_source_is_cross_origin(node: NodeId) -> bool {
@@ -8868,6 +8927,15 @@ impl ImageDecodeCache {
     }
 }
 
+fn decode_image_bytes_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height, rgba.into_raw()))
+}
+
 // Decodes a resource image to straight RGBA8 pixels, cached by content hash.
 fn decode_resource_image_rgba(hash: u64) -> Option<(Rc<Vec<u8>>, u32, u32)> {
     if hash == 0 {
@@ -8877,12 +8945,8 @@ fn decode_resource_image_rgba(hash: u64) -> Option<(Rc<Vec<u8>>, u32, u32)> {
         return Some(hit);
     }
     let bytes = image_asset_bytes(hash)?;
-    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let pixels = Rc::new(rgba.into_raw());
+    let (width, height, raw) = decode_image_bytes_rgba(&bytes)?;
+    let pixels = Rc::new(raw);
     IMAGE_DECODE_CACHE.with(|cell| {
         cell.borrow_mut()
             .insert(hash, width, height, Rc::clone(&pixels))
@@ -8924,12 +8988,7 @@ fn context_create_pattern(
                 let raw = node.raw();
                 let (width, height) = with_surface_dims_or_attrs(raw, node);
                 if width == 0 || height == 0 {
-                    return Err(throw_dom_exception(
-                        vm,
-                        host,
-                        "InvalidStateError",
-                        "The image has no intrinsic size.",
-                    ));
+                    return Ok(Value::NULL);
                 }
                 let snapshot = rasterize_canvas(raw, 0).unwrap_or_else(|| {
                     Rc::new(vec![0u8; (width as usize) * (height as usize) * 4])
@@ -8940,43 +8999,18 @@ fn context_create_pattern(
                     snapshot: Some(snapshot),
                 }
             }
-            "img" => match resolve_image_resource(node) {
-                Some((hash, width, height)) => {
-                    if width == 0 || height == 0 {
-                        return Ok(Value::NULL);
-                    }
-                    if image_asset_bytes(hash).is_some_and(|bytes| svg_zero_dimension(&bytes)) {
-                        return Ok(Value::NULL);
-                    }
-                    PatternSource::Image {
-                        hash,
-                        width,
-                        height,
-                    }
-                }
-                None => {
-                    return Err(throw_dom_exception(
-                        vm,
-                        host,
-                        "InvalidStateError",
-                        "The image is not fully decoded.",
-                    ));
-                }
-            },
+            "img" => {
+                let Some(source) = pattern_image_from_resource(node) else {
+                    return Ok(Value::NULL);
+                };
+                source
+            }
             "video" => return Ok(Value::NULL),
             "image" => {
-                let href = attr_string_ro(node, "href")
-                    .or_else(|| attr_string_ro(node, "xlink:href"))
-                    .unwrap_or_default();
-                if href.trim().is_empty() {
+                let Some(source) = pattern_image_from_svg(node) else {
                     return Ok(Value::NULL);
-                }
-                return Err(throw_dom_exception(
-                    vm,
-                    host,
-                    "InvalidStateError",
-                    "The image is not fully decoded.",
-                ));
+                };
+                source
             }
             _ => {
                 return Err(type_error(
@@ -9039,13 +9073,14 @@ fn context_draw_image(
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
     let source_value = arg(args, 0);
-    let (image_source, source_w, source_h, tainted) =
+    let (image_source, source_w, source_h, tainted, source_usable) =
         if let Some((id, width, height)) = bitmap_info_of(vm, host, source_value) {
             (
                 ImageSource::Bitmap { id, width, height },
                 f64::from(width),
                 f64::from(height),
                 false,
+                width > 0 && height > 0,
             )
         } else {
             let Some(node) = WaveWindState::unwrap_node(vm, source_value) else {
@@ -9072,6 +9107,7 @@ fn context_draw_image(
                         f64::from(width),
                         f64::from(height),
                         tainted,
+                        width > 0 && height > 0,
                     )
                 }
                 "img" => {
@@ -9087,6 +9123,7 @@ fn context_draw_image(
                         f64::from(width),
                         f64::from(height),
                         image_source_is_cross_origin(node),
+                        image_is_usable(hash, width, height),
                     )
                 }
                 "video" | "image" => return Ok(Value::UNDEFINED),
@@ -9137,7 +9174,7 @@ fn context_draw_image(
     {
         return Ok(Value::UNDEFINED);
     }
-    if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
+    if !source_usable || sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
         return Ok(Value::UNDEFINED);
     }
     if tainted {

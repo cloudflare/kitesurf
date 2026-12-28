@@ -4548,10 +4548,12 @@ class RetainedPageScriptSession extends RpcTarget {
               importBase,
               imports,
               navigator: {
-                userAgent: this.userAgent || "",
+                userAgent:
+                  this.userAgent ||
+                  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
                 language: "en-US",
                 languages: ["en-US"],
-                platform: "",
+                platform: "Cloudflare Workers",
               },
             },
           });

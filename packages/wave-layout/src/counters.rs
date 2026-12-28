@@ -131,6 +131,8 @@ struct ActiveCounter {
     /// Whether it is the innermost one of that name wherever these elements are on the page. An
     /// element around them can have one that takes its place, or that it goes on from.
     is_own: bool,
+    /// A counter instantiated by a pseudo-element scope, which ends with that pseudo-element.
+    pseudo_owned: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,14 +172,14 @@ impl CounterResolver {
         });
         for op in ops {
             if matches!(op, CounterOp::Reset { .. }) {
-                self.apply_op(op, depth);
+                self.apply_op(op, depth, false);
             }
         }
         let mut increments_list_item = false;
         for op in ops {
             if let CounterOp::Increment { name, .. } = op {
                 increments_list_item |= name == "list-item";
-                self.apply_op(op, depth);
+                self.apply_op(op, depth, false);
             }
         }
         if is_list_item && !increments_list_item {
@@ -185,17 +187,17 @@ impl CounterResolver {
                 Some(counter) if counter.reversed => -1,
                 _ => 1,
             };
-            self.increment_counter("list-item", delta, depth);
+            self.increment_counter("list-item", delta, depth, false);
         }
         for op in ops {
             if matches!(op, CounterOp::Set { .. }) {
-                self.apply_op(op, depth);
+                self.apply_op(op, depth, false);
             }
         }
     }
 
     /// Enter a pseudo-element scope and apply its counter operations.
-    pub fn enter_pseudo(&mut self, ops: &[CounterOp]) {
+    pub fn enter_pseudo(&mut self, ops: &[CounterOp], is_list_item: bool) {
         let depth = self.frames.last().map_or(0, |frame| frame.child_depth);
         self.frames.push(Frame {
             node: None,
@@ -203,14 +205,36 @@ impl CounterResolver {
             child_depth: depth,
         });
         for op in ops {
-            self.apply_op(op, depth);
+            if matches!(op, CounterOp::Reset { .. }) {
+                self.apply_op(op, depth, true);
+            }
+        }
+        let mut increments_list_item = false;
+        for op in ops {
+            if let CounterOp::Increment { name, .. } = op {
+                increments_list_item |= name == "list-item";
+                self.apply_op(op, depth, true);
+            }
+        }
+        if is_list_item && !increments_list_item {
+            let delta = match self.counter("list-item") {
+                Some(counter) if counter.reversed => -1,
+                _ => 1,
+            };
+            self.increment_counter("list-item", delta, depth, true);
+        }
+        for op in ops {
+            if matches!(op, CounterOp::Set { .. }) {
+                self.apply_op(op, depth, true);
+            }
         }
     }
 
-    /// Exit a pseudo-element.
+    /// Exit a pseudo-element, dropping the counters it instantiated.
     pub fn exit_pseudo(&mut self) {
         if let Some(frame) = self.frames.pop() {
-            self.close_scopes(frame.depth);
+            self.counters
+                .retain(|counter| !counter.pseudo_owned && counter.depth <= frame.depth);
         }
     }
 
@@ -228,25 +252,12 @@ impl CounterResolver {
         self.close_scopes(depth);
     }
 
-    /// Close the scopes of an element or pseudo-element at `depth`. Descendant scopes go, and its
-    /// own scope goes when an outer counter of the same name is still in scope, so following
-    /// siblings continue that one.
+    /// Close descendant scopes at `depth`. Counters instantiated at `depth` stay for following
+    /// siblings and their descendants until the parent exits.
     fn close_scopes(&mut self, depth: usize) {
-        let mut index = 0;
-        while index < self.counters.len() {
-            let counter = &self.counters[index];
-            let has_outer = counter.depth == depth
-                && self
-                    .counters
-                    .iter()
-                    .any(|outer| outer.depth < depth && outer.name == counter.name);
-            if counter.depth > depth || has_outer {
-                self.counters.remove(index);
-            } else {
-                let counter = &mut self.counters[index];
-                counter.is_own &= counter.depth < depth;
-                index += 1;
-            }
+        self.counters.retain(|counter| counter.depth <= depth);
+        for counter in &mut self.counters {
+            counter.is_own &= counter.depth < depth;
         }
     }
 
@@ -298,15 +309,17 @@ impl CounterResolver {
         self.frames.clear();
     }
 
-    fn apply_op(&mut self, op: &CounterOp, depth: usize) {
+    fn apply_op(&mut self, op: &CounterOp, depth: usize, pseudo_owned: bool) {
         match op {
             CounterOp::Reset {
                 name,
                 value,
                 reversed,
-            } => self.reset_counter(name, *value, *reversed, depth),
-            CounterOp::Set { name, value } => self.set_counter(name, *value, depth),
-            CounterOp::Increment { name, delta } => self.increment_counter(name, *delta, depth),
+            } => self.reset_counter(name, *value, *reversed, depth, pseudo_owned),
+            CounterOp::Set { name, value } => self.set_counter(name, *value, depth, pseudo_owned),
+            CounterOp::Increment { name, delta } => {
+                self.increment_counter(name, *delta, depth, pseudo_owned)
+            }
         }
     }
 
@@ -317,7 +330,14 @@ impl CounterResolver {
             .find(|counter| counter.name == name)
     }
 
-    fn reset_counter(&mut self, name: &str, value: i32, reversed: bool, depth: usize) {
+    fn reset_counter(
+        &mut self,
+        name: &str,
+        value: i32,
+        reversed: bool,
+        depth: usize,
+        pseudo_owned: bool,
+    ) {
         let replaced = self
             .counters
             .iter()
@@ -331,25 +351,26 @@ impl CounterResolver {
             depth,
             reversed,
             is_own: true,
+            pseudo_owned,
         });
     }
 
-    fn set_counter(&mut self, name: &str, value: i32, depth: usize) {
+    fn set_counter(&mut self, name: &str, value: i32, depth: usize, pseudo_owned: bool) {
         if let Some(counter) = self.counter_mut(name) {
             counter.value = value;
             return;
         }
-        self.push_counter(name, value, depth);
+        self.push_counter(name, value, depth, pseudo_owned);
     }
 
-    fn increment_counter(&mut self, name: &str, delta: i32, depth: usize) {
+    fn increment_counter(&mut self, name: &str, delta: i32, depth: usize, pseudo_owned: bool) {
         if let Some(counter) = self.counter_mut(name) {
             if let Some(value) = counter.value.checked_add(delta) {
                 counter.value = value;
             }
             return;
         }
-        self.push_counter(name, delta, depth);
+        self.push_counter(name, delta, depth, pseudo_owned);
     }
 
     fn counter_mut(&mut self, name: &str) -> Option<&mut ActiveCounter> {
@@ -359,13 +380,14 @@ impl CounterResolver {
             .find(|counter| counter.name == name)
     }
 
-    fn push_counter(&mut self, name: &str, value: i32, depth: usize) {
+    fn push_counter(&mut self, name: &str, value: i32, depth: usize, pseudo_owned: bool) {
         self.counters.push(ActiveCounter {
             name: name.to_owned(),
             value,
             depth,
             reversed: false,
             is_own: false,
+            pseudo_owned,
         });
     }
 }
@@ -575,8 +597,8 @@ fn alpha(value: i32, base: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::CounterStyleKind as Style;
-    use super::{format_counter_value, AuthorCounterStyles, MarkerStyle};
-    use wave_dom::Document;
+    use super::{format_counter_value, AuthorCounterStyles, CounterOp, CounterResolver, MarkerStyle};
+    use wave_dom::{Document, NodeId};
 
     #[test]
     fn predefined_styles_and_ranges() {
@@ -600,5 +622,95 @@ mod tests {
         let doc = Document::new();
         let text = super::format_marker(&style, 5, &mut AuthorCounterStyles::new(&doc));
         assert_eq!(text.as_deref(), Some("5. "));
+    }
+
+    fn node(index: u32) -> NodeId {
+        NodeId::from_index(index).expect("valid node index")
+    }
+
+    fn reset(name: &str, value: i32, reversed: bool) -> CounterOp {
+        CounterOp::Reset {
+            name: name.to_owned(),
+            value,
+            reversed,
+        }
+    }
+
+    fn increment(name: &str, delta: i32) -> CounterOp {
+        CounterOp::Increment {
+            name: name.to_owned(),
+            delta,
+        }
+    }
+
+    fn set(name: &str, value: i32) -> CounterOp {
+        CounterOp::Set {
+            name: name.to_owned(),
+            value,
+        }
+    }
+
+    #[test]
+    fn counters_at_an_elements_depth_live_for_following_siblings() {
+        let mut resolver = CounterResolver::new();
+        resolver.enter_element(node(0), &[reset("c", 1, false)], false, false);
+        resolver.enter_element(node(1), &[reset("c", 5, false)], false, false);
+        resolver.exit_element(node(1));
+        assert_eq!(resolver.value("c"), 5);
+        resolver.enter_element(node(2), &[increment("c", 1)], false, false);
+        assert_eq!(resolver.value("c"), 6);
+        resolver.exit_element(node(2));
+        resolver.exit_element(node(0));
+        assert_eq!(resolver.value("c"), 1);
+    }
+
+    #[test]
+    fn pseudo_counters_end_with_the_pseudo_element() {
+        let mut resolver = CounterResolver::new();
+        resolver.enter_element(node(0), &[reset("c", 1, false)], false, false);
+        resolver.enter_pseudo(&[reset("c", 9, false), reset("d", 4, false)], false);
+        assert_eq!(resolver.value("c"), 9);
+        assert_eq!(resolver.value("d"), 4);
+        resolver.exit_pseudo();
+        assert_eq!(resolver.value("c"), 1);
+        assert_eq!(resolver.value("d"), 0);
+        resolver.enter_pseudo(&[increment("c", 1)], false);
+        resolver.exit_pseudo();
+        assert_eq!(resolver.value("c"), 2);
+        resolver.enter_pseudo(&[], true);
+        assert_eq!(resolver.value("list-item"), 1);
+        resolver.exit_pseudo();
+        assert_eq!(resolver.value("list-item"), 0);
+    }
+
+    #[test]
+    fn counter_ops_apply_reset_then_increment_then_set() {
+        let mut resolver = CounterResolver::new();
+        resolver.enter_element(
+            node(0),
+            &[set("c", 10), increment("c", 2), reset("c", 1, false)],
+            false,
+            false,
+        );
+        assert_eq!(resolver.value("c"), 10);
+    }
+
+    #[test]
+    fn list_item_items_increment_unless_an_explicit_increment_names_them() {
+        let mut resolver = CounterResolver::new();
+        resolver.enter_element(node(0), &[reset("list-item", 5, false)], true, false);
+        assert_eq!(resolver.value("list-item"), 6);
+        resolver.exit_element(node(0));
+        let mut resolver = CounterResolver::new();
+        resolver.enter_element(
+            node(0),
+            &[reset("list-item", 5, false), increment("list-item", 3)],
+            true,
+            false,
+        );
+        assert_eq!(resolver.value("list-item"), 8);
+        let mut resolver = CounterResolver::new();
+        resolver.enter_element(node(0), &[reset("list-item", 5, true)], true, false);
+        assert_eq!(resolver.value("list-item"), 4);
     }
 }
