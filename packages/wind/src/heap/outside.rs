@@ -5,7 +5,9 @@
 //! Values of properties that do not fit in the cell of their object. Their buffers lie among the
 //! cells, so the header of the object leads to a value without another table in between.
 
-use super::{GRANULE_BYTES, Heap, ObjHeader, PAGE_GRANULES, PAGE_SHIFT};
+use super::{
+    GRANULE_BYTES, Heap, ObjHeader, PAGE_GRANULES, PAGE_SHIFT, checked_next_page_end, max_granules,
+};
 #[cfg(test)]
 use super::{ObjectKind, SlabClass};
 use crate::shape::MAX_NAMED_SHAPE_PROPS;
@@ -24,7 +26,6 @@ const ROOMS: [u16; SIZES] = [
 /// Maps `granules.trailing_zeros()` for power-of-two granule counts `1..=256` into `ROOMS`.
 /// Keeps binary halving in `take_buffer` O(1) without scanning the size table.
 const POW2_SIZES: [u8; 9] = [0, 1, 3, 6, 9, 12, 13, 14, 15];
-const MAX_GRANULES: usize = 1 << 28;
 
 const _: () = assert!(ROOMS[LARGEST] >= MAX_NAMED_SHAPE_PROPS);
 const _: () = assert!(granules_of(LARGEST) * 4 == PAGE_GRANULES as usize);
@@ -314,8 +315,7 @@ impl Heap {
             (page as usize) << PAGE_SHIFT
         } else {
             let start = self.cells.len();
-            let end = start + PAGE_GRANULES as usize;
-            assert!(end <= MAX_GRANULES, "the heap is too large for a buffer");
+            let end = checked_next_page_end(start, max_granules());
             self.reserve_granules(PAGE_GRANULES as usize);
             self.cells.resize(end, [0; 2]);
             self.page_class.push(PAGE_OF_BUFFERS);

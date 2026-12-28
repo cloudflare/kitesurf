@@ -78,6 +78,42 @@ pub const GRANULE_BYTES: usize = 16;
 pub const PAGE_GRANULES: u32 = 1024;
 /// Bit shift converting a granule index into a page index.
 pub const PAGE_SHIFT: u32 = 10;
+/// Upper bound on `Heap::cells` length so `OverflowId` and bit-31-free `ObjectId` stay valid.
+/// Shared by object and buffer page growth; on wasm32 `Vec` caps below this at `1 << 27`.
+pub(crate) const MAX_GRANULES: usize = 1 << 28;
+
+const _: () = assert!(MAX_GRANULES <= (1 << 28));
+const _: () = assert!(MAX_GRANULES < (1 << 31));
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_GRANULES: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(MAX_GRANULES) };
+}
+
+/// Returns the active granule cap for page growth, constant outside unit tests.
+/// Unit tests lower it per thread to exercise the cap without allocating 4 GiB.
+#[inline(always)]
+pub(super) fn max_granules() -> usize {
+    #[cfg(test)]
+    {
+        TEST_MAX_GRANULES.with(core::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        MAX_GRANULES
+    }
+}
+
+/// Computes the next `cells` length for one new page and panics if it exceeds `limit`.
+/// Prevents `u32` wraparound, bit-31 `ObjectId` collisions, and `OverflowId` overflow on 64-bit.
+#[inline]
+pub(super) fn checked_next_page_end(len: usize, limit: usize) -> usize {
+    len.checked_add(PAGE_GRANULES as usize)
+        .filter(|&end| end <= limit)
+        .expect("the heap is too large for another page")
+}
+
 /// Sentinel class for the reserved page zero.
 const PAGE_RESERVED: u8 = 0xFF;
 /// Minimum GC trigger threshold.
