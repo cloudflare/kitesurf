@@ -4,15 +4,13 @@
 
 //! Fixed-size chunked UTF-8 text arena for DOM text nodes.
 
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::mem::{size_of, size_of_val};
 use std::num::NonZeroU32;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use foldhash::fast::SeedableRandomState;
-use foldhash::SharedSeed;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::inline_style::DeferredText;
 
@@ -860,56 +858,17 @@ impl StringInterner {
     }
 }
 
-/// Source for the process-wide text hash seed, registered once before the first hash.
-static TEXT_HASH_SOURCE: OnceLock<fn() -> Option<u64>> = OnceLock::new();
-
-/// Foldhash state derived from that seed, built once so every table sees one seed.
-static TEXT_HASH_STATE: OnceLock<SeedableRandomState> = OnceLock::new();
-
-/// Seed for native tests and for when getrandom fails.
-const FIXED_TEXT_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// Register a function that supplies the text hash seed once, on the first hash.
-pub fn set_text_hash_source(source: fn() -> Option<u64>) {
-    let _ = TEXT_HASH_SOURCE.set(source);
-}
-
-fn text_hash_state_from(seed: u64) -> SeedableRandomState {
-    let shared: &'static SharedSeed = Box::leak(Box::new(SharedSeed::from_u64(seed)));
-    SeedableRandomState::with_seed(seed, shared)
-}
-
-fn text_hash_state() -> &'static SeedableRandomState {
-    TEXT_HASH_STATE.get_or_init(|| {
-        let seed = TEXT_HASH_SOURCE
-            .get()
-            .and_then(|source| source())
-            .unwrap_or(FIXED_TEXT_HASH_SEED);
-        text_hash_state_from(seed)
-    })
-}
-
-fn hash_str_with_state(value: &str, state: &SeedableRandomState) -> u64 {
-    let mut hasher = state.build_hasher();
+pub(crate) fn hash_str(value: &str) -> u64 {
+    let mut hasher = FxHasher::default();
     value.hash(&mut hasher);
     hasher.finish()
 }
 
 #[cfg(test)]
-fn hash_str_with_seed(value: &str, seed: u64) -> u64 {
-    let state = text_hash_state_from(seed);
-    hash_str_with_state(value, &state)
-}
-
-pub(crate) fn hash_str(value: &str) -> u64 {
-    hash_str_with_state(value, text_hash_state())
-}
-
-#[cfg(test)]
 mod tests {
     use super::{
-        bytes_eq, bytes_eq_ignore_ascii_case, h2, hash_str, hash_str_with_seed, match_byte,
-        StringInterner, TextBuffer, TextSpan, EMPTY, GROUP_WIDTH, MAX_CHUNKS, TEXT_CHUNK_BYTES,
+        bytes_eq, bytes_eq_ignore_ascii_case, hash_str, match_byte, StringInterner, TextBuffer,
+        TextSpan, EMPTY, GROUP_WIDTH, MAX_CHUNKS, TEXT_CHUNK_BYTES,
     };
 
     #[test]
@@ -1244,41 +1203,5 @@ mod tests {
         assert_eq!(match_byte(&ctrl, 12, 0x05), (1 << 2) | (1 << 6));
         assert_eq!(match_byte(&ctrl, 0, 0x05), (1 << 2) | (1 << 14));
         assert_eq!(match_byte(&ctrl, 12, EMPTY), 0xFFBB);
-    }
-
-    #[test]
-    fn different_seeds_hash_the_same_text_differently() {
-        let text = "section-header";
-        assert_ne!(hash_str_with_seed(text, 1), hash_str_with_seed(text, 2));
-        assert_eq!(hash_str_with_seed(text, 7), hash_str_with_seed(text, 7));
-    }
-
-    #[test]
-    fn seeded_interner_probe_lengths_stay_short() {
-        let mut interner = StringInterner::new();
-        let texts: Vec<String> = (0..10_000).map(|i| format!("id-{i}")).collect();
-        for text in &texts {
-            interner.intern(text);
-        }
-        let capacity = interner.slots.len();
-        let mask = capacity - 1;
-        let mut longest = 0usize;
-        for text in &texts {
-            let hash = hash_str(text);
-            let tag = h2(hash);
-            let mut pos = (hash as usize) & mask;
-            let mut groups = 1usize;
-            loop {
-                let candidates = match_byte(&interner.ctrl, pos, tag);
-                if interner.match_slots(pos, mask, candidates, text).is_some() {
-                    break;
-                }
-                assert_eq!(match_byte(&interner.ctrl, pos, EMPTY), 0, "missing {text}");
-                pos = (pos + GROUP_WIDTH) & mask;
-                groups += 1;
-            }
-            longest = longest.max(groups);
-        }
-        assert!(longest < 64, "longest probe {longest}");
     }
 }

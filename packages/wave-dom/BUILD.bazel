@@ -12,7 +12,6 @@ _DEPS = [
     "@crates//:atomic_refcell",
     "@crates//:cssparser",
     "@crates//:euclid",
-    "@crates//:foldhash",
     "@crates//:html5ever",
     "@crates//:markup5ever",
     "@crates//:rustc-hash",
