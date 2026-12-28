@@ -7,8 +7,12 @@
 import { RpcTarget, WorkerEntrypoint, abortIsolate } from "cloudflare:workers";
 import wasmModule from "./wave_wind.wasm";
 import galeManifest from "./gale_manifest.js";
+import galeJsManifest from "./gale_js_manifest.js";
 import {
   bakedWasm,
+  bakedWasmSnapMeta,
+  hotswapWasm,
+  hotswapNoStartWasm,
   manifest as wasmBakeManifest,
   emptyModule as emptyWasmModule,
 } from "./__ks_wasm_registry.js";
@@ -120,9 +124,9 @@ function getBakedWasmIndex() {
   return bakedWasmFpIndex;
 }
 
-function matchBakedWasmByBytes(u8) {
+function matchBakedWasmEntryByBytes(u8) {
   if (u8.length === EMPTY_WASM_BYTES.length && wasmBytesEqual(u8, EMPTY_WASM_BYTES)) {
-    return emptyWasmModule;
+    return { mod: emptyWasmModule, bakeUrl: "__ks_empty__" };
   }
   const idx = getBakedWasmIndex();
   if (idx.size === 0) return null;
@@ -131,7 +135,8 @@ function matchBakedWasmByBytes(u8) {
   if (fastCandidates) {
     for (const e of fastCandidates) {
       if (e.bytes && wasmBytesEqual(e.bytes, u8)) {
-        return bakedWasm[e.url] ?? null;
+        const mod = bakedWasm[e.url] ?? null;
+        return mod ? { mod, bakeUrl: e.url } : null;
       }
     }
   }
@@ -143,9 +148,171 @@ function matchBakedWasmByBytes(u8) {
   const digest = wasmSha256HexSync(u8);
   for (const e of candidates) {
     if (e.sha256 !== digest) continue;
-    return bakedWasm[e.url] ?? null;
+    const mod = bakedWasm[e.url] ?? null;
+    return mod ? { mod, bakeUrl: e.url } : null;
   }
   return null;
+}
+
+const WASM_SNAP_EXPORT_PREFIX = "__ks_snap_";
+const MAX_HOT_SWAP_RAW_WASM_BYTES = 16 * 1024 * 1024;
+const MAX_HOT_SWAP_WASM_MEM_BYTES = 128 * 1024 * 1024;
+const JS_READABLE_WASM_GLOBAL_TYPES = new Set([0x7f, 0x7e, 0x7d, 0x7c, 0x70, 0x6f]);
+
+// Inspects a non-baked dynamic Wasm module to verify its runtime state is fully observable.
+function inspectDynamicWasmModule(bytes) {
+  if (
+    bytes.byteLength < 8 ||
+    bytes[0] !== 0x00 ||
+    bytes[1] !== 0x61 ||
+    bytes[2] !== 0x73 ||
+    bytes[3] !== 0x6d
+  ) {
+    return { hasUnexportedState: false, unsupportedReason: "not wasm" };
+  }
+  let pos = 8;
+  const u8 = () => {
+    if (pos >= bytes.byteLength) throw new Error("eof");
+    return bytes[pos++];
+  };
+  const uleb = () => {
+    let v = 0;
+    let s = 0;
+    for (;;) {
+      const b = u8();
+      v |= (b & 0x7f) << s;
+      if ((b & 0x80) === 0) return v >>> 0;
+      s += 7;
+      if (s > 35) throw new Error("uleb");
+    }
+  };
+  const skipLeb = () => {
+    for (let i = 0; i < 10; i++) if ((u8() & 0x80) === 0) return;
+    throw new Error("leb");
+  };
+  const skipStr = () => {
+    const n = uleb();
+    pos += n;
+    if (pos > bytes.byteLength) throw new Error("str");
+  };
+  const readValType = () => {
+    const t = u8();
+    if (t === 0x63 || t === 0x64) {
+      skipLeb();
+      return -1;
+    }
+    return t;
+  };
+  const skipLimits = () => {
+    const flags = u8();
+    skipLeb();
+    if (flags & 1) skipLeb();
+    return (flags & 2) !== 0;
+  };
+  const skipInit = () => {
+    for (;;) {
+      const op = u8();
+      if (op === 0x0b) return true;
+      if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd2 || op === 0xd0) skipLeb();
+      else if (op === 0x43) pos += 4;
+      else if (op === 0x44) pos += 8;
+      else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) {
+        // extended-const op without immediates
+      } else if (op === 0xfd) {
+        if (uleb() === 12) pos += 16;
+        else return false;
+      } else return false;
+      if (pos > bytes.byteLength) throw new Error("init");
+    }
+  };
+  try {
+    let impT = 0;
+    let impM = 0;
+    let impG = 0;
+    const defT = [];
+    const defM = [];
+    const defMG = [];
+    const expT = new Set();
+    const expM = new Set();
+    const expG = new Set();
+    let unsupportedReason = null;
+    while (pos < bytes.byteLength) {
+      const id = u8();
+      const len = uleb();
+      const end = pos + len;
+      if (end > bytes.byteLength) throw new Error("sec");
+      if (id === 2) {
+        const n = uleb();
+        for (let i = 0; i < n; i++) {
+          skipStr();
+          skipStr();
+          const k = u8();
+          if (k === 0) uleb();
+          else if (k === 1) {
+            readValType();
+            skipLimits();
+            impT++;
+          } else if (k === 2) {
+            if (skipLimits()) unsupportedReason ??= "shared memory";
+            impM++;
+          } else if (k === 3) {
+            readValType();
+            u8();
+            impG++;
+          } else if (k === 4) {
+            u8();
+            uleb();
+          } else unsupportedReason ??= `import kind ${k}`;
+        }
+      } else if (id === 4) {
+        const n = uleb();
+        for (let i = 0; i < n; i++) {
+          const t = readValType();
+          if (t !== 0x70 && t !== 0x6f) unsupportedReason ??= "non-js table";
+          skipLimits();
+          defT.push(impT + i);
+        }
+      } else if (id === 5) {
+        const n = uleb();
+        for (let i = 0; i < n; i++) {
+          if (skipLimits()) unsupportedReason ??= "shared memory";
+          defM.push(impM + i);
+        }
+      } else if (id === 6) {
+        const n = uleb();
+        for (let i = 0; i < n; i++) {
+          const vt = readValType();
+          const mut = u8();
+          if (!skipInit()) {
+            unsupportedReason ??= "unsupported global init";
+            break;
+          }
+          if (mut === 1) {
+            if (!JS_READABLE_WASM_GLOBAL_TYPES.has(vt)) unsupportedReason ??= "non-js mutable global";
+            else defMG.push(impG + i);
+          }
+        }
+      } else if (id === 7) {
+        const n = uleb();
+        for (let i = 0; i < n; i++) {
+          skipStr();
+          const k = u8();
+          const idx = uleb();
+          if (k === 1) expT.add(idx);
+          else if (k === 2) expM.add(idx);
+          else if (k === 3) expG.add(idx);
+        }
+      }
+      pos = end;
+    }
+    const hasUnexportedState =
+      defM.some((i) => !expM.has(i)) ||
+      defT.some((i) => !expT.has(i)) ||
+      defMG.some((i) => !expG.has(i));
+    return { hasUnexportedState, unsupportedReason };
+  } catch {
+    return { hasUnexportedState: false, unsupportedReason: "parse error" };
+  }
 }
 
 const enc = new TextEncoder();
@@ -2625,6 +2792,11 @@ function createWasm() {
   const wasmHandles = new Map();
   let wasmObjToId = new WeakMap();
   let wasmNextId = 1;
+  const wasmCreationLog = new Map();
+  const wasmExportHandles = new Set();
+  const wasmSnapMemByKey = new Map();
+  const wasmRestoreMemByKey = new Map();
+  let wasmRawModuleBytesTotal = 0;
   const wasmRefSentinels = new Map();
   const wasmCbWrappers = new Map();
   const WIND_REF_SYM = Symbol("ks_wind_ref");
@@ -2637,9 +2809,20 @@ function createWasm() {
     wasmHandles.clear();
     wasmObjToId = new WeakMap();
     wasmNextId = 1;
+    wasmCreationLog.clear();
+    wasmExportHandles.clear();
+    wasmSnapMemByKey.clear();
+    wasmRestoreMemByKey.clear();
+    wasmRawModuleBytesTotal = 0;
     wasmRefSentinels.clear();
     wasmCbWrappers.clear();
     lastNumFallback = null;
+  };
+  const registerHostObjAt = (id, v) => {
+    wasmHandles.set(id, v);
+    if (v !== null && (typeof v === "object" || typeof v === "function")) {
+      wasmObjToId.set(v, id);
+    }
   };
 
   const hostKindOf = (v) => {
@@ -2694,10 +2877,73 @@ function createWasm() {
     return { t: "h", id, kind, meta };
   };
 
+  const decodeCbResult = (text) => {
+    const res = JSON.parse(text);
+    if (!res.ok) {
+      if (res.errKind === "Exception" && res.handleId) {
+        throw wasmHandles.get(res.handleId);
+      }
+      if (res.errKind === "cb_ref" && res.refId) {
+        throw decodeHostVal({ t: "ref", id: res.refId });
+      }
+      const Ctor =
+        res.errKind === "CompileError" ? WebAssembly.CompileError :
+        res.errKind === "LinkError" ? WebAssembly.LinkError :
+        res.errKind === "RuntimeError" ? WebAssembly.RuntimeError :
+        res.errKind === "TypeError" ? TypeError :
+        res.errKind === "RangeError" ? RangeError : Error;
+      throw new Ctor(res.message || "callback error");
+    }
+    return decodeHostVal(res.v);
+  };
+
   const makeCbWrapper = (cbId) => {
     let fn = wasmCbWrappers.get(cbId);
     if (fn) return fn;
     fn = function (...args) {
+      // Numeric fast path avoids JSON and the Wind-side dispatcher for up to four number args.
+      if (typeof ex.ww_wasm_invoke_cb_num === "function" && args.length <= 4) {
+        let allNum = true;
+        for (let i = 0; i < args.length; i++) {
+          if (typeof args[i] !== "number") {
+            allNum = false;
+            break;
+          }
+        }
+        if (allNum) {
+          const outPtr = ex.ww_alloc(8);
+          const status = ex.ww_wasm_invoke_cb_num(
+            cbId,
+            args.length,
+            args[0] ?? 0,
+            args[1] ?? 0,
+            args[2] ?? 0,
+            args[3] ?? 0,
+            outPtr,
+          );
+          if (status === 2) {
+            ex.ww_dealloc(outPtr, 8);
+            return undefined;
+          }
+          if (status === 1) {
+            const num = new Float64Array(mem.buffer, outPtr, 1)[0];
+            ex.ww_dealloc(outPtr, 8);
+            return num;
+          }
+          if (status === 3) {
+            const ok = ex.ww_wasm_take_cb_fallback(outPtr);
+            const view = new Uint32Array(mem.buffer, outPtr, 2);
+            const rPtr = view[0];
+            const rLen = view[1];
+            ex.ww_dealloc(outPtr, 8);
+            if (!ok || !rLen) return undefined;
+            const text = dec.decode(new Uint8Array(mem.buffer, rPtr, rLen));
+            ex.ww_dealloc(rPtr, rLen);
+            return decodeCbResult(text);
+          }
+          ex.ww_dealloc(outPtr, 8);
+        }
+      }
       const argsBytes = enc.encode(JSON.stringify(args.map(encodeHostVal)));
       const aPtr = ex.ww_alloc(argsBytes.length);
       if (argsBytes.length > 0) new Uint8Array(mem.buffer, aPtr, argsBytes.length).set(argsBytes);
@@ -2711,23 +2957,7 @@ function createWasm() {
       if (!ok || !rLen) return undefined;
       const text = dec.decode(new Uint8Array(mem.buffer, rPtr, rLen));
       ex.ww_dealloc(rPtr, rLen);
-      const res = JSON.parse(text);
-      if (!res.ok) {
-        if (res.errKind === "Exception" && res.handleId) {
-          throw wasmHandles.get(res.handleId);
-        }
-        if (res.errKind === "cb_ref" && res.refId) {
-          throw decodeHostVal({ t: "ref", id: res.refId });
-        }
-        const Ctor =
-          res.errKind === "CompileError" ? WebAssembly.CompileError :
-          res.errKind === "LinkError" ? WebAssembly.LinkError :
-          res.errKind === "RuntimeError" ? WebAssembly.RuntimeError :
-          res.errKind === "TypeError" ? TypeError :
-          res.errKind === "RangeError" ? RangeError : Error;
-        throw new Ctor(res.message || "callback error");
-      }
-      return decodeHostVal(res.v);
+      return decodeCbResult(text);
     };
     fn[WIND_CB_SYM] = cbId;
     wasmCbWrappers.set(cbId, fn);
@@ -2803,13 +3033,33 @@ function createWasm() {
         }
         case "new_module": {
           const bytes = new Uint8Array(mem.buffer, binPtr, binLen).slice();
-          const mod = matchBakedWasmByBytes(bytes) ?? new WebAssembly.Module(bytes);
-          reply = { ok: true, id: registerHostObj(mod), imports: WebAssembly.Module.imports(mod) };
+          const matched = matchBakedWasmEntryByBytes(bytes);
+          const mod = matched ? matched.mod : new WebAssembly.Module(bytes);
+          const id = registerHostObj(mod);
+          if (!wasmCreationLog.has(id)) {
+            let rawBytes = null;
+            if (!matched && wasmRawModuleBytesTotal + bytes.byteLength <= MAX_HOT_SWAP_RAW_WASM_BYTES) {
+              rawBytes = bytes;
+              wasmRawModuleBytesTotal += bytes.byteLength;
+            }
+            wasmCreationLog.set(id, {
+              kind: "module",
+              id,
+              bakeUrl: matched ? matched.bakeUrl : null,
+              rawBytes,
+            });
+          }
+          reply = { ok: true, id, imports: WebAssembly.Module.imports(mod) };
           break;
         }
         case "mod_exports": {
           const mod = wasmHandles.get(req.id);
-          reply = { ok: true, exports: WebAssembly.Module.exports(mod) };
+          reply = {
+            ok: true,
+            exports: WebAssembly.Module.exports(mod).filter(
+              (e) => !e.name.startsWith(WASM_SNAP_EXPORT_PREFIX),
+            ),
+          };
           break;
         }
         case "mod_imports": {
@@ -2833,12 +3083,26 @@ function createWasm() {
           const inst = new WebAssembly.Instance(mod, importObj);
           const id = registerHostObj(inst);
           const exportsList = [];
+          const snapExports = [];
           for (const [name, val] of Object.entries(inst.exports)) {
+            if (name.startsWith(WASM_SNAP_EXPORT_PREFIX)) {
+              snapExports.push({ name, obj: val });
+              continue;
+            }
             const kind = hostKindOf(val);
             const eid = registerHostObj(val);
+            wasmExportHandles.add(eid);
             const meta = kind === "function" ? { length: val.length, name: val.name } : null;
             exportsList.push({ name, id: eid, kind, meta });
           }
+          wasmCreationLog.set(id, {
+            kind: "instance",
+            id,
+            modId: req.modId,
+            imports: req.imports || [],
+            exports: exportsList.map((e) => ({ name: e.name, id: e.id })),
+            snapExports,
+          });
           reply = { ok: true, id, exports: exportsList };
           break;
         }
@@ -2856,7 +3120,9 @@ function createWasm() {
         }
         case "new_memory": {
           const m = new WebAssembly.Memory(decodeDescriptor(req.desc));
-          reply = { ok: true, id: registerHostObj(m) };
+          const id = registerHostObj(m);
+          wasmCreationLog.set(id, { kind: "memory", id, desc: req.desc, resizable: false });
+          reply = { ok: true, id };
           break;
         }
         case "mem_len": {
@@ -2888,12 +3154,16 @@ function createWasm() {
         case "mem_to_fixed": {
           const m = wasmHandles.get(req.id);
           if (typeof m.toFixedLengthBuffer === "function") m.toFixedLengthBuffer();
+          const rec = wasmCreationLog.get(req.id);
+          if (rec && rec.kind === "memory") rec.resizable = false;
           reply = { ok: true };
           break;
         }
         case "mem_to_resizable": {
           const m = wasmHandles.get(req.id);
           if (typeof m.toResizableBuffer === "function") m.toResizableBuffer();
+          const rec = wasmCreationLog.get(req.id);
+          if (rec && rec.kind === "memory") rec.resizable = true;
           reply = { ok: true };
           break;
         }
@@ -2902,7 +3172,15 @@ function createWasm() {
           const t = req.hasValue
             ? new WebAssembly.Table(desc, decodeHostVal(req.value))
             : new WebAssembly.Table(desc);
-          reply = { ok: true, id: registerHostObj(t) };
+          const id = registerHostObj(t);
+          wasmCreationLog.set(id, {
+            kind: "table",
+            id,
+            desc: req.desc,
+            hasValue: !!req.hasValue,
+            value: req.hasValue ? req.value : null,
+          });
+          reply = { ok: true, id };
           break;
         }
         case "table_len": {
@@ -2935,7 +3213,15 @@ function createWasm() {
           const g = req.hasValue
             ? new WebAssembly.Global(desc, decodeHostVal(req.value))
             : new WebAssembly.Global(desc);
-          reply = { ok: true, id: registerHostObj(g) };
+          const id = registerHostObj(g);
+          wasmCreationLog.set(id, {
+            kind: "global",
+            id,
+            desc: req.desc,
+            hasValue: !!req.hasValue,
+            value: req.hasValue ? req.value : null,
+          });
+          reply = { ok: true, id };
           break;
         }
         case "global_get": {
@@ -2951,7 +3237,9 @@ function createWasm() {
         }
         case "new_tag": {
           const tag = new WebAssembly.Tag(decodeDescriptor(req.desc));
-          reply = { ok: true, id: registerHostObj(tag) };
+          const id = registerHostObj(tag);
+          wasmCreationLog.set(id, { kind: "tag", id, desc: req.desc });
+          reply = { ok: true, id };
           break;
         }
         case "new_exception": {
@@ -2960,7 +3248,15 @@ function createWasm() {
           const exc = req.traceStack
             ? new WebAssembly.Exception(tag, payload, { traceStack: true })
             : new WebAssembly.Exception(tag, payload);
-          reply = { ok: true, id: registerHostObj(exc) };
+          const id = registerHostObj(exc);
+          wasmCreationLog.set(id, {
+            kind: "exception",
+            id,
+            tagId: req.tagId,
+            payload: req.payload || [],
+            traceStack: !!req.traceStack,
+          });
+          reply = { ok: true, id };
           break;
         }
         case "exc_is": {
@@ -3017,8 +3313,26 @@ function createWasm() {
     }
   };
 
+  const ww_wasm_mem_sync = (id, dir, offset, ptr, len) => {
+    const m = wasmHandles.get(id);
+    if (!m) return 0xffffffff;
+    const hBuf = m.buffer;
+    const hLen = hBuf.byteLength;
+    if (dir === 2) return hLen;
+    const off = offset >>> 0;
+    const n = len >>> 0;
+    if (off + n > hLen) return 0xffffffff;
+    if (n > 0) {
+      const wView = new Uint8Array(mem.buffer, ptr >>> 0, n);
+      const hView = new Uint8Array(hBuf, off, n);
+      if (dir === 0) wView.set(hView);
+      else hView.set(wView);
+    }
+    return hLen;
+  };
+
   const instance = new WebAssembly.Instance(wasmModule, {
-    env: { ww_wasm_host_call, ww_wasm_call_num },
+    env: { ww_wasm_host_call, ww_wasm_call_num, ww_wasm_mem_sync },
   });
   ex = instance.exports;
   mem = ex.memory;
@@ -3042,6 +3356,8 @@ function createWasm() {
   // Shader instances and their indirect-table slots outlive linear memory: a live hot-swap
   // restores memory bytes and only re-registers these slots against the restored Gale registry.
   const installedGaleSlots = [];
+  let jsGaleLearning = false;
+  let jsGaleLinked = false;
   const registerGaleSlot = (digest, slot, inputs, uniforms) => {
     const db = enc.encode(String(digest ?? ""));
     const dp = writeBytes(db);
@@ -3232,6 +3548,58 @@ function createWasm() {
         ? parsed
         : { attached: 0 };
     },
+    hasJsGale() {
+      return typeof ex.ww_js_gale_compile === "function";
+    },
+    isJsGaleLearning() {
+      return jsGaleLearning;
+    },
+    startJsGaleLearn() {
+      if (typeof ex.ww_js_gale_learn !== "function") return false;
+      const rc = ex.ww_js_gale_learn();
+      if (rc === 0) {
+        jsGaleLearning = true;
+        return true;
+      }
+      return false;
+    },
+    isJsGaleLinked() {
+      return jsGaleLinked;
+    },
+    jsGaleStats() {
+      if (typeof ex.ww_js_gale_stats !== "function") return "";
+      return dec.decode(readResult(ex.ww_js_gale_stats()));
+    },
+    compileGaleJs(bits = 15) {
+      if (typeof ex.ww_js_gale_compile !== "function") {
+        return { ok: false, entries: 0, error: "js gale unavailable" };
+      }
+      const started = Date.now();
+      const rc = ex.ww_js_gale_compile(Number(bits) || 15);
+      if (rc < 0) {
+        const err = dec.decode(readResult(-rc - 1));
+        ex.ww_js_gale_clear();
+        return { ok: false, entries: 0, error: err, memBytes: ex.memory.buffer.byteLength };
+      }
+      const entries = rc;
+      let wasm = new Uint8Array(0);
+      let meta = new Uint8Array(0);
+      const log = dec.decode(readResult(ex.ww_js_gale_result(2)));
+      if (entries > 0) {
+        wasm = readResult(ex.ww_js_gale_result(0));
+        meta = readResult(ex.ww_js_gale_result(1));
+      }
+      ex.ww_js_gale_clear();
+      return {
+        ok: true,
+        entries,
+        wasm,
+        meta,
+        log,
+        compileMs: Date.now() - started,
+        memBytes: ex.memory.buffer.byteLength,
+      };
+    },
     growMemoryTo(bytes) {
       const targetBytes = Math.max(0, Math.floor(Number(bytes) || 0));
       const currentBytes = ex.memory.buffer.byteLength;
@@ -3281,7 +3649,7 @@ function createWasm() {
       new Uint8Array(buffer, start, data.byteLength).set(data);
       return true;
     },
-    finishMemoryRestore() {
+    finishMemoryRestore(galeJsMeta) {
       const hasReattach = typeof ex.ww_gale_reattach_all === "function";
       let reattached = 0;
       try {
@@ -3290,10 +3658,563 @@ function createWasm() {
       } catch (err) {
         console.warn("[gale-aot] reattach failed:", err);
       }
-      return { ok: hasReattach, reattached };
+      let jsLinked = false;
+      let jsEntries = 0;
+      let jsError = "";
+      if (
+        galeJsManifest &&
+        galeJsManifest.mod &&
+        galeJsManifest.entries > 0 &&
+        galeJsMeta &&
+        ex.__indirect_function_table &&
+        typeof ex.ww_js_gale_link_live === "function"
+      ) {
+        try {
+          const metaBytes =
+            galeJsMeta instanceof Uint8Array
+              ? galeJsMeta
+              : ArrayBuffer.isView(galeJsMeta)
+                ? new Uint8Array(galeJsMeta.buffer, galeJsMeta.byteOffset, galeJsMeta.byteLength)
+                : galeJsMeta instanceof ArrayBuffer
+                  ? new Uint8Array(galeJsMeta)
+                  : Array.isArray(galeJsMeta)
+                    ? Uint8Array.from(galeJsMeta)
+                    : new Uint8Array(0);
+          if (metaBytes.byteLength > 0) {
+            const table = ex.__indirect_function_table;
+            const base = table.grow(galeJsManifest.entries);
+            const env = {
+              memory: ex.memory,
+              table,
+              base: new WebAssembly.Global({ value: "i32" }, base),
+            };
+            const missing = [];
+            for (const { name } of WebAssembly.Module.imports(galeJsManifest.mod)) {
+              if (name in env) continue;
+              if (name in ex) env[name] = ex[name];
+              else missing.push(name);
+            }
+            if (missing.length > 0) {
+              jsError = `missing wasm imports: ${missing.slice(0, 8).join(", ")}`;
+              console.warn("[gale-js] instantiate failed:", jsError);
+            } else {
+              new WebAssembly.Instance(galeJsManifest.mod, { env });
+              const mp = writeBytes(metaBytes);
+              const rc = ex.ww_js_gale_link_live(mp, metaBytes.length, base, 0);
+              ex.ww_dealloc(mp, metaBytes.length);
+              if (rc === 0) {
+                jsGaleLinked = true;
+                jsLinked = true;
+                jsEntries = galeJsManifest.entries;
+              } else {
+                jsError = rc < 0 ? dec.decode(readResult(-rc - 1)) : `rc=${rc}`;
+                console.warn("[gale-js] link_live refused:", jsError);
+              }
+            }
+          }
+        } catch (err) {
+          jsError = err instanceof Error ? err.message : String(err);
+          console.warn("[gale-js] link_live failed:", err);
+        }
+      }
+      return { ok: hasReattach || jsLinked, reattached, jsLinked, jsEntries, jsError };
     },
     wasmHandleCount() {
       return wasmHandles.size;
+    },
+    snapshotWasmState() {
+      wasmSnapMemByKey.clear();
+      if (wasmHandles.size === 0) {
+        return {
+          ok: true,
+          nextId: wasmNextId,
+          records: [],
+          memories: [],
+          globals: [],
+          tables: [],
+          tableFns: [],
+          extraModules: [],
+          usedBakeUrls: [],
+          totalMemoryBytes: 0,
+        };
+      }
+      const encodeSnapVal = (v) => {
+        if (v === undefined) return { ok: true, v: { t: "u" } };
+        if (v === null) return { ok: true, v: { t: "nl" } };
+        const ty = typeof v;
+        if (ty === "boolean") return { ok: true, v: { t: "b", v } };
+        if (ty === "bigint") return { ok: true, v: { t: "bi", v: v.toString() } };
+        if (ty === "string") return { ok: true, v: { t: "s", v } };
+        if (ty === "number") {
+          if (Number.isNaN(v) || !Number.isFinite(v) || Object.is(v, -0)) {
+            hostF64[0] = v;
+            return { ok: true, v: { t: "nb", lo: hostU32[0], hi: hostU32[1] } };
+          }
+          return { ok: true, v: { t: "n", v } };
+        }
+        if (ty === "object" && v[WIND_REF_SYM] !== undefined) {
+          return { ok: true, v: { t: "ref", id: v[WIND_REF_SYM] } };
+        }
+        if (ty === "function" && v[WIND_CB_SYM] !== undefined) {
+          return { ok: true, v: { t: "cb", id: v[WIND_CB_SYM] } };
+        }
+        const id = wasmObjToId.get(v);
+        if (id !== undefined) return { ok: true, v: { t: "h", id } };
+        return { ok: false, reason: `untracked ${hostKindOf(v)} value` };
+      };
+
+      const seenMem = new WeakSet();
+      const seenGlobal = new WeakSet();
+      const seenTable = new WeakSet();
+      const memories = [];
+      const globals = [];
+      const tables = [];
+      const tableObjs = [];
+      let totalMemoryBytes = 0;
+
+      const addMemory = (key, m, resizable) => {
+        if (seenMem.has(m)) return null;
+        seenMem.add(m);
+        if (typeof SharedArrayBuffer === "function" && m.buffer instanceof SharedArrayBuffer) {
+          return "shared memory";
+        }
+        const byteLength = m.buffer.byteLength;
+        totalMemoryBytes += byteLength;
+        if (totalMemoryBytes > MAX_HOT_SWAP_WASM_MEM_BYTES) {
+          return `wasm memory ${totalMemoryBytes} exceeds cap`;
+        }
+        wasmSnapMemByKey.set(key, m);
+        memories.push({ key, byteLength, resizable: !!resizable });
+        return null;
+      };
+      const addGlobal = (key, g) => {
+        if (seenGlobal.has(g)) return null;
+        seenGlobal.add(g);
+        let val;
+        try {
+          val = g.value;
+        } catch {
+          return "unreadable global (e.g. v128)";
+        }
+        let mutable = false;
+        try {
+          g.value = val;
+          mutable = true;
+        } catch {
+          mutable = false;
+        }
+        if (!mutable) return null;
+        const encVal = encodeSnapVal(val);
+        if (!encVal.ok) return `global ${key}: ${encVal.reason}`;
+        globals.push({ key, value: encVal.v });
+        return null;
+      };
+      const addTable = (key, t) => {
+        if (seenTable.has(t)) return null;
+        seenTable.add(t);
+        tableObjs.push({ key, t });
+        const entries = [];
+        for (let i = 0; i < t.length; i++) {
+          let el;
+          try {
+            el = t.get(i);
+          } catch {
+            return `unreadable table slot ${key}[${i}]`;
+          }
+          if (el === null || el === undefined) {
+            entries.push([i, { t: "nl" }]);
+            continue;
+          }
+          const encVal = encodeSnapVal(el);
+          if (encVal.ok) {
+            entries.push([i, encVal.v]);
+          } else if (typeof el === "function") {
+            entries.push([i, { t: "keep_fn" }]);
+          } else {
+            return `table ${key}[${i}]: ${encVal.reason}`;
+          }
+        }
+        tables.push({ key, length: t.length, entries });
+        return null;
+      };
+
+      const sortedIds = [...wasmCreationLog.keys()].sort((a, b) => a - b);
+      const instantiatedModIds = new Set();
+      for (const id of sortedIds) {
+        const rec = wasmCreationLog.get(id);
+        if (rec.kind === "instance") instantiatedModIds.add(rec.modId);
+      }
+      const records = [];
+      const extraModules = [];
+      const usedBakeUrls = [];
+      const usedBakeSet = new Set();
+
+      for (const id of sortedIds) {
+        const rec = wasmCreationLog.get(id);
+        if (rec.kind === "module") {
+          if (rec.bakeUrl) {
+            const meta = bakedWasmSnapMeta?.[rec.bakeUrl];
+            if (meta?.unsupportedReason) {
+              return { ok: false, reason: `baked module ${rec.bakeUrl}: ${meta.unsupportedReason}` };
+            }
+            if (instantiatedModIds.has(id) && !usedBakeSet.has(rec.bakeUrl)) {
+              usedBakeSet.add(rec.bakeUrl);
+              usedBakeUrls.push(rec.bakeUrl);
+            }
+            records.push({ kind: "module", id, bakeUrl: rec.bakeUrl });
+          } else {
+            if (!rec.rawBytes) {
+              return { ok: false, reason: "dynamic wasm module exceeds byte cap" };
+            }
+            const info = inspectDynamicWasmModule(rec.rawBytes);
+            if (info.unsupportedReason) {
+              return { ok: false, reason: `dynamic wasm: ${info.unsupportedReason}` };
+            }
+            if (instantiatedModIds.has(id) && info.hasUnexportedState) {
+              return { ok: false, reason: "dynamic wasm has unexported state" };
+            }
+            const extraKey = `extra:${id}`;
+            extraModules.push({ key: extraKey, bytes: rec.rawBytes });
+            records.push({ kind: "module", id, extraKey });
+          }
+        } else if (rec.kind === "memory") {
+          const err = addMemory(`h:${id}`, wasmHandles.get(id), rec.resizable);
+          if (err) return { ok: false, reason: err };
+          records.push({ kind: "memory", id, desc: rec.desc, resizable: !!rec.resizable });
+        } else if (rec.kind === "table") {
+          const err = addTable(`h:${id}`, wasmHandles.get(id));
+          if (err) return { ok: false, reason: err };
+          records.push({
+            kind: "table",
+            id,
+            desc: rec.desc,
+            hasValue: rec.hasValue,
+            value: rec.value,
+          });
+        } else if (rec.kind === "global") {
+          const err = addGlobal(`h:${id}`, wasmHandles.get(id));
+          if (err) return { ok: false, reason: err };
+          records.push({
+            kind: "global",
+            id,
+            desc: rec.desc,
+            hasValue: rec.hasValue,
+            value: rec.value,
+          });
+        } else if (rec.kind === "tag") {
+          records.push({ kind: "tag", id, desc: rec.desc });
+        } else if (rec.kind === "exception") {
+          records.push({
+            kind: "exception",
+            id,
+            tagId: rec.tagId,
+            payload: rec.payload,
+            traceStack: rec.traceStack,
+          });
+        } else if (rec.kind === "instance") {
+          for (const exEntry of rec.exports) {
+            const obj = wasmHandles.get(exEntry.id);
+            let err = null;
+            if (obj instanceof WebAssembly.Memory) err = addMemory(`h:${exEntry.id}`, obj, false);
+            else if (obj instanceof WebAssembly.Global) err = addGlobal(`h:${exEntry.id}`, obj);
+            else if (obj instanceof WebAssembly.Table) err = addTable(`h:${exEntry.id}`, obj);
+            if (err) return { ok: false, reason: err };
+          }
+          for (const se of rec.snapExports || []) {
+            const key = `s:${id}:${se.name}`;
+            let err = null;
+            if (se.obj instanceof WebAssembly.Memory) err = addMemory(key, se.obj, false);
+            else if (se.obj instanceof WebAssembly.Global) err = addGlobal(key, se.obj);
+            else if (se.obj instanceof WebAssembly.Table) err = addTable(key, se.obj);
+            if (err) return { ok: false, reason: err };
+          }
+          records.push({
+            kind: "instance",
+            id,
+            modId: rec.modId,
+            imports: rec.imports,
+            exports: rec.exports,
+          });
+        }
+      }
+
+      const tableFns = [];
+      for (const [id, obj] of wasmHandles.entries()) {
+        if (wasmCreationLog.has(id) || wasmExportHandles.has(id)) continue;
+        let recovered = false;
+        if (typeof obj === "function") {
+          outer: for (const { key, t } of tableObjs) {
+            for (let i = 0; i < t.length; i++) {
+              if (t.get(i) === obj) {
+                tableFns.push({ id, tableKey: key, index: i });
+                recovered = true;
+                break outer;
+              }
+            }
+          }
+        }
+        if (!recovered) {
+          return { ok: false, reason: `untracked handle id=${id} kind=${hostKindOf(obj)}` };
+        }
+      }
+
+      return {
+        ok: true,
+        nextId: wasmNextId,
+        records,
+        memories,
+        globals,
+        tables,
+        tableFns,
+        extraModules,
+        usedBakeUrls,
+        totalMemoryBytes,
+      };
+    },
+    readWasmMemoryChunk(key, offset, length) {
+      const m = wasmSnapMemByKey.get(String(key ?? ""));
+      if (!m) return { zero: true, length: 0 };
+      const buffer = m.buffer;
+      const start = Math.max(0, Math.floor(Number(offset) || 0));
+      if (start >= buffer.byteLength) return { zero: true, length: 0 };
+      const size = Math.max(
+        0,
+        Math.min(Math.floor(Number(length) || 0), buffer.byteLength - start),
+      );
+      if (size === 0) return { zero: true, length: 0 };
+      if ((start & 3) === 0 && (size & 3) === 0) {
+        const words = new Uint32Array(buffer, start, size >>> 2);
+        let allZero = true;
+        for (let i = 0; i < words.length; i++) {
+          if (words[i] !== 0) {
+            allZero = false;
+            break;
+          }
+        }
+        if (allZero) return { zero: true, length: size };
+      }
+      return { bytes: new Uint8Array(buffer, start, size).slice(), length: size };
+    },
+    beginWasmRestore(snap) {
+      try {
+        resetWasmHostBridge();
+        const memByKey = new Map();
+        const tableByKey = new Map();
+        const globalByKey = new Map();
+        const memTargetBytes = new Map();
+        for (const m of snap.memories || []) memTargetBytes.set(m.key, m.byteLength);
+        const tableTargetLen = new Map();
+        for (const t of snap.tables || []) tableTargetLen.set(t.key, t.length);
+        const growMem = (m, targetBytes) => {
+          if (typeof targetBytes !== "number" || targetBytes <= m.buffer.byteLength) return;
+          m.grow(Math.ceil((targetBytes - m.buffer.byteLength) / 65536));
+        };
+        const growTable = (t, targetLen) => {
+          if (typeof targetLen !== "number" || targetLen <= t.length) return;
+          t.grow(targetLen - t.length);
+        };
+        const deferredExceptions = [];
+
+        for (const r of snap.records || []) {
+          if (r.kind === "module") {
+            const mod =
+              r.bakeUrl === "__ks_empty__"
+                ? emptyWasmModule
+                : r.bakeUrl
+                  ? bakedWasm[r.bakeUrl]
+                  : hotswapWasm[r.extraKey];
+            if (!mod) throw new Error(`missing wasm module ${r.bakeUrl || r.extraKey}`);
+            registerHostObjAt(r.id, mod);
+            wasmCreationLog.set(r.id, {
+              kind: "module",
+              id: r.id,
+              bakeUrl: r.bakeUrl || null,
+              extraKey: r.extraKey || null,
+              rawBytes: null,
+            });
+          } else if (r.kind === "memory") {
+            const m = new WebAssembly.Memory(decodeDescriptor(r.desc));
+            growMem(m, memTargetBytes.get(`h:${r.id}`));
+            registerHostObjAt(r.id, m);
+            memByKey.set(`h:${r.id}`, m);
+            wasmCreationLog.set(r.id, {
+              kind: "memory",
+              id: r.id,
+              desc: r.desc,
+              resizable: !!r.resizable,
+            });
+          } else if (r.kind === "table") {
+            const desc = decodeDescriptor(r.desc);
+            const t = new WebAssembly.Table(desc);
+            growTable(t, tableTargetLen.get(`h:${r.id}`));
+            registerHostObjAt(r.id, t);
+            tableByKey.set(`h:${r.id}`, t);
+            wasmCreationLog.set(r.id, {
+              kind: "table",
+              id: r.id,
+              desc: r.desc,
+              hasValue: !!r.hasValue,
+              value: r.value ?? null,
+            });
+          } else if (r.kind === "global") {
+            const desc = decodeDescriptor(r.desc);
+            const g =
+              !desc.mutable && r.hasValue
+                ? new WebAssembly.Global(desc, decodeHostVal(r.value))
+                : new WebAssembly.Global(desc);
+            registerHostObjAt(r.id, g);
+            globalByKey.set(`h:${r.id}`, g);
+            wasmCreationLog.set(r.id, {
+              kind: "global",
+              id: r.id,
+              desc: r.desc,
+              hasValue: !!r.hasValue,
+              value: r.value ?? null,
+            });
+          } else if (r.kind === "tag") {
+            const tag = new WebAssembly.Tag(decodeDescriptor(r.desc));
+            registerHostObjAt(r.id, tag);
+            wasmCreationLog.set(r.id, { kind: "tag", id: r.id, desc: r.desc });
+          } else if (r.kind === "exception") {
+            deferredExceptions.push(r);
+          } else if (r.kind === "instance") {
+            const modRec = wasmCreationLog.get(r.modId);
+            const instMod =
+              (modRec?.bakeUrl && hotswapNoStartWasm[modRec.bakeUrl]) ||
+              (modRec?.extraKey && hotswapNoStartWasm[modRec.extraKey]) ||
+              wasmHandles.get(r.modId);
+            if (!instMod) throw new Error(`missing wasm module handle ${r.modId}`);
+            const importObj = Object.create(null);
+            for (const imp of r.imports || []) {
+              if (!importObj[imp.module]) importObj[imp.module] = Object.create(null);
+              importObj[imp.module][imp.name] = decodeHostVal(imp.val);
+            }
+            const inst = new WebAssembly.Instance(instMod, importObj);
+            registerHostObjAt(r.id, inst);
+            for (const exEntry of r.exports || []) {
+              const val = inst.exports[exEntry.name];
+              registerHostObjAt(exEntry.id, val);
+              wasmExportHandles.add(exEntry.id);
+              const k = `h:${exEntry.id}`;
+              if (val instanceof WebAssembly.Memory) {
+                growMem(val, memTargetBytes.get(k));
+                memByKey.set(k, val);
+              } else if (val instanceof WebAssembly.Table) {
+                growTable(val, tableTargetLen.get(k));
+                tableByKey.set(k, val);
+              } else if (val instanceof WebAssembly.Global) {
+                globalByKey.set(k, val);
+              }
+            }
+            const snapExports = [];
+            for (const [name, val] of Object.entries(inst.exports)) {
+              if (!name.startsWith(WASM_SNAP_EXPORT_PREFIX)) continue;
+              snapExports.push({ name, obj: val });
+              const k = `s:${r.id}:${name}`;
+              if (val instanceof WebAssembly.Memory) {
+                growMem(val, memTargetBytes.get(k));
+                memByKey.set(k, val);
+              } else if (val instanceof WebAssembly.Table) {
+                growTable(val, tableTargetLen.get(k));
+                tableByKey.set(k, val);
+              } else if (val instanceof WebAssembly.Global) {
+                globalByKey.set(k, val);
+              }
+            }
+            wasmCreationLog.set(r.id, {
+              kind: "instance",
+              id: r.id,
+              modId: r.modId,
+              imports: r.imports || [],
+              exports: r.exports || [],
+              snapExports,
+            });
+          }
+        }
+
+        for (const tf of snap.tableFns || []) {
+          const t = tableByKey.get(tf.tableKey);
+          if (!t) throw new Error(`missing table ${tf.tableKey} for funcref handle ${tf.id}`);
+          const fn = t.get(tf.index);
+          if (typeof fn !== "function") {
+            throw new Error(`missing funcref at ${tf.tableKey}[${tf.index}]`);
+          }
+          registerHostObjAt(tf.id, fn);
+        }
+
+        for (const gEntry of snap.globals || []) {
+          const g = globalByKey.get(gEntry.key);
+          if (!g) throw new Error(`missing global ${gEntry.key}`);
+          g.value = decodeHostVal(gEntry.value);
+        }
+
+        for (const tEntry of snap.tables || []) {
+          const t = tableByKey.get(tEntry.key);
+          if (!t) throw new Error(`missing table ${tEntry.key}`);
+          for (const [idx, val] of tEntry.entries || []) {
+            if (val && val.t === "keep_fn") {
+              if (typeof t.get(idx) !== "function") {
+                throw new Error(`internal funcref moved at ${tEntry.key}[${idx}]`);
+              }
+              continue;
+            }
+            t.set(idx, decodeHostVal(val));
+          }
+        }
+
+        for (const r of deferredExceptions) {
+          const tag = wasmHandles.get(r.tagId);
+          const payload = (r.payload || []).map(decodeHostVal);
+          const exc = r.traceStack
+            ? new WebAssembly.Exception(tag, payload, { traceStack: true })
+            : new WebAssembly.Exception(tag, payload);
+          registerHostObjAt(r.id, exc);
+          wasmCreationLog.set(r.id, r);
+        }
+
+        wasmNextId = Math.max(wasmNextId, Number(snap.nextId) || 1);
+        for (const [k, m] of memByKey.entries()) wasmRestoreMemByKey.set(k, m);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    writeWasmMemoryChunk(key, offset, bytes) {
+      const m = wasmRestoreMemByKey.get(String(key ?? ""));
+      if (!m) return { ok: false, error: `missing wasm memory ${key}` };
+      const data =
+        bytes instanceof Uint8Array
+          ? bytes
+          : ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : bytes instanceof ArrayBuffer
+              ? new Uint8Array(bytes)
+              : Array.isArray(bytes)
+                ? Uint8Array.from(bytes)
+                : new Uint8Array(0);
+      const start = Math.floor(Number(offset) || 0);
+      const buffer = m.buffer;
+      if (!Number.isFinite(start) || start < 0 || start + data.byteLength > buffer.byteLength) {
+        return { ok: false, error: `writeWasmMemoryChunk out of bounds for ${key}` };
+      }
+      new Uint8Array(buffer, start, data.byteLength).set(data);
+      return { ok: true };
+    },
+    finishWasmRestore(memories) {
+      try {
+        for (const mEntry of memories || []) {
+          const m = wasmRestoreMemByKey.get(mEntry.key);
+          if (!m) continue;
+          if (mEntry.resizable && typeof m.toResizableBuffer === "function") {
+            m.toResizableBuffer();
+          }
+        }
+        wasmRestoreMemByKey.clear();
+        return { ok: true };
+      } catch (err) {
+        wasmRestoreMemByKey.clear();
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     },
   };
 }
@@ -7031,21 +7952,55 @@ class RetainedPageScriptSession extends RpcTarget {
         const ok = this.wasm.writeMemoryChunk(a.offset, a.bytes);
         return ok ? { ok: true } : { ok: false, error: "drop-v8: writeMemoryChunk out of bounds" };
       }
+      case "snapshotWasmState":
+        return this.wasm.snapshotWasmState();
+      case "readWasmMemoryChunk":
+        return this.wasm.readWasmMemoryChunk(a.key, a.offset, a.length);
+      case "beginWasmRestore":
+        return this.wasm.beginWasmRestore(a);
+      case "writeWasmMemoryChunk":
+        return this.wasm.writeWasmMemoryChunk(a.key, a.offset, a.bytes);
+      case "finishWasmRestore":
+        return this.wasm.finishWasmRestore(a.memories);
       case "finishMemoryRestore": {
-        const restored = this.wasm.finishMemoryRestore() || {};
+        const restored = this.wasm.finishMemoryRestore(a.galeJsMeta) || {};
         const ok = restored.ok !== false;
         const reattached = typeof restored.reattached === "number" ? restored.reattached : 0;
+        const jsLinked = restored.jsLinked === true;
+        const jsEntries = typeof restored.jsEntries === "number" ? restored.jsEntries : 0;
+        const jsError = typeof restored.jsError === "string" ? restored.jsError : "";
         if (ok) {
           this.inited = true;
           this.pageLoaded = true;
           this.uaFontsLoaded = true;
         }
-        return { ok, reattached, stats: this.wasm.galeStats() };
+        return {
+          ok,
+          reattached,
+          jsLinked,
+          jsEntries,
+          jsError,
+          stats: this.wasm.galeStats(),
+          jsStats: this.wasm.jsGaleStats(),
+        };
       }
+      case "startJsGaleLearn":
+        return { ok: this.wasm.startJsGaleLearn() };
+      case "compileGaleJs":
+        return this.wasm.compileGaleJs(a.bits);
+      case "jsGaleStats":
+        return {
+          linked: this.wasm.isJsGaleLinked(),
+          stats: this.wasm.jsGaleStats(),
+        };
       case "takeGaleEmitted":
         return {
           emitted: this.wasm.takeGaleEmitted(),
           stats: this.wasm.galeStats(),
+          jsGaleReady: this.wasm.hasJsGale(),
+          jsGaleLearning: this.wasm.isJsGaleLearning(),
+          jsGaleLinked: this.wasm.isJsGaleLinked(),
+          jsStats: this.wasm.isJsGaleLinked() ? this.wasm.jsGaleStats() : "",
           inFlightLoads:
             this.activeAsyncDeliveries + this.preloadTasks.size + this.pendingPreloads.length,
           openSockets: this.wsSockets.size,

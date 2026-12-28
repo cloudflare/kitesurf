@@ -52,6 +52,7 @@ rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     rustc_env_files = [":cargo_env"],
     visibility = [
+        "//packages/gale:__pkg__",
         "//packages/wave-wind:__pkg__",
         "//packages/wind-bench:__pkg__",
     ],

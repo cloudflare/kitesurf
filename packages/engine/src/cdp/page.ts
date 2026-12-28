@@ -3211,6 +3211,9 @@ async function pushNavigateToPageScriptInner(
     ? storageCopy(sessionStorageForTarget(ctx, target))
     : undefined;
   if (pendingPageScript) {
+    if (target.navigateGeneration === generation) {
+      target.pageScriptWasmBake = wasmBake;
+    }
     installUpstreamEventHandler(ctx, target, pendingPageScript, generation, url, {
       local: sharedLocalStorage,
       session: sharedSessionStorage,
@@ -4197,11 +4200,14 @@ async function drainBeforeNavigate(ctx: DispatchCtx, target: TargetState): Promi
 }
 
 const PUMP_TASKS_TIMEOUT_MS = 5_000;
-const GALE_HARVEST_TICKS = 120;
+const GALE_HARVEST_TICKS = 200;
 const GALE_SETTLE_QUIET_TICKS = 5;
+const GALE_JS_WARMUP_TICKS = 25;
+const GALE_JS_LEARN_TICKS = 15;
 const GALE_HOT_SWAP_CHUNK_BYTES = 1024 * 1024;
 // newPs runs in a separate isolate; the canary pumpTasks frame rolls back on an Edge restore OOM.
-const GALE_HOT_SWAP_MAX_MEM_BYTES = 136 * 1024 * 1024;
+const GALE_HOT_SWAP_MAX_MEM_BYTES = 256 * 1024 * 1024;
+const GALE_JS_COMPILE_BITS = 15 | (120 << 20);
 const GALE_HOT_SWAP_RPC_TIMEOUT_MS = 15_000;
 const galeHarvestTicks = new WeakMap<TargetState, { generation: number; remaining: number }>();
 const galeHotSwappedGen = new WeakMap<TargetState, number>();
@@ -4210,6 +4216,9 @@ interface GaleSettleState {
   generation: number;
   seenEmitted: boolean;
   quietTicks: number;
+  postLoadTicks: number;
+  jsQuietTicks: number;
+  jsStatsTicks: number;
   loggedAttached: boolean;
 }
 
@@ -4220,7 +4229,15 @@ const galeSettleStates = new WeakMap<TargetState, GaleSettleState>();
 function galeSettleStateFor(target: TargetState, generation: number): GaleSettleState {
   let state = galeSettleStates.get(target);
   if (!state || state.generation !== generation) {
-    state = { generation, seenEmitted: false, quietTicks: 0, loggedAttached: false };
+    state = {
+      generation,
+      seenEmitted: false,
+      quietTicks: 0,
+      postLoadTicks: 0,
+      jsQuietTicks: 0,
+      jsStatsTicks: 0,
+      loggedAttached: false,
+    };
     galeSettleStates.set(target, state);
   }
   return state;
@@ -4260,27 +4277,123 @@ function retargetStorageCopiesForHotSwap(
   };
 }
 
+// Transfers host-side WebAssembly handles and linear memories from oldPs into newPs.
+async function restoreWasmStateForHotSwap(
+  ctx: DispatchCtx,
+  target: TargetState,
+  oldPs: PageScriptStub,
+  newPs: PageScriptStub,
+  generation: number,
+  wasmSnap: QueryDomResult<"snapshotWasmState">,
+): Promise<number> {
+  const memories = Array.isArray(wasmSnap.memories) ? wasmSnap.memories : [];
+  const began = await withTimeout(
+    stubQueryDom(newPs, "beginWasmRestore", {
+      nextId: typeof wasmSnap.nextId === "number" ? wasmSnap.nextId : 1,
+      records: Array.isArray(wasmSnap.records) ? wasmSnap.records : [],
+      memories,
+      globals: Array.isArray(wasmSnap.globals) ? wasmSnap.globals : [],
+      tables: Array.isArray(wasmSnap.tables) ? wasmSnap.tables : [],
+      tableFns: Array.isArray(wasmSnap.tableFns) ? wasmSnap.tableFns : [],
+    }),
+    GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+    "gale hot-swap beginWasmRestore",
+  );
+  if (!began || began.ok === false) {
+    throw new Error(began?.error || "beginWasmRestore failed");
+  }
+  let copiedWasmBytes = 0;
+  for (const mem of memories) {
+    let off = 0;
+    while (off < mem.byteLength) {
+      const length = Math.min(GALE_HOT_SWAP_CHUNK_BYTES, mem.byteLength - off);
+      const chunk = await withTimeout(
+        stubQueryDom(oldPs, "readWasmMemoryChunk", { key: mem.key, offset: off, length }),
+        GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+        "gale hot-swap readWasmMemoryChunk",
+      );
+      if (chunk?.zero === true) {
+        off += typeof chunk.length === "number" && chunk.length > 0 ? chunk.length : length;
+        continue;
+      }
+      const bytes = chunk?.bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+        throw new Error(`readWasmMemoryChunk returned no bytes for ${mem.key} at ${off}`);
+      }
+      if (
+        ctx.browser.wsClosing ||
+        target.navigateGeneration !== generation ||
+        target.pageScript !== oldPs
+      ) {
+        throw new Error("superseded during wasm memory copy");
+      }
+      const written = await withTimeout(
+        stubQueryDom(newPs, "writeWasmMemoryChunk", { key: mem.key, offset: off, bytes }),
+        GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+        "gale hot-swap writeWasmMemoryChunk",
+      );
+      if (written && written.ok === false) {
+        throw new Error(written.error || `writeWasmMemoryChunk failed for ${mem.key} at ${off}`);
+      }
+      copiedWasmBytes += bytes.byteLength;
+      off += bytes.byteLength;
+    }
+  }
+  const finished = await withTimeout(
+    stubQueryDom(newPs, "finishWasmRestore", { memories }),
+    GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+    "gale hot-swap finishWasmRestore",
+  );
+  if (finished && finished.ok === false) {
+    throw new Error(finished.error || "finishWasmRestore failed");
+  }
+  return copiedWasmBytes;
+}
+
+export interface HotSwapResult {
+  swapped: boolean;
+  reason?: string;
+  memBytes?: number;
+  copiedBytes?: number;
+  reattached?: number;
+  jsLinked?: boolean;
+  jsEntries?: number;
+  wasmHandles?: number;
+  copiedWasmBytes?: number;
+  ms: number;
+}
+
 // Moves a live page's Wasm linear memory into a fresh isolate pre-loaded with its Gale AOT
 // shaders, reattaches them to the restored WebGL programs, and swaps the target's stub. Runs
-// at most once per navigation and never fails the old isolate if anything goes wrong.
+// at most once per navigation unless `force` is set, and never fails the old isolate on error.
 export async function hotSwapGalePageScript(
   ctx: DispatchCtx,
   target: TargetState,
   oldPs: PageScriptStub,
   origin: string,
-): Promise<void> {
-  if (ctx.env.KITESURF_DROP_V8 !== "1") return;
-  if (!origin) return;
-  const generation = target.navigateGeneration;
-  if (target.pageScript !== oldPs) return;
-  if (galeHotSwappedGen.get(target) === generation) return;
-  if (!hasCachedGaleShaders(origin)) return;
-  galeHotSwappedGen.set(target, generation);
+  opts?: { includeJs?: boolean; force?: boolean },
+): Promise<HotSwapResult> {
   const started = Date.now();
+  const fail = (reason: string): HotSwapResult => ({
+    swapped: false,
+    reason,
+    ms: Date.now() - started,
+  });
+  if (ctx.env.KITESURF_DROP_V8 !== "1") return fail("KITESURF_DROP_V8 is not enabled");
+  const force = opts?.force === true;
+  if (!origin && !force) return fail("no origin");
+  const generation = target.navigateGeneration;
+  if (target.pageScript !== oldPs) return fail("superseded");
+  if (!force && galeHotSwappedGen.get(target) === generation) return fail("already swapped");
+  const hasShaders = origin ? hasCachedGaleShaders(origin) : false;
+  const includeJs = opts?.includeJs === true;
+  if (!hasShaders && !includeJs && !force) return fail("nothing to hot-swap");
+  if (!force) galeHotSwappedGen.set(target, generation);
+  const originLabel = origin || "opaque";
   let newPs: PageScriptStub | null = null;
   let swapped = false;
   try {
-    if (ctx.browser.wsClosing) return;
+    if (ctx.browser.wsClosing) return fail("connection closing");
     const meta = await withTimeout(
       stubQueryDom(oldPs, "snapshotMemoryMeta", {}),
       GALE_HOT_SWAP_RPC_TIMEOUT_MS,
@@ -4292,34 +4405,111 @@ export async function hotSwapGalePageScript(
     const metaOpenSockets = typeof meta.openSockets === "number" ? meta.openSockets : 0;
     const metaWasmHandles = typeof meta.wasmHandles === "number" ? meta.wasmHandles : 0;
     const metaCryptoKeys = typeof meta.cryptoKeys === "number" ? meta.cryptoKeys : 0;
-    // Host-side WebAssembly and WebCrypto handles live in worker.js JS maps outside Wasm linear
-    // memory, so migrating linear memory would orphan them for the rest of this navigation.
-    if (metaWasmHandles > 0 || metaCryptoKeys > 0) {
+    // Host-side WebCrypto handles live in worker.js JS maps outside Wasm linear memory.
+    if (metaCryptoKeys > 0) {
       console.log(
-        `[gale-aot] skipping live hot-swap origin=${origin} ` +
-          `wasmHandles=${metaWasmHandles} cryptoKeys=${metaCryptoKeys}`,
+        `[gale-aot] skipping live hot-swap origin=${originLabel} cryptoKeys=${metaCryptoKeys}`,
       );
-      return;
+      return fail(`cryptoKeys=${metaCryptoKeys}`);
     }
     if (metaInFlight > 0 || metaOpenSockets > 0 || meta.pageLoaded === false) {
-      galeHotSwappedGen.delete(target);
-      return;
+      if (!force) galeHotSwappedGen.delete(target);
+      return fail(
+        `busy (inFlight=${metaInFlight} openSockets=${metaOpenSockets} pageLoaded=${meta.pageLoaded !== false})`,
+      );
     }
-    const memBytes =
+    let memBytes =
       typeof meta.memBytes === "number" && Number.isFinite(meta.memBytes)
         ? Math.max(0, Math.floor(meta.memBytes))
         : 0;
     if (memBytes <= 0) {
-      galeHotSwappedGen.delete(target);
-      return;
+      if (!force) galeHotSwappedGen.delete(target);
+      return fail("empty memory");
     }
-    if (memBytes > GALE_HOT_SWAP_MAX_MEM_BYTES) return;
+    if (!force && memBytes > GALE_HOT_SWAP_MAX_MEM_BYTES) return fail("memory exceeds cap");
+    let wasmSnap: QueryDomResult<"snapshotWasmState"> | null = null;
+    if (metaWasmHandles > 0) {
+      const snap = await withTimeout(
+        stubQueryDom(oldPs, "snapshotWasmState", {}),
+        GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+        "gale hot-swap snapshotWasmState",
+      );
+      if (!snap || snap.ok !== true) {
+        const reason = snap?.reason ?? "unsupported";
+        console.log(
+          `[gale-aot] skipping live hot-swap origin=${originLabel} ` +
+            `wasmHandles=${metaWasmHandles} reason=${reason}`,
+        );
+        return fail(`wasm: ${reason}`);
+      }
+      wasmSnap = snap;
+    }
+    let galeJs: { wasm: Uint8Array; entries: number } | null = null;
+    let galeJsMeta: Uint8Array | undefined;
+    if (includeJs) {
+      const preMemMiB = (memBytes / (1024 * 1024)).toFixed(2);
+      try {
+        const compiled = await withTimeout(
+          stubQueryDom(oldPs, "compileGaleJs", { bits: GALE_JS_COMPILE_BITS }),
+          GALE_HOT_SWAP_RPC_TIMEOUT_MS,
+          "gale hot-swap compileGaleJs",
+        );
+        if (typeof compiled?.memBytes === "number" && Number.isFinite(compiled.memBytes)) {
+          memBytes = Math.max(memBytes, Math.floor(compiled.memBytes));
+        }
+        const postMemMiB = (memBytes / (1024 * 1024)).toFixed(2);
+        const entries = typeof compiled?.entries === "number" ? compiled.entries : 0;
+        if (
+          compiled?.ok !== false &&
+          entries > 0 &&
+          compiled?.wasm instanceof Uint8Array &&
+          compiled.wasm.byteLength > 0 &&
+          compiled?.meta instanceof Uint8Array &&
+          compiled.meta.byteLength > 0
+        ) {
+          galeJs = { wasm: compiled.wasm, entries };
+          galeJsMeta = compiled.meta;
+          console.log(
+            `[gale-js] compiled origin=${origin} entries=${entries} ` +
+              `wasmKiB=${(compiled.wasm.byteLength / 1024).toFixed(1)} ` +
+              `metaKiB=${(compiled.meta.byteLength / 1024).toFixed(1)} ` +
+              `ms=${compiled.compileMs ?? 0} memMiB=${preMemMiB}->${postMemMiB}`,
+          );
+          if (typeof compiled.log === "string" && compiled.log) {
+            const lines = compiled.log.trim().split("\n");
+            console.log(`[gale-js] log (${lines.length} lines):\n${lines.slice(0, 20).join("\n")}`);
+          }
+        } else if (compiled?.error) {
+          console.warn(
+            `[gale-js] compile failed origin=${origin}: ${compiled.error} memMiB=${preMemMiB}->${postMemMiB}`,
+          );
+        } else {
+          console.log(
+            `[gale-js] compiled origin=${origin} entries=0 ms=${compiled?.compileMs ?? 0} memMiB=${preMemMiB}->${postMemMiB}`,
+          );
+        }
+      } catch (err) {
+        console.warn(
+          `[gale-js] compile error origin=${origin}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (!hasShaders && !galeJs && !force) return fail("no shaders or compiled JS entries");
+    const totalMemBytes =
+      memBytes + (typeof wasmSnap?.totalMemoryBytes === "number" ? wasmSnap.totalMemoryBytes : 0);
+    if (!force && totalMemBytes > GALE_HOT_SWAP_MAX_MEM_BYTES) {
+      console.warn(
+        `[gale-aot] skipping live hot-swap origin=${originLabel} ` +
+          `memMiB=${(totalMemBytes / (1024 * 1024)).toFixed(2)} exceeds cap`,
+      );
+      return fail(`memMiB=${(totalMemBytes / (1024 * 1024)).toFixed(2)} exceeds cap`);
+    }
     if (
       ctx.browser.wsClosing ||
       target.navigateGeneration !== generation ||
       target.pageScript !== oldPs
     ) {
-      return;
+      return fail("superseded");
     }
     const url =
       typeof meta.url === "string" && meta.url ? meta.url : (target.pageScriptUrl ?? target.url);
@@ -4340,6 +4530,14 @@ export async function hotSwapGalePageScript(
       capOverrides: ctx.browser.isolateCapOverrides,
       sandboxOutbound: ctx.browser.sandboxOutbound,
       isolateStamp: oldPs.isolateStamp,
+      galeJs,
+      wasmBake: wasmSnap ? (target.pageScriptWasmBake ?? null) : null,
+      hotswapWasm: wasmSnap
+        ? {
+            extraModules: wasmSnap.extraModules,
+            stripStartBakeUrls: wasmSnap.usedBakeUrls,
+          }
+        : null,
     });
     await withTimeout(
       stubQueryDom(newPs, "beginMemoryRestore", {
@@ -4392,15 +4590,29 @@ export async function hotSwapGalePageScript(
       copiedBytes += bytes.byteLength;
       offset += bytes.byteLength;
     }
+    let copiedWasmBytes = 0;
+    if (wasmSnap) {
+      copiedWasmBytes = await restoreWasmStateForHotSwap(
+        ctx,
+        target,
+        oldPs,
+        newPs,
+        generation,
+        wasmSnap,
+      );
+    }
     const restored = await withTimeout(
-      stubQueryDom(newPs, "finishMemoryRestore", {}),
+      stubQueryDom(newPs, "finishMemoryRestore", galeJsMeta ? { galeJsMeta } : {}),
       GALE_HOT_SWAP_RPC_TIMEOUT_MS,
       "gale hot-swap finishMemoryRestore",
     );
     const reattached = typeof restored?.reattached === "number" ? restored.reattached : 0;
-    if ((restored && restored.ok === false) || reattached <= 0) {
+    const jsLinked = restored?.jsLinked === true;
+    const jsEntries = typeof restored?.jsEntries === "number" ? restored.jsEntries : 0;
+    if ((restored && restored.ok === false) || (!force && reattached <= 0 && !jsLinked)) {
       throw new Error(
-        restored?.error || `finishMemoryRestore attached ${reattached} shaders; keeping old isolate`,
+        restored?.error ||
+          `finishMemoryRestore attached ${reattached} shaders (jsLinked=${jsLinked}); keeping old isolate`,
       );
     }
     // Run one canary frame on the restored isolate before retiring the live one so an Edge OOM
@@ -4456,10 +4668,27 @@ export async function hotSwapGalePageScript(
     wakeSceneStream(ctx.browser, target.targetId);
     const memMiB = (memBytes / (1024 * 1024)).toFixed(2);
     const copiedMiB = (copiedBytes / (1024 * 1024)).toFixed(2);
+    const wasmInfo =
+      metaWasmHandles > 0
+        ? ` wasmHandles=${metaWasmHandles} wasmCopiedMiB=${(copiedWasmBytes / (1024 * 1024)).toFixed(2)}`
+        : "";
+    const elapsedMs = Date.now() - started;
     console.log(
-      `[gale-aot] live hot-swap complete origin=${origin} memMiB=${memMiB} ` +
-        `copiedMiB=${copiedMiB} ms=${Date.now() - started} reattached=${reattached}`,
+      `[gale-aot] live hot-swap complete origin=${originLabel} memMiB=${memMiB} ` +
+        `copiedMiB=${copiedMiB} ms=${elapsedMs} reattached=${reattached} ` +
+        `jsLinked=${jsLinked} jsEntries=${jsEntries}${wasmInfo}`,
     );
+    return {
+      swapped: true,
+      memBytes,
+      copiedBytes,
+      reattached,
+      jsLinked,
+      jsEntries,
+      wasmHandles: metaWasmHandles,
+      copiedWasmBytes,
+      ms: elapsedMs,
+    };
   } catch (err) {
     if (newPs && !swapped) {
       try {
@@ -4470,11 +4699,38 @@ export async function hotSwapGalePageScript(
         );
       } catch {}
     }
-    console.warn(
-      `[gale-aot] live hot-swap failed origin=${origin}: ` +
-        `${err instanceof Error ? err.message : String(err)}`,
-    );
+    const reason = err instanceof Error ? err.message : String(err);
+    console.warn(`[gale-aot] live hot-swap failed origin=${originLabel}: ${reason}`);
+    return fail(reason);
   }
+}
+
+// On-demand CDP trigger (`Kitesurf.hotSwap`): drains any emitted shaders first, then swaps.
+export async function hotSwapTargetNow(
+  ctx: DispatchCtx,
+  target: TargetState,
+  opts?: { includeJs?: boolean; force?: boolean },
+): Promise<HotSwapResult> {
+  const ps = target.pageScript;
+  if (!ps) return { swapped: false, reason: "no pageScript", ms: 0 };
+  const origin = pageScriptOriginOf(target.pageScriptUrl ?? target.url);
+  if (ctx.env.KITESURF_DROP_V8 === "1" && origin) {
+    try {
+      const done = await withTimeout(
+        stubQueryDom(ps, "takeGaleEmitted", {}),
+        PUMP_TASKS_TIMEOUT_MS,
+        "takeGaleEmitted",
+      );
+      const emitted = Array.isArray(done?.emitted) ? done.emitted : [];
+      if (emitted.length > 0) recordGaleShaders(origin, emitted);
+    } catch {}
+  }
+  const includeJs =
+    opts?.includeJs !== undefined ? opts.includeJs : ctx.env.KITESURF_JS_GALE !== "0";
+  return hotSwapGalePageScript(ctx, target, ps, origin, {
+    includeJs,
+    force: opts?.force ?? true,
+  });
 }
 
 export async function drainGaleEmitted(
@@ -4516,35 +4772,87 @@ export async function drainGaleEmitted(
     (typeof done.inFlightLoads === "number" ? done.inFlightLoads : 0) +
     ctx.browser.networkEvents.getInFlight();
   const openSockets = typeof done.openSockets === "number" ? done.openSockets : 0;
-  const wasmHandles = typeof done.wasmHandles === "number" ? done.wasmHandles : 0;
   const cryptoKeys = typeof done.cryptoKeys === "number" ? done.cryptoKeys : 0;
   const pageLoaded = done.pageLoaded === true;
-  if (wasmHandles > 0 || cryptoKeys > 0) {
-    if (settle.seenEmitted && galeHotSwappedGen.get(target) !== generation) {
+  const jsGaleEnabled = ctx.env.KITESURF_JS_GALE !== "0";
+  const jsGaleReady = jsGaleEnabled && done.jsGaleReady === true;
+  const jsGaleLearning = done.jsGaleLearning === true;
+  const jsGaleLinked = done.jsGaleLinked === true;
+  if (jsGaleLinked && typeof done.jsStats === "string" && done.jsStats) {
+    settle.jsStatsTicks += 1;
+    if (settle.jsStatsTicks === 30 || (remaining <= 1 && settle.jsStatsTicks < 30)) {
+      console.log(
+        `[gale-js] origin=${origin} stats=${done.jsStats.replace(/\s+/g, " ").trim()}`,
+      );
+    }
+  }
+  if (cryptoKeys > 0) {
+    if ((settle.seenEmitted || jsGaleReady) && galeHotSwappedGen.get(target) !== generation) {
       galeHotSwappedGen.set(target, generation);
       console.log(
-        `[gale-aot] skipping live hot-swap origin=${origin} ` +
-          `wasmHandles=${wasmHandles} cryptoKeys=${cryptoKeys}`,
+        `[gale-aot] skipping live hot-swap origin=${origin} cryptoKeys=${cryptoKeys}`,
       );
     }
     return;
   }
   const busy = inFlightLoads > 0 || openSockets > 0;
+  if (pageLoaded && !busy) {
+    settle.postLoadTicks += 1;
+  } else if (busy) {
+    settle.postLoadTicks = 0;
+  }
+  if (
+    jsGaleReady &&
+    !jsGaleLinked &&
+    !jsGaleLearning &&
+    pageLoaded &&
+    !busy &&
+    settle.postLoadTicks >= GALE_JS_WARMUP_TICKS &&
+    target.pageScript === ps &&
+    galeHotSwappedGen.get(target) !== generation
+  ) {
+    try {
+      await withTimeout(
+        stubQueryDom(ps, "startJsGaleLearn", {}),
+        PUMP_TASKS_TIMEOUT_MS,
+        "startJsGaleLearn",
+      );
+      settle.jsQuietTicks = 0;
+    } catch {}
+    return;
+  }
   if (added === 0 && settle.seenEmitted && attached === 0 && pageLoaded && !busy) {
     settle.quietTicks += 1;
   } else if (busy) {
     settle.quietTicks = 0;
   }
-  if (
+  if (jsGaleReady && jsGaleLearning && !jsGaleLinked && pageLoaded && !busy) {
+    settle.jsQuietTicks += 1;
+  } else if (busy) {
+    settle.jsQuietTicks = 0;
+  }
+  const jsWarmed =
+    !jsGaleReady || jsGaleLinked || (jsGaleLearning && settle.jsQuietTicks >= GALE_JS_LEARN_TICKS);
+  const shaderSwapReady =
     settle.seenEmitted &&
     attached === 0 &&
+    ((settle.quietTicks >= GALE_SETTLE_QUIET_TICKS && jsWarmed) || remaining <= 1);
+  const jsSwapReady =
+    jsGaleReady &&
+    jsGaleLearning &&
+    !jsGaleLinked &&
+    !settle.seenEmitted &&
+    settle.jsQuietTicks >= GALE_JS_LEARN_TICKS;
+  if (
+    (shaderSwapReady || jsSwapReady) &&
     pageLoaded &&
     !busy &&
     target.pageScript === ps &&
-    galeHotSwappedGen.get(target) !== generation &&
-    (settle.quietTicks >= GALE_SETTLE_QUIET_TICKS || remaining <= 1)
+    galeHotSwappedGen.get(target) !== generation
   ) {
-    await hotSwapGalePageScript(ctx, target, ps, origin);
+    await hotSwapGalePageScript(ctx, target, ps, origin, {
+      includeJs: jsGaleReady && jsGaleLearning && !jsGaleLinked,
+    });
   }
 }
 

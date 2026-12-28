@@ -26,6 +26,7 @@ import type {
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { PrefetchedStylesheets } from "./prefetch-stylesheets.ts";
+import { instrumentWasmForSnapshot, stripWasmStartSection } from "./wasm-snapshot-patch.ts";
 
 export type UpstreamEventHandler = (
   event: UpstreamEventName,
@@ -378,6 +379,13 @@ interface GetOrCreatePageScriptOptions {
   pageIsolate?: { modules?: Record<string, string>; hostClassName?: string };
   /** Reuses an isolate stamp across a live hot-swap so Runtime/compiled-script handles survive. */
   isolateStamp?: string;
+  /** Compiled JS Gale module for a live wave-wind hot-swap. */
+  galeJs?: { wasm: Uint8Array; entries: number } | null;
+  /** Extra / start-stripped page Wasm modules for restoring live Wasm handles on hot-swap. */
+  hotswapWasm?: {
+    extraModules?: Array<{ key: string; bytes: Uint8Array }>;
+    stripStartBakeUrls?: string[];
+  } | null;
 }
 
 // Conservative per-isolate module-map cap under outbound's 8 MiB asset cache budget.
@@ -400,6 +408,8 @@ export function getOrCreatePageScript({
   prefetchedStylesheets,
   pageIsolate,
   isolateStamp: reuseIsolateStamp,
+  galeJs,
+  hotswapWasm,
 }: GetOrCreatePageScriptOptions): PageScriptStub {
   const cx = ctx as CtxWithExports;
   const wall = makeWallClock(env);
@@ -434,6 +444,8 @@ export function getOrCreatePageScript({
       caps,
       tailToken,
       isolateStamp,
+      galeJs,
+      hotswapWasm,
     });
   }
 
@@ -793,13 +805,19 @@ export function createWaveWindHotSwapStub(args: {
   capOverrides: PageIsolateCapOverrides | undefined;
   sandboxOutbound: SandboxOutboundOverride;
   isolateStamp?: string;
+  galeJs?: { wasm: Uint8Array; entries: number } | null;
+  wasmBake?: WasmBake | null;
+  hotswapWasm?: {
+    extraModules?: Array<{ key: string; bytes: Uint8Array }>;
+    stripStartBakeUrls?: string[];
+  } | null;
 }): PageScriptStub {
   return getOrCreatePageScript({
     env: args.env,
     ctx: args.ctx,
     key: args.key,
     pageOrigin: args.pageOrigin,
-    startupInput: { url: args.url },
+    startupInput: { url: args.url, ...(args.wasmBake ? { wasmBake: args.wasmBake } : {}) },
     attributionHeaders: args.attributionHeaders,
     mainLoaderId: args.mainLoaderId,
     extraHeaders: args.extraHeaders,
@@ -807,6 +825,8 @@ export function createWaveWindHotSwapStub(args: {
     capOverrides: args.capOverrides,
     sandboxOutbound: args.sandboxOutbound,
     isolateStamp: args.isolateStamp,
+    galeJs: args.galeJs,
+    hotswapWasm: args.hotswapWasm,
   });
 }
 
@@ -856,6 +876,11 @@ function getOrCreateWaveWindPageScript(args: {
   caps: PageIsolateCaps;
   tailToken: string;
   isolateStamp: string;
+  galeJs?: { wasm: Uint8Array; entries: number } | null;
+  hotswapWasm?: {
+    extraModules?: Array<{ key: string; bytes: Uint8Array }>;
+    stripStartBakeUrls?: string[];
+  } | null;
 }): PageScriptStub {
   const cx = args.ctx as CtxWithExports;
   const startupInput = args.startupInput ?? {};
@@ -905,26 +930,73 @@ function getOrCreateWaveWindPageScript(args: {
   } else {
     galeModules["gale_manifest.js"] = "export default [];";
   }
+  if (args.galeJs && args.galeJs.entries > 0 && args.galeJs.wasm.byteLength > 0) {
+    galeModules["gale_js.wasm"] = { wasm: args.galeJs.wasm };
+    galeModules["gale_js_manifest.js"] =
+      `import mod from "./gale_js.wasm";\nexport default { mod, entries: ${args.galeJs.entries} };\n`;
+    console.log(
+      `[gale-js] injecting ${args.galeJs.entries} compiled JS entry(s) ` +
+        `(${(args.galeJs.wasm.byteLength / 1024).toFixed(1)} KiB) for ${args.pageOrigin}`,
+    );
+  } else {
+    galeModules["gale_js_manifest.js"] = "export default null;";
+  }
   const bakedWasmModules: Record<string, string | { wasm: WebAssembly.Module | Uint8Array }> = {
     "__ks_empty.wasm": { wasm: emptyWasmBytes() },
   };
   const wasmRegImports: string[] = ['import __ksEmpty from "./__ks_empty.wasm";'];
   const wasmRegEntries: string[] = [];
+  const wasmSnapMeta: Record<string, { hasStart: boolean; unsupportedReason: string | null }> = {};
+  const hotswapRegEntries: string[] = [];
+  const noStartRegEntries: string[] = [];
+  const stripStartUrls = new Set(args.hotswapWasm?.stripStartBakeUrls ?? []);
   const wasmBake = startupInput.wasmBake ?? null;
   if (wasmBake) {
     let wi = 0;
+    let ni = 0;
     for (const [wUrl, wBytes] of Object.entries(wasmBake.modules)) {
+      const patched = instrumentWasmForSnapshot(new Uint8Array(wBytes));
       const key = `__ks_baked_wasm_${wi}.wasm`;
-      bakedWasmModules[key] = { wasm: wBytes };
+      bakedWasmModules[key] = { wasm: patched.bytes };
       wasmRegImports.push(`import __w${wi} from ${JSON.stringify(`./${key}`)};`);
       wasmRegEntries.push(`  ${JSON.stringify(wUrl)}: __w${wi},`);
+      wasmSnapMeta[wUrl] = {
+        hasStart: patched.hasStart,
+        unsupportedReason: patched.unsupportedReason,
+      };
+      if (patched.hasStart && stripStartUrls.has(wUrl)) {
+        const nsKey = `__ks_nostart_wasm_${ni}.wasm`;
+        bakedWasmModules[nsKey] = { wasm: stripWasmStartSection(patched.bytes) };
+        wasmRegImports.push(`import __ns${ni} from ${JSON.stringify(`./${nsKey}`)};`);
+        noStartRegEntries.push(`  ${JSON.stringify(wUrl)}: __ns${ni},`);
+        ni++;
+      }
       wi++;
+    }
+  }
+  const extraWasm = args.hotswapWasm?.extraModules ?? [];
+  for (let ei = 0; ei < extraWasm.length; ei++) {
+    const entry = extraWasm[ei];
+    if (!entry || !(entry.bytes instanceof Uint8Array) || entry.bytes.byteLength === 0) continue;
+    const inspected = instrumentWasmForSnapshot(entry.bytes, false);
+    const key = `__ks_hotswap_wasm_${ei}.wasm`;
+    bakedWasmModules[key] = { wasm: entry.bytes };
+    wasmRegImports.push(`import __hw${ei} from ${JSON.stringify(`./${key}`)};`);
+    hotswapRegEntries.push(`  ${JSON.stringify(entry.key)}: __hw${ei},`);
+    if (inspected.hasStart) {
+      const nsKey = `__ks_hotswap_nostart_${ei}.wasm`;
+      bakedWasmModules[nsKey] = { wasm: stripWasmStartSection(entry.bytes) };
+      wasmRegImports.push(`import __hns${ei} from ${JSON.stringify(`./${nsKey}`)};`);
+      noStartRegEntries.push(`  ${JSON.stringify(entry.key)}: __hns${ei},`);
     }
   }
   bakedWasmModules["__ks_wasm_registry.js"] =
     `${wasmRegImports.join("\n")}\n` +
     `export const emptyModule = __ksEmpty;\n` +
     `export const bakedWasm = {\n${wasmRegEntries.join("\n")}\n};\n` +
+    `export const bakedWasmSnapMeta = ${JSON.stringify(wasmSnapMeta)};\n` +
+    `export const hotswapWasm = {\n${hotswapRegEntries.join("\n")}\n};\n` +
+    `export const hotswapNoStartWasm = {\n${noStartRegEntries.join("\n")}\n};\n` +
     `export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};\n`;
 
   const code: WorkerLoaderWorkerCode = {

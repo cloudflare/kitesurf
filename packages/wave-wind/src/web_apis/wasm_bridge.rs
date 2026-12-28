@@ -7,11 +7,14 @@
 
 use std::cell::Cell;
 
-use wind::builtins::typed_array::view::write_view_bytes;
+use wind::builtins::typed_array::view::{
+    alloc_external_buffer, buffer_byte_len, buffer_slice, external_buffer_handle,
+};
 use wind::error::JsError;
-use wind::host::HostHooks;
-use wind::value::Value;
-use wind::vm::{Vm, is_callable};
+use wind::host::{HostHandle, HostHooks};
+use wind::module::runtime::{error_value, take_thrown_value};
+use wind::value::{ObjectId, Value};
+use wind::vm::{Vm, get_element, is_callable};
 
 use super::headers::value_to_bytes;
 use super::helpers::{
@@ -38,6 +41,7 @@ unsafe extern "C" {
         a3: f64,
         out_f64: *mut f64,
     ) -> u32;
+    fn ww_wasm_mem_sync(id: u32, dir: u32, offset: u32, ptr: *mut u8, len: u32) -> u32;
 }
 
 // Active VM/host pointers while inside a synchronous `ww_wasm_host_call`, enabling re-entrant
@@ -50,6 +54,8 @@ struct ActiveCall {
 
 thread_local! {
     static ACTIVE_CALL: Cell<Option<ActiveCall>> = const { Cell::new(None) };
+    static LAST_CB_FALLBACK: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 struct ActiveCallGuard(Option<ActiveCall>);
@@ -172,31 +178,114 @@ fn wasm_host_call_native(
     }
 }
 
-fn wasm_mem_read_native(
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_mem_len(id: u32) -> Option<(u32, bool)> {
+    let len = unsafe { ww_wasm_mem_sync(id, 2, 0, std::ptr::null_mut(), 0) };
+    if len == u32::MAX {
+        Some((0, true))
+    } else {
+        Some((len, false))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_mem_len(_id: u32) -> Option<(u32, bool)> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_mem_read_slice(id: u32, offset: u32, out: &mut [u8]) -> bool {
+    let rc = unsafe { ww_wasm_mem_sync(id, 0, offset, out.as_mut_ptr(), out.len() as u32) };
+    rc != u32::MAX
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_mem_read_slice(_id: u32, _offset: u32, _out: &mut [u8]) -> bool {
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_mem_write_slice(id: u32, offset: u32, src: &[u8]) -> bool {
+    let rc = unsafe {
+        ww_wasm_mem_sync(id, 1, offset, src.as_ptr().cast_mut(), src.len() as u32)
+    };
+    rc != u32::MAX
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn host_mem_write_slice(_id: u32, _offset: u32, _src: &[u8]) -> bool {
+    false
+}
+
+/// Reads `start..end` from an owned or host-backed ArrayBuffer.
+pub(crate) fn copy_buffer_range(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    buffer_id: ObjectId,
+    start: usize,
+    end: usize,
+) -> Option<Vec<u8>> {
+    if let Some(slice) = buffer_slice(vm, buffer_id) {
+        return slice.get(start..end).map(|s| s.to_vec());
+    }
+    let handle = external_buffer_handle(vm, buffer_id)?;
+    let total = buffer_byte_len(vm, buffer_id);
+    if start > end || end > total {
+        return None;
+    }
+    let mut out = vec![0u8; end - start];
+    if !out.is_empty() && !host.host_buffer_read(vm, handle, start as u32, &mut out) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Allocates a zero-copy Wind ExternalBuffer backed directly by a host WebAssembly.Memory handle.
+fn wasm_new_ext_buf_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let id = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0) as u32;
-    let dst = arg(args, 1);
-    let byte_len = value_to_number(vm, host, arg(args, 2))
+    let len = value_to_number(vm, host, arg(args, 1))
         .unwrap_or(0.0)
-        .max(0.0) as usize;
-    if byte_len == 0 || !dst.is_object() {
-        return Ok(Value::TRUE);
+        .max(0.0) as u32;
+    let proto = vm.intrinsics.array_buffer_proto;
+    let buf_id = alloc_external_buffer(
+        vm,
+        HostHandle(id),
+        len,
+        len,
+        false,
+        false,
+        false,
+        proto,
+    );
+    Ok(Value::from_object(buf_id))
+}
+
+fn wasm_detach_ext_buf_native(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(id) = arg(args, 0).as_object() {
+        wind::builtins::typed_array::view::detach_external_buffer(vm, id);
     }
-    let mut buf = vec![0u8; byte_len];
-    let req = format!("{{\"op\":\"mem_read\",\"id\":{id}}}");
-    let _guard = ActiveCallGuard::enter(vm, host);
-    let ok = invoke_host_raw(&req, &mut buf).is_some();
-    drop(_guard);
-    if ok {
-        write_view_bytes(vm, dst, 0, &buf);
-        Ok(Value::TRUE)
-    } else {
-        Ok(Value::FALSE)
-    }
+    Ok(Value::UNDEFINED)
+}
+
+fn wasm_mem_len_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let id = value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0) as u32;
+    let len = host_mem_len(id).map_or(u32::MAX, |(l, _)| l);
+    Ok(Value::from_number(f64::from(len)))
 }
 
 /// Re-entry point invoked by `worker.js` when a host Wasm module calls a JS-imported function.
@@ -256,11 +345,136 @@ pub(crate) fn handle_wasm_invoke_cb(
     1
 }
 
+fn cb_error_json(err: &JsError) -> String {
+    let msg = format!("{err:?}")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!("{{\"ok\":false,\"errKind\":\"Error\",\"message\":\"{msg}\"}}")
+}
+
+fn store_cb_fallback(json: &str) {
+    LAST_CB_FALLBACK.with(|cell| *cell.borrow_mut() = json.as_bytes().to_vec());
+}
+
+/// Numeric fast path for a host Wasm -> Wind JS callback: up to four `f64` args, no JSON.
+/// Returns 1 with an `f64` in `out_f64`, 2 for `undefined`, 3 with JSON in `LAST_CB_FALLBACK`,
+/// or 0 when there is no active host call.
+pub(crate) fn handle_wasm_invoke_cb_num(
+    cb_id: u32,
+    argc: u32,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    out_f64: *mut f64,
+) -> u32 {
+    let Some(active) = ACTIVE_CALL.with(Cell::get) else {
+        return 0;
+    };
+    let (vm, host) = unsafe { (&mut *active.vm, &mut *active.host) };
+    let global = Value::from_object(global_object_id(vm));
+    let cb_list = get_prop_named(vm, host, global, "__ksWasmCbList")
+        .unwrap_or_else(|_| global_value(vm, "__ksWasmCbList"));
+    let cb_fn = get_element(vm, host, cb_list, Value::from_u32(cb_id)).unwrap_or(Value::UNDEFINED);
+    if !is_callable(vm, cb_fn) {
+        store_cb_fallback(
+            r#"{"ok":false,"errKind":"TypeError","message":"imported function missing"}"#,
+        );
+        return 3;
+    }
+    let raw_args = [
+        Value::from_number(a0),
+        Value::from_number(a1),
+        Value::from_number(a2),
+        Value::from_number(a3),
+    ];
+    let n = (argc as usize).min(4);
+    match vm.call_value(cb_fn, Value::UNDEFINED, &raw_args[..n], host) {
+        Ok(val) => {
+            if val.is_undefined() {
+                return 2;
+            }
+            if let Some(num) = val.as_f64() {
+                if !out_f64.is_null() {
+                    unsafe { *out_f64 = num };
+                }
+                return 1;
+            }
+            if let Some(int) = val.as_i32() {
+                if !out_f64.is_null() {
+                    unsafe { *out_f64 = f64::from(int) };
+                }
+                return 1;
+            }
+            if val.is_null() {
+                store_cb_fallback(r#"{"ok":true,"v":{"t":"nl"}}"#);
+            } else if let Some(flag) = val.as_bool() {
+                store_cb_fallback(&format!(r#"{{"ok":true,"v":{{"t":"b","v":{flag}}}}}"#));
+            } else {
+                let encode_fn = get_prop_named(vm, host, global, "__ksWasmEncodeResult")
+                    .unwrap_or_else(|_| global_value(vm, "__ksWasmEncodeResult"));
+                let json = if is_callable(vm, encode_fn) {
+                    match vm.call_value(encode_fn, Value::UNDEFINED, &[val], host) {
+                        Ok(encoded) => encoded
+                            .as_string()
+                            .map(|sid| vm.heap.strings.to_rust_string_lossy(sid))
+                            .unwrap_or_else(|| "{\"ok\":true,\"v\":{\"t\":\"u\"}}".to_owned()),
+                        Err(err) => cb_error_json(&err),
+                    }
+                } else {
+                    "{\"ok\":true,\"v\":{\"t\":\"u\"}}".to_owned()
+                };
+                store_cb_fallback(&json);
+            }
+            3
+        }
+        Err(err) => {
+            let thrown = take_thrown_value(vm, &err).unwrap_or_else(|| error_value(vm, &err));
+            let enc_err = get_prop_named(vm, host, global, "__ksWasmEncodeError")
+                .unwrap_or_else(|_| global_value(vm, "__ksWasmEncodeError"));
+            let json = if is_callable(vm, enc_err) {
+                match vm.call_value(enc_err, Value::UNDEFINED, &[thrown], host) {
+                    Ok(encoded) => encoded
+                        .as_string()
+                        .map(|sid| vm.heap.strings.to_rust_string_lossy(sid))
+                        .unwrap_or_else(|| cb_error_json(&err)),
+                    Err(_) => cb_error_json(&err),
+                }
+            } else {
+                cb_error_json(&err)
+            };
+            store_cb_fallback(&json);
+            3
+        }
+    }
+}
+
+/// Hands the pending fallback JSON from `LAST_CB_FALLBACK` to the host via `out_pair[0..2]`.
+pub(crate) fn handle_wasm_take_cb_fallback(out_pair: *mut u32) -> u32 {
+    let bytes = LAST_CB_FALLBACK.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let ptr = crate::ww_alloc(bytes.len());
+    if ptr.is_null() && !bytes.is_empty() {
+        return 0;
+    }
+    if !bytes.is_empty() {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+    }
+    if !out_pair.is_null() {
+        unsafe {
+            *out_pair = ptr as u32;
+            *out_pair.add(1) = bytes.len() as u32;
+        }
+    }
+    1
+}
+
 pub(super) fn install_webassembly(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let global = global_object_id(vm);
     install_method(vm, host, global, "__ksWasmHostCall", wasm_host_call_native);
     install_method(vm, host, global, "__ksWasmCallNum", wasm_call_num_native);
-    install_method(vm, host, global, "__ksWasmMemRead", wasm_mem_read_native);
+    install_method(vm, host, global, "__ksWasmNewExtBuf", wasm_new_ext_buf_native);
+    install_method(vm, host, global, "__ksWasmDetachExtBuf", wasm_detach_ext_buf_native);
+    install_method(vm, host, global, "__ksWasmMemLen", wasm_mem_len_native);
     let _ = vm.eval_source(WEBASSEMBLY_JS, host);
 }
 
@@ -268,7 +482,9 @@ const WEBASSEMBLY_JS: &str = r##"(function(g){
 "use strict";
 var hostCall = g.__ksWasmHostCall;
 var hostCallNum = g.__ksWasmCallNum;
-var hostMemRead = g.__ksWasmMemRead;
+var hostNewExtBuf = g.__ksWasmNewExtBuf;
+var hostDetachExtBuf = g.__ksWasmDetachExtBuf;
+var hostMemLen = g.__ksWasmMemLen;
 if (typeof hostCall !== "function") return;
 
 var defProp = g.Object.defineProperty;
@@ -292,6 +508,7 @@ var u32Scratch = new g.Uint32Array(f64Scratch.buffer);
 var handleToObj = Object.create(null);
 var objToHandle = new g.WeakMap();
 var cbList = [null];
+g.__ksWasmCbList = cbList;
 var cbToId = new g.WeakMap();
 var refList = [null];
 var refToId = new g.WeakMap();
@@ -376,28 +593,16 @@ function callHost(req, bin) {
   return res;
 }
 
-function syncAllToHost() {
+// WebAssembly.Memory.prototype.buffer is a zero-copy Wind ExternalBuffer backed directly by
+// host memory, so Wasm calls need no full-heap sync copies in either direction.
+function refreshGrownMemories() {
   for (var i = 0; i < trackedMemories.length; i++) {
     var m = trackedMemories[i];
     if (!m || !m._buf) continue;
-    var view = new g.Uint8Array(m._buf);
-    if (view.byteLength > 0) {
-      hostCall(JSON.stringify({ op: "mem_write", id: m._id }), view);
-    }
-  }
-}
-
-function syncAllFromHost() {
-  for (var i = 0; i < trackedMemories.length; i++) {
-    var m = trackedMemories[i];
-    if (!m || !m._buf) continue;
-    var info = callHost({ op: "mem_len", id: m._id });
-    if (info.len !== m._buf.byteLength) {
-      m._buf = new g.ArrayBuffer(info.len);
-    }
-    if (info.len > 0) {
-      var view = new g.Uint8Array(m._buf);
-      hostMemRead(m._id, view, info.len);
+    var len = hostMemLen(m._id);
+    if (len !== 0xffffffff && len !== m._buf.byteLength) {
+      hostDetachExtBuf(m._buf);
+      m._buf = null;
     }
   }
 }
@@ -452,13 +657,6 @@ function decodeVal(d) {
   }
 }
 
-function hasAnyTouchedMemory() {
-  for (var i = 0; i < trackedMemories.length; i++) {
-    if (trackedMemories[i] && trackedMemories[i]._buf) return true;
-  }
-  return false;
-}
-
 function wrapWasmFunction(id, meta) {
   var fn = function() {
     var argc = arguments.length;
@@ -468,36 +666,33 @@ function wrapWasmFunction(id, meta) {
         if (typeof arguments[k] !== "number") { allNum = false; break; }
       }
       if (allNum) {
-        var syncMem = hasAnyTouchedMemory();
-        if (syncMem) syncAllToHost();
         var fast = argc === 0 ? hostCallNum(id)
           : argc === 1 ? hostCallNum(id, arguments[0])
           : argc === 2 ? hostCallNum(id, arguments[0], arguments[1])
           : argc === 3 ? hostCallNum(id, arguments[0], arguments[1], arguments[2])
           : hostCallNum(id, arguments[0], arguments[1], arguments[2], arguments[3]);
         if (fast !== false) {
-          if (syncMem) syncAllFromHost();
+          if (trackedMemories.length > 0) refreshGrownMemories();
           return fast;
         }
         try {
           var fallback = callHost({ op: "take_last_call" });
-          if (syncMem) syncAllFromHost();
+          if (trackedMemories.length > 0) refreshGrownMemories();
           return decodeVal(fallback.v);
         } catch (e) {
-          if (syncMem) syncAllFromHost();
+          if (trackedMemories.length > 0) refreshGrownMemories();
           throw e;
         }
       }
     }
     var args = new g.Array(argc);
     for (var i = 0; i < argc; i++) args[i] = encodeVal(arguments[i]);
-    syncAllToHost();
     try {
       var res = callHost({ op: "call_fn", id: id, args: args });
-      syncAllFromHost();
+      if (trackedMemories.length > 0) refreshGrownMemories();
       return decodeVal(res.v);
     } catch (e) {
-      syncAllFromHost();
+      if (trackedMemories.length > 0) refreshGrownMemories();
       throw e;
     }
   };
@@ -576,36 +771,41 @@ function makeHostError(res) {
   return new g.Error(res.message || "WebAssembly error");
 }
 
+function encodeCbError(e) {
+  if (e instanceof WasmException) {
+    return JSON.stringify({ ok: false, errKind: "Exception", handleId: e._id });
+  }
+  var kind =
+    e instanceof CompileError ? "CompileError" :
+    e instanceof LinkError ? "LinkError" :
+    e instanceof RuntimeError ? "RuntimeError" :
+    e instanceof g.TypeError ? "TypeError" :
+    e instanceof g.RangeError ? "RangeError" : "cb_ref";
+  if (kind === "cb_ref" && isObjectOrFn(e)) {
+    return JSON.stringify({ ok: false, errKind: "cb_ref", refId: registerExternRef(e), message: String(e) });
+  }
+  return JSON.stringify({ ok: false, errKind: kind, message: e && e.message !== undefined ? String(e.message) : String(e) });
+}
+
 g.__ksWasmInvokeCb = function(cbId, argsJson) {
   var fn = cbList[cbId];
   if (typeof fn !== "function") {
     return JSON.stringify({ ok: false, errKind: "TypeError", message: "imported function missing" });
   }
   try {
-    syncAllFromHost();
+    if (trackedMemories.length > 0) refreshGrownMemories();
     var rawArgs = JSON.parse(argsJson);
     var jsArgs = new g.Array(rawArgs.length);
     for (var i = 0; i < rawArgs.length; i++) jsArgs[i] = decodeVal(rawArgs[i]);
     var ret = fn.apply(undefined, jsArgs);
-    syncAllToHost();
     return JSON.stringify({ ok: true, v: encodeVal(ret) });
   } catch (e) {
-    syncAllToHost();
-    if (e instanceof WasmException) {
-      return JSON.stringify({ ok: false, errKind: "Exception", handleId: e._id });
-    }
-    var kind =
-      e instanceof CompileError ? "CompileError" :
-      e instanceof LinkError ? "LinkError" :
-      e instanceof RuntimeError ? "RuntimeError" :
-      e instanceof g.TypeError ? "TypeError" :
-      e instanceof g.RangeError ? "RangeError" : "cb_ref";
-    if (kind === "cb_ref" && isObjectOrFn(e)) {
-      return JSON.stringify({ ok: false, errKind: "cb_ref", refId: registerExternRef(e), message: String(e) });
-    }
-    return JSON.stringify({ ok: false, errKind: kind, message: e && e.message !== undefined ? String(e.message) : String(e) });
+    return encodeCbError(e);
   }
 };
+
+g.__ksWasmEncodeResult = function(v) { return JSON.stringify({ ok: true, v: encodeVal(v) }); };
+g.__ksWasmEncodeError = encodeCbError;
 
 function toBytes(source) {
   if (source instanceof g.ArrayBuffer) {
@@ -725,9 +925,8 @@ function Instance(mod, importObject) {
   if (!(this instanceof Instance)) throw new g.TypeError("WebAssembly.Instance must be invoked with 'new'");
   if (!(mod instanceof Module)) throw new g.TypeError("Argument 0 must be a WebAssembly.Module");
   var resolved = resolveImports(mod, importObject);
-  syncAllToHost();
   var res = callHost({ op: "new_instance", modId: mod._id, imports: resolved });
-  syncAllFromHost();
+  if (trackedMemories.length > 0) refreshGrownMemories();
   defProp(this, "_id", { value: res.id, writable: false, enumerable: false, configurable: false });
   defProp(this, "_exports", { value: buildExportsObject(res.id, res.exports), writable: false, enumerable: false, configurable: false });
   handleToObj[res.id] = this;
@@ -755,12 +954,11 @@ function Memory(desc) {
 }
 var memoryBufferGet = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
-  var info = callHost({ op: "mem_len", id: this._id });
-  if (!this._buf || this._buf.byteLength !== info.len) {
-    this._buf = new g.ArrayBuffer(info.len);
-    if (info.len > 0) {
-      hostMemRead(this._id, new g.Uint8Array(this._buf), info.len);
-    }
+  var len = hostMemLen(this._id);
+  if (len === 0xffffffff) len = callHost({ op: "mem_len", id: this._id }).len;
+  if (!this._buf || this._buf.byteLength !== len) {
+    if (this._buf) hostDetachExtBuf(this._buf);
+    this._buf = hostNewExtBuf(this._id, len);
   }
   return this._buf;
 };
@@ -776,27 +974,26 @@ Memory.prototype.grow = function(delta) {
     throw new g.TypeError("Failed to execute 'grow' on 'WebAssembly.Memory': 1 argument required, but only 0 present.");
   }
   var d = toEnforceRangeUint32(delta);
-  syncAllToHost();
   var oldBuf = this._buf;
   var res = callHost({ op: "mem_grow", id: this._id, delta: encodeVal(d) });
-  if (oldBuf && typeof oldBuf.transfer === "function") {
-    try { oldBuf.transfer(0); } catch (e) {}
-  }
+  if (oldBuf) hostDetachExtBuf(oldBuf);
   this._buf = null;
   return decodeVal(res.v);
 };
 setFnInfo(Memory.prototype.grow, "grow", 1);
 Memory.prototype.toFixedLengthBuffer = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
-  syncAllToHost();
+  var oldBuf = this._buf;
   callHost({ op: "mem_to_fixed", id: this._id });
+  if (oldBuf) hostDetachExtBuf(oldBuf);
   this._buf = null;
   return this.buffer;
 };
 Memory.prototype.toResizableBuffer = function() {
   if (!(this instanceof Memory)) throw new g.TypeError("Illegal invocation");
-  syncAllToHost();
+  var oldBuf = this._buf;
   callHost({ op: "mem_to_resizable", id: this._id });
+  if (oldBuf) hostDetachExtBuf(oldBuf);
   this._buf = null;
   return this.buffer;
 };

@@ -4,7 +4,7 @@
 
 //! Network byte/string helpers plus the `Headers` implementation.
 
-use wind::builtins::typed_array::view::{buffer_slice, view_parts, write_view_bytes};
+use wind::builtins::typed_array::view::{view_parts, write_view_bytes};
 use wind::builtins::typed_array_ops::TypedArrayKind;
 use wind::error::JsError;
 use wind::heap::ObjectKind;
@@ -98,7 +98,7 @@ pub(crate) fn value_to_bytes(
     let Some(id) = value.as_object() else {
         return Ok(Vec::new());
     };
-    if let Some(bytes) = object_bytes(vm, id) {
+    if let Some(bytes) = object_bytes(vm, host, id) {
         return Ok(bytes);
     }
     let len = array_len(vm, host, value);
@@ -112,15 +112,18 @@ pub(crate) fn value_to_bytes(
 }
 
 // Copies an ArrayBuffer or one-byte TypedArray view directly, avoiding per-element reads.
-fn object_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+fn object_bytes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> Option<Vec<u8>> {
     match vm.heap.kind_of(id) {
-        ObjectKind::ArrayBuffer => buffer_slice(vm, id).map(|bytes| bytes.to_vec()),
-        ObjectKind::TypedArray => typed_array_bytes(vm, id),
+        ObjectKind::ArrayBuffer => {
+            let len = wind::builtins::typed_array::view::buffer_byte_len(vm, id);
+            crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, id, 0, len)
+        }
+        ObjectKind::TypedArray => typed_array_bytes(vm, host, id),
         _ => None,
     }
 }
 
-fn typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+fn typed_array_bytes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> Option<Vec<u8>> {
     let parts = view_parts(vm, id)?;
     let byte_len = match TypedArrayKind::from_code(parts.kind) {
         Some(kind) => (parts.length as usize).checked_mul(kind.elem_size() as usize)?,
@@ -129,9 +132,7 @@ fn typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     };
     let start = parts.byte_offset as usize;
     let end = start.checked_add(byte_len)?;
-    buffer_slice(vm, parts.buffer)?
-        .get(start..end)
-        .map(|b| b.to_vec())
+    crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, parts.buffer, start, end)
 }
 
 pub(super) fn body_to_bytes(

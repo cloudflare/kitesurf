@@ -16,6 +16,7 @@ exports_files(
         visibility = [
             "//packages/gale-engine:__pkg__",
             "//packages/ts-aot:__pkg__",
+            "//packages/wave-wind:__pkg__",
         ],
         deps = [
             wind,
@@ -25,6 +26,7 @@ exports_files(
     for name, wind in [
         ("gale", "//packages/wind:wind_gale"),
         ("gale_gc_zeal", "//packages/wind:wind_gale_gc_zeal"),
+        ("gale_standalone", "//packages/wind:wind_standalone"),
     ]
 ]
 

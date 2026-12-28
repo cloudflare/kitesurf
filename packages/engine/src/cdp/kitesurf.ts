@@ -16,12 +16,13 @@ import {
   type QueryDomCarrier,
   type QueryDomMethod,
 } from "./page-session.ts";
-import { engineMemoryBreakdown, storageForContextId } from "./target.ts";
+import { engineMemoryBreakdown, pickTarget, storageForContextId } from "./target.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { setCdpCookie } from "../cookies.ts";
 import { parseStorageState, storageStateOps } from "../state/storage-state.ts";
 import { sceneStreamCommand } from "./scene-stream.ts";
 import { sceneHostCommand } from "./scene-host.ts";
+import { hotSwapTargetNow } from "./page.ts";
 import {
   MAX_MISSING_RESOURCE_LIST_B64_CHARS,
   MISSING_RESOURCE_LIST_ENTRY_BYTES,
@@ -618,6 +619,20 @@ const kitesurfMethods = {
   "Kitesurf.resetMemprof": (ctx, req) => pageDiagnostic(ctx, req.params, "resetMemprof"),
   "Kitesurf.boaForceCollect": (ctx, req) => pageDiagnostic(ctx, req.params, "boaForceCollect"),
   "Kitesurf.getSceneStats": (ctx, req) => pageDiagnostic(ctx, req.params, "getSceneStats"),
+  "Kitesurf.hotSwap": async (ctx, req) => {
+    const explicitId = targetIdOf(req.params);
+    const target = explicitId
+      ? pageTargetFor(ctx, req.params)
+      : (pickTarget(ctx, req.sessionId) ?? firstPageTarget(ctx));
+    if (!target?.pageScript) {
+      return cdpResult(req, { swapped: false, reason: noPageScript(target), ms: 0 });
+    }
+    const result = await hotSwapTargetNow(ctx, target, {
+      includeJs: typeof req.params?.includeJs === "boolean" ? req.params.includeJs : undefined,
+      force: typeof req.params?.force === "boolean" ? req.params.force : true,
+    });
+    return cdpResult(req, result);
+  },
 } satisfies Required<Pick<CdpDomainMethods<"Kitesurf">, keyof ProtocolMapping.KitesurfCommands>>;
 
 // Every Kitesurf method protocol-extensions.ts declares has a handler. The host extension answers

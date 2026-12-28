@@ -503,8 +503,17 @@ pub(super) fn ta_copyin(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
                 .min(view_len - target);
             if count > 0 {
                 vm.charge_work(u64::from(count))?;
-                let mut data = buffer_mut(vm, current.buf)?;
-                typed_array_ops::copy_within(&mut data, &current.view, start, target, count)?;
+                if external_buffer_handle(vm, current.buf).is_some() {
+                    let size = current.kind.elem_size() as usize;
+                    let byte_len = count as usize * size;
+                    let src_off = current.view.byte_offset as usize + start as usize * size;
+                    let dst_off = current.view.byte_offset as usize + target as usize * size;
+                    let bytes = super::bytes::copy_bytes(vm, host, current.buf, src_off, byte_len)?;
+                    super::bytes::store_bytes(vm, host, current.buf, dst_off, &bytes)?;
+                } else {
+                    let mut data = buffer_mut(vm, current.buf)?;
+                    typed_array_ops::copy_within(&mut data, &current.view, start, target, count)?;
+                }
             }
         }
     }

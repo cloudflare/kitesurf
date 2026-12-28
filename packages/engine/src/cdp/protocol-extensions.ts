@@ -86,6 +86,26 @@ declare module "devtools-protocol" {
         resetPeak?: boolean;
       }
 
+      interface HotSwapRequest extends TargetScopedRequest {
+        /** Include live JS Gale compilation and linking in the swap (default: true). */
+        includeJs?: boolean;
+        /** Allow swapping even if this navigation already swapped or has no cached shaders. */
+        force?: boolean;
+      }
+
+      interface HotSwapResponse {
+        swapped: boolean;
+        reason?: string;
+        memBytes?: number;
+        copiedBytes?: number;
+        reattached?: number;
+        jsLinked?: boolean;
+        jsEntries?: number;
+        wasmHandles?: number;
+        copiedWasmBytes?: number;
+        ms: number;
+      }
+
       /** Reply of the per-target methods that fan out without a `targetId`. */
       interface ByTargetResponse<T> {
         byTarget: Record<Target.TargetID, T | null>;
@@ -549,6 +569,10 @@ declare module "devtools-protocol/types/protocol-mapping" {
       "Kitesurf.getSceneStats": {
         paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
         returnType: Protocol.Kitesurf.PageDiagnosticResponse<Protocol.Kitesurf.OpaqueDiagnostic>;
+      };
+      "Kitesurf.hotSwap": {
+        paramsType: [Protocol.Kitesurf.HotSwapRequest?];
+        returnType: Protocol.Kitesurf.HotSwapResponse;
       };
     }
   }

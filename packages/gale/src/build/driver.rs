@@ -392,6 +392,13 @@ pub fn compile_live(vm: &mut Vm, opt: Options) -> Result<Output, String> {
         return Err("cannot compile live with active frames".into());
     }
     let text = vm.gale_profile();
+    if text.trim().is_empty() {
+        return Ok(Output {
+            wasm: Vec::new(),
+            meta: Meta::default().to_bytes(),
+            log: String::new(),
+        });
+    }
     let profile = Profile::parse(&text).ok_or("unreadable profile")?;
     compile_profile_inner(vm, &[], profile, None, opt, true)
 }
@@ -1061,6 +1068,9 @@ fn compile_profile_inner(
         cx.meta.deopts.len(),
         cx.area_next - area()
     ));
+    if live {
+        cx.meta.engine = fingerprint(cx.vm);
+    }
     Ok(Output {
         wasm,
         meta: cx.meta.to_bytes(),

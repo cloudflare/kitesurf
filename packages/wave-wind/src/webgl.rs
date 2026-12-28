@@ -20,7 +20,7 @@ use markup5ever::LocalName;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wave_dom::NodeId;
 use wave_layout::geometry::PhysicalRect;
-use wind::builtins::typed_array::view::{buffer_byte_len, buffer_slice, view_parts, write_view_bytes};
+use wind::builtins::typed_array::view::{buffer_byte_len, view_parts, write_view_bytes};
 use wind::error::JsError;
 use wind::heap::{ObjHeader, ObjectKind, SlabClass};
 use wind::host::{HostHooks, PropDesc};
@@ -1347,13 +1347,19 @@ pub(super) fn read_buffer_bytes(
 ) -> Option<Vec<u8>> {
     let id = val.as_object()?;
     match vm.heap.kind_of(id) {
-        ObjectKind::TypedArray => read_view_bytes(vm, id, src_offset, length),
-        ObjectKind::ArrayBuffer => read_array_buffer_bytes(vm, id, src_offset, length),
+        ObjectKind::TypedArray => read_view_bytes(vm, host, id, src_offset, length),
+        ObjectKind::ArrayBuffer => read_array_buffer_bytes(vm, host, id, src_offset, length),
         _ => read_buffer_prop_bytes(vm, host, val, src_offset, length),
     }
 }
 
-fn read_view_bytes(vm: &Vm, id: ObjectId, src_offset: usize, length: usize) -> Option<Vec<u8>> {
+fn read_view_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    src_offset: usize,
+    length: usize,
+) -> Option<Vec<u8>> {
     let parts = view_parts(vm, id)?;
     let elem_size = elem_size_of_kind(parts.kind)?;
     let available = parts.length as usize;
@@ -1368,32 +1374,32 @@ fn read_view_bytes(vm: &Vm, id: ObjectId, src_offset: usize, length: usize) -> O
     } else {
         available - src_offset
     };
-    let bytes = buffer_slice(vm, parts.buffer)?;
     let start = (parts.byte_offset as usize).checked_add(src_offset.checked_mul(elem_size)?)?;
     let end = start.checked_add(count.checked_mul(elem_size)?)?;
-    Some(bytes.get(start..end)?.to_vec())
+    crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, parts.buffer, start, end)
 }
 
 fn read_array_buffer_bytes(
-    vm: &Vm,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
     src_offset: usize,
     length: usize,
 ) -> Option<Vec<u8>> {
-    let bytes = buffer_slice(vm, id)?;
-    if src_offset > bytes.len() {
+    let total = buffer_byte_len(vm, id);
+    if src_offset > total {
         return None;
     }
     let end = if length > 0 {
         let end = src_offset.checked_add(length)?;
-        if end > bytes.len() {
+        if end > total {
             return None;
         }
         end
     } else {
-        bytes.len()
+        total
     };
-    Some(bytes[src_offset..end].to_vec())
+    crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, id, src_offset, end)
 }
 
 fn read_buffer_prop_bytes(
@@ -1416,11 +1422,11 @@ fn read_buffer_prop_bytes(
         Ok(len) => Some(f64_to_u32(f64_of(vm, host, len)) as usize),
         Err(_) => None,
     };
-    let bytes = buffer_slice(vm, buffer_id)?;
-    let view_start = base_offset.min(bytes.len());
+    let total = buffer_byte_len(vm, buffer_id);
+    let view_start = base_offset.min(total);
     let view_end = match byte_length {
-        Some(len) => view_start.saturating_add(len).min(bytes.len()),
-        None => bytes.len(),
+        Some(len) => view_start.saturating_add(len).min(total),
+        None => total,
     };
     let start = view_start.checked_add(src_offset)?;
     if start > view_end {
@@ -1435,7 +1441,7 @@ fn read_buffer_prop_bytes(
     } else {
         view_end
     };
-    bytes.get(start..end).map(|slice| slice.to_vec())
+    crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, buffer_id, start, end)
 }
 
 fn elem_size_of_kind(kind: u8) -> Option<usize> {
@@ -1486,11 +1492,10 @@ pub(super) fn read_f32_into(
 ) {
     if let Some((buffer, start, end)) =
         typed_element_range(vm, val, TYPED_FLOAT32, src_offset, src_length)
-        && let Some(bytes) = buffer_slice(vm, buffer)
-        && let Some(slice) = bytes.get(start..end)
+        && let Some(bytes) = crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, buffer, start, end)
     {
         out.extend(
-            slice
+            bytes
                 .chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
         );
@@ -1512,11 +1517,10 @@ pub(super) fn read_i32_into(
 ) {
     if let Some((buffer, start, end)) =
         typed_element_range(vm, val, TYPED_INT32, src_offset, src_length)
-        && let Some(bytes) = buffer_slice(vm, buffer)
-        && let Some(slice) = bytes.get(start..end)
+        && let Some(bytes) = crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, buffer, start, end)
     {
         out.extend(
-            slice
+            bytes
                 .chunks_exact(4)
                 .map(|chunk| i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
         );
@@ -1536,11 +1540,10 @@ pub(super) fn read_u32_into(
 ) {
     if let Some((buffer, start, end)) =
         typed_element_range(vm, val, TYPED_UINT32, src_offset, src_length)
-        && let Some(bytes) = buffer_slice(vm, buffer)
-        && let Some(slice) = bytes.get(start..end)
+        && let Some(bytes) = crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, buffer, start, end)
     {
         out.extend(
-            slice
+            bytes
                 .chunks_exact(4)
                 .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
         );
@@ -1640,10 +1643,27 @@ pub(super) fn write_buffer_bytes(
     dst_offset: usize,
     bytes: &[u8],
 ) -> bool {
-    if let Some(byte_off) = typed_offset_bytes(vm, val, dst_offset)
-        && write_view_bytes(vm, val, byte_off, bytes)
-    {
-        return true;
+    if let Some(byte_off) = typed_offset_bytes(vm, val, dst_offset) {
+        if write_view_bytes(vm, val, byte_off, bytes) {
+            return true;
+        }
+        if let Some(id) = val.as_object() {
+            let ext_target = match vm.heap.kind_of(id) {
+                ObjectKind::ArrayBuffer => Some((id, byte_off)),
+                ObjectKind::TypedArray => view_parts(vm, id)
+                    .and_then(|p| (p.byte_offset as usize).checked_add(byte_off).map(|o| (p.buffer, o))),
+                _ => None,
+            };
+            if let Some((buf_id, start)) = ext_target
+                && let Some(handle) =
+                    wind::builtins::typed_array::view::external_buffer_handle(vm, buf_id)
+                && start
+                    .checked_add(bytes.len())
+                    .is_some_and(|end| end <= buffer_byte_len(vm, buf_id))
+            {
+                return host.host_buffer_write(vm, handle, start as u32, bytes);
+            }
+        }
     }
     let Some(id) = val.as_object() else {
         return false;

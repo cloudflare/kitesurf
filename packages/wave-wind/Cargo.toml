@@ -21,6 +21,7 @@ wave-layout = { path = "../wave-layout" }
 wave-paint = { path = "../wave-paint" }
 wave-text = { path = "../wave-text" }
 kitesurf-webgl = { path = "../webgl" }
+gale = { path = "../gale" }
 wind = { path = "../wind", default-features = false, features = [
   "annex-b",
   "intl",

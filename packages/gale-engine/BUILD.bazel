@@ -11,6 +11,7 @@ exports_files(
 js_binary(
     name = "preamble_tool",
     entry_point = "preamble.mjs",
+    visibility = ["//packages/wave-wind:__pkg__"],
 )
 
 # The flags that cargo would take from .cargo/config.toml. Compiled code is put into the engine's

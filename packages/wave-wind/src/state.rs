@@ -1410,6 +1410,30 @@ impl HostHooks<Vm> for WaveWindHost {
         self.state.borrow().visit_roots(vm, visit);
     }
 
+    fn host_buffer_len(&mut self, _vm: &mut Vm, h: HostHandle) -> Option<(u32, bool)> {
+        crate::web_apis::wasm_bridge::host_mem_len(h.0)
+    }
+
+    fn host_buffer_read(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        offset: u32,
+        out: &mut [u8],
+    ) -> bool {
+        crate::web_apis::wasm_bridge::host_mem_read_slice(h.0, offset, out)
+    }
+
+    fn host_buffer_write(
+        &mut self,
+        _vm: &mut Vm,
+        h: HostHandle,
+        offset: u32,
+        src: &[u8],
+    ) -> bool {
+        crate::web_apis::wasm_bridge::host_mem_write_slice(h.0, offset, src)
+    }
+
     fn on_dom_node_swept(&mut self, payload: u64) {
         let mut state = self.state.borrow_mut();
         state.reflectors.on_swept(payload);

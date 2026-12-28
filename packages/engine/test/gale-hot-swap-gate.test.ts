@@ -29,6 +29,7 @@ interface FakeState {
   wasmHandles: number;
   cryptoKeys: number;
   pageLoaded: boolean;
+  wasmSnapshotOverride?: Record<string, unknown>;
   metaOverride?: Partial<{
     inFlightLoads: number;
     openSockets: number;
@@ -91,6 +92,28 @@ function makeFakeStub(state: FakeState, log: string[], label: string): PageScrip
         case "beginMemoryRestore":
           return { ok: true, memBytes: mem.byteLength };
         case "writeMemoryChunk":
+          return { ok: true };
+        case "snapshotWasmState":
+          if (state.wasmSnapshotOverride) return state.wasmSnapshotOverride;
+          return {
+            ok: true,
+            nextId: 3,
+            records: [{ kind: "memory", id: 1, desc: { initial: { t: "n", v: 1 } } }],
+            memories: [{ key: "h:1", byteLength: 64, resizable: false }],
+            globals: [],
+            tables: [],
+            tableFns: [],
+            extraModules: [],
+            usedBakeUrls: [],
+            totalMemoryBytes: 64,
+          };
+        case "readWasmMemoryChunk":
+          return { bytes: new Uint8Array([9, 8, 7, 6]), length: 4 };
+        case "beginWasmRestore":
+          return { ok: true };
+        case "writeWasmMemoryChunk":
+          return { ok: true };
+        case "finishWasmRestore":
           return { ok: true };
         case "finishMemoryRestore":
           return { ok: true, reattached: 1 };
@@ -260,9 +283,28 @@ describe("Gale live hot-swap safety gate", () => {
     expect(h.target.pageScript).toBe(h.spawned[0]);
   });
 
-  it("skips hot-swap for the navigation when host WebAssembly handles exist", async () => {
-    const origin = "https://gale-wasm.example";
-    const h = makeHarness(origin, { wasmHandles: 1 });
+  it("migrates supported host WebAssembly handles during live hot-swap", async () => {
+    const origin = "https://gale-wasm-ok.example";
+    const h = makeHarness(origin, { wasmHandles: 2 });
+
+    await drainGaleEmitted(h.ctx, h.target, h.oldPs, origin, 30);
+    await drainQuiet(h, origin, 5);
+
+    expect(spawnHotSwapMock).toHaveBeenCalledTimes(1);
+    expect(h.target.pageScript).toBe(h.spawned[0]);
+    expect(h.log).toContain("old:snapshotWasmState");
+    expect(h.log).toContain("new1:beginWasmRestore");
+    expect(h.log).toContain("old:readWasmMemoryChunk");
+    expect(h.log).toContain("new1:writeWasmMemoryChunk");
+    expect(h.log).toContain("new1:finishWasmRestore");
+  });
+
+  it("skips hot-swap when host WebAssembly handles use unsupported state", async () => {
+    const origin = "https://gale-wasm-unsupported.example";
+    const h = makeHarness(origin, {
+      wasmHandles: 1,
+      wasmSnapshotOverride: { ok: false, reason: "shared memory" },
+    });
 
     await drainGaleEmitted(h.ctx, h.target, h.oldPs, origin, 30);
     await drainQuiet(h, origin, 5);
@@ -270,8 +312,8 @@ describe("Gale live hot-swap safety gate", () => {
     // Even a direct hot-swap call on the same generation is skipped.
     await hotSwapGalePageScript(h.ctx, h.target, h.oldPs, origin);
 
+    expect(h.log).toContain("old:snapshotWasmState");
     expect(spawnHotSwapMock).not.toHaveBeenCalled();
-    expect(h.log).not.toContain("old:snapshotMemoryMeta");
     expect(h.target.pageScript).toBe(h.oldPs);
   });
 

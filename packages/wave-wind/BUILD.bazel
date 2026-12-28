@@ -9,6 +9,7 @@ exports_files(
 )
 
 _DEPS = [
+    "//packages/gale:gale_standalone",
     "//packages/wave-dom:wave_dom",
     "//packages/wave-layout:wave_layout",
     "//packages/wave-paint:wave_paint",
@@ -84,6 +85,7 @@ rust_shared_library(
         "-Ctarget-feature=+simd128,+relaxed-simd,+bulk-memory,+nontrapping-fptoint,+sign-ext",
         "-Clink-arg=--export-table",
         "-Clink-arg=--growable-table",
+        "-Clink-arg=--export=__stack_pointer",
         "-Zlocation-detail=none",
     ],
     tags = ["manual"],
@@ -149,7 +151,7 @@ while i < len(data):
             kind = payload[j]
             j += 1
             index, j = uleb(payload, j)
-            if name in ("memory", "__indirect_function_table") or name.startswith(("ww_", "webgl_gale_")):
+            if name in ("memory", "__indirect_function_table", "__stack_pointer", "__gale_preamble_addr") or name.startswith(("ww_", "webgl_gale_", "h_", "__slow_h_")):
                 entries += encode_uleb(name_len) + name.encode()
                 entries += bytes([kind]) + encode_uleb(index)
                 kept += 1
@@ -167,6 +169,7 @@ PY
             --enable-bulk-memory \\
             --enable-nontrapping-float-to-int \\
             --enable-sign-ext \\
+            --enable-mutable-globals \\
             --enable-exception-handling \\
             --enable-multivalue \\
             --enable-reference-types \\
@@ -176,14 +179,16 @@ PY
             --strip-debug \\
             --strip-producers \\
             --strip-target-features \\
-            $@.stripped -o $@
-        rm -f $@.stripped
+            $@.stripped -o $@.opt
+        BAZEL_BINDIR=. $(execpath //packages/gale-engine:preamble_tool) $$PWD/$@.opt $$PWD/$@
+        rm -f $@.stripped $@.opt
     """,
     exec_properties = RUST,
     tags = ["manual"],
     tools = [
         "//bazel:wasm_opt",
         "//bazel:wasm_opt_runtime",
+        "//packages/gale-engine:preamble_tool",
         "@python_3_11//:python3",
         "@python_3_11//:files",
     ],

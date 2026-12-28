@@ -905,14 +905,39 @@ pub(super) fn ta_fill(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value
         return Ok(this);
     }
     vm.charge_work(u64::from(end - start))?;
+    if external_buffer_handle(vm, current.buf).is_some() {
+        let size = current.kind.elem_size() as usize;
+        let count = (end - start) as usize;
+        let bits = ops::element_to_bits(current.kind, element)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count * size)
+            .map_err(|_| re("ArrayBuffer allocation failed"))?;
+        bytes.resize(count * size, 0);
+        for chunk in bytes.chunks_exact_mut(size) {
+            ops::write_le(chunk, bits);
+        }
+        let dst = current.view.byte_offset as usize + start as usize * size;
+        store_bytes(vm, host, current.buf, dst, &bytes)?;
+        return Ok(this);
+    }
     let mut data = buffer_mut(vm, current.buf)?;
     ops::fill(&mut data, &current.view, start, end, element)?;
     Ok(this)
 }
 
-pub(super) fn ta_reverse(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
+pub(super) fn ta_reverse(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let parts = ta_checked_write(vm, this)?;
     vm.charge_work(u64::from(parts.view.length))?;
+    if external_buffer_handle(vm, parts.buf).is_some() {
+        let size = parts.kind.elem_size() as usize;
+        let byte_len = parts.view.length as usize * size;
+        let off = parts.view.byte_offset as usize;
+        let mut bytes = copy_bytes(vm, host, parts.buf, off, byte_len)?;
+        ops::reverse_span(&mut bytes, size);
+        store_bytes(vm, host, parts.buf, off, &bytes)?;
+        return Ok(this);
+    }
     ops::reverse(&mut *buffer_mut(vm, parts.buf)?, &parts.view)?;
     Ok(this)
 }
@@ -924,6 +949,19 @@ pub(super) fn copy_view_bytes(vm: &mut Vm, host: HostRef<'_>, parts: &ResolvedVi
         .checked_mul(size)
         .ok_or_else(|| re("TypedArray length too large"))?;
     copy_bytes(vm, host, parts.buf, parts.view.byte_offset as usize, len)
+}
+
+/// Detaches an external ArrayBuffer and marks its views out-of-bounds.
+pub fn detach_external_buffer(vm: &mut Vm, id: ObjectId) {
+    if vm.heap.kind_of(id) != ObjectKind::ArrayBuffer {
+        return;
+    }
+    let payload = vm.heap.header(id).payload as u32;
+    if let Some(mut data) = vm.heap.array_buffers.get_raw_mut(payload) {
+        data.detach();
+    }
+    let _ = vm.heap.external.set_len(payload, 0);
+    super::external::sync_buffer_views(vm, id);
 }
 
 /// Writes `src` into a TypedArray, DataView, or owned ArrayBuffer at a byte offset.

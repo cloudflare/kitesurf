@@ -1296,6 +1296,8 @@ thread_local! {
     static WASM_LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WASM_PARSE_STREAM: RefCell<Option<PendingParse>> = const { RefCell::new(None) };
     static LAST_RECORDED_SCENE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static JS_GALE_COMPILED: RefCell<Option<gale::Output>> = const { RefCell::new(None) };
+    static JS_GALE_HOST: RefCell<Option<Box<WaveWindHost>>> = const { RefCell::new(None) };
 }
 
 const IFRAME_TAG: &[u8] = b"<iframe";
@@ -1467,6 +1469,8 @@ pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
     WASM_ENGINE.with(|cell| *cell.borrow_mut() = None);
     WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = None);
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+    JS_GALE_COMPILED.with(|c| *c.borrow_mut() = None);
+    JS_GALE_HOST.with(|h| *h.borrow_mut() = None);
     match WaveWindEngine::new(width, height) {
         Ok(engine) => {
             WASM_ENGINE.with(|cell| *cell.borrow_mut() = Some(engine));
@@ -1802,6 +1806,147 @@ pub extern "C" fn ww_gale_reattach_all() -> u32 {
     webgl::reattach_all_gale_shaders()
 }
 
+/// Exposes Gale's static preamble buffer address for the post-link preamble embedder.
+#[unsafe(no_mangle)]
+pub extern "C" fn __gale_preamble_addr() -> usize {
+    gale::emit::preamble_addr()
+}
+
+/// Switches Wind into `Mode::Learn` to profile steady-state execution from this point forward.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_js_gale_learn() -> i32 {
+    WASM_ENGINE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(engine) = guard.as_mut() else {
+            return -1;
+        };
+        engine.realm.vm.gale_learn();
+        0
+    })
+}
+
+/// Compiles hot JS functions from the live Wind realm; returns entry count (>= 0) or -(err_len+1).
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_js_gale_compile(bits: u32) -> i32 {
+    drop_large_last_result();
+    JS_GALE_COMPILED.with(|c| *c.borrow_mut() = None);
+    WASM_ENGINE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(engine) = guard.as_mut() else {
+            let bytes = b"no engine".to_vec();
+            let len = bytes.len();
+            store_last_result(bytes);
+            return -(len as i32) - 1;
+        };
+        match gale::compile_live(&mut engine.realm.vm, gale::Options::from_bits(bits)) {
+            Ok(out) => {
+                let entries = wind::vm::gale::rt::Meta::from_bytes(&out.meta).entries;
+                JS_GALE_COMPILED.with(|c| *c.borrow_mut() = Some(out));
+                entries as i32
+            }
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let len = bytes.len();
+                store_last_result(bytes);
+                -(len as i32) - 1
+            }
+        }
+    })
+}
+
+/// Copies compiled JS Gale wasm (0), link metadata (1), or compiler log (2) into WASM_LAST_RESULT.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_js_gale_result(which: u32) -> u32 {
+    drop_large_last_result();
+    JS_GALE_COMPILED.with(|c| {
+        let guard = c.borrow();
+        let Some(out) = guard.as_ref() else {
+            return 0;
+        };
+        let bytes = match which {
+            0 => out.wasm.clone(),
+            1 => out.meta.clone(),
+            _ => out.log.as_bytes().to_vec(),
+        };
+        let len = bytes.len();
+        store_last_result(bytes);
+        u32::try_from(len).unwrap_or(u32::MAX)
+    })
+}
+
+/// Drops cached JS Gale compile output before snapshotting linear memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_js_gale_clear() {
+    JS_GALE_COMPILED.with(|c| *c.borrow_mut() = None);
+    WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+}
+
+/// # Safety
+/// `meta_ptr` must point to `meta_len` valid bytes of Gale link metadata.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ww_js_gale_link_live(
+    meta_ptr: *const u8,
+    meta_len: usize,
+    base: u32,
+    stress: u32,
+) -> i32 {
+    drop_large_last_result();
+    if meta_ptr.is_null() || meta_len == 0 {
+        let bytes = b"empty meta".to_vec();
+        let len = bytes.len();
+        store_last_result(bytes);
+        return -(len as i32) - 1;
+    }
+    let meta = wind::vm::gale::rt::Meta::from_bytes(unsafe {
+        std::slice::from_raw_parts(meta_ptr, meta_len)
+    });
+    WASM_ENGINE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(engine) = guard.as_mut() else {
+            let bytes = b"no engine".to_vec();
+            let len = bytes.len();
+            store_last_result(bytes);
+            return -(len as i32) - 1;
+        };
+        let state = Rc::clone(&engine.state);
+        let _state_guard = StateGuard::enter(&state);
+        JS_GALE_HOST.with(|h| {
+            let mut slot = h.borrow_mut();
+            let host = slot.insert(Box::new(WaveWindHost::new(Rc::clone(&state))));
+            match engine
+                .realm
+                .vm
+                .gale_link_live(&mut **host, meta, base, stress)
+            {
+                Ok(()) => 0,
+                Err(err) => {
+                    let bytes = err.into_bytes();
+                    let len = bytes.len();
+                    store_last_result(bytes);
+                    -(len as i32) - 1
+                }
+            }
+        })
+    })
+}
+
+/// Writes Wind's JS Gale runtime counters into WASM_LAST_RESULT and returns the byte length.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_js_gale_stats() -> u32 {
+    drop_large_last_result();
+    WASM_ENGINE.with(|cell| {
+        let guard = cell.borrow();
+        let text = guard
+            .as_ref()
+            .map(|engine| engine.realm.vm.gale_stats())
+            .unwrap_or_default();
+        let bytes = text.into_bytes();
+        let len = bytes.len();
+        store_last_result(bytes);
+        u32::try_from(len).unwrap_or(u32::MAX)
+    })
+}
+
 /// Re-entry callback invoked by `worker.js` when a host WebAssembly module calls a JS import.
 #[unsafe(no_mangle)]
 pub extern "C" fn ww_wasm_invoke_cb(
@@ -1811,6 +1956,26 @@ pub extern "C" fn ww_wasm_invoke_cb(
     out_pair: *mut u32,
 ) -> u32 {
     web_apis::wasm_bridge::handle_wasm_invoke_cb(cb_id, args_ptr, args_len, out_pair)
+}
+
+/// Numeric fast path for a host WebAssembly module calling a JavaScript import.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_wasm_invoke_cb_num(
+    cb_id: u32,
+    argc: u32,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    out_f64: *mut f64,
+) -> u32 {
+    web_apis::wasm_bridge::handle_wasm_invoke_cb_num(cb_id, argc, a0, a1, a2, a3, out_f64)
+}
+
+/// Copies the pending fallback JSON from the numeric callback path into `out_pair[0..2]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_wasm_take_cb_fallback(out_pair: *mut u32) -> u32 {
+    web_apis::wasm_bridge::handle_wasm_take_cb_fallback(out_pair)
 }
 
 #[cfg(test)]

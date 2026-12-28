@@ -451,11 +451,41 @@ export interface QueryDomMethods {
         wasmBase64: string;
       }>;
       stats?: Record<string, unknown> & { attached?: number };
+      jsGaleReady?: boolean;
+      jsGaleLearning?: boolean;
+      jsGaleLinked?: boolean;
+      jsStats?: string;
       inFlightLoads?: number;
       openSockets?: number;
       wasmHandles?: number;
       cryptoKeys?: number;
       pageLoaded?: boolean;
+    };
+  };
+  // Switches Wind into Mode::Learn to profile steady-state execution after page load.
+  startJsGaleLearn: {
+    args: EmptyArgs;
+    result: { ok?: boolean };
+  };
+  // Compiles hot Wind JS functions from the live isolate into a Gale Wasm module + link metadata.
+  compileGaleJs: {
+    args: { bits?: number };
+    result: {
+      ok?: boolean;
+      entries?: number;
+      wasm?: Uint8Array;
+      meta?: Uint8Array;
+      log?: string;
+      compileMs?: number;
+      memBytes?: number;
+      error?: string;
+    };
+  };
+  jsGaleStats: {
+    args: EmptyArgs;
+    result: {
+      linked?: boolean;
+      stats?: string;
     };
   };
   // Live zero-downtime Wasm linear-memory hot-swap onto a fresh isolate carrying Gale AOT shaders.
@@ -500,13 +530,58 @@ export interface QueryDomMethods {
     result: { ok?: boolean; error?: string };
   };
   finishMemoryRestore: {
-    args: EmptyArgs;
+    args: { galeJsMeta?: Uint8Array };
     result: {
       ok?: boolean;
       reattached?: number;
+      jsLinked?: boolean;
+      jsEntries?: number;
+      jsError?: string;
       stats?: Record<string, unknown> & { attached?: number };
+      jsStats?: string;
       error?: string;
     };
+  };
+  // Captures host-side WebAssembly handles (modules, instances, memories, tables, globals, tags)
+  // so a Gale live hot-swap can migrate pages with active WebAssembly state.
+  snapshotWasmState: {
+    args: EmptyArgs;
+    result: {
+      ok: boolean;
+      reason?: string;
+      nextId?: number;
+      records?: Array<Record<string, unknown>>;
+      memories?: Array<{ key: string; byteLength: number; resizable?: boolean }>;
+      globals?: Array<{ key: string; value: unknown }>;
+      tables?: Array<{ key: string; length: number; entries: Array<[number, unknown]> }>;
+      tableFns?: Array<{ id: number; tableKey: string; index: number }>;
+      extraModules?: Array<{ key: string; bytes: Uint8Array }>;
+      usedBakeUrls?: string[];
+      totalMemoryBytes?: number;
+    };
+  };
+  readWasmMemoryChunk: {
+    args: { key: string; offset: number; length: number };
+    result: { bytes?: Uint8Array; zero?: boolean; length?: number };
+  };
+  beginWasmRestore: {
+    args: {
+      nextId: number;
+      records: Array<Record<string, unknown>>;
+      memories: Array<{ key: string; byteLength: number; resizable?: boolean }>;
+      globals: Array<{ key: string; value: unknown }>;
+      tables: Array<{ key: string; length: number; entries: Array<[number, unknown]> }>;
+      tableFns?: Array<{ id: number; tableKey: string; index: number }>;
+    };
+    result: { ok: boolean; error?: string };
+  };
+  writeWasmMemoryChunk: {
+    args: { key: string; offset: number; bytes: Uint8Array };
+    result: { ok: boolean; error?: string };
+  };
+  finishWasmRestore: {
+    args: { memories: Array<{ key: string; resizable?: boolean }> };
+    result: { ok: boolean; error?: string };
   };
   recordScene: {
     // CDP params pass through unknown; narrow each field in PageScript before use.

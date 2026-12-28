@@ -16,7 +16,7 @@ export class WaveWindShell {
 
   static async create(wasmModule, width = 1280, height = 800) {
     const instance = await WebAssembly.instantiate(wasmModule, {
-      env: { ww_wasm_host_call: () => 0, ww_wasm_call_num: () => 0 },
+      env: { ww_wasm_host_call: () => 0, ww_wasm_call_num: () => 0, ww_wasm_mem_sync: () => 0xffffffff },
     });
     const shell = new WaveWindShell(instance);
     if (shell.exports.ww_init(width, height) !== 0) {

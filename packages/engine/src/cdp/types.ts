@@ -18,6 +18,7 @@ import type { SandboxOutboundOverride } from "../eval/outbound.ts";
 import type { WheelQueue } from "./wheel-queue.ts";
 import type { StyleCache } from "./style-cache.ts";
 import type { FontProfile } from "./font-profile.ts";
+import type { WasmBake } from "../eval/prefetch-wasm.ts";
 
 export type CdpMethod = keyof ProtocolMapping.Commands;
 
@@ -372,6 +373,8 @@ export interface TargetState {
   // The loader the page isolate belongs to. While loaderId names another one, a navigation is
   // replacing the document or has failed, and the engine drops what the isolate reports.
   pageScriptLoaderId?: string;
+  // Prefetched WebAssembly modules baked into the current drop-v8 isolate, reused on hot-swap.
+  pageScriptWasmBake?: WasmBake | null;
   // The document of the page isolate, as the history marks its entries (session-history.ts).
   // The current entry is another document's between a commit and the isolate's unload.
   pageScriptDocument?: object;

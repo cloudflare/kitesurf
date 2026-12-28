@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use encoding_rs::{CoderResult, Decoder, DecoderResult, EncoderResult, Encoding, UTF_8};
 use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
-use wind::builtins::typed_array::view::{buffer_slice, view_parts};
+use wind::builtins::typed_array::view::view_parts;
 use wind::builtins::typed_array_ops::TypedArrayKind;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::ObjectKind;
@@ -352,7 +352,11 @@ pub(super) fn make_uint8_array(
     Ok(array)
 }
 
-fn raw_typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+fn raw_typed_array_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+) -> Option<Vec<u8>> {
     let parts = view_parts(vm, id)?;
     let byte_len = match TypedArrayKind::from_code(parts.kind) {
         Some(kind) => (parts.length as usize).checked_mul(kind.elem_size() as usize)?,
@@ -361,15 +365,16 @@ fn raw_typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     };
     let start = parts.byte_offset as usize;
     let end = start.checked_add(byte_len)?;
-    buffer_slice(vm, parts.buffer)?
-        .get(start..end)
-        .map(|bytes| bytes.to_vec())
+    crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, parts.buffer, start, end)
 }
 
-fn raw_source_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+fn raw_source_bytes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> Option<Vec<u8>> {
     match vm.heap.kind_of(id) {
-        ObjectKind::ArrayBuffer => buffer_slice(vm, id).map(|bytes| bytes.to_vec()),
-        ObjectKind::TypedArray => raw_typed_array_bytes(vm, id),
+        ObjectKind::ArrayBuffer => {
+            let len = wind::builtins::typed_array::view::buffer_byte_len(vm, id);
+            crate::web_apis::wasm_bridge::copy_buffer_range(vm, host, id, 0, len)
+        }
+        ObjectKind::TypedArray => raw_typed_array_bytes(vm, host, id),
         _ => None,
     }
 }
@@ -426,7 +431,7 @@ pub(super) fn read_bytes_value(
     let Some(id) = value.as_object() else {
         return Ok(Vec::new());
     };
-    if let Some(bytes) = raw_source_bytes(vm, id) {
+    if let Some(bytes) = raw_source_bytes(vm, host, id) {
         return Ok(bytes);
     }
     let kind = vm.heap.kind_of(id);

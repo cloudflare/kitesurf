@@ -13,5 +13,7 @@ declare global {
     HOST_TRACER?: import("./tracing.ts").Tracer;
     // Epoch clock for engine-side timing; Date.now is used when unset.
     HOST_CLOCK?: import("./eval/host-clock.ts").HostClock;
+    // Set to "0" to disable JS Gale AOT hot-swap under KITESURF_DROP_V8=1.
+    KITESURF_JS_GALE?: string;
   }
 }
