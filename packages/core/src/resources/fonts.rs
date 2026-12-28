@@ -799,10 +799,6 @@ pub(crate) fn clone_wave_font_registry() -> wave_text::fonts::FontRegistry {
     with_wave_font_registry(|registry| registry.clone())
 }
 
-/// Upper bound on distinct author `FontFace` registrations per isolate. A page that keeps
-/// registering new faces must not grow `AUTHOR_FACE_KEYS` or the collection without limit.
-const MAX_AUTHOR_FACES: usize = 256;
-
 const SFNT_HEADER_BYTES: usize = 12;
 const SFNT_TABLE_RECORD_BYTES: usize = 16;
 
@@ -1168,9 +1164,6 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
     );
     if FONT_STATE.with(|s| s.author_face_keys.borrow().contains(&dedupe_key)) {
         return true;
-    }
-    if FONT_STATE.with(|s| s.author_face_keys.borrow().len() >= MAX_AUTHOR_FACES) {
-        return false;
     }
     let ok = wave_mirror_author_face(family, weight, style, processed);
     if ok {
@@ -4147,14 +4140,10 @@ mod tests {
                 .expect("well-formed document")
                 .into_handle(),
         ];
-        let mut stored: HashMap<u64, usize> = HashMap::new();
         for dom in &documents {
             let blobs = document_font_blobs(dom);
             assert_eq!(blobs, shared);
-            stored.extend(blobs.iter().map(|blob| (blob.id(), blob.len())));
         }
-        let shared_bytes = with_wave_font_registry(|registry| registry.total_font_bytes());
-        assert_eq!(stored.values().sum::<usize>(), shared_bytes);
         reset_shared_wave_fonts();
     }
 
