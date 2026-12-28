@@ -19,12 +19,21 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use crate::wind_interface;
 
 use super::document::script_supports;
+use super::form_elements::{
+    DECODING_KEYWORDS, FETCH_PRIORITY_KEYWORDS, LINK_AS_KEYWORDS, LOADING_KEYWORDS,
+    REFERRER_POLICY_KEYWORDS, cross_origin_attr_pair, enum_attr_pair, null_empty_attr_pair,
+    unsigned_long_attr_pair, url_attr_pair,
+};
 use super::helpers::{
-    arg, arg_bool, arg_i32, arg_str, arg_u32, attr_reflect_get, attr_string, ctor_illegal,
+    arg, arg_bool, arg_str, arg_u32, arg_webidl_u32, attr_reflect_get, attr_string, ctor_illegal,
     element_tag, get_internal, get_prop_bool, node_children, remove_attr_raw, resolve_url_attr,
     resolved_promise, set_attr_raw, set_internal, str_of, str_value, this_node, wrap_node,
 };
-use super::iframe::{link_sizes_get, link_sizes_set, output_html_for_get, output_html_for_set};
+use super::html_element::parse_html_integer;
+use super::iframe::{
+    attr_token_list_get, attr_token_list_set, link_sizes_get, link_sizes_set, output_html_for_get,
+    output_html_for_set,
+};
 use super::named_props::sync_named_after_attr;
 
 pub(super) fn split_css_rules(css: &str) -> Vec<String> {
@@ -342,6 +351,15 @@ fn queue_image_load(node: NodeId, url: String) {
         });
     });
 }
+fn image_dimension_attr(vm: &mut Vm, node: NodeId, attr: &str) -> Option<i32> {
+    let raw = attr_string(vm, node, attr)?;
+    let n = parse_html_integer(&raw)?;
+    if !(0..=i64::from(i32::MAX)).contains(&n) {
+        return None;
+    }
+    Some(n as i32)
+}
+
 pub(super) fn image_width_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -349,9 +367,7 @@ pub(super) fn image_width_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    if let Some(raw) = attr_string(vm, node, "width")
-        && let Ok(n) = raw.trim().parse::<i32>()
-    {
+    if let Some(n) = image_dimension_attr(vm, node, "width") {
         return Ok(Value::from_i32(n));
     }
     let natural = image_replaced_info(vm, node).map(|i| i.0).unwrap_or(0.0);
@@ -364,7 +380,8 @@ pub(super) fn image_width_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let n = arg_i32(vm, host, args, 0);
+    let u = arg_webidl_u32(vm, host, args, 0);
+    let n = if u > i32::MAX as u32 { 0 } else { u as i32 };
     set_attr_raw(vm, node, "width", &n.to_string());
     Ok(Value::UNDEFINED)
 }
@@ -375,9 +392,7 @@ pub(super) fn image_height_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    if let Some(raw) = attr_string(vm, node, "height")
-        && let Ok(n) = raw.trim().parse::<i32>()
-    {
+    if let Some(n) = image_dimension_attr(vm, node, "height") {
         return Ok(Value::from_i32(n));
     }
     let natural = image_replaced_info(vm, node).map(|i| i.1).unwrap_or(0.0);
@@ -390,7 +405,8 @@ pub(super) fn image_height_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let n = arg_i32(vm, host, args, 0);
+    let u = arg_webidl_u32(vm, host, args, 0);
+    let n = if u > i32::MAX as u32 { 0 } else { u as i32 };
     set_attr_raw(vm, node, "height", &n.to_string());
     Ok(Value::UNDEFINED)
 }
@@ -614,18 +630,87 @@ pub(super) fn name_attr_set(
     Ok(Value::UNDEFINED)
 }
 
+enum_attr_pair!(link_as_get, link_as_set, "as", LINK_AS_KEYWORDS, "", "");
+enum_attr_pair!(
+    link_referrer_policy_get,
+    link_referrer_policy_set,
+    "referrerpolicy",
+    REFERRER_POLICY_KEYWORDS,
+    "",
+    ""
+);
+enum_attr_pair!(
+    link_fetch_priority_get,
+    link_fetch_priority_set,
+    "fetchpriority",
+    FETCH_PRIORITY_KEYWORDS,
+    "auto",
+    "auto"
+);
+cross_origin_attr_pair!(link_cross_origin_get, link_cross_origin_set);
+
+pub(super) fn blocking_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_get(vm, host, this, "blocking")
+}
+pub(super) fn blocking_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    attr_token_list_set(vm, host, this, args, "blocking")
+}
+
+enum_attr_pair!(
+    script_fetch_priority_get,
+    script_fetch_priority_set,
+    "fetchpriority",
+    FETCH_PRIORITY_KEYWORDS,
+    "auto",
+    "auto"
+);
+cross_origin_attr_pair!(script_cross_origin_get, script_cross_origin_set);
+enum_attr_pair!(
+    script_referrer_policy_get,
+    script_referrer_policy_set,
+    "referrerpolicy",
+    REFERRER_POLICY_KEYWORDS,
+    "",
+    ""
+);
+
 wind_interface! {
     pub(super) fn install_link_proto(vm, host, proto) {
         ctor "HTMLLinkElement" => ctor_illegal;
         prop "href" => (link_href_get, link_href_set);
         reflect {
             string "rel" => "rel";
-            string "as" => "as";
             string "media" => "media";
             string "type" => "type";
-            string "crossOrigin" => "crossorigin";
             string "integrity" => "integrity";
+            string "hreflang" => "hreflang";
+            string "imageSrcset" => "imagesrcset";
+            string "imageSizes" => "imagesizes";
+            string "charset" => "charset";
+            string "rev" => "rev";
+            string "target" => "target";
         }
+        prop "as" => (link_as_get, link_as_set);
+        prop "crossOrigin" => (link_cross_origin_get, link_cross_origin_set);
+        prop "referrerPolicy" => (
+            link_referrer_policy_get,
+            link_referrer_policy_set
+        );
+        prop "fetchPriority" => (
+            link_fetch_priority_get,
+            link_fetch_priority_set
+        );
+        prop "blocking" => (blocking_get, blocking_set);
         prop "disabled" => (link_disabled_get, link_disabled_set);
         prop "sizes" => (link_sizes_get, link_sizes_set);
         readonly "sheet" => link_sheet_get;
@@ -647,11 +732,25 @@ wind_interface! {
             bool "async" => "async";
             bool "defer" => "defer";
             bool "noModule" => "nomodule";
-            string "crossOrigin" => "crossorigin";
             string "integrity" => "integrity";
             string "charset" => "charset";
         }
+        prop "crossOrigin" => (script_cross_origin_get, script_cross_origin_set);
+        prop "fetchPriority" => (
+            script_fetch_priority_get,
+            script_fetch_priority_set
+        );
+        prop "blocking" => (blocking_get, blocking_set);
         prop "text" => (script_text_get, script_text_set);
+    }
+}
+
+wind_interface! {
+    pub(super) fn install_script_referrer_policy(vm, host, proto) {
+        prop "referrerPolicy" => (
+            script_referrer_policy_get,
+            script_referrer_policy_set
+        );
     }
 }
 
@@ -668,10 +767,50 @@ wind_interface! {
             string "media" => "media";
             string "type" => "type";
         }
+        prop "blocking" => (blocking_get, blocking_set);
         prop "disabled" => (style_disabled_get, style_disabled_set);
         readonly "sheet" => style_sheet_get;
     }
 }
+
+enum_attr_pair!(
+    image_decoding_get,
+    image_decoding_set,
+    "decoding",
+    DECODING_KEYWORDS,
+    "auto",
+    "auto"
+);
+enum_attr_pair!(
+    image_loading_get,
+    image_loading_set,
+    "loading",
+    LOADING_KEYWORDS,
+    "eager",
+    "eager"
+);
+enum_attr_pair!(
+    image_fetch_priority_get,
+    image_fetch_priority_set,
+    "fetchpriority",
+    FETCH_PRIORITY_KEYWORDS,
+    "auto",
+    "auto"
+);
+enum_attr_pair!(
+    image_referrer_policy_get,
+    image_referrer_policy_set,
+    "referrerpolicy",
+    REFERRER_POLICY_KEYWORDS,
+    "",
+    ""
+);
+cross_origin_attr_pair!(image_cross_origin_get, image_cross_origin_set);
+null_empty_attr_pair!(image_border_get, image_border_set, "border");
+url_attr_pair!(image_long_desc_get, image_long_desc_set, "longdesc");
+url_attr_pair!(image_lowsrc_get, image_lowsrc_set, "lowsrc");
+unsigned_long_attr_pair!(image_hspace_get, image_hspace_set, "hspace", 0);
+unsigned_long_attr_pair!(image_vspace_get, image_vspace_set, "vspace", 0);
 
 wind_interface! {
     pub(super) fn install_image_proto(vm, host, proto) {
@@ -682,9 +821,26 @@ wind_interface! {
             string "alt" => "alt";
             string "srcset" => "srcset";
             string "sizes" => "sizes";
-            string "loading" => "loading";
-            string "decoding" => "decoding";
+            string "useMap" => "usemap";
+            string "align" => "align";
+            bool "isMap" => "ismap";
         }
+        prop "loading" => (image_loading_get, image_loading_set);
+        prop "decoding" => (image_decoding_get, image_decoding_set);
+        prop "crossOrigin" => (image_cross_origin_get, image_cross_origin_set);
+        prop "referrerPolicy" => (
+            image_referrer_policy_get,
+            image_referrer_policy_set
+        );
+        prop "fetchPriority" => (
+            image_fetch_priority_get,
+            image_fetch_priority_set
+        );
+        prop "border" => (image_border_get, image_border_set);
+        prop "longDesc" => (image_long_desc_get, image_long_desc_set);
+        prop "lowsrc" => (image_lowsrc_get, image_lowsrc_set);
+        prop "hspace" => (image_hspace_get, image_hspace_set);
+        prop "vspace" => (image_vspace_get, image_vspace_set);
         prop "width" => (image_width_get, image_width_set);
         prop "height" => (image_height_get, image_height_set);
         readonly "complete" => image_complete_get;

@@ -16,10 +16,11 @@ use super::install::DomProtos;
 use super::node::{
     node_append_child, node_child_nodes, node_clone_node, node_compare_document_position,
     node_contains, node_first_child, node_get_root_node, node_has_child_nodes, node_insert_before,
-    node_is_connected, node_is_equal_node, node_is_same_node, node_last_child, node_name,
-    node_next_sibling, node_node_value, node_node_value_set, node_normalize, node_owner_document,
-    node_parent_node, node_previous_sibling, node_remove_child, node_replace_child,
-    node_text_content, node_text_content_set, node_type,
+    node_is_connected, node_is_default_namespace, node_is_equal_node, node_is_same_node,
+    node_last_child, node_lookup_namespace_uri, node_lookup_prefix, node_name, node_next_sibling,
+    node_node_value, node_node_value_set, node_normalize, node_owner_document, node_parent_node,
+    node_previous_sibling, node_remove_child, node_replace_child, node_text_content,
+    node_text_content_set, node_type,
 };
 
 const NODE_CONSTANTS: &[(&str, i32)] = &[
@@ -103,5 +104,8 @@ wind_interface! {
         method "normalize" => node_normalize;
         method "compareDocumentPosition" => node_compare_document_position;
         method "cloneNode" => node_clone_node;
+        method "lookupNamespaceURI" => node_lookup_namespace_uri;
+        method "lookupPrefix" => node_lookup_prefix;
+        method "isDefaultNamespace" => node_is_default_namespace;
     }
 }

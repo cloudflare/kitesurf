@@ -9,12 +9,13 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::{make_js_array, type_error, with_state};
+use crate::state::{install_data, install_method, make_js_array, type_error, with_state};
 
+use super::dom_exception::throw_dom_exception;
 use super::helpers::{
-    arg, bool_val, define_hidden, define_prop, define_str_prop, get_prop_named,
-    new_object_with_proto, proto_of_global, set_prop_named, str_value, to_bool, value_to_number,
-    value_to_string,
+    arg, arg_string, bool_val, define_hidden, define_prop, define_str_prop, get_global_prop,
+    get_prop_named, new_object_with_proto, proto_of_global, set_prop_named, str_value, to_bool,
+    value_to_number, value_to_string,
 };
 
 pub(super) fn init_bool(
@@ -379,5 +380,87 @@ pub fn create_event_obj(
             Value::from_object(id)
         }
         Err(_) => Value::NULL,
+    }
+}
+
+fn legacy_create_event_kind(interface: &str) -> Option<&'static str> {
+    let matches = |name: &str| interface.eq_ignore_ascii_case(name);
+    if matches("beforeunloadevent") {
+        Some("BeforeUnloadEvent")
+    } else if matches("compositionevent") {
+        Some("CompositionEvent")
+    } else if matches("customevent") {
+        Some("CustomEvent")
+    } else if matches("devicemotionevent") {
+        Some("DeviceMotionEvent")
+    } else if matches("deviceorientationevent") {
+        Some("DeviceOrientationEvent")
+    } else if matches("dragevent") {
+        Some("DragEvent")
+    } else if matches("event") || matches("events") || matches("htmlevents") {
+        Some("Event")
+    } else if matches("focusevent") {
+        Some("FocusEvent")
+    } else if matches("hashchangeevent") {
+        Some("HashChangeEvent")
+    } else if matches("keyboardevent") {
+        Some("KeyboardEvent")
+    } else if matches("messageevent") {
+        Some("MessageEvent")
+    } else if matches("mouseevent") || matches("mouseevents") {
+        Some("MouseEvent")
+    } else if matches("storageevent") {
+        Some("StorageEvent")
+    } else if matches("svgevents") {
+        Some("Event")
+    } else if matches("textevent") {
+        Some("CompositionEvent")
+    } else if matches("touchevent") {
+        Some("TouchEvent")
+    } else if matches("uievent") || matches("uievents") {
+        Some("UIEvent")
+    } else {
+        None
+    }
+}
+
+fn document_create_event_native(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let interface = arg_string(vm, host, args, 0)?;
+    let Some(kind) = legacy_create_event_kind(&interface) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "The provided event type is not supported by Document.createEvent.",
+        ));
+    };
+    let obj = new_event_base(vm, host, kind, "", false, false)?;
+    define_hidden(vm, host, obj, "__ks_initialized", Value::FALSE);
+    Ok(Value::from_object(obj))
+}
+
+pub(super) fn install_document_create_event(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    // WPT checks window.TextEvent.prototype for the legacy alias; alias it to CompositionEvent.
+    if let Ok(comp) = get_global_prop(vm, host, "CompositionEvent")
+        && comp.is_object()
+        && let Some(global) = vm.global_object
+    {
+        install_data(vm, host, global, "TextEvent", comp, true, false, true);
+        let atom = vm.intern("TextEvent");
+        vm.declare_global(atom, comp, true);
+    }
+    if let Some(document) = proto_of_global(vm, host, "Document").ok().flatten() {
+        install_method(
+            vm,
+            host,
+            document,
+            "createEvent",
+            document_create_event_native,
+        );
     }
 }

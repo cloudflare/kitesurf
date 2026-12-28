@@ -48,6 +48,21 @@ wind_interface! {
         prop "pattern" => (input_pattern_get, input_pattern_set);
         prop "accept" => (input_accept_get, input_accept_set);
         prop "formAction" => (input_form_action_get, input_form_action_set);
+        prop "size" => (input_size_get, input_size_set);
+        prop "formEnctype" => (input_form_enctype_get, input_form_enctype_set);
+        prop "formMethod" => (input_form_method_get, input_form_method_set);
+        prop "formNoValidate" => (
+            input_form_no_validate_get,
+            input_form_no_validate_set
+        );
+        prop "formTarget" => (input_form_target_get, input_form_target_set);
+        prop "src" => (input_src_get, input_src_set);
+        prop "alt" => (input_alt_get, input_alt_set);
+        prop "dirName" => (input_dir_name_get, input_dir_name_set);
+        prop "align" => (input_align_get, input_align_set);
+        prop "useMap" => (input_use_map_get, input_use_map_set);
+        prop "width" => (input_width_get, input_width_set);
+        prop "height" => (input_height_get, input_height_set);
         readonly "willValidate" => control_will_validate_get;
         readonly "validity" => control_validity_get;
         readonly "validationMessage" => control_validation_message_get;

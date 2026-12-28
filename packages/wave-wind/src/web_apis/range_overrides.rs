@@ -7,7 +7,7 @@
 use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
-use wind::value::Value;
+use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, get_own_property_desc};
 
 use crate::state::{
@@ -19,8 +19,8 @@ use crate::traits::{WaveGeometry, WaveNode};
 use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, define_hidden, get_hidden, get_prop_named, illegal_constructor, install_symbol_data,
-    new_object_with_proto, node_child_index, proto_of_global, registry_set, str_value,
-    value_to_number, wrap_node_value,
+    new_object_with_proto, node_child_index, proto_of_global, registry_get, registry_set,
+    str_value, value_to_number, wrap_node_value,
 };
 use super::event_overrides::call_original_method;
 use super::range::{
@@ -234,91 +234,160 @@ pub(super) fn char_data_split_text_override(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn ensure_accessor_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: ObjectId,
+    name: &str,
+    keys: (&str, &str, &str, &str),
+    get_wrapper: NativeFnPtr,
+    set_wrapper: NativeFnPtr,
+) {
+    let key = str_value(vm, name);
+    let Ok(Some(desc)) = get_own_property_desc(vm, host, Value::from_object(proto), key) else {
+        return;
+    };
+    let (Some(getter), Some(setter)) = (desc.get, desc.set) else {
+        return;
+    };
+    let (orig_get_key, orig_set_key, marker_get_key, marker_set_key) = keys;
+    let marker_get = registry_get(vm, host, marker_get_key).unwrap_or(Value::UNDEFINED);
+    let marker_set = registry_get(vm, host, marker_set_key).unwrap_or(Value::UNDEFINED);
+    if getter == marker_get && setter == marker_set {
+        return;
+    }
+    if getter != marker_get {
+        let _ = registry_set(vm, host, orig_get_key, getter);
+    }
+    if setter != marker_set {
+        let _ = registry_set(vm, host, orig_set_key, setter);
+    }
+    install_accessor(vm, host, proto, name, Some(get_wrapper), Some(set_wrapper));
+    if let Ok(Some(next)) = get_own_property_desc(vm, host, Value::from_object(proto), key) {
+        if let Some(get) = next.get {
+            let _ = registry_set(vm, host, marker_get_key, get);
+        }
+        if let Some(set) = next.set {
+            let _ = registry_set(vm, host, marker_set_key, set);
+        }
+    }
+}
+
+fn ensure_method_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    proto: ObjectId,
+    name: &str,
+    orig_key: &str,
+    marker_key: &str,
+    wrapper: NativeFnPtr,
+) {
+    let key = str_value(vm, name);
+    let Ok(Some(desc)) = get_own_property_desc(vm, host, Value::from_object(proto), key) else {
+        return;
+    };
+    let Some(current) = desc.value else {
+        return;
+    };
+    let marker = registry_get(vm, host, marker_key).unwrap_or(Value::UNDEFINED);
+    if current == marker {
+        return;
+    }
+    let _ = registry_set(vm, host, orig_key, current);
+    install_method(vm, host, proto, name, wrapper);
+    if let Ok(Some(next)) = get_own_property_desc(vm, host, Value::from_object(proto), key)
+        && let Some(value) = next.value
+    {
+        let _ = registry_set(vm, host, marker_key, value);
+    }
+}
+
 pub(super) fn install_character_data_range_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     if let Some(character_data) = proto_of_global(vm, host, "CharacterData").ok().flatten() {
-        let key = str_value(vm, "data");
-        if let Ok(Some(desc)) =
-            get_own_property_desc(vm, host, Value::from_object(character_data), key)
-            && let (Some(getter), Some(setter)) = (desc.get, desc.set)
-        {
-            let _ = registry_set(vm, host, "origCharDataGet", getter);
-            let _ = registry_set(vm, host, "origCharDataSet", setter);
-            install_accessor(
-                vm,
-                host,
-                character_data,
-                "data",
-                Some(char_data_get_override),
-                Some(char_data_set_override),
-            );
-        }
-        for (orig_key, name, wrapper) in [
+        ensure_accessor_override(
+            vm,
+            host,
+            character_data,
+            "data",
+            (
+                "origCharDataGet",
+                "origCharDataSet",
+                "wrapCharDataGet",
+                "wrapCharDataSet",
+            ),
+            char_data_get_override,
+            char_data_set_override,
+        );
+        for (orig_key, marker_key, name, wrapper) in [
             (
                 "origCharAppendData",
+                "wrapCharAppendData",
                 "appendData",
                 char_data_append_data_override as NativeFnPtr,
             ),
             (
                 "origCharInsertData",
+                "wrapCharInsertData",
                 "insertData",
                 char_data_insert_data_override as NativeFnPtr,
             ),
             (
                 "origCharDeleteData",
+                "wrapCharDeleteData",
                 "deleteData",
                 char_data_delete_data_override as NativeFnPtr,
             ),
             (
                 "origCharReplaceData",
+                "wrapCharReplaceData",
                 "replaceData",
                 char_data_replace_data_override as NativeFnPtr,
             ),
             (
                 "origCharSplitText",
+                "wrapCharSplitText",
                 "splitText",
                 char_data_split_text_override as NativeFnPtr,
             ),
         ] {
-            if let Ok(original) = get_prop_named(vm, host, Value::from_object(character_data), name)
-            {
-                let _ = registry_set(vm, host, orig_key, original);
-                install_method(vm, host, character_data, name, wrapper);
-            }
+            ensure_method_override(
+                vm,
+                host,
+                character_data,
+                name,
+                orig_key,
+                marker_key,
+                wrapper,
+            );
         }
     }
     if let Some(node_proto) = proto_of_global(vm, host, "Node").ok().flatten() {
-        for (name, get_key, set_key, get_wrapper, set_wrapper) in [
+        for (name, keys, get_wrapper, set_wrapper) in [
             (
                 "textContent",
-                "origNodeTextContentGet",
-                "origNodeTextContentSet",
+                (
+                    "origNodeTextContentGet",
+                    "origNodeTextContentSet",
+                    "wrapNodeTextContentGet",
+                    "wrapNodeTextContentSet",
+                ),
                 node_text_content_get_override as NativeFnPtr,
                 node_text_content_set_override as NativeFnPtr,
             ),
             (
                 "nodeValue",
-                "origNodeValueGet",
-                "origNodeValueSet",
+                (
+                    "origNodeValueGet",
+                    "origNodeValueSet",
+                    "wrapNodeValueGet",
+                    "wrapNodeValueSet",
+                ),
                 node_node_value_get_override as NativeFnPtr,
                 node_node_value_set_override as NativeFnPtr,
             ),
         ] {
-            let key = str_value(vm, name);
-            if let Ok(Some(desc)) =
-                get_own_property_desc(vm, host, Value::from_object(node_proto), key)
-                && let (Some(getter), Some(setter)) = (desc.get, desc.set)
-            {
-                let _ = registry_set(vm, host, get_key, getter);
-                let _ = registry_set(vm, host, set_key, setter);
-                install_accessor(
-                    vm,
-                    host,
-                    node_proto,
-                    name,
-                    Some(get_wrapper),
-                    Some(set_wrapper),
-                );
-            }
+            ensure_accessor_override(vm, host, node_proto, name, keys, get_wrapper, set_wrapper);
         }
     }
 }
@@ -712,4 +781,6 @@ pub(super) fn install_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         );
     }
     install_character_data_range_overrides(vm, host);
+    crate::register_late_install(install_character_data_range_overrides);
+    super::event_init::install_document_create_event(vm, host);
 }

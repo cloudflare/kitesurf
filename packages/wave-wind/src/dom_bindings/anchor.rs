@@ -13,6 +13,7 @@ use wind::vm::Vm;
 use crate::wind_interface;
 
 use super::anchor_url::{AnchorResolved, parse_anchor_href};
+use super::form_elements::{REFERRER_POLICY_KEYWORDS, enum_attr_pair};
 use super::helpers::{arg_str, attr_string, ctor_illegal, set_attr_raw, str_value, this_node};
 use super::install::DomProtos;
 
@@ -447,6 +448,15 @@ pub(super) fn anchor_to_string(
     anchor_href_get(vm, host, this, args)
 }
 
+enum_attr_pair!(
+    anchor_referrer_policy_get,
+    anchor_referrer_policy_set,
+    "referrerpolicy",
+    REFERRER_POLICY_KEYWORDS,
+    "",
+    ""
+);
+
 wind_interface! {
     fn install_anchor_shared(vm, host, proto) {
         prop "href" => (anchor_href_get, anchor_href_set);
@@ -455,7 +465,17 @@ wind_interface! {
             string "rel" => "rel";
             string "download" => "download";
             string "type" => "type";
+            string "ping" => "ping";
+            string "hreflang" => "hreflang";
+            string "coords" => "coords";
+            string "shape" => "shape";
+            string "charset" => "charset";
+            string "rev" => "rev";
         }
+        prop "referrerPolicy" => (
+            anchor_referrer_policy_get,
+            anchor_referrer_policy_set
+        );
         prop "protocol" => (anchor_protocol_get, anchor_protocol_set);
         prop "username" => (anchor_username_get, anchor_username_set);
         prop "password" => (anchor_password_get, anchor_password_set);
@@ -467,6 +487,23 @@ wind_interface! {
         prop "hash" => (anchor_hash_get, anchor_hash_set);
         readonly "origin" => anchor_origin_get;
         method "toString" => anchor_to_string;
+    }
+}
+
+wind_interface! {
+    fn install_anchor_attrs(vm, host, proto) {
+        reflect {
+            string "name" => "name";
+        }
+    }
+}
+
+wind_interface! {
+    fn install_area_attrs(vm, host, proto) {
+        reflect {
+            string "alt" => "alt";
+            bool "noHref" => "nohref";
+        }
     }
 }
 
@@ -489,7 +526,9 @@ pub(super) fn install_anchor_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, pr
         ctor_illegal,
     );
     install_anchor_shared(vm, host, protos.html_anchor);
+    install_anchor_attrs(vm, host, protos.html_anchor);
     crate::state::install_ctor(vm, host, "HTMLAreaElement", protos.html_area, ctor_illegal);
     install_anchor_shared(vm, host, protos.html_area);
+    install_area_attrs(vm, host, protos.html_area);
     install_base_proto(vm, host, protos.html_base);
 }

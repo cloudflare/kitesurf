@@ -135,6 +135,9 @@ wind_interface! {
         prop "contentEditable" => (html_content_editable_get, html_content_editable_set);
         readonly "isContentEditable" => html_is_content_editable;
         prop "innerText" => (html_inner_text_get, html_inner_text_set);
+        prop "outerText" => (html_outer_text_get, html_outer_text_set);
+        prop "inputMode" => (html_input_mode_get, html_input_mode_set);
+        prop "enterKeyHint" => (html_enter_key_hint_get, html_enter_key_hint_set);
         prop "autofocus" => (html_autofocus_get, html_autofocus_set);
         prop "inert" => (html_inert_get, html_inert_set);
         prop "nonce" => (html_nonce_get, html_nonce_set);

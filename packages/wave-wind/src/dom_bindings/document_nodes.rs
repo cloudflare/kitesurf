@@ -7,25 +7,29 @@
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
 use wave_dom::flat_tree::flat_parent;
-use wave_dom::{NodeId, NodeKind};
+use wave_dom::parse::{ParseMode, ParseOptions, parse_with_options};
+use wave_dom::{Document, NodeId, NodeKind};
 use wave_layout::geometry::PhysicalPoint;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{WaveWindState, make_js_array, type_error, with_state, with_state_mut};
+use crate::state::{WaveWindState, install_data, make_js_array, type_error, with_state, with_state_mut};
 use crate::strings::with_js_str;
 use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::collections::bump_dom_epoch;
 use super::document::{doc_live_collection, doc_root_for_this, is_main_doc_this};
+use super::document_fragments::{
+    ShadowMeta, apply_declarative_shadow_roots, mark_subtree_scripts_started, write_shadow_meta,
+};
 use super::document_impl::set_owner_document_recursive;
 use super::element_ops::selector_error;
 use super::helpers::{
     arg, arg_bool, arg_f64, arg_str, arg_u32, bool_of, get_internal, get_prop, global_proto,
     hidden_proto, is_fragment, make_plain_object_with_proto, node_kind, node_list_value, opt_str,
     parent_of, resolved_promise, set_internal, set_prop, set_reflector_proto, str_of, str_value,
-    this_node, throw_dom_exception, wrap_node, wrap_opt,
+    this_node, throw_dom_exception, try_str_of, wrap_node, wrap_opt,
 };
 use super::mutation::{
     dom_insert_before, dom_remove_child, parse_html_fragment_nodes, unwrap_body_document_nodes,
@@ -44,6 +48,18 @@ pub(super) fn doc_create_element(
     let main_doc = is_main_doc_this(vm, this);
     let is_xml = !main_doc && get_internal(vm, host, this, "__ks_xml_document").is_some();
     let detached = !main_doc && get_internal(vm, host, this, "__ks_detached_document").is_some();
+    let options = arg(args, 1);
+    let is_value = if options.is_object() {
+        let value = get_prop(vm, host, options, "is")?;
+        if value.is_nullish() {
+            None
+        } else {
+            let text = try_str_of(vm, host, value)?;
+            (!text.is_empty()).then_some(text)
+        }
+    } else {
+        None
+    };
     let node = with_state_mut(|s| {
         if is_xml {
             s.page
@@ -60,6 +76,9 @@ pub(super) fn doc_create_element(
             if tag == "template" {
                 let frag = s.page.create_document_fragment();
                 s.page.doc.set_template_contents(node, Some(frag));
+            }
+            if let Some(is_value) = &is_value {
+                s.page.doc.set_is_value(node, is_value);
             }
             node
         }
@@ -354,15 +373,26 @@ pub(super) fn doc_create_event(
 }
 pub(super) fn doc_import_node(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let Some(node) = WaveWindState::unwrap_node(vm, arg(args, 0)) else {
         return Err(type_error("importNode requires a Node"));
     };
+    let kind = node_kind(vm, node);
+    if kind == Some(NodeKind::ShadowRoot)
+        || (kind == Some(NodeKind::Document) && !is_fragment(vm, node))
+    {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "Documents and shadow roots cannot be imported.",
+        ));
+    }
     let deep = arg_bool(vm, args, 1);
-    let cloned = with_state_mut(|s| s.page.clone_node(node, deep));
+    let cloned = super::node::clone_node_with_clonable_shadows(vm, host, node, deep);
     Ok(wrap_node(vm, cloned))
 }
 pub(super) fn doc_adopt_node(
@@ -383,11 +413,221 @@ pub(super) fn doc_adopt_node(
             "Documents cannot be adopted.",
         ));
     }
+    if node_kind(vm, node) == Some(NodeKind::ShadowRoot) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "HierarchyRequestError",
+            "Shadow roots cannot be adopted.",
+        ));
+    }
     if let Some(parent) = parent_of(vm, node) {
         dom_remove_child(vm, host, parent, node)?;
     }
     set_owner_document_recursive(vm, host, node, this);
     Ok(value)
+}
+/// Parses an HTML document string into a detached `Document` with declarative shadow roots.
+pub(super) fn doc_parse_html_unsafe(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let html = str_of(vm, host, arg(args, 0));
+    let (base_url, viewport) = with_state(|s| (s.url.clone(), s.page.doc.viewport()));
+    let opts = ParseOptions {
+        mode: ParseMode::Html,
+        scripting_enabled: false,
+    };
+    let parsed = parse_with_options(&html, base_url, viewport, opts);
+    let quirks = parsed.is_quirks_mode();
+    let mut copied_nodes: Vec<NodeId> = Vec::new();
+    let mut shadow_metas: Vec<(NodeId, NodeId, ShadowMeta)> = Vec::new();
+    let doc_node = with_state_mut(|s| {
+        let dst = &mut s.page.doc;
+        let doc_node = dst.create_node(NodeKind::Document);
+        copy_parsed_children(
+            dst,
+            &parsed,
+            parsed.root(),
+            doc_node,
+            &mut copied_nodes,
+            &mut shadow_metas,
+        );
+        doc_node
+    });
+    let doc_val = wrap_node(vm, doc_node);
+    set_internal(vm, host, doc_val, "__ks_detached_document", Value::TRUE);
+    set_internal(
+        vm,
+        host,
+        doc_val,
+        "__ks_allow_declarative_shadow_roots",
+        Value::TRUE,
+    );
+    let content_type = str_value(vm, "text/html");
+    set_internal(vm, host, doc_val, "__ks_content_type", content_type);
+    if let Some(obj) = doc_val.as_object() {
+        let mode = if quirks { "BackCompat" } else { "CSS1Compat" };
+        let mode_val = str_value(vm, mode);
+        install_data(vm, host, obj, "compatMode", mode_val, true, false, true);
+    }
+    apply_declarative_shadow_roots(vm, host, doc_node);
+    mark_subtree_scripts_started(doc_node);
+    let mut stack = with_state(|s| s.page.doc.children(doc_node));
+    while let Some(node) = stack.pop() {
+        let value = wrap_node(vm, node);
+        set_internal(vm, host, value, "__ks_owner_document", doc_val);
+        let extra = with_state(|s| {
+            (
+                s.page.doc.children(node),
+                s.page.doc.attached_shadow_root_id(node),
+                s.page.doc.template_contents(node),
+            )
+        });
+        stack.extend(extra.0);
+        if let Some(shadow) = extra.1 {
+            stack.push(shadow);
+        }
+        if let Some(contents) = extra.2 {
+            stack.push(contents);
+        }
+    }
+    let _ = copied_nodes;
+    for (root, host_node, meta) in shadow_metas {
+        write_shadow_meta(vm, host, host_node, root, meta);
+    }
+    Ok(doc_val)
+}
+
+fn copy_parsed_children(
+    dst: &mut Document,
+    src: &Document,
+    src_parent: NodeId,
+    dst_parent: NodeId,
+    copied: &mut Vec<NodeId>,
+    metas: &mut Vec<(NodeId, NodeId, ShadowMeta)>,
+) {
+    for child in src.children(src_parent) {
+        if let Some(copied_node) = copy_parsed_node(dst, src, child, copied, metas) {
+            dst.append_child(dst_parent, copied_node);
+        }
+    }
+}
+
+fn copy_parsed_attrs(dst: &mut Document, src: &Document, src_node: NodeId, dst_node: NodeId) {
+    let Some(el) = src.element(src_node) else {
+        return;
+    };
+    let pool = src.attr_pool();
+    let strings = src.strings();
+    for (index, entry) in el.attrs(pool).iter().enumerate() {
+        let slot = el.attr_start + index as u32;
+        let prefix = pool.prefix(slot).cloned();
+        let custom = pool.custom_attr_ns(slot).cloned();
+        let value = strings.get(entry.value);
+        if entry.ns == NamespaceId::Custom {
+            dst.set_attr_with_custom_ns_public(
+                dst_node,
+                entry.local.clone(),
+                entry.ns,
+                prefix,
+                custom.as_ref(),
+                value,
+            );
+        } else {
+            dst.set_attr(dst_node, entry.local.clone(), entry.ns, prefix, value);
+        }
+    }
+}
+
+fn copy_parsed_node(
+    dst: &mut Document,
+    src: &Document,
+    node: NodeId,
+    copied: &mut Vec<NodeId>,
+    metas: &mut Vec<(NodeId, NodeId, ShadowMeta)>,
+) -> Option<NodeId> {
+    let kind = src.links(node)?.kind;
+    let created = match kind {
+        NodeKind::Element => {
+            let (local, ns, prefix, custom_ns) = {
+                let el = src.element(node)?;
+                (
+                    el.local_name.clone(),
+                    el.ns,
+                    el.prefix().cloned(),
+                    el.custom_namespace().cloned(),
+                )
+            };
+            let created = dst.create_element(local, ns, prefix);
+            if ns == NamespaceId::Custom
+                && let Some(custom) = custom_ns
+            {
+                dst.set_element_custom_namespace(created, custom);
+            }
+            copy_parsed_attrs(dst, src, node, created);
+            copied.push(created);
+            let is_template = ns.is_html()
+                && src.element(node).is_some_and(|el| {
+                    let name: &str = &el.local_name;
+                    name == "template"
+                });
+            if is_template && let Some(src_contents) = src.template_contents(node) {
+                let dst_contents = dst.create_node(NodeKind::Document);
+                dst.set_template_contents(created, Some(dst_contents));
+                copied.push(dst_contents);
+                copy_parsed_children(dst, src, src_contents, dst_contents, copied, metas);
+            }
+            if let Some(src_shadow) = src.attached_shadow_root_id(node)
+                && let Some(data) = src.shadow_root_data(src_shadow)
+            {
+                let mode = data.mode;
+                let options = data.options;
+                if let Some(dst_shadow) = dst.attach_shadow(created, mode) {
+                    copied.push(dst_shadow);
+                    metas.push((
+                        dst_shadow,
+                        created,
+                        ShadowMeta {
+                            delegates_focus: options.delegates_focus,
+                            serializable: options.serializable,
+                            clonable: options.clonable,
+                            manual_slots: false,
+                            imperative: false,
+                        },
+                    ));
+                    copy_parsed_children(dst, src, src_shadow, dst_shadow, copied, metas);
+                }
+            }
+            copy_parsed_children(dst, src, node, created, copied, metas);
+            return Some(created);
+        }
+        NodeKind::Text => dst.create_text(src.text(node).unwrap_or("")),
+        NodeKind::Comment => dst.create_comment(src.text(node).unwrap_or("")),
+        NodeKind::DocumentType => {
+            let (name, public_id, system_id) = {
+                let info = src.doctype_info(node)?;
+                (
+                    info.name.clone(),
+                    info.public_id.clone(),
+                    info.system_id.clone(),
+                )
+            };
+            dst.create_document_type(&name, &public_id, &system_id)
+        }
+        NodeKind::ProcessingInstruction => {
+            let (target, data) = {
+                let info = src.pi_info(node)?;
+                (info.target.clone(), info.data.clone())
+            };
+            dst.create_processing_instruction(&target, &data)
+        }
+        _ => return None,
+    };
+    copied.push(created);
+    Some(created)
 }
 /// Walks the flat tree from a hit node to the deepest element in `scope`'s tree.
 fn scoped_hit_element(page: &WavePage, mut node: NodeId, scope: Option<NodeId>) -> Option<NodeId> {
@@ -606,16 +846,22 @@ pub(super) fn doc_write_impl(
         );
         return Ok(Value::UNDEFINED);
     }
+    let root = doc_root_for_this(vm, this);
     let target = with_state(|s| {
         s.page
-            .body_element()
-            .or_else(|| s.page.document_element())
-            .unwrap_or_else(|| s.page.document_root())
+            .body_element_of(root)
+            .or_else(|| s.page.document_element_of(root))
+            .unwrap_or(root)
     });
     let nodes = parse_html_fragment_nodes(vm, target, &html);
     let nodes = unwrap_body_document_nodes(vm, nodes);
+    let allow_shadow = doc_is_main(vm, host, this)
+        || get_internal(vm, host, this, "__ks_allow_declarative_shadow_roots").is_some();
     for node in nodes {
         dom_insert_before(vm, host, target, node, None)?;
+        if allow_shadow {
+            apply_declarative_shadow_roots(vm, host, node);
+        }
     }
     Ok(Value::UNDEFINED)
 }

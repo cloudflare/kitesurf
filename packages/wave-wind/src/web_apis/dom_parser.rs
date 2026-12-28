@@ -172,6 +172,9 @@ fn parse_xml_doc(
     });
     let url = with_state(|s| s.url.to_string());
     let doc_val = wrap_node_value(vm, doc_node);
+    if let Ok(Some(proto)) = proto_of_global(vm, host, "XMLDocument") {
+        set_proto_direct(vm, doc_val, Some(proto));
+    }
     set_doc_metadata(vm, host, doc_val, mime, &url, false);
     if let Some(obj) = doc_val.as_object() {
         define_prop(vm, host, obj, "__ks_xml_document", Value::TRUE);

@@ -4,19 +4,199 @@
 
 //! HTML element subclass prototype and constructor installation.
 
+use wind::error::JsError;
 use wind::host::HostHooks;
-use wind::value::ObjectId;
+use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 use crate::state::{install_ctor, make_proto, with_state_mut};
 use crate::wind_interface;
 
 use super::canvas_media::*;
-use super::form_elements::{form_accept_charset_get, form_accept_charset_set};
+use super::form_elements::{
+    FETCH_PRIORITY_KEYWORDS, LOADING_KEYWORDS, REFERRER_POLICY_KEYWORDS, TABLE_SCOPE_KEYWORDS,
+    TRACK_KIND_KEYWORDS, clamped_long_attr_pair, enum_attr_pair, form_accept_charset_get,
+    form_accept_charset_set, null_empty_attr_pair, unsigned_long_attr_pair, url_attr_pair,
+};
 use super::helpers::*;
 use super::html_element::{html_hide_popover, html_show_popover, html_toggle_popover};
 use super::html_elements::*;
 use super::iframe::*;
 use super::install::DomProtos;
+
+enum_attr_pair!(
+    iframe_referrer_policy_get,
+    iframe_referrer_policy_set,
+    "referrerpolicy",
+    REFERRER_POLICY_KEYWORDS,
+    "",
+    ""
+);
+enum_attr_pair!(
+    iframe_loading_get,
+    iframe_loading_set,
+    "loading",
+    LOADING_KEYWORDS,
+    "eager",
+    "eager"
+);
+enum_attr_pair!(
+    iframe_fetch_priority_get,
+    iframe_fetch_priority_set,
+    "fetchpriority",
+    FETCH_PRIORITY_KEYWORDS,
+    "auto",
+    "auto"
+);
+null_empty_attr_pair!(
+    iframe_margin_height_get,
+    iframe_margin_height_set,
+    "marginheight"
+);
+null_empty_attr_pair!(
+    iframe_margin_width_get,
+    iframe_margin_width_set,
+    "marginwidth"
+);
+url_attr_pair!(iframe_long_desc_get, iframe_long_desc_set, "longdesc");
+
+wind_interface! {
+    fn install_iframe_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+            string "frameBorder" => "frameborder";
+            string "scrolling" => "scrolling";
+            string "srcdoc" => "srcdoc";
+            bool "allowFullscreen" => "allowfullscreen";
+        }
+        prop "referrerPolicy" => (
+            iframe_referrer_policy_get,
+            iframe_referrer_policy_set
+        );
+        prop "loading" => (iframe_loading_get, iframe_loading_set);
+        prop "fetchPriority" => (
+            iframe_fetch_priority_get,
+            iframe_fetch_priority_set
+        );
+        prop "longDesc" => (iframe_long_desc_get, iframe_long_desc_set);
+        prop "marginHeight" => (
+            iframe_margin_height_get,
+            iframe_margin_height_set
+        );
+        prop "marginWidth" => (iframe_margin_width_get, iframe_margin_width_set);
+    }
+}
+
+unsigned_long_attr_pair!(object_hspace_get, object_hspace_set, "hspace", 0);
+unsigned_long_attr_pair!(object_vspace_get, object_vspace_set, "vspace", 0);
+url_attr_pair!(object_code_base_get, object_code_base_set, "codebase");
+url_attr_pair!(object_data_get, object_data_set, "data");
+null_empty_attr_pair!(object_border_get, object_border_set, "border");
+
+wind_interface! {
+    fn install_object_attrs(vm, host, proto) {
+        reflect {
+            string "align" => "align";
+            string "archive" => "archive";
+            string "code" => "code";
+            string "codeType" => "codetype";
+            bool "declare" => "declare";
+            string "standby" => "standby";
+            string "useMap" => "usemap";
+            string "type" => "type";
+            string "width" => "width";
+            string "height" => "height";
+        }
+        prop "hspace" => (object_hspace_get, object_hspace_set);
+        prop "vspace" => (object_vspace_get, object_vspace_set);
+        prop "codeBase" => (object_code_base_get, object_code_base_set);
+        prop "data" => (object_data_get, object_data_set);
+        prop "border" => (object_border_get, object_border_set);
+    }
+}
+
+clamped_long_attr_pair!(
+    table_cell_col_span_get,
+    table_cell_col_span_set,
+    "colspan",
+    1,
+    1000,
+    1
+);
+clamped_long_attr_pair!(
+    table_cell_row_span_get,
+    table_cell_row_span_set,
+    "rowspan",
+    0,
+    65534,
+    1
+);
+enum_attr_pair!(
+    table_cell_scope_get,
+    table_cell_scope_set,
+    "scope",
+    TABLE_SCOPE_KEYWORDS,
+    "",
+    ""
+);
+null_empty_attr_pair!(table_cell_bg_color_get, table_cell_bg_color_set, "bgcolor");
+
+wind_interface! {
+    fn install_table_cell_attrs(vm, host, proto) {
+        prop "colSpan" => (table_cell_col_span_get, table_cell_col_span_set);
+        prop "rowSpan" => (table_cell_row_span_get, table_cell_row_span_set);
+        reflect {
+            string "headers" => "headers";
+            string "abbr" => "abbr";
+            string "align" => "align";
+            string "axis" => "axis";
+            string "ch" => "char";
+            string "chOff" => "charoff";
+            string "height" => "height";
+            bool "noWrap" => "nowrap";
+            string "vAlign" => "valign";
+            string "width" => "width";
+        }
+        prop "scope" => (table_cell_scope_get, table_cell_scope_set);
+        prop "bgColor" => (table_cell_bg_color_get, table_cell_bg_color_set);
+    }
+}
+
+clamped_long_attr_pair!(table_col_span_get, table_col_span_set, "span", 1, 1000, 1);
+
+wind_interface! {
+    fn install_table_col_attrs(vm, host, proto) {
+        prop "span" => (table_col_span_get, table_col_span_set);
+        reflect {
+            string "align" => "align";
+            string "ch" => "char";
+            string "chOff" => "charoff";
+            string "vAlign" => "valign";
+            string "width" => "width";
+        }
+    }
+}
+
+enum_attr_pair!(
+    track_kind_get,
+    track_kind_set,
+    "kind",
+    TRACK_KIND_KEYWORDS,
+    "subtitles",
+    "metadata"
+);
+url_attr_pair!(track_src_get, track_src_set, "src");
+
+wind_interface! {
+    fn install_track_attrs(vm, host, proto) {
+        reflect {
+            string "srclang" => "srclang";
+            string "label" => "label";
+            bool "default" => "default";
+        }
+        prop "kind" => (track_kind_get, track_kind_set);
+        prop "src" => (track_src_get, track_src_set);
+    }
+}
 
 wind_interface! {
     fn install_html_element_popover(vm, host, proto) {
@@ -38,7 +218,7 @@ fn install_element_proto(
     parent: ObjectId,
     tags: &[&str],
     ctor_name: &str,
-) {
+) -> ObjectId {
     let proto = child_proto(vm, parent);
     for &tag in tags {
         with_state_mut(|s| {
@@ -47,6 +227,7 @@ fn install_element_proto(
     }
     install_to_string_tag(vm, host, proto, ctor_name);
     install_ctor(vm, host, ctor_name, proto, ctor_illegal);
+    proto
 }
 
 pub(super) fn install_html_elements_proto(
@@ -70,8 +251,10 @@ pub(super) fn install_html_elements_proto(
     install_image_proto(vm, host, protos.html_image);
     install_ctor_shared(vm, host, "Image", protos.html_image, image_ctor);
     install_object_proto(vm, host, protos.html_object);
+    install_object_attrs(vm, host, protos.html_object);
     install_embed_proto(vm, host, protos.html_embed);
     install_iframe_proto(vm, host, protos.html_iframe);
+    install_iframe_attrs(vm, host, protos.html_iframe);
     install_form_accept_charset(vm, host, protos.html_form);
 
     // Lightweight per-iframe window and location objects (for contentWindow).
@@ -155,6 +338,7 @@ pub(super) fn install_html_elements_proto(
         protos.table_cell_proto,
         ctor_illegal,
     );
+    install_table_cell_attrs(vm, host, protos.table_cell_proto);
     install_ctor(vm, host, "HTMLBodyElement", protos.body_proto, ctor_illegal);
     install_ctor(vm, host, "HTMLHeadElement", protos.head_proto, ctor_illegal);
     install_ctor(vm, host, "HTMLHtmlElement", protos.html_proto, ctor_illegal);
@@ -175,13 +359,14 @@ pub(super) fn install_html_elements_proto(
         &["caption"],
         "HTMLTableCaptionElement",
     );
-    install_element_proto(
+    let table_col = install_element_proto(
         vm,
         host,
         html_element,
         &["col", "colgroup"],
         "HTMLTableColElement",
     );
+    install_table_col_attrs(vm, host, table_col);
     install_element_proto(vm, host, html_element, &["data"], "HTMLDataElement");
     install_element_proto(vm, host, html_element, &["datalist"], "HTMLDataListElement");
     install_element_proto(vm, host, html_element, &["del", "ins"], "HTMLModElement");
@@ -201,5 +386,7 @@ pub(super) fn install_html_elements_proto(
     install_element_proto(vm, host, html_element, &["q"], "HTMLQuoteElement");
     install_element_proto(vm, host, html_element, &["source"], "HTMLSourceElement");
     install_element_proto(vm, host, html_element, &["time"], "HTMLTimeElement");
-    install_element_proto(vm, host, html_element, &["track"], "HTMLTrackElement");
+    let track_proto = install_element_proto(vm, host, html_element, &["track"], "HTMLTrackElement");
+    install_track_attrs(vm, host, track_proto);
+    install_script_referrer_policy(vm, host, protos.html_script);
 }

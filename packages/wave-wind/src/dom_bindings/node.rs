@@ -18,7 +18,7 @@ use crate::state::{
     with_state, with_state_mut,
 };
 use crate::strings::with_js_str;
-use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
+use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::character_data::{
     char_data_append_data, char_data_delete_data, char_data_get, char_data_insert_data,
@@ -26,14 +26,18 @@ use super::character_data::{
     write_char_data_units,
 };
 use super::collections::{bump_dom_epoch, current_dom_epoch, node_child_nodes_live};
+use super::document_fragments::{ShadowMeta, read_shadow_meta, write_shadow_meta};
 use super::document_nodes::stamp_cdata;
 use super::helpers::{
     arg, arg_bool, arg_str, ext_notify_character_data, ext_notify_child_list, first_child_of,
     get_internal, get_prop, get_prop_bool, global_proto, global_value, is_connected, is_fragment,
     local_name_string, next_sibling_of, node_children, node_kind, parent_of, prev_sibling_of,
     set_internal, set_reflector_proto, str_of, str_value, this_node, throw_dom_exception,
-    wrap_node, wrap_opt,
+    try_str_of, wrap_node, wrap_opt,
 };
+
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 use super::mutation::{
     dom_insert_before, dom_remove_child, on_subtree_connected, parse_html_fragment_nodes,
 };
@@ -1188,6 +1192,129 @@ fn clone_element_shallow(node: NodeId) -> NodeId {
     })
 }
 
+pub(super) fn clone_node_with_clonable_shadows(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    deep: bool,
+) -> NodeId {
+    if is_fragment(vm, node) {
+        let frag = with_state_mut(|s| s.page.create_document_fragment());
+        if deep {
+            let children = with_state(|s| s.page.child_nodes(node));
+            for child in children {
+                let cloned = clone_node_with_clonable_shadows(vm, host, child, true);
+                let _ = with_state_mut(|s| s.page.append_child(frag, cloned));
+            }
+        }
+        return frag;
+    }
+    let kind = node_kind(vm, node);
+    let cloned = if kind == Some(NodeKind::Element) && !deep {
+        clone_element_shallow(node)
+    } else {
+        with_state_mut(|s| s.page.clone_node(node, deep))
+    };
+    sync_clonable_roots(vm, host, node, cloned, deep);
+    cloned
+}
+
+fn sync_clonable_roots(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: NodeId,
+    cloned: NodeId,
+    deep: bool,
+) {
+    copy_clonable_shadow_root(vm, host, source, cloned);
+    if !deep {
+        return;
+    }
+    let (src_template, dst_template) = with_state(|s| {
+        (
+            s.page.doc.template_contents(source),
+            s.page.doc.template_contents(cloned),
+        )
+    });
+    if let (Some(src_template), Some(dst_template)) = (src_template, dst_template) {
+        sync_clonable_children(vm, host, src_template, dst_template);
+    }
+    sync_clonable_children(vm, host, source, cloned);
+}
+
+fn sync_clonable_children(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source_parent: NodeId,
+    cloned_parent: NodeId,
+) {
+    let (source_children, cloned_children) = with_state(|s| {
+        (
+            s.page.doc.children(source_parent),
+            s.page.doc.children(cloned_parent),
+        )
+    });
+    if source_children.len() != cloned_children.len() {
+        return;
+    }
+    for (source, cloned) in source_children.into_iter().zip(cloned_children) {
+        sync_clonable_roots(vm, host, source, cloned, true);
+    }
+}
+
+fn clone_shadow_subtree(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, source: NodeId) -> NodeId {
+    let cloned = with_state_mut(|s| s.page.clone_node(source, true));
+    sync_clonable_roots(vm, host, source, cloned, true);
+    cloned
+}
+
+fn copy_clonable_shadow_root(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: NodeId,
+    cloned: NodeId,
+) {
+    let source_shadow = with_state(|s| {
+        let shadow = s.page.doc.element(source).and_then(|el| el.shadow_root())?;
+        let mode = s.page.doc.shadow_root_data(shadow).map(|data| data.mode)?;
+        Some((shadow, mode))
+    });
+    let Some((source_shadow, mode)) = source_shadow else {
+        return;
+    };
+    if with_state(|s| {
+        s.page
+            .doc
+            .element(cloned)
+            .and_then(|el| el.shadow_root())
+            .is_some()
+    }) {
+        return;
+    }
+    let meta = read_shadow_meta(vm, host, source_shadow);
+    if !meta.clonable {
+        return;
+    }
+    let Some(new_shadow) = with_state_mut(|s| s.page.doc.attach_shadow(cloned, mode)) else {
+        return;
+    };
+    write_shadow_meta(
+        vm,
+        host,
+        cloned,
+        new_shadow,
+        ShadowMeta {
+            imperative: true,
+            ..meta
+        },
+    );
+    let children = with_state(|s| s.page.doc.children(source_shadow));
+    for child in children {
+        let child_clone = clone_shadow_subtree(vm, host, child);
+        let _ = with_state_mut(|s| s.page.append_child(new_shadow, child_clone));
+    }
+}
+
 fn copy_document_state(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, from: Value, to: Value) {
     if let Some(obj) = from.as_object()
         && let Some(proto) = vm.heap.header(obj).proto
@@ -1254,17 +1381,25 @@ pub(super) fn node_clone_node(
         return clone_attr_object(vm, host, this);
     };
     let kind = node_kind(vm, node);
+    if kind == Some(NodeKind::ShadowRoot) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotSupportedError",
+            "Shadow roots cannot be cloned.",
+        ));
+    }
     let is_doc = kind == Some(NodeKind::Document) && !is_fragment(vm, node);
     let cloned = if is_doc {
         if deep {
-            with_state_mut(|s| s.page.clone_node(node, true))
+            let cloned = with_state_mut(|s| s.page.clone_node(node, true));
+            sync_clonable_roots(vm, host, node, cloned, true);
+            cloned
         } else {
             with_state_mut(|s| s.page.doc.create_node(NodeKind::Document))
         }
-    } else if kind == Some(NodeKind::Element) && !deep {
-        clone_element_shallow(node)
     } else {
-        with_state_mut(|s| s.page.clone_node(node, deep))
+        clone_node_with_clonable_shadows(vm, host, node, deep)
     };
     let val = wrap_node(vm, cloned);
     if is_doc {
@@ -3159,6 +3294,218 @@ fn node_replace_child_fixed(
     node_replace_child(vm, host, this, args)
 }
 
+fn namespace_argument(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> Result<Option<String>, JsError> {
+    let value = arg(args, index);
+    if value.is_nullish() {
+        return Ok(None);
+    }
+    let text = try_str_of(vm, host, value)?;
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn namespace_lookup_start(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<Option<NodeId>, JsError> {
+    if let Some(node) = WaveWindState::unwrap_node(vm, this) {
+        return Ok(start_node_for_namespace_lookup(vm, node));
+    }
+    let node_type = get_prop(vm, host, this, "nodeType")
+        .ok()
+        .and_then(|value| value.as_i32());
+    if node_type == Some(2) {
+        let owner = get_prop(vm, host, this, "ownerElement")?;
+        if owner.is_nullish() {
+            return Ok(None);
+        }
+        let Some(node) = WaveWindState::unwrap_node(vm, owner) else {
+            return Ok(None);
+        };
+        return Ok(start_node_for_namespace_lookup(vm, node));
+    }
+    Err(type_error("Illegal invocation"))
+}
+
+fn start_node_for_namespace_lookup(vm: &Vm, node: NodeId) -> Option<NodeId> {
+    match node_kind(vm, node) {
+        Some(NodeKind::Element) => Some(node),
+        Some(NodeKind::Document) if !is_fragment(vm, node) => {
+            with_state(|s| s.page.document_element_of(node))
+        }
+        Some(NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction) => {
+            with_state(|s| s.page.parent_element(node))
+        }
+        _ => None,
+    }
+}
+
+fn element_namespace_string(page: &WavePage, node: NodeId) -> Option<String> {
+    page.doc
+        .element_namespace(node)
+        .map(|ns| ns.to_string())
+        .filter(|ns| !ns.is_empty())
+}
+
+fn element_prefix_string(page: &WavePage, node: NodeId) -> Option<String> {
+    page.doc
+        .element(node)
+        .and_then(|el| el.prefix())
+        .map(|prefix| prefix.to_string())
+        .filter(|prefix| !prefix.is_empty())
+}
+
+fn find_xmlns_attribute(
+    page: &WavePage,
+    node: NodeId,
+    prefix: &Option<String>,
+) -> Option<Option<String>> {
+    let el = page.doc.element(node)?;
+    let pool = page.doc.attr_pool();
+    let strings = page.doc.strings();
+    for (rel, entry) in el.attrs(pool).iter().enumerate() {
+        if entry.ns != NamespaceId::Xmlns {
+            continue;
+        }
+        let slot = el.attr_start + rel as u32;
+        let attr_prefix = pool
+            .prefix(slot)
+            .map(|prefix| prefix.to_string())
+            .filter(|prefix| !prefix.is_empty());
+        let matches = match prefix {
+            None => attr_prefix.is_none() && &*entry.local == "xmlns",
+            Some(wanted) => {
+                attr_prefix.as_deref() == Some("xmlns") && &*entry.local == wanted.as_str()
+            }
+        };
+        if matches {
+            let value = strings.get(entry.value).to_owned();
+            return Some((!value.is_empty()).then_some(value));
+        }
+    }
+    None
+}
+
+fn locate_namespace_on_element(
+    page: &WavePage,
+    start: NodeId,
+    prefix: &Option<String>,
+) -> Option<String> {
+    let mut current = Some(start);
+    while let Some(node) = current {
+        if page.doc.element(node).is_none() {
+            break;
+        }
+        let namespace = element_namespace_string(page, node);
+        let element_prefix = element_prefix_string(page, node);
+        if namespace.is_some() && element_prefix.as_deref() == prefix.as_deref() {
+            return namespace;
+        }
+        if let Some(declared) = find_xmlns_attribute(page, node, prefix) {
+            return declared;
+        }
+        current = page.parent_element(node);
+    }
+    None
+}
+
+fn locate_prefix_on_element(page: &WavePage, start: NodeId, namespace: &str) -> Option<String> {
+    let mut current = Some(start);
+    while let Some(node) = current {
+        if page.doc.element(node).is_none() {
+            break;
+        }
+        if element_namespace_string(page, node).as_deref() == Some(namespace)
+            && let Some(prefix) = element_prefix_string(page, node)
+        {
+            return Some(prefix);
+        }
+        let el = page.doc.element(node)?;
+        let pool = page.doc.attr_pool();
+        let strings = page.doc.strings();
+        for (rel, entry) in el.attrs(pool).iter().enumerate() {
+            if entry.ns != NamespaceId::Xmlns {
+                continue;
+            }
+            let slot = el.attr_start + rel as u32;
+            let attr_prefix = pool
+                .prefix(slot)
+                .map(|prefix| prefix.to_string())
+                .filter(|prefix| !prefix.is_empty());
+            if attr_prefix.as_deref() == Some("xmlns") && strings.get(entry.value) == namespace {
+                return Some(entry.local.to_string());
+            }
+        }
+        current = page.parent_element(node);
+    }
+    None
+}
+
+pub(super) fn node_lookup_namespace_uri(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let prefix = namespace_argument(vm, host, args, 0)?;
+    let Some(start) = namespace_lookup_start(vm, host, this)? else {
+        return Ok(Value::NULL);
+    };
+    if prefix.as_deref() == Some("xml") {
+        return Ok(str_value(vm, XML_NS));
+    }
+    if prefix.as_deref() == Some("xmlns") {
+        return Ok(str_value(vm, XMLNS_NS));
+    }
+    let found = with_state(|s| locate_namespace_on_element(&s.page, start, &prefix));
+    Ok(match found {
+        Some(namespace) => str_value(vm, &namespace),
+        None => Value::NULL,
+    })
+}
+
+pub(super) fn node_lookup_prefix(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(namespace) = namespace_argument(vm, host, args, 0)? else {
+        return Ok(Value::NULL);
+    };
+    let Some(start) = namespace_lookup_start(vm, host, this)? else {
+        return Ok(Value::NULL);
+    };
+    let found = with_state(|s| locate_prefix_on_element(&s.page, start, &namespace));
+    Ok(match found {
+        Some(prefix) => str_value(vm, &prefix),
+        None => Value::NULL,
+    })
+}
+
+pub(super) fn node_is_default_namespace(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let namespace = namespace_argument(vm, host, args, 0)?;
+    let start = namespace_lookup_start(vm, host, this)?;
+    let no_prefix: Option<String> = None;
+    let default = start
+        .and_then(|start| with_state(|s| locate_namespace_on_element(&s.page, start, &no_prefix)));
+    Ok(if default == namespace {
+        Value::TRUE
+    } else {
+        Value::FALSE
+    })
+}
+
 fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     if let Some(element) = global_proto(vm, host, "Element") {
         install_accessor(
@@ -3336,6 +3683,131 @@ pub(super) fn install_post_install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             "tagName",
             Some(element_tag_name_override),
             None,
+        );
+        for (name, method) in [
+            ("getHTML", super::element::element_get_html as NativeFnPtr),
+            (
+                "setHTMLUnsafe",
+                super::element::element_set_html_unsafe as NativeFnPtr,
+            ),
+            (
+                "setAttributeNode",
+                super::element::element_set_attribute_node as NativeFnPtr,
+            ),
+            (
+                "setAttributeNodeNS",
+                super::element::element_set_attribute_node as NativeFnPtr,
+            ),
+            (
+                "removeAttributeNode",
+                super::element::element_remove_attribute_node as NativeFnPtr,
+            ),
+        ] {
+            install_method(vm, host, element_proto, name, method);
+        }
+    }
+    if let Some(template_proto) = with_state(|s| s.protos.html_template) {
+        for (name, getter, setter) in [
+            (
+                "shadowRootMode",
+                super::element::template_shadow_root_mode_get as NativeFnPtr,
+                super::element::template_shadow_root_mode_set as NativeFnPtr,
+            ),
+            (
+                "shadowRootDelegatesFocus",
+                super::element::template_shadow_delegates_focus_get as NativeFnPtr,
+                super::element::template_shadow_delegates_focus_set as NativeFnPtr,
+            ),
+            (
+                "shadowRootSerializable",
+                super::element::template_shadow_serializable_get as NativeFnPtr,
+                super::element::template_shadow_serializable_set as NativeFnPtr,
+            ),
+            (
+                "shadowRootClonable",
+                super::element::template_shadow_clonable_get as NativeFnPtr,
+                super::element::template_shadow_clonable_set as NativeFnPtr,
+            ),
+            (
+                "shadowRootSlotAssignment",
+                super::element::template_shadow_slot_assignment_get as NativeFnPtr,
+                super::element::template_shadow_slot_assignment_set as NativeFnPtr,
+            ),
+        ] {
+            install_accessor(vm, host, template_proto, name, Some(getter), Some(setter));
+        }
+    }
+    if let Some(shadow_proto) = with_state(|s| s.protos.shadow_root) {
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "mode",
+            Some(super::document_fragments::shadow_root_mode),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "delegatesFocus",
+            Some(super::document_fragments::shadow_root_delegates_focus),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "serializable",
+            Some(super::document_fragments::shadow_root_serializable),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "clonable",
+            Some(super::document_fragments::shadow_root_clonable),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "slotAssignment",
+            Some(super::document_fragments::shadow_root_slot_assignment),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            shadow_proto,
+            "host",
+            Some(super::document_fragments::shadow_root_host),
+            None,
+        );
+        install_method(
+            vm,
+            host,
+            shadow_proto,
+            "getHTML",
+            super::document_fragments::shadow_root_get_html,
+        );
+        install_method(
+            vm,
+            host,
+            shadow_proto,
+            "setHTMLUnsafe",
+            super::document_fragments::shadow_root_set_html_unsafe,
+        );
+    }
+    if let Some(document_ctor) = global_value(vm, host, "Document").as_object() {
+        install_method(
+            vm,
+            host,
+            document_ctor,
+            "parseHTMLUnsafe",
+            super::document_nodes::doc_parse_html_unsafe,
         );
     }
     if let Some(node_proto) = with_state(|s| s.protos.node) {

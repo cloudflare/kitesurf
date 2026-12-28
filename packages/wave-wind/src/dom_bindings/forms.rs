@@ -18,6 +18,10 @@ use crate::wind_interface;
 
 use super::collections::{make_collection_object, refresh_collection};
 use super::event_target::dispatch_simple_event;
+use super::form_elements::{
+    FORM_ENCTYPE_KEYWORDS, FORM_METHOD_KEYWORDS, enum_attr_pair, limited_positive_u32_attr_pair,
+    unsigned_long_attr_pair, url_attr_pair,
+};
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, arg_u32, arg_webidl_u32, attr_bool, attr_exists,
     attr_reflect_get, attr_string, bool_of, element_tag, f64_of, first_child_of, get_internal,
@@ -1920,6 +1924,39 @@ attr_string_setter!(input_pattern_set, "pattern");
 attr_string_getter!(input_accept_get, "accept");
 attr_string_setter!(input_accept_set, "accept");
 attr_string_setter!(input_form_action_set, "formaction");
+
+limited_positive_u32_attr_pair!(input_size_get, input_size_set, "size", "size", 20);
+enum_attr_pair!(
+    input_form_enctype_get,
+    input_form_enctype_set,
+    "formenctype",
+    FORM_ENCTYPE_KEYWORDS,
+    "",
+    "application/x-www-form-urlencoded"
+);
+enum_attr_pair!(
+    input_form_method_get,
+    input_form_method_set,
+    "formmethod",
+    FORM_METHOD_KEYWORDS,
+    "",
+    "get"
+);
+bool_attr_getter!(input_form_no_validate_get, "formnovalidate");
+bool_attr_setter!(input_form_no_validate_set, "formnovalidate");
+attr_string_getter!(input_form_target_get, "formtarget");
+attr_string_setter!(input_form_target_set, "formtarget");
+url_attr_pair!(input_src_get, input_src_set, "src");
+attr_string_getter!(input_alt_get, "alt");
+attr_string_setter!(input_alt_set, "alt");
+attr_string_getter!(input_dir_name_get, "dirname");
+attr_string_setter!(input_dir_name_set, "dirname");
+attr_string_getter!(input_align_get, "align");
+attr_string_setter!(input_align_set, "align");
+attr_string_getter!(input_use_map_get, "usemap");
+attr_string_setter!(input_use_map_set, "usemap");
+unsigned_long_attr_pair!(input_width_get, input_width_set, "width", 0);
+unsigned_long_attr_pair!(input_height_get, input_height_set, "height", 0);
 
 pub(super) fn input_form_action_get(
     vm: &mut Vm,

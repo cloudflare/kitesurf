@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! HTMLButtonElement, HTMLFormElement and SVG rect constructor bindings.
+//! HTMLButtonElement, HTMLFormElement, shared reflection helpers and SVG rect ctor bindings.
 
 use markup5ever::LocalName;
 use wave_dom::NodeId;
@@ -17,14 +17,451 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use super::event_target::dispatch_event_on;
 use super::forms::{control_check_validity, form_controls, form_validate, nearest_form};
 use super::helpers::{
-    arg, arg_str, attr_exists, attr_reflect_get, attr_string, element_tag, node_list_value,
-    remove_attr_raw, resolve_url_attr, set_attr_raw, set_prop, str_of, str_value, this_node,
-    wrap_node, wrap_opt,
+    arg, arg_str, arg_webidl_u32, attr_exists, attr_reflect_get, attr_string, element_tag,
+    node_list_value, remove_attr_raw, resolve_url_attr, set_attr_raw, set_prop, str_of, str_value,
+    this_node, throw_dom_exception, wrap_node, wrap_opt,
 };
-use super::html_element::input_type_of;
+use super::html_element::{input_type_of, parse_html_integer};
 use super::macros::{attr_string_getter, attr_string_setter};
 use super::named_props::sync_named_after_attr;
 use super::select::{select_apply_selected_index, select_options};
+
+pub(super) const REFERRER_POLICY_KEYWORDS: &[&str] = &[
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "same-origin",
+    "origin",
+    "strict-origin",
+    "origin-when-cross-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+];
+
+pub(super) const LINK_AS_KEYWORDS: &[&str] = &[
+    "fetch",
+    "audio",
+    "audioworklet",
+    "document",
+    "embed",
+    "font",
+    "frame",
+    "iframe",
+    "image",
+    "json",
+    "manifest",
+    "object",
+    "paintworklet",
+    "report",
+    "script",
+    "serviceworker",
+    "sharedworker",
+    "style",
+    "track",
+    "video",
+    "webidentity",
+    "worker",
+    "xslt",
+];
+
+pub(super) const FETCH_PRIORITY_KEYWORDS: &[&str] = &["high", "low", "auto"];
+pub(super) const LOADING_KEYWORDS: &[&str] = &["eager", "lazy"];
+pub(super) const DECODING_KEYWORDS: &[&str] = &["sync", "async", "auto"];
+pub(super) const INPUT_MODE_KEYWORDS: &[&str] = &[
+    "none", "text", "decimal", "numeric", "tel", "search", "email", "url",
+];
+pub(super) const ENTER_KEY_HINT_KEYWORDS: &[&str] =
+    &["enter", "done", "go", "next", "previous", "search", "send"];
+pub(super) const FORM_ENCTYPE_KEYWORDS: &[&str] = &[
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+];
+pub(super) const FORM_METHOD_KEYWORDS: &[&str] = &["get", "post", "dialog"];
+pub(super) const TABLE_SCOPE_KEYWORDS: &[&str] = &["row", "col", "rowgroup", "colgroup"];
+pub(super) const TRACK_KIND_KEYWORDS: &[&str] = &[
+    "subtitles",
+    "captions",
+    "descriptions",
+    "chapters",
+    "metadata",
+];
+
+pub(super) fn string_attr_get(vm: &mut Vm, node: NodeId, attr: &str) -> Value {
+    attr_reflect_get(vm, node, attr)
+}
+
+pub(super) fn enum_attr_get(
+    vm: &mut Vm,
+    node: NodeId,
+    attr: &str,
+    keywords: &[&str],
+    missing: &str,
+    invalid: &str,
+) -> Value {
+    let Some(raw) = attr_string(vm, node, attr) else {
+        return str_value(vm, missing);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if keywords.contains(&lower.as_str()) {
+        str_value(vm, &lower)
+    } else {
+        str_value(vm, invalid)
+    }
+}
+
+pub(super) fn enum_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    args: &[Value],
+) {
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, attr, &value);
+}
+
+pub(super) fn url_attr_get(vm: &mut Vm, node: NodeId, attr: &str) -> Value {
+    let Some(raw) = attr_string(vm, node, attr) else {
+        return str_value(vm, "");
+    };
+    let resolved = with_state(|s| s.resolve_url(&raw))
+        .map(|url| url.to_string())
+        .unwrap_or(raw);
+    str_value(vm, &resolved)
+}
+
+pub(super) fn url_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    args: &[Value],
+) {
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, attr, &value);
+}
+
+pub(super) fn null_empty_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    args: &[Value],
+) {
+    if arg(args, 0).is_null() {
+        set_attr_raw(vm, node, attr, "");
+    } else {
+        let value = arg_str(vm, host, args, 0);
+        set_attr_raw(vm, node, attr, &value);
+    }
+}
+
+fn nonneg_attr_value(vm: &Vm, node: NodeId, attr: &str) -> Option<i32> {
+    let raw = attr_string(vm, node, attr)?;
+    let n = parse_html_integer(&raw)?;
+    if n < 0 || n > i64::from(i32::MAX) {
+        return None;
+    }
+    Some(n as i32)
+}
+
+pub(super) fn unsigned_long_attr_get(vm: &mut Vm, node: NodeId, attr: &str, def: i32) -> Value {
+    Value::from_i32(nonneg_attr_value(vm, node, attr).unwrap_or(def))
+}
+
+pub(super) fn unsigned_long_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    def: i32,
+    args: &[Value],
+) {
+    let u = arg_webidl_u32(vm, host, args, 0);
+    let n = if u > i32::MAX as u32 { def } else { u as i32 };
+    set_attr_raw(vm, node, attr, &n.to_string());
+}
+
+pub(super) fn clamped_long_attr_get(
+    vm: &mut Vm,
+    node: NodeId,
+    attr: &str,
+    min: i32,
+    max: i32,
+    def: i32,
+) -> Value {
+    let Some(raw) = attr_string(vm, node, attr) else {
+        return Value::from_i32(def);
+    };
+    let Some(n) = parse_html_integer(&raw) else {
+        return Value::from_i32(def);
+    };
+    let value = if n < i64::from(min) {
+        def
+    } else if n > i64::from(max) {
+        max
+    } else {
+        n as i32
+    };
+    Value::from_i32(value)
+}
+
+pub(super) fn clamped_long_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    attr: &str,
+    def: i32,
+    args: &[Value],
+) {
+    let u = arg_webidl_u32(vm, host, args, 0);
+    let n = if u > i32::MAX as u32 { def } else { u as i32 };
+    set_attr_raw(vm, node, attr, &n.to_string());
+}
+
+pub(super) fn limited_positive_u32_attr_get(
+    vm: &mut Vm,
+    node: NodeId,
+    attr: &str,
+    def: i32,
+) -> Value {
+    let value = attr_string(vm, node, attr)
+        .and_then(|raw| parse_html_integer(&raw))
+        .filter(|n| *n > 0 && *n <= i64::from(i32::MAX))
+        .map(|n| n as i32)
+        .unwrap_or(def);
+    Value::from_i32(value)
+}
+
+pub(super) fn limited_positive_u32_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    prop: &str,
+    attr: &str,
+    def: i32,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let u = arg_webidl_u32(vm, host, args, 0);
+    if u == 0 {
+        let message = format!(
+            "Failed to set the '{prop}' property: The value provided is 0, which is not a valid positive integer."
+        );
+        return Err(throw_dom_exception(vm, host, "IndexSizeError", &message));
+    }
+    let n = if u > i32::MAX as u32 { def } else { u as i32 };
+    set_attr_raw(vm, node, attr, &n.to_string());
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn cross_origin_attr_get(vm: &mut Vm, node: NodeId) -> Value {
+    let Some(raw) = attr_string(vm, node, "crossorigin") else {
+        return Value::NULL;
+    };
+    if raw.eq_ignore_ascii_case("use-credentials") {
+        str_value(vm, "use-credentials")
+    } else {
+        str_value(vm, "anonymous")
+    }
+}
+
+pub(super) fn cross_origin_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    args: &[Value],
+) {
+    if arg(args, 0).is_nullish() {
+        remove_attr_raw(vm, node, "crossorigin");
+        return;
+    }
+    let value = arg_str(vm, host, args, 0);
+    set_attr_raw(vm, node, "crossorigin", &value);
+}
+
+macro_rules! enum_attr_pair {
+    ($get:ident, $set:ident, $attr:literal, $keywords:expr, $missing:literal, $invalid:literal) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::enum_attr_get(
+                vm, node, $attr, $keywords, $missing, $invalid,
+            ))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::enum_attr_set(vm, host, node, $attr, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use enum_attr_pair;
+
+macro_rules! url_attr_pair {
+    ($get:ident, $set:ident, $attr:literal) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::url_attr_get(vm, node, $attr))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::url_attr_set(vm, host, node, $attr, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use url_attr_pair;
+
+macro_rules! null_empty_attr_pair {
+    ($get:ident, $set:ident, $attr:literal) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::string_attr_get(vm, node, $attr))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::null_empty_attr_set(vm, host, node, $attr, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use null_empty_attr_pair;
+
+macro_rules! unsigned_long_attr_pair {
+    ($get:ident, $set:ident, $attr:literal, $def:expr) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::unsigned_long_attr_get(
+                vm, node, $attr, $def,
+            ))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::unsigned_long_attr_set(vm, host, node, $attr, $def, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use unsigned_long_attr_pair;
+
+macro_rules! clamped_long_attr_pair {
+    ($get:ident, $set:ident, $attr:literal, $min:expr, $max:expr, $def:expr) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::clamped_long_attr_get(
+                vm, node, $attr, $min, $max, $def,
+            ))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::clamped_long_attr_set(vm, host, node, $attr, $def, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use clamped_long_attr_pair;
+
+macro_rules! limited_positive_u32_attr_pair {
+    ($get:ident, $set:ident, $prop:literal, $attr:literal, $def:expr) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::limited_positive_u32_attr_get(
+                vm, node, $attr, $def,
+            ))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::limited_positive_u32_attr_set(
+                vm, host, node, $prop, $attr, $def, args,
+            )
+        }
+    };
+}
+pub(super) use limited_positive_u32_attr_pair;
+
+macro_rules! cross_origin_attr_pair {
+    ($get:ident, $set:ident) => {
+        pub(super) fn $get(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            Ok(super::form_elements::cross_origin_attr_get(vm, node))
+        }
+        pub(super) fn $set(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            args: &[Value],
+        ) -> Result<Value, JsError> {
+            let node = this_node(vm, this)?;
+            super::form_elements::cross_origin_attr_set(vm, host, node, args);
+            Ok(Value::UNDEFINED)
+        }
+    };
+}
+pub(super) use cross_origin_attr_pair;
 
 pub(super) fn button_type_get(
     vm: &mut Vm,

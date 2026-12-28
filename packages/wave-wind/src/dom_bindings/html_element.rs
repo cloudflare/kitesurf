@@ -15,15 +15,19 @@ use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 use crate::events::TargetKey;
 use crate::state::{install_accessor, with_state, with_state_mut};
-use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
+use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::event_target::{dispatch_event_on, dispatch_simple_event, target_key_for};
+use super::form_elements::{ENTER_KEY_HINT_KEYWORDS, INPUT_MODE_KEYWORDS, enum_attr_pair};
 use super::helpers::{
     arg, arg_bool, arg_i32, arg_str, attr_bool, attr_exists, attr_reflect_get, attr_string,
-    element_tag, ext_dataset, ext_rel_list, ext_style_decl, parent_of, remove_attr_raw,
-    set_attr_raw, set_bool_attr, set_prop, str_of, str_value, this_node, wrap_node, wrap_opt,
+    element_tag, ext_dataset, ext_notify_character_data, ext_notify_child_list, ext_rel_list,
+    ext_style_decl, next_sibling_of, parent_of, prev_sibling_of, remove_attr_raw, set_attr_raw,
+    set_bool_attr, set_prop, str_of, str_value, this_node, throw_dom_exception, wrap_node,
+    wrap_opt,
 };
 use super::macros::{attr_string_getter, attr_string_setter, bool_attr_getter, bool_attr_setter};
+use super::mutation::{dom_insert_before, dom_remove_child};
 use super::named_props::sync_named_after_attr;
 
 pub(super) fn html_style_get(
@@ -101,6 +105,23 @@ attr_string_getter!(html_nonce_get, "nonce");
 attr_string_setter!(html_nonce_set, "nonce");
 attr_string_getter!(html_access_key_get, "accesskey");
 attr_string_setter!(html_access_key_set, "accesskey");
+
+enum_attr_pair!(
+    html_input_mode_get,
+    html_input_mode_set,
+    "inputmode",
+    INPUT_MODE_KEYWORDS,
+    "",
+    ""
+);
+enum_attr_pair!(
+    html_enter_key_hint_get,
+    html_enter_key_hint_set,
+    "enterkeyhint",
+    ENTER_KEY_HINT_KEYWORDS,
+    "",
+    ""
+);
 
 pub(super) fn html_access_key_label_get(
     vm: &mut Vm,
@@ -544,6 +565,48 @@ pub(super) fn html_inner_text_get(
     Ok(str_value(vm, &text))
 }
 
+/// Splits on CRLF, CR or LF into `<br>` elements with text nodes between them.
+fn rendered_text_fragment_nodes(text: &str) -> Vec<NodeId> {
+    let mut nodes = Vec::new();
+    let mut run = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            if !run.is_empty() {
+                let data = std::mem::take(&mut run);
+                let node = with_state_mut(|s| s.page.create_text_node(&data));
+                nodes.push(node);
+            }
+            let br = with_state_mut(|s| s.page.create_element(LocalName::from("br")));
+            nodes.push(br);
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+        } else {
+            run.push(ch);
+        }
+    }
+    if !run.is_empty() {
+        let node = with_state_mut(|s| s.page.create_text_node(&run));
+        nodes.push(node);
+    }
+    nodes
+}
+
+fn replace_children_with_rendered_text(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    text: &str,
+) {
+    for child in super::helpers::node_children(vm, node) {
+        let _ = dom_remove_child(vm, host, node, child);
+    }
+    for child in rendered_text_fragment_nodes(text) {
+        let _ = dom_insert_before(vm, host, node, child, None);
+    }
+}
+
 pub(super) fn html_inner_text_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -551,10 +614,90 @@ pub(super) fn html_inner_text_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let text = str_of(vm, host, arg(args, 0));
-    with_state_mut(|s| {
-        s.page.set_text_content(node, &text);
+    let value = arg(args, 0);
+    let text = if value.is_null() {
+        String::new()
+    } else {
+        str_of(vm, host, value)
+    };
+    replace_children_with_rendered_text(vm, host, node, &text);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn html_outer_text_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    html_inner_text_get(vm, host, this, args)
+}
+
+fn merge_adjacent_text_nodes(vm: &mut Vm, first: NodeId, second: NodeId) {
+    let first_data = with_state(|s| s.page.data(first).map(str::to_owned).unwrap_or_default());
+    let second_data = with_state(|s| s.page.data(second).map(str::to_owned).unwrap_or_default());
+    let combined = format!("{first_data}{second_data}");
+    let old = with_state_mut(|s| {
+        let old = s.page.data(first).map(str::to_owned);
+        s.page.set_data(first, &combined);
+        old
     });
+    ext_notify_character_data(first, old);
+    if let Some(parent) = parent_of(vm, second) {
+        let prev = prev_sibling_of(vm, second);
+        let next = next_sibling_of(vm, second);
+        with_state_mut(|s| {
+            s.page.remove_child(parent, second);
+        });
+        ext_notify_child_list(parent, &[], &[second], prev, next);
+    }
+}
+
+pub(super) fn html_outer_text_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let value = arg(args, 0);
+    let text = if value.is_null() {
+        String::new()
+    } else {
+        str_of(vm, host, value)
+    };
+    let Some(parent) = parent_of(vm, node) else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NoModificationAllowedError",
+            "The element has no parent.",
+        ));
+    };
+    let next = next_sibling_of(vm, node);
+    let prev = prev_sibling_of(vm, node);
+    let mut nodes = rendered_text_fragment_nodes(&text);
+    if nodes.is_empty() {
+        let empty = with_state_mut(|s| s.page.create_text_node(""));
+        nodes.push(empty);
+    }
+    for child in nodes {
+        let _ = dom_insert_before(vm, host, parent, child, Some(node));
+    }
+    let _ = dom_remove_child(vm, host, parent, node);
+    if let Some(next) = next
+        && let Some(before_next) = prev_sibling_of(vm, next)
+        && with_state(|s| s.page.node_type(before_next) == 3)
+    {
+        merge_adjacent_text_nodes(vm, before_next, next);
+    }
+    if let Some(prev) = prev
+        && with_state(|s| s.page.node_type(prev) == 3)
+        && let Some(after_prev) = next_sibling_of(vm, prev)
+        && with_state(|s| s.page.node_type(after_prev) == 3)
+    {
+        merge_adjacent_text_nodes(vm, prev, after_prev);
+    }
     Ok(Value::UNDEFINED)
 }
 

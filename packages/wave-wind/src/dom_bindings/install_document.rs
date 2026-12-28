@@ -32,10 +32,15 @@ pub(super) fn install_document_proto(
     protos: &DomProtos,
 ) {
     super::xpath::install_xpath(vm, host);
-    install_document_members(vm, host, protos.document);
+    let document_proto = vm
+        .heap
+        .header(protos.document)
+        .proto
+        .unwrap_or(protos.document);
+    install_document_members(vm, host, document_proto);
     install_ctor(vm, host, "HTMLDocument", protos.html_document, ctor_illegal);
     install_ctor(vm, host, "XMLDocument", protos.xml_document, ctor_illegal);
-    install_event_handler_props(vm, host, protos.document);
+    install_event_handler_props(vm, host, document_proto);
     install_ctor(
         vm,
         host,
@@ -270,6 +275,8 @@ wind_interface! {
         method "querySelector" => doc_query_selector;
         method "querySelectorAll" => doc_query_selector_all;
         method "evaluate" => super::xpath::document_evaluate;
+        method "createExpression" => super::xpath::create_expression;
+        method "createNSResolver" => super::xpath::create_ns_resolver;
         method "getElementsByTagName" => doc_get_elements_by_tag_name;
         method "getElementsByTagName" => doc_get_elements_by_tag_name_collection;
         method "getElementsByTagNameNS" => doc_get_elements_by_tag_name_ns_collection;
