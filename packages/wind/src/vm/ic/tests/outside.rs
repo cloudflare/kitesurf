@@ -212,11 +212,11 @@ fn methods_outside_the_cell_of_a_prototype_can_change() {
     );
 }
 
-/// Forces `vm.heap.cells` to reallocate inside a failing `TransitionOverflow` PIC entry so
-/// the following `OwnInline` entry for the same shape must write through a reloaded pointer.
+/// Forces `vm.heap.cells` to reallocate inside a failing `TransitionOverflow` PIC entry.
+/// `fast_pic_set` must exit on `false` so the slow path finishes the later same-shape entry.
 #[cfg(not(feature = "gc_zeal"))]
 #[test]
-fn fast_pic_set_reloads_cells_after_set_elsewhere_returns_false() {
+fn fast_pic_set_exits_after_set_elsewhere_returns_false() {
     use crate::compiler::bytecode::{
         ChunkBody, IcKind, InlineCache, Opcode, PicEntry, PicTable, VerifiedChunkBody, encode_abc,
         encode_abx,
@@ -302,9 +302,20 @@ fn fast_pic_set_reloads_cells_after_set_elsewhere_returns_false() {
         .expect("pic set");
 
     assert_eq!(out, target);
-    assert_eq!(total(Event::WriteMiss), misses_before);
+    assert_eq!(total(Event::WriteMiss), misses_before + 1);
     assert_ne!(vm.heap.cells.as_ptr(), before_ptr);
     assert_eq!(vm.heap.shape_of(target_id), shape_s);
     assert_eq!(vm.heap.get_inline(target_id, 0), Some(Value::from_i32(99)));
     vm.exit_roots(root_base);
+}
+
+/// A shared site can record a prototype read ahead of a shadowing transition for one shape.
+/// Skipping non-write PIC entries keeps the shadowing write on the fast path.
+#[test]
+fn fast_pic_set_skips_proto_read_ahead_of_shadowing_write() {
+    assert_fast(
+        "function Lazy() {} Lazy.prototype.x = 1; \
+         function step(o, p) { o.x = 2; return p.x }",
+        "step(new Lazy(), new Lazy())",
+    );
 }

@@ -195,15 +195,14 @@ pub(crate) fn fast_pic_set(
     let Some(id) = ObjectId::from_raw(id_and_defines & 0x7FFF_FFFF) else {
         return false;
     };
-    let base = view_cell_base(id);
     let (shape_word, word3) = (header_word(cells, id, 0), header_word(cells, id, 3));
     let mut cells = cells;
     if !admits_write(vm, &mut cells, id, word3) {
         return false;
     }
     let shape = shape_word as u32;
-    let proto = ObjectId::from_raw((shape_word >> 32) as u32);
     let inline_cap = ((word3 >> 24) & 0xFF) as u32;
+    let mut transition = None;
     let mut index = 0usize;
     while let Some((hit_index, shape_aux, slot_or_target)) =
         next_pic_match(vm, pic_index, shape, index)
@@ -218,45 +217,48 @@ pub(crate) fn fast_pic_set(
                 }
             }
             kind if kind == IcKind::TransitionInline as u32 => {
-                debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
-                if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
-                    && !allows_fast_transition_raw(vm, word3, atom)
-                {
-                    return false;
-                }
                 let offset = aux >> 8;
-                if offset > 0xFF || offset >= inline_cap {
-                    continue;
+                if offset <= 0xFF && offset < inline_cap {
+                    transition = Some((offset, slot_or_target));
+                    break;
                 }
-                if word3 & u64::from(FLAG_EXTENSIBLE) == 0 {
-                    continue;
-                }
-                if !defines && !may_add(vm, proto, atom) {
-                    return false;
-                }
-                let word_index = base + 4 + offset;
-                let next_shape = u64::from(slot_or_target);
-                cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-                // SAFETY: `id` is live, `admits_write` ran the barrier, and `offset < inline_cap`
-                // bounds the slot; `cells` was reloaded from `vm.heap.cells` after `may_add`.
-                unsafe {
-                    *cells.add(base as usize) = (shape_word & 0xFFFF_FFFF_0000_0000) | next_shape;
-                    *cells.add(word_index as usize) = value.to_bits();
-                }
-                return true;
             }
-            kind if kind == IcKind::Accessor as u32 || kind == IcKind::OwnAccessor as u32 => {}
-            _ => {
-                if set_elsewhere_pic(vm, atom, shape_aux, slot_or_target, id, value, defines) {
-                    return true;
-                }
-                // `set_elsewhere_pic` can move `vm.heap.cells` before returning `false`, so
-                // reload `cells` before any following PIC entry writes through it.
-                cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+            kind if kind == IcKind::TransitionOverflow as u32
+                || kind == IcKind::Dictionary as u32 =>
+            {
+                // `set_elsewhere_pic` can move `vm.heap.cells`, so exit instead of looping.
+                // Any later entry for this shape falls back to the slow path on `false`.
+                return set_elsewhere_pic(vm, atom, shape_aux, slot_or_target, id, value, defines);
             }
+            _ => {}
         }
     }
-    false
+    let Some((offset, next_shape)) = transition else {
+        return false;
+    };
+    debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
+    if word3 & u64::from(FLAG_EXTENSIBLE) == 0 {
+        return false;
+    }
+    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
+        && !allows_fast_transition_raw(vm, word3, atom)
+    {
+        return false;
+    }
+    let proto = ObjectId::from_raw((shape_word >> 32) as u32);
+    if !defines && !may_add(vm, proto, atom) {
+        return false;
+    }
+    let base = view_cell_base(id);
+    let word_index = base + 4 + offset;
+    let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
+    // SAFETY: `id` is live, `admits_write` ran the barrier, and `offset < inline_cap`
+    // bounds the slot; `cells` was reloaded from `vm.heap.cells` after `may_add`.
+    unsafe {
+        *cells.add(base as usize) = (shape_word & 0xFFFF_FFFF_0000_0000) | u64::from(next_shape);
+        *cells.add(word_index as usize) = value.to_bits();
+    }
+    true
 }
 
 #[inline(always)]
