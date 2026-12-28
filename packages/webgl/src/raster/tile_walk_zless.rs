@@ -1422,7 +1422,7 @@ impl<'a> Raster<'a> {
         );
     }
 
-    /// Commits a covered cached quad pair whose edge values were already evaluated in the span loop.
+    /// Commits a covered cached quad pair whose edge values the span loop already evaluated.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn zless_commit_pair_cached<const VRS: bool>(

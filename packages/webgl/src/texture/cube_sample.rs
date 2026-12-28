@@ -404,11 +404,11 @@ pub(super) fn sample_cube_level_lod(
             } else {
                 let mut colors = [[0.0f32; 4]; 4];
                 let mut missing = None;
-                for i in 0..4usize {
+                for (i, color) in colors.iter_mut().enumerate() {
                     let x = x0 + (i & 1) as i32;
                     let y = y0 + (i >> 1) as i32;
                     match remap_cube_tap(face, x, y, size) {
-                        Some((f, sx, sy)) => colors[i] = fetch_face_texel(tex, level, f, sx, sy),
+                        Some((f, sx, sy)) => *color = fetch_face_texel(tex, level, f, sx, sy),
                         None => missing = Some(i),
                     }
                 }

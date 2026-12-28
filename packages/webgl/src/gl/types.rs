@@ -42,6 +42,8 @@ impl BuildHasher for IdBuildHasher {
 pub(super) struct IdMap<V> {
     slots: Vec<Option<(u32, V)>>,
     len: usize,
+    // Boxed so the rare overflow costs `IdMap` one pointer.
+    #[allow(clippy::box_collection)]
     overflow: Option<Box<HashMap<u32, V, IdBuildHasher>>>,
 }
 
@@ -164,12 +166,12 @@ impl<'a, V> Iterator for IdMapIter<'a, V> {
     type Item = (&'a u32, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
-        for slot in self.flat.by_ref() {
-            if let Some((id, value)) = slot {
-                return Some((id, value));
-            }
-        }
-        self.overflow.as_mut().and_then(Iterator::next)
+        self.flat
+            .by_ref()
+            .flatten()
+            .next()
+            .map(|(id, value)| (&*id, &*value))
+            .or_else(|| self.overflow.as_mut().and_then(Iterator::next))
     }
 }
 

@@ -3052,10 +3052,9 @@ impl GlContext {
     }
 
     /// Drops stale shared float payloads before an FBO's color or depth planes are written.
-    /// A balanced sync shares the FBO plane's `Rc` into its texture; releasing that texture
-    /// reference first keeps the next write in place. Sampled textures stay shared so
-    /// feedback loops keep copy-on-write, and callers mark released planes dirty so reads
-    /// re-sync them.
+    /// A balanced sync shares the plane's `Rc` with its texture; releasing that reference first
+    /// keeps the next write in place. Sampled textures stay shared so feedback loops copy on
+    /// write, and callers mark released planes dirty so reads re-sync them.
     #[inline(never)]
     pub(super) fn release_stale_fbo_shared_tex(
         &mut self,

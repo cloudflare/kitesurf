@@ -2,11 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Pure-safe Gale integration contract for pre-compiled fragment shader Wasm modules.
-//!
-//! `packages/webgl` stays `#![forbid(unsafe_code)]`: this module defines the deterministic
-//! program digest, ABI constants, emitted Wasm module descriptor, and a safe invoker hook.
-//! The narrow `wasm32` indirect-table FFI trampoline lives in `packages/core::webgl_gale`.
+//! Safe Gale integration contract for pre-compiled fragment shader Wasm modules: the program
+//! digest, ABI constants, emitted module descriptor and invoker hook. This crate forbids unsafe
+//! code, so the `wasm32` indirect-table trampoline lives in `packages/core::webgl_gale`.
 
 use crate::math::{Lane4, Lane16};
 use crate::shader::ir::TextureSampler;
@@ -26,7 +24,7 @@ pub struct TapeAux<'a> {
 /// ABI revision of `ShaderExecCtx` and the emitted module; mixed into every digest.
 pub const COMPILED_SHADER_ABI_VERSION: u32 = 1;
 
-/// Fixed `wasm32` byte offsets in `ShaderExecCtx` shared between `wasm_emit` and the host trampoline.
+/// Fixed `wasm32` byte offsets in `ShaderExecCtx`, shared by `wasm_emit` and the host trampoline.
 pub const CTX_OFF_INPUTS_PTR: u32 = 0;
 pub const CTX_OFF_UNIFORMS_PTR: u32 = 4;
 pub const CTX_OFF_OUTS_PTR: u32 = 8;
@@ -120,10 +118,9 @@ pub fn program_digest(program: &CompiledProgram) -> [u8; 32] {
     h.finish()
 }
 
-/// Safe host invoker callback for a pre-compiled fragment shader slot.
-///
-/// On `wasm32`, `packages/core::webgl_gale` supplies the trampoline that resolves `slot`
-/// in `__indirect_function_table` and invokes `shade_batch(ctx_ptr) -> i32`.
+/// Safe host invoker callback for a pre-compiled fragment shader slot. On `wasm32`,
+/// `packages/core::webgl_gale` supplies the trampoline that resolves `slot` in
+/// `__indirect_function_table` and invokes `shade_batch(ctx_ptr) -> i32`.
 pub type CompiledFragInvoker = fn(
     slot: u32,
     inputs: &[Lane16],
@@ -286,6 +283,7 @@ mod tests {
         assert_ne!(program_digest(&a), program_digest(&b));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mock_uniform_kernel(
         slot: u32,
         _inputs: &[Lane16],
@@ -306,6 +304,7 @@ mod tests {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn panic_invoker(
         _slot: u32,
         _inputs: &[Lane16],

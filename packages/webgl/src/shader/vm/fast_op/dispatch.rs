@@ -293,9 +293,8 @@ fn loop_counter_add<const INT_COUNTER: bool>(i_val: Lane4, step: Lane4) -> Lane4
 }
 
 /// Iterations that run with every lane active because the loop header's uniform condition
-/// admits inactive quad lanes at the coverage root (`loop_cond_mask`). Returns the length of
-/// that prefix, bounded by `remaining`, from the current register state. A quad with no active
-/// lane contributes zero iterations, which short-circuits the shared prefix to zero, and no
+/// admits inactive quad lanes at the coverage root (`loop_cond_mask`), at most `remaining`.
+/// A quad with no active lane contributes zero, which makes the shared prefix zero, and no
 /// quad is simulated past a `prefix` that has already shrunk.
 #[inline(never)]
 fn loop_widen_prefix<const INT_COUNTER: bool>(
@@ -619,8 +618,8 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
         prev_i: Lane4::zero(),
         prev_flag: Lane4::zero(),
     }; 4];
-    for q in 0..4usize {
-        results[q] = escape_quad::<INT_COUNTER, false, false>(regs, masks, head, tail, q, &env);
+    for (q, result) in results.iter_mut().enumerate() {
+        *result = escape_quad::<INT_COUNTER, false, false>(regs, masks, head, tail, q, &env);
     }
     results
 }
@@ -760,8 +759,8 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
             remaining,
             widen_prefix,
         };
-        for q in 0..4usize {
-            results[q] = escape_quad::<INT_COUNTER, true, true>(regs, masks, head, tail, q, &env);
+        for (q, result) in results.iter_mut().enumerate() {
+            *result = escape_quad::<INT_COUNTER, true, true>(regs, masks, head, tail, q, &env);
         }
     } else {
         results = exec_loop_escape_quads_cold::<INT_COUNTER>(

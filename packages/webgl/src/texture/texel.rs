@@ -755,6 +755,7 @@ fn copy_fast_rows(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_slow_rows(
     out: &mut TexelData,
     internal: TexFormat,
@@ -878,6 +879,7 @@ fn fill4<T: Copy>(d: &mut [T], px: [T; 4]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_src_texels(
     width: u32,
     height: u32,

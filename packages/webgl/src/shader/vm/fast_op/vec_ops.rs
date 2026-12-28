@@ -564,20 +564,18 @@ pub(super) fn exec_vec_bin_fast(
         VecBinOp::Min => bin_loop!(min),
         VecBinOp::Max => bin_loop!(max),
         VecBinOp::SubR => bin_loop_rev!(|l: Lane16, r: Lane16| l.sub(r)),
-        VecBinOp::Step => {
-            if count <= 4 {
-                unroll4!(
-                    count,
-                    |i| {
-                        let c = regs.rd(op.rc() + i);
-                        let b = regs.rd(op.rb() + i);
-                        let v = c.ge(b).and(Lane16::splat_f32(1.0));
-                        regs.wr(op.ra() + i, v);
-                    },
-                    {}
-                );
-                return;
-            }
+        VecBinOp::Step if count <= 4 => {
+            unroll4!(
+                count,
+                |i| {
+                    let c = regs.rd(op.rc() + i);
+                    let b = regs.rd(op.rb() + i);
+                    let v = c.ge(b).and(Lane16::splat_f32(1.0));
+                    regs.wr(op.ra() + i, v);
+                },
+                {}
+            );
+            return;
         }
         // `DivR`/`StepR` keep the wide body.
         _ => {}
@@ -644,18 +642,16 @@ pub(super) fn exec_vec_bin_s_fast(
         VecBinOp::Min => bin_loop!(min),
         VecBinOp::Max => bin_loop!(max),
         VecBinOp::SubR => bin_loop_rev!(|l: Lane16, r: Lane16| l.sub(r)),
-        VecBinOp::Step => {
-            if count <= 4 {
-                unroll4!(
-                    count,
-                    |i| {
-                        let v = s.ge(regs.rd(src + i)).and(Lane16::splat_f32(1.0));
-                        regs.wr(dst + i, v);
-                    },
-                    {}
-                );
-                return;
-            }
+        VecBinOp::Step if count <= 4 => {
+            unroll4!(
+                count,
+                |i| {
+                    let v = s.ge(regs.rd(src + i)).and(Lane16::splat_f32(1.0));
+                    regs.wr(dst + i, v);
+                },
+                {}
+            );
+            return;
         }
         // `DivR`/`StepR` keep the wide body.
         _ => {}

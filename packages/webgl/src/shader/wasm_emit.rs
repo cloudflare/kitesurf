@@ -2,13 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Deterministic `CompiledShader` -> `wasm32+simd128` module emitter for Gale.
-//!
-//! `emit_frag_wasm` lowers a fragment `CompiledShader` straight from its bytecode into one
-//! self-contained binary module exporting `shade_batch(ctx_ptr: i32) -> i32`. The emitter has no
-//! dependencies and is deterministic: the same program always yields identical bytes. Any op
-//! outside the covered set (control flow, discard, aux builtins, transcendentals, cube or
-//! indexed loads) returns `None`, so callers fall back to the VM.
+//! Deterministic `CompiledShader` -> `wasm32+simd128` module emitter for Gale. `emit_frag_wasm`
+//! lowers fragment bytecode into one binary module exporting `shade_batch(ctx_ptr: i32) -> i32`.
+//! It returns `None` for any op outside the covered set (control flow, discard, aux builtins,
+//! transcendentals, cube or indexed loads), so callers fall back to the VM.
 
 use crate::shader::gale::{
     build_id, program_digest, EmittedShaderModule, COMPILED_SHADER_ABI_VERSION, CTX_OFF_ACTIVE_PTR,

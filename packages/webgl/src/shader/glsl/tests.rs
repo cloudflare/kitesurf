@@ -6979,7 +6979,7 @@ void main(){
   fragColor = vec4(float(p), unpackHalf2x16(p), 1.0);
 }"#;
     let cases = [
-        (0.99951171875f32, 0x3bffu32),
+        (0.999_511_7f32, 0x3bffu32),
         (5.9604645e-8, 1),
         (-0.0, 0x8000),
         (f32::INFINITY, 0x7c00),

@@ -785,9 +785,7 @@ impl GlContext {
         if !self.require_compiled_program(prog) {
             return None;
         }
-        let Some(compiled) = self.programs.get(&prog).and_then(|p| p.compiled.as_ref()) else {
-            return None;
-        };
+        let compiled = self.programs.get(&prog).and_then(|p| p.compiled.as_ref())?;
         let mut indices = Vec::with_capacity(names.len());
         for name in names {
             let target = name.as_str();
@@ -813,12 +811,8 @@ impl GlContext {
         if !self.require_compiled_program(prog) {
             return None;
         }
-        let Some(program) = self.programs.get(&prog) else {
-            return None;
-        };
-        let Some(compiled) = program.compiled.as_ref() else {
-            return None;
-        };
+        let program = self.programs.get(&prog)?;
+        let compiled = program.compiled.as_ref()?;
         let blocks = link::uniform_blocks(&compiled.uniforms);
         let Some(block) = blocks.get(block_index as usize) else {
             self.set_error(constants::INVALID_VALUE);
@@ -866,9 +860,7 @@ impl GlContext {
         if !self.require_compiled_program(prog) {
             return None;
         }
-        let Some(compiled) = self.programs.get(&prog).and_then(|p| p.compiled.as_ref()) else {
-            return None;
-        };
+        let compiled = self.programs.get(&prog).and_then(|p| p.compiled.as_ref())?;
         if indices
             .iter()
             .any(|&index| index as usize >= compiled.uniforms.len())

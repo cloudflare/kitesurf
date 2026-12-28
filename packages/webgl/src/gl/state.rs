@@ -72,9 +72,12 @@ macro_rules! extension_setters {
     };
 }
 
+/// Setter that enables one extension flag on an `EnabledExtensions`.
+type ExtensionSetter = fn(&mut EnabledExtensions);
+
 /// Every extension name `enableExtension` records, with the flag each one sets.
 /// `WEBGL_color_buffer_float` shares the `EXT_color_buffer_float` flag.
-const EXTENSION_SETTERS: &[(&str, fn(&mut EnabledExtensions))] = extension_setters! {
+const EXTENSION_SETTERS: &[(&str, ExtensionSetter)] = extension_setters! {
     "EXT_color_buffer_float" => ext_color_buffer_float,
     "EXT_color_buffer_half_float" => ext_color_buffer_half_float,
     "OES_texture_float" => oes_texture_float,

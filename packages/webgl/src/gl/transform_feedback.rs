@@ -488,7 +488,7 @@ fn primitive_offsets(draw_mode: PrimitiveMode, vertex_count: usize, index: usize
         PrimitiveMode::LineLoop => [index, (index + 1) % vertex_count.max(1), 0],
         PrimitiveMode::Triangles => [index * 3, index * 3 + 1, index * 3 + 2],
         PrimitiveMode::TriangleStrip => {
-            if index % 2 == 0 {
+            if index.is_multiple_of(2) {
                 [index, index + 1, index + 2]
             } else {
                 [index + 1, index, index + 2]
