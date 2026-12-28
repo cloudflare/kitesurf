@@ -10715,6 +10715,32 @@ mod tests {
     }
 
     #[test]
+    fn style_with_two_text_children_joins_rules() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body><div id='a'>a</div><div id='b'>b</div>\
+             <div id='c'>c</div></body></html>",
+        );
+        let style = doc.create_element(LocalName::from("style"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), style);
+        let pad = "a{}\n".repeat(60);
+        let first = doc.create_text(&format!("{pad}#a {{ color: rgb(1, 2, 3); }} #c {{ color:"));
+        let second = doc.create_text(&format!(
+            " rgb(1, 2, 3); }}\n{pad}#b {{ color: rgb(1, 2, 3); }}"
+        ));
+        doc.append_child(style, first);
+        doc.append_child(style, second);
+        assert!(doc.text(first).expect("first").len() >= 256);
+        assert!(doc.text(second).expect("second").len() >= 256);
+        doc.settle_style_elements();
+        doc.resolve_styles();
+        let color = style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0);
+        for id in ["a", "b", "c"] {
+            let node = doc.get_element_by_id(id).expect("element");
+            assert_eq!(computed_color(&doc, node), color);
+        }
+    }
+
+    #[test]
     fn detached_contenteditable_and_disabled_fieldset_insert_refresh_descendants() {
         use stylo_dom::ElementState;
         let mut doc = Document::new();
