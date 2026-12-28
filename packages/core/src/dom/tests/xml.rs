@@ -40,7 +40,7 @@ fn element(dom: &DomHandle, id: &str) -> u32 {
 }
 
 fn xml(dom: &DomHandle, id: &str) -> String {
-    dom.serialize_xml(element(dom, id), "")
+    dom.xml_text(element(dom, id), "").expect("xml serializes")
 }
 
 // What the shim sends for an attribute it set with setAttributeNS, which the tree stores under
@@ -145,7 +145,7 @@ fn keeps_a_carried_declaration_only_when_it_names_the_right_namespace() {
         .map(|e| scripted(e, "xmlns", "", "xmlns", XMLNS_NS))
         .concat();
     assert_eq!(
-        dom.serialize_xml(svg, &names),
+        dom.xml_text(svg, &names).expect("xml serializes"),
         concat!(
             r#"<svg id="i" xmlns="http://www.w3.org/2000/svg">"#,
             r#"<g xmlns="http://www.w3.org/2000/svg"/><g/></svg>"#,
@@ -163,11 +163,11 @@ fn writes_a_plain_xmlns_attribute_and_honours_it_only_for_the_elements_namespace
     };
 
     assert_eq!(
-        dom.serialize_xml(svg_with(SVG_NS), ""),
+        dom.xml_text(svg_with(SVG_NS), "").expect("xml serializes"),
         r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#
     );
     assert_eq!(
-        dom.serialize_xml(svg_with("urn:x"), ""),
+        dom.xml_text(svg_with("urn:x"), "").expect("xml serializes"),
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns="urn:x"/>"#
     );
 
@@ -178,7 +178,8 @@ fn writes_a_plain_xmlns_attribute_and_honours_it_only_for_the_elements_namespace
     assert!(dom.append_child_node(root, child));
     assert!(dom.set_attribute(root, "xmlns:q", "urn:q") && dom.set_attribute(child, "a", "1"));
     assert_eq!(
-        dom.serialize_xml(root, &scripted(child, "a", "", "a", "urn:q")),
+        dom.xml_text(root, &scripted(child, "a", "", "a", "urn:q"))
+            .expect("xml serializes"),
         r#"<r xmlns="uri1" xmlns:q="urn:q"><e xmlns:ns1="urn:q" ns1:a="1"/></r>"#
     );
 }
@@ -194,7 +195,7 @@ fn prefixes_an_attribute_a_script_gave_a_namespace() {
     assert!(dom.set_attribute(two, "p:a", "1") && dom.set_attribute(two, "p:b", "2"));
     let names = scripted(two, "p:a", "p", "a", XLINK_NS) + &scripted(two, "p:b", "p", "b", "urn:z");
     assert_eq!(
-        dom.serialize_xml(two, &names),
+        dom.xml_text(two, &names).expect("xml serializes"),
         concat!(
             r#"<use xmlns="http://www.w3.org/2000/svg" xmlns:p="http://www.w3.org/1999/xlink" "#,
             r#"p:a="1" xmlns:ns1="urn:z" ns1:b="2"/>"#,
@@ -207,7 +208,7 @@ fn prefixes_an_attribute_a_script_gave_a_namespace() {
     assert!(dom.set_attribute(b, "foo", "v") && dom.set_attribute(b, "bar", "w"));
     let names = scripted(b, "foo", "", "foo", "urn:x") + &scripted(b, "bar", "", "bar", "urn:y");
     assert_eq!(
-        dom.serialize_xml(b, &names),
+        dom.xml_text(b, &names).expect("xml serializes"),
         r#"<b xmlns="uri1" xmlns:ns1="urn:x" ns1:foo="v" xmlns:ns2="urn:y" ns2:bar="w"/>"#
     );
     let root = in_ns("uri1", "r");
@@ -218,7 +219,7 @@ fn prefixes_an_attribute_a_script_gave_a_namespace() {
         .map(|e| scripted(e, "foo", "", "foo", "urn:x"))
         .concat();
     assert_eq!(
-        dom.serialize_xml(root, &names),
+        dom.xml_text(root, &names).expect("xml serializes"),
         concat!(
             r#"<r xmlns="uri1"><a xmlns:ns1="urn:x" ns1:foo="a"/>"#,
             r#"<b xmlns:ns2="urn:x" ns2:foo="b"/></r>"#,
@@ -235,7 +236,7 @@ fn prefixes_an_attribute_a_script_gave_a_namespace() {
         + &scripted(under, "a", "", "a", "urn:q")
         + &scripted(under, "c", "", "c", "urn:x");
     assert_eq!(
-        dom.serialize_xml(above, &names),
+        dom.xml_text(above, &names).expect("xml serializes"),
         concat!(
             r#"<r xmlns="uri1" xmlns:q="urn:q" xmlns:ns1="urn:taken">"#,
             r#"<e q:a="1" xmlns:ns2="urn:x" ns2:c="2"/></r>"#,
@@ -247,7 +248,8 @@ fn prefixes_an_attribute_a_script_gave_a_namespace() {
     let own = in_ns("uri1", "e");
     assert!(dom.set_attribute(own, "a", "1"));
     assert_eq!(
-        dom.serialize_xml(own, &scripted(own, "a", "", "a", "uri1")),
+        dom.xml_text(own, &scripted(own, "a", "", "a", "uri1"))
+            .expect("xml serializes"),
         r#"<e xmlns="uri1" xmlns:ns1="uri1" ns1:a="1"/>"#
     );
 }
@@ -264,16 +266,20 @@ fn writes_the_xml_namespace_with_its_reserved_prefix_and_never_declares_it() {
         )
     );
     let foo = dom.create_element_ns(XML_NS, "foo");
-    assert_eq!(dom.serialize_xml(foo, ""), "<xml:foo/>");
+    assert_eq!(dom.xml_text(foo, "").expect("xml serializes"), "<xml:foo/>");
     let bar = dom.create_element_ns(XML_NS, "bar");
     let text = dom.create_text_node("t");
     assert!(dom.append_child_node(foo, bar) && dom.append_child_node(foo, text));
-    assert_eq!(dom.serialize_xml(foo, ""), "<xml:foo><xml:bar/>t</xml:foo>");
+    assert_eq!(
+        dom.xml_text(foo, "").expect("xml serializes"),
+        "<xml:foo><xml:bar/>t</xml:foo>"
+    );
 
     let svg = dom.create_element_ns(SVG_NS, "svg");
     assert!(dom.set_attribute(svg, "abc:foo", "test"));
     assert_eq!(
-        dom.serialize_xml(svg, &scripted(svg, "abc:foo", "abc", "foo", XML_NS)),
+        dom.xml_text(svg, &scripted(svg, "abc:foo", "abc", "foo", XML_NS))
+            .expect("xml serializes"),
         r#"<svg xmlns="http://www.w3.org/2000/svg" xml:foo="test"/>"#
     );
 }
@@ -286,7 +292,7 @@ fn writes_the_elements_own_prefix_and_declares_it_where_it_is_new() {
     // the declaration goes right after the name.
     let br = dom.create_element_ns(XHTML_NS, "html:br");
     assert_eq!(
-        dom.serialize_xml(br, ""),
+        dom.xml_text(br, "").expect("xml serializes"),
         r#"<html:br xmlns:html="http://www.w3.org/1999/xhtml" />"#
     );
 
@@ -296,7 +302,8 @@ fn writes_the_elements_own_prefix_and_declares_it_where_it_is_new() {
     assert!(dom.append_child_node(root, child));
     assert!(dom.set_attribute(root, "xmlns:p", "uri2"));
     assert_eq!(
-        dom.serialize_xml(root, &scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS)),
+        dom.xml_text(root, &scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS))
+            .expect("xml serializes"),
         r#"<root xmlns:p="uri2"><p:child xmlns:p="uri1"/></root>"#
     );
 }
@@ -310,7 +317,8 @@ fn generates_a_prefix_when_the_element_declares_its_own_for_another_namespace() 
     let root = dom.create_element_ns("uri1", "p:root");
     assert!(dom.set_attribute(root, "xmlns:p", "uri2"));
     assert_eq!(
-        dom.serialize_xml(root, &scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS)),
+        dom.xml_text(root, &scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS))
+            .expect("xml serializes"),
         r#"<ns1:root xmlns:ns1="uri1" xmlns:p="uri2"/>"#
     );
 }
@@ -336,7 +344,7 @@ fn writes_a_templates_content_before_and_after_it_is_moved() {
     // that tree anyway, the writer must still end.
     assert!(dom.remove_node(template) && dom.append_child_node(contents, template));
     assert_eq!(
-        dom.serialize_xml(template, ""),
+        dom.xml_text(template, "").expect("xml serializes"),
         concat!(
             r#"<template xmlns="http://www.w3.org/1999/xhtml" id="tpl"><b>in</b>"#,
             r#"<template id="tpl"></template></template>"#,
@@ -358,7 +366,11 @@ fn serializes_a_subtree_nested_deeper_than_the_call_stack() {
     );
     let out = std::thread::Builder::new()
         .stack_size(SMALL_STACK_BYTES)
-        .spawn(move || DomHandle::new(&html, "https://example.test/").serialize_xml(0, ""))
+        .spawn(move || {
+            DomHandle::new(&html, "https://example.test/")
+                .xml_text(0, "")
+                .expect("xml serializes")
+        })
         .expect("spawn serializer thread")
         .join()
         .expect("serializer thread");
@@ -375,7 +387,7 @@ fn returns_nothing_for_a_node_that_is_gone() {
     let empty = element(&dom, "empty");
     assert!(dom.drop_node(empty));
 
-    assert_eq!(dom.serialize_xml(empty, ""), "");
+    assert_eq!(dom.xml_text(empty, "").expect("xml serializes"), "");
 }
 
 #[test]
@@ -395,7 +407,29 @@ fn a_prefix_rebound_many_times_is_only_reused_when_it_still_names_the_namespace(
     assert!(dom.set_attribute(parent, "a", "1") && dom.set_attribute(parent, "b", "2"));
     names += &scripted(parent, "a", "", "a", "urn:999");
     names += &scripted(parent, "b", "", "b", "urn:0");
-    let out = dom.serialize_xml(root, &names);
+    let out = dom.xml_text(root, &names).expect("xml serializes");
     assert!(out.contains(r#"<e xmlns:p="urn:999" p:a="1" xmlns:ns1="urn:0" ns1:b="2"/>"#));
     assert_eq!(out.matches("xmlns:p=").count(), 1_001);
+}
+
+#[test]
+fn a_huge_namespace_uri_stops_serialization() {
+    let dom = DomHandle::new("<div id='r'></div>", "https://example.test/");
+    let root = element(&dom, "r");
+    let uri = "u".repeat(1024 * 1024);
+    for _ in 0..200 {
+        let child = dom.create_element_ns(&uri, "e");
+        assert!(dom.append_child_node(root, child));
+    }
+    assert!(dom.xml_text(root, "").is_none());
+}
+
+#[test]
+fn a_normal_namespaced_document_still_serializes() {
+    let dom = fixture();
+    assert_eq!(
+        dom.xml_text(element(&dom, "math"), "")
+            .expect("xml serializes"),
+        r#"<math xmlns="http://www.w3.org/1998/Math/MathML" id="math"><mi>x</mi></math>"#
+    );
 }

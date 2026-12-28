@@ -20,6 +20,24 @@ const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 pub(crate) const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
+const MAX_XML_BYTES: usize = 64 * 1024 * 1024;
+struct BoundedOut {
+    value: String,
+    failed: bool,
+}
+impl BoundedOut {
+    fn push_str(&mut self, value: &str) {
+        self.failed = self.failed || value.len() > MAX_XML_BYTES - self.value.len();
+        if !self.failed {
+            self.value.push_str(value);
+        }
+    }
+
+    fn push(&mut self, value: char) {
+        self.push_str(value.encode_utf8(&mut [0; 4]));
+    }
+}
+
 // Chrome closes an empty HTML element of these names with " />" and writes every other empty
 // HTML element with an end tag; the list is wider than the HTML serializer's void elements.
 const SELF_CLOSING: &[&str] = &[
@@ -60,7 +78,7 @@ struct XmlWriter<'a> {
     // Chrome's do, so siblings get ns1 and ns2.
     next_prefix: u32,
     entered: FxHashSet<NodeId>,
-    out: String,
+    out: BoundedOut,
 }
 
 fn builtin_ns_str(ns: NamespaceId) -> &'static str {
@@ -96,9 +114,12 @@ fn attr_ns<'a>(doc: &'a Document, node: NodeId, attr_index: usize, attr: &AttrEn
 impl<'a> XmlWriter<'a> {
     // An explicit stack, not recursion, as in the HTML writer: a deeply nested DOM overflows
     // the wasm call stack.
-    fn write(mut self, node: NodeId) -> String {
+    fn write(mut self, node: NodeId) -> Option<String> {
         let mut stack = vec![Step::Open(node)];
         while let Some(step) = stack.pop() {
+            if self.out.failed {
+                return None;
+            }
             match step {
                 Step::Open(node) => self.open(node, &mut stack),
                 Step::Close {
@@ -113,7 +134,7 @@ impl<'a> XmlWriter<'a> {
                 }
             }
         }
-        self.out
+        (!self.out.failed).then_some(self.out.value)
     }
 
     fn attr_name(&self, node: NodeId, attr_index: usize, attr: &'a AttrEntry) -> AttrName<'a> {
@@ -336,6 +357,9 @@ impl<'a> XmlWriter<'a> {
             self.out.push('"');
         }
 
+        if self.out.failed {
+            return;
+        }
         let children =
             serialized_children(doc, self.templates, node, &mut self.entered).filter(|&parent| {
                 doc.links(parent)
@@ -364,8 +388,11 @@ impl<'a> XmlWriter<'a> {
     }
 }
 
-fn escape(s: &str, out: &mut String, attr: bool) {
+fn escape(s: &str, out: &mut BoundedOut, attr: bool) {
     for ch in s.chars() {
+        if out.failed {
+            break;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -379,17 +406,16 @@ fn escape(s: &str, out: &mut String, attr: bool) {
     }
 }
 
-#[wasm_bindgen]
 impl DomHandle {
     /// The subtree at `node_id` in XML form. `scripted_names` has one line per attribute set with
     /// setAttributeNS: element id, stored name, prefix, local name and namespace, tab-separated.
-    #[wasm_bindgen(js_name = "serializeXml")]
-    pub fn serialize_xml(&self, node_id: u32, scripted_names: &str) -> String {
+    /// Returns None when the result would pass `MAX_XML_BYTES`.
+    pub(crate) fn xml_text(&self, node_id: u32, scripted_names: &str) -> Option<String> {
         let Some((internal_id, doc)) = self.read_node(node_id) else {
-            return String::new();
+            return Some(String::new());
         };
         if doc.links(internal_id).is_none() {
-            return String::new();
+            return Some(String::new());
         }
         let scripted: ScriptedNames = scripted_names
             .lines()
@@ -413,8 +439,33 @@ impl DomHandle {
             bindings: vec![(Cow::Borrowed("xml"), XML_NS)],
             next_prefix: 1,
             entered: FxHashSet::default(),
-            out: String::new(),
+            out: BoundedOut {
+                value: String::new(),
+                failed: false,
+            },
         };
         writer.write(internal_id)
+    }
+}
+
+fn range_error() -> JsValue {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(error) =
+            crate::js::boa_bridge::new_v8_error("RangeError", "Invalid string length")
+        {
+            return error;
+        }
+    }
+    js_sys::RangeError::new("Invalid string length").into()
+}
+
+#[wasm_bindgen]
+impl DomHandle {
+    /// The subtree at `node_id` in XML form; throws a RangeError when it passes `MAX_XML_BYTES`.
+    #[wasm_bindgen(js_name = "serializeXml")]
+    pub fn serialize_xml(&self, node_id: u32, scripted_names: &str) -> Result<String, JsValue> {
+        self.xml_text(node_id, scripted_names)
+            .ok_or_else(range_error)
     }
 }

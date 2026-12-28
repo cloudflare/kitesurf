@@ -17,7 +17,7 @@ import {
   TEXT_NODE,
 } from "./constants.js";
 import type * as Idl from "./idl/types.generated.js";
-import { attrNs, parsedHandle } from "./registries.js";
+import { parsedHandle, xmlScriptedNames } from "./registries.js";
 import { dom } from "./state.js";
 
 interface SerializableNode {
@@ -54,21 +54,6 @@ function doctype(node: SerializableNode): string {
   else if (node.systemId) out += " SYSTEM";
   if (node.systemId) out += ` "${node.systemId}"`;
   return `${out}>`;
-}
-
-// The core keeps an attribute set with setAttributeNS under one stored name, so the parts of each
-// go with the call: element id, stored name, prefix, local name and namespace, one per line.
-function scriptedNames(): string {
-  let out = "";
-  for (const [elementId, attributes] of attrNs) {
-    for (const [stored, info] of attributes) {
-      if (info.parsed || !info.ns) continue;
-      const fields = [String(elementId), stored, info.prefix ?? "", info.localName, info.ns];
-      if (fields.some((field) => /[\t\n]/.test(field))) continue;
-      out += `${fields.join("\t")}\n`;
-    }
-  }
-  return out;
 }
 
 function serialize(node: SerializableNode, scripted: string): string {
@@ -109,7 +94,7 @@ function serialize(node: SerializableNode, scripted: string): string {
 class XMLSerializer implements Idl.XMLSerializer {
   serializeToString(root: Idl.Node): string {
     if (!isNode(root)) throw new TypeError(NOT_A_NODE);
-    return serialize(root, scriptedNames());
+    return serialize(root, xmlScriptedNames());
   }
 }
 
