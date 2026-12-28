@@ -15,11 +15,15 @@ use crate::builtins::with_roots;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_bx, decode_op};
 use crate::heap::Reaction;
 use crate::vm::call::{
-    pop_frame_for_unwind, pop_top_frame_fast, push_generator_end, push_invoke_frame, push_suspended,
+    pop_frame_cleanup, pop_frame_for_unwind, pop_top_frame_fast, push_generator_end,
+    push_invoke_frame, push_suspended,
 };
 use crate::vm::ext::error_outcome;
 use crate::vm::exception::raise_throw;
-use crate::vm::frame::{FRAME_IS_ASYNC, FRAME_IS_INVOKE, PendingCompletion};
+use crate::vm::frame::{
+    CLEAR_ON_RETURN, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC, FRAME_IS_INVOKE,
+    PendingCompletion,
+};
 use crate::vm::{NativeCallGuard, VmRunGuard, caught_value};
 
 pub(super) const FOR_AWAIT_SUSPEND: u32 = 1 << 25;
@@ -157,17 +161,17 @@ fn try_handoff_to_await(
     if ret_dst == crate::vm::frame::NO_RESULT {
         return None;
     }
-    let (caller_flags, pc, chunk, base) = {
+    let (caller_flags, pc, caller_body, base) = {
         let caller = vm.frames.last()?;
         (
             caller.flags(),
             caller.pc(),
-            caller.chunk(),
+            caller.body(),
             caller.reg_base(),
         )
     };
     const MASK: u16 = FRAME_IS_ASYNC | FRAME_IS_GENERATOR | crate::vm::frame::FRAME_HAS_PARKED;
-    if caller_flags & MASK != FRAME_IS_ASYNC {
+    if caller_flags & MASK != FRAME_IS_ASYNC || caller_body == 0 {
         return None;
     }
     let plain_value = !value.is_object()
@@ -178,7 +182,10 @@ fn try_handoff_to_await(
         return None;
     }
     let pc = pc as usize;
-    let body = vm.chunks.get(chunk).and_then(|chunk| chunk.as_resident())?;
+    // The popped callee just left `caller` on top, pinning its resident `ChunkBody`.
+    // Reading `caller_body` via `active_chunk_body` avoids a chunk-table lookup per handoff.
+    crate::vm::slot::set_active_body(caller_body);
+    let body = crate::vm::dispatch_cold::active_chunk_body(vm);
     let Some(&[word, payload]) = body.code.get(pc..pc + 2) else {
         return None;
     };
@@ -223,26 +230,35 @@ fn try_handoff_to_await(
     Some(crate::vm::ReturnOutcome::Resumed)
 }
 
-#[inline(never)]
+// Checked inline in `return_value` so non-async returns skip the call and async returns
+// avoid returning `Option<ReturnOutcome>` through the shadow stack.
+#[inline(always)]
 pub(crate) fn finish_inline_async(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    mut value: Value,
+    value: Value,
 ) -> Option<crate::vm::ReturnOutcome> {
-    let frame_index = vm.frames.len().checked_sub(1)?;
-    let (flags, has_cold, reg_base, ret_dst) = {
-        let frame = &vm.frames[frame_index];
-        (
-            frame.flags(),
-            frame.has_cold(),
-            frame.reg_base(),
-            frame.ret_dst(),
-        )
-    };
-    if flags & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) != FRAME_IS_ASYNC {
+    let frame = vm.frames.last()?;
+    if frame.flags() & (FRAME_IS_ASYNC | FRAME_IS_INVOKE) != FRAME_IS_ASYNC {
         return None;
     }
-    if has_cold
+    Some(finish_inline_async_inner(vm, host, value))
+}
+
+#[inline(never)]
+fn finish_inline_async_inner(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    mut value: Value,
+) -> crate::vm::ReturnOutcome {
+    let Some(frame_index) = vm.frames.len().checked_sub(1) else {
+        return crate::vm::ReturnOutcome::Finished(value);
+    };
+    let packed = vm.frames[frame_index].base_ret_flags();
+    let reg_base = packed as u32;
+    let ret_dst = (packed >> 32) as u16;
+    let flags = (packed >> 48) as u16;
+    if flags & FRAME_HAS_COLD != 0
         && let Some(PendingCompletion::Return(returned)) =
             crate::vm::exception::take_pending_completion(vm, frame_index)
     {
@@ -251,12 +267,20 @@ pub(crate) fn finish_inline_async(
     if vm.open_upvals_top > reg_base {
         crate::vm::upvalue::close_upvalues(vm, reg_base);
     }
-    pop_top_frame_fast(vm);
+    if vm.parked_gen.is_some()
+        || flags & (FRAME_HAS_COLD | FRAME_HAS_PARKED) != 0
+        || ret_dst & CLEAR_ON_RETURN != 0
+    {
+        let frame = vm.frames[frame_index];
+        pop_frame_cleanup(vm, frame);
+    } else {
+        vm.frames.pop();
+    }
     if let Some(outcome) = try_handoff_to_await(vm, host, ret_dst, value) {
-        return Some(outcome);
+        return outcome;
     }
     finish_inline_promise(vm, host, ret_dst, value);
-    Some(crate::vm::ReturnOutcome::Resumed)
+    crate::vm::ReturnOutcome::Resumed
 }
 
 #[inline(never)]

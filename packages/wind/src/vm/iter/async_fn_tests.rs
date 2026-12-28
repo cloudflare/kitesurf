@@ -674,3 +674,55 @@ return results.join('|');
 "#;
     assert_eq!(run_async(body), "boom:12|caught:fatal|15");
 }
+
+#[test]
+fn inline_async_handoff_active_body_bailouts_cold_and_eviction() {
+    let mut engine = Engine::new().expect("engine");
+    let source = r#"
+var gates = [], out = 'pending';
+const gate = () => new Promise(r => gates.push(r));
+async function leaf(x) { return x; }
+async function fin() {
+  let x = 1;
+  const bump = () => ++x;
+  try {
+    return 42;
+  } finally {
+    return 'fin' + bump();
+  }
+}
+(async () => {
+  const p = leaf(10);
+  leaf(20);
+  const finInline = await fin();
+  const q = leaf(30);
+  const other = 5;
+  await other;
+  const constRead = 4 + 4;
+  const obj = { prop: 9 };
+  const read = (o) => o.prop;
+  if (constRead !== 8 || read(obj) !== 9 || read({ prop: 11 }) !== 11) {
+    throw new Error('caller reads');
+  }
+  const first = await p;
+  const second = await q;
+  const resumed = await gate();
+  const finResumed = await fin();
+  if (finResumed !== 'fin2') throw new Error('resumed fin');
+  leaf(99);
+  const later = leaf(42);
+  const laterVal = await later;
+  out = [first, second, finInline, resumed, laterVal].join(':');
+})();
+0
+"#;
+    assert_eq!(engine.eval_script(source).expect("start"), "0");
+    collect_both(&mut engine);
+    engine.realm_mut().vm.chunks.note_eviction();
+    assert_eq!(
+        engine.eval_script("gates.shift()(2); 0").expect("gate"),
+        "0"
+    );
+    collect_both(&mut engine);
+    assert_eq!(engine.eval_script("out").expect("out"), "10:30:fin2:2:42");
+}
