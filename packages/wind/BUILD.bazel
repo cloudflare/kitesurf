@@ -313,3 +313,4 @@ rust_lint_tests(
         "wind_test262",
     ],
 )
+exports_files(glob(["src/**/*.rs"]), visibility = ["//packages/wind/proofs:__pkg__"])

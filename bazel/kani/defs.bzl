@@ -12,12 +12,15 @@ def kani_proof_test(
         name,
         src,
         srcs = [],
+        extern_crates = {},
+        env_paths = {},
         harnesses = [],
         edition = "2024",
         expect_fail = False,
         expect_output = "",
         concrete_playback = False,
         kani_args = [],
+        kani_timeout = 240,
         size = "medium",
         tags = [],
         **kwargs):
@@ -39,6 +42,15 @@ def kani_proof_test(
         args.extend(["--harness", "'%s'" % harness])
     for arg in kani_args:
         args.extend(["--kani-arg", "'%s'" % arg])
+    args.extend(["--timeout", str(kani_timeout)])
+
+    extra_data = []
+    for crate_name, crate_label in extern_crates.items():
+        args.extend(["--extern-crate", "%s=$(rootpath %s)" % (crate_name, crate_label)])
+        extra_data.append(crate_label)
+    for env_key, path_label in env_paths.items():
+        args.extend(["--env-path", "%s=$(rootpath %s)" % (env_key, path_label)])
+        extra_data.append(path_label)
 
     all_tags = list(tags)
     if "manual" not in all_tags:
@@ -48,7 +60,7 @@ def kani_proof_test(
         name = name,
         srcs = [_RUNNER],
         args = args,
-        data = [_DRIVER, _FILES, src] + srcs,
+        data = [_DRIVER, _FILES, src] + srcs + extra_data,
         exec_properties = for_test(RUST),
         size = size,
         tags = all_tags,
