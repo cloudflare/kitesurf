@@ -417,6 +417,11 @@ impl Vm {
                     if let Some(value) = fast_get_elem(self, obj, key) {
                         pin.set_reg(usize::from(a), value);
                     } else {
+                        let value = super::ic::view_for_in_hint(self, obj, key);
+                        if !value.is_empty() {
+                            pin.set_reg(usize::from(a), value);
+                            continue;
+                        }
                         // Most other keys are the names of plain properties. Those reads need
                         // nothing from memory but the property, and cannot move the registers.
                         let value = super::ic::get_elem_by_name(self, obj, key);

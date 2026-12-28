@@ -99,6 +99,12 @@ macro_rules! ext_arm {
         {
             $pc = $ipc.wrapping_add(2);
             continue;
+        } else if op_byte == ExtOp::ForInNext as u8 || op_byte == ExtOp::ForInStart as u8 {
+            let step = crate::vm::iter::for_in_fast($vm, $pin, $word, payload);
+            if step != 0 {
+                $pc = $ipc.wrapping_offset(step as isize);
+                continue;
+            }
         }
         let at = $pin.index($ipc);
         // A resume that stays in this frame carries a pc the frame has not stored, so the pin

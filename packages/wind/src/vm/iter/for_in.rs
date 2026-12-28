@@ -447,9 +447,26 @@ fn for_in_next_parts(
     Ok((Value::UNDEFINED, true, cursor as i32))
 }
 
+/// Steps or starts a cached `for-in` loop directly from `run_u32` without `vm::ext::exec`'s
+/// frame. Returns the word offset from `ipc` on a hit, or `0` to fall back untouched.
+#[inline(never)]
+pub(crate) fn for_in_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> i32 {
+    let op_byte = (word >> 8) as u8;
+    let arg0 = crate::compiler::bytecode::decode_bx(word);
+    if op_byte == crate::compiler::bytecode::ExtOp::ForInStart as u8 {
+        return if for_in_start_fast(vm, pin, arg0 as u8, payload as u8) {
+            2
+        } else {
+            0
+        };
+    }
+    for_in_next_fast(vm, pin, arg0 as u8, (arg0 >> 8) as u8, payload)
+}
+
 /// Starts a cached plain-object `for-in` loop without `exec_ext`. Returns `false` on a
 /// cache miss, elements, globals, or exotic objects so `for_in_start_register` takes over.
-pub(crate) fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
+#[inline(always)]
+fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
     let source = pin.reg(usize::from(src));
     let d = usize::from(dst);
     if source.is_nullish() {
@@ -544,45 +561,59 @@ fn write_fast_list(
     pin.set_reg(d + 3, Value::from_i32(list_elems.raw() as i32));
 }
 
-/// Steps an unchanged dynamic-shape `for-in` loop in `ext::fast_step`, returning the word
-/// offset from `ipc` (2 to continue, `2 + delta` on exit) or `None` to fall back.
-pub(crate) fn for_in_next_fast(
-    vm: &mut Vm,
-    pin: Pin,
-    val_reg: u8,
-    iter_reg: u8,
-    payload: u32,
-) -> Option<core::num::NonZeroI32> {
+#[inline(always)]
+fn for_in_next_fast(vm: &mut Vm, pin: Pin, val_reg: u8, iter_reg: u8, payload: u32) -> i32 {
     let slot = usize::from(iter_reg);
     let target_val = pin.reg(slot);
-    let done = || core::num::NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32);
     if target_val.is_null() {
-        return done();
+        return 2 + super::super::sign_extend_24(payload) as i32;
     }
-    let cursor = usize::try_from(pin.reg(slot + 1).as_i32()?).ok()?;
-    let target_id = target_val.as_object()?;
-    let elements_id = ElementsId::from_raw(pin.reg(slot + 3).as_i32()? as u32)?;
-    let ElementsKind::PackedValues(items) = vm.heap.elements.get(elements_id)? else {
-        return None;
+    let Some(cursor_i32) = pin.reg(slot + 1).as_i32() else {
+        return 0;
     };
-    let listed = items.first()?.as_i32()?;
+    if cursor_i32 < 0 {
+        return 0;
+    }
+    let cursor = cursor_i32 as usize;
+    let Some(target_id) = target_val.as_object() else {
+        return 0;
+    };
+    let Some(elems_raw) = pin.reg(slot + 3).as_i32() else {
+        return 0;
+    };
+    let Some(elements_id) = ElementsId::from_raw(elems_raw as u32) else {
+        return 0;
+    };
+    let Some(ElementsKind::PackedValues(items)) = vm.heap.elements.get(elements_id) else {
+        return 0;
+    };
+    let Some(listed) = items.first().and_then(|v| v.as_i32()) else {
+        return 0;
+    };
     let shape = vm.heap.shape_of(target_id);
     if listed != shape.0 as i32 {
         if listed == NO_SHAPE_I32 {
-            return None;
+            return 0;
         }
-        return for_in_next_other(vm, pin, val_reg, iter_reg, payload);
+        return for_in_next_other(vm, pin, val_reg, iter_reg, payload)
+            .map_or(0, core::num::NonZeroI32::get);
     }
-    let Some(&[key, offset]) = items.get(cursor..cursor + 2) else {
+    let next = cursor + 2;
+    let Some(&[key, offset]) = items.get(cursor..next) else {
         if cursor >= items.len() {
-            pin.set_reg(slot, Value::NULL);
-            pin.set_reg(slot + 2, Value::UNDEFINED);
-            return done();
+            write_fast_empty(pin, slot);
+            return 2 + super::super::sign_extend_24(payload) as i32;
         }
-        return None;
+        return 0;
     };
-    let key_id = key.as_string()?;
-    pin.set_reg(slot + 1, Value::from_i32((cursor + 2) as i32));
+    let Some(key_id) = key.as_string() else {
+        return 0;
+    };
+    if next >= items.len() {
+        write_fast_empty(pin, slot);
+    } else {
+        pin.set_reg(slot + 1, Value::from_i32(next as i32));
+    }
     if let Some(off) = offset.as_i32()
         && off >= 0
     {
@@ -590,7 +621,7 @@ pub(crate) fn for_in_next_fast(
         vm.name_lists.set_hint(shape, key_id, off as u16, gc);
     }
     pin.set_reg(usize::from(val_reg), key);
-    core::num::NonZeroI32::new(2)
+    2
 }
 
 #[inline(never)]
@@ -626,15 +657,18 @@ fn for_in_next_other(
             return None;
         }
         if cursor >= items.len() {
-            pin.set_reg(slot, Value::NULL);
-            pin.set_reg(slot + 2, Value::UNDEFINED);
+            write_fast_empty(pin, slot);
             return done;
         }
         let &[key, pos_val] = items.get(cursor..cursor + 2)? else {
             return None;
         };
         let key_id = key.as_string()?;
-        pin.set_reg(slot + 1, Value::from_i32((cursor + 2) as i32));
+        if cursor + 2 >= items.len() {
+            write_fast_empty(pin, slot);
+        } else {
+            pin.set_reg(slot + 1, Value::from_i32((cursor + 2) as i32));
+        }
         if let Some(pos) = pos_val.as_i32()
             && pos >= 0
         {
@@ -650,8 +684,7 @@ fn for_in_next_other(
             return None;
         };
         if cursor >= items.len() {
-            pin.set_reg(slot, Value::NULL);
-            pin.set_reg(slot + 2, Value::UNDEFINED);
+            write_fast_empty(pin, slot);
             return done;
         }
         let &[key, idx_val] = items.get(cursor..cursor + 2)? else {
@@ -668,7 +701,11 @@ fn for_in_next_other(
         {
             return None;
         }
-        pin.set_reg(slot + 1, Value::from_i32((cursor + 2) as i32));
+        if cursor + 2 >= items.len() {
+            write_fast_empty(pin, slot);
+        } else {
+            pin.set_reg(slot + 1, Value::from_i32((cursor + 2) as i32));
+        }
         let gc = vm.heap.gc_count() as u32;
         vm.name_lists.set_index_hint(key_id, idx, gc);
         pin.set_reg(usize::from(val_reg), key);
@@ -686,20 +723,22 @@ fn for_in_next_other(
             return None;
         }
         if cursor >= items.len() {
-            pin.set_reg(slot, Value::NULL);
-            pin.set_reg(slot + 2, Value::UNDEFINED);
+            write_fast_empty(pin, slot);
             return done;
         }
         let key = *items.get(cursor)?;
-        pin.set_reg(slot + 1, Value::from_i32((cursor + 1) as i32));
+        if cursor + 1 >= items.len() {
+            write_fast_empty(pin, slot);
+        } else {
+            pin.set_reg(slot + 1, Value::from_i32((cursor + 1) as i32));
+        }
         pin.set_reg(usize::from(val_reg), key);
         return core::num::NonZeroI32::new(2);
     }
     if listed >= 0 {
         let len = vm.heap.elements.len(elements_id) as usize;
         if cursor >= len {
-            pin.set_reg(slot, Value::NULL);
-            pin.set_reg(slot + 2, Value::UNDEFINED);
+            write_fast_empty(pin, slot);
             return done;
         }
         let (word0, word1, word3) = vm.heap.array_header_words(target_id)?;
@@ -724,7 +763,11 @@ fn for_in_next_other(
             if shape.is_dynamic()
                 && let Some(s) = super::super::ic::place(vm, shape, atom)
             {
-                pin.set_reg(slot + 1, Value::from_i32((c + 2) as i32));
+                if c + 2 >= len {
+                    write_fast_empty(pin, slot);
+                } else {
+                    pin.set_reg(slot + 1, Value::from_i32((c + 2) as i32));
+                }
                 if !s.flags.is_accessor() {
                     let gc = vm.heap.gc_count() as u32;
                     vm.name_lists.set_hint(shape, key_id, s.offset, gc);
@@ -733,7 +776,11 @@ fn for_in_next_other(
                 return core::num::NonZeroI32::new(2);
             }
             if shape == ShapeId::DICT && vm.heap.dicts.get_raw(aux)?.contains_key(atom) {
-                pin.set_reg(slot + 1, Value::from_i32((c + 2) as i32));
+                if c + 2 >= len {
+                    write_fast_empty(pin, slot);
+                } else {
+                    pin.set_reg(slot + 1, Value::from_i32((c + 2) as i32));
+                }
                 pin.set_reg(usize::from(val_reg), key);
                 return core::num::NonZeroI32::new(2);
             }
@@ -750,8 +797,7 @@ fn for_in_next_other(
             }
             c += 2;
         }
-        pin.set_reg(slot, Value::NULL);
-        pin.set_reg(slot + 2, Value::UNDEFINED);
+        write_fast_empty(pin, slot);
         return done;
     }
     None
