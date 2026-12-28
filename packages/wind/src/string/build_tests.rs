@@ -970,3 +970,25 @@ fn join_add_fast_handles_medium_f64_and_shallow_ropes() {
         ))
     );
 }
+
+#[test]
+fn short_template_inline_boundary_and_js_conversion_order() {
+    let mut arena = StringArena::new();
+    let p63 = Value::from_string(arena.intern_latin1(&[b'a'; TEMPLATE_INLINE - 1]));
+    let p62 = Value::from_string(arena.intern_latin1(&[b'a'; TEMPLATE_INLINE - 2]));
+    for (pad, n, want) in [(p63, 9, 64), (p63, 10, 65), (p62, 99, 64), (p62, 100, 65)] {
+        let id = arena.short_template(&[pad, Value::from_i32(n)]).expect("t");
+        assert_eq!(arena.len(id), want);
+    }
+    let source = r#"(() => {
+        const log = [], s = Symbol("s");
+        const a = { toString() { log.push("a"); return "A"; } };
+        const c = { toString() { log.push("c"); return "C"; } };
+        let err = "";
+        try { `${a}-${s}-${c}`; } catch (e) { err = e.name; }
+        const ok = `${a}-${-0}-${1.5}-${NaN}-\u03b1-\u{1f600}-${"z".repeat(300)}`;
+        return [err, log.join(","), ok.length, ok.slice(0, 17)].join("|");
+    })()"#;
+    let want = "TypeError|a,a|317|A-0-1.5-NaN-\u{3b1}-\u{1f600}-";
+    assert_eq!(crate::eval_fresh(source).as_deref(), Ok(want));
+}
