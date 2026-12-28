@@ -3933,8 +3933,13 @@ function __ksBridgeInherited(recv, handle) {
   if (recv === null || (typeof recv !== "object" && typeof recv !== "function")) return true;
   return __ksOurV8.get(recv) !== handle;
 }
+// Functions never hold a lease. A class inherits from its superclass proxy, so a missed read on
+// one would run every ancestor's traps, and each of those would walk the rest again.
+function __ksShellLeaseOf(target) {
+  return typeof target === "function" ? undefined : target[__ksShellLease];
+}
 function __ksBridgeTrapGet(target, key, recv) {
-  const sl = target[__ksShellLease];
+  const sl = __ksShellLeaseOf(target);
   let isFn;
   let handle;
   let lease;
@@ -4250,7 +4255,7 @@ function __ksBridgeTrapGet(target, key, recv) {
   return sv;
 }
 function __ksBridgeTrapSet(target, key, val, recv) {
-  const sl = target[__ksShellLease];
+  const sl = __ksShellLeaseOf(target);
   let isFn;
   let handle;
   let lease;
@@ -4545,7 +4550,7 @@ function __ksBridgeTrapSet(target, key, val, recv) {
   );
 }
 function __ksBridgeTrapHas(target, key) {
-  const sl = target[__ksShellLease];
+  const sl = __ksShellLeaseOf(target);
   let isFn;
   let handle;
   let lease;
@@ -4615,7 +4620,7 @@ function __ksBridgeTrapHas(target, key) {
   return found;
 }
 function __ksBridgeTrapOwnKeys(target) {
-  const sl = target[__ksShellLease];
+  const sl = __ksShellLeaseOf(target);
   let isFn;
   let handle;
   let lease;
@@ -4653,7 +4658,7 @@ function __ksBridgeTrapOwnKeys(target) {
   return keys;
 }
 function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
-  const sl = target[__ksShellLease];
+  const sl = __ksShellLeaseOf(target);
   let isFn;
   let handle;
   let lease;
@@ -4778,7 +4783,7 @@ function __ksBridgeTrapGetOwnPropertyDescriptor(target, key) {
   return d;
 }
 function __ksBridgeTrapGetPrototypeOf(target) {
-  const sl = target[__ksShellLease];
+  const sl = __ksShellLeaseOf(target);
   let isFn;
   let handle;
   let lease;

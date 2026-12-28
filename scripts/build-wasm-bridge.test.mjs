@@ -2181,6 +2181,28 @@ function targetForHandle(env, handle) {
   return shell;
 }
 
+test("proxy traps never read a function target through its superclass chain", () => {
+  const { env } = loadBridgePreamble();
+  const reads = [];
+  const superclass = new Proxy(function () {}, {
+    get(target, key) {
+      reads.push(key);
+      return Reflect.get(target, key);
+    },
+  });
+  const shell = function () {};
+  Object.setPrototypeOf(shell, superclass);
+  env.__ksOurV8.set(shell, 7);
+
+  env.__ksBridgeTrapGet(shell, "prop", undefined);
+  env.__ksBridgeTrapSet(shell, "prop", 1, undefined);
+  env.__ksBridgeTrapHas(shell, "prop");
+  env.__ksBridgeTrapOwnKeys(shell);
+  env.__ksBridgeTrapGetOwnPropertyDescriptor(shell, "prop");
+  env.__ksBridgeTrapGetPrototypeOf(shell);
+  assert.deepEqual(reads, []);
+});
+
 test("v8-to-boa lease serves repeated reads without crossing", () => {
   const { env, state } = loadBridgePreamble();
   const handle = 7;
