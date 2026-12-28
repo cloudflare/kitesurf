@@ -240,9 +240,6 @@ impl<'a> Raster<'a> {
         // written pixels and their highest depth are tracked per block and merged below.
         let track = write_depth && self.hiz_track;
         if self.cache.is_none() {
-            if self.f32_flush_kind != 0 {
-                VRS_F32_FLUSH[usize::from(self.f32_flush_kind == 2)](self);
-            }
             return;
         }
         let rows = self.batch.vrs_rows;

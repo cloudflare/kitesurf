@@ -137,19 +137,6 @@ pub(super) fn cold_flush_f32_additive(r: &mut Raster<'_>, alive: u32, early: u32
 pub(super) const F32_TARGET_FLUSH: [ColdFlushFn; 2] =
     [cold_flush_f32_opaque, cold_flush_f32_additive];
 
-pub(super) type VrsF32FlushFn = for<'a, 'b> fn(&'a mut Raster<'b>);
-
-pub(super) fn cold_vrs_f32_opaque(r: &mut Raster<'_>) {
-    r.flush_vrs_f32::<false>();
-}
-
-pub(super) fn cold_vrs_f32_additive(r: &mut Raster<'_>) {
-    r.flush_vrs_f32::<true>();
-}
-
-/// `0` = opaque, `1` = additive.
-pub(super) const VRS_F32_FLUSH: [VrsF32FlushFn; 2] = [cold_vrs_f32_opaque, cold_vrs_f32_additive];
-
 /// Runtime-indexed VRS cache flush dispatch, keeping the opaque and blend commit loops
 /// out of `cold_flush_vrs` so its frame and code stay small.
 pub(super) type VrsCacheFlushFn = for<'a, 'b, 'c, 'd> fn(

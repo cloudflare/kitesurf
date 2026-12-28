@@ -808,10 +808,10 @@ pub(super) fn rgba32f_untested_overlapping_additive_matches_generic() {
     ] {
         let mut st = state(w, h);
         st.blend = blend;
-        for vrs in [false, true] {
+        {
             let mut fast = make();
             let mut raster = Rasterizer::new();
-            raster.set_vrs_2x2(vrs);
+            raster.set_vrs_2x2(false);
             let mut vm = ShaderVm::new();
             raster.draw_primitives(
                 PrimitiveMode::Triangles,
@@ -823,19 +823,10 @@ pub(super) fn rgba32f_untested_overlapping_additive_matches_generic() {
                 &mut fast,
                 &mut vm,
             );
-            assert!(
-                raster.f32_fast_flushes > 0,
-                "{label} vrs={vrs}: fast float flush"
-            );
+            assert!(raster.f32_fast_flushes > 0, "{label}: fast float flush");
             let mut reference = make();
             let mut ref_raster = Rasterizer::new();
-            ref_raster.set_vrs_2x2(vrs);
-            let ref_st = if vrs {
-                ref_raster.force_vrs_generic = true;
-                st
-            } else {
-                generic_state(st)
-            };
+            let ref_st = generic_state(st);
             let mut ref_vm = ShaderVm::new();
             ref_raster.draw_primitives(
                 PrimitiveMode::Triangles,
@@ -847,74 +838,8 @@ pub(super) fn rgba32f_untested_overlapping_additive_matches_generic() {
                 &mut reference,
                 &mut ref_vm,
             );
-            assert_same_f32_target(&fast, &reference, &format!("{label} vrs={vrs}"));
+            assert_same_f32_target(&fast, &reference, label);
         }
-    }
-}
-
-/// 2x2 VRS runs on float targets for opaque and additive draws: per-pixel depth and
-/// silhouette stay exact while colour only drifts to the quad-centre sample.
-#[test]
-pub(super) fn rgba32f_vrs_matches_exact_for_opaque_and_additive() {
-    let prog = program(VS_VARY, FS_SMOOTH);
-    assert!(prog.fs.reflection.trivial.is_none());
-    let verts = smooth_triangle();
-    let (w, h) = (48u32, 48u32);
-    let mut st = state(w, h);
-    st.depth = depth_state();
-    for additive in [false, true] {
-        let mut state = st;
-        if additive {
-            state.blend = one_one_blend();
-        }
-        let make = || {
-            let mut t = f32_target(w, h);
-            if additive {
-                if let Some(v) = t.colors[0].as_mut().and_then(ColorPlane::as_f32_mut) {
-                    for px in v.chunks_exact_mut(4) {
-                        px.copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
-                    }
-                }
-            }
-            t
-        };
-        let mut exact = make();
-        let (_, _, exact_pushed) = draw_f32_target(&mut exact, &prog, &state, &verts, false, false);
-        assert_eq!(exact_pushed, 0);
-        let mut vrs = make();
-        let (_, flushes, pushed) = draw_f32_target(&mut vrs, &prog, &state, &verts, true, false);
-        assert!(pushed > 0, "Rgba32F VRS must queue quad centres");
-        assert!(flushes > 0, "Rgba32F VRS must take the float flush");
-        let depth_bits = |t: &RenderTarget| {
-            t.depth
-                .as_ref()
-                .map(|d| d.iter().map(|z| z.to_bits()).collect::<Vec<_>>())
-        };
-        assert_eq!(
-            depth_bits(&exact),
-            depth_bits(&vrs),
-            "VRS depth is not per-pixel"
-        );
-        let (ef, vf) = (f32_plane(&exact), f32_plane(&vrs));
-        let floor = if additive { 0.4 } else { 0.0 };
-        let mut max_diff = 0.0f32;
-        for (idx, (ep, vp)) in ef.chunks_exact(4).zip(vf.chunks_exact(4)).enumerate() {
-            let covered = ep[3] > floor;
-            assert_eq!(covered, vp[3] > floor, "VRS changed silhouette at {idx}");
-            if !covered {
-                let eb: [u32; 4] = core::array::from_fn(|c| ep[c].to_bits());
-                let vb: [u32; 4] = core::array::from_fn(|c| vp[c].to_bits());
-                assert_eq!(eb, vb, "VRS wrote outside at {idx}");
-                continue;
-            }
-            for c in 0..4 {
-                max_diff = max_diff.max((ep[c] - vp[c]).abs());
-            }
-        }
-        assert!(
-            max_diff < 0.05,
-            "VRS colour drift {max_diff} too high (additive={additive})"
-        );
     }
 }
 

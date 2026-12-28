@@ -599,11 +599,10 @@ impl<'a> Raster<'a> {
             && !ctx.program.fs.uses_explicit_derivatives()
             && !ctx.samplers.has_vrs_incompatible_sampler()
             && fragment_vrs_eligible(ctx.program)
-            && ((cache.is_some()
-                && !ctx.uses_discard
-                && !ctx.frag_depth
-                && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None))
-                || (f32_single && (f32_opaque || f32_additive)));
+            && cache.is_some()
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None);
         // A mipmapped draw whose `Sample2D` calls all read one varying UV pair computes analytic
         // per-lane LOD and stays on tight 2x2 VRS; any other mipmapped or dual-filter draw packs
         // as 4x4 super-quads of 2-pixel-spaced centres.

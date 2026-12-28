@@ -1320,7 +1320,7 @@ fn rgba32f_bits(t: &RenderTarget, w: u32, x: usize, y: usize) -> [u32; 4] {
 }
 
 /// Flat varyings must deliver every 32-bit pattern unchanged, including NaN-like integers,
-/// `-0.0`, and signaling-NaN bits, across tiled, untiled, VRS, depth, rect, and clip paths.
+/// `-0.0`, and signaling-NaN bits, across tiled, untiled, depth, rect, and clip paths.
 #[test]
 pub(super) fn flat_varying_transport_preserves_exact_bits() {
     let bits = [0x7fff_ffffu32, 0x8000_0000, 0xffff_ffff, 0x7f80_0001];
@@ -1334,7 +1334,6 @@ pub(super) fn flat_varying_transport_preserves_exact_bits() {
     for (vrs, untiled, depth) in [
         (false, false, false),
         (false, true, false),
-        (true, false, false),
         (false, false, true),
     ] {
         let (t, _) = render_flat_bits(&tri, w, h, vrs, untiled, depth);
@@ -1358,7 +1357,7 @@ pub(super) fn flat_varying_transport_preserves_exact_bits() {
         flat_bits_vertex(1.0, 1.0, 0.0, 1.0, bits),
         flat_bits_vertex(-1.0, 1.0, 0.0, 1.0, bits),
     ];
-    for (vrs, untiled) in [(false, false), (true, false), (false, true)] {
+    for (vrs, untiled) in [(false, false), (false, true)] {
         let (t, raster) = render_flat_bits(&quad, w, h, vrs, untiled, false);
         if !vrs {
             assert_eq!(raster.tris.len(), 1, "rect pair must collapse");

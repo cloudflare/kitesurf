@@ -2005,7 +2005,7 @@ mod untested_tests {
     use super::*;
     use crate::shader::compile_and_link;
     use crate::shader::ir::{GlApi, NullSampler};
-    use crate::target::{ColorFormat, ColorPlane, DepthState, StencilState};
+    use crate::target::{DepthState, StencilState};
 
     const VS_VARY: &str = r#"
 precision highp float;
@@ -2095,141 +2095,6 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
             tested.primary_rgba8().unwrap(),
             "untested VRS must match depth-tested VRS bit for bit"
         );
-    }
-
-    const VS_AFFINE_V: &str = r#"#version 300 es
-precision highp float;
-in vec2 a_pos;
-in float a_v;
-out float v;
-void main() { v = a_v; gl_Position = vec4(a_pos, 0.0, 1.0); }
-"#;
-
-    const FS_AFFINE_V: &str = r#"#version 300 es
-precision highp float;
-in float v;
-out vec4 fragColor;
-void main() { fragColor = vec4(v, 0.0, 0.0, 1.0); }
-"#;
-
-    fn varying_v(x: f32, y: f32, v: f32) -> ClipVertex {
-        let mut varyings = [0.0; MAX_VARYING_SLOTS];
-        varyings[0] = v;
-        ClipVertex {
-            clip: [x, y, 0.0, 1.0],
-            point_size: 1.0,
-            varyings,
-        }
-    }
-
-    /// Fullscreen quad with `v` constant across every scanline on both triangles:
-    /// triangle 1 has `v = [0, 0, 1]` and triangle 2 has `v = [0, 1, 1]`.
-    fn fullscreen_quad_v() -> [ClipVertex; 6] {
-        [
-            varying_v(-1.0, -1.0, 0.0),
-            varying_v(1.0, -1.0, 0.0),
-            varying_v(-1.0, 1.0, 1.0),
-            varying_v(1.0, -1.0, 0.0),
-            varying_v(1.0, 1.0, 1.0),
-            varying_v(-1.0, 1.0, 1.0),
-        ]
-    }
-
-    fn render_affine_v(w: u32, h: u32, vrs: bool, force_generic: bool) -> (RenderTarget, usize) {
-        let prog =
-            compile_and_link(VS_AFFINE_V, FS_AFFINE_V, GlApi::WebGl2, &[]).expect("program links");
-        let mut t =
-            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("target");
-        let st = DrawState {
-            viewport: Rect {
-                x: 0,
-                y: 0,
-                w: w as i32,
-                h: h as i32,
-            },
-            ..DrawState::default()
-        };
-        let mut r = Rasterizer::new();
-        r.set_vrs_2x2(vrs);
-        r.set_force_vm(true);
-        r.set_front_to_back_sort(false);
-        r.force_vrs_generic = force_generic;
-        let mut vm = ShaderVm::new();
-        r.draw_primitives(
-            PrimitiveMode::Triangles,
-            &fullscreen_quad_v(),
-            &prog,
-            &[],
-            &NullSampler,
-            &st,
-            &mut t,
-            &mut vm,
-        );
-        (t, r.vrs_quads_pushed)
-    }
-
-    /// Both fullscreen-quad triangles step `v` as a horizontal plane: every covered
-    /// 32x32 tile row holds all 16 VRS quads at one bit-identical `v`, and every 2x2
-    /// quad broadcasts one centre sample to all four pixels.
-    #[test]
-    pub(super) fn affine_fullscreen_quad_vrs_v_constant_across_scanlines() {
-        let (w, h) = (64u32, 64u32);
-        let (t, pushed) = render_affine_v(w, h, true, false);
-        assert!(
-            pushed >= (w * h / 4) as usize,
-            "VRS must queue quad centres"
-        );
-        let ColorPlane::Rgba32F(plane) = t.colors[0].as_ref().expect("plane") else {
-            panic!("expected Rgba32F target");
-        };
-        // Tile (0,32) is covered by triangle 1 and tile (32,0) by triangle 2; each has
-        // 16 scanlines of 16 VRS quads, all sharing one bit-exact `v` per scanline.
-        for &(tx, ty) in &[(0usize, 32usize), (32, 0)] {
-            for y in ty..ty + 32 {
-                let first = plane[(y * w as usize + tx) * 4].to_bits();
-                for x in tx..tx + 32 {
-                    let idx = (y * w as usize + x) * 4;
-                    assert_eq!(
-                        plane[idx].to_bits(),
-                        first,
-                        "tile ({tx},{ty}) row {y} x {x} v drifted"
-                    );
-                }
-            }
-            for qy in (ty..ty + 32).step_by(2) {
-                for qx in (tx..tx + 32).step_by(2) {
-                    let first = plane[(qy * w as usize + qx) * 4].to_bits();
-                    for (dx, dy) in [(1, 0), (0, 1), (1, 1)] {
-                        let idx = ((qy + dy) * w as usize + qx + dx) * 4;
-                        assert_eq!(
-                            plane[idx].to_bits(),
-                            first,
-                            "quad ({qx},{qy}) pixel ({dx},{dy}) not broadcast"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// The affine VRS plane path stays within one ULP of the generic barycentric VRS
-    /// path on raw f32 varyings and packs the same RGBA8 bytes.
-    #[test]
-    pub(super) fn affine_fullscreen_quad_vrs_matches_generic_vrs() {
-        let (w, h) = (64u32, 64u32);
-        let (fast, _) = render_affine_v(w, h, true, false);
-        let (generic, _) = render_affine_v(w, h, true, true);
-        let ColorPlane::Rgba32F(a) = fast.colors[0].as_ref().expect("plane") else {
-            panic!("expected Rgba32F target");
-        };
-        let ColorPlane::Rgba32F(b) = generic.colors[0].as_ref().expect("plane") else {
-            panic!("expected Rgba32F target");
-        };
-        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
-            let delta = (i64::from(x.to_bits()) - i64::from(y.to_bits())).abs();
-            assert!(delta <= 1, "lane {i}: {x} vs {y} differs by {delta} ULP");
-            assert_eq!(pack_u8(*x), pack_u8(*y), "lane {i} packs differently");
-        }
     }
 
     fn plane_state(w: u32, h: u32) -> DrawState {
@@ -2737,7 +2602,6 @@ void main() {
 
     #[derive(Clone, Copy)]
     struct VrsOpts {
-        f32_target: bool,
         depth_test: bool,
         vrs: bool,
         force_generic: bool,
@@ -2751,11 +2615,7 @@ void main() {
         state: DrawState,
         opts: VrsOpts,
     ) -> (RenderTarget, usize) {
-        let mut t = if opts.f32_target {
-            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("target")
-        } else {
-            RenderTarget::new(w, h, opts.depth_test, false).expect("target")
-        };
+        let mut t = RenderTarget::new(w, h, opts.depth_test, false).expect("target");
         let mut st = state;
         if opts.depth_test {
             st.depth = DepthState {
@@ -2806,21 +2666,8 @@ void main() {
         );
     }
 
-    fn assert_rgba32f_bits_equal(a: &RenderTarget, b: &RenderTarget) {
-        let ColorPlane::Rgba32F(pa) = a.colors[0].as_ref().expect("plane a") else {
-            panic!("expected Rgba32F target");
-        };
-        let ColorPlane::Rgba32F(pb) = b.colors[0].as_ref().expect("plane b") else {
-            panic!("expected Rgba32F target");
-        };
-        assert_eq!(pa.len(), pb.len());
-        for (i, (x, y)) in pa.iter().zip(pb.iter()).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "lane {i}: {x} vs {y}");
-        }
-    }
-
     /// A perspective triangle covering whole aligned tiles takes the covered barycentric VRS
-    /// strip; RGBA8 and Rgba32F output must stay bit-identical to the generic VRS walk.
+    /// strip and must stay bit-identical to the generic VRS walk.
     #[test]
     pub(super) fn perspective_covered_tile_vrs_matches_generic_vrs() {
         let prog =
@@ -2833,9 +2680,8 @@ void main() {
             ndc_vertex(6.0, -3.0, 1.7, [0.85, 0.55, 0.25, 0.0]),
             ndc_vertex(-3.0, 6.0, 1.4, [0.45, 0.95, 0.65, 0.0]),
         ];
-        for f32_target in [false, true] {
+        {
             let opts = VrsOpts {
-                f32_target,
                 depth_test: false,
                 vrs: true,
                 force_generic: false,
@@ -2854,11 +2700,7 @@ void main() {
             );
             assert_eq!(pushed, (w * h / 4) as usize, "every quad must shade once");
             assert_eq!(pushed, ref_pushed);
-            if f32_target {
-                assert_rgba32f_bits_equal(&fast, &reference);
-            } else {
-                assert_rgba8_bits_equal(&fast, &reference);
-            }
+            assert_rgba8_bits_equal(&fast, &reference);
         }
     }
 
@@ -2876,7 +2718,6 @@ void main() {
             ndc_vertex(-3.0, 6.0, 1.0, [0.3, 0.8, 0.5, 0.0]),
         ];
         let opts = VrsOpts {
-            f32_target: false,
             depth_test: false,
             vrs: true,
             force_generic: false,
@@ -2918,7 +2759,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: false,
                 vrs: true,
                 force_generic: false,
@@ -2931,7 +2771,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: true,
                 vrs: true,
                 force_generic: false,
@@ -2970,7 +2809,6 @@ void main() {
         let st = vrs_draw_state(w, h);
         let verts = flat_id_verts(w, h);
         let opts = VrsOpts {
-            f32_target: false,
             depth_test: false,
             vrs: true,
             force_generic: false,
@@ -3010,7 +2848,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: true,
                 vrs: true,
                 force_generic: false,
@@ -3023,7 +2860,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: true,
                 vrs: false,
                 force_generic: false,
@@ -3118,7 +2954,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: false,
                 vrs: true,
                 force_generic: false,
@@ -3131,7 +2966,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: false,
                 vrs: false,
                 force_generic: false,
@@ -3224,7 +3058,6 @@ void main() {
             h,
             st,
             VrsOpts {
-                f32_target: false,
                 depth_test: false,
                 vrs: true,
                 force_generic: false,
