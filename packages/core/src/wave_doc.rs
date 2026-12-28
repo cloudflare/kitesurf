@@ -297,6 +297,8 @@ pub struct WaveDoc {
     /// Every delivered image by resolved URL. Backgrounds and masks paint from here, so it
     /// must not matter whether an `<img>` or a CSS image asked for the URL first.
     pub image_cache: FxHashMap<Arc<str>, CoreImageData>,
+    /// Image URLs fetched cross-origin. Drawing one of them taints a canvas.
+    pub opaque_image_urls: FxHashSet<Arc<str>>,
     pub(crate) image_costs: ImageCosts,
     pub canvas_images: FxHashMap<NodeId, CoreRasterImage>,
     pub iframe_images: FxHashMap<NodeId, CoreRasterImage>,
@@ -566,6 +568,7 @@ impl WaveDoc {
             plan_style_cache: None,
             images: FxHashMap::default(),
             image_cache: FxHashMap::default(),
+            opaque_image_urls: FxHashSet::default(),
             image_costs: ImageCosts::default(),
             canvas_images: FxHashMap::default(),
             iframe_images: FxHashMap::default(),
@@ -2741,6 +2744,7 @@ impl WaveDoc {
         let in_elements = self.image_node_urls.values().map(|url| &**url);
         let used = in_elements.chain(in_styles.iter().map(String::as_str));
         for url in self.image_costs.sweep(&used.collect()) {
+            self.opaque_image_urls.remove(&url);
             self.image_cache.remove(&url);
         }
     }

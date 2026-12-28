@@ -547,6 +547,12 @@ pub fn drop_pending(provider: &KitesurfNetProvider, request_id: u32) -> Option<&
     Some(kind)
 }
 
+/// The URL of a pending request, leaving the request in place.
+pub fn pending_url(provider: &KitesurfNetProvider, request_id: u32) -> Option<String> {
+    let pending = provider.pending.lock().ok()?;
+    pending.get(&request_id).map(|request| request.url.clone())
+}
+
 fn settle_unfetchable(handler: Box<dyn NetHandler>, url: String, kind: &str) {
     if matches!(kind, "Font" | "Stylesheet") {
         handler.bytes(url, Bytes::new());

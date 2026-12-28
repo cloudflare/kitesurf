@@ -1998,7 +1998,7 @@ function buildContextImpl(canvas: CanvasHost) {
     // Resolve source type and URL from wasm instead of trusting page-writable wrapper attributes.
     const id = Reflect.get(img, "_id");
     if (typeof id !== "number" || id < 0 || foreignHandle(img)) return null;
-    let info: { kind: string; src: string } | null;
+    let info: { kind: string; src: string; opaque: boolean } | null;
     try {
       info = dom.canvasSourceInfo(id);
     } catch {
@@ -2009,7 +2009,12 @@ function buildContextImpl(canvas: CanvasHost) {
     }
     if (info.kind === "canvas") return { id, kind: "canvas" };
     if (info.kind === "img") {
-      return { id, kind: "img", oc: isImgOriginClean(id, info.src), src: info.src };
+      return {
+        id,
+        kind: "img",
+        oc: !info.opaque && isImgOriginClean(id, info.src),
+        src: info.src,
+      };
     }
     return null;
   }

@@ -608,6 +608,7 @@ type FetchResult =
       ok: true;
       bytes: Uint8Array;
       opaqueImage: OpaqueImage | null;
+      opaque: boolean;
       cors: "clean" | "opaque";
       fontKey: string;
     }
@@ -642,6 +643,7 @@ const inflightFetches = new Map<string, SharedFetch>();
 // Captured before page scripts: the wasm renderer methods receive the private resource bytes.
 const nativeDeliverResource = DomHandle.prototype.deliverResource;
 const nativeDeliverFontResource = DomHandle.prototype.deliverFontResource;
+const nativeMarkImageOpaque = DomHandle.prototype.markImageOpaque;
 
 async function doRealFetch(
   url: string,
@@ -717,10 +719,15 @@ async function doRealFetch(
         `[ks-fetch] slow fetch: ${fetchMs}ms (headers=${headersMs}ms slot=${slotMs}ms) kind=${kind} url=${url}`,
       );
     }
+    const opaqueImage = readOpaqueImage(response);
     return {
       ok: true,
       bytes,
-      opaqueImage: readOpaqueImage(response),
+      opaqueImage,
+      opaque:
+        opaqueImage !== null ||
+        (kind === "Image" &&
+          responseHeaderGet(response, KITESURF_CORS_VERDICT_HEADER) === "opaque"),
       cors,
       fontKey: readFontKey(response),
     };
@@ -1007,6 +1014,9 @@ export async function fetchResource(
     if (dom && deliverResource) {
       const deliverBytes = (): boolean => {
         const opaque = result.opaqueImage;
+        if (kind === "Image" && result.opaque) {
+          if (!nativeApply(nativeMarkImageOpaque, dom, [id])) return false;
+        }
         if (opaque && dom.deliverResourceMeta) {
           return dom.deliverResourceMeta(id, opaque.key, opaque.w, opaque.h);
         }

@@ -1349,10 +1349,13 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           // engine, which parses it with usvg for its intrinsic size. Failing it
           // here made every cross-origin SVG icon zero-sized and a load error.
           // https://html.spec.whatwg.org/multipage/images.html#sourcing-out-of-band-images
+          const headers = scrubKitesurfNamespace(exposeHeaders(out.headers));
+          // The page only gets the intrinsic size of this cross-origin body, so it taints a canvas.
+          headers.set(KITESURF_CORS_VERDICT_HEADER, "opaque");
           return new Response(body, {
             status: out.status,
             statusText: out.statusText,
-            headers: scrubKitesurfNamespace(exposeHeaders(out.headers)),
+            headers,
           });
         }
         console.warn(

@@ -71,7 +71,7 @@ impl DomHandle {
 
     #[wasm_bindgen(
         js_name = "canvasSourceInfo",
-        unchecked_return_type = "{ kind: \"canvas\" | \"img\"; src: string } | null"
+        unchecked_return_type = "{ kind: \"canvas\" | \"img\"; src: string; opaque: boolean } | null"
     )]
     pub fn canvas_source_info(&self, node_id: u32) -> Result<JsValue, JsError> {
         let Some(internal_id) = self.resolve_node_id(node_id) else {
@@ -94,9 +94,15 @@ impl DomHandle {
         struct SourceInfo<'a> {
             kind: &'static str,
             src: &'a str,
+            opaque: bool,
         }
         let src = doc.attr(internal_id, &local_name!("src")).unwrap_or("");
-        let result = crate::json_js::to_js(&SourceInfo { kind, src });
+        let opaque = kind == "img"
+            && doc
+                .image_node_urls
+                .get(&internal_id)
+                .is_some_and(|url| doc.opaque_image_urls.contains(url));
+        let result = crate::json_js::to_js(&SourceInfo { kind, src, opaque });
         drop(doc);
         result
     }
@@ -116,6 +122,13 @@ impl DomHandle {
             let doc = doc_cell.try_borrow().ok()?;
             let element = doc.element(internal_id)?;
             if element.local_name != local_name!("img") {
+                return None;
+            }
+            if doc
+                .image_node_urls
+                .get(&internal_id)
+                .is_some_and(|url| doc.opaque_image_urls.contains(url))
+            {
                 return None;
             }
             match doc.images.get(&internal_id)? {

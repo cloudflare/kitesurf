@@ -111,6 +111,19 @@ impl DomHandle {
         self.deliver_inner(request_id, bytes, 0, None)
     }
 
+    /// Record that the pending image request is cross-origin, so drawing it taints a canvas.
+    #[wasm_bindgen(js_name = "markImageOpaque")]
+    pub fn mark_image_opaque(&self, request_id: u32) -> bool {
+        let Some(url) = crate::resources::net::pending_url(&self.net_provider, request_id) else {
+            return false;
+        };
+        let Ok(mut d) = self.doc.try_borrow_mut() else {
+            return false;
+        };
+        d.opaque_image_urls.insert(url.into());
+        true
+    }
+
     #[wasm_bindgen(js_name = "deliverResourceMeta")]
     pub fn deliver_resource_meta(
         &self,
