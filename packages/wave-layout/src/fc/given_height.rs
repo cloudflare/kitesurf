@@ -9,8 +9,8 @@ use super::LayoutCtx;
 use crate::box_tree::{BoxKind, BoxNode};
 use crate::context::ConstraintSpace;
 use crate::style_extract::{
-    BoxStyle, FlexDirection, FlexWrap, GridTrackList, LengthPct, LengthPctAuto, PositionKind,
-    TrackSize,
+    AlignValue, BoxStyle, FlexDirection, FlexWrap, GridTrackList, LengthPct, LengthPctAuto,
+    PositionKind, TrackSize,
 };
 use crate::BoxId;
 
@@ -19,6 +19,8 @@ thread_local! {
     /// Lay every item out again at its final size, as if all of them noticed. A page has to look
     /// the same with that.
     pub(crate) static ALWAYS_NOTICED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Own-height answers computed in tests, to check that the memo is used.
+    static MEMO_MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the box takes its height from the one around it. Keywords for the size of the content do
@@ -48,15 +50,12 @@ fn has_plain_rows(style: &BoxStyle) -> bool {
 const KNOWN_OWN: u8 = 1;
 const KNOWN_OUTER: u8 = 2;
 
-fn memo_get(memo: &Option<&mut Vec<u8>>, id: BoxId, known: u8) -> Option<bool> {
-    let bits = *memo.as_deref()?.get(id.index() as usize)?;
+fn memo_get(memo: &[u8], id: BoxId, known: u8) -> Option<bool> {
+    let bits = *memo.get(id.index() as usize)?;
     (bits & known != 0).then(|| bits & (known << 2) != 0)
 }
 
-fn memo_put(memo: &mut Option<&mut Vec<u8>>, id: BoxId, known: u8, answer: bool) {
-    let Some(memo) = memo.as_deref_mut() else {
-        return;
-    };
+fn memo_put(memo: &mut Vec<u8>, id: BoxId, known: u8, answer: bool) {
     let index = id.index() as usize;
     if memo.len() <= index {
         memo.resize(index + 1, 0);
@@ -75,25 +74,33 @@ impl LayoutCtx<'_> {
     /// Whether the box looks different if a container gives it the height that it has anyway. Only
     /// blocks and simple flex containers are known not to.
     pub(crate) fn reads_own_height(&self, id: BoxId, space: &ConstraintSpace) -> bool {
-        self.reads_free_height(space) || self.reads_own_height_impl(id, None)
+        if self.reads_free_height(space) {
+            return true;
+        }
+        let mut memo = self.height_memo.take();
+        let answer = self.reads_own_height_impl(id, &mut memo);
+        self.height_memo.replace(memo);
+        answer
     }
 
-    fn reads_own_height_impl(&self, id: BoxId, mut memo: Option<&mut Vec<u8>>) -> bool {
+    fn reads_own_height_impl(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
         #[cfg(test)]
         {
             if ALWAYS_NOTICED.get() {
                 return true;
             }
         }
-        if let Some(answer) = memo_get(&memo, id, KNOWN_OWN) {
+        if let Some(answer) = memo_get(memo, id, KNOWN_OWN) {
             return answer;
         }
-        let answer = self.reads_own_height_box(id, &mut memo);
-        memo_put(&mut memo, id, KNOWN_OWN, answer);
+        #[cfg(test)]
+        MEMO_MISSES.set(MEMO_MISSES.get() + 1);
+        let answer = self.reads_own_height_box(id, memo);
+        memo_put(memo, id, KNOWN_OWN, answer);
         answer
     }
 
-    fn reads_own_height_box(&self, id: BoxId, memo: &mut Option<&mut Vec<u8>>) -> bool {
+    fn reads_own_height_box(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
         let Some(node) = self.boxes.get(id) else {
             return true;
         };
@@ -107,8 +114,7 @@ impl LayoutCtx<'_> {
                 style.is_multicol()
                     || self.is_fieldset(node.node_id)
                     || children.any(|child| {
-                        !self.is_placed(child)
-                            && self.reads_outer_height_impl(child, memo.as_deref_mut())
+                        !self.is_placed(child) && self.reads_outer_height_impl(child, memo)
                     })
             }
             BoxKind::Flex => {
@@ -118,15 +124,12 @@ impl LayoutCtx<'_> {
                 );
                 style.flex_wrap() != FlexWrap::NoWrap
                     || !is_fixed(&style.row_gap())
-                    || children.any(|child| {
-                        self.reads_height_as_item(child, is_column, memo.as_deref_mut())
-                    })
+                    || children.any(|child| self.reads_height_as_item(child, is_column, memo))
             }
             BoxKind::Grid => {
                 !has_plain_rows(style)
                     || children.any(|child| {
-                        !self.is_placed(child)
-                            && self.reads_outer_height_impl(child, memo.as_deref_mut())
+                        !self.is_placed(child) && self.reads_outer_height_impl(child, memo)
                     })
             }
             _ => true,
@@ -138,43 +141,54 @@ impl LayoutCtx<'_> {
         let Some(node) = self.boxes.get(id) else {
             return false;
         };
+        let style = self.boxes.style_by_id(node.style_id);
         matches!(
             node.kind,
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock
-        ) && !self.reads_own_height(id, space)
+        ) && style.align_content() == AlignValue::Normal
+            && !style.has_transform()
+            && !(style.is_abs_cb() && self.has_placed_descendant(id))
+            && !self.reads_own_height(id, space)
+    }
+
+    /// Whether any descendant is taken out of flow, so that the box's height positions it.
+    fn has_placed_descendant(&self, id: BoxId) -> bool {
+        let mut stack: Vec<BoxId> = self.boxes.children(id).collect();
+        while let Some(child) = stack.pop() {
+            if self.is_placed(child) {
+                return true;
+            }
+            stack.extend(self.boxes.children(child));
+        }
+        false
     }
 
     /// Whether an item notices that its flex container got a height. A row then measures its items
     /// with that height, and a column gives each of them one.
-    fn reads_height_as_item(
-        &self,
-        id: BoxId,
-        is_column: bool,
-        mut memo: Option<&mut Vec<u8>>,
-    ) -> bool {
+    fn reads_height_as_item(&self, id: BoxId, is_column: bool, memo: &mut Vec<u8>) -> bool {
         let Some(node) = self.boxes.get(id) else {
             return true;
         };
         let basis = self.boxes.style_by_id(node.style_id).flex_basis();
         let reads_own = match node.kind {
             BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::Flex => {
-                self.reads_own_height_impl(id, memo.as_deref_mut())
+                self.reads_own_height_impl(id, memo)
             }
             _ => is_column,
         };
         reads_own || (is_column && basis.has_percentage()) || self.reads_outer_height_impl(id, memo)
     }
 
-    fn reads_outer_height_impl(&self, id: BoxId, mut memo: Option<&mut Vec<u8>>) -> bool {
-        if let Some(answer) = memo_get(&memo, id, KNOWN_OUTER) {
+    fn reads_outer_height_impl(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
+        if let Some(answer) = memo_get(memo, id, KNOWN_OUTER) {
             return answer;
         }
-        let answer = self.reads_outer_height_box(id, &mut memo);
-        memo_put(&mut memo, id, KNOWN_OUTER, answer);
+        let answer = self.reads_outer_height_box(id, memo);
+        memo_put(memo, id, KNOWN_OUTER, answer);
         answer
     }
 
-    fn reads_outer_height_box(&self, id: BoxId, memo: &mut Option<&mut Vec<u8>>) -> bool {
+    fn reads_outer_height_box(&self, id: BoxId, memo: &mut Vec<u8>) -> bool {
         let Some(node) = self.boxes.get(id) else {
             return true;
         };
@@ -190,7 +204,7 @@ impl LayoutCtx<'_> {
             _ => self
                 .boxes
                 .children(id)
-                .any(|child| self.reads_outer_height_impl(child, memo.as_deref_mut())),
+                .any(|child| self.reads_outer_height_impl(child, memo)),
         }
     }
 
@@ -206,5 +220,99 @@ impl LayoutCtx<'_> {
         let position = |node: &BoxNode| self.boxes.style_by_id(node.style_id).position;
         let position = self.boxes.get(id).map(position);
         matches!(position, Some(PositionKind::Absolute | PositionKind::Fixed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::PhysicalRect;
+    use crate::LayoutEngine;
+    use wave_dom::Document;
+    use wave_text::TextContext;
+
+    fn layout_html(html: &str) -> (Document, LayoutEngine) {
+        let mut doc = Document::from_html(html);
+        doc.resolve_styles();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut TextContext::new());
+        (doc, engine)
+    }
+
+    fn rect_of(doc: &Document, engine: &LayoutEngine, id: &str) -> PhysicalRect {
+        let selector = format!("#{id}");
+        let node = doc
+            .query_selector(doc.root(), &selector)
+            .expect("selector")
+            .expect("node");
+        engine.bounding_client_rect(node).expect("rect")
+    }
+
+    fn rect_in(html: &str, id: &str) -> PhysicalRect {
+        let (doc, engine) = layout_html(html);
+        rect_of(&doc, &engine, id)
+    }
+
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    const GRID: &str = "<!doctype html><style>body{margin:0}</style>\
+        <div style=\"display:grid;grid-template-columns:100px 100px\">";
+
+    #[test]
+    fn stretched_item_relays_absolute_descendant() {
+        let html = format!("{GRID}<div style=\"height:100px\"></div><div style=\"position:relative\"><div style=\"height:20px\"></div><div id=a style=\"position:absolute;bottom:0;height:10px;width:5px\"></div></div></div>");
+        close(rect_in(&html, "a").y, 90.0);
+    }
+
+    #[test]
+    fn stretched_item_relays_align_content_center() {
+        let html = format!("{GRID}<div style=\"height:100px\"></div><div style=\"align-content:center\"><div id=child style=\"height:20px\"></div></div></div>");
+        close(rect_in(&html, "child").y, 40.0);
+    }
+
+    #[test]
+    fn stretched_item_relays_percentage_transform() {
+        let html = format!("{GRID}<div style=\"height:200px\"></div><div id=item style=\"transform:translateY(50%)\"></div></div>");
+        let rect = rect_in(&html, "item");
+        close(rect.y, 100.0);
+        close(rect.height, 200.0);
+    }
+
+    #[test]
+    fn plain_stretched_item_keeps_its_row() {
+        let html = format!("{GRID}<div style=\"height:100px\"></div><div id=item></div></div>");
+        let rect = rect_in(&html, "item");
+        close(rect.y, 0.0);
+        close(rect.height, 100.0);
+    }
+
+    #[test]
+    fn nested_flex_uses_the_height_memo() {
+        let mut body = String::new();
+        for level in 0..200 {
+            body.push_str("<div style=\"display:flex\">");
+            for leaf in 0..10 {
+                let id = if level == 0 && leaf == 0 {
+                    " id=leaf"
+                } else {
+                    ""
+                };
+                body.push_str(&format!("<div{id} style=\"width:10px;height:10px\"></div>"));
+            }
+        }
+        body.push_str(&"</div>".repeat(200));
+        let html = format!("<!doctype html><style>body{{margin:0}}</style><body>{body}</body>");
+        MEMO_MISSES.set(0);
+        let (doc, engine) = layout_html(&html);
+        let misses = MEMO_MISSES.get();
+        let leaf = rect_of(&doc, &engine, "leaf");
+        close(leaf.y, 0.0);
+        close(leaf.height, 10.0);
+        assert!(misses <= 20_000, "memo misses: {misses}");
     }
 }

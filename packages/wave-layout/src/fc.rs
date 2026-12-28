@@ -108,6 +108,8 @@ pub struct LayoutCtx<'a> {
     cell_scratch_pool: Vec<table::CellScratch>,
     /// Anchor names of the box tree, built on the first anchor query of a pass.
     pub(crate) anchors: std::cell::OnceCell<anchor::AnchorMap>,
+    /// Own and outer height answers of boxes in this pass, keyed by box id.
+    height_memo: std::cell::RefCell<Vec<u8>>,
     pub(crate) column_trial: Option<ColumnTrial>,
     /// Whether that layout balanced columns that ask to be filled one after the other.
     pub(crate) ignored_column_fill: bool,
@@ -209,6 +211,7 @@ impl<'a> LayoutCtx<'a> {
             table_scratch_pool: Vec::new(),
             cell_scratch_pool: Vec::new(),
             anchors: std::cell::OnceCell::new(),
+            height_memo: std::cell::RefCell::new(Vec::new()),
             column_trial: None,
             ignored_column_fill: false,
             table_columns: rustc_hash::FxHashMap::default(),
