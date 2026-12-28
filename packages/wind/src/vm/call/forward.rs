@@ -68,7 +68,10 @@ pub(super) fn try_unwrap_shortcut(
     site_bits: u64,
 ) -> Option<(super::native::Shortcut, u64)> {
     let argc = (site_bits >> 8) as u8;
-    if argc == 0 || argc > 3 || callee.as_object() != vm.intrinsics.function_call {
+    if argc == 0
+        || argc > 3
+        || (!callee.is_empty() && callee.as_object() != vm.intrinsics.function_call)
+    {
         return None;
     }
     let target_id = vm.regs.get(window + 1)?.as_object()?;
@@ -78,6 +81,7 @@ pub(super) fn try_unwrap_shortcut(
     }
     let sc = super::native::Shortcut((payload >> 32) as u32);
     if sc.0 < 2
+        || sc == super::native::Shortcut::FN_CALL
         || sc == super::native::Shortcut::NEXT
         || sc == super::native::Shortcut::REFLECT_GET
         || sc == super::native::Shortcut::REFLECT_CONSTRUCT
