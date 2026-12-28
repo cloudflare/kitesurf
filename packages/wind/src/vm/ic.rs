@@ -590,36 +590,39 @@ fn view_proto_get(
 #[inline(always)]
 fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: ObjectId) -> Value {
     let shape = header_word(view.cells, id, 0) as u32;
-    // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
-    // The active frame pins the chunk body while its PIC table stays resident.
-    let table = unsafe { &*view.pics.add(table_index as usize) };
-    let e0 = table.shape_aux[0];
-    let (slot_idx, shape_aux) = if e0 as u32 == shape {
-        (0usize, e0)
-    } else {
-        let e1 = table.shape_aux[1];
-        if e1 as u32 == shape {
-            (1usize, e1)
-        } else if e1 == PicEntry::EMPTY_SHAPE_AUX {
-            return Value::EMPTY;
+    let start_idx = 'scan: {
+        // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering;
+        // the active frame pins the chunk body while this short borrow lasts.
+        let table = unsafe { &*view.pics.add(table_index as usize) };
+        let e0 = table.shape_aux[0];
+        let (slot_idx, shape_aux) = if e0 as u32 == shape {
+            (0usize, e0)
         } else {
-            return view_pic_rest(vm, view.cells, table, atom, id, 2);
+            let e1 = table.shape_aux[1];
+            if e1 as u32 == shape {
+                (1usize, e1)
+            } else if e1 == PicEntry::EMPTY_SHAPE_AUX {
+                return Value::EMPTY;
+            } else {
+                break 'scan 2usize;
+            }
+        };
+        if is_own((shape_aux >> 32) as u32) {
+            let word3 = header_word(view.cells, id, 3);
+            let value = own_value(
+                vm,
+                view.cells,
+                id,
+                word3,
+                table.slot_or_target[slot_idx] & 0x7FFF,
+            );
+            if !value.is_empty() {
+                return value;
+            }
         }
+        slot_idx
     };
-    if is_own((shape_aux >> 32) as u32) {
-        let word3 = header_word(view.cells, id, 3);
-        let value = own_value(
-            vm,
-            view.cells,
-            id,
-            word3,
-            table.slot_or_target[slot_idx] & 0x7FFF,
-        );
-        if !value.is_empty() {
-            return value;
-        }
-    }
-    view_pic_rest(vm, view.cells, table, atom, id, slot_idx)
+    view_pic_rest(vm, view.cells, table_index, atom, id, start_idx)
 }
 
 /// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
@@ -628,16 +631,22 @@ fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: Ob
 fn view_pic_rest(
     vm: &mut Vm,
     cells: *mut u64,
-    table: &PicTable,
+    table_index: u32,
     atom: Atom,
     id: ObjectId,
     start_idx: usize,
 ) -> Value {
+    let Some(table) = super::dispatch_cold::active_chunk_body(vm)
+        .pics
+        .get(table_index as usize)
+    else {
+        return Value::EMPTY;
+    };
     let shape_word = header_word(cells, id, 0);
     let shape = shape_word as u32;
     let proto = ObjectId::from_raw((shape_word >> 32) as u32);
-    for (offset, &shape_aux) in table.shape_aux[start_idx..].iter().enumerate() {
-        let index = start_idx + offset;
+    for index in start_idx..table.shape_aux.len() {
+        let shape_aux = table.shape_aux[index];
         if shape_aux as u32 != shape {
             if shape_aux == PicEntry::EMPTY_SHAPE_AUX {
                 break;
@@ -690,6 +699,7 @@ fn view_pic_rest(
                 }
             }
             kind if kind == IcKind::OwnAccessor as u32 => {
+                let slot = table.slot_or_target[index];
                 return eval_own_pic(
                     vm,
                     cells,
@@ -697,11 +707,12 @@ fn view_pic_rest(
                     header_word(cells, id, 3),
                     atom,
                     id,
-                    table.slot_or_target[index],
+                    slot,
                     aux & OWN_ACCESSOR_PAIR_BIT != 0,
                 );
             }
             kind if kind == IcKind::Accessor as u32 && aux > 0xFF => {
+                let slot = table.slot_or_target[index];
                 return eval_proto_pic(
                     vm,
                     cells,
@@ -709,7 +720,7 @@ fn view_pic_rest(
                     header_word(cells, id, 3),
                     atom,
                     id,
-                    table.slot_or_target[index],
+                    slot,
                 );
             }
             kind if kind == IcKind::Accessor as u32 && shape != ShapeId::DICT.0 => {
