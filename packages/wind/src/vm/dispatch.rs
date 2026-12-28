@@ -10,6 +10,7 @@ use crate::compiler::bytecode::{
     decode_imm8, decode_op, decode_sbx, decode_sjx, number,
 };
 use crate::compiler::case_table::case_hash;
+use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::value::Value;
 use super::dispatch_cold::{
@@ -66,6 +67,19 @@ fn try_push_fn_call(vm: &mut Vm, pin: &Pin, a: u8, argc: u8, next: u32) -> Optio
     let caller_base = ((pin.regs as usize).wrapping_sub(vm.regs.as_ptr() as usize) >> 3) as u32;
     let site = u64::from(a) | (u64::from(argc) << 8) | (u64::from(next) << 32);
     super::call::push_fn_call_fast(vm, caller_base, site).into_option()
+}
+
+/// Guards `push_fn_call_fast` on `Opcode::Call` so built-in targets skip closure entry
+/// and go straight to `call_known_slot`, matching `CallMethodIc`.
+#[inline(always)]
+fn target_is_closure(vm: &Vm, pin: &Pin, a: u8) -> bool {
+    let Some(id) = pin.reg(usize::from(a) + 1).as_object() else {
+        return false;
+    };
+    let Some(&[_, word]) = vm.heap.cells.get(id.raw() as usize + 1) else {
+        return false;
+    };
+    (word >> 16) & 0xFF == ObjectKind::Closure as u64
 }
 
 #[inline(always)]
@@ -654,6 +668,7 @@ impl Vm {
                         FastCall::Other(shortcut) => shortcut,
                     };
                     if shortcut == super::call::SHORTCUT_FN_CALL
+                        && target_is_closure(self, &pin, a)
                         && let Some(resume) = try_push_fn_call(self, &pin, a, argc, next)
                     {
                         pin = resume.pin;

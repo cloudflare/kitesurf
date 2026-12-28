@@ -689,3 +689,161 @@ fn fn_call_proto_shortcut_and_v8_edge_cases() {
         ),
     ]);
 }
+
+#[test]
+fn fn_call_computed_arg_targets_and_edge_cases() {
+    check(&[
+        (
+            "(() => {
+                const has = Object.prototype.hasOwnProperty;
+                const user = { id: 1, name: 'Ann', email: 'a@b', age: 41 };
+                const keys = ['id', 'name', 'email', 'age', 'missing'];
+                const hits = [];
+                for (let i = 0; i < 10; i++) {
+                    hits.push(has.call(user, keys[i % 5]) ? 1 : 0);
+                }
+                let getCalls = 0;
+                const acc = { a: 1, get g() { getCalls++; return 9; } };
+                const akeys = ['a', 'g', 'z'];
+                let accHas = '';
+                for (let i = 0; i < 6; i++) {
+                    accHas += has.call(acc, akeys[i % 3]) ? '1' : '0';
+                }
+                const readG = acc[akeys[1]];
+                const px = new Proxy({ k: 1 }, {
+                    getOwnPropertyDescriptor(t, p) {
+                        return p === 'virt'
+                            ? { configurable: true, value: 1 }
+                            : Reflect.getOwnPropertyDescriptor(t, p);
+                    },
+                });
+                const pkeys = ['k', 'virt', 'no'];
+                let pxRes = '';
+                for (let i = 0; i < 3; i++) pxRes += has.call(px, pkeys[i]) ? '1' : '0';
+                let nullErr = '', zeroErr = '';
+                try { has.call(null, keys[0]); } catch (e) { nullErr = e.name; }
+                try { has.call(); } catch (e) { zeroErr = e.name; }
+                let convCalls = 0;
+                const keyObj = { toString() { convCalls++; return 'id'; } };
+                const convRes = has.call(user, [keyObj][0]);
+                const undefRes = has.call({ undefined: 1 });
+                return [
+                    hits.join(''), accHas, readG, getCalls, pxRes,
+                    nullErr, zeroErr, convRes, convCalls, undefRes,
+                ].join('|');
+            })()",
+            "1111011110|110110|9|1|110|TypeError|TypeError|true|1|true",
+        ),
+        (
+            "(() => {
+                const slice = Array.prototype.slice;
+                const ks = [0, 1, 2, -1];
+                function take(a, b, c, d, idx) {
+                    return slice.call(arguments, ks[idx & 3]).join(',');
+                }
+                const out = [];
+                for (let i = 0; i < 8; i++) out.push(take(10, 20, 30, 40, i));
+                const ends = [3, 4];
+                function take2(a, b, c, d, idx) {
+                    return slice.call(arguments, ks[idx & 1], ends[idx & 1]).join(',');
+                }
+                const two = [take2(1, 2, 3, 4, 0), take2(1, 2, 3, 4, 1)].join('/');
+                const al = { 0: 'x', 1: 'y', 2: 'z', length: 3 };
+                const alRes = slice.call(al, ks[1]).join(',');
+                const vObj = { valueOf() { return 2; } };
+                const convRes = slice.call([5, 6, 7, 8], [vObj][0]).join(',');
+                let zeroErr = '';
+                try { slice.call(); } catch (e) { zeroErr = e.name; }
+                return [out.slice(4).join(';'), two, alRes, convRes, zeroErr].join('|');
+            })()",
+            "10,20,30,40,4;20,30,40,5;30,40,6;7|1,2,3/2,3,4|y,z|7,8|TypeError",
+        ),
+        (
+            "(() => {
+                const toStr = Object.prototype.toString;
+                const custom = { [Symbol.toStringTag]: 'Custom' };
+                let tagGets = 0;
+                const getterTag = { get [Symbol.toStringTag]() { tagGets++; return 'Dyn'; } };
+                const values = [
+                    1, 'a', true, null, undefined, {}, [1], () => {},
+                    new Date(0), /a/, custom, getterTag,
+                ];
+                const out = [];
+                for (let i = 0; i < values.length * 2; i++) {
+                    out.push(toStr.call(values[i % values.length]));
+                }
+                const extra = toStr.call(values[0], [99][0]);
+                const zero = toStr.call();
+                return [out.slice(values.length).join(','), tagGets, extra, zero].join('|');
+            })()",
+            "[object Number],[object String],[object Boolean],[object Null],[object Undefined],[object Object],[object Array],[object Function],[object Date],[object RegExp],[object Custom],[object Dyn]|2|[object Number]|[object Undefined]",
+        ),
+        (
+            "(() => {
+                const push = Array.prototype.push;
+                const f = (x) => x * 2 + 1;
+                const list = [];
+                let len = 0;
+                for (let i = 0; i < 6; i++) len = push.call(list, f(i));
+                const multi = push.call(list, f(10), f(11));
+                const emptyArg = push.call(list);
+                const al = { 0: 'a', length: 1 };
+                const alLen = push.call(al, f(3));
+                const frozen = Object.freeze([1]);
+                let frozenErr = '';
+                try { push.call(frozen, f(1)); } catch (e) { frozenErr = e.name; }
+                return [list.join(','), len, multi, emptyArg, alLen, al[1], frozenErr].join('|');
+            })()",
+            "1,3,5,7,9,11,21,23|6|8|8|2|7|TypeError",
+        ),
+        (
+            "(() => {
+                function strictFn(x) { 'use strict'; return typeof this + ':' + (this && this.v) + ':' + x; }
+                function sloppyFn(x) {
+                    return (this === globalThis ? 'global' : typeof this + ':' + this) + ':' + x;
+                }
+                function sum3(a, b, c) { 'use strict'; return this.v + a + b + c; }
+                const xs = [1, 2, 3, 4], ys = [10, 20, 30, 40];
+                const box = { v: 100 };
+                let last = '';
+                for (let i = 0; i < 6; i++) {
+                    last = strictFn.call(box, xs[i & 3] + ys[i & 3]);
+                }
+                const rNull = strictFn.call(null, xs[0] + ys[0]);
+                const rSloppy = sloppyFn.call(null, xs[1] + ys[1]);
+                const rPrim = sloppyFn.call(5, xs[2] + ys[2]);
+                const r3 = sum3.call(box, xs[0] + 1, ys[0] + 2, xs[1] + ys[1]);
+                const bound = strictFn.bind({ v: 7 });
+                const rBound = bound.call(box, xs[0] + ys[0]);
+                const px = new Proxy(strictFn, {
+                    apply(t, s, args) { return 'px:' + s.v + ':' + args[0]; },
+                });
+                const rPx = px.call(box, xs[1] + ys[1]);
+                class C {}
+                let clsErr = '';
+                try { C.call(box, xs[0] + ys[0]); } catch (e) { clsErr = e.name; }
+                return [last, rNull, rSloppy, rPrim, r3, rBound, rPx, clsErr].join('|');
+            })()",
+            "object:100:22|object:null:11|global:22|object:5:33|136|object:7:11|px:100:22|TypeError",
+        ),
+        (
+            "(() => {
+                const max = Math.max;
+                const a = [3, -5, 1.5, -0, NaN];
+                const b = [7, -2, 1.25, 0, 4];
+                const res = [];
+                for (let i = 0; i < 10; i++) {
+                    const v = max.call(null, a[i % 5], b[i % 5]);
+                    res.push(Object.is(v, -0) ? '-0' : String(v));
+                }
+                const zero = String(max.call(null));
+                const one = String(max.call(null, a[0]));
+                const three = String(max.call(null, a[0], b[0], a[2] + 10));
+                const vObj = { valueOf() { return 42; } };
+                const conv = String(max.call(null, a[0], [vObj][0]));
+                return [res.slice(5).join(','), zero, one, three, conv].join('|');
+            })()",
+            "7,-2,1.5,0,NaN|-Infinity|3|11.5|42",
+        ),
+    ]);
+}
