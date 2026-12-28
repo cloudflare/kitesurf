@@ -11,6 +11,7 @@ use html5ever::tokenizer::{
     BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, TokenizerOpts,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
@@ -495,7 +496,7 @@ impl ForeignScope {
 }
 
 /// Inline tag name for anonymous foreign elements, spilling to the heap past 16 bytes.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ForeignTagName {
     Inline { bytes: [u8; 16], len: u8 },
     Heap(Box<[u8]>),
@@ -531,10 +532,10 @@ impl ForeignTagName {
     }
 }
 
-/// Per-name counts of anonymous foreign elements in the current integration segment. There are
-/// normally few distinct names, so a flat list beats a map.
+/// Per-name counts of anonymous foreign elements in the current integration segment. A page picks
+/// the names, so a lookup must not search them all, nor hash them to values that can collide.
 #[derive(Default)]
-struct OtherCounts(Vec<(ForeignTagName, u32)>);
+struct OtherCounts(BTreeMap<ForeignTagName, u32>);
 
 impl OtherCounts {
     fn is_empty(&self) -> bool {
@@ -542,24 +543,26 @@ impl OtherCounts {
     }
 
     fn increment(&mut self, name: &ForeignTagName) {
-        if let Some((_, count)) = self.0.iter_mut().find(|(key, _)| key == name) {
+        if let Some(count) = self.0.get_mut(name) {
             *count += 1;
         } else {
-            self.0.push((name.clone(), 1));
+            self.0.insert(name.clone(), 1);
         }
     }
 
     fn decrement(&mut self, name: &ForeignTagName) {
-        if let Some(index) = self.0.iter().position(|(key, _)| key == name) {
-            self.0[index].1 -= 1;
-            if self.0[index].1 == 0 {
-                self.0.remove(index);
-            }
+        let mut empty = false;
+        if let Some(count) = self.0.get_mut(name) {
+            *count -= 1;
+            empty = *count == 0;
+        }
+        if empty {
+            self.0.remove(name);
         }
     }
 
     fn contains(&self, name: &ForeignTagName) -> bool {
-        self.0.iter().any(|(key, count)| key == name && *count > 0)
+        self.0.contains_key(name)
     }
 }
 
