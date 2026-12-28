@@ -5,6 +5,7 @@
 //! ASCII text as a string holds it. Most strings that a program builds are short and soon dead,
 //! like the keys of a map, so short text lies in the string itself and costs no allocation.
 
+use super::StringArena;
 use crate::atom::Atom;
 use crate::value::StringId;
 use core::ops::Range;
@@ -436,6 +437,40 @@ pub(super) fn pack_short(text: &[u8]) -> [u8; SHORT] {
     copy_piece::<2>(text, &mut bytes, &mut done);
     copy_piece::<1>(text, &mut bytes, &mut done);
     bytes
+}
+
+impl StringArena {
+    /// Takes the text in two registers, because a buffer would cost the caller a stack frame.
+    /// Callers guarantee `len <= SHORT`, ASCII bytes, and zero padding beyond `len`.
+    #[inline(never)]
+    pub(crate) fn alloc_short_words(&mut self, w0: u64, w1: u64, len: u8) -> StringId {
+        if len == 0 {
+            return StringId::EMPTY;
+        }
+        if len == 1 {
+            return StringId(u32::from(w0 as u8) + 1);
+        }
+        let r0 = w0.to_le_bytes();
+        let r1 = w1.to_le_bytes();
+        let bytes = [
+            r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
+        ];
+        let data = JsStringData::ascii_short(bytes, len);
+        let has_fallback = self.unswept.is_some();
+        let unswept = &mut self.unswept;
+        let raw =
+            self.dynamic
+                .alloc_with_fallback(data, usize::from(len), has_fallback, |dynamic| {
+                    if let Some(sweep) = unswept.as_deref_mut() {
+                        dynamic.make_room(sweep, drop);
+                    }
+                });
+        self.set_compound_bit(raw, false);
+        if self.dynamic.has_grown() {
+            self.call_limit = 0;
+        }
+        Self::id_from_raw(raw)
+    }
 }
 
 #[cfg(test)]

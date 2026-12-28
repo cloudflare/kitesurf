@@ -405,9 +405,9 @@ pub(super) fn size<E: Entry>(vm: &Vm, payload: u32) -> usize {
 /// The cursor stays valid while script runs between two calls, because it names the next entry
 /// by its insertion number and not by a position that a compaction could move.
 pub(crate) fn next_entry<E: Entry>(vm: &mut Vm, payload: u32, cursor: &mut u64) -> Option<E> {
-    let table = E::arena_mut(&mut vm.heap).slot_mut(payload)?;
-    table.mark_iterated();
-    table.next_live(cursor)
+    E::arena_mut(&mut vm.heap)
+        .slot_mut(payload)?
+        .next_live_iterated(cursor)
 }
 
 fn collection_iterator_at(
@@ -451,6 +451,7 @@ pub(crate) fn set_iterator_at_kind(vm: &mut Vm, target: Value, cursor: u64, kind
 
 /// Advances a `Map.prototype.entries()` iterator into `(key, value)` without an array.
 /// Returns `None` for any other receiver, or `Some(None)` once the iterator is exhausted.
+#[inline(never)]
 pub(crate) fn map_entries_pair_step(
     vm: &mut Vm,
     iterator: Value,

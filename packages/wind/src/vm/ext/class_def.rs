@@ -87,7 +87,7 @@ fn resolve_members(
     body: &ChunkBody,
     members: &[ClassMember],
 ) -> Result<Vec<ResolvedMember>, JsError> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(members.len());
     for member in members {
         let flags = member.kind.property_flags();
         let kind = match member.kind {
@@ -476,7 +476,7 @@ fn define_class_rooted(
     vm.heap.set_header(ctor_id, &ctor_header);
     let ctor_value = Value::from_object(ctor_id);
     vm.root_temp(ctor_value);
-    let mut proto_values: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut proto_values: SmallVec<[Value; 16]> = SmallVec::new();
     proto_values.push(ctor_value);
     if let Some(fields_chunk) = snap.fields_chunk {
         let home = (snap.flags & CLASS_DEF_FIELDS_HOME != 0).then_some(proto_id);

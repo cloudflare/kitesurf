@@ -6,9 +6,9 @@
 //! Kept apart from `heap.rs` so the heap module stays within its line budget.
 
 use super::trim::for_arenas;
-use super::{GRANULE_BYTES, Heap, PAGE_GRANULES, UpvalueCell};
+use super::{ElementsKind, GRANULE_BYTES, Heap, PAGE_GRANULES, UpvalueCell};
 use crate::string::{BUFFER_PARENT, JsStringData, StringArena, Text, TextView, VIEW_CACHED_LEN};
-use crate::value::{ObjectId, StringId, UpvalId};
+use crate::value::{ElementsId, ObjectId, StringId, UpvalId, Value};
 
 /// Minimum growth step once the cell slab reaches twice this size (256 KiB), keeping small
 /// programs from doubling to 2 MiB when they only need a few pages above 1 MiB.
@@ -158,6 +158,21 @@ pub(super) fn growth(len: usize, additional: usize) -> usize {
 }
 
 const LARGE_ROOM_MIN: usize = 128 * 1024;
+/// Cap on the 6x AST-init parse-room floor, matching `AstArena::reserve_for_source`'s
+/// adaptive cap so huge lazy-parsed bundles do not over-slide `Heap::cells`.
+const AST_INIT_ROOM: usize = 1280 * 1024;
+
+pub(super) fn parse_room_bytes(source_len: usize, cells_bytes: usize) -> usize {
+    if source_len < LARGE_ROOM_MIN {
+        return 0;
+    }
+    let gate = source_len.saturating_mul(2);
+    if cells_bytes < gate {
+        return 0;
+    }
+    gate.max(source_len.saturating_mul(6).min(AST_INIT_ROOM))
+        .min(cells_bytes)
+}
 
 fn string_flatten_room(strings: &StringArena, id: StringId) -> usize {
     if !id.is_gc_managed() {
@@ -271,6 +286,80 @@ pub(super) fn written_growth(written: &Vec<ObjectId>) -> Option<(usize, usize, u
     Some((written.as_ptr() as usize, old_bytes, new_bytes))
 }
 
+fn elements_grow_request(
+    kind: &ElementsKind,
+    index: Option<u32>,
+    value: Value,
+) -> Option<(usize, usize, usize)> {
+    let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+    match kind {
+        ElementsKind::PackedValues(data)
+            if data.len() < max
+                && index.is_none_or(|i| i as usize == data.len())
+                && data.len() == data.capacity() =>
+        {
+            let elem = core::mem::size_of::<Value>();
+            let old = data.capacity().saturating_mul(elem);
+            let new = data
+                .capacity()
+                .max(4)
+                .saturating_mul(2)
+                .saturating_mul(elem);
+            (new >= LARGE_ROOM_MIN).then_some((data.as_ptr() as usize, old, new))
+        }
+        ElementsKind::PackedI32(data)
+            if data.len() < max && index.is_none_or(|i| i as usize <= data.len()) =>
+        {
+            if value.is_i32() {
+                let append = index.is_none_or(|i| i as usize == data.len());
+                let elem = core::mem::size_of::<i32>();
+                let old = data.capacity().saturating_mul(elem);
+                let new = data
+                    .capacity()
+                    .max(4)
+                    .saturating_mul(2)
+                    .saturating_mul(elem);
+                (append && data.len() == data.capacity() && new >= LARGE_ROOM_MIN).then_some((
+                    data.as_ptr() as usize,
+                    old,
+                    new,
+                ))
+            } else {
+                let new = data.len().saturating_add(1).saturating_mul(8);
+                (new >= LARGE_ROOM_MIN).then_some((0, 0, new))
+            }
+        }
+        ElementsKind::PackedF64(data)
+            if data.len() < max && index.is_none_or(|i| i as usize <= data.len()) =>
+        {
+            if value.is_number() {
+                let append = index.is_none_or(|i| i as usize == data.len());
+                let elem = core::mem::size_of::<f64>();
+                let cap = data.capacity();
+                let old = cap.saturating_mul(elem);
+                let next = if cap < 16 {
+                    16
+                } else if cap < 64 {
+                    64
+                } else {
+                    cap.saturating_mul(2)
+                }
+                .min(max);
+                let new = next.saturating_mul(elem);
+                (append && data.len() == cap && new >= LARGE_ROOM_MIN).then_some((
+                    data.as_ptr() as usize,
+                    old,
+                    new,
+                ))
+            } else {
+                let new = data.len().saturating_add(1).saturating_mul(8);
+                (new >= LARGE_ROOM_MIN).then_some((0, 0, new))
+            }
+        }
+        _ => None,
+    }
+}
+
 impl Heap {
     pub(super) fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
@@ -316,6 +405,133 @@ impl Heap {
         self.make_room_below_table(Some((ptr, old_bytes, new_bytes)));
     }
 
+    /// Appends one element in place when capacity and kind fit, reserving room below `cells`
+    /// only on the cold growth or promotion path so large arrays do not land above the table.
+    #[inline(always)]
+    pub(crate) fn push_element(&mut self, id: ElementsId, value: Value) -> Value {
+        self.elements.assert_mutable(id);
+        let raw = id.raw();
+        let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+        let Some(slot) = self.elements.slots.slot_mut(raw) else {
+            return Value::EMPTY;
+        };
+        let pushed = match slot {
+            ElementsKind::PackedI32(data)
+                if value.is_i32() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value.as_i32_unchecked());
+                Value::from_i32(data.len() as i32)
+            }
+            ElementsKind::PackedF64(data)
+                if value.is_number() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                Value::from_i32(data.len() as i32)
+            }
+            ElementsKind::PackedValues(data)
+                if data.len() < data.capacity() && data.len() < max =>
+            {
+                let at = data.len();
+                data.push(value);
+                let len = data.len() as i32;
+                if value.is_gc_managed() {
+                    self.elements.slots.note_write_at(raw, at);
+                }
+                Value::from_i32(len)
+            }
+            ElementsKind::Sparse(_) => return Value::EMPTY,
+            _ => return self.push_element_grow(id, value),
+        };
+        self.elements.bump_layout_epoch();
+        pushed
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_element_grow(&mut self, id: ElementsId, value: Value) -> Value {
+        self.ensure_elements_grow_room(id, None, value);
+        self.elements.push_one(id, value)
+    }
+
+    /// Writes or appends an element in place when capacity and kind fit, reserving room below
+    /// `cells` only on the cold growth or promotion path so large arrays stay below the table.
+    #[inline(always)]
+    pub(crate) fn fill_or_append_element(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<bool> {
+        self.elements.assert_mutable(id);
+        let raw = id.raw();
+        let pos = index as usize;
+        let max = crate::builtins::MAX_DENSE_ARRAY_LEN as usize;
+        let fast = match self.elements.slots.slot_mut(raw)? {
+            ElementsKind::PackedValues(data) if pos < data.len() => {
+                data[pos] = value;
+                if value.is_gc_managed() {
+                    self.elements.slots.note_write_at(raw, pos);
+                }
+                true
+            }
+            ElementsKind::PackedValues(data)
+                if pos == data.len() && data.len() < data.capacity() && data.len() < max =>
+            {
+                data.push(value);
+                if value.is_gc_managed() {
+                    self.elements.slots.note_write_at(raw, pos);
+                }
+                true
+            }
+            ElementsKind::PackedI32(data)
+                if pos == data.len()
+                    && value.is_i32()
+                    && data.len() < data.capacity()
+                    && data.len() < max =>
+            {
+                data.push(value.as_i32_unchecked());
+                true
+            }
+            ElementsKind::PackedF64(data)
+                if pos == data.len()
+                    && value.is_number()
+                    && data.len() < data.capacity()
+                    && data.len() < max =>
+            {
+                data.push(value.as_f64().unwrap_or(f64::NAN));
+                true
+            }
+            _ => false,
+        };
+        if fast {
+            self.elements.bump_layout_epoch();
+            return Some(true);
+        }
+        self.fill_or_append_element_slow(id, index, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_or_append_element_slow(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<bool> {
+        self.ensure_elements_grow_room(id, Some(index), value);
+        self.elements.fill_or_append(id, index, value)
+    }
+
+    fn ensure_elements_grow_room(&mut self, id: ElementsId, index: Option<u32>, value: Value) {
+        let req = self
+            .elements
+            .get(id)
+            .and_then(|kind| elements_grow_request(kind, index, value));
+        if let Some((ptr, old_bytes, new_bytes)) = req {
+            self.ensure_growth_room_below(ptr, old_bytes, new_bytes);
+        }
+    }
+
     /// Allocates an upvalue cell, reserving room below `Heap::cells` before slot growth.
     /// Keeps the common path to one capacity check while preventing fallback table copies.
     pub fn alloc_upvalue(&mut self, cell: UpvalueCell) -> UpvalId {
@@ -355,14 +571,12 @@ impl Heap {
         }
     }
 
-    /// Reserves room below `Heap::cells` before a large parse when the cell table is already
-    /// larger than the expected AST, preventing temporary ASTs from forcing a full table copy.
+    /// Reserves room below `Heap::cells` before a large parse when `cells` is at least twice the
+    /// source, covering the initial AST reservation up to `AST_INIT_ROOM` without over-sliding.
     pub(crate) fn ensure_parse_room(&mut self, source_len: usize) {
-        if source_len < LARGE_ROOM_MIN {
-            return;
-        }
-        let need = source_len.saturating_mul(2);
-        if self.cells.capacity().saturating_mul(GRANULE_BYTES) >= need {
+        let cells_bytes = self.cells.capacity().saturating_mul(GRANULE_BYTES);
+        let need = parse_room_bytes(source_len, cells_bytes);
+        if need > 0 {
             self.ensure_room_below(need);
         }
     }

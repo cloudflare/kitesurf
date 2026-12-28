@@ -14,9 +14,9 @@ use crate::host::HostHooks;
 use crate::value::Value;
 use super::dispatch_cold::{
     BackEdges, BackwardOutcome, CompareVerdict, Pin, Resume, backward_slow, compare_fast, fast_add,
-    fast_add_imm, fast_binary_const, fast_bit_imm, fast_bit_op, fast_div, fast_get_elem,
-    fast_mod_value, fast_mul, fast_mul_imm, fast_read_upval, fast_set_elem, fast_sub,
-    fast_write_upval, strict_eq_fast,
+    fast_add_imm, fast_binary_const, fast_bit_imm, fast_bit_op, fast_div, ext_ordered_opcode,
+    ext_strict_not_eq, fast_get_elem, fast_mod_value, fast_mul, fast_mul_imm, fast_read_upval,
+    fast_set_elem, fast_sub, fast_write_upval, strict_eq_fast,
 };
 pub(super) use super::dispatch_cold::bool_value;
 use super::call::{
@@ -28,6 +28,7 @@ use super::compare_jumps::{
     PureEq, compare_slow, compare_values, equals_constant, find_clause, follow_get_prop, is_prim,
     load_prims, raise_fuel_error, second_word, strict_eq_slow, word_after,
 };
+use super::fast_ops::loose_eq_fast;
 use super::ic::{MethodHit, fast_get_other, fast_method_get, fast_set_prop, is_own, view_own};
 use super::indexed_ops::{
     Ran, add_wrap_rest, fast_add_wrap, fast_get_at, fast_set_at, get_at_rest, set_at_rest,

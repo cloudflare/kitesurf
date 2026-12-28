@@ -4,12 +4,15 @@
 
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
+use crate::atom::Atom;
+use crate::compiler::bytecode::decode::{instruction_words, jump_target};
 use crate::compiler::bytecode::{
-    BinaryConstOp, ChunkBody, ExceptionHandler, ExtOp, InlineCache, Opcode, PrimKind,
-    RETURN_ITER_RESULT, encode_abc, encode_abci, encode_abx, encode_sjx,
+    BinaryConstOp, ChunkBody, ClassDef, ConstArray, ExceptionHandler, ExtOp, InlineCache, Opcode,
+    PrimKind, RETURN_ITER_RESULT, UpvalueDesc, encode_abc, encode_abci, encode_abx, encode_sjx,
 };
+use crate::compiler::verify::verify_recorded_jumps;
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
-use crate::value::Value;
+use crate::value::{ChunkId, ShapeId, Value};
 
 fn returning(code: Vec<u32>) -> ChunkBody {
     ChunkBody {
@@ -396,4 +399,165 @@ fn verify_split_handles_63_64_and_512_word_boundaries_and_damage() {
         }]));
         assert!(verify_chunk(&handler).is_err(), "handler len {len}");
     }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Filled from the assertion message when the verifier changes on purpose.
+const EXPECTED_VERIFY_HASH: u64 = 0x5632_e2b4_5a90_14c2;
+const MAX_REGS: u16 = 4;
+
+// Operand words above the opcode byte: register, index and jump boundaries.
+// 0xFF is past every register and table limit, and the high bytes carry the
+// signed deltas -2 and -1 of the three jump encodings.
+const OPERANDS: [u32; 24] = [
+    0x000000, 0x000001, 0x000002, 0x000003, 0x000004, 0x0000FF, 0x000100, 0x000200, 0x000300,
+    0x000400, 0x00FF00, 0x00FE00, 0x010000, 0x020000, 0x030000, 0x040000, 0xFF0000, 0xFE0000,
+    0x010101, 0x030303, 0x040404, 0xFFFFFE, 0xFFFFFF, 0xFFFE00,
+];
+
+// Second words: zero, small indices, the wide slot base, jump deltas of -2 and
+// -1, the IterStep skip-done flag and every byte set.
+const PAYLOADS: [u32; 12] = [
+    0,
+    1,
+    2,
+    0xFF,
+    0x100,
+    0xFFFF,
+    0x0001_0000,
+    0x00FF_0000,
+    0x0100_0000,
+    0x00FF_FFFE,
+    0x00FF_FFFF,
+    0xFFFF_FFFF,
+];
+
+fn mix_byte(hash: &mut u64, byte: u8) {
+    *hash = (*hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+}
+
+fn mix_u32(hash: &mut u64, value: u32) {
+    for byte in value.to_le_bytes() {
+        mix_byte(hash, byte);
+    }
+}
+
+fn mix_text(hash: &mut u64, text: &str) {
+    mix_u32(hash, text.len() as u32);
+    for byte in text.bytes() {
+        mix_byte(hash, byte);
+    }
+}
+
+fn class_def() -> ClassDef {
+    ClassDef {
+        ctor_child: 0,
+        ctor_length: 0,
+        name_const: u16::MAX,
+        fields_child: u16::MAX,
+        flags: 0,
+        proto_members: Box::default(),
+        static_members: Box::default(),
+        proto_shape: ShapeId::EMPTY,
+        ctor_shape: ShapeId::EMPTY,
+    }
+}
+
+/// Tables of two entries each, so index 1 is in range and index 2 is not.
+fn probe_body() -> ChunkBody {
+    let mut body = ChunkBody {
+        max_regs: MAX_REGS,
+        ..ChunkBody::default()
+    };
+    body.consts = vec![Value::from_i32(1), Value::from_i32(2)];
+    body.atoms_mut().extend([Atom(1), Atom(2)]);
+    body.ics = Box::from([InlineCache::new(Atom(1)), InlineCache::new(Atom(2))]);
+    body.upvalues = vec![
+        UpvalueDesc {
+            is_local: true,
+            index: 0,
+        },
+        UpvalueDesc {
+            is_local: true,
+            index: 1,
+        },
+    ];
+    body.set_child_chunks(vec![ChunkId::from_index(0), ChunkId::from_index(1)]);
+    body.set_const_arrays(Box::from([
+        ConstArray::I32(Box::from([1i32])),
+        ConstArray::I32(Box::from([2i32])),
+    ]));
+    body.set_class_defs(Box::from([class_def(), class_def()]));
+    body
+}
+
+/// Checks that every jump the verifier recorded matches the shared decoder.
+fn check_recorded_jumps(body: &ChunkBody) {
+    let Ok(jumps) = verify_recorded_jumps(body) else {
+        panic!("accepted chunk records its jumps");
+    };
+    let code = &*body.code;
+    let mut seen = 0usize;
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let word = code[pc];
+        let mut here = jumps.iter().filter(|&&(from, _)| from == pc);
+        let first = here.next().map(|&(_, to)| to);
+        assert_eq!(
+            first,
+            jump_target(code, pc, word),
+            "verifier and decoder disagree at pc {pc}, word {word:#010x}"
+        );
+        // IterStep may record a second target, which the decoder does not report.
+        seen += usize::from(first.is_some()) + here.count();
+        pc += instruction_words(word);
+    }
+    assert_eq!(seen, jumps.len(), "a jump starts inside an instruction");
+}
+
+fn probe(hash: &mut u64, body: &mut ChunkBody, word: u32, payload: u32) {
+    body.code = Box::from([word, payload, encode_abx(Opcode::Return, 0, 0)]);
+    mix_u32(hash, word);
+    mix_u32(hash, payload);
+    match verify_chunk(body) {
+        Ok(()) => {
+            mix_byte(hash, 0);
+            check_recorded_jumps(body);
+        }
+        Err(error) => {
+            mix_byte(hash, 1);
+            mix_text(hash, &error.into_message());
+        }
+    }
+}
+
+fn ext_word(sub: u8, operand: u32) -> u32 {
+    let arg0 = (operand >> 8) & 0xFFFF;
+    u32::from(Opcode::Ext as u8) | (u32::from(sub) << 8) | (arg0 << 16)
+}
+
+#[test]
+fn instruction_shapes_keep_their_verifier_outcomes() {
+    let mut body = probe_body();
+    let mut hash = FNV_OFFSET;
+    for byte in 0..=u8::MAX {
+        for &operand in &OPERANDS {
+            for &payload in &PAYLOADS {
+                let word = u32::from(byte) | ((operand & 0x00FF_FFFF) << 8);
+                probe(&mut hash, &mut body, word, payload);
+            }
+        }
+    }
+    for sub in 0..=u8::MAX {
+        for &operand in &OPERANDS {
+            for &payload in &PAYLOADS {
+                probe(&mut hash, &mut body, ext_word(sub, operand), payload);
+            }
+        }
+    }
+    assert_eq!(
+        hash, EXPECTED_VERIFY_HASH,
+        "verifier outcomes hash to {hash:#018x}; update EXPECTED_VERIFY_HASH"
+    );
 }

@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use super::{ChunkBody, ChunkId};
 use crate::DefaultHost;
-use crate::compiler::bytecode::{Opcode, encode_abx};
+use crate::compiler::bytecode::{ChunkArena, Opcode, encode_abx, source_text_from_str};
+use crate::compiler::lazy_store::LazyStore;
 use crate::compiler::{evict_chunk, evict_chunk_round, restore_chunk};
 use crate::counters::{Event, total};
 use crate::host::CodeStore;
 use crate::heap::SlabClass;
-use crate::value::ShapeId;
+use crate::value::{ShapeId, Value};
 use crate::vm::{CallFrame, Vm};
 
 fn push(vm: &mut Vm) -> ChunkId {
@@ -371,4 +372,117 @@ fn explicit_class_constructor_inside_lazy_function_preserves_class_to_string() {
             "lazy: {lazy}"
         );
     }
+}
+
+#[test]
+fn code_stats_counts_each_held_source_text_once_including_lazy() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    vm.enable_lazy_compilation(crate::vm::Vm::DEFAULT_LAZY_MIN_BYTES);
+    vm.collect_garbage(&mut DefaultHost);
+    let before = vm.code_stats();
+    let script = format!(
+        "function eagerFn() {{ return 1; }} \
+         function lazyFn() {{ /* {} */ return 2; }} eagerFn()",
+        " ".repeat(400)
+    );
+    let value = vm
+        .eval_source_named(&mut DefaultHost, &script, None)
+        .expect("eval script");
+    assert_eq!(value, Value::from_i32(1));
+    assert_eq!(vm.lazy_mem_stats().live_entries, 1);
+    let after_script = vm.code_stats();
+    assert_eq!(after_script.source_texts - before.source_texts, 1);
+    assert_eq!(
+        after_script.source_bytes - before.source_bytes,
+        script.len()
+    );
+
+    let dyn_body = format!("/* {} */ return 42;", "x".repeat(5_000));
+    let dyn_source_len = "(function (\n) {\n".len() + dyn_body.len() + "\n})".len();
+    let dyn_script = format!("var dynFn = new Function('{dyn_body}'); 0");
+    vm.eval_source_named(&mut DefaultHost, &dyn_script, None)
+        .expect("eval dynamic function");
+    let immediate = vm.code_stats();
+    assert!(immediate.source_bytes - before.source_bytes >= script.len() + dyn_source_len);
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.lazy_mem_stats().live_entries, 2);
+    let after_dyn = vm.code_stats();
+    assert_eq!(after_dyn.source_texts - before.source_texts, 2);
+    assert_eq!(
+        after_dyn.source_bytes - before.source_bytes,
+        script.len() + dyn_source_len
+    );
+
+    let ran = vm
+        .eval_source_named(&mut DefaultHost, "lazyFn() + dynFn()", None)
+        .expect("call lazy functions");
+    assert_eq!(ran, Value::from_i32(44));
+    vm.collect_garbage(&mut DefaultHost);
+    assert_eq!(vm.lazy_mem_stats().live_entries, 0);
+    let after_run = vm.code_stats();
+    assert_eq!(after_run.source_texts - before.source_texts, 2);
+    assert_eq!(
+        after_run.source_bytes - before.source_bytes,
+        script.len() + dyn_source_len
+    );
+
+    let eager_atom = vm.atoms.intern("eagerFn");
+    let lazy_atom = vm.atoms.intern("lazyFn");
+    let ids: Vec<ChunkId> = (0..vm.chunks.len())
+        .map(ChunkId::from_index)
+        .filter(|&id| {
+            let name = vm.chunk_name(id);
+            (name == eager_atom || name == lazy_atom)
+                && matches!(
+                    vm.chunks.get(id).map(|chunk| &chunk.storage),
+                    Some(crate::compiler::bytecode::ChunkStorage::Resident(_))
+                )
+        })
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let store = Store::default();
+    for id in ids {
+        assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
+    }
+    let after_evict = vm.code_stats();
+    assert_eq!(after_evict.source_texts - before.source_texts, 2);
+    assert_eq!(
+        after_evict.source_bytes - before.source_bytes,
+        script.len() + dyn_source_len
+    );
+
+    vm.eval_source_named(&mut DefaultHost, "eagerFn = lazyFn = dynFn = null;", None)
+        .expect("drop functions");
+    vm.collect_garbage(&mut DefaultHost);
+    let after_gc = vm.code_stats();
+    assert_eq!(after_gc.source_texts, before.source_texts);
+    assert_eq!(after_gc.source_bytes, before.source_bytes);
+}
+
+#[test]
+fn source_stats_deduplicates_shared_arc_and_skips_url_only_slots() {
+    let mut arena = ChunkArena::new();
+    let mut lazy = LazyStore::default();
+    let shared = source_text_from_str("function a(){} function b(){}");
+    let lazy_only = source_text_from_str("function c() { return 3; }");
+    let dead = source_text_from_str("unused");
+    arena.alloc_source(Some(Arc::clone(&shared)), None);
+    arena.alloc_source(Some(Arc::clone(&shared)), None);
+    arena.alloc_source(None, Some(Arc::from("https://example.test/url-only.js")));
+    let shared_id = lazy.add_script(Arc::clone(&shared));
+    lazy.scripts[shared_id as usize]
+        .as_mut()
+        .expect("script")
+        .live = 1;
+    lazy.add_script(dead);
+    let lazy_only_id = lazy.add_script(Arc::clone(&lazy_only));
+    lazy.scripts[lazy_only_id as usize]
+        .as_mut()
+        .expect("script")
+        .live = 1;
+    assert_eq!(
+        arena.source_stats(&lazy),
+        (2, shared.len() + lazy_only.len())
+    );
 }

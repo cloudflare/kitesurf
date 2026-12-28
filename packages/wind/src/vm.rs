@@ -440,6 +440,7 @@ pub struct Vm {
 }
 
 const SCRATCH_KEEP_BYTES: usize = 64 * 1024;
+const JSON_SCRATCH_KEEP_BYTES: usize = 4096;
 
 /// Reusable temporary buffers owned by the VM. Callers `mem::take` one before use, so a
 /// re-entrant JS call gets a fresh buffer instead of aliasing the active one.
@@ -447,6 +448,7 @@ const SCRATCH_KEEP_BYTES: usize = 64 * 1024;
 pub(crate) struct ScratchPool {
     bytes: Vec<u8>,
     u16s: Vec<u16>,
+    json_bytes: Vec<u8>,
 }
 
 impl ScratchPool {
@@ -461,6 +463,26 @@ impl ScratchPool {
         value.clear();
         if value.capacity() > self.bytes.capacity() {
             self.bytes = value;
+        }
+    }
+
+    // Keeps `len` so `JsonBuf` reuses initialized room without zero-filling on every call.
+    // Separate from `bytes` so `JSON.parse` and `Array.join` cannot clear or oversize it.
+    #[inline]
+    pub(crate) fn take_json_bytes(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.json_bytes)
+    }
+
+    #[inline]
+    pub(crate) fn put_json_bytes(&mut self, value: Vec<u8>) {
+        if value.capacity() > JSON_SCRATCH_KEEP_BYTES {
+            return;
+        }
+        if value.len() > self.json_bytes.len()
+            || (value.len() == self.json_bytes.len()
+                && value.capacity() > self.json_bytes.capacity())
+        {
+            self.json_bytes = value;
         }
     }
 

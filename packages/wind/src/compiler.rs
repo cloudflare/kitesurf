@@ -31,7 +31,7 @@ pub(crate) mod spill;
 mod stmt;
 pub(crate) mod swap;
 mod tail_loop;
-mod verify;
+pub(crate) mod verify;
 #[cfg(test)]
 mod tests;
 

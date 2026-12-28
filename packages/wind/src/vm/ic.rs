@@ -326,35 +326,25 @@ pub(super) fn fast_set_prop(
         let id_and_defines = id.raw() | (u32::from(defines) << 31);
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
         fast_pic_set(vm, view.cells, table, atom, id_and_defines, value)
+    } else if kind == IcKind::TransitionOverflow as u32
+        || kind == IcKind::Dictionary as u32
+        || kind == IcKind::Megamorphic as u32
+    {
+        set_elsewhere_ic(vm, ic_index, id, value, defines)
     } else {
-        set_elsewhere_ic(vm, ic_index, slot_aux, id, value, defines)
+        false
     }
 }
 
-#[cold]
 #[inline(never)]
-fn set_elsewhere_ic(
-    vm: &mut Vm,
-    ic_index: u8,
-    slot_aux: u64,
-    id: ObjectId,
-    value: Value,
-    defines: bool,
-) -> bool {
-    let kind = (slot_aux as u32) & 0xFF;
-    if kind != IcKind::TransitionOverflow as u32
-        && kind != IcKind::Dictionary as u32
-        && kind != IcKind::Megamorphic as u32
-    {
-        return false;
-    }
+fn set_elsewhere_ic(vm: &mut Vm, ic_index: u8, id: ObjectId, value: Value, defines: bool) -> bool {
     let cache = *super::dispatch_cold::active_ic(vm, ic_index);
     set_elsewhere(vm, &cache, id, value, defines)
 }
 
-/// Adds a property outside the cell of its object, or overwrites one by name. One call for both
-/// keeps the main loop small, which contains the function that calls this one.
-#[inline(never)]
+/// Adds a property outside the cell of its object, or overwrites one by name. Inlined into
+/// `set_elsewhere_ic` and `fast_pic_set` so neither pays a second call frame.
+#[inline(always)]
 fn set_elsewhere(
     vm: &mut Vm,
     cache: &InlineCache,
@@ -741,20 +731,6 @@ fn fast_get_object_rest(
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
         return view_pic_get(view, vm, atom, (slot_aux >> 32) as u32, id);
     }
-    cold_get_object_rest(vm, view, ic_index, slot_aux, kind, id)
-}
-
-/// Dictionary, accessor and megamorphic reads stay out of `run_u32`.
-#[cold]
-#[inline(never)]
-fn cold_get_object_rest(
-    vm: &mut Vm,
-    view: RawView,
-    ic_index: u8,
-    slot_aux: u64,
-    kind: u32,
-    id: ObjectId,
-) -> Value {
     match kind {
         k if k == IcKind::Dictionary as u32 => {
             let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
@@ -763,12 +739,10 @@ fn cold_get_object_rest(
         k if k == IcKind::OwnAccessor as u32
             || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
         {
-            let cache = *super::dispatch_cold::active_ic(vm, ic_index);
-            eval_accessor_fast(vm, view.cells, &cache, slot_aux, id)
+            eval_accessor_fast(vm, view.cells, ic_index, slot_aux, id)
         }
         k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
-            let cache = *super::dispatch_cold::active_ic(vm, ic_index);
-            view_elsewhere(vm, view.cells, &cache, slot_aux as u32, id)
+            view_elsewhere(vm, view.cells, ic_index, slot_aux as u32, id)
         }
         _ => Value::EMPTY,
     }

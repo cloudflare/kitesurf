@@ -155,7 +155,6 @@ fn atom_or_unhandled(vm: &mut Vm, index: u16) -> Step<Atom> {
     let chunk = chunk_or_unhandled(vm)?;
     Ok(chunk_atom(vm, chunk, index)?)
 }
-#[optimize(size)]
 fn top_frame_or_unhandled(vm: &Vm) -> Step<crate::vm::frame::CallFrame> {
     vm.frames
         .last()
@@ -181,24 +180,19 @@ pub(crate) fn exec(
     payload: u32,
 ) -> i32 {
     let op_byte = (header >> 8) as u8;
+    if let Some(step) = fast::fast_step(vm, pin, op_byte, header, payload, instr_pc) {
+        return step;
+    }
     let args = ExtArgs {
         arg0: (header >> 16) as u16,
         payload,
     };
-    let base = vm.top_reg_base();
-    let Some(op) = decode_extop(op_byte) else {
-        let error = crate::error::error(ErrorKind::InternalError, "unknown ext opcode");
-        return distance(instr_pc + 2, instr_pc, error_outcome(vm, instr_pc, error));
-    };
     let mut pc = instr_pc + 2;
-    if let Some(step) = fast::fast_step(vm, pin, op, args, header, instr_pc, base) {
-        return step;
-    }
-    let outcome = cold_step(vm, host, op, args, instr_pc, &mut pc, base);
+    let base = vm.top_reg_base();
+    let outcome = cold_step(vm, host, op_byte, args, instr_pc, &mut pc, base);
     distance(pc, instr_pc, outcome)
 }
 
-#[optimize(size)]
 fn distance(pc: u32, instr_pc: u32, outcome: ExtOutcome) -> i32 {
     match outcome {
         ExtOutcome::Continue => pc.wrapping_sub(instr_pc) as i32,
@@ -212,16 +206,22 @@ fn distance(pc: u32, instr_pc: u32, outcome: ExtOutcome) -> i32 {
 /// of the family frames.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn cold_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    op: ExtOp,
+    op_byte: u8,
     args: ExtArgs,
     instr_pc: u32,
     pc: &mut u32,
     base: usize,
 ) -> ExtOutcome {
+    let Some(op) = decode_extop(op_byte) else {
+        return error_outcome(
+            vm,
+            instr_pc,
+            crate::error::error(ErrorKind::InternalError, "unknown ext opcode"),
+        );
+    };
     if op == ExtOp::Yield {
         let source = base + usize::from(args.b0());
         if let Some(outcome) = iter::yield_plain(vm, source, args.arg0, instr_pc) {

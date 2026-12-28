@@ -513,21 +513,25 @@ fn proto_kind_ok(vm: &Vm, kind: u8, atom: Atom) -> bool {
 pub(super) fn eval_accessor_fast(
     vm: &mut Vm,
     cells: *mut u64,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     id: ObjectId,
 ) -> Value {
+    let (shape, atom) = {
+        let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
+        (ic.shape, ic.atom)
+    };
     let (word0, word3) = (
         super::header_word(cells, id, 0),
         super::header_word(cells, id, 3),
     );
-    if word0 as u32 != cache.shape.0 || vm.frames.len() >= vm.heap.call_limit() {
+    if word0 as u32 != shape.0 || vm.frames.len() >= vm.heap.call_limit() {
         return Value::EMPTY;
     }
     let kind = ((word3 >> 16) & 0xFF) as u8;
     let aux = slot_aux as u32;
     if (aux & 0xFF) == IcKind::OwnAccessor as u32 {
-        if !proto_kind_ok(vm, kind, cache.atom) {
+        if !proto_kind_ok(vm, kind, atom) {
             return Value::EMPTY;
         }
         eval_own(
@@ -539,16 +543,8 @@ pub(super) fn eval_accessor_fast(
             (slot_aux >> 32) as u32,
             aux & OWN_ACCESSOR_PAIR_BIT != 0,
         )
-    } else if proto_kind_ok(vm, kind, cache.atom) {
-        eval_proto(
-            vm,
-            cells,
-            word0,
-            word3,
-            cache.atom,
-            id,
-            (slot_aux >> 32) as u32,
-        )
+    } else if proto_kind_ok(vm, kind, atom) {
+        eval_proto(vm, cells, word0, word3, atom, id, (slot_aux >> 32) as u32)
     } else {
         Value::EMPTY
     }
@@ -1022,14 +1018,18 @@ pub(super) fn pic_typed_length(
 pub(super) fn view_elsewhere(
     vm: &mut Vm,
     cells: *mut u64,
-    cache: &InlineCache,
+    ic_index: u8,
     aux: u32,
     id: ObjectId,
 ) -> Value {
+    let (shape, atom) = {
+        let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
+        (ic.shape, ic.atom)
+    };
     let kind = aux & 0xFF;
     if kind == IcKind::TypedLength as u32 {
         let word0 = super::header_word(cells, id, 0);
-        if word0 as u32 != cache.shape.0 {
+        if word0 as u32 != shape.0 {
             return Value::EMPTY;
         }
         let proto = ObjectId::from_raw((word0 >> 32) as u32);
@@ -1040,11 +1040,11 @@ pub(super) fn view_elsewhere(
                 return value;
             }
         }
-        return read_typed_length_slow(vm, aux, cache.atom, id, proto);
+        return read_typed_length_slow(vm, aux, atom, id, proto);
     }
     if kind == IcKind::Megamorphic as u32 && aux >> 8 != 0 {
         let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-        proto_cache::find_by_name(vm, cells, id, cache.atom)
+        proto_cache::find_by_name(vm, cells, id, atom)
     } else {
         Value::EMPTY
     }
