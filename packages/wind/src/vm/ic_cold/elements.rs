@@ -8,18 +8,42 @@ use crate::vm::call::{enter_get_element, enter_set_element};
 use crate::vm::dispatch_cold::bool_value;
 use crate::vm::prop_policy::{computes_properties, is_global};
 
-/// Reads `object[key]` when that calls nothing, or a character of a string. `EMPTY` leaves the
-/// read to `get_elem_slow`. An `Option` or a result would go through memory.
+/// Reads `object[key]` when that calls nothing, or an ASCII character of a string.
+/// Returns `Value::EMPTY` for `get_elem_slow`; non-object and non-text fallbacks stay outlined.
 #[inline(never)]
 pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
-    let Some(id) = object.as_object() else {
-        if object.is_string()
-            && let Some(symbol) = key.as_symbol()
-        {
-            return crate::vm::keyed::read_string_symbol(vm, symbol);
+    if let Some(id) = object.as_object() {
+        if let Some(text) = key.as_string() {
+            return crate::vm::keyed::read_text(vm, id, key, text);
         }
-        return crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY);
-    };
+        return get_elem_non_text(vm, id, key);
+    }
+    if let Some(str_id) = object.as_string()
+        && let Some(idx) = key.as_i32()
+        && idx >= 0
+        && let Some(ch) = vm.heap.strings.ascii_fast_char(str_id, idx as u32)
+    {
+        return Value::from_string(ch);
+    }
+    get_elem_non_object(vm, object, key)
+}
+
+/// Handles element reads on non-objects (string indexing and string symbols) out of line.
+/// Keeps `get_elem_by_name` frameless with zero stack loads on the hot object-text path.
+#[inline(never)]
+fn get_elem_non_object(vm: &mut Vm, object: Value, key: Value) -> Value {
+    if object.is_string()
+        && let Some(symbol) = key.as_symbol()
+    {
+        return crate::vm::keyed::read_string_symbol(vm, symbol);
+    }
+    crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY)
+}
+
+/// Handles non-string keys (symbols, array-index numbers, and fallback keys) out of line.
+/// Keeps the common text-key path in `get_elem_by_name` free of symbol and number checks.
+#[inline(never)]
+fn get_elem_non_text(vm: &mut Vm, id: ObjectId, key: Value) -> Value {
     if let Some(symbol) = key.as_symbol() {
         return crate::vm::keyed::read_symbol(vm, id, symbol);
     }
@@ -35,7 +59,7 @@ pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value 
             };
         }
     }
-    crate::vm::keyed::read(vm, id, key)
+    crate::vm::keyed::read_slow(vm, id, key)
 }
 
 /// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns

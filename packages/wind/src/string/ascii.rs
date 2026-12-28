@@ -471,6 +471,23 @@ impl StringArena {
         }
         Self::id_from_raw(raw)
     }
+
+    /// Indexes `AsciiShort` and `AsciiLong` strings without building a `Text` enum on the stack.
+    /// Returns `None` for other string kinds or out-of-bounds indices so callers fall back cleanly.
+    #[inline(always)]
+    pub(crate) fn ascii_fast_char(&self, id: StringId, index: u32) -> Option<StringId> {
+        let idx = index as usize;
+        let byte = match self.get(id)? {
+            JsStringData::AsciiShort { hi, bytes, .. } => {
+                let len = usize::from(*hi >> 4);
+                *bytes.get(idx).filter(|_| idx < len)?
+            }
+            JsStringData::AsciiLong { text, .. } => *text.as_bytes().get(idx)?,
+            _ => return None,
+        };
+        debug_assert!(byte < 128);
+        Some(StringId(u32::from(byte) + 1))
+    }
 }
 
 #[cfg(test)]

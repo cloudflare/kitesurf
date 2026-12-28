@@ -26,6 +26,8 @@ use crate::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_place_tests;
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
@@ -186,20 +188,14 @@ fn find_own(vm: &mut Vm, id: ObjectId, header: &ObjHeader, name: Name) -> Option
     })
 }
 
-#[inline(always)]
-fn read_slot_fast(vm: &Vm, object: ObjectId, g: usize, inline_cap: u16, offset: u16) -> Value {
-    let value = if offset < inline_cap {
-        let slot = usize::from(offset);
-        vm.heap
-            .cells
-            .get(g + 2 + (slot >> 1))
-            .map_or(Value::EMPTY, |cell| Value::from_bits(cell[slot & 1]))
-    } else {
-        let index = u32::from(offset) - u32::from(inline_cap);
-        vm.heap
-            .outside_value(object, index)
-            .unwrap_or(Value::UNDEFINED)
-    };
+/// Reads an overflow slot outside the object's inline cell without bloating `get_elem_by_name`.
+/// Returns `Value::EMPTY` for uninitialized slots so callers fall back to the general path.
+#[inline(never)]
+fn read_outside_slot(vm: &Vm, object: ObjectId, index: u32) -> Value {
+    let value = vm
+        .heap
+        .outside_value(object, index)
+        .unwrap_or(Value::UNDEFINED);
     if value.is_empty() {
         Value::EMPTY
     } else {
@@ -207,47 +203,86 @@ fn read_slot_fast(vm: &Vm, object: ObjectId, g: usize, inline_cap: u16, offset: 
     }
 }
 
-/// Reads `object[key]`, or returns `Value::EMPTY` with nothing changed. Inlined into
-/// `get_elem_by_name` so keyed string reads pay one call and one header check.
 #[inline(always)]
-pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
+fn read_slot_fast(vm: &Vm, object: ObjectId, g: usize, inline_cap: u16, offset: u16) -> Value {
+    if offset < inline_cap {
+        let base = g << 1;
+        return vm
+            .heap
+            .cells
+            .as_flattened()
+            .get(base + 4 + usize::from(offset))
+            .copied()
+            .map_or(Value::EMPTY, Value::from_bits);
+    }
+    read_outside_slot(vm, object, u32::from(offset) - u32::from(inline_cap))
+}
+
+/// Reads `object[text]` on an ordinary object, or returns `Value::EMPTY` with nothing changed.
+/// Inlined into `get_elem_by_name` so cached text reads pay one load and one 64-bit compare.
+#[inline(always)]
+pub(super) fn read_text(vm: &mut Vm, object: ObjectId, key: Value, text: StringId) -> Value {
     let g = object.raw() as usize;
-    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+    let flat = vm.heap.cells.as_flattened();
+    let base = g << 1;
+    let Some(&[w0, w1, _, w3]) = flat.get(base..).and_then(|s| s.first_chunk::<4>()) else {
         return Value::EMPTY;
     };
-    let shape = ShapeId(g0[0] as u32);
-    let elements = g0[1] as u32;
-    let word3 = g1[1];
-    let kind = ((word3 >> 16) & 0xFF) as u8;
-    let Some(text) = key.as_string() else {
-        return match key.as_symbol() {
-            Some(symbol) => read_symbol(vm, object, symbol),
-            None => read_slow(vm, object, key),
-        };
-    };
-    if kind != ObjectKind::Ordinary as u8 || elements != 0 {
+    let shape = ShapeId(w0 as u32);
+    let elements = w1 as u32;
+    let w3_lo = w3 as u32;
+    if (((w3_lo & 0x00FF_0000) ^ ((ObjectKind::Ordinary as u32) << 16)) | elements) != 0 {
         return read_slow(vm, object, key);
     }
-    if shape.is_dynamic() {
-        let inline_cap = ((word3 >> 24) & 0xFF) as u16;
-        if let Some(offset) = vm
-            .name_lists
-            .hint_slot(shape, text, vm.heap.gc_count() as u32)
-        {
-            return read_slot_fast(vm, object, g, inline_cap, offset);
-        }
-        if let Some(atom) = vm.heap.strings.key_atom(text)
-            && let Some(slot) = place(vm, shape, atom)
-        {
-            if slot.flags.is_accessor() {
-                return Value::EMPTY;
+    if shape.0.wrapping_sub(ShapeId::FIRST_DYNAMIC)
+        < crate::string::MAX_CACHED_SHAPE - ShapeId::FIRST_DYNAMIC
+    {
+        let inline_cap = (w3_lo >> 24) as u16;
+        if let Some(offset) = vm.heap.strings.text_places.find(shape, text) {
+            if offset < inline_cap {
+                return flat
+                    .get(base + 4 + usize::from(offset))
+                    .copied()
+                    .map_or(Value::EMPTY, Value::from_bits);
             }
-            return read_slot_fast(vm, object, g, inline_cap, slot.offset);
+            return read_outside_slot(vm, object, u32::from(offset) - u32::from(inline_cap));
         }
-        return read_slow(vm, object, key);
+        return read_dynamic_miss(vm, object, g, shape, inline_cap, key, text);
     }
     if shape == ShapeId::DICT {
-        return read_dict(vm, object, (g0[1] >> 32) as u32, key, text);
+        return read_dict(vm, object, (w1 >> 32) as u32, key, text);
+    }
+    if shape.is_dynamic() {
+        return read_dynamic_miss(vm, object, g, shape, (w3_lo >> 24) as u16, key, text);
+    }
+    read_slow(vm, object, key)
+}
+
+/// Resolves a dynamic-shape text read on cache miss and records non-accessor own slot offsets.
+/// Kept out of line so `get_elem_by_name` stays small and spill-free on cache hits.
+#[inline(never)]
+fn read_dynamic_miss(
+    vm: &mut Vm,
+    object: ObjectId,
+    g: usize,
+    shape: ShapeId,
+    inline_cap: u16,
+    key: Value,
+    text: StringId,
+) -> Value {
+    let gc = vm.heap.gc_count() as u32;
+    if let Some(offset) = vm.name_lists.hint_slot(shape, text, gc) {
+        vm.heap.strings.text_places.insert(shape, text, offset);
+        return read_slot_fast(vm, object, g, inline_cap, offset);
+    }
+    if let Some(atom) = vm.heap.strings.key_atom(text)
+        && let Some(slot) = place(vm, shape, atom)
+    {
+        if slot.flags.is_accessor() {
+            return Value::EMPTY;
+        }
+        vm.heap.strings.text_places.insert(shape, text, slot.offset);
+        return read_slot_fast(vm, object, g, inline_cap, slot.offset);
     }
     read_slow(vm, object, key)
 }
@@ -280,7 +315,7 @@ fn read_dict(vm: &mut Vm, object: ObjectId, aux: u32, key: Value, text: StringId
 }
 
 #[inline(never)]
-fn read_slow(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
+pub(super) fn read_slow(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
     if let Some(text) = key.as_string()
         && let Some(index) = vm.name_lists.hint_index(text, vm.heap.gc_count() as u32)
     {

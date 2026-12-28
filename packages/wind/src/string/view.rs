@@ -223,6 +223,7 @@ impl StringArena {
             view: ViewCache::default(),
             literals: rustc_hash::FxHashMap::default(),
             short_cache: super::short_cache::ShortCacheSlot::default(),
+            text_places: super::text_places::TextPlaceSlot::empty(),
             call_limit: 0,
             buffers: Vec::new(),
             buffer_free: Vec::new(),
@@ -257,6 +258,7 @@ impl StringArena {
     #[optimize(size)]
     fn clear_dead_caches(&mut self) {
         self.view = ViewCache::default();
+        self.text_places.clear();
         if !self.is_settled(self.last_indexed_rope.0) {
             self.last_indexed_rope = (StringId::EMPTY, 0);
         }
