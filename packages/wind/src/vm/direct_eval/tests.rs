@@ -803,3 +803,113 @@ fn small_eval_tdz_scope_and_dynamic_function_paths() {
         assert_eq!(got, expected, "{source}");
     }
 }
+
+fn probe_receiver_and_argc(
+    _vm: &mut crate::vm::Vm,
+    _host: &mut dyn crate::host::HostHooks<crate::vm::Vm>,
+    this: crate::value::Value,
+    args: &[crate::value::Value],
+) -> Result<crate::value::Value, crate::error::JsError> {
+    let recv = this.as_i32().unwrap_or(-1);
+    Ok(crate::value::Value::from_i32(
+        recv * 100 + args.len() as i32,
+    ))
+}
+
+#[test]
+fn direct_eval_spread_boundary_windows_do_not_overflow_u8() {
+    use crate::compiler::bytecode::{
+        ChunkBody, ExtOp, Opcode, SCOPE_FROM_CLOSURE, VerifiedChunkBody, encode_abx,
+    };
+    use crate::value::Value;
+    use crate::vm::encode_ext;
+
+    let mut engine = crate::Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+
+    let arg0_254 = u16::from(254u8) | (u16::from(SCOPE_FROM_CLOSURE) << 8);
+    let [eval_254_hdr, eval_254_payload] = encode_ext(ExtOp::CallDirectEval, arg0_254, 2u32 << 8);
+
+    let probe_atom = vm.intern("probe");
+    let root_base = vm.enter_roots();
+    let probe = vm.register_native(probe_atom, probe_receiver_and_argc);
+    vm.root_temp(probe);
+    let non_eval_body = ChunkBody {
+        max_regs: 256,
+        consts: vec![probe, Value::from_i32(42), Value::from_i32(77)],
+        code: Box::from([
+            encode_abx(Opcode::LoadConst, 0, 2),
+            encode_abx(Opcode::LoadConst, 254, 0),
+            encode_abx(Opcode::LoadConst, 255, 1),
+            eval_254_hdr,
+            eval_254_payload,
+            encode_abx(Opcode::Return, 254, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    let verified =
+        VerifiedChunkBody::verify(non_eval_body).expect("a=254 b0=0 spread chunk must verify");
+    let chunk = vm.register_chunk(verified);
+    vm.exit_roots(root_base);
+    let got = vm
+        .execute_chunk(chunk, Value::UNDEFINED, &[], &mut DefaultHost)
+        .expect("non-intrinsic boundary spread call");
+    assert_eq!(got, Value::from_i32(4200));
+
+    let eval_atom = vm.intern("eval");
+    let root_base = vm.enter_roots();
+    let eval_fn = vm.register_native(eval_atom, probe_receiver_and_argc);
+    vm.root_temp(eval_fn);
+    let canary = Value::from_string(vm.heap.strings.intern_str("1 + 2"));
+    vm.root_temp(canary);
+    let intrinsic_body = ChunkBody {
+        max_regs: 256,
+        consts: vec![eval_fn, canary],
+        code: Box::from([
+            encode_abx(Opcode::LoadConst, 0, 1),
+            encode_abx(Opcode::LoadConst, 254, 0),
+            eval_254_hdr,
+            eval_254_payload,
+            encode_abx(Opcode::Return, 254, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    let verified =
+        VerifiedChunkBody::verify(intrinsic_body).expect("a=254 b0=0 eval chunk must verify");
+    let chunk = vm.register_chunk(verified);
+    vm.exit_roots(root_base);
+    let got = vm
+        .execute_chunk(chunk, Value::UNDEFINED, &[], &mut DefaultHost)
+        .expect("intrinsic boundary spread eval");
+    assert_eq!(got, Value::UNDEFINED);
+
+    let root_base = vm.enter_roots();
+    let probe2 = vm.register_native(probe_atom, probe_receiver_and_argc);
+    vm.root_temp(probe2);
+    let spread_str = Value::from_string(vm.heap.strings.intern_str("xy"));
+    vm.root_temp(spread_str);
+    let arg0_253 = u16::from(253u8) | (u16::from(SCOPE_FROM_CLOSURE) << 8);
+    let [eval_253_hdr, eval_253_payload] =
+        encode_ext(ExtOp::CallDirectEval, arg0_253, 1u32 | (2u32 << 8));
+    let tight_body = ChunkBody {
+        max_regs: 256,
+        consts: vec![probe2, Value::from_i32(5), spread_str],
+        code: Box::from([
+            encode_abx(Opcode::LoadConst, 253, 0),
+            encode_abx(Opcode::LoadConst, 254, 1),
+            encode_abx(Opcode::LoadConst, 255, 2),
+            eval_253_hdr,
+            eval_253_payload,
+            encode_abx(Opcode::Return, 253, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    let verified =
+        VerifiedChunkBody::verify(tight_body).expect("a=253 b0=1 spread chunk must verify");
+    let chunk = vm.register_chunk(verified);
+    vm.exit_roots(root_base);
+    let got = vm
+        .execute_chunk(chunk, Value::UNDEFINED, &[], &mut DefaultHost)
+        .expect("a=253 b0=1 tight boundary spread call");
+    assert_eq!(got, Value::from_i32(502));
+}
