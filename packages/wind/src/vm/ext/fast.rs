@@ -13,7 +13,11 @@ use crate::compiler::bytecode::{
     ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
     REST_MATERIALIZE, decode_bx,
 };
-use crate::heap::{CompiledHandle, FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
+use crate::heap::{
+    CompiledHandle, FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED,
+    ObjectKind,
+};
+use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::dispatch_cold::Pin;
 use crate::vm::{Vm, iter, keyed, ops, upvalue};
@@ -56,6 +60,7 @@ pub(super) fn fast_step(
         }
         ExtOp::NewArray => Some(new_array_in_loop(vm, pin, word, payload).get()),
         ExtOp::CopyDataProps => copy_data_props_in_loop(vm, pin, word, payload).then_some(2),
+        ExtOp::DefineComputedProp => define_computed_prop_in_loop(vm, pin, payload).then_some(2),
         ExtOp::GetSuperProp => get_super_prop_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::AppendLocal => {
             let base = vm.top_reg_base();
@@ -415,9 +420,6 @@ fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bo
             return true;
         }
     }
-    if (payload >> 8) as u8 != 0 {
-        return false;
-    }
     let dest = pin.reg(dst_reg);
     let Some(dest_id) = dest.as_object() else {
         return false;
@@ -428,7 +430,65 @@ fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bo
     let Some(src_id) = source.as_object() else {
         return !source.is_string();
     };
+    let excl_reg = (payload >> 8) as u8;
+    if excl_reg != 0 {
+        let Some(excl_id) = pin.reg(usize::from(excl_reg)).as_object() else {
+            return false;
+        };
+        return crate::vm::property::spread::copy_plain_excluding(
+            vm,
+            dest_id,
+            src_id,
+            Some(excl_id),
+        );
+    }
     crate::vm::property::spread::copy_plain_fast(vm, dest_id, src_id)
+}
+
+// Defines a string-keyed own data property inline when the shape transition already exists.
+// Existing properties, missing transitions, overflow slots and exotic targets fall back.
+#[inline(never)]
+fn define_computed_prop_in_loop(vm: &mut Vm, pin: Pin, payload: u32) -> bool {
+    if (payload >> 24) as u8 != 0 {
+        return false;
+    }
+    let Some(id) = pin.reg(usize::from(payload as u8)).as_object() else {
+        return false;
+    };
+    let Some(key_id) = pin.reg(usize::from((payload >> 8) as u8)).as_string() else {
+        return false;
+    };
+    let Some((w0, _, w3)) = vm.heap.array_header_words(id) else {
+        return false;
+    };
+    let plain = u64::from(FLAG_EXTENSIBLE) | (u64::from(ObjectKind::Ordinary.as_u8()) << 16);
+    let mask = u64::from(!FLAG_CLEAN) | (0xFF << 16);
+    if (w3 & mask) != plain {
+        return false;
+    }
+    let shape = ShapeId(w0 as u32);
+    if shape != ShapeId::EMPTY && !shape.is_dynamic() {
+        return false;
+    }
+    let atom = crate::vm::string_key::string_to_atom(vm, key_id);
+    let Some(next) = vm
+        .heap
+        .shapes
+        .find_transition(shape, atom, PropertyFlags::DEFAULT)
+    else {
+        return false;
+    };
+    let Some(offset) = vm.heap.shapes.shape(next).map(|s| s.last_slot().offset) else {
+        return false;
+    };
+    let cap = ((w3 >> 24) & 0xFF) as u16;
+    if offset >= cap {
+        return false;
+    }
+    let value = pin.reg(usize::from((payload >> 16) as u8));
+    vm.heap.set_shape(id, next);
+    vm.heap.set_inline_value(id, offset as u8, value);
+    true
 }
 
 fn reg_at(vm: &Vm, index: usize) -> Value {
