@@ -13,12 +13,12 @@ use crate::builtins::object::{define_accessor, own_entry};
 use crate::builtins::{R, arg, err, sval};
 use crate::error::ErrorKind;
 use crate::heap::{
-    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjHeader, ObjectKind, SlabClass, StackFrame,
-    StackTraceData, payload_index,
+    FLAG_ERROR, FLAG_EXOTIC, FLAG_TRACE, ObjHeader, ObjectKind, StackFrame, StackTraceData,
+    payload_index,
 };
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
-use crate::shape::{DictObject, PropertyFlags};
+use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{CallFrame, FRAME_IS_CONSTRUCT, Vm};
 
@@ -39,11 +39,27 @@ const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
 /// The frame limit when stack capture is enabled, or `None` when it is off.
 fn stack_limit(vm: &Vm) -> Option<usize> {
     let id = vm.intrinsics.error_ctor?;
-    let entry = own_entry(vm, id, Atom::STACK_TRACE_LIMIT)?;
-    if entry.flags.is_accessor() || !entry.value.is_number() {
+    let header = vm.heap.header(id);
+    let value = if Some(header.shape) == vm.intrinsics.error_ctor_shape {
+        crate::vm::property::read_own_slot(vm, id, header, vm.intrinsics.error_stack_limit_offset)
+    } else {
+        let entry = own_entry(vm, id, Atom::STACK_TRACE_LIMIT)?;
+        if entry.flags.is_accessor() {
+            return None;
+        }
+        entry.value
+    };
+    if let Some(n) = value.as_i32() {
+        return Some(if n <= 0 {
+            0
+        } else {
+            (n as usize).min(MAX_STACK_FRAMES)
+        });
+    }
+    if !value.is_number() {
         return None;
     }
-    let limit = entry.value.as_f64().unwrap_or(f64::NAN);
+    let limit = value.as_f64().unwrap_or(f64::NAN);
     if limit.is_nan() || limit <= 0.0 {
         return Some(0);
     }
@@ -183,7 +199,7 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
 
 /// Builds a non-proposals error with its stack accessor, optional message and captured frames
 /// in one step. Returns `None` in proposals mode or before handlers are installed.
-pub(crate) fn alloc_error(
+pub(crate) fn alloc_error_unrooted(
     vm: &mut Vm,
     proto: ObjectId,
     message: Option<StringId>,
@@ -191,41 +207,61 @@ pub(crate) fn alloc_error(
     if vm.proposals {
         return None;
     }
-    let (get, set) = stack_accessors(vm)?;
-    if let Some(text) = message {
-        vm.root_temp(Value::from_string(text));
-    }
+    let pair = vm.intrinsics.error_stack_pair?;
+    let (shape, second) = match message {
+        Some(text) => (vm.intrinsics.error_msg_shape?, Value::from_string(text)),
+        None => (vm.intrinsics.error_shape?, Value::UNDEFINED),
+    };
+    let first = Value::from_object(pair);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.shape = shape;
     header.proto = Some(proto);
-    let id = vm.rooted_alloc_object(SlabClass::Class0, header);
-    vm.root_temp(Value::from_object(id));
-    let mut dict = DictObject::with_capacity(1 + usize::from(message.is_some()));
-    let acc = PropertyFlags::CONFIGURABLE.union(PropertyFlags::ACCESSOR);
-    dict.insert(Atom::STACK, acc, get, set);
-    if let Some(text) = message {
-        let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
-        dict.insert(
-            Atom::MESSAGE,
-            hidden,
-            Value::from_string(text),
-            Value::UNDEFINED,
-        );
-    }
-    let mut header = vm.heap.header(id);
-    header.shape = ShapeId::DICT;
-    header.aux = vm.heap.dicts.alloc_raw(dict);
     header.flags |= FLAG_ERROR;
-    if let Some(limit) = stack_limit(vm) {
-        let frames = limited_frames(vm, limit);
-        let text = Some(message.unwrap_or(StringId::EMPTY));
-        let slot = vm
-            .heap
-            .stack_traces
-            .alloc_raw(StackTraceData::Frames(frames, text));
-        header.payload = u64::from(slot);
-        header.flags |= FLAG_EXOTIC;
-    }
-    vm.heap.set_header(id, &header);
+    #[cfg(not(feature = "gc_zeal"))]
+    let id = {
+        if let Some(limit) = stack_limit(vm) {
+            let frames = limited_frames(vm, limit);
+            let text = Some(message.unwrap_or(StringId::EMPTY));
+            let slot = vm
+                .heap
+                .stack_traces
+                .alloc_raw(StackTraceData::Frames(frames, text));
+            header.payload = u64::from(slot);
+            header.flags |= FLAG_EXOTIC;
+        }
+        vm.heap.alloc_pair_object(header, first, second)
+    };
+    #[cfg(feature = "gc_zeal")]
+    let id = {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(proto));
+        vm.root_temp(second);
+        let id = vm.heap.alloc_pair_object(header, first, second);
+        if let Some(limit) = stack_limit(vm) {
+            let frames = limited_frames(vm, limit);
+            let text = Some(message.unwrap_or(StringId::EMPTY));
+            let slot = vm
+                .heap
+                .stack_traces
+                .alloc_raw(StackTraceData::Frames(frames, text));
+            let mut next = vm.heap.header(id);
+            next.payload = u64::from(slot);
+            next.flags |= FLAG_EXOTIC;
+            vm.heap.set_header(id, &next);
+        }
+        vm.exit_roots(base);
+        id
+    };
+    Some(id)
+}
+
+pub(crate) fn alloc_error(
+    vm: &mut Vm,
+    proto: ObjectId,
+    message: Option<StringId>,
+) -> Option<ObjectId> {
+    let id = alloc_error_unrooted(vm, proto, message)?;
+    vm.root_temp(Value::from_object(id));
     Some(id)
 }
 
@@ -384,6 +420,18 @@ pub(crate) fn install_handlers(
     intrinsics.error_stack_setter = setter.as_object();
     if vm.proposals {
         let _ = define_accessor(vm, error_proto, stack_atom, getter, setter, false, true);
+    } else {
+        let pair = crate::vm::property::alloc_accessor_pair(vm, getter, setter);
+        intrinsics.error_stack_pair = Some(pair);
+        vm.intrinsics.error_stack_pair = Some(pair);
+        let acc = PropertyFlags::CONFIGURABLE
+            .union(PropertyFlags::ACCESSOR)
+            .union(PropertyFlags::ACCESSOR_PAIR);
+        let hidden = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
+        let err_shape = vm.heap.shapes.transition(ShapeId::EMPTY, Atom::STACK, acc);
+        let msg_shape = vm.heap.shapes.transition(err_shape, Atom::MESSAGE, hidden);
+        intrinsics.error_shape = (err_shape != ShapeId::DICT).then_some(err_shape);
+        intrinsics.error_msg_shape = (msg_shape != ShapeId::DICT).then_some(msg_shape);
     }
     let Some(ctor_id) = error_ctor.as_object() else {
         return;

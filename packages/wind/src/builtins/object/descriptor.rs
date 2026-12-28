@@ -478,10 +478,17 @@ fn update_existing_accessor_in_shape(
     } else {
         flags.without_accessor_pair()
     };
-    if existing.flags.is_accessor_pair() {
+    let existing_pair = if existing.flags.is_accessor_pair() {
         let Some(pair) = read_own_slot(vm, id, header, existing.offset).as_object() else {
             return false;
         };
+        Some(pair)
+    } else {
+        None
+    };
+    if let Some(pair) = existing_pair
+        && Some(pair) != vm.intrinsics.error_stack_pair
+    {
         if existing.flags != want_flags
             && !change_attributes(
                 vm,
@@ -518,13 +525,15 @@ fn update_existing_accessor_in_shape(
         let pair = alloc_accessor_pair(vm, getter, setter);
         let pair_val = Value::from_object(pair);
         vm.root_temp(pair_val);
-        if !change_attributes(
-            vm,
-            id,
-            |name, old| {
-                if name == atom { want_flags } else { old }
-            },
-        ) {
+        if existing.flags != want_flags
+            && !change_attributes(
+                vm,
+                id,
+                |name, old| {
+                    if name == atom { want_flags } else { old }
+                },
+            )
+        {
             vm.exit_roots(base);
             return false;
         }

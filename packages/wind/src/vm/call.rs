@@ -791,6 +791,13 @@ fn construct_any(
             return Ran::Done;
         }
     }
+    if argc <= 1
+        && let Some(value) =
+            super_call::construct_direct_error(vm, callee_id, slot, argc, resume_pc)
+    {
+        set_reg(vm, slot, value);
+        return Ran::Done;
+    }
     if super_call::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
         return Ran::Caught;
     }
