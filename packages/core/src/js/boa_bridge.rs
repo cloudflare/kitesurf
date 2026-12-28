@@ -45,7 +45,7 @@ use crate::js::{dom_fastpath, internals};
 fn error_to_v8(e: &JsError, ctx: &mut Context) -> JsValue {
     match e.clone().into_opaque(ctx) {
         Ok(v) => boa_to_v8(&v, ctx),
-        Err(_) => js_sys::Error::new(&format!("kitesurf boa: {e}")).into(),
+        Err(_) => js_sys::Error::new(&format!("{e}")).into(),
     }
 }
 use js_sys::{Array, Function, Object, Promise, Proxy, Reflect, Symbol, WeakMap};
