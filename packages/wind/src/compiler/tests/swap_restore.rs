@@ -209,6 +209,79 @@ fn an_evicted_async_generator_resumes_on_next() {
 }
 
 #[test]
+fn an_evicted_generator_prologue_with_body_try_restores() {
+    let (mut engine, store) = engine_with_store();
+    run(
+        &mut engine,
+        "var closed = 0;
+         function makeIter() {
+           return {
+             [Symbol.iterator]() {
+               return {
+                 next() { return { value: 1, done: false } },
+                 return() { closed++; return { done: true } },
+               };
+             },
+           };
+         }
+         function* gen([a] = makeIter(), b = (() => 2)()) {
+           try { yield a + b; } catch (e) { return 'caught:' + e; }
+         }
+         function* genFail([a] = makeIter(), b = (() => { throw 'param'; })()) {
+           try { yield a; } catch (e) { return 'caught:' + e; }
+         }
+         var g1 = gen();
+         var closedAfterGen = closed;
+         var err1 = '', err2 = '';
+         var closedBeforeFail2 = 0;
+         try { genFail(); } catch (e) { err1 = e; }
+         var closedFirst = closed;
+         0",
+    );
+    assert_eq!(run(&mut engine, "g1.next().value"), "3");
+    let vm = &mut engine.realm_mut().vm;
+    let chunk = global_chunk(vm, "gen");
+    let prologue_id = vm
+        .chunks
+        .prologue(chunk)
+        .and_then(|p| p.chunk)
+        .expect("prologue chunk");
+    assert!(
+        verify_chunk(
+            vm.chunks
+                .get(prologue_id)
+                .and_then(|c| c.as_resident())
+                .expect("resident")
+        )
+        .is_ok()
+    );
+    evict(vm, prologue_id, store.as_ref());
+    assert_eq!(run(&mut engine, "gen().next().value"), "3");
+    let vm = &mut engine.realm_mut().vm;
+    let fail_chunk = global_chunk(vm, "genFail");
+    let fail_prologue_id = vm
+        .chunks
+        .prologue(fail_chunk)
+        .and_then(|p| p.chunk)
+        .expect("genFail prologue chunk");
+    evict(vm, fail_prologue_id, store.as_ref());
+    assert_eq!(
+        run(
+            &mut engine,
+            "closedBeforeFail2 = closed; try { genFail(); } catch (e) { err2 = e; } 0"
+        ),
+        "0"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "[err1, err2, closedFirst - closedAfterGen, closed - closedBeforeFail2].join('|')"
+        ),
+        "param|param|1|1"
+    );
+}
+
+#[test]
 fn an_evicted_method_with_super_restores() {
     let (mut engine, store) = engine_with_store();
     run(
