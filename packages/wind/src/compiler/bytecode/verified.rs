@@ -71,54 +71,65 @@ impl VerifiedChunkBody {
         &self.0
     }
 
+    /// Runs a verified mutation and re-exposes `ChunkBody` and `code` once the borrow ends.
+    /// Keeps exposed-address readers (`ACTIVE_BODY`, `ACTIVE_CODE`) valid after `&mut` writes.
+    #[inline(always)]
+    fn mutate<R>(&mut self, write: impl FnOnce(&mut ChunkBody) -> R) -> R {
+        let result = write(&mut self.0);
+        let body = &self.0;
+        let _ = core::ptr::from_ref(body).expose_provenance();
+        let _ = body.code.as_ptr().expose_provenance();
+        result
+    }
+
     #[inline]
     pub(crate) fn set_name(&mut self, name: Atom) {
-        self.0.name = name;
+        self.mutate(|body| body.name = name);
     }
 
     #[inline]
     pub(crate) fn set_inferred_name(&mut self, name: Atom) {
-        self.0.inferred_name = name;
+        self.mutate(|body| body.inferred_name = name);
     }
 
     #[inline]
     pub(crate) fn infer_name(&mut self, name: Atom) -> bool {
-        self.0.infer_name(name)
+        self.mutate(|body| body.infer_name(name))
     }
 
     #[inline]
     pub(crate) fn set_length(&mut self, length: u16) {
-        self.0.length = length;
+        self.mutate(|body| body.length = length);
     }
 
     #[inline]
     pub(crate) fn set_source_span(&mut self, span: Span) {
-        self.0.source_span = span;
+        self.mutate(|body| body.source_span = span);
     }
 
     #[inline]
     pub(crate) fn shift_spans(&mut self, delta: i64) -> bool {
-        self.0.spans.shift(delta)
+        self.mutate(|body| body.spans.shift(delta))
     }
 
     #[inline]
     pub(crate) fn set_source_id(&mut self, source_id: u16) {
-        self.0.source_id = source_id;
+        self.mutate(|body| body.source_id = source_id);
     }
 
     #[inline]
     pub(crate) fn set_expected_slots(&mut self, expected_slots: u8) {
-        self.0.expected_slots = expected_slots;
+        self.mutate(|body| body.expected_slots = expected_slots);
     }
 
     #[inline]
     pub(crate) fn mark_async(&mut self) {
-        self.0.flags.0 |= ChunkFlags::ASYNC;
+        self.mutate(|body| body.flags.0 |= ChunkFlags::ASYNC);
     }
 
     #[inline]
     pub(crate) fn mark_has_run(&mut self) {
-        self.0.flags.0 |= ChunkFlags::HAS_RUN;
+        self.mutate(|body| body.flags.0 |= ChunkFlags::HAS_RUN);
     }
 
     #[cold]
@@ -129,22 +140,24 @@ impl VerifiedChunkBody {
         proto: Option<ShapeId>,
         ctor: Option<ShapeId>,
     ) {
-        let Some(def) = self.0.class_defs_mut().get_mut(usize::from(def_idx)) else {
-            return;
-        };
-        if let Some(shape) = proto {
-            def.proto_shape = shape;
-        }
-        if let Some(shape) = ctor {
-            def.ctor_shape = shape;
-        }
+        self.mutate(|body| {
+            let Some(def) = body.class_defs_mut().get_mut(usize::from(def_idx)) else {
+                return;
+            };
+            if let Some(shape) = proto {
+                def.proto_shape = shape;
+            }
+            if let Some(shape) = ctor {
+                def.ctor_shape = shape;
+            }
+        });
     }
 
     /// Materializes warmed IC slots from `ic_atoms` once, preserving slot count and atoms.
     /// Mutual exclusivity of `ics` and `ic_atoms` stays intact for verification and swap.
     #[inline]
     pub(crate) fn warm_ics(&mut self) {
-        self.0.warm_ics();
+        self.mutate(|body| body.warm_ics());
     }
 
     /// Clears cached shapes on private-member ICs while leaving every atom unchanged.
@@ -152,24 +165,26 @@ impl VerifiedChunkBody {
     #[cold]
     #[optimize(size)]
     pub(crate) fn forget_private_ics(&mut self) {
-        self.0.ics.iter_mut().for_each(InlineCache::forget_private);
+        self.mutate(|body| body.ics.iter_mut().for_each(InlineCache::forget_private));
     }
 
     /// Updates one warmed inline cache slot without changing its atom or breaking PIC bounds.
     /// Preserves private-member upvalue indices and guarantees polymorphic indices stay in range.
     #[optimize(size)]
     pub(crate) fn store_ic(&mut self, index: usize, cache: InlineCache) -> bool {
-        let pics_len = self.0.pics.len();
-        let Some(slot) = self.0.ics.get_mut(index) else {
-            return false;
-        };
-        let pic_oob =
-            cache.kind() == IcKind::Polymorphic && (cache.slot_or_pic() as usize) >= pics_len;
-        if cache.atom != slot.atom || pic_oob {
-            return false;
-        }
-        *slot = cache;
-        true
+        self.mutate(|body| {
+            let pics_len = body.pics.len();
+            let Some(slot) = body.ics.get_mut(index) else {
+                return false;
+            };
+            let pic_oob =
+                cache.kind() == IcKind::Polymorphic && (cache.slot_or_pic() as usize) >= pics_len;
+            if cache.atom != slot.atom || pic_oob {
+                return false;
+            }
+            *slot = cache;
+            true
+        })
     }
 
     /// Appends one validated polymorphic cache table and returns its stable index.
@@ -177,14 +192,16 @@ impl VerifiedChunkBody {
     #[cold]
     #[optimize(size)]
     pub(crate) fn alloc_pic(&mut self, table: &PicTable) -> Option<u32> {
-        if !pic_table_valid(table) {
-            return None;
-        }
-        let index = u32::try_from(self.0.pics.len()).ok()?;
-        let mut pics = core::mem::take(&mut self.0.pics).into_vec();
-        pics.push(table.clone());
-        self.0.pics = pics.into_boxed_slice();
-        Some(index)
+        self.mutate(|body| {
+            if !pic_table_valid(table) {
+                return None;
+            }
+            let index = u32::try_from(body.pics.len()).ok()?;
+            let mut pics = core::mem::take(&mut body.pics).into_vec();
+            pics.push(table.clone());
+            body.pics = pics.into_boxed_slice();
+            Some(index)
+        })
     }
 
     /// Replaces one existing polymorphic cache table after verifying sentinel ordering.
@@ -192,14 +209,16 @@ impl VerifiedChunkBody {
     #[cold]
     #[optimize(size)]
     pub(crate) fn store_pic(&mut self, index: u32, table: &PicTable) -> bool {
-        if !pic_table_valid(table) {
-            return false;
-        }
-        let Some(slot) = self.0.pics.get_mut(index as usize) else {
-            return false;
-        };
-        *slot = table.clone();
-        true
+        self.mutate(|body| {
+            if !pic_table_valid(table) {
+                return false;
+            }
+            let Some(slot) = body.pics.get_mut(index as usize) else {
+                return false;
+            };
+            *slot = table.clone();
+            true
+        })
     }
 
     /// Updates a cached accessor slot on the live IC or its polymorphic table.
@@ -214,40 +233,42 @@ impl VerifiedChunkBody {
         aux: u32,
         is_setter: bool,
     ) -> bool {
-        if aux & 0xFF != IcKind::Accessor as u32 {
-            return false;
-        }
-        let Some(ic) = self.0.ics.get_mut(ic_index) else {
-            return false;
-        };
-        if ic.aux() & 0xFF == IcKind::Accessor as u32 {
-            ic.set_slot_or_pic(slot);
-            if !is_setter {
-                ic.set_aux(aux);
+        self.mutate(|body| {
+            if aux & 0xFF != IcKind::Accessor as u32 {
+                return false;
             }
-            return true;
-        }
-        if ic.aux() != IcKind::Polymorphic as u32 {
-            return false;
-        }
-        let pic_index = ic.slot_or_pic() as usize;
-        let Some(table) = self.0.pics.get_mut(pic_index) else {
-            return false;
-        };
-        let len = table.len();
-        let found = table.shape_aux[..len].iter().position(|&shape_aux| {
-            let entry_aux = (shape_aux >> 32) as u32;
-            ShapeId(shape_aux as u32) == shape && entry_aux & 0xFF == IcKind::Accessor as u32
-        });
-        let Some(index) = found else {
-            return false;
-        };
-        table.slot_or_target[index] = slot;
-        if !is_setter {
-            let shape_bits = u64::from(table.shape_aux[index] as u32);
-            table.shape_aux[index] = shape_bits | (u64::from(aux) << 32);
-        }
-        true
+            let Some(ic) = body.ics.get_mut(ic_index) else {
+                return false;
+            };
+            if ic.aux() & 0xFF == IcKind::Accessor as u32 {
+                ic.set_slot_or_pic(slot);
+                if !is_setter {
+                    ic.set_aux(aux);
+                }
+                return true;
+            }
+            if ic.aux() != IcKind::Polymorphic as u32 {
+                return false;
+            }
+            let pic_index = ic.slot_or_pic() as usize;
+            let Some(table) = body.pics.get_mut(pic_index) else {
+                return false;
+            };
+            let len = table.len();
+            let found = table.shape_aux[..len].iter().position(|&shape_aux| {
+                let entry_aux = (shape_aux >> 32) as u32;
+                ShapeId(shape_aux as u32) == shape && entry_aux & 0xFF == IcKind::Accessor as u32
+            });
+            let Some(index) = found else {
+                return false;
+            };
+            table.slot_or_target[index] = slot;
+            if !is_setter {
+                let shape_bits = u64::from(table.shape_aux[index] as u32);
+                table.shape_aux[index] = shape_bits | (u64::from(aux) << 32);
+            }
+            true
+        })
     }
 
     /// Caches a frozen template object into its reserved `undefined` constant-pool slot.
@@ -255,14 +276,16 @@ impl VerifiedChunkBody {
     #[cold]
     #[optimize(size)]
     pub(crate) fn cache_template_const(&mut self, index: usize, value: Value) -> bool {
-        let Some(slot) = self.0.consts.get_mut(index) else {
-            return false;
-        };
-        if !slot.is_undefined() || value.as_object().is_none() {
-            return false;
-        }
-        *slot = value;
-        true
+        self.mutate(|body| {
+            let Some(slot) = body.consts.get_mut(index) else {
+                return false;
+            };
+            if !slot.is_undefined() || value.as_object().is_none() {
+                return false;
+            }
+            *slot = value;
+            true
+        })
     }
 
     /// Quickens a verified global access at an executed `pc` without changing width or register.
@@ -270,28 +293,30 @@ impl VerifiedChunkBody {
     #[cold]
     #[optimize(size)]
     pub(crate) fn hold_global_word(&mut self, pc: usize, op: Opcode, reg: u8, slot: u16) -> bool {
-        let Some(word) = self.0.code.get_mut(pc) else {
-            return false;
-        };
-        let prev = *word;
-        let matches = match op {
-            Opcode::GetGlobalSlot => {
-                matches!(decode_op(prev), Opcode::GetGlobalIc | Opcode::GetGlobalSlot)
-                    && decode_a(prev) == reg
+        self.mutate(|body| {
+            let Some(word) = body.code.get_mut(pc) else {
+                return false;
+            };
+            let prev = *word;
+            let matches = match op {
+                Opcode::GetGlobalSlot => {
+                    matches!(decode_op(prev), Opcode::GetGlobalIc | Opcode::GetGlobalSlot)
+                        && decode_a(prev) == reg
+                }
+                Opcode::SetGlobalSlot => {
+                    (decode_op(prev) == Opcode::SetGlobalSlot && decode_a(prev) == reg)
+                        || (decode_op(prev) == Opcode::Ext
+                            && decode_a(prev) == ExtOp::SetGlobalIc as u8
+                            && (decode_bx(prev) as u8) == reg)
+                }
+                _ => false,
+            };
+            if !matches {
+                return false;
             }
-            Opcode::SetGlobalSlot => {
-                (decode_op(prev) == Opcode::SetGlobalSlot && decode_a(prev) == reg)
-                    || (decode_op(prev) == Opcode::Ext
-                        && decode_a(prev) == ExtOp::SetGlobalIc as u8
-                        && (decode_bx(prev) as u8) == reg)
-            }
-            _ => false,
-        };
-        if !matches {
-            return false;
-        }
-        *word = encode_abx(op, reg, slot);
-        true
+            *word = encode_abx(op, reg, slot);
+            true
+        })
     }
 
     /// Rewrites quickened global slot instructions back to name-based lookups on boundaries.
@@ -299,13 +324,15 @@ impl VerifiedChunkBody {
     #[cold]
     #[optimize(size)]
     pub(crate) fn name_globals(&mut self, globals: &[GlobalBinding]) {
-        let mut pc = 0;
-        while pc < self.0.code.len() {
-            let word = self.0.code[pc];
-            let named = crate::compiler::swap::stored_word(&self.0, word, globals);
-            self.0.code[pc] = named;
-            pc += instruction_words(word);
-        }
+        self.mutate(|body| {
+            let mut pc = 0;
+            while pc < body.code.len() {
+                let word = body.code[pc];
+                let named = crate::compiler::swap::stored_word(body, word, globals);
+                body.code[pc] = named;
+                pc += instruction_words(word);
+            }
+        });
     }
 
     /// Verifies a hand-built test body and panics with the verifier error on failure.

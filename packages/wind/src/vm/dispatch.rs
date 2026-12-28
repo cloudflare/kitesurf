@@ -109,8 +109,8 @@ impl Vm {
             let ipc = pc;
             #[cfg(any(test, debug_assertions))]
             super::raw_check::check_code_ptr(self, ipc);
-            // SAFETY: live frames pin their resident chunk's `code` slice against eviction and
-            // sweep; `verify_chunk` bounds jumps and requires a terminal `Return` or `Ext(Throw)`.
+            // SAFETY: live frames pin `code` against eviction and sweep, `verify_chunk` bounds jumps
+            // and requires terminal `Return`/`Ext(Throw)`, and code writes re-enter via `Resume::top`.
             let word = unsafe { *ipc };
             pc = ipc.wrapping_add(1);
             match word as u8 {
@@ -122,8 +122,8 @@ impl Vm {
                         pin.set_reg(usize::from(decode_a(word)), value);
                         #[cfg(any(test, debug_assertions))]
                         super::raw_check::check_code_ptr(self, pc);
-                        // SAFETY: live frames pin `code` against eviction and sweep; `Entry::of`
-                        // requires terminal `Return` or `Ext(Throw)`, so `Mov` cannot end `code`.
+                        // SAFETY: live frames pin `code` against eviction and sweep, `Entry::of` requires a
+                        // terminal `Return`/`Ext(Throw)` after `Mov`, and code writes re-enter via `Resume::top`.
                         word = unsafe { *pc };
                         if word as u8 != number::Mov {
                             break;
