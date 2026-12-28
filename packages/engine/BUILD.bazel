@@ -217,6 +217,7 @@ js_binary(
         ":config",
         ":dist",
         ":node_modules/wrangler",
+        "//scripts:wasm_names",
     ],
     entry_point = "//scripts:engine_deploy",
 )
