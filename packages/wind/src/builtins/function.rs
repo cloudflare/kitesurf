@@ -8,7 +8,8 @@
 use crate::atom::Atom;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, UpvalueDesc, encode_abc, encode_abx,
+    ChunkBody, ChunkFlags, ExtOp, Opcode, PrimKind, UpvalueDesc, VerifiedChunkBody, encode_abc,
+    encode_abx,
 };
 use crate::error::ErrorKind;
 use crate::heap::{ClosureData, FLAG_CALLABLE, ObjectKind, ObjHeader, SlabClass, UpvalueCell};
@@ -267,7 +268,7 @@ fn function_ctor(
         if let Some(entry) = vm.chunks.get_mut(chunk) {
             match &mut entry.storage {
                 crate::compiler::bytecode::ChunkStorage::Resident(body) => {
-                    body.inferred_name = anonymous;
+                    body.as_body_mut().inferred_name = anonymous;
                 }
                 crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
                     if let Some(lazy) = vm.lazy_store.entry_mut(*id) {
@@ -451,7 +452,7 @@ fn bound_call_trampoline(
 }
 
 #[optimize(size)]
-fn bound_chunk(vm: &mut Vm) -> ChunkId {
+fn bound_chunk(vm: &mut Vm) -> R<ChunkId> {
     let mut code = Vec::with_capacity(8);
     code.extend_from_slice(&encode_ext(ExtOp::CreateArguments, 3, 0));
     code.extend_from_slice(&encode_ext(ExtOp::GetNewTarget, 2, 0));
@@ -472,7 +473,8 @@ fn bound_chunk(vm: &mut Vm) -> ChunkId {
         ],
         ..ChunkBody::default()
     };
-    vm.register_chunk(body)
+    let body = VerifiedChunkBody::verify(body)?;
+    Ok(vm.register_chunk(body))
 }
 
 /// Every bound function runs the same code with other captured values. One that nobody can
@@ -482,7 +484,7 @@ fn bound_chunk(vm: &mut Vm) -> ChunkId {
 fn install_bound_template(vm: &mut Vm) -> R<Value> {
     let name = vm.atoms.intern("boundCall");
     let helper = vm.register_native(name, bound_call_trampoline);
-    let chunk = bound_chunk(vm);
+    let chunk = bound_chunk(vm)?;
     let template = with_roots(vm, |vm| {
         vm.root_temp(helper);
         let mut header = ObjHeader::new(ObjectKind::Closure);

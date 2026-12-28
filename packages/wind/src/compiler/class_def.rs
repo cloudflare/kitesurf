@@ -25,7 +25,7 @@ pub(super) fn set_chunk_inferred_name(
         return;
     };
     match &mut entry.storage {
-        ChunkStorage::Resident(body) => body.inferred_name = name,
+        ChunkStorage::Resident(body) => body.as_body_mut().inferred_name = name,
         ChunkStorage::Lazy(id) => {
             if let Some(entry) = lazy_store.as_mut().and_then(|s| s.entry_mut(*id)) {
                 entry.set_inferred_name(name);
@@ -398,9 +398,7 @@ impl<'a> Compiler<'a> {
             ctor_samples: 0,
             source_id: 0,
         };
-        if crate::compiler::verify::verify_chunk_inner(&body).is_err() {
-            return None;
-        }
+        let body = crate::compiler::bytecode::VerifiedChunkBody::verify_inner(body).ok()?;
         Some(self.chunks.push(body))
     }
 

@@ -768,7 +768,7 @@ impl<'a> Compiler<'a> {
             && let Some(chunk) = self.chunks.get_mut(child)
         {
             match &mut chunk.storage {
-                ChunkStorage::Resident(body) => body.name = atom,
+                ChunkStorage::Resident(body) => body.as_body_mut().name = atom,
                 ChunkStorage::Lazy(id) => {
                     if let Some(store) = self.lazy_store.as_mut()
                         && let Some(entry) = store.entry_mut(*id)

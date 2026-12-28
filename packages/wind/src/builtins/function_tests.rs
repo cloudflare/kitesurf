@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::ErrorKind;
 use crate::eval_fresh;
 
@@ -936,4 +937,30 @@ fn function_ctor_single_buffer_handles_params_coercion_surrogates_and_syntax_err
       out.join("|")
     "#;
     assert_eq!(eval(source), "5|6|7|undefined|8|55296|SyntaxError");
+}
+
+#[test]
+fn bound_chunk_is_verified_and_runs_under_new() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let source = "function Pair(a, b) { this.x = a; this.y = b; }\
+        var B = Pair.bind(null, 10);\
+        var p = new B(5);\
+        p.x + ',' + p.y";
+    assert_eq!(engine.eval_script(source).expect("bound function"), "10,5");
+    let mut found = 0;
+    for index in 1..=engine.realm().vm.chunks.len() {
+        let raw = core::num::NonZeroU32::new(index as u32).expect("nonzero");
+        let id = crate::value::ChunkId::new(raw);
+        let Some(chunk) = engine.realm().vm.chunks.get(id) else {
+            continue;
+        };
+        let Some(body) = chunk.as_resident() else {
+            continue;
+        };
+        if body.flags.has(ChunkFlags::BOUND) {
+            assert!(crate::compiler::verify_chunk(body).is_ok());
+            found += 1;
+        }
+    }
+    assert!(found > 0, "expected a verified bound chunk");
 }

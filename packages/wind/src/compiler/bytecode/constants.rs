@@ -215,14 +215,15 @@ impl ChunkArena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::bytecode::ChunkBody;
+    use crate::compiler::bytecode::{ChunkBody, Opcode, VerifiedChunkBody, encode_abx};
     use crate::vm::Vm;
 
-    fn body(constant: i32) -> ChunkBody {
-        ChunkBody {
+    fn body(constant: i32) -> VerifiedChunkBody {
+        VerifiedChunkBody::verified_for_test(ChunkBody {
             consts: vec![Value::from_i32(constant)],
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
             ..ChunkBody::default()
-        }
+        })
     }
 
     fn new_constants(chunks: &ChunkArena) -> Vec<i32> {

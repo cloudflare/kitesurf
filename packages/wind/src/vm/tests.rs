@@ -6,7 +6,7 @@
 
 use crate::compiler::bytecode::{
     encode_abc, encode_abci, encode_abx, ChunkBody, ChunkFlags, ExceptionHandler, ExtOp, IcKind,
-    Opcode, PrimKind, UpvalueDesc,
+    Opcode, PrimKind, UpvalueDesc, VerifiedChunkBody,
 };
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, ObjHeader, SlabClass};
@@ -103,6 +103,10 @@ fn body(max_regs: u16, code: Vec<u32>) -> ChunkBody {
     }
 }
 
+fn register(vm: &mut Vm, body: ChunkBody) -> ChunkId {
+    vm.register_chunk(VerifiedChunkBody::verified_for_test(body))
+}
+
 fn run(vm: &mut Vm, chunk: ChunkId, this: Value, host: &mut TestHost) -> Result<Value, JsError> {
     vm.execute_chunk(chunk, this, &[], host)
 }
@@ -149,7 +153,7 @@ fn a_plain_run_leaves_the_cold_table_untouched() {
         ],
     );
     chunk.param_count = 0;
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("chunk runs");
     assert_eq!(result, Value::from_i32(7));
     assert!(vm.cold_frames.is_empty());
@@ -170,7 +174,7 @@ fn arithmetic_ops_and_negative_zero_behave() {
         encode_abc(Opcode::BitXor, 6, 5, 1),
         encode_abx(Opcode::Return, 6, 0),
     ];
-    let id = vm.register_chunk(body(8, code));
+    let id = register(&mut vm, body(8, code));
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("arithmetic");
     let expected = ((7 + 5) * 5 + 10 - 7) ^ 5;
     assert_eq!(result, Value::from_i32(expected));
@@ -181,7 +185,7 @@ fn arithmetic_ops_and_negative_zero_behave() {
         encode_abc(Opcode::Mul, 2, 0, 1),
         encode_abx(Opcode::Return, 2, 0),
     ];
-    let zero_id = vm.register_chunk(body(3, zero_code));
+    let zero_id = register(&mut vm, body(3, zero_code));
     let negative_zero = run(&mut vm, zero_id, Value::UNDEFINED, &mut host).expect("zero mul");
     assert!(negative_zero.is_f64());
     assert_eq!(negative_zero.as_f64_unchecked(), 0.0);
@@ -199,7 +203,7 @@ fn arithmetic_ops_and_negative_zero_behave() {
         ],
     );
     concat.consts = vec![string_left, string_right];
-    let concat_id = vm.register_chunk(concat);
+    let concat_id = register(&mut vm, concat);
     let joined = run(&mut vm, concat_id, Value::UNDEFINED, &mut host).expect("concat");
     let text = vm
         .heap
@@ -223,7 +227,7 @@ fn loops_keep_yielding_for_tier_up_and_resume() {
         encode_abx(Opcode::JmpIfTrue, 3, 0xFFFC),
         encode_abx(Opcode::Return, 0, 0),
     ];
-    let id = vm.register_chunk(body(4, code));
+    let id = register(&mut vm, body(4, code));
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("loop");
     assert_eq!(result, Value::from_i32(10_000));
     assert_eq!(vm.tier_up_yields, 10);
@@ -247,7 +251,7 @@ fn overlapping_js_call_and_return_windows() {
     );
     child.param_count = 2;
     child.flags = ChunkFlags(ChunkFlags::STRICT);
-    let child_id = vm.register_chunk(child);
+    let child_id = register(&mut vm, child);
     let mut main = body(
         4,
         vec![
@@ -264,7 +268,7 @@ fn overlapping_js_call_and_return_windows() {
     let closure = encode_ext(ExtOp::NewClosure, 0, 0);
     main.code[0] = closure[0];
     main.code[1] = closure[1];
-    let id = vm.register_chunk(main);
+    let id = register(&mut vm, main);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("call");
     assert_eq!(result, Value::from_i32(30));
     assert!(vm.cold_frames.is_empty());
@@ -286,7 +290,7 @@ fn construct_window_supplies_new_instance_and_returns_it() {
     ctor.param_count = 1;
     let atom_value = vm.intern("value");
     ctor.ic_atoms = Box::from([atom_value]);
-    let ctor_id = vm.register_chunk(ctor);
+    let ctor_id = register(&mut vm, ctor);
     let mut main = body(
         4,
         vec![
@@ -301,7 +305,7 @@ fn construct_window_supplies_new_instance_and_returns_it() {
     let closure = encode_ext(ExtOp::NewClosure, 0, 0);
     main.code[0] = closure[0];
     main.code[1] = closure[1];
-    let id = vm.register_chunk(main);
+    let id = register(&mut vm, main);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("construct");
     let object = result.as_object().expect("instance");
     let value = crate::vm::get_property(&mut vm, &mut host, result, atom_value).expect("get value");
@@ -325,7 +329,7 @@ fn recursion_past_1024_throws_range_error() {
         ],
     );
     child.atoms_mut().push(rec_atom);
-    let child_id = vm.register_chunk(child);
+    let child_id = register(&mut vm, child);
     let mut main = body(
         2,
         vec![
@@ -346,7 +350,7 @@ fn recursion_past_1024_throws_range_error() {
     main.code[1] = closure[1];
     main.code[2] = declare[0];
     main.code[3] = declare[1];
-    let id = vm.register_chunk(main);
+    let id = register(&mut vm, main);
     let error = run(&mut vm, id, Value::UNDEFINED, &mut host).expect_err("recursion error");
     assert_eq!(error.kind, ErrorKind::RangeError);
     assert!(error.message.contains("Maximum call stack"));
@@ -369,7 +373,7 @@ fn try_catch_captures_thrown_value() {
         catch_reg: 1,
         is_finally: false,
     }]));
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("caught");
     assert_eq!(result, Value::from_i32(1));
 }
@@ -391,7 +395,7 @@ fn finally_handler_rethrows_original_completion() {
         catch_reg: 1,
         is_finally: true,
     }]));
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let error = run(&mut vm, id, Value::UNDEFINED, &mut host).expect_err("rethrows");
     assert_eq!(error.kind, ErrorKind::Error);
     assert!(
@@ -419,7 +423,7 @@ fn upvalues_stay_open_across_calls_then_close() {
         is_local: true,
         index: 0,
     });
-    let child_id = vm.register_chunk(child);
+    let child_id = register(&mut vm, child);
     let mut main = body(
         6,
         vec![
@@ -439,7 +443,7 @@ fn upvalues_stay_open_across_calls_then_close() {
     let closure = encode_ext(ExtOp::NewClosure, 2, 0);
     main.code[1] = closure[0];
     main.code[2] = closure[1];
-    let id = vm.register_chunk(main);
+    let id = register(&mut vm, main);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("upvalue calls");
     assert_eq!(result, Value::from_i32(20));
     assert!(vm.open_upvals.is_empty());
@@ -467,7 +471,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
         ],
     );
     getter.ic_atoms = Box::from([atom_x]);
-    let getter_id = vm.register_chunk(getter);
+    let getter_id = register(&mut vm, getter);
     let first = run(&mut vm, getter_id, object, &mut host).expect("inline get");
     assert_eq!(first, Value::from_i32(42));
     let cache = vm.chunks.get(getter_id).unwrap().as_resident().unwrap().ics[0];
@@ -510,7 +514,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
         ],
     );
     overflow_getter.ic_atoms = Box::from([atom_x]);
-    let overflow_getter_id = vm.register_chunk(overflow_getter);
+    let overflow_getter_id = register(&mut vm, overflow_getter);
     let overflow_result = run(
         &mut vm,
         overflow_getter_id,
@@ -538,7 +542,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
         ],
     );
     setter.ic_atoms = Box::from([atom_x]);
-    let setter_id = vm.register_chunk(setter);
+    let setter_id = register(&mut vm, setter);
     let target = vm.alloc_plain_object(SlabClass::Class1, ShapeId::EMPTY);
     let out = run(&mut vm, setter_id, target, &mut host).expect("transition set");
     let set_cache = vm.chunks.get(setter_id).unwrap().as_resident().unwrap().ics[0];
@@ -584,7 +588,7 @@ fn get_prop_ic_own_inline_overflow_transition_and_proto() {
         ],
     );
     proto_getter.ic_atoms = Box::from([atom_m]);
-    let proto_getter_id = vm.register_chunk(proto_getter);
+    let proto_getter_id = register(&mut vm, proto_getter);
     let proto_value = run(&mut vm, proto_getter_id, receiver, &mut host).expect("proto get");
     assert_eq!(proto_value, Value::from_i32(11));
     let proto_cache = vm
@@ -630,7 +634,7 @@ fn array_and_string_length_ics() {
         ],
     );
     chunk.ic_atoms = Box::from([length_atom]);
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let array_len = run(&mut vm, id, Value::from_object(array_id), &mut host).expect("length");
     assert_eq!(array_len, Value::from_i32(4));
     let array_cache = vm.chunks.get(id).unwrap().as_resident().unwrap().ics[0];
@@ -644,7 +648,7 @@ fn array_and_string_length_ics() {
         ],
     );
     string_chunk.ic_atoms = Box::from([length_atom]);
-    let string_id = vm.register_chunk(string_chunk);
+    let string_id = register(&mut vm, string_chunk);
     let text = Value::from_string(vm.heap.strings.intern_str("hello"));
     let string_len = run(&mut vm, string_id, text, &mut host).expect("string length");
     assert_eq!(string_len, Value::from_i32(5));
@@ -665,7 +669,7 @@ fn polymorphic_pic_upgrades_then_falls_back_to_megamorphic() {
         ],
     );
     chunk.ic_atoms = Box::from([atom_x]);
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     for index in 0..9u32 {
         let mut shape = ShapeId::EMPTY;
         for dummy in 0..index {
@@ -712,7 +716,7 @@ fn host_direct_ic_call_and_element_hooks() {
         ],
     );
     chunk.ic_atoms = Box::from([atom_y]);
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let value = run(&mut vm, id, object, &mut host).expect("host get");
     assert_eq!(value, Value::from_i32(77));
     assert_eq!(host.last_atom, Some(atom_y));
@@ -733,7 +737,7 @@ fn host_direct_ic_call_and_element_hooks() {
         ],
     );
     call_chunk.consts = vec![callable];
-    let call_id = vm.register_chunk(call_chunk);
+    let call_id = register(&mut vm, call_chunk);
     let call_result = run(&mut vm, call_id, Value::UNDEFINED, &mut host).expect("host call");
     assert_eq!(call_result, Value::from_i32(9));
     assert_eq!(host.calls, 1);
@@ -746,7 +750,7 @@ fn host_direct_ic_call_and_element_hooks() {
             encode_abx(Opcode::Return, 2, 0),
         ],
     );
-    let elem_id = vm.register_chunk(elem_get);
+    let elem_id = register(&mut vm, elem_get);
     let elem_result = run(&mut vm, elem_id, object, &mut host).expect("host elem get");
     assert_eq!(host.last_idx, Some(3));
     assert_eq!(elem_result, Value::from_i32(77));
@@ -760,7 +764,7 @@ fn host_direct_ic_call_and_element_hooks() {
             encode_abx(Opcode::Return, 1, 0),
         ],
     );
-    let set_id = vm.register_chunk(elem_set);
+    let set_id = register(&mut vm, elem_set);
     let _ = run(&mut vm, set_id, object, &mut host).expect("host elem set");
     assert_eq!(host.last_idx, Some(4));
     assert_eq!(host.last_value, Some(Value::from_i32(15)));
@@ -778,14 +782,17 @@ fn array_object(vm: &mut Vm, kind: ElementsKind) -> Value {
 fn elem_fast_paths_cover_packed_i32_f64_and_values() {
     let mut vm = Vm::new();
     let mut host = TestHost::default();
-    let get_chunk = vm.register_chunk(body(
-        3,
-        vec![
-            encode_abx(Opcode::LoadSmi, 1, 1),
-            encode_abc(Opcode::GetElem, 2, 0, 1),
-            encode_abx(Opcode::Return, 2, 0),
-        ],
-    ));
+    let get_chunk = register(
+        &mut vm,
+        body(
+            3,
+            vec![
+                encode_abx(Opcode::LoadSmi, 1, 1),
+                encode_abc(Opcode::GetElem, 2, 0, 1),
+                encode_abx(Opcode::Return, 2, 0),
+            ],
+        ),
+    );
     let array_i32 = array_object(&mut vm, ElementsKind::PackedI32(vec![4, 5, 6]));
     vm.root_temp(array_i32);
     let value_i32 = run(&mut vm, get_chunk, array_i32, &mut host).expect("i32 get");
@@ -802,15 +809,18 @@ fn elem_fast_paths_cover_packed_i32_f64_and_values() {
     let value_text = run(&mut vm, get_chunk, array_values, &mut host).expect("values get");
     assert_eq!(value_text, text);
 
-    let set_chunk = vm.register_chunk(body(
-        4,
-        vec![
-            encode_abx(Opcode::LoadSmi, 1, 1),
-            encode_abx(Opcode::LoadSmi, 2, 9),
-            encode_abc(Opcode::SetElem, 0, 1, 2),
-            encode_abx(Opcode::Return, 2, 0),
-        ],
-    ));
+    let set_chunk = register(
+        &mut vm,
+        body(
+            4,
+            vec![
+                encode_abx(Opcode::LoadSmi, 1, 1),
+                encode_abx(Opcode::LoadSmi, 2, 9),
+                encode_abc(Opcode::SetElem, 0, 1, 2),
+                encode_abx(Opcode::Return, 2, 0),
+            ],
+        ),
+    );
     let written = run(&mut vm, set_chunk, array_i32, &mut host).expect("i32 set");
     assert_eq!(written, Value::from_i32(9));
     let id = array_i32.as_object().expect("array");
@@ -835,7 +845,7 @@ fn global_declarations_ic_and_tdz() {
     code.push(encode_abx(Opcode::Return, 1, 0));
     let mut chunk = body(2, code);
     chunk.atoms_mut().push(atom_g);
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let result = run(&mut vm, id, Value::UNDEFINED, &mut host).expect("global");
     assert_eq!(result, Value::from_i32(9));
 
@@ -845,7 +855,7 @@ fn global_declarations_ic_and_tdz() {
     tdz.push(encode_abx(Opcode::Return, 0, 0));
     let mut tdz_chunk = body(1, tdz);
     tdz_chunk.atoms_mut().push(atom_x);
-    let tdz_id = vm.register_chunk(tdz_chunk);
+    let tdz_id = register(&mut vm, tdz_chunk);
     let error = run(&mut vm, tdz_id, Value::UNDEFINED, &mut host).expect_err("tdz");
     assert_eq!(error.kind, ErrorKind::ReferenceError);
 }
@@ -875,7 +885,7 @@ fn for_in_enumerates_values() {
     for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInStart, 2, 0));
     for_in_code.extend_from_slice(&encode_ext(ExtOp::ForInNext, 0x0201, 0));
     for_in_code.push(encode_abx(Opcode::Return, 1, 0));
-    let for_in_id = vm.register_chunk(body(6, for_in_code));
+    let for_in_id = register(&mut vm, body(6, for_in_code));
     let first_key =
         run(&mut vm, for_in_id, Value::from_object(object_id), &mut host).expect("for in");
     let text = vm
@@ -905,7 +915,7 @@ fn native_table_call_construct_and_collect_roots() {
         ],
     );
     call_chunk.consts = vec![add];
-    let call_id = vm.register_chunk(call_chunk);
+    let call_id = register(&mut vm, call_chunk);
     let sum = run(&mut vm, call_id, Value::UNDEFINED, &mut host).expect("native call");
     assert_eq!(sum, Value::from_i32(9));
 
@@ -920,7 +930,7 @@ fn native_table_call_construct_and_collect_roots() {
         ],
     );
     construct_chunk.consts = vec![add];
-    let construct_id = vm.register_chunk(construct_chunk);
+    let construct_id = register(&mut vm, construct_chunk);
     let built = run(&mut vm, construct_id, Value::UNDEFINED, &mut host).expect("native construct");
     assert_eq!(built, Value::from_i32(9));
 
@@ -936,7 +946,7 @@ fn native_table_call_construct_and_collect_roots() {
         ],
     );
     collect_chunk.consts = vec![collect, live_text];
-    let collect_id = vm.register_chunk(collect_chunk);
+    let collect_id = register(&mut vm, collect_chunk);
     let survived = run(&mut vm, collect_id, Value::UNDEFINED, &mut host).expect("collect call");
     assert_eq!(survived, live_text);
     let text = vm
@@ -975,7 +985,7 @@ fn vm_run_guard_restores_state_after_panic() {
         ],
     );
     chunk.consts = vec![boom];
-    let id = vm.register_chunk(chunk);
+    let id = register(&mut vm, chunk);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         vm.execute_chunk(id, Value::UNDEFINED, &[], &mut host)
     }));

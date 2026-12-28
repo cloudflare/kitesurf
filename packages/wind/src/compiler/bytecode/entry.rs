@@ -381,16 +381,17 @@ impl Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::bytecode::{UpvalueDesc, encode_abc, encode_abx};
+    use crate::atom::Atom;
+    use crate::compiler::bytecode::{UpvalueDesc, VerifiedChunkBody, encode_abc, encode_abx};
 
     fn entry(flags: u16) -> Entry {
-        let mut chunk = Chunk::resident(ChunkBody {
+        let mut chunk = Chunk::resident(VerifiedChunkBody::verified_for_test(ChunkBody {
             flags: ChunkFlags(flags),
             max_regs: 300,
             param_count: 7,
             code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
             ..ChunkBody::default()
-        });
+        }));
         chunk.enter(Entry::RUNS).expect("code that returns").0
     }
 
@@ -427,15 +428,20 @@ mod tests {
         let ret = encode_abx(Opcode::Return, 0, 0);
         let load = encode_abx(Opcode::LoadPrim, 0, 0);
         let ext = |op: ExtOp| [encode_abx(Opcode::Ext, op as u8, 0), 0];
+        let make_with_consts =
+            |flags: u16, param_count: u16, code: Vec<u32>, consts: Vec<Value>| {
+                let mut chunk = Chunk::resident(VerifiedChunkBody::verified_for_test(ChunkBody {
+                    flags: ChunkFlags(flags),
+                    max_regs: 300,
+                    param_count,
+                    code: code.into_boxed_slice(),
+                    consts,
+                    ..ChunkBody::default()
+                }));
+                chunk.enter(Entry::RUNS).expect("code that ends").0
+            };
         let make = |flags: u16, param_count: u16, code: Vec<u32>| {
-            let mut chunk = Chunk::resident(ChunkBody {
-                flags: ChunkFlags(flags),
-                max_regs: 300,
-                param_count,
-                code: code.into_boxed_slice(),
-                ..ChunkBody::default()
-            });
-            chunk.enter(Entry::RUNS).expect("code that ends").0
+            make_with_consts(flags, param_count, code, Vec::new())
         };
         let derived = make(
             ChunkFlags::DERIVED_CTOR,
@@ -459,7 +465,12 @@ mod tests {
         assert!(!skipped.has(Entry::NEEDS_NEW_TARGET));
         for op in [ExtOp::GetNewTarget, ExtOp::CallDirectEval] {
             let body = [vec![add_wrap, 0], ext(op).to_vec(), vec![ret]].concat();
-            let entry = make(ChunkFlags::CONSTRUCTOR, 7, body);
+            let consts = if op == ExtOp::CallDirectEval {
+                vec![Value::UNDEFINED]
+            } else {
+                Vec::new()
+            };
+            let entry = make_with_consts(ChunkFlags::CONSTRUCTOR, 7, body, consts);
             assert!(!entry.has(Entry::CONSTRUCTS_DERIVED));
             assert!(entry.has(Entry::NEEDS_NEW_TARGET));
         }
@@ -471,14 +482,17 @@ mod tests {
 
     #[test]
     fn only_code_that_ends_can_run() {
-        let mut chunk = Chunk::resident(ChunkBody::default());
-        assert!(chunk.enter(Entry::RUNS).is_none());
-        let body = chunk.as_resident_mut().expect("resident");
-        body.code = Box::from([encode_abx(Opcode::Return, 0, 0)]);
-        body.upvalues.push(UpvalueDesc {
-            is_local: true,
-            index: 0,
-        });
+        let raw = ChunkBody::default();
+        assert!(Entry::of(&raw).is_none());
+        assert!(VerifiedChunkBody::verify(raw).is_err());
+        let mut chunk = Chunk::resident(VerifiedChunkBody::verified_for_test(ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            upvalues: vec![UpvalueDesc {
+                is_local: true,
+                index: 0,
+            }],
+            ..ChunkBody::default()
+        }));
         assert!(chunk.enter(Entry::CONSTRUCTS_CLASS).is_none());
         let (entry, body) = chunk.enter(Entry::CALLS).expect("code that returns");
         assert!(entry.has(Entry::CAPTURES) && body.flags.has(ChunkFlags::HAS_RUN));
@@ -505,13 +519,14 @@ mod tests {
     fn extra_args_entry_flag() {
         let ret = encode_abx(Opcode::Return, 0, 0);
         let make = |flags: u16, code: Vec<u32>| {
-            let mut chunk = Chunk::resident(ChunkBody {
+            let mut chunk = Chunk::resident(VerifiedChunkBody::verified_for_test(ChunkBody {
                 flags: ChunkFlags(flags),
                 max_regs: 300,
                 param_count: 7,
                 code: code.into_boxed_slice(),
+                consts: vec![Value::UNDEFINED],
                 ..ChunkBody::default()
-            });
+            }));
             chunk.enter(Entry::RUNS).expect("code that ends").0
         };
         let plain = make(0, vec![ret]);
@@ -581,16 +596,26 @@ mod tests {
 
     #[test]
     fn trivial_getter_patterns_are_classified_with_the_entry() {
-        let make = |flags: u16, param_count: u16, code: Vec<u32>, consts: Vec<Value>| {
-            let mut chunk = Chunk::resident(ChunkBody {
+        let make_full = |flags: u16,
+                         param_count: u16,
+                         code: Vec<u32>,
+                         consts: Vec<Value>,
+                         ic_atoms: Box<[Atom]>,
+                         upvalues: Vec<UpvalueDesc>| {
+            let mut chunk = Chunk::resident(VerifiedChunkBody::verified_for_test(ChunkBody {
                 flags: ChunkFlags(flags),
                 max_regs: 8,
                 param_count,
                 code: code.into_boxed_slice(),
                 consts,
+                ic_atoms,
+                upvalues,
                 ..ChunkBody::default()
-            });
+            }));
             chunk.enter(Entry::RUNS).expect("code that ends").0
+        };
+        let make = |flags: u16, param_count: u16, code: Vec<u32>, consts: Vec<Value>| {
+            make_full(flags, param_count, code, consts, Box::default(), Vec::new())
         };
         let ret = |a: u8, bx: u16| encode_abx(Opcode::Return, a, bx);
         let one = |code: Vec<u32>| {
@@ -626,7 +651,7 @@ mod tests {
             vec![Value::EMPTY],
         );
         assert_eq!(empty_const.trivial_tag(), TrivialTag::None as u8);
-        let field = make(
+        let field = make_full(
             0,
             0,
             vec![
@@ -635,22 +660,32 @@ mod tests {
                 ret(1, 0),
             ],
             Vec::new(),
+            Box::from([Atom(0); 3]),
+            Vec::new(),
         );
         assert_eq!(
             (field.trivial_tag(), field.trivial_arg()),
             (TrivialTag::OwnFieldIc as u8, 2)
         );
-        let upval = make(
+        let upval = make_full(
             0,
             0,
             vec![encode_abx(Opcode::GetUpval, 0, 1), ret(0, 0)],
             Vec::new(),
+            Box::default(),
+            vec![
+                UpvalueDesc {
+                    is_local: true,
+                    index: 0,
+                };
+                2
+            ],
         );
         assert_eq!(
             (upval.trivial_tag(), upval.trivial_arg()),
             (TrivialTag::UpvalIdx as u8, 1)
         );
-        let tdz = make(
+        let tdz = make_full(
             0,
             0,
             vec![
@@ -660,6 +695,14 @@ mod tests {
                 ret(0, 0),
             ],
             Vec::new(),
+            Box::default(),
+            vec![
+                UpvalueDesc {
+                    is_local: true,
+                    index: 0,
+                };
+                2
+            ],
         );
         assert_eq!(
             (tdz.trivial_tag(), tdz.trivial_arg()),

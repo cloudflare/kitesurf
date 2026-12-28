@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::atom::Atom;
-use crate::compiler::bytecode::{Opcode, encode_abc, encode_abx};
+use crate::compiler::bytecode::{Opcode, VerifiedChunkBody, encode_abc, encode_abx};
 use crate::host::HostHandle;
 #[derive(Default)]
 struct MethodHost {
@@ -69,7 +69,7 @@ fn method_chunk(vm: &mut Vm, receiver: Value, atom: Atom, arg: i32) -> ChunkId {
     };
     chunk.consts.push(receiver);
     chunk.ic_atoms = Box::from([atom]);
-    vm.register_chunk(chunk)
+    vm.register_chunk(VerifiedChunkBody::verified_for_test(chunk))
 }
 #[test]
 fn call_method_ic_prefers_host_call_method() {
