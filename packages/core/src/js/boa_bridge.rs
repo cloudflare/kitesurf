@@ -15029,6 +15029,7 @@ fn shim_get_id_ctx(handle: u64, key_id: u32, ctx: &mut Context) -> f64 {
     }
 }
 
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub(crate) fn bridge_shim_get_id(handle: f64, key_id: u32) -> f64 {
     BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(0, Ordering::Relaxed);
     with_context_keep_lease(|ctx| shim_get_id_ctx(handle as u64, key_id, ctx))
