@@ -246,7 +246,7 @@ fn push_banded(
 fn retain_banded(
     entries: &mut Vec<SimpleEvicted>,
     max_height: &mut f32,
-    removed: &FxHashSet<FragmentId>,
+    removed: &DenseBits,
 ) {
     if entries.is_empty() {
         return;
@@ -254,7 +254,7 @@ fn retain_banded(
     let old_max = *max_height;
     let mut lost_max = false;
     entries.retain(|entry| {
-        let keep = !removed.contains(&entry.id);
+        let keep = !removed.contains(entry.id.index());
         if !keep && entry.height >= old_max {
             lost_max = true;
         }
@@ -373,9 +373,15 @@ impl EvictedInlines {
         if removed.is_empty() {
             return;
         }
-        retain_banded(&mut self.simple, &mut self.simple_max_height, removed);
+        // The lists hold the far text of the whole page, so each entry only tests a bit.
+        let mut gone = DenseBits::default();
+        for id in removed {
+            gone.insert(id.index());
+        }
+        retain_banded(&mut self.simple, &mut self.simple_max_height, &gone);
         self.band_valid = false;
-        self.partials.retain(|entry| !removed.contains(&entry.id));
+        self.partials
+            .retain(|entry| !gone.contains(entry.id.index()));
         for &id in removed {
             self.complex_ids.remove(id.index());
             self.moving_ids.remove(id.index());
