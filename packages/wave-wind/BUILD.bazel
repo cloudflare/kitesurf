@@ -25,6 +25,41 @@ _DEPS = [
     "@crates//:url",
 ]
 
+# Wraps the patched WPT editing implementation as a tiny Rust crate exporting EDITING_FACTORY_JS
+# so wave-wind can lazily evaluate it on first execCommand / queryCommand* call.
+genrule(
+    name = "editing_engine_rs",
+    srcs = ["@wpt_editing//:editing/include/implementation.js"],
+    outs = ["editing_engine_src/lib.rs"],
+    cmd = """
+        mkdir -p $(@D)/editing_engine_src
+        $(execpath @python_3_11//:python3) - $(location @wpt_editing//:editing/include/implementation.js) $@ <<'PY'
+import sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+needle = "export function createEditingEngine"
+idx = src.find(needle)
+if idx < 0:
+    raise RuntimeError("expected export function createEditingEngine")
+js = src[:idx] + "(function createEditingEngine" + src[idx + len(needle):] + "\\n)\\n"
+# Escape as a standard Rust string literal (avoid raw-string delimiter collisions).
+escaped = js.replace("\\\\", "\\\\\\\\").replace('"', '\\\\"').replace("\\r", "\\\\r").replace("\\n", "\\\\n")
+open(sys.argv[2], "w", encoding="utf-8").write('pub const EDITING_FACTORY_JS: &str = "' + escaped + '";\\n')
+PY
+    """,
+    tools = [
+        "@python_3_11//:python3",
+        "@python_3_11//:files",
+    ],
+)
+
+rust_library(
+    name = "wave_wind_editing",
+    srcs = [":editing_engine_rs"],
+    crate_name = "wave_wind_editing",
+    crate_root = "editing_engine_src/lib.rs",
+    edition = "2024",
+)
+
 rust_library(
     name = "wave_wind",
     srcs = glob(["src/**/*.rs"]),
@@ -32,7 +67,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = _DEPS,
+    deps = _DEPS + [":wave_wind_editing"],
 )
 
 rust_shared_library(
@@ -52,7 +87,7 @@ rust_shared_library(
         "-Zlocation-detail=none",
     ],
     tags = ["manual"],
-    deps = _DEPS,
+    deps = _DEPS + [":wave_wind_editing"],
 )
 
 # The shared workspace's getrandom pulls in wasm-bindgen/js-sys descriptors as dead exports and a
@@ -196,7 +231,7 @@ rust_test(
     crate_root = "src/lib.rs",
     edition = "2024",
     exec_properties = RUST,
-    deps = _DEPS,
+    deps = _DEPS + [":wave_wind_editing"],
 )
 
 rust_nesting_test(

@@ -20,6 +20,7 @@ mod document_fragments;
 mod document_impl;
 mod document_nodes;
 mod dom_rect;
+mod editing;
 mod element;
 mod element_attrs;
 mod element_ops;

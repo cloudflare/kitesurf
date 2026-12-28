@@ -481,14 +481,6 @@ pub(super) fn doc_elements_from_point(
     let items: Vec<Value> = nodes.into_iter().map(|n| wrap_node(vm, n)).collect();
     Ok(make_js_array(vm, host, &items, None))
 }
-pub(super) fn doc_exec_command(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Ok(Value::FALSE)
-}
 pub(super) fn current_doc_value(vm: &mut Vm) -> Value {
     let root = with_state(|s| s.page.document_root());
     wrap_node(vm, root)

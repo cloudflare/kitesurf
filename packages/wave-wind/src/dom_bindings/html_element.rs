@@ -188,10 +188,16 @@ pub(super) fn html_content_editable_get(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let value = attr_string(vm, node, "contenteditable")
+    let value = match attr_string(vm, node, "contenteditable")
         .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "inherit".to_owned());
-    Ok(str_value(vm, &value))
+        .as_deref()
+    {
+        Some("" | "true") => "true",
+        Some("false") => "false",
+        Some("plaintext-only") => "plaintext-only",
+        _ => "inherit",
+    };
+    Ok(str_value(vm, value))
 }
 
 pub(super) fn html_content_editable_set(
@@ -202,12 +208,20 @@ pub(super) fn html_content_editable_set(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0).to_ascii_lowercase();
-    let normalized = if value.is_empty() {
-        "true".to_owned()
-    } else {
-        value
-    };
-    set_attr_raw(vm, node, "contenteditable", &normalized);
+    match value.as_str() {
+        "inherit" => remove_attr_raw(vm, node, "contenteditable"),
+        "" | "true" => set_attr_raw(vm, node, "contenteditable", "true"),
+        "false" => set_attr_raw(vm, node, "contenteditable", "false"),
+        "plaintext-only" => set_attr_raw(vm, node, "contenteditable", "plaintext-only"),
+        _ => {
+            return Err(super::helpers::throw_dom_exception(
+                vm,
+                host,
+                "SyntaxError",
+                "The value provided is not one of 'true', 'false', 'plaintext-only', or 'inherit'.",
+            ));
+        }
+    }
     Ok(Value::UNDEFINED)
 }
 
