@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 11:42:56 +0000
+Subject: [PATCH] Remove the tokenizer's timing mode
+
+Nothing turned it on, but its B-tree map, its sort and the names of all states were still in the Wasm.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ examples/xml_tokenizer.rs |  1 -
+ src/lib.rs                |  2 -
+ src/macros.rs             | 18 --------
+ src/tokenizer/mod.rs      | 96 +++------------------------------------
+ 4 files changed, 6 insertions(+), 111 deletions(-)
+ delete mode 100644 src/macros.rs
+
+diff --git a/examples/xml_tokenizer.rs b/examples/xml_tokenizer.rs
+index 3acaff7..f114c5c 100644
+--- a/examples/xml_tokenizer.rs
++++ b/examples/xml_tokenizer.rs
+@@ -104,7 +104,6 @@ fn main() {
+     let tok = XmlTokenizer::new(
+         sink,
+         XmlTokenizerOpts {
+-            profile: true,
+             exact_errors: true,
+             ..Default::default()
+         },
+diff --git a/src/lib.rs b/src/lib.rs
+index c9e557f..b4f7046 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -35,8 +35,6 @@
+ 
+ pub use markup5ever::*;
+ 
+-pub(crate) mod macros;
+-
+ /// Driver
+ pub mod driver;
+ /// Serializer for XML5.
+diff --git a/src/macros.rs b/src/macros.rs
+deleted file mode 100644
+index 0b786c3..0000000
+--- a/src/macros.rs
++++ /dev/null
+@@ -1,18 +0,0 @@
+-// Copyright 2014-2017 The html5ever Project Developers. See the
+-// COPYRIGHT file at the top-level directory of this distribution.
+-//
+-// Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+-// http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+-// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
+-// option. This file may not be copied, modified, or distributed
+-// except according to those terms.
+-
+-macro_rules! time {
+-    ($e:expr) => {{
+-        let t0 = ::std::time::Instant::now();
+-        let result = $e;
+-        let dt = t0.elapsed().as_nanos() as u64;
+-        (result, dt)
+-    }};
+-}
+-pub(crate) use time;
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index 405c569..7c2c208 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -17,15 +17,12 @@ pub use self::interface::{
+ };
+ pub use crate::{LocalName, Namespace, Prefix};
+ 
+-use crate::macros::time;
+ use crate::tendril::StrTendril;
+ use crate::{buffer_queue, Attribute, QualName, SmallCharSet};
+ use log::debug;
+ use markup5ever::{local_name, namespace_prefix, ns, small_char_set, TokenizerResult};
+ use std::borrow::Cow::{self, Borrowed};
+ use std::cell::{Cell, RefCell, RefMut};
+-use std::cmp::Reverse;
+-use std::collections::BTreeMap;
+ use std::mem::replace;
+ 
+ use buffer_queue::{BufferQueue, FromSet, NotFromSet, SetResult};
+@@ -44,10 +41,6 @@ pub struct XmlTokenizerOpts {
+     /// of the stream?  Default: true
+     pub discard_bom: bool,
+ 
+-    /// Keep a record of how long we spent in each state?  Printed
+-    /// when `end()` is called.  Default: false
+-    pub profile: bool,
+-
+     /// Initial state override.  Only the test runner should use
+     /// a non-`None` value!
+     pub initial_state: Option<XmlState>,
+@@ -89,7 +82,6 @@ impl Default for XmlTokenizerOpts {
+         XmlTokenizerOpts {
+             exact_errors: false,
+             discard_bom: true,
+-            profile: false,
+             initial_state: None,
+         }
+     }
+@@ -155,21 +147,11 @@ pub struct XmlTokenizer<Sink> {
+ 
+     /// Current processing instruction value.
+     current_pi_data: RefCell<StrTendril>,
+-
+-    /// Record of how many ns we spent in each state, if profiling is enabled.
+-    state_profile: RefCell<BTreeMap<XmlState, u64>>,
+-
+-    /// Record of how many ns we spent in the token sink.
+-    time_in_sink: Cell<u64>,
+ }
+ 
+ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+     /// Create a new tokenizer which feeds tokens to a particular `TokenSink`.
+     pub fn new(sink: Sink, opts: XmlTokenizerOpts) -> XmlTokenizer<Sink> {
+-        if opts.profile && cfg!(for_c) {
+-            panic!("Can't profile tokenizer when built as a C library");
+-        }
+-
+         let state = *opts.initial_state.as_ref().unwrap_or(&XmlState::Data);
+         let discard_bom = opts.discard_bom;
+         XmlTokenizer {
+@@ -192,8 +174,6 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+             current_pi_data: RefCell::new(StrTendril::new()),
+             current_pi_target: RefCell::new(StrTendril::new()),
+             current_doctype: RefCell::new(Doctype::default()),
+-            state_profile: RefCell::new(BTreeMap::new()),
+-            time_in_sink: Cell::new(0),
+         }
+     }
+ 
+@@ -217,13 +197,7 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+     }
+ 
+     fn process_token(&self, token: Token) -> ProcessResult<Sink::Handle> {
+-        if self.opts.profile {
+-            let (result, dt) = time!(self.sink.process_token(token));
+-            self.time_in_sink.set(self.time_in_sink.get() + dt);
+-            result
+-        } else {
+-            self.sink.process_token(token)
+-        }
++        self.sink.process_token(token)
+     }
+ 
+     // Get the next input character, which might be the character
+@@ -309,36 +283,11 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+ 
+     /// Run the state machine for as long as we can.
+     pub fn run(&self, input: &BufferQueue) -> TokenizerResult<Sink::Handle> {
+-        if self.opts.profile {
+-            loop {
+-                let state = self.state.get();
+-                let old_sink = self.time_in_sink.get();
+-                let (run, mut dt) = time!(self.step(input));
+-                dt -= self.time_in_sink.get() - old_sink;
+-                let new = match self.state_profile.borrow_mut().get_mut(&state) {
+-                    Some(x) => {
+-                        *x += dt;
+-                        false
+-                    },
+-                    None => true,
+-                };
+-                if new {
+-                    // do this here because of borrow shenanigans
+-                    self.state_profile.borrow_mut().insert(state, dt);
+-                }
+-                match run {
+-                    ProcessResult::Continue => continue,
+-                    ProcessResult::Done => return TokenizerResult::Done,
+-                    ProcessResult::Script(handle) => return TokenizerResult::Script(handle),
+-                }
+-            }
+-        } else {
+-            loop {
+-                match self.step(input) {
+-                    ProcessResult::Continue => continue,
+-                    ProcessResult::Done => return TokenizerResult::Done,
+-                    ProcessResult::Script(handle) => return TokenizerResult::Script(handle),
+-                }
++        loop {
++            match self.step(input) {
++                ProcessResult::Continue => continue,
++                ProcessResult::Done => return TokenizerResult::Done,
++                ProcessResult::Script(handle) => return TokenizerResult::Script(handle),
+             }
+         }
+     }
+@@ -1130,39 +1079,6 @@ impl<Sink: TokenSink> XmlTokenizer<Sink> {
+         }
+ 
+         self.sink.end();
+-
+-        if self.opts.profile {
+-            self.dump_profile();
+-        }
+-    }
+-
+-    #[cfg(for_c)]
+-    fn dump_profile(&self) {
+-        unreachable!();
+-    }
+-
+-    #[cfg(not(for_c))]
+-    fn dump_profile(&self) {
+-        let mut results: Vec<(XmlState, u64)> = self
+-            .state_profile
+-            .borrow()
+-            .iter()
+-            .map(|(s, t)| (*s, *t))
+-            .collect();
+-        results.sort_by_key(|&(_, x)| Reverse(x));
+-
+-        let total: u64 = results.iter().map(|&(_, t)| t).sum();
+-        debug!("\nTokenizer profile, in nanoseconds");
+-        debug!(
+-            "\n{:12}         total in token sink",
+-            self.time_in_sink.get()
+-        );
+-        debug!("\n{total:12}         total in tokenizer");
+-
+-        for (k, v) in results.into_iter() {
+-            let pct = 100.0 * (v as f64) / (total as f64);
+-            debug!("{v:12}  {pct:4.1}%  {k:?}");
+-        }
+     }
+ 
+     fn eof_step(&self) -> ProcessResult<Sink::Handle> {

@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 11:42:56 +0000
+Subject: [PATCH] Remove the tokenizer's timing mode
+
+Nothing turned it on, but its B-tree map, its sort and the names of all states were still in the Wasm.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ examples/tokenize.rs |  1 -
+ src/macros.rs        | 10 -----
+ src/tokenizer/mod.rs | 99 +++++---------------------------------------
+ 3 files changed, 10 insertions(+), 100 deletions(-)
+
+diff --git a/examples/tokenize.rs b/examples/tokenize.rs
+index ba984d8..edf2291 100644
+--- a/examples/tokenize.rs
++++ b/examples/tokenize.rs
+@@ -99,7 +99,6 @@ fn main() {
+     let tok = Tokenizer::new(
+         sink,
+         TokenizerOpts {
+-            profile: true,
+             ..Default::default()
+         },
+     );
+diff --git a/src/macros.rs b/src/macros.rs
+index cea6f39..498c161 100644
+--- a/src/macros.rs
++++ b/src/macros.rs
+@@ -22,13 +22,3 @@ macro_rules! unwrap_or_return {
+     }};
+ }
+ pub(crate) use unwrap_or_return;
+-
+-macro_rules! time {
+-    ($e:expr) => {{
+-        let t0 = ::std::time::Instant::now();
+-        let result = $e;
+-        let dt = t0.elapsed().as_nanos() as u64;
+-        (result, dt)
+-    }};
+-}
+-pub(crate) use time;
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index 2c502e9..b82da3b 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -29,12 +29,10 @@ use log::{debug, trace};
+ use markup5ever::{local_name, ns, small_char_set, TokenizerResult};
+ use std::borrow::Cow::{self, Borrowed};
+ use std::cell::{Cell, RefCell, RefMut};
+-use std::cmp::Reverse;
+-use std::collections::BTreeMap;
+ use std::mem;
+ 
+ pub use crate::buffer_queue::{BufferQueue, FromSet, NotFromSet, SetResult};
+-use crate::macros::{time, unwrap_or_return};
++use crate::macros::unwrap_or_return;
+ use crate::tendril::StrTendril;
+ use crate::{Attribute, LocalName, QualName, SmallCharSet};
+ 
+@@ -108,10 +106,6 @@ pub struct TokenizerOpts {
+     /// of the stream?  Default: true
+     pub discard_bom: bool,
+ 
+-    /// Keep a record of how long we spent in each state?  Printed
+-    /// when `end()` is called.  Default: false
+-    pub profile: bool,
+-
+     /// Initial state override.  Only the test runner should use
+     /// a non-`None` value!
+     pub initial_state: Option<states::State>,
+@@ -129,7 +123,6 @@ impl Default for TokenizerOpts {
+         TokenizerOpts {
+             exact_errors: false,
+             discard_bom: true,
+-            profile: false,
+             initial_state: None,
+             last_start_tag_name: None,
+         }
+@@ -202,12 +195,6 @@ pub struct Tokenizer<Sink> {
+     /// The "temporary buffer" mentioned in the spec.
+     temp_buf: RefCell<StrTendril>,
+ 
+-    /// Record of how many ns we spent in each state, if profiling is enabled.
+-    state_profile: RefCell<BTreeMap<states::State, u64>>,
+-
+-    /// Record of how many ns we spent in the token sink.
+-    time_in_sink: Cell<u64>,
+-
+     /// Track current line
+     current_line: Cell<u64>,
+ 
+@@ -248,8 +235,6 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             current_doctype: RefCell::new(Doctype::default()),
+             last_start_tag_name: RefCell::new(start_tag_name),
+             temp_buf: RefCell::new(StrTendril::new()),
+-            state_profile: RefCell::new(BTreeMap::new()),
+-            time_in_sink: Cell::new(0),
+             current_line: Cell::new(1),
+             fast_attr_spans: RefCell::new(Vec::new()),
+             fast_attrs_buf: RefCell::new(Vec::new()),
+@@ -281,13 +266,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+ 
+     #[inline]
+     fn process_token(&self, token: Token) -> TokenSinkResult<Sink::Handle> {
+-        if self.opts.profile {
+-            let (ret, dt) = time!(self.sink.process_token(token, self.current_line.get()));
+-            self.time_in_sink.set(self.time_in_sink.get() + dt);
+-            ret
+-        } else {
+-            self.sink.process_token(token, self.current_line.get())
+-        }
++        self.sink.process_token(token, self.current_line.get())
+     }
+ 
+     #[inline]
+@@ -394,42 +373,14 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+ 
+     /// Run the state machine for as long as we can.
+     fn run(&self, input: &BufferQueue) -> TokenizerResult<Sink::Handle> {
+-        if self.opts.profile {
+-            loop {
+-                let state = self.state.get();
+-                let old_sink = self.time_in_sink.get();
+-                let (run, mut dt) = time!(self.step(input));
+-                dt -= (self.time_in_sink.get() - old_sink);
+-                let new = match self.state_profile.borrow_mut().get_mut(&state) {
+-                    Some(x) => {
+-                        *x += dt;
+-                        false
+-                    },
+-                    None => true,
+-                };
+-                if new {
+-                    // do this here because of borrow shenanigans
+-                    self.state_profile.borrow_mut().insert(state, dt);
+-                }
+-                match run {
+-                    ProcessResult::Continue => (),
+-                    ProcessResult::Suspend => break,
+-                    ProcessResult::Script(node) => return TokenizerResult::Script(node),
+-                    ProcessResult::EncodingIndicator(encoding) => {
+-                        return TokenizerResult::EncodingIndicator(encoding)
+-                    },
+-                }
+-            }
+-        } else {
+-            loop {
+-                match self.step(input) {
+-                    ProcessResult::Continue => (),
+-                    ProcessResult::Suspend => break,
+-                    ProcessResult::Script(node) => return TokenizerResult::Script(node),
+-                    ProcessResult::EncodingIndicator(encoding) => {
+-                        return TokenizerResult::EncodingIndicator(encoding)
+-                    },
+-                }
++        loop {
++            match self.step(input) {
++                ProcessResult::Continue => (),
++                ProcessResult::Suspend => break,
++                ProcessResult::Script(node) => return TokenizerResult::Script(node),
++                ProcessResult::EncodingIndicator(encoding) => {
++                    return TokenizerResult::EncodingIndicator(encoding)
++                },
+             }
+         }
+         TokenizerResult::Done
+@@ -2993,33 +2944,6 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+         }
+ 
+         self.sink.end();
+-
+-        if self.opts.profile {
+-            self.dump_profile();
+-        }
+-    }
+-
+-    fn dump_profile(&self) {
+-        let mut results: Vec<(states::State, u64)> = self
+-            .state_profile
+-            .borrow()
+-            .iter()
+-            .map(|(s, t)| (*s, *t))
+-            .collect();
+-        results.sort_by_key(|&(_, x)| Reverse(x));
+-
+-        let total: u64 = results.iter().map(|&(_, t)| t).sum();
+-        println!("\nTokenizer profile, in nanoseconds");
+-        println!(
+-            "\n{:12}         total in token sink",
+-            self.time_in_sink.get()
+-        );
+-        println!("\n{total:12}         total in tokenizer");
+-
+-        for (k, v) in results.into_iter() {
+-            let pct = 100.0 * (v as f64) / (total as f64);
+-            println!("{v:12}  {pct:4.1}%  {k:?}");
+-        }
+     }
+ 
+     fn eof_step(&self) -> ProcessResult<Sink::Handle> {
+@@ -5134,7 +5058,6 @@ mod test {
+         let opts = TokenizerOpts {
+             exact_errors: false,
+             discard_bom: true,
+-            profile: false,
+             initial_state: None,
+             last_start_tag_name: None,
+         };
+@@ -5232,7 +5155,6 @@ mod test {
+         let opts = TokenizerOpts {
+             exact_errors: false,
+             discard_bom: true,
+-            profile: false,
+             initial_state: None,
+             last_start_tag_name: None,
+         };
+@@ -5257,7 +5179,6 @@ mod test {
+         let opts = TokenizerOpts {
+             exact_errors: false,
+             discard_bom: true,
+-            profile: false,
+             initial_state: None,
+             last_start_tag_name: None,
+         };
