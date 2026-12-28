@@ -1,0 +1,48 @@
+load("//bazel/miri:defs.bzl", "miri_test")
+
+miri_test(
+    name = "smoke_pass",
+    edition = "2024",
+    expect_output = "test smoke_holds ... ok",
+    src = "smoke.rs",
+    test_args = [
+        "smoke_holds",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "smoke_pass_i686",
+    edition = "2024",
+    expect_output = "test smoke_holds ... ok",
+    src = "smoke.rs",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "smoke_holds",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "smoke_ub_aliasing",
+    edition = "2024",
+    expect_fail = True,
+    expect_output = "borrow stack",
+    src = "smoke.rs",
+    test_args = [
+        "smoke_ub_aliasing",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "smoke_ub_uaf",
+    edition = "2024",
+    expect_fail = True,
+    expect_output = "dangling",
+    src = "smoke.rs",
+    test_args = [
+        "smoke_ub_uaf",
+        "--exact",
+    ],
+)

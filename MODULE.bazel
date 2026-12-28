@@ -816,3 +816,5 @@ bazelflare_profiles.profile(
         "slots": "1",
     },
 )
+
+include("//bazel/miri:miri.MODULE.bazel")
