@@ -321,9 +321,6 @@ export class FakeDom {
     if (this.shadowHostId(id) >= 0) return id;
     const own = this.shadowRootId(id);
     if (own >= 0) return own;
-    return this.containingShadowRootId(id);
-  }
-  containingShadowRootId(id: number): number {
     let root = this.parentId(id);
     while (root >= 0 && this.shadowHostId(root) < 0) root = this.parentId(root);
     return root;

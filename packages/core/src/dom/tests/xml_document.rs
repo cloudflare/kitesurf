@@ -45,7 +45,7 @@ fn element_names(dom: &DomHandle) -> Vec<String> {
 fn serialized(dom: &DomHandle) -> Vec<String> {
     dom.child_ids(0)
         .into_iter()
-        .map(|id| dom.xml_text(id, "").expect("xml serializes"))
+        .map(|id| dom.serialize_xml(id, ""))
         .collect()
 }
 
@@ -402,7 +402,7 @@ fn import_subtree_keeps_names_and_lists_the_copied_elements() {
         Some(vec![String::new(), String::new(), "y".to_string()])
     );
     assert_eq!(
-        dest.xml_text(copied[0], "").expect("xml serializes"),
+        dest.serialize_xml(copied[0], ""),
         r#"<p:x xmlns:p="urn:p" xml:id="a">t<y/></p:x>"#
     );
     assert!(dest.import_subtree(&dest, copied[0]).is_empty());
