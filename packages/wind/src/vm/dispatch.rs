@@ -107,9 +107,10 @@ impl Vm {
 
         loop {
             let ipc = pc;
-            // SAFETY: verify_chunk bounds every jump target and instruction
-            // stream inside code, Entry::of checks a terminal Return, and
-            // the active frame pins the chunk so code stays resident.
+            #[cfg(any(test, debug_assertions))]
+            super::raw_check::check_code_ptr(self, ipc);
+            // SAFETY: live frames pin their resident chunk's `code` slice against eviction and
+            // sweep; `verify_chunk` bounds jumps and `Entry::of` requires a terminal `Return`.
             let word = unsafe { *ipc };
             pc = ipc.wrapping_add(1);
             match word as u8 {
@@ -119,7 +120,10 @@ impl Vm {
                     loop {
                         let value = pin.reg(usize::from(decode_bx(word)));
                         pin.set_reg(usize::from(decode_a(word)), value);
-                        // SAFETY: a move is never the last instruction, so `pc` is inside code.
+                        #[cfg(any(test, debug_assertions))]
+                        super::raw_check::check_code_ptr(self, pc);
+                        // SAFETY: live frames pin `code` against eviction and `Entry::of`
+                        // guarantees a terminal `Return`, so a `Mov` never ends the chunk.
                         word = unsafe { *pc };
                         if word as u8 != number::Mov {
                             break;
