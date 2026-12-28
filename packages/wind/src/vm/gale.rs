@@ -63,7 +63,9 @@ pub const AREA_ARRAY_PROTO_CLEAN: u32 = 84;
 pub const AREA_ARRAY_PROTO: u32 = 88;
 /// Raw `ObjectId` of `Object.prototype` (0 if absent).
 pub const AREA_OBJECT_PROTO: u32 = 92;
-pub const AREA_FREE: u32 = 96;
+/// Highest register index written since the last GC, so GC skips untouched `REGS_CAP` tail.
+pub const AREA_REGS_HIGH: u32 = 96;
+pub const AREA_FREE: u32 = 100;
 /// An upvalue slot in a function's environment: where the cell's value is, two flags, the cell.
 pub const UP_SLOT: u32 = 16;
 pub const UP_OK: u32 = 4;
@@ -404,6 +406,27 @@ impl Vm {
     pub(super) fn gale_handlers(&mut self, chunk: ChunkId) {
         if self.gale.runs() && self.gale.chunk(chunk) > NOT_COMPILED {
             self.gale_ready_handlers(chunk);
+        }
+    }
+    /// Records that register slots below `end` may hold values that GC must clear when dead.
+    #[inline(always)]
+    pub(crate) fn gale_note_regs_high(&self, end: usize) {
+        unsafe {
+            let p = (&raw mut AREA.0 as *mut u32).add(AREA_REGS_HIGH as usize / 4);
+            let end = end as u32;
+            if end > *p {
+                *p = end;
+            }
+        }
+    }
+    /// Returns the register high-water mark since the last GC and resets it to `live`.
+    #[inline(always)]
+    pub(crate) fn gale_take_regs_high(&self, live: usize) -> usize {
+        unsafe {
+            let p = (&raw mut AREA.0 as *mut u32).add(AREA_REGS_HIGH as usize / 4);
+            let prev = *p as usize;
+            *p = live as u32;
+            prev
         }
     }
     /// Called when the fast ways to call a function are closed. Whether they are open now, because

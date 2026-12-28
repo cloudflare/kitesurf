@@ -1233,10 +1233,13 @@ impl Vm {
         if has_compiled {
             // Compiled code writes registers without looking at their number, so they are all
             // there from the start. The frames say which of them are in use.
+            let old_high = self.regs.len().max(self.regs_limit);
             let missing = REGS_CAP.saturating_sub(self.regs.len());
             self.regs.reserve_exact(missing);
             self.regs
                 .resize(REGS_CAP.max(self.regs.len()), Value::UNDEFINED);
+            unsafe { poke32(area() + AREA_REGS_HIGH, old_high as u32) };
+            self.regs_limit = self.live_registers().len();
             self.frames.reserve(DEPTH_LIMIT + 64);
         }
         let mut by_place: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
@@ -1596,6 +1599,7 @@ impl Vm {
             return None;
         }
         let params = usize::from(m.params);
+        self.gale_note_regs_high(base + 1 + argc.max(params));
         for i in argc..params {
             self.regs[base + 1 + i] = Value::UNDEFINED;
         }
@@ -1665,6 +1669,7 @@ impl Vm {
             });
         }
         let value = Value::from_bits(bits);
+        self.gale_note_regs_high(dest + 1);
         self.regs[dest] = value;
         Some(CallOutcome::Value(value))
     }
@@ -1678,6 +1683,7 @@ impl Vm {
     ) -> Option<Result<Value, JsError>> {
         crate::vm::slot::with_slot(self, |vm| {
             let base = vm.register_top();
+            vm.gale_note_regs_high(base + 1 + args.len());
             let window = vm.regs.get_mut(base..=base + args.len())?;
             window[0] = this;
             window[1..].copy_from_slice(args);
@@ -1871,6 +1877,7 @@ impl Vm {
                 core::mem::transmute::<usize, extern "C" fn(u32, u32, u32) -> u64>(entry)
             },
         };
+        self.gale_note_regs_high(base + slots);
         for slot in &mut self.regs[base..base + slots] {
             *slot = Value::UNDEFINED;
         }
@@ -2063,6 +2070,7 @@ impl Vm {
         let proto =
             vm::fast_prototype(self, callee, self.atom_prototype)?.or(self.intrinsics.object_proto);
         let (instance, sampled) = vm::instance::create(self, proto);
+        self.gale_note_regs_high(base + 1);
         self.regs[base] = instance;
         let bits = self.gale_enter_known(host, known - 2, callee, base, argc)?;
         if bits != SENTINEL && sampled != 0 {

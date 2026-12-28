@@ -55,6 +55,7 @@ impl B<'_, '_> {
         } else {
             v
         };
+        self.max_reg_written = self.max_reg_written.max(h + 1);
         let p = self.p();
         self.get(p);
         self.tagged(v);
@@ -607,6 +608,7 @@ impl B<'_, '_> {
             } else {
                 v
             };
+            self.max_reg_written = self.max_reg_written.max(h + 1);
             let p = self.p();
             self.get(p);
             self.tagged(v);

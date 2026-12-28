@@ -1358,6 +1358,7 @@ pub(super) fn build(cx: &mut Cx<'_>, f: usize, give_up: bool) -> Res<(Func, Stri
             made: BTreeMap::new(),
             hint_str: FxHashSet::default(),
             hint_obj: FxHashSet::default(),
+            max_reg_written: 0,
             cx: &mut *cx,
         };
         b.undef = b.konst(Value::UNDEFINED.to_bits());
@@ -1546,13 +1547,29 @@ pub(super) fn build(cx: &mut Cx<'_>, f: usize, give_up: bool) -> Res<(Func, Stri
                 String::new()
             }
         );
+        let mut prologue = Vec::new();
+        if b.max_reg_written > 0 {
+            let hi = types.len() as u32 + locals.len() as u32;
+            locals.push(I32);
+            prologue.extend([0x20, L_BASE as u8, 0x41]);
+            sleb(&mut prologue, i64::from(b.max_reg_written));
+            prologue.extend([0x6A, 0x22]);
+            uleb(&mut prologue, u64::from(hi));
+            prologue.extend([0x41, 0, 0x28, 2]);
+            uleb(&mut prologue, u64::from(area() + AREA_REGS_HIGH));
+            prologue.extend([0x4B, 0x04, VOID, 0x41, 0, 0x20]);
+            uleb(&mut prologue, u64::from(hi));
+            prologue.extend([0x36, 2]);
+            uleb(&mut prologue, u64::from(area() + AREA_REGS_HIGH));
+            prologue.push(0x0B);
+        }
         // After the last stub returned, nothing follows.
         return Ok((
             Func {
                 params: types,
                 result: I64,
                 locals,
-                code: [bytes, vec![0x00]].concat(),
+                code: [prologue, bytes, vec![0x00]].concat(),
                 ..Func::default()
             },
             note,

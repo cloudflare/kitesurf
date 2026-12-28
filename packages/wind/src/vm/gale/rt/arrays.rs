@@ -626,6 +626,7 @@ pub(super) fn each(
     };
     let _ = host;
     vm.claim_registers(base);
+    vm.gale_note_regs_high(base + slots);
     vm.regs[end] = if kind == 6 { acc } else { result };
     vm.regs[base..base + slots].fill(Value::UNDEFINED);
     let mut calls = 0u32;
@@ -905,6 +906,7 @@ fn each_rev(
     };
     let _ = host;
     vm.claim_registers(base);
+    vm.gale_note_regs_high(base + slots);
     vm.regs[end] = acc;
     vm.regs[base..base + slots].fill(Value::UNDEFINED);
     let mut calls = 0u32;

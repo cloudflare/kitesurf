@@ -4977,6 +4977,7 @@ impl B<'_, '_> {
         self.cur = start;
         self.dead = false;
         if kind == 0 || kind == 1 || kind == 6 {
+            self.max_reg_written = self.max_reg_written.max(above + 1);
             let p = self.p();
             self.get(p);
             self.get(ans_l);
@@ -5213,6 +5214,7 @@ impl B<'_, '_> {
             self.set(got_l);
         } else {
             if kept > 0 && params < n_args {
+                self.max_reg_written = self.max_reg_written.max(cwin + 1 + n_args as u32);
                 let p = self.p();
                 for r in params..n_args {
                     self.get(p);
@@ -5294,6 +5296,7 @@ impl B<'_, '_> {
             6 => {
                 self.get(got_l);
                 self.set(ans_l);
+                self.max_reg_written = self.max_reg_written.max(above + 1);
                 let p = self.p();
                 self.get(p);
                 self.get(ans_l);

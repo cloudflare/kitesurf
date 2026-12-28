@@ -1106,6 +1106,8 @@ struct B<'c, 'a> {
     hint_str: FxHashSet<V>,
     /// Values loaded from a profiled object-only global; narrowed lazily by sloppy `this`.
     hint_obj: FxHashSet<V>,
+    /// Highest register offset above `L_BASE` written by this function (0 if none).
+    max_reg_written: u32,
 }
 const L_BASE: u32 = 0;
 const L_DEPTH: u32 = 1;

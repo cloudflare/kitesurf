@@ -789,6 +789,7 @@ fn exec_resident(
                 let OpResult::Value(v) = result else {
                     return Err(result);
                 };
+                vm.gale_note_regs_high(base + usize::from(a) + 1);
                 vm.regs[base + usize::from(a)] = v;
                 return Ok((i64::from(next) + crate::vm::sign_extend_24(payload)) as u32);
             }
@@ -879,6 +880,7 @@ fn exec_resident(
         }
         Opcode::NewObject => OpResult::Value(crate::vm::new_object(vm, decode_bx(word))),
         Opcode::Ext => {
+            vm.gale_note_regs_high(base + 256);
             let pin = Pin {
                 regs: vm.regs.as_mut_ptr().wrapping_add(base),
             };
@@ -928,6 +930,7 @@ fn exec_resident(
     };
     match result {
         OpResult::Value(v) => {
+            vm.gale_note_regs_high(base + usize::from(a) + 1);
             vm.regs[base + usize::from(a)] = v;
             Ok(next)
         }

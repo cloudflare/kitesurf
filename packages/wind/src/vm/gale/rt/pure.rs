@@ -2531,6 +2531,7 @@ pub(super) fn restore_forin(vm: &mut Vm, base: u32, frames: &[DeoptFrame], fns: 
         let Some(slot) = frame_slot(vm, base, frames, fns, list_id) else {
             continue;
         };
+        vm.gale_note_regs_high(slot.saturating_add(4));
         let Some(regs) = vm.regs.get_mut(slot..slot.saturating_add(4)) else {
             continue;
         };

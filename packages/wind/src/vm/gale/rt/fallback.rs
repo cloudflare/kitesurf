@@ -121,6 +121,7 @@ pub extern "C" fn h_deopt(base: u32, depth: u32, closure: u32, id: u32) -> u64 {
             frame.add_flags(FRAME_IS_CONSTRUCT | FRAME_HAS_COLD);
             vm.cold_frames.push(cold);
         }
+        vm.gale_note_regs_high(frame.reg_end() as usize);
         vm.frames.push(frame);
         vm::complete_frame(vm, vm.frames.len() - 1);
         if vm.gale.counts {
@@ -553,6 +554,7 @@ pub extern "C" fn h_call_method(at: u32, argc: u32, name: u32) -> u64 {
             },
         }
     };
+    vm.gale_note_regs_high(at as usize + 1);
     vm.regs[at as usize] = callee;
     h_call(at, argc)
 }

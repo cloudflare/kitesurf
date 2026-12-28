@@ -429,7 +429,12 @@ fn grow(vm: &mut Vm, end: usize) {
     if end > vm.regs.len() {
         vm.regs.resize(end + ROOM, Value::UNDEFINED);
     }
-    vm.regs_limit = vm.regs.len();
+    if vm.gale.runs() {
+        vm.regs_limit = (end + 128).min(vm.regs.len());
+        vm.gale_note_regs_high(vm.regs_limit);
+    } else {
+        vm.regs_limit = vm.regs.len();
+    }
 }
 
 /// A stub has parameters but no registers for them, so they can lie outside of the stack. Its
@@ -646,8 +651,17 @@ impl Vm {
         super::super::iter::spill_parked(self);
         let live = self.live_registers().len();
         if self.gale.runs() {
-            // Compiled code writes above them without looking at the length.
-            return self.regs[live..].fill(Value::UNDEFINED);
+            // Compiled code writes above `live` without growing `regs`; clear only up to the
+            // high-water mark so young GCs do not memset the untouched tail of `REGS_CAP`.
+            let high = self
+                .gale_take_regs_high(live)
+                .max(self.regs_limit)
+                .min(self.regs.len());
+            if live < high {
+                self.regs[live..high].fill(Value::UNDEFINED);
+            }
+            self.regs_limit = live;
+            return;
         }
         self.regs.truncate(live);
         self.regs_limit = self.regs.len();
