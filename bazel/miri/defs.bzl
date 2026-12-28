@@ -1,0 +1,148 @@
+# Bazel rules for building cached Miri sysroots and running manual Miri tests on Linux x86_64.
+# All targets stay manual so default builds and CI never fetch or run the Miri toolchain.
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:executors.bzl", "RUST", "for_test")
+
+_CARGO = Label("@miri_linux_x86_64//:toolchain/bin/cargo")
+_CARGO_MIRI = Label("@miri_linux_x86_64//:toolchain/bin/cargo-miri")
+_MIRI = Label("@miri_linux_x86_64//:toolchain/bin/miri")
+_TOOLCHAIN_FILES = Label("@miri_linux_x86_64//:toolchain_files")
+_RUNNER = Label("//bazel/miri:run-miri.sh")
+
+_SYSROOTS = {
+    "x86_64-unknown-linux-gnu": Label("//bazel/miri:sysroot_x86_64"),
+    "i686-unknown-linux-gnu": Label("//bazel/miri:sysroot_i686"),
+}
+
+def _miri_sysroot_impl(ctx):
+    out_dir = ctx.actions.declare_directory(ctx.label.name)
+    args = ctx.actions.args()
+    args.add("--cargo", ctx.file._cargo)
+    args.add("--miri", ctx.file._miri)
+    args.add("--lib-cargo-toml", ctx.file._lib_cargo_toml)
+    args.add("--vendor-marker", ctx.file._vendor_marker)
+    args.add("--target", ctx.attr.target)
+    args.add("--out", out_dir.path)
+
+    ctx.actions.run(
+        executable = ctx.executable._builder,
+        arguments = [args],
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin"},
+        inputs = depset(
+            [
+                ctx.file._cargo,
+                ctx.file._miri,
+                ctx.file._lib_cargo_toml,
+                ctx.file._vendor_marker,
+            ],
+            transitive = [
+                ctx.attr._toolchain_files.files,
+                ctx.attr._rust_src_files.files,
+                ctx.attr._std_vendor_files.files,
+            ],
+        ),
+        outputs = [out_dir],
+        mnemonic = "MiriSysroot",
+        progress_message = "Building Miri sysroot for %s" % ctx.attr.target,
+    )
+    return [DefaultInfo(files = depset([out_dir]))]
+
+miri_sysroot = rule(
+    implementation = _miri_sysroot_impl,
+    attrs = {
+        "target": attr.string(mandatory = True),
+        "_builder": attr.label(
+            default = Label("//bazel/miri:build_sysroot"),
+            executable = True,
+            cfg = "exec",
+        ),
+        "_cargo": attr.label(
+            default = _CARGO,
+            allow_single_file = True,
+        ),
+        "_lib_cargo_toml": attr.label(
+            default = Label("@miri_linux_x86_64//:rust-src/library/Cargo.toml"),
+            allow_single_file = True,
+        ),
+        "_miri": attr.label(
+            default = _MIRI,
+            allow_single_file = True,
+        ),
+        "_rust_src_files": attr.label(
+            default = Label("@miri_linux_x86_64//:rust_src_files"),
+        ),
+        "_std_vendor_files": attr.label(
+            default = Label("@miri_linux_x86_64//:std_vendor_files"),
+        ),
+        "_toolchain_files": attr.label(
+            default = _TOOLCHAIN_FILES,
+        ),
+        "_vendor_marker": attr.label(
+            default = Label("@miri_linux_x86_64//:std-vendor/.miri-vendor"),
+            allow_single_file = True,
+        ),
+    },
+)
+
+def miri_test(
+        name,
+        src,
+        srcs = [],
+        target = "x86_64-unknown-linux-gnu",
+        edition = "2024",
+        expect_fail = False,
+        expect_output = "",
+        miri_flags = [],
+        test_args = [],
+        miri_timeout = 240,
+        size = "medium",
+        tags = [],
+        **kwargs):
+    if target not in _SYSROOTS:
+        fail("Unsupported Miri target %r; expected one of %r" % (target, sorted(_SYSROOTS.keys())))
+    sysroot = _SYSROOTS[target]
+
+    args = [
+        "--cargo",
+        "$(rootpath %s)" % _CARGO,
+        "--miri",
+        "$(rootpath %s)" % _MIRI,
+        "--sysroot",
+        "$(rootpath %s)" % sysroot,
+        "--src",
+        "$(rootpath %s)" % src,
+        "--target",
+        target,
+        "--edition",
+        edition,
+        "--expect-fail",
+        "1" if expect_fail else "0",
+        "--timeout",
+        str(miri_timeout),
+    ]
+    if expect_output:
+        args.extend(["--expect-output", "'%s'" % expect_output])
+    for flag in miri_flags:
+        args.extend(["--miri-flag", "'%s'" % flag])
+    for arg in test_args:
+        args.extend(["--test-arg", "'%s'" % arg])
+
+    all_tags = list(tags)
+    if "manual" not in all_tags:
+        all_tags.append("manual")
+
+    sh_test(
+        name = name,
+        srcs = [_RUNNER],
+        args = args,
+        data = [_CARGO, _CARGO_MIRI, _MIRI, _TOOLCHAIN_FILES, sysroot, src] + srcs,
+        exec_properties = for_test(RUST),
+        size = size,
+        tags = all_tags,
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+        **kwargs
+    )

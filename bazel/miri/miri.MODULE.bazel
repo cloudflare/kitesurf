@@ -1,0 +1,4 @@
+# Declare the lazy Miri toolchain repository in its own module fragment to minimize merge churn.
+# Bazel only fetches this repository when a manual Miri sysroot or test target is requested.
+miri_toolchain = use_repo_rule("//bazel/miri:repo.bzl", "miri_toolchain")
+miri_toolchain(name = "miri_linux_x86_64")
