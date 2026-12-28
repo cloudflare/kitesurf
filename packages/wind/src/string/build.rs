@@ -813,11 +813,15 @@ impl StringArena {
         }
         let mut len = 0usize;
         let mut ok = true;
-        for &part in parts {
-            if !chunks::push_tiny_part(self, &mut scratch[..SHORT_TEMPLATE], &mut len, part) {
-                ok = false;
-                break;
+        if let Some(bytes) = scratch.first_chunk_mut::<SHORT_TEMPLATE>() {
+            for &part in parts {
+                if !chunks::push_tiny_part(self, bytes, &mut len, part) {
+                    ok = false;
+                    break;
+                }
             }
+        } else {
+            ok = false;
         }
         if !ok {
             self.scratch = scratch;
@@ -854,7 +858,7 @@ impl StringArena {
         let mut bytes = [0u8; TEMPLATE_INLINE];
         let mut len = 0usize;
         for &part in parts {
-            if !chunks::push_tiny_part(self, &mut bytes[..], &mut len, part) {
+            if !chunks::push_tiny_part(self, &mut bytes, &mut len, part) {
                 return self.short_template_slow(parts);
             }
         }
