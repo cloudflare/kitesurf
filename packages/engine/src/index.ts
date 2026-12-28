@@ -17,6 +17,7 @@ import {
 } from "./inspector.ts";
 import { DEFAULT_ENGINE_HOST, type EngineHost } from "./host.ts";
 import { FONT_PROFILES } from "./cdp/font-profile.ts";
+import { EGRESS_HELPER_PATH, handleEgressHelperUpgrade } from "./eval/egress-pool.ts";
 
 // Loopback service binding for PageScript subresource fetches.
 export { SandboxOutbound } from "./eval/outbound.ts";
@@ -85,6 +86,10 @@ upgrades.use("/__fixtures/*", async (c, next) => {
   if (fixtures) return fixtures.fetch(c.req.raw);
   await next();
 });
+
+upgrades.get(EGRESS_HELPER_PATH, (c) =>
+  handleEgressHelperUpgrade(c.req.raw, c.env.env, c.env.ctx),
+);
 
 upgrades.all("*", (c) =>
   !cdpUpgradeOriginAllowed(c.req.raw, c.env.env)

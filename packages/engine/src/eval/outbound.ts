@@ -374,32 +374,33 @@ export function createSandboxOutboundOverride(
   env: SandboxOutboundEnv,
   externalOutbound?: ExternalOutbound,
   egress?: ExternalOutbound,
+  sessionEgress?: ExternalOutbound,
 ): SandboxOutboundOverride {
-  const seal = (props: CallerOutboundProps): OutboundProps => ({
+  const seal = (props: CallerOutboundProps, includeSessionEgress: boolean): OutboundProps => ({
     ...props,
     externalOutbound,
-    egress: externalOutbound ? undefined : egress,
+    egress: externalOutbound ? undefined : (egress ?? (includeSessionEgress ? sessionEgress : undefined)),
     engineIsolateId: engineIsolateId(),
   });
   return {
     external: externalOutbound !== undefined,
     parent(props) {
-      const sealed = seal(props);
+      const sealed = seal(props, true);
       return {
         fetch: (request: Request) => SandboxOutbound.handle(env, sealed, request),
       } as Fetcher;
     },
     loaded(props) {
-      return exports.SandboxOutbound({ props: { ...seal(props), pageRealm: true } });
+      return exports.SandboxOutbound({ props: { ...seal(props, false), pageRealm: true } });
     },
     session(props) {
-      const sealed = { ...seal(props), pageRealm: true };
+      const sealed = { ...seal(props, true), pageRealm: true };
       return createSessionOutboundHandle(async (req) =>
         rpcSafeResponse(await SandboxOutbound.handle(env, sealed, sessionRequest(req))),
       );
     },
     final(request) {
-      return directExternalFetch(externalOutbound ?? egress, request);
+      return directExternalFetch(externalOutbound ?? egress ?? sessionEgress, request);
     },
   };
 }

@@ -53,6 +53,9 @@
     // Web Bot Auth: origin of the key directory that publishes the public
     // half of the WEB_BOT_AUTH_JWK secret. Empty disables signing.
     "WEB_BOT_AUTH_SIGNATURE_AGENT": "",
+    // Temporary FL helper-invocation egress pool (empty disables /__ks-egress-helper).
+    "KITESURF_EGRESS_HELPER_TOKEN": "",
+    "KITESURF_EGRESS_POOL_SIZE": "",
   },
 
   "worker_loaders": [{ "binding": "LOADER" }],
@@ -85,6 +88,8 @@
         "KITESURF_INSPECTOR_FALLBACK_URL": "https://chrome-devtools-frontend.appspot.com/serve_rev/@1d17a2e2ee147bb7d6ae2ab6abdb3a2510c17775/inspector.html",
         "KITESURF_ALLOW_PRIVATE_NETWORK": "",
         "WEB_BOT_AUTH_SIGNATURE_AGENT": "",
+        "KITESURF_EGRESS_HELPER_TOKEN": "",
+        "KITESURF_EGRESS_POOL_SIZE": "",
         "KITESURF_OTLP_ENDPOINT": "http://localhost:4318/v1/traces",
       },
       "worker_loaders": [{ "binding": "LOADER" }],

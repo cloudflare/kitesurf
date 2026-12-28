@@ -38,6 +38,7 @@ import { disposeWebMcpConnection } from "./webmcp.ts";
 import { dropConnectionImages } from "../eval/resource-store.ts";
 import { unregisterIsolateLimitListenersFor } from "../eval/limit-registry.ts";
 import type { ExternalOutbound } from "../eval/external-outbound.ts";
+import { createFlEgressPool, type FlEgressPool } from "../eval/egress-pool.ts";
 import { createSandboxOutboundOverride, type SandboxOutboundExports } from "../eval/outbound.ts";
 import { unregisterOutboundFilters } from "./outbound-filter-registry.ts";
 import { registerRequestBlocker, unregisterRequestBlocker } from "../request-blocker.ts";
@@ -224,6 +225,7 @@ export class BrowserSession {
   readonly #maxSessionMs: number;
   readonly #commandExtension: DispatchCtx["commandExtension"];
   readonly #requestBlocker: DispatchCtx["requestBlocker"];
+  readonly #egressPool: FlEgressPool | undefined;
   #client: ClientConnection | null = null;
   readonly #openedAt: number;
   readonly #drainTimer: ReturnType<typeof setInterval>;
@@ -275,13 +277,18 @@ export class BrowserSession {
     const cookies = createCookieJar();
     registerCookieJar(connectionId, cookies);
     const workerBudget = new DynamicWorkerBudget();
+    const hostEgress = opts.externalOutbound ? undefined : opts.egress?.();
+    const egressPool =
+      opts.externalOutbound || hostEgress ? undefined : createFlEgressPool(request, env);
+    this.#egressPool = egressPool;
     const browser: BrowserState = {
       targets: new Map(),
       sandboxOutbound: createSandboxOutboundOverride(
         (ctx as SessionContext & { exports: SandboxOutboundExports }).exports,
         env,
         opts.externalOutbound,
-        opts.externalOutbound ? undefined : opts.egress?.(),
+        hostEgress,
+        egressPool,
       ),
       contexts: new Map(),
       localStorage: new LocalStorage(new MemorySessionStore()),
@@ -419,6 +426,7 @@ export class BrowserSession {
     });
     this.#disposed = true;
     clearInterval(this.#drainTimer);
+    this.#egressPool?.close();
     const client = this.#client;
     this.#client = null;
     client?.close(1001, "kitesurf: browser session ended");
