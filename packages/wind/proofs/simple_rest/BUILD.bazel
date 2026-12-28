@@ -1,0 +1,339 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+_COMMON_SRCS = [
+    "bytecode_shim.rs",
+    "common.inc.rs",
+    "support.rs",
+    "//packages/wind:src/compiler/bytecode/body.rs",
+    "//packages/wind:src/compiler/bytecode/cache.rs",
+    "//packages/wind:src/compiler/bytecode/class_def.rs",
+    "//packages/wind:src/compiler/bytecode/cold.rs",
+    "//packages/wind:src/compiler/bytecode/const_array.rs",
+    "//packages/wind:src/compiler/bytecode/decode.rs",
+    "//packages/wind:src/compiler/bytecode/isa.rs",
+    "//packages/wind:src/compiler/bytecode/layout.rs",
+    "//packages/wind:src/compiler/bytecode/number.rs",
+    "//packages/wind:src/compiler/bytecode/operands.rs",
+    "//packages/wind:src/compiler/bytecode/spans.rs",
+    "//packages/wind:src/error.rs",
+    "//packages/wind:src/tuning.rs",
+    "//packages/wind:src/value.rs",
+]
+
+# Prepare real verify.rs for inline inclusion with a child proof harness.
+# Only inner doc comments are stripped and const_arrays is inlined from the real file.
+genrule(
+    name = "verify_real_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_real.inc.rs",
+        "const_arrays_real.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if u16::from(a.max(b).max(c)) < max_regs {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_real.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate real verify.rs to skip ExtOp::Pow register checks for expected-failure mutant.
+# Fail the build if the expected patterns are missing so the mutant cannot become a no-op.
+genrule(
+    name = "verify_mutant_pow_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_pow.inc.rs",
+        "const_arrays_mutant_pow.inc.rs",
+    ],
+    cmd = """
+grep -Eq '^[[:space:]]*ExtOp::Pow$$' $(location //packages/wind:src/compiler/verify.rs)
+grep -Eq '^[[:space:]]*\\| ExtOp::Eq$$' $(location //packages/wind:src/compiler/verify.rs)
+sed -E -e '/^\\/\\/!/d' \
+    -e 's/^([[:space:]]*)ExtOp::Pow$$/\\1ExtOp::Pow => {}/' \
+    -e 's/^([[:space:]]*)\\| ExtOp::Eq$$/\\1ExtOp::Eq/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_pow.inc.rs)
+grep -Fq 'ExtOp::Pow => {}' $(location verify_mutant_pow.inc.rs)
+grep -Eq '^[[:space:]]*ExtOp::Eq$$' $(location verify_mutant_pow.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_pow.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate real verify.rs to accept wide-local slot equal to max_regs for expected-failure mutant.
+# Fail the build if the expected pattern is missing so the mutant cannot silently become a no-op.
+genrule(
+    name = "verify_mutant_wide_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_wide.inc.rs",
+        "const_arrays_mutant_wide.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if (payload as usize) >= usize::from(max) {' $(location //packages/wind:src/compiler/verify.rs)
+sed -E -e '/^\\/\\/!/d' \
+    -e 's/if \\(payload as usize\\) >= usize::from\\(max\\) \\{/if (payload as usize) > usize::from(max) {/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_wide.inc.rs)
+grep -Fq 'if (payload as usize) > usize::from(max) {' $(location verify_mutant_wide.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_wide.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_b0_bridge",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b0_bridge.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b1_base_slow",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b1_base_slow.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 7 successfully verified harnesses, 0 failures, 7 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b2a_ext_zero_reg1",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b2a_ext_zero_reg1.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 7 successfully verified harnesses, 0 failures, 7 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b2b_ext_reg1",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b2b_ext_reg1.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 7 successfully verified harnesses, 0 failures, 7 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b3_ext_reg2",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b3_ext_reg2.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 10 successfully verified harnesses, 0 failures, 10 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b4_ext_reg3_arith",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b4_ext_reg3_arith.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 10 successfully verified harnesses, 0 failures, 10 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b5a_ext_atoms_global",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b5a_ext_atoms_global.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 5 successfully verified harnesses, 0 failures, 5 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b5b_ext_atoms_prop",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b5b_ext_atoms_prop.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 5 successfully verified harnesses, 0 failures, 5 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b6_ext_props_super",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b6_ext_props_super.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 6 successfully verified harnesses, 0 failures, 6 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b7_ext_private",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b7_ext_private.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 4 successfully verified harnesses, 0 failures, 4 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b8_ext_scopes",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b8_ext_scopes.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 5 successfully verified harnesses, 0 failures, 5 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b9_ext_wide_misc",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":b9_ext_wide_misc.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 6 successfully verified harnesses, 0 failures, 6 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b4_mutant_pow_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_pow.inc.rs",
+        "WIND_PROOF_HARNESS": ":b4_ext_reg3_arith.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_pow.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_ext_pow"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_b9_mutant_wide_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_wide.inc.rs",
+        "WIND_PROOF_HARNESS": ":b9_ext_wide_misc.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_wide.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_get_wide_local"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_simple_rest.rs",
+    srcs = _COMMON_SRCS,
+)
+
