@@ -115,6 +115,25 @@ miri_wind_test(
     expect_output = "5 passed; 0 failed",
     target = "i686-unknown-linux-gnu",
     test_args = [
-        "miri_tests::",
+        "miri_tests::miri_",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_upvals",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress::upvals_alias",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_upvals_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress::upvals_alias",
+        "--exact",
     ],
 )

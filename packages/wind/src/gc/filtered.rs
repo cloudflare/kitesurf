@@ -183,7 +183,7 @@ pub(super) fn scan_closure_fast(
         }
         closure.upvalues
     };
-    for &id in upval_lists.slice(upval_id) {
+    for id in upval_lists.slice(upval_id) {
         if let Some(cell) = upvalues.settle(id.raw())
             && let Some(value) = cell.closed_value()
         {

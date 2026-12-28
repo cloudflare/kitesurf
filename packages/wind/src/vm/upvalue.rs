@@ -184,7 +184,11 @@ fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId>
     } else {
         vm.heap.closures.get_raw(raw)?.upvalues
     };
-    vm.heap.upval_lists.slice(list_id).get(index).copied()
+    vm.heap
+        .upval_lists
+        .slice(list_id)
+        .get(index)
+        .and_then(crate::heap::upval_slab::UpvalSlot::try_get)
 }
 
 #[inline(always)]

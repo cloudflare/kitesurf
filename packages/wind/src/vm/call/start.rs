@@ -110,26 +110,26 @@ pub(super) fn push_bound_args(
         return PackedResume::NONE;
     }
     let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
-    let (this_cell, c0, c1) = match (own, upvalues) {
-        (1, &[_, this_cell, c0]) => (this_cell, c0, None),
-        (2, &[_, this_cell, c0, c1]) => (this_cell, c0, Some(c1)),
+    let (this_raw, c0_raw, c1_raw) = match (own, upvalues) {
+        (1, [_, this_cell, c0]) => (this_cell.raw(), c0.raw(), None),
+        (2, [_, this_cell, c0, c1]) => (this_cell.raw(), c0.raw(), Some(c1.raw())),
         _ => return PackedResume::NONE,
     };
     let this = match data.home {
         Some(object) => Value::from_object(object),
         None => {
-            let Some(upval) = vm.heap.upvalues.get_raw(this_cell.raw()) else {
+            let Some(upval) = vm.heap.upvalues.get_raw(this_raw) else {
                 return PackedResume::NONE;
             };
             upval.value()
         }
     };
-    let Some(b0) = vm.heap.upvalues.get_raw(c0.raw()).map(|u| u.value()) else {
+    let Some(b0) = vm.heap.upvalues.get_raw(c0_raw).map(|u| u.value()) else {
         return PackedResume::NONE;
     };
-    let b1 = match c1 {
-        Some(c1) => {
-            let Some(b1) = vm.heap.upvalues.get_raw(c1.raw()).map(|u| u.value()) else {
+    let b1 = match c1_raw {
+        Some(c1_raw) => {
+            let Some(b1) = vm.heap.upvalues.get_raw(c1_raw).map(|u| u.value()) else {
                 return PackedResume::NONE;
             };
             b1
@@ -238,7 +238,10 @@ pub(super) fn find(
     if entry.has(Entry::CAPTURES) {
         let list = closure_upval_list(&vm.heap, index, marks)?;
         let captured = vm.heap.upval_lists.slice(list);
-        upvals = captured.as_ptr().expose_provenance();
+        upvals = captured
+            .as_ptr()
+            .cast::<crate::value::UpvalId>()
+            .expose_provenance();
         upvals_len = captured.len() as u32;
     }
     Some(Target {
@@ -267,7 +270,10 @@ pub(super) fn target_cached_parts(
     if cached.entry.has(Entry::CAPTURES) {
         let list = closure_upval_list(heap, index, marks)?;
         let captured = heap.upval_lists.slice(list);
-        upvals = captured.as_ptr().expose_provenance();
+        upvals = captured
+            .as_ptr()
+            .cast::<crate::value::UpvalId>()
+            .expose_provenance();
         upvals_len = captured.len() as u32;
     }
     Some(Target {

@@ -6,6 +6,7 @@
 //! slices for larger lists, so `GetUpval` reads one uniform slice without per-closure `Vec`s.
 
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::value::UpvalId;
 
@@ -63,11 +64,47 @@ impl UpvalListId {
     }
 }
 
+/// Sync interior-mutable slot backing `UpvalSlab` chunks without `&mut` chunk borrows.
+/// Matches `UpvalId` layout so `RealmSnapshot` stays `Sync` and `ACTIVE_UPVALS` stays sound.
+#[repr(transparent)]
+#[derive(Debug)]
+pub(crate) struct UpvalSlot(AtomicU32);
+
+const _: () = assert!(size_of::<UpvalSlot>() == size_of::<UpvalId>());
+const _: () = assert!(align_of::<UpvalSlot>() == align_of::<UpvalId>());
+
+impl UpvalSlot {
+    #[inline(always)]
+    pub(crate) const fn new(id: UpvalId) -> Self {
+        Self(AtomicU32::new(id.raw()))
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_get(&self) -> Option<UpvalId> {
+        NonZeroU32::new(self.raw()).map(UpvalId::new)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&self, id: UpvalId) {
+        self.0.store(id.raw(), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(&self) -> UpvalId {
+        self.try_get().expect("upval slot nonzero")
+    }
+}
+
 /// Owns every live closure's upvalue slice in 256-byte chunks (1..=5) or exact boxes (6+).
-/// Chunk boxes never relocate when new chunks are appended, preserving `CallFrame::upvals`.
-#[derive(Clone, Debug)]
+/// `UpvalSlot` (`AtomicU32`) lets sibling writes/frees use shared borrows, keeping `ACTIVE_UPVALS`.
+#[derive(Debug)]
 pub(crate) struct UpvalSlab {
-    chunks: Vec<Option<Box<[UpvalId; CHUNK_LEN]>>>,
+    chunks: Vec<Option<Box<[UpvalSlot; CHUNK_LEN]>>>,
     chunk_live: Vec<u16>,
     chunk_kind: Vec<u8>,
     free_chunks: Vec<u32>,
@@ -75,7 +112,7 @@ pub(crate) struct UpvalSlab {
     bump_chunk: [u32; 5],
     bump_off: [u16; 5],
     live_bytes: usize,
-    large: Vec<Option<Box<[UpvalId]>>>,
+    large: Vec<Option<Box<[UpvalSlot]>>>,
     large_free: Vec<u32>,
 }
 
@@ -96,6 +133,49 @@ impl Default for UpvalSlab {
     }
 }
 
+fn clone_chunk(chunk: &[UpvalSlot; CHUNK_LEN]) -> Box<[UpvalSlot; CHUNK_LEN]> {
+    let copied: Vec<UpvalSlot> = chunk
+        .iter()
+        .map(|slot| UpvalSlot(AtomicU32::new(slot.raw())))
+        .collect();
+    copied
+        .into_boxed_slice()
+        .try_into()
+        .expect("chunk length matches CHUNK_LEN")
+}
+
+fn clone_large(boxed: &[UpvalSlot]) -> Box<[UpvalSlot]> {
+    boxed
+        .iter()
+        .map(|slot| UpvalSlot(AtomicU32::new(slot.raw())))
+        .collect()
+}
+
+impl Clone for UpvalSlab {
+    fn clone(&self) -> Self {
+        Self {
+            chunks: self
+                .chunks
+                .iter()
+                .map(|slot| slot.as_deref().map(clone_chunk))
+                .collect(),
+            chunk_live: self.chunk_live.clone(),
+            chunk_kind: self.chunk_kind.clone(),
+            free_chunks: self.free_chunks.clone(),
+            free_head: self.free_head,
+            bump_chunk: self.bump_chunk,
+            bump_off: self.bump_off,
+            live_bytes: self.live_bytes,
+            large: self
+                .large
+                .iter()
+                .map(|slot| slot.as_deref().map(clone_large))
+                .collect(),
+            large_free: self.large_free.clone(),
+        }
+    }
+}
+
 impl UpvalSlab {
     #[inline(always)]
     pub(crate) fn alloc_one(&mut self, u0: UpvalId) -> UpvalListId {
@@ -104,11 +184,11 @@ impl UpvalSlab {
             let idx = (head - 1) as usize;
             let c = idx >> CHUNK_SHIFT;
             let off = idx & CHUNK_MASK;
-            if let Some(chunk) = self.chunks.get_mut(c).and_then(Option::as_deref_mut)
+            if let Some(chunk) = self.chunks.get(c).and_then(Option::as_deref)
                 && let Some(live) = self.chunk_live.get_mut(c)
             {
                 self.free_head[0] = chunk[off].raw();
-                chunk[off] = u0;
+                chunk[off].set(u0);
                 *live += 1;
                 self.live_bytes += size_of::<UpvalId>();
                 return UpvalListId::pack(1, idx as u32);
@@ -123,10 +203,10 @@ impl UpvalSlab {
         let off = usize::from(self.bump_off[0]);
         if off < usize::from(CHUNK_LIMIT[0]) {
             let c = self.bump_chunk[0] as usize;
-            if let Some(chunk) = self.chunks.get_mut(c).and_then(Option::as_deref_mut)
+            if let Some(chunk) = self.chunks.get(c).and_then(Option::as_deref)
                 && let Some(live) = self.chunk_live.get_mut(c)
             {
-                chunk[off] = u0;
+                chunk[off].set(u0);
                 self.bump_off[0] = (off + 1) as u16;
                 *live += 1;
                 self.live_bytes += size_of::<UpvalId>();
@@ -134,8 +214,8 @@ impl UpvalSlab {
             }
         }
         let c = self.open_chunk(1);
-        if let Some(chunk) = self.chunks.get_mut(c).and_then(Option::as_deref_mut) {
-            chunk[0] = u0;
+        if let Some(chunk) = self.chunks.get(c).and_then(Option::as_deref) {
+            chunk[0].set(u0);
         }
         UpvalListId::pack(1, (c << CHUNK_SHIFT) as u32)
     }
@@ -143,7 +223,7 @@ impl UpvalSlab {
     /// Reserves a `1..=5` upvalue slot on the slab and returns its slice and packed id.
     /// Callers write elements directly, avoiding a stack buffer and `memory.copy`.
     #[inline(always)]
-    pub(crate) fn reserve_small_slot(&mut self, k: usize) -> Option<(&mut [UpvalId], UpvalListId)> {
+    pub(crate) fn reserve_small_slot(&mut self, k: usize) -> Option<(&[UpvalSlot], UpvalListId)> {
         debug_assert!((1..=5).contains(&k));
         let cls = k - 1;
         let head = self.free_head[cls];
@@ -179,9 +259,9 @@ impl UpvalSlab {
         };
         let dst = self
             .chunks
-            .get_mut(c)
-            .and_then(Option::as_deref_mut)?
-            .get_mut(off..off + k)?;
+            .get(c)
+            .and_then(Option::as_deref)?
+            .get(off..off + k)?;
         Some((
             dst,
             UpvalListId::pack(k as u32, ((c << CHUNK_SHIFT) | off) as u32),
@@ -198,14 +278,17 @@ impl UpvalSlab {
             return self.alloc_large(upvals);
         }
         if let Some((dst, id)) = self.reserve_small_slot(k) {
-            dst.copy_from_slice(upvals);
+            for (slot, &upval) in dst.iter().zip(upvals) {
+                slot.set(upval);
+            }
             return id;
         }
         UpvalListId::EMPTY
     }
 
-    fn alloc_chunk() -> Box<[UpvalId; CHUNK_LEN]> {
-        vec![SENTINEL; CHUNK_LEN]
+    fn alloc_chunk() -> Box<[UpvalSlot; CHUNK_LEN]> {
+        let slots: Vec<UpvalSlot> = (0..CHUNK_LEN).map(|_| UpvalSlot::new(SENTINEL)).collect();
+        slots
             .into_boxed_slice()
             .try_into()
             .expect("chunk length matches CHUNK_LEN")
@@ -238,7 +321,7 @@ impl UpvalSlab {
     /// Keeps `alloc_upval_list_large` to one allocation when turning a `Vec` into a box.
     #[cold]
     #[inline(never)]
-    pub(crate) fn alloc_large_boxed(&mut self, boxed: Box<[UpvalId]>) -> UpvalListId {
+    pub(crate) fn alloc_large_boxed(&mut self, boxed: Box<[UpvalSlot]>) -> UpvalListId {
         self.live_bytes += size_of_val(&*boxed);
         if let Some(slot) = self.large_free.pop()
             && let Some(entry) = self.large.get_mut(slot as usize)
@@ -254,13 +337,14 @@ impl UpvalSlab {
     #[cold]
     #[inline(never)]
     fn alloc_large(&mut self, upvals: &[UpvalId]) -> UpvalListId {
-        self.alloc_large_boxed(Box::<[UpvalId]>::from(upvals))
+        let boxed: Box<[UpvalSlot]> = upvals.iter().copied().map(UpvalSlot::new).collect();
+        self.alloc_large_boxed(boxed)
     }
 
     /// Reads a 1..=5 upvalue slice directly when the caller already verified `len <= 5`.
     /// Avoids emitting a `large_box` fallback call in bound-call hot paths.
     #[inline(always)]
-    pub(crate) fn slice_small(&self, id: UpvalListId) -> &[UpvalId] {
+    pub(crate) fn slice_small(&self, id: UpvalListId) -> &[UpvalSlot] {
         let raw = id.0.get();
         let len = (raw & KIND_MASK) as usize;
         let idx = (raw >> 3) as usize;
@@ -273,7 +357,7 @@ impl UpvalSlab {
     }
 
     #[inline(always)]
-    pub(crate) fn slice(&self, id: UpvalListId) -> &[UpvalId] {
+    pub(crate) fn slice(&self, id: UpvalListId) -> &[UpvalSlot] {
         let raw = id.0.get();
         let len = (raw & KIND_MASK) as usize;
         if len <= 5 {
@@ -292,7 +376,7 @@ impl UpvalSlab {
     #[cold]
     #[inline(never)]
     #[allow(clippy::borrowed_box)]
-    fn large_box(&self, raw: u32) -> Option<&Box<[UpvalId]>> {
+    fn large_box(&self, raw: u32) -> Option<&Box<[UpvalSlot]>> {
         if raw & KIND_MASK != KIND_LARGE {
             return None;
         }
@@ -313,7 +397,7 @@ impl UpvalSlab {
             let c = idx >> CHUNK_SHIFT;
             let off = idx & CHUNK_MASK;
             let link = UpvalId::new(NonZeroU32::new(self.free_head[cls]).expect("nonzero"));
-            self.chunks[c].as_deref_mut().expect("free chunk live")[off] = link;
+            self.chunks[c].as_deref().expect("free chunk live")[off].set(link);
             self.free_head[cls] = (idx as u32) + 1;
             self.chunk_live[c] -= 1;
             self.live_bytes -= k * size_of::<UpvalId>();
@@ -355,7 +439,7 @@ impl UpvalSlab {
                     let next = self.chunks[c].as_deref().expect("free chunk live")[off].raw();
                     if self.chunk_live[c] != 0 {
                         let link = UpvalId::new(NonZeroU32::new(new_head).expect("nonzero"));
-                        self.chunks[c].as_deref_mut().expect("free chunk live")[off] = link;
+                        self.chunks[c].as_deref().expect("free chunk live")[off].set(link);
                         new_head = (idx as u32) + 1;
                     }
                     cur = next;
@@ -416,12 +500,12 @@ impl UpvalSlab {
     #[cfg(test)]
     pub(crate) fn capacity_bytes(&self) -> usize {
         let live_chunks = self.chunks.iter().filter(|chunk| chunk.is_some()).count();
-        self.chunks.capacity() * size_of::<Option<Box<[UpvalId; CHUNK_LEN]>>>()
+        self.chunks.capacity() * size_of::<Option<Box<[UpvalSlot; CHUNK_LEN]>>>()
             + self.chunk_live.capacity() * size_of::<u16>()
             + self.chunk_kind.capacity()
             + self.free_chunks.capacity() * size_of::<u32>()
             + live_chunks * CHUNK_LEN * size_of::<UpvalId>()
-            + self.large.capacity() * size_of::<Option<Box<[UpvalId]>>>()
+            + self.large.capacity() * size_of::<Option<Box<[UpvalSlot]>>>()
             + self.large_free.capacity() * size_of::<u32>()
             + self
                 .large
@@ -440,6 +524,10 @@ mod tests {
         UpvalId::new(NonZeroU32::new(n).expect("nonzero"))
     }
 
+    fn read_slice(slice: &[UpvalSlot]) -> Vec<UpvalId> {
+        slice.iter().map(UpvalSlot::get).collect()
+    }
+
     #[test]
     fn slab_sizes_pointer_stability_and_chunk_trimming() {
         let vals: Vec<UpvalId> = (1..=9).map(upval).collect();
@@ -452,7 +540,7 @@ mod tests {
         let l5 = slab.alloc_slice(&vals[..5]);
         let l6 = slab.alloc_slice(&vals[..6]);
         let l9 = slab.alloc_slice(&vals[..9]);
-        assert_eq!(slab.slice(empty), &[]);
+        assert_eq!(read_slice(slab.slice(empty)), &[]);
         assert_eq!(empty.small_len(), None);
         for (id, len) in [
             (l1, 1),
@@ -463,11 +551,11 @@ mod tests {
             (l6, 6),
             (l9, 9),
         ] {
-            assert_eq!(slab.slice(id), &vals[..len]);
+            assert_eq!(read_slice(slab.slice(id)), &vals[..len]);
         }
         for (id, len) in [(l1, 1), (l2, 2), (l3, 3), (l4, 4), (l5, 5)] {
             assert_eq!(id.small_len(), Some(len));
-            assert_eq!(slab.slice_small(id), &vals[..len]);
+            assert_eq!(read_slice(slab.slice_small(id)), &vals[..len]);
         }
         assert_eq!(l6.small_len(), None);
         assert_eq!(l9.small_len(), None);
@@ -483,7 +571,7 @@ mod tests {
             ones.push(slab.alloc_one(one));
         }
         assert!(slab.chunks.len() >= 2);
-        assert_eq!(slab.slice(first), &[one]);
+        assert_eq!(read_slice(slab.slice(first)), &[one]);
         assert_eq!(slab.slice(first).as_ptr(), first_ptr);
 
         let chunks_before = slab.chunks.len();
@@ -495,7 +583,7 @@ mod tests {
         slab.trim(true);
         assert!(slab.chunks.len() < chunks_before);
         assert!(cap_before >= slab.capacity_bytes() + 2048);
-        assert_eq!(slab.slice(first), &[one]);
+        assert_eq!(read_slice(slab.slice(first)), &[one]);
         assert_eq!(slab.slice(first).as_ptr(), first_ptr);
 
         slab.free(empty);
@@ -516,19 +604,19 @@ mod tests {
         let mut slab = UpvalSlab::default();
         let first_val = upval(1);
         let first = slab.alloc_one(first_val);
-        assert_eq!(slab.slice(first), &[first_val]);
+        assert_eq!(read_slice(slab.slice(first)), &[first_val]);
         assert_eq!(slab.held_bytes(), 4);
         let ptr0 = slab.slice(first).as_ptr();
         let second_val = upval(2);
         let second = slab.alloc_one(second_val);
-        assert_eq!(slab.slice(second), &[second_val]);
+        assert_eq!(read_slice(slab.slice(second)), &[second_val]);
         assert_eq!(slab.held_bytes(), 8);
         slab.free(first);
         assert_eq!(slab.held_bytes(), 4);
         let reused_val = upval(3);
         let reused = slab.alloc_one(reused_val);
         assert_eq!(reused, first);
-        assert_eq!(slab.slice(reused), &[reused_val]);
+        assert_eq!(read_slice(slab.slice(reused)), &[reused_val]);
         assert_eq!(slab.slice(reused).as_ptr(), ptr0);
         assert_eq!(slab.held_bytes(), 8);
         slab.free(second);
@@ -546,13 +634,13 @@ mod tests {
                 let (dst, id) = slab.reserve_small_slot(k).expect("slot");
                 assert_eq!(dst.len(), k);
                 let mut values = Vec::with_capacity(k);
-                for (j, cell) in dst.iter_mut().enumerate() {
+                for (j, cell) in dst.iter().enumerate() {
                     let value = upval((((i * k + j) % 16) + 1) as u32);
-                    *cell = value;
+                    cell.set(value);
                     values.push(value);
                 }
-                assert_eq!(slab.slice(id), values.as_slice());
-                assert_eq!(slab.slice_small(id), values.as_slice());
+                assert_eq!(read_slice(slab.slice(id)), values.as_slice());
+                assert_eq!(read_slice(slab.slice_small(id)), values.as_slice());
                 assert_eq!(id.small_len(), Some(k));
                 ids.push(id);
                 expected.push(values);
@@ -569,25 +657,25 @@ mod tests {
                 let (dst, id) = slab.reserve_small_slot(k).expect("reused slot");
                 assert_eq!(dst.len(), k);
                 let mut values = Vec::with_capacity(k);
-                for (j, cell) in dst.iter_mut().enumerate() {
+                for (j, cell) in dst.iter().enumerate() {
                     let value = upval((((i * k + j + 7) % 16) + 1) as u32);
-                    *cell = value;
+                    cell.set(value);
                     values.push(value);
                 }
                 assert!(ids[..half].contains(&id));
-                assert_eq!(slab.slice(id), values.as_slice());
-                assert_eq!(slab.slice_small(id), values.as_slice());
+                assert_eq!(read_slice(slab.slice(id)), values.as_slice());
+                assert_eq!(read_slice(slab.slice_small(id)), values.as_slice());
                 reused_ids.push((id, values));
                 assert_eq!(slab.held_bytes(), ((count - half) + i + 1) * k * 4);
             }
             for (i, &id) in ids[half..].iter().enumerate() {
                 let values = expected[half + i].as_slice();
-                assert_eq!(slab.slice(id), values);
-                assert_eq!(slab.slice_small(id), values);
+                assert_eq!(read_slice(slab.slice(id)), values);
+                assert_eq!(read_slice(slab.slice_small(id)), values);
             }
             for (id, values) in &reused_ids {
-                assert_eq!(slab.slice(*id), values.as_slice());
-                assert_eq!(slab.slice_small(*id), values.as_slice());
+                assert_eq!(read_slice(slab.slice(*id)), values.as_slice());
+                assert_eq!(read_slice(slab.slice_small(*id)), values.as_slice());
             }
             for &id in &ids[half..] {
                 slab.free(id);
@@ -603,18 +691,18 @@ mod tests {
 
         let mut slab = UpvalSlab::default();
         let vals: Vec<UpvalId> = (1..=8).map(upval).collect();
-        let l6 = slab.alloc_large_boxed(vals[..6].to_vec().into_boxed_slice());
-        let l8 = slab.alloc_large_boxed(vals[..8].to_vec().into_boxed_slice());
-        assert_eq!(slab.slice(l6), &vals[..6]);
-        assert_eq!(slab.slice(l8), &vals[..8]);
+        let l6 = slab.alloc_large_boxed(vals[..6].iter().copied().map(UpvalSlot::new).collect());
+        let l8 = slab.alloc_large_boxed(vals[..8].iter().copied().map(UpvalSlot::new).collect());
+        assert_eq!(read_slice(slab.slice(l6)), &vals[..6]);
+        assert_eq!(read_slice(slab.slice(l8)), &vals[..8]);
         assert_eq!(l6.small_len(), None);
         assert_eq!(l8.small_len(), None);
         assert_eq!(slab.held_bytes(), (6 + 8) * 4);
         slab.free(l6);
         assert_eq!(slab.held_bytes(), 8 * 4);
-        let l7 = slab.alloc_large_boxed(vals[..7].to_vec().into_boxed_slice());
+        let l7 = slab.alloc_large_boxed(vals[..7].iter().copied().map(UpvalSlot::new).collect());
         assert_eq!(l7, l6);
-        assert_eq!(slab.slice(l7), &vals[..7]);
+        assert_eq!(read_slice(slab.slice(l7)), &vals[..7]);
         assert_eq!(l7.small_len(), None);
         assert_eq!(slab.held_bytes(), (8 + 7) * 4);
         slab.free(l8);
@@ -635,17 +723,17 @@ mod tests {
         let seven = slab.alloc_slice(&vals[..7]);
         let held = slab.held_bytes();
         let mut clone = slab.clone();
-        assert_eq!(clone.slice(one), &vals[..1]);
-        assert_eq!(clone.slice(three), &vals[..3]);
-        assert_eq!(clone.slice(seven), &vals[..7]);
+        assert_eq!(read_slice(clone.slice(one)), &vals[..1]);
+        assert_eq!(read_slice(clone.slice(three)), &vals[..3]);
+        assert_eq!(read_slice(clone.slice(seven)), &vals[..7]);
         clone.free(one);
         clone.free(three);
         clone.free(seven);
         clone.trim(true);
         assert_eq!(clone.held_bytes(), 0);
-        assert_eq!(slab.slice(one), &vals[..1]);
-        assert_eq!(slab.slice(three), &vals[..3]);
-        assert_eq!(slab.slice(seven), &vals[..7]);
+        assert_eq!(read_slice(slab.slice(one)), &vals[..1]);
+        assert_eq!(read_slice(slab.slice(three)), &vals[..3]);
+        assert_eq!(read_slice(slab.slice(seven)), &vals[..7]);
         assert_eq!(slab.held_bytes(), held);
     }
 

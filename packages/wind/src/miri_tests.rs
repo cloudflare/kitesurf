@@ -8,6 +8,8 @@ use crate::atom::AtomTable;
 use crate::parser::{parse_module, parse_script};
 use crate::{Cold, Engine};
 
+mod stress;
+
 struct ForceMoveGuard;
 
 impl ForceMoveGuard {

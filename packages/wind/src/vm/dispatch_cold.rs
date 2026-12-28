@@ -806,8 +806,8 @@ pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value>
         core::ptr::with_exposed_provenance(super::slot::active_upvals());
     #[cfg(any(test, debug_assertions))]
     super::raw_check::check_active_upval(vm, upvals, index);
-    // SAFETY: the live frame roots its closure, pinning its pointer-stable upvalue list against
-    // sweep and trim; frame switches refresh `ACTIVE_UPVALS` and the check above bounds `index`.
+    // SAFETY: `UpvalSlab` stores `UpvalSlot` (`AtomicU32`) chunks mutated only through `&`,
+    // preserving `ACTIVE_UPVALS` provenance across sibling slab writes and frees; `index` bounds.
     let raw = unsafe { (*upvals.add(index)).raw() };
     let cell = *vm.heap.upvalues.get_raw(raw)?;
     if let Some(value) = cell.closed_value() {
@@ -840,8 +840,8 @@ pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Valu
         core::ptr::with_exposed_provenance(super::slot::active_upvals());
     #[cfg(any(test, debug_assertions))]
     super::raw_check::check_active_upval(vm, upvals, index);
-    // SAFETY: the live frame roots its closure, pinning its pointer-stable upvalue list against
-    // sweep and trim; frame switches refresh `ACTIVE_UPVALS` and the check above bounds `index`.
+    // SAFETY: `UpvalSlab` stores `UpvalSlot` (`AtomicU32`) chunks mutated only through `&`,
+    // preserving `ACTIVE_UPVALS` provenance across sibling slab writes and frees; `index` bounds.
     let raw = unsafe { (*upvals.add(index)).raw() };
     let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;

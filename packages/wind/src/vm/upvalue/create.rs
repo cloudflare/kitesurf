@@ -11,6 +11,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, ObjectKind, SlabClass, UpvalListId};
+use crate::heap::upval_slab::UpvalSlot;
 #[cfg(feature = "gc_zeal")]
 use crate::heap::ObjHeader;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
@@ -752,7 +753,7 @@ fn alloc_upval_list_many_body(
     let closures = &heap.closures;
     let upval_lists = &heap.upval_lists;
     let upvals = &mut heap.upvalues;
-    let mut parent_upvals: Option<&[UpvalId]> = None;
+    let mut parent_upvals: Option<&[UpvalSlot]> = None;
     for (i, &descriptor) in descriptors.iter().enumerate() {
         let upval = if descriptor.is_local {
             let slot = reg_base.saturating_add(u32::from(descriptor.index));
@@ -765,7 +766,7 @@ fn alloc_upval_list_many_body(
                 parent_upvals = Some(s);
                 s
             };
-            *slice.get(usize::from(descriptor.index))?
+            slice.get(usize::from(descriptor.index))?.try_get()?
         };
         match i {
             0 => u0 = upval,
@@ -777,28 +778,28 @@ fn alloc_upval_list_many_body(
     }
     let (dst, id) = heap.upval_lists.reserve_small_slot(k)?;
     match dst {
-        [d0] => *d0 = u0,
+        [d0] => d0.set(u0),
         [d0, d1] => {
-            *d0 = u0;
-            *d1 = u1;
+            d0.set(u0);
+            d1.set(u1);
         }
         [d0, d1, d2] => {
-            *d0 = u0;
-            *d1 = u1;
-            *d2 = u2;
+            d0.set(u0);
+            d1.set(u1);
+            d2.set(u2);
         }
         [d0, d1, d2, d3] => {
-            *d0 = u0;
-            *d1 = u1;
-            *d2 = u2;
-            *d3 = u3;
+            d0.set(u0);
+            d1.set(u1);
+            d2.set(u2);
+            d3.set(u3);
         }
         [d0, d1, d2, d3, d4] => {
-            *d0 = u0;
-            *d1 = u1;
-            *d2 = u2;
-            *d3 = u3;
-            *d4 = u4;
+            d0.set(u0);
+            d1.set(u1);
+            d2.set(u2);
+            d3.set(u3);
+            d4.set(u4);
         }
         _ => return None,
     }
@@ -826,7 +827,7 @@ fn alloc_upval_list_large(
         (reg_base, parent_closure),
         descriptors,
         |upval| {
-            list.push(upval);
+            list.push(UpvalSlot::new(upval));
             true
         },
     )?;
@@ -839,7 +840,7 @@ fn parent_upval_slice<'a>(
     closures: &crate::heap::Arena<ClosureData>,
     upval_lists: &'a crate::heap::upval_slab::UpvalSlab,
     parent_closure: ObjectId,
-) -> Option<&'a [UpvalId]> {
+) -> Option<&'a [UpvalSlot]> {
     let &[payload, word] = cells.get(parent_closure.raw() as usize + 1)?;
     if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
         return None;
@@ -867,7 +868,7 @@ fn resolve_descriptors_each(
     let closures = &heap.closures;
     let upval_lists = &heap.upval_lists;
     let upvals = &mut heap.upvalues;
-    let mut parent_upvals: Option<&[UpvalId]> = None;
+    let mut parent_upvals: Option<&[UpvalSlot]> = None;
     for &descriptor in descriptors {
         let upval = if descriptor.is_local {
             let slot = reg_base.saturating_add(u32::from(descriptor.index));
@@ -880,7 +881,7 @@ fn resolve_descriptors_each(
                 parent_upvals = Some(s);
                 s
             };
-            *slice.get(usize::from(descriptor.index))?
+            slice.get(usize::from(descriptor.index))?.try_get()?
         };
         if !push(upval) {
             return None;

@@ -506,14 +506,14 @@ fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)>
     let template = vm.intrinsics.bound_template?;
     let header = vm.heap.header(template);
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    let &[helper, undef, null] = vm.heap.upval_lists.slice(data.upvalues) else {
+    let [helper, undef, null] = vm.heap.upval_lists.slice(data.upvalues) else {
         return None;
     };
     Some((
         crate::vm::upvalue::closure_chunk(header)?,
-        helper,
-        undef,
-        null,
+        helper.try_get()?,
+        undef.try_get()?,
+        null.try_get()?,
     ))
 }
 
