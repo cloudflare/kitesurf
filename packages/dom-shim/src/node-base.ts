@@ -1606,12 +1606,28 @@ function assertNotTextIntoDocument(
 
 function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined, op: string): void {
   if (!node) return;
-  // One call rules it out for page nodes, however deep they are. A template's content hides a step
-  // up from it, so with one of those the walk below has to look.
+  // One call rules it out for page nodes, however deep they are. A template's content or a shadow
+  // root hides a step up from what it holds, so with one of those the walk has to look.
   const [parentId, id] = [treeId(parent), treeId(node)];
   const isPagePair = nodeHandle(parent) === dom && nodeHandle(node) === dom;
   if (isPagePair && templateOfContent.size === 0 && isNodeId(parentId) && isNodeId(id)) {
-    if (!dom.isInclusiveAncestor(id, parentId)) return;
+    if (shadowRootModes.size === 0) {
+      if (!dom.isInclusiveAncestor(id, parentId)) return;
+    } else {
+      let curId = parentId;
+      for (;;) {
+        if (dom.isInclusiveAncestor(id, curId)) {
+          throw new DOMException(
+            op + ": new child is an inclusive ancestor of parent",
+            "HierarchyRequestError",
+          );
+        }
+        const rootId = dom.shadowHostId(curId) >= 0 ? curId : dom.containingShadowRootId(curId);
+        const hostId = rootId < 0 ? -1 : dom.shadowHostId(rootId);
+        if (hostId < 0) return;
+        curId = hostId;
+      }
+    }
   }
   let cur: TreeParent | null = parent;
   while (cur) {
@@ -1627,10 +1643,15 @@ function assertNotAncestor(parent: TreeParent, node: TreeArg | null | undefined,
 
 // A template's content has no parent, yet inserting the template or one of its ancestors there
 // would put the template inside itself; the host-including ancestor walk steps to the template.
+// A shadow root steps to its host the same way, for open and closed roots alike.
 function contentHost(node: TreeParent): TreeParent | null {
-  if (parsedHandle(node)) return null;
   const id = treeId(node);
-  const template = typeof id === "number" ? templateOfContent.get(id) : undefined;
+  if (typeof id !== "number") return null;
+  const handle = nodeHandle(node);
+  const hostId = handle.shadowHostId(id);
+  if (hostId >= 0) return handle === dom ? nodeFor(hostId) : null;
+  if (handle !== dom) return null;
+  const template = templateOfContent.get(id);
   return template === undefined ? null : nodeFor(template);
 }
 
