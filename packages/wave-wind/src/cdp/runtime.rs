@@ -1701,6 +1701,7 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
     let expression = require_str(params, "expression")?;
     let return_by_value = opt_bool(params, "returnByValue").unwrap_or(false);
     let await_promise = opt_bool(params, "awaitPromise").unwrap_or(false);
+    let skip_drain = opt_bool(params, "skipDrain").unwrap_or(false);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
     let vm = &mut engine.realm.vm;
@@ -1716,18 +1717,9 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
         }
     };
     let outcome = vm.with_rooted([value], |vm| -> CdpResult {
-        let has_anim = crate::state::with_state_mut(|s| {
-            if !s.timers.entries.is_empty() && s.page.layout_dirty {
-                s.page.ensure_layout();
-            }
-            s.page.doc.has_active_animations()
-        });
-        let (advance, budget) = if has_anim {
-            (false, 0.0)
-        } else {
-            (true, 1000.0)
-        };
-        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, advance, budget);
+        if !skip_drain {
+            let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
+        }
         match settle_await(vm, &mut host, value, await_promise) {
             Ok(result) => {
                 let remote = format_remote_object(vm, &mut host, result, return_by_value);
@@ -1737,7 +1729,9 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
         }
     });
     vm.reset_fuel(u64::MAX);
-    flush_pending_resources(engine, &mut host);
+    if !skip_drain {
+        flush_pending_resources(engine, &mut host);
+    }
     outcome
 }
 
@@ -1800,18 +1794,7 @@ pub(super) fn cdp_runtime_call_function_on(
             Err(err) => return Ok(exception_from_error(vm, &err)),
         };
         vm.root_temp(result);
-        let has_anim = crate::state::with_state_mut(|s| {
-            if !s.timers.entries.is_empty() && s.page.layout_dirty {
-                s.page.ensure_layout();
-            }
-            s.page.doc.has_active_animations()
-        });
-        let (advance, budget) = if has_anim {
-            (false, 0.0)
-        } else {
-            (true, 1000.0)
-        };
-        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 2048, advance, budget);
+        let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
         match settle_await(vm, &mut host, result, await_promise) {
             Ok(value) => {
                 let remote = format_remote_object(vm, &mut host, value, return_by_value);

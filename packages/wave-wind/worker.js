@@ -115,7 +115,31 @@ const PAGE_SHIM_SCRIPT = `(function () {
         }
         return out;
       };
+      var origFormSubmit = HTMLFormElement.prototype.submit;
       var submitForm = function (form) {
+        var targetName = String(form.getAttribute("target") || "").trim();
+        if (targetName && targetName.charAt(0) !== "_" && typeof origFormSubmit === "function") {
+          var frame = null;
+          try { frame = document.getElementById(targetName); } catch (e) {}
+          if (!frame || String(frame.tagName || "").toLowerCase() !== "iframe") {
+            try {
+              var frames = document.getElementsByTagName("iframe");
+              for (var fi = 0; fi < frames.length; fi++) {
+                var candidate = frames[fi];
+                if (String(candidate.name || "") === targetName ||
+                    String(candidate.id || "") === targetName ||
+                    String(candidate.getAttribute("name") || "") === targetName) {
+                  frame = candidate;
+                  break;
+                }
+              }
+            } catch (e) {}
+          }
+          if (frame && String(frame.tagName || "").toLowerCase() === "iframe") {
+            origFormSubmit.call(form);
+            return;
+          }
+        }
         var method = String(form.getAttribute("method") || "get").toLowerCase();
         if (method === "dialog") return;
         var action = form.getAttribute("action");
@@ -138,38 +162,6 @@ const PAGE_SHIM_SCRIPT = `(function () {
           var hash = url.indexOf("#");
           var noHash = hash >= 0 ? url.slice(0, hash) : url;
           payload.url = noHash + (noHash.indexOf("?") >= 0 ? "&" : "?") + encoded;
-        }
-        var targetName = String(form.getAttribute("target") || "").trim();
-        if (targetName && targetName.charAt(0) !== "_") {
-          var frame = null;
-          try { frame = document.getElementById(targetName); } catch (e) {}
-          if (!frame || String(frame.tagName || "").toLowerCase() !== "iframe") {
-            try {
-              var frames = document.getElementsByTagName("iframe");
-              for (var fi = 0; fi < frames.length; fi++) {
-                var candidate = frames[fi];
-                if (String(candidate.name || "") === targetName ||
-                    String(candidate.id || "") === targetName ||
-                    String(candidate.getAttribute("name") || "") === targetName) {
-                  frame = candidate;
-                  break;
-                }
-              }
-            } catch (e) {}
-          }
-          if (frame && String(frame.tagName || "").toLowerCase() === "iframe") {
-            try {
-              var win = frame.contentWindow;
-              if (win && win.location) {
-                try { win.location.href = payload.url; } catch (e) {}
-              }
-              try { frame.setAttribute("src", payload.url); } catch (e) {}
-              setTimeout(function () {
-                try { frame.dispatchEvent(new Event("load")); } catch (e) {}
-              }, 0);
-              return;
-            } catch (e) {}
-          }
         }
         var hook = globalThis.${FORM_SUBMIT_BINDING};
         if (typeof hook === "function") hook(JSON.stringify(payload));
@@ -3879,6 +3871,7 @@ class RetainedPageScriptSession extends RpcTarget {
           `? globalThis.__ksBlobText[${key}] : null`,
         returnByValue: true,
         awaitPromise: false,
+        skipDrain: true,
       });
       const value = resp?.result?.result?.value;
       return typeof value === "string" ? value : null;
@@ -3894,6 +3887,7 @@ class RetainedPageScriptSession extends RpcTarget {
           `(globalThis.__ksWorkerNames && globalThis.__ksWorkerNames[${workerId}]) || ""`,
         returnByValue: true,
         awaitPromise: false,
+        skipDrain: true,
       });
       const value = resp?.result?.result?.value;
       return typeof value === "string" ? value : "";
@@ -5157,8 +5151,12 @@ class RetainedPageScriptSession extends RpcTarget {
     this.loadGatePending = o.expectIframeInstalls === true;
     const gateSerial = (this.loadGateSerial = (this.loadGateSerial || 0) + 1);
     this.url = docUrl;
+    const docContentType =
+      typeof o.charset === "string" && o.charset.trim()
+        ? `text/html; charset=${o.charset.trim()}`
+        : "text/html";
     if (/^https?:/i.test(docUrl) && htmlText.length <= STREAM_PARSE_THRESHOLD) {
-      this.wasm.preload(docUrl, 200, "text/html; charset=utf-8", enc.encode(htmlText));
+      this.wasm.preload(docUrl, 200, docContentType, enc.encode(htmlText));
     }
     let effectiveHtml = await this.prepareModuleScripts(htmlText, docUrl);
     const subs = scanSubresources(effectiveHtml, docUrl);

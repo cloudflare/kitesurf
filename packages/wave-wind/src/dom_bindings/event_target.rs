@@ -291,6 +291,10 @@ pub fn dispatch_event_on(
         let current = target_val;
         set_event_field(vm, host, event_val, "currentTarget", current);
         set_event_field(vm, host, event_val, "eventPhase", Value::from_i32(2));
+        let on_name = format!("on{event_type}");
+        let pre_handler = get_prop(vm, host, target_val, &on_name)
+            .ok()
+            .filter(|h| wind::vm::is_callable(vm, *h));
         let listeners = with_state_mut(|s| {
             s.events
                 .take_matching(target_key, atom, cat_bit, false, true)
@@ -306,10 +310,9 @@ pub fn dispatch_event_on(
         }
         if !stop_immediate {
             // Own `on<type>` handler properties (e.g. `window.onload = fn`) are not registered
-            // through `addEventListener`, so invoke them after the listener list.
-            let on_name = format!("on{event_type}");
-            if let Ok(handler) = get_prop(vm, host, target_val, &on_name)
-                && wind::vm::is_callable(vm, handler)
+            // through `addEventListener`; snapshot before the loop so a handler reassigned during
+            // dispatch is not invoked on the same event.
+            if let Some(handler) = pre_handler
                 && !listeners.contains(&handler)
                 && let Err(err) = invoke_listener(vm, host, handler, target_val, event_val)
             {

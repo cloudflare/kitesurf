@@ -183,6 +183,12 @@ pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
 /// Maximum requestAnimationFrame callbacks one clock-advancing drain may run.
 const MAX_RAF_PER_DRAIN: usize = 2;
 
+/// Maximum requestIdleCallback callbacks one drain may run before yielding.
+const MAX_IDLE_PER_DRAIN: usize = 8;
+
+/// Maximum timer callbacks one drain may fire so self-rescheduling setTimeout(0) loops yield.
+const MAX_TIMERS_PER_DRAIN: usize = 64;
+
 /// Maximum times one repeating setInterval ID may fire in a single drain call.
 /// Eight fires let a 200 ms interval finish five cycles within a 1000 ms drain while
 /// still bounding 4 ms runaway intervals far below the clock budget.
@@ -262,6 +268,7 @@ fn pop_next_drain_entry(
     advance_clock: bool,
     max_advance_ms: f64,
     allow_raf: bool,
+    allow_idle: bool,
     interval_fires: &HashMap<u32, usize>,
 ) -> Option<TimerEntry> {
     timers.entries.retain(|e| !e.cancelled);
@@ -277,8 +284,11 @@ fn pop_next_drain_entry(
             } else {
                 e.due_ms <= now_ms
             };
+            let is_idle = e.interval_ms == Some(-1.0);
             let fires = interval_fires.get(&e.id).copied().unwrap_or(0);
-            due && (allow_raf || !e.is_raf) && fires < MAX_INTERVAL_FIRES_PER_DRAIN
+            due && (allow_raf || !e.is_raf)
+                && (allow_idle || !is_idle)
+                && fires < MAX_INTERVAL_FIRES_PER_DRAIN
         })
         .min_by(|(_, a), (_, b)| {
             a.due_ms
@@ -305,7 +315,9 @@ pub fn drain_timers_and_microtasks(
     tick_animations();
     let base_now = with_state(|s| s.timers.now_ms);
     let mut steps = 0usize;
+    let mut timer_fires = 0usize;
     let mut raf_count = 0usize;
+    let mut idle_count = 0usize;
     let mut interval_fires: HashMap<u32, usize> = HashMap::new();
     while steps < max_steps {
         match wind::builtins::promise::drain_microtasks(vm, host, max_steps - steps) {
@@ -316,10 +328,11 @@ pub fn drain_timers_and_microtasks(
             }
         }
         crate::observers::flush_mutation_observers(vm, host);
-        if steps >= max_steps {
+        if steps >= max_steps || timer_fires >= MAX_TIMERS_PER_DRAIN {
             break;
         }
         let allow_raf = !advance_clock || raf_count < MAX_RAF_PER_DRAIN;
+        let allow_idle = idle_count < MAX_IDLE_PER_DRAIN;
         let next = with_state_mut(|s| {
             let remaining = if advance_clock {
                 (base_now + max_advance_ms.max(0.0) - s.timers.now_ms).max(0.0)
@@ -331,6 +344,7 @@ pub fn drain_timers_and_microtasks(
                 advance_clock,
                 remaining,
                 allow_raf,
+                allow_idle,
                 &interval_fires,
             )
         });
@@ -338,11 +352,15 @@ pub fn drain_timers_and_microtasks(
             break;
         };
         steps += 1;
+        timer_fires += 1;
         if entry.is_raf {
             raf_count += 1;
             tick_animations();
         }
         let is_idle = entry.interval_ms == Some(-1.0);
+        if is_idle {
+            idle_count += 1;
+        }
         if let Some(interval) = entry.interval_ms
             && interval > 0.0
         {
