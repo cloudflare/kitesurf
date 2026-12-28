@@ -449,3 +449,37 @@ fn deeply_nested_svgs_return_a_matrix_without_overflow() {
     assert_eq!(matrix.len(), 6);
     assert!(matrix.iter().all(|number| number.is_finite()), "{matrix:?}");
 }
+
+#[test]
+fn a_huge_circle_has_a_bounded_outline_and_box() {
+    use crate::layout::svg_geometry::ellipse_outline;
+    use kurbo::{Arc, Point, Shape as _, Vec2};
+    let radius = 1e50;
+    let outline = ellipse_outline(Point::ZERO, Vec2::new(radius, radius));
+    let count = outline.segments().count();
+    assert!(count <= 64, "{count} segments");
+    let bounds = outline.bounding_box();
+    assert!(bounds.width().is_finite() && bounds.height().is_finite());
+    let want = 2.0 * radius;
+    assert!((bounds.width() - want).abs() / want < 1e-6, "{bounds:?}");
+    let mut reference = 1;
+    for turn in 0..4 {
+        reference += 1;
+        let angle = std::f64::consts::FRAC_PI_2 * f64::from(turn);
+        let quarter = Arc::new(
+            Point::ZERO,
+            Vec2::new(50.0, 50.0),
+            angle,
+            std::f64::consts::FRAC_PI_2,
+            0.0,
+        );
+        quarter.to_cubic_beziers(1e-3, |_, _, _| reference += 1);
+    }
+    let small = ellipse_outline(Point::ZERO, Vec2::new(50.0, 50.0));
+    assert_eq!(small.segments().count(), reference, "plain tolerance");
+    let dom = svg("<circle id=c cx=0 cy=0 r='1e50'/><circle id=i cx=0 cy=0 r='1e308in'/>");
+    assert_eq!(dom.svg_length(id(&dom, "c"), "r", "1e50"), Some(1e50));
+    assert_eq!(dom.svg_length(id(&dom, "i"), "r", "1e308in"), None);
+    assert_eq!(dom.svg_box(id(&dom, "i")), vec![0.0; 4]);
+    assert_eq!(dom.svg_outline_length(id(&dom, "i")), 0.0);
+}

@@ -32,7 +32,10 @@ mod shape;
 mod text;
 
 use shape::MeasuredPath;
-use text::{bounds_of, length_of, unit_at, TextLayout, Unit};
+#[cfg(test)]
+pub(crate) fn ellipse_outline(center: Point, radii: Vec2) -> kurbo::BezPath {
+    shape::ellipse_outline(center, radii)
+}
 
 /// Groups nest, and a `<use>` can lead back to an element around it.
 /// Drawing gives up on both long before this.
@@ -272,7 +275,8 @@ impl<'a> Reader<'a> {
             LengthUnit::Pc => 16.0,
             LengthUnit::Percent => basis() / 100.0,
         };
-        Some(length.number * unit)
+        let length = length.number * unit;
+        length.is_finite().then_some(length)
     }
 
     fn length(&self, node: NodeId, name: &str) -> Option<f64> {

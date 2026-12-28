@@ -67,11 +67,13 @@ fn add_quarter(outline: &mut BezPath, center: Point, radii: Vec2, turn: i32) {
     outline.line_to(center + Vec2::new(radii.x * angle.cos(), radii.y * angle.sin()));
     if radii != Vec2::ZERO {
         let quarter = Arc::new(center, radii, angle, FRAC_PI_2, 0.0);
-        quarter.to_cubic_beziers(ACCURACY, |a, b, end| outline.curve_to(a, b, end));
+        // A tolerance relative to the radius keeps a huge radius from asking for endless curves.
+        let accuracy = (radii.x.max(radii.y) * 1e-6).max(ACCURACY);
+        quarter.to_cubic_beziers(accuracy, |a, b, end| outline.curve_to(a, b, end));
     }
 }
 
-fn ellipse_outline(center: Point, radii: Vec2) -> BezPath {
+pub(super) fn ellipse_outline(center: Point, radii: Vec2) -> BezPath {
     let mut outline = BezPath::new();
     outline.move_to(center + Vec2::new(radii.x, 0.0));
     (0..4).for_each(|turn| add_quarter(&mut outline, center, radii, turn));
