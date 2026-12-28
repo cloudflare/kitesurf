@@ -1,4 +1,4 @@
-load("//bazel/miri:defs.bzl", "miri_test")
+load("//bazel/miri:defs.bzl", "miri_test", "miri_wind_test")
 
 miri_test(
     name = "smoke_pass",
@@ -44,5 +44,77 @@ miri_test(
     test_args = [
         "smoke_ub_uaf",
         "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_cold_parser",
+    expect_output = "test miri_tests::miri_cold_and_parser ... ok",
+    test_args = [
+        "miri_tests::miri_cold_and_parser",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_cold_parser_i686",
+    expect_output = "test miri_tests::miri_cold_and_parser ... ok",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_cold_and_parser",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_dispatch_jumps",
+    expect_output = "test miri_tests::miri_dispatch_arithmetic_and_jumps ... ok",
+    test_args = [
+        "miri_tests::miri_dispatch_arithmetic_and_jumps",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_globals_upvalues",
+    expect_output = "test miri_tests::miri_globals_and_upvalues ... ok",
+    test_args = [
+        "miri_tests::miri_globals_and_upvalues",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_elements",
+    expect_output = "test miri_tests::miri_elements_and_typed_arrays ... ok",
+    test_args = [
+        "miri_tests::miri_elements_and_typed_arrays",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_ic",
+    expect_output = "test miri_tests::miri_ic_monomorphic_and_pic ... ok",
+    test_args = [
+        "miri_tests::miri_ic_monomorphic_and_pic",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_ic_force_move",
+    expect_output = "2 passed; 0 failed",
+    test_args = [
+        "refresh_cells_pointer_when_",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_all_i686",
+    expect_output = "5 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::",
     ],
 )

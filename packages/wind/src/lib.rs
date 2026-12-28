@@ -229,6 +229,9 @@ pub use value::{
 };
 
 #[cfg(test)]
+mod miri_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

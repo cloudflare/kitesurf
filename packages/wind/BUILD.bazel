@@ -6,7 +6,16 @@ load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_n
 
 exports_files(
     ["Cargo.toml"],
-    visibility = ["//:__pkg__"],
+    visibility = [
+        "//:__pkg__",
+        "//packages/wind/miri:__pkg__",
+    ],
+)
+
+filegroup(
+    name = "miri_srcs",
+    srcs = ["Cargo.toml"] + glob(["src/**/*.rs"]),
+    visibility = ["//packages/wind/miri:__pkg__"],
 )
 
 cargo_toml_env_vars(

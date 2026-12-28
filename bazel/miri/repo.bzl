@@ -129,3 +129,171 @@ def _miri_toolchain_impl(ctx):
 miri_toolchain = repository_rule(
     implementation = _miri_toolchain_impl,
 )
+
+def _parse_lock_packages(text):
+    blocks = text.split("\n[[package]]\n")
+    header = blocks[0]
+    pkgs = []
+    for raw in blocks[1:]:
+        pkg = {"raw": "[[package]]\n" + raw.strip() + "\n", "deps": []}
+        in_deps = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if in_deps:
+                if stripped == "]":
+                    in_deps = False
+                elif stripped.startswith('"'):
+                    pkg["deps"].append(stripped.rstrip(",").strip('"'))
+            elif stripped == "dependencies = [":
+                in_deps = True
+            elif stripped.startswith("dependencies = [") and stripped.endswith("]"):
+                inner = stripped[len("dependencies = ["):-1].strip()
+                if inner:
+                    for item in inner.split(","):
+                        token = item.strip().strip('"')
+                        if token:
+                            pkg["deps"].append(token)
+            elif " = " in stripped:
+                key, _, val = stripped.partition(" = ")
+                if key in ("name", "version", "source", "checksum"):
+                    pkg[key] = val.strip('"')
+        pkgs.append(pkg)
+    return header, pkgs
+
+def _strip_nested_build_files(ctx, root):
+    stack = [ctx.path(root)]
+    for _ in range(10000):
+        if not stack:
+            break
+        current = stack.pop()
+        for entry in current.readdir():
+            if entry.is_dir:
+                stack.append(entry)
+            elif entry.basename in ("BUILD", "BUILD.bazel"):
+                ctx.delete(entry)
+
+def _miri_patched_crate_impl(ctx):
+    # Mirror the workspace's patched crate series in a lazy repo so default builds stay untouched.
+    # Bazel's ctx.patch applies the patch series without requiring a host patch binary.
+    key = "%s-%s" % (ctx.attr.crate, ctx.attr.version)
+    ctx.download_and_extract(
+        url = "https://static.crates.io/crates/%s/%s.crate" % (ctx.attr.crate, key),
+        sha256 = ctx.attr.sha256,
+        type = "tar.gz",
+        strip_prefix = key,
+    )
+    manifest = ctx.read("Cargo.toml")
+    if not [line for line in manifest.splitlines() if line.startswith("[workspace]")]:
+        ctx.file("Cargo.toml", manifest + "\n[workspace]\n", executable = False)
+    series = ctx.path(ctx.attr.patches_marker).dirname.get_child(key)
+    ctx.watch_tree(series)
+    patches = sorted(
+        [path for path in series.readdir() if path.basename.endswith(".patch")],
+        key = lambda path: path.basename,
+    )
+    for patch in patches:
+        ctx.patch(patch, strip = 1)
+    ctx.file(
+        "BUILD.bazel",
+        """exports_files(
+    ["Cargo.toml"],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "files",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)
+""",
+    )
+    return ctx.repo_metadata(reproducible = True)
+
+miri_patched_crate = repository_rule(
+    implementation = _miri_patched_crate_impl,
+    attrs = {
+        "crate": attr.string(mandatory = True),
+        "patches_marker": attr.label(mandatory = True),
+        "sha256": attr.string(mandatory = True),
+        "version": attr.string(mandatory = True),
+    },
+)
+
+def _miri_wind_vendor_impl(ctx):
+    # Vendor only Wind's transitive closure from Cargo.lock to keep downloads and upload trees minimal.
+    # Writing the pruned lockfile seeds cargo miri --offline with exact SHA-256-pinned crates.
+    header, pkgs = _parse_lock_packages(ctx.read(ctx.attr.lockfile))
+    by_name = {}
+    by_key = {}
+    for pkg in pkgs:
+        key = (pkg["name"], pkg["version"])
+        by_key[key] = pkg
+        by_name.setdefault(pkg["name"], []).append(key)
+
+    queue = list(by_name.get("wind", []))
+    if not queue:
+        fail("Package 'wind' not found in %s" % ctx.attr.lockfile)
+    visited = {key: True for key in queue}
+    for _ in range(len(pkgs) + 1):
+        if not queue:
+            break
+        next_queue = []
+        for key in queue:
+            for dep in by_key[key]["deps"]:
+                parts = dep.split(" ")
+                matches = (
+                    [(parts[0], parts[1])]
+                    if len(parts) >= 2 and (parts[0], parts[1]) in by_key
+                    else by_name.get(parts[0], [])
+                )
+                for dep_key in matches:
+                    if dep_key not in visited:
+                        visited[dep_key] = True
+                        next_queue.append(dep_key)
+        queue = next_queue
+
+    reachable = [pkg for pkg in pkgs if (pkg["name"], pkg["version"]) in visited]
+    registry_only = [
+        pkg
+        for pkg in reachable
+        if pkg.get("source", "").startswith("registry+") and "checksum" in pkg
+    ]
+    vendor_crates(ctx, registry_only, "vendor")
+    _strip_nested_build_files(ctx, "vendor")
+    ctx.file("vendor/.miri-vendor", "")
+    ctx.file(
+        "Cargo.lock",
+        header.strip() + "\n\n" + "\n".join([pkg["raw"] for pkg in reachable]),
+        executable = False,
+    )
+    ctx.file(
+        "BUILD.bazel",
+        """exports_files(
+    [
+        "Cargo.lock",
+        "vendor/.miri-vendor",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "files",
+    srcs = glob(
+        ["vendor/**"],
+        allow_empty = False,
+    ),
+    visibility = ["//visibility:public"],
+)
+""",
+    )
+    return ctx.repo_metadata(reproducible = True)
+
+miri_wind_vendor = repository_rule(
+    implementation = _miri_wind_vendor_impl,
+    attrs = {
+        "lockfile": attr.label(mandatory = True, allow_single_file = True),
+    },
+)
