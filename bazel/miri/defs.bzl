@@ -9,6 +9,25 @@ _CARGO_MIRI = Label("@miri_linux_x86_64//:toolchain/bin/cargo-miri")
 _MIRI = Label("@miri_linux_x86_64//:toolchain/bin/miri")
 _TOOLCHAIN_FILES = Label("@miri_linux_x86_64//:toolchain_files")
 _RUNNER = Label("//bazel/miri:run-miri.sh")
+_WIND_CARGO_TOML = Label("//packages/wind:Cargo.toml")
+_WIND_SRCS = Label("//packages/wind:miri_srcs")
+_WIND_LOCKFILE = Label("@miri_wind_vendor//:Cargo.lock")
+_WIND_VENDOR_MARKER = Label("@miri_wind_vendor//:vendor/.miri-vendor")
+_WIND_VENDOR_FILES = Label("@miri_wind_vendor//:files")
+_REGRESS_CARGO_TOML = Label("@miri_regress//:Cargo.toml")
+_REGRESS_FILES = Label("@miri_regress//:files")
+_BOA_CASES = Label("//scripts/hotpath:boa-cases.mjs")
+
+_WIND_MIRI_FEATURES = ",".join([
+    "annex-b",
+    "local-unicode-normalize",
+    "local-date-parse",
+    "local-number-formatters",
+    "local-uri",
+    "local-base64-hex",
+    "local-math-cold",
+    "local-disposable",
+])
 
 _SYSROOTS = {
     "x86_64-unknown-linux-gnu": Label("//bazel/miri:sysroot_x86_64"),
@@ -137,6 +156,88 @@ def miri_test(
         srcs = [_RUNNER],
         args = args,
         data = [_CARGO, _CARGO_MIRI, _MIRI, _TOOLCHAIN_FILES, sysroot, src] + srcs,
+        exec_properties = for_test(RUST),
+        size = size,
+        tags = all_tags,
+        target_compatible_with = [
+            "@platforms//os:linux",
+            "@platforms//cpu:x86_64",
+        ],
+        **kwargs
+    )
+
+def miri_wind_test(
+        name,
+        test_args = [],
+        target = "x86_64-unknown-linux-gnu",
+        expect_fail = False,
+        expect_output = "",
+        miri_flags = ["-Zmiri-disable-isolation"],
+        features = _WIND_MIRI_FEATURES,
+        miri_timeout = 600,
+        size = "large",
+        tags = [],
+        **kwargs):
+    if target not in _SYSROOTS:
+        fail("Unsupported Miri target %r; expected one of %r" % (target, sorted(_SYSROOTS.keys())))
+    sysroot = _SYSROOTS[target]
+
+    args = [
+        "--cargo",
+        "$(rootpath %s)" % _CARGO,
+        "--miri",
+        "$(rootpath %s)" % _MIRI,
+        "--sysroot",
+        "$(rootpath %s)" % sysroot,
+        "--wind-cargo-toml",
+        "$(rootpath %s)" % _WIND_CARGO_TOML,
+        "--wind-lockfile",
+        "$(rootpath %s)" % _WIND_LOCKFILE,
+        "--wind-vendor-marker",
+        "$(rootpath %s)" % _WIND_VENDOR_MARKER,
+        "--regress-cargo-toml",
+        "$(rootpath %s)" % _REGRESS_CARGO_TOML,
+        "--boa-cases",
+        "$(rootpath %s)" % _BOA_CASES,
+        "--cargo-features",
+        "'%s'" % features,
+        "--target",
+        target,
+        "--expect-fail",
+        "1" if expect_fail else "0",
+        "--timeout",
+        str(miri_timeout),
+    ]
+    if expect_output:
+        args.extend(["--expect-output", "'%s'" % expect_output])
+    for flag in miri_flags:
+        args.extend(["--miri-flag", "'%s'" % flag])
+    for arg in ["--test-threads=1"] + list(test_args):
+        args.extend(["--test-arg", "'%s'" % arg])
+
+    all_tags = list(tags)
+    if "manual" not in all_tags:
+        all_tags.append("manual")
+
+    sh_test(
+        name = name,
+        srcs = [_RUNNER],
+        args = args,
+        data = [
+            _CARGO,
+            _CARGO_MIRI,
+            _MIRI,
+            _TOOLCHAIN_FILES,
+            sysroot,
+            _WIND_CARGO_TOML,
+            _WIND_SRCS,
+            _WIND_LOCKFILE,
+            _WIND_VENDOR_MARKER,
+            _WIND_VENDOR_FILES,
+            _REGRESS_CARGO_TOML,
+            _REGRESS_FILES,
+            _BOA_CASES,
+        ],
         exec_properties = for_test(RUST),
         size = size,
         tags = all_tags,

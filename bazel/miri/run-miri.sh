@@ -9,6 +9,12 @@ cargo_bin=""
 miri_bin=""
 sysroot_dir=""
 src=""
+wind_cargo_toml=""
+wind_lockfile=""
+wind_vendor_marker=""
+regress_cargo_toml=""
+boa_cases=""
+cargo_features=""
 target="x86_64-unknown-linux-gnu"
 edition="2024"
 expect_fail="0"
@@ -23,6 +29,12 @@ while (($# > 0)); do
     --miri) miri_bin=$2; shift 2 ;;
     --sysroot) sysroot_dir=$2; shift 2 ;;
     --src) src=$2; shift 2 ;;
+    --wind-cargo-toml) wind_cargo_toml=$2; shift 2 ;;
+    --wind-lockfile) wind_lockfile=$2; shift 2 ;;
+    --wind-vendor-marker) wind_vendor_marker=$2; shift 2 ;;
+    --regress-cargo-toml) regress_cargo_toml=$2; shift 2 ;;
+    --boa-cases) boa_cases=$2; shift 2 ;;
+    --cargo-features) cargo_features=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --edition) edition=$2; shift 2 ;;
     --expect-fail) expect_fail=$2; shift 2 ;;
@@ -38,15 +50,60 @@ cargo_abs=$(readlink -f "$cargo_bin")
 miri_abs=$(readlink -f "$miri_bin")
 toolchain_bin=$(dirname "$cargo_abs")
 sysroot_abs=$(readlink -f "$sysroot_dir")
-src_abs=$(readlink -f "$src")
 
 work_dir="${TEST_TMPDIR:-$(mktemp -d)}/miri-work"
 crate_dir="$work_dir/crate"
 target_dir="$work_dir/target"
 mkdir -p "$crate_dir/src" "$target_dir" "$work_dir/cargo-home" "$work_dir/home" "$work_dir/cache" "$work_dir/tmp"
 
-cp "$src_abs" "$crate_dir/src/lib.rs"
-cat >"$crate_dir/Cargo.toml" <<EOF
+if [ -n "$wind_cargo_toml" ]; then
+  wind_src_dir=$(dirname "$(readlink -f "$wind_cargo_toml")")
+  wind_lock_abs=$(readlink -f "$wind_lockfile")
+  wind_vendor_dir=$(dirname "$(readlink -f "$wind_vendor_marker")")
+  regress_dir=$(dirname "$(readlink -f "$regress_cargo_toml")")
+  boa_abs=$(readlink -f "$boa_cases")
+  ws_dir="$work_dir/ws"
+  mkdir -p "$ws_dir/packages/wind" "$ws_dir/scripts/hotpath"
+  cp -RL "$wind_src_dir/Cargo.toml" "$ws_dir/packages/wind/Cargo.toml"
+  cp -RL "$wind_src_dir/src" "$ws_dir/packages/wind/src"
+  cp -L "$boa_abs" "$ws_dir/scripts/hotpath/boa-cases.mjs"
+  cp -L "$wind_lock_abs" "$ws_dir/Cargo.lock"
+  chmod -R u+w "$ws_dir"
+  cat >"$ws_dir/Cargo.toml" <<EOF
+[workspace]
+resolver = "2"
+members = ["packages/wind"]
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(hotpath_wasm)"] }
+
+[workspace.lints.clippy]
+mod_module_files = "warn"
+
+[patch.crates-io]
+regress = { path = "${regress_dir}" }
+EOF
+  cat >"$work_dir/cargo-home/config.toml" <<EOF
+[net]
+offline = true
+
+[source.crates-io]
+replace-with = "vendored"
+
+[source.vendored]
+directory = "${wind_vendor_dir}"
+EOF
+  # Cargo normalizes single-member lockfile version qualifiers offline, so skip --locked.
+  # The SHA-256-pinned vendored tree still constrains every crate to its exact version.
+  manifest_path="$ws_dir/packages/wind/Cargo.toml"
+  extra_cargo_args=(--no-default-features)
+  if [ -n "$cargo_features" ]; then
+    extra_cargo_args+=(--features "$cargo_features")
+  fi
+else
+  src_abs=$(readlink -f "$src")
+  cp "$src_abs" "$crate_dir/src/lib.rs"
+  cat >"$crate_dir/Cargo.toml" <<EOF
 [package]
 name = "miri_test_crate"
 version = "0.0.0"
@@ -55,11 +112,13 @@ edition = "${edition}"
 [lib]
 path = "src/lib.rs"
 EOF
-
-cat >"$work_dir/cargo-home/config.toml" <<EOF
+  cat >"$work_dir/cargo-home/config.toml" <<EOF
 [net]
 offline = true
 EOF
+  manifest_path="$crate_dir/Cargo.toml"
+  extra_cargo_args=()
+fi
 
 export PATH="$toolchain_bin:/usr/local/bin:/usr/bin:/bin"
 export HOME="$work_dir/home"
@@ -110,11 +169,12 @@ cc -O2 "$work_dir/rusage.c" -o "$work_dir/rusage"
 
 cmd=(
   "$cargo_abs" miri test
-  --manifest-path "$crate_dir/Cargo.toml"
+  --manifest-path "$manifest_path"
   --target-dir "$target_dir"
   --offline
   --target "$target"
   --lib
+  "${extra_cargo_args[@]}"
 )
 if ((${#test_args[@]} > 0)); then
   cmd+=(-- "${test_args[@]}")
