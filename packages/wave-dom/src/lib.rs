@@ -2266,10 +2266,10 @@ impl Document {
     fn mark_layout_dirty_if_needed(&mut self, node: NodeId) {
         if self.assigned_slot.is_empty() {
             if let Some(links) = self.links(node) {
-                if links.flags & NODE_LAYOUT_DIRTY != 0 {
+                if links.flags.get() & NODE_LAYOUT_DIRTY != 0 {
                     let parent_marked = links.parent.is_none_or(|parent| {
                         self.links(parent)
-                            .is_some_and(|p| p.flags & NODE_LAYOUT_DESCENDANT_DIRTY != 0)
+                            .is_some_and(|p| p.flags.get() & NODE_LAYOUT_DESCENDANT_DIRTY != 0)
                     });
                     if parent_marked {
                         return;
@@ -2293,7 +2293,7 @@ impl Document {
                 | NODE_STYLE_SUBTREE_DIRTY
                 | if layout_dirty { NODE_LAYOUT_DIRTY } else { 0 };
             let has_parent = if let Some(links) = self.links_mut(node) {
-                links.flags |= self_bits;
+                links.flags.set(links.flags.get() | self_bits);
                 links.parent.is_some()
             } else {
                 false
@@ -8489,7 +8489,7 @@ impl Document {
         let mut copy = TreeLinks::new(links.kind);
         if links.is_inline_text() {
             copy.data = links.data;
-            copy.flags |= NODE_INLINE_TEXT;
+            copy.flags.set(copy.flags.get() | NODE_INLINE_TEXT);
         } else {
             copy.set_text_span(links.text_span()?);
         }
@@ -8498,7 +8498,7 @@ impl Document {
 
     /// Returns `(cloned_id, is_plain)` where `is_plain` means detached linking needs no hooks.
     fn clone_node_shallow(&mut self, node: NodeId, options: CloneOptions) -> Option<(NodeId, bool)> {
-        let links = *self.links(node)?;
+        let links = self.links(node)?.clone();
         match links.kind {
             NodeKind::Text | NodeKind::Comment => self
                 .clone_text_or_comment_shallow(links)
