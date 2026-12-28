@@ -79,8 +79,8 @@ pub(super) fn answer(value: Value) -> Option<Value> {
 #[inline(always)]
 pub(super) fn header_word(cells: *mut u64, id: ObjectId, word: u32) -> u64 {
     debug_assert!(word < 4);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the four header words lie inside the object's cell.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
+    // only trailing free pages), `word < 4`, and no `cells` reallocation ran since capture.
     unsafe { *cells.add((view_cell_base(id) + word) as usize) }
 }
 
@@ -96,8 +96,8 @@ pub(super) fn own_value(vm: &Vm, cells: *mut u64, id: ObjectId, word3: u64, slot
         return vm.heap.outside_value_at(buffer, slot - inline_cap);
     }
     let word_index = view_cell_base(id) + 4 + slot;
-    // SAFETY: the shape matched and inline_cap bounds the slot.
-    // The object's cell never shrinks while its shape refers to it.
+    // SAFETY: `id` is live (`trim_pages` keeps its page), no `cells` reallocation ran since
+    // capture, and `slot < inline_cap` bounds `4 + slot` within the cell's fixed slab class.
     Value::from_bits(unsafe { *cells.add(word_index as usize) })
 }
 
@@ -134,8 +134,8 @@ fn store_own(
         return vm.heap.set_outside_at(buffer, slot - inline_cap, value);
     }
     let word_index = view_cell_base(id) + 4 + slot;
-    // SAFETY: the shape matched and inline_cap bounds the slot.
-    // The object's cell never shrinks while its shape refers to it.
+    // SAFETY: `id` is live, `admits_write` refreshed `cells` and notified the write barrier,
+    // and `slot < inline_cap` bounds `4 + slot` within the cell's fixed slab class.
     unsafe { *cells.add(word_index as usize) = value.to_bits() };
     true
 }
@@ -221,8 +221,8 @@ pub(crate) fn fast_pic_set(
                 let word_index = base + 4 + offset;
                 let next_shape = u64::from(slot_or_target);
                 cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-                // SAFETY: the shape matched and inline_cap bounds the slot. may_add can move
-                // the table, so its address was read again after it.
+                // SAFETY: `id` is live, `admits_write` ran the barrier, and `offset < inline_cap`
+                // bounds the slot; `cells` was reloaded from `vm.heap.cells` after `may_add`.
                 unsafe {
                     *cells.add(base as usize) = (shape_word & 0xFFFF_FFFF_0000_0000) | next_shape;
                     *cells.add(word_index as usize) = value.to_bits();
@@ -263,8 +263,8 @@ fn fast_transition_set(
     let base = view_cell_base(id);
     let word_index = base + 4 + offset;
     let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; the shape check and inline_cap bound the slot inside the cell.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
+    // only trailing free pages), and no `cells` reallocation ran since `cells` was captured.
     let (word0, word3) = unsafe {
         let word0 = *cells.add(base as usize);
         if (word0 as u32) != shape.0 {
@@ -292,8 +292,8 @@ fn fast_transition_set(
         vm.heap.record_write(id);
     }
     let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
-    // SAFETY: the shape and inline capacity were checked above. may_add and record_write
-    // can move the table, so its address was read again after both.
+    // SAFETY: `id` is live, `offset < inline_cap` and `record_write` ran above, and `cells`
+    // was reloaded from `vm.heap.cells` after `may_add` and `record_write`.
     unsafe {
         let next_shape = u64::from(slot_or_pic);
         *cells.add(base as usize) = (word0 & 0xFFFF_FFFF_0000_0000) | next_shape;
@@ -510,8 +510,8 @@ pub(super) fn view_own(
 #[inline(never)]
 fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> Value {
     let base = view_cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells`; `trim_pages` only
+    // drops trailing free pages on full GC, and no allocation runs while `cells` is held.
     unsafe {
         let shape_word = *cells.add(base as usize);
         if (shape_word as u32) != shape.0 || shape == ShapeId::DICT {
@@ -534,7 +534,8 @@ fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> 
 #[inline(never)]
 fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Value {
     let base = view_cell_base(id);
-    // SAFETY: same as header_word: the cell never shrinks.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
+    // only trailing free pages), and no `cells` reallocation runs before these two loads.
     let (word0, word1) = unsafe { (*cells.add(base as usize), *cells.add(base as usize + 1)) };
     if word0 as u32 != ShapeId::DICT.0 {
         return Value::EMPTY;
@@ -591,8 +592,8 @@ fn view_proto_get(
 fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: ObjectId) -> Value {
     let shape = header_word(view.cells, id, 0) as u32;
     let start_idx = 'scan: {
-        // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering;
-        // the active frame pins the chunk body while this short borrow lasts.
+        // SAFETY: `table_index < pics.len()` per `verify_chunk` and `alloc_pic`; the active
+        // frame pins `ChunkBody`, and `'scan` does not mutate `vm.chunks` or `body.pics`.
         let table = unsafe { &*view.pics.add(table_index as usize) };
         let e0 = table.shape_aux[0];
         let (slot_idx, shape_aux) = if e0 as u32 == shape {

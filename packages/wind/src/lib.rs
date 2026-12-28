@@ -89,7 +89,7 @@ pub fn end_microtask_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<()
     builtins::collections::run_finalization_cleanup_jobs(vm, host).map(|_| ())
 }
 
-/// Keeps a field's drop glue out of line and compiled for size. Field access and disjoint
+/// Keeps a field's drop glue out of line via `#[inline(never)]`. Field access and disjoint
 /// borrows still work through `Deref` and `DerefMut`.
 #[repr(transparent)]
 pub struct Cold<T>(core::mem::ManuallyDrop<T>);
@@ -119,7 +119,8 @@ impl<T> core::ops::DerefMut for Cold<T> {
 impl<T> Drop for Cold<T> {
     #[inline(never)]
     fn drop(&mut self) {
-        // SAFETY: the field is ManuallyDrop, so this is its only drop.
+        // SAFETY: `self.0` is a private `ManuallyDrop` field dropped only here in `Drop::drop`,
+        // and no code reads or drops `self.0` after this call.
         unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
     }
 }
