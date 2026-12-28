@@ -5,8 +5,9 @@
 //! Slim 40-arm `u32` register bytecode interpreter.
 
 use crate::compiler::bytecode::{
-    BINARY_CONST_LEFT, BinaryConstOp, CompareTest, ExtOp, JUMP_WHEN_TRUE, NO_RECEIVER, Opcode,
-    PrimKind, RETURN_UNDEFINED, TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx, decode_c,
+    BinaryConstOp, BinaryConstOperands, CallOperands, CompareTest, ConstructOperands, ExtOp,
+    JUMP_WHEN_TRUE, NO_RECEIVER, Opcode, PrimKind, Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic,
+    Reg2Imm8, Reg2ImmU8, Reg3, ReturnOperands, TYPEOF_SWITCH_TABLE, decode_a, decode_b, decode_bx,
     decode_imm8, decode_op, decode_sbx, decode_sjx, number,
 };
 use crate::compiler::case_table::case_hash;
@@ -118,8 +119,9 @@ impl Vm {
                     // Moves often come in rows, so the next one runs without a new dispatch.
                     let mut word = word;
                     loop {
-                        let value = pin.reg(usize::from(decode_bx(word)));
-                        pin.set_reg(usize::from(decode_a(word)), value);
+                        let op = Reg1BxReg::decode(word);
+                        let value = pin.reg(usize::from(op.src()));
+                        pin.set_reg(usize::from(op.a()), value);
                         #[cfg(any(test, debug_assertions))]
                         super::raw_check::check_code_ptr(self, pc);
                         // SAFETY: live frames pin `code` against eviction and `Entry::of`
@@ -132,18 +134,21 @@ impl Vm {
                     }
                 }
                 number::LoadConst => {
-                    let a = decode_a(word);
-                    let value = pin.const_at(self, usize::from(decode_bx(word)));
+                    let op = Reg1Bx::decode(word);
+                    let a = op.a();
+                    let value = pin.const_at(self, usize::from(op.bx()));
                     pin.set_reg(usize::from(a), value);
                 }
                 number::LoadSmi => {
-                    let a = decode_a(word);
-                    let value = Value::from_i32(i32::from(decode_bx(word) as i16));
+                    let op = Reg1Sbx::decode(word);
+                    let a = op.a();
+                    let value = Value::from_i32(i32::from(op.sbx()));
                     pin.set_reg(usize::from(a), value);
                 }
                 number::LoadPrim => {
-                    let a = decode_a(word);
-                    let value = match decode_bx(word) {
+                    let op = Reg1Bx::decode(word);
+                    let a = op.a();
+                    let value = match op.bx() {
                         1 => Value::NULL,
                         5 => pin.reg(0),
                         2 => Value::FALSE,
@@ -160,9 +165,10 @@ impl Vm {
                 number::Shr => bit_arm!(Shr, self, host, pin, word, ipc, pc),
                 number::Ushr => bit_arm!(Ushr, self, host, pin, word, ipc, pc),
                 number::Add => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let right = pin.reg(usize::from(decode_c(word)));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let right = pin.reg(usize::from(op.c()));
                     if let Some(value) = fast_add(left, right) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -175,9 +181,10 @@ impl Vm {
                     }
                 }
                 number::Sub => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let right = pin.reg(usize::from(decode_c(word)));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let right = pin.reg(usize::from(op.c()));
                     if let Some(value) = fast_sub(left, right) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -190,9 +197,10 @@ impl Vm {
                     }
                 }
                 number::Mul => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let right = pin.reg(usize::from(decode_c(word)));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let right = pin.reg(usize::from(op.c()));
                     if let Some(value) = fast_mul(left, right) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -205,9 +213,10 @@ impl Vm {
                     }
                 }
                 number::Div => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let right = pin.reg(usize::from(decode_c(word)));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let right = pin.reg(usize::from(op.c()));
                     if let Some(value) = fast_div(left, right) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -220,9 +229,10 @@ impl Vm {
                     }
                 }
                 number::Mod => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let right = pin.reg(usize::from(decode_c(word)));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let right = pin.reg(usize::from(op.c()));
                     if let Some(value) = fast_mod_value(left, right) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -235,9 +245,10 @@ impl Vm {
                     }
                 }
                 number::AddIntImm | number::UpdateNumeric => {
-                    let a = decode_a(word);
-                    let source = pin.reg(usize::from(decode_b(word)));
-                    let imm = i32::from(decode_imm8(word));
+                    let op = Reg2Imm8::decode(word);
+                    let a = op.a();
+                    let source = pin.reg(usize::from(op.b()));
+                    let imm = i32::from(op.imm());
                     let keep_neg_zero = word as u8 == number::UpdateNumeric;
                     if let Some(value) = fast_add_imm(source, imm, keep_neg_zero) {
                         pin.set_reg(usize::from(a), value);
@@ -259,8 +270,9 @@ impl Vm {
                 }
 
                 number::Neg => {
-                    let a = decode_a(word);
-                    let source = pin.reg(usize::from(decode_bx(word)));
+                    let op = Reg1BxReg::decode(word);
+                    let a = op.a();
+                    let source = pin.reg(usize::from(op.src()));
                     if source.is_i32() {
                         let value = source.as_i32_unchecked();
                         let result = if value == i32::MIN {
@@ -284,15 +296,17 @@ impl Vm {
                     }
                 }
                 number::Not => {
-                    let a = decode_a(word);
-                    let source = pin.reg(usize::from(decode_bx(word)));
+                    let op = Reg1BxReg::decode(word);
+                    let a = op.a();
+                    let source = pin.reg(usize::from(op.src()));
                     let value = bool_value(!super::ops::to_boolean(self, source));
                     pin.set_reg(usize::from(a), value);
                 }
                 number::StrictEq => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let right = pin.reg(usize::from(decode_c(word)));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let right = pin.reg(usize::from(op.c()));
                     let equal = strict_eq_or_bail!(self, pin, ipc, left, right);
                     pin.set_reg(usize::from(a), bool_value(equal));
                 }
@@ -335,9 +349,10 @@ impl Vm {
                     }
                 }
                 number::GetPropIc => {
-                    let a = decode_a(word);
-                    let c = decode_c(word);
-                    let obj = pin.reg(usize::from(decode_b(word)));
+                    let op = Reg2Ic::decode(word);
+                    let a = op.a();
+                    let c = op.ic();
+                    let obj = pin.reg(usize::from(op.b()));
                     let slot_aux = pin.ic_at(self, c).slot_aux;
                     if is_own(slot_aux as u32) {
                         let shape = pin.ic_at(self, c).shape;
@@ -378,10 +393,11 @@ impl Vm {
                     );
                 }
                 number::SetPropIc | number::DefinePropIc => {
-                    let a = decode_a(word);
-                    let c = decode_c(word);
+                    let op = Reg2Ic::decode(word);
+                    let a = op.a();
+                    let c = op.ic();
                     let target = pin.reg(usize::from(a));
-                    let value = pin.reg(usize::from(decode_b(word)));
+                    let value = pin.reg(usize::from(op.b()));
                     let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
                     let defines = word as u8 == number::DefinePropIc;
@@ -410,9 +426,10 @@ impl Vm {
                     );
                 }
                 number::GetElem | number::GetElemRef => {
-                    let a = decode_a(word);
-                    let obj = pin.reg(usize::from(decode_b(word)));
-                    let c = usize::from(decode_c(word));
+                    let op = Reg3::decode(word);
+                    let a = op.a();
+                    let obj = pin.reg(usize::from(op.b()));
+                    let c = usize::from(op.c());
                     let key = pin.reg(c);
                     if let Some(value) = fast_get_elem(self, obj, key) {
                         pin.set_reg(usize::from(a), value);
@@ -440,10 +457,11 @@ impl Vm {
                     }
                 }
                 number::SetElem => {
-                    let a = decode_a(word);
+                    let op = Reg3::decode(word);
+                    let a = op.a();
                     let target = pin.reg(usize::from(a));
-                    let key = pin.reg(usize::from(decode_b(word)));
-                    let value = pin.reg(usize::from(decode_c(word)));
+                    let key = pin.reg(usize::from(op.b()));
+                    let value = pin.reg(usize::from(op.c()));
                     let stored = fast_set_elem(self, target, key, value)
                         || super::ic::set_elem_by_name(self, target, key, value);
                     if !stored {
@@ -533,8 +551,9 @@ impl Vm {
                     }
                 }
                 number::GetUpval => {
-                    let a = decode_a(word);
-                    let index = usize::from(decode_bx(word));
+                    let op = Reg1Bx::decode(word);
+                    let a = op.a();
+                    let index = usize::from(op.bx());
                     if let Some(value) = fast_read_upval(pin, self, index) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -547,8 +566,9 @@ impl Vm {
                     }
                 }
                 number::SetUpval => {
-                    let index = usize::from(decode_bx(word));
-                    let value = pin.reg(usize::from(decode_a(word)));
+                    let op = Reg1Bx::decode(word);
+                    let index = usize::from(op.bx());
+                    let value = pin.reg(usize::from(op.a()));
                     if !fast_write_upval(pin, self, index, value) {
                         apply_void_result!(
                             self,
@@ -558,9 +578,10 @@ impl Vm {
                     }
                 }
                 number::Call => {
-                    let a = decode_a(word);
-                    let argc = decode_b(word);
-                    if decode_c(word) == NO_RECEIVER {
+                    let op = CallOperands::decode(word);
+                    let a = op.a();
+                    let argc = op.argc();
+                    if op.c() == NO_RECEIVER {
                         pin.set_reg(usize::from(a) + 1, Value::UNDEFINED);
                     }
                     let callee = pin.reg(usize::from(a));
@@ -583,9 +604,10 @@ impl Vm {
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::CallMethodIc => {
-                    let a = decode_a(word);
-                    let argc = decode_b(word);
-                    let c = decode_c(word);
+                    let op = CallOperands::decode(word);
+                    let a = op.a();
+                    let argc = op.argc();
+                    let c = op.c();
                     let receiver = pin.reg(usize::from(a) + 1);
                     let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
@@ -646,16 +668,18 @@ impl Vm {
                     finish_call_hint!(self, host, pin, callee, a, argc, next, shortcut);
                 }
                 number::KeepArguments => {
-                    let a = decode_a(word);
+                    let op = Reg2::decode(word);
+                    let a = op.a();
                     apply_op_result!(
                         self,
                         pin,
-                        packed::keep(self, host, decode_b(word), pin.index(ipc)),
+                        packed::keep(self, host, op.b(), pin.index(ipc)),
                         a
                     );
                 }
                 number::ApplyArguments => {
-                    let (a, list) = (decode_a(word), decode_b(word));
+                    let op = Reg2::decode(word);
+                    let (a, list) = (op.a(), op.b());
                     let next = pin.index(pc);
                     if pin.reg(usize::from(list)).is_undefined()
                         && let Some(callee) =
@@ -672,8 +696,9 @@ impl Vm {
                     );
                 }
                 number::Construct => {
-                    let a = decode_a(word);
-                    let argc = decode_b(word);
+                    let op = ConstructOperands::decode(word);
+                    let a = op.a();
+                    let argc = op.argc();
                     let callee = pin.reg(usize::from(a));
                     let next = pin.index(pc);
                     if let Some(callee_id) = callee.as_object()
@@ -692,14 +717,14 @@ impl Vm {
                     );
                 }
                 number::Return => {
-                    let a = decode_a(word);
-                    let bx = decode_bx(word);
-                    let value = if bx == 0 {
+                    let op = ReturnOperands::decode(word);
+                    let a = op.a();
+                    let value = if op.is_reg() {
                         pin.reg(usize::from(a))
-                    } else if bx == RETURN_UNDEFINED {
+                    } else if op.is_undefined() {
                         Value::UNDEFINED
                     } else {
-                        match super::call::return_iter_result(self, a, bx as u8) {
+                        match super::call::return_iter_result(self, a, op.iter_done_reg()) {
                             super::call::IterReturn::Resumed(caller) => {
                                 pin = caller.pin;
                                 pc = caller.pc;
@@ -742,7 +767,8 @@ impl Vm {
                 number::NewObject => {
                     // An allocation can collect garbage, but only calls make room for registers. So
                     // these are still where they were, and there is no need to look.
-                    let bx = decode_bx(word);
+                    let op = Reg1Bx::decode(word);
+                    let bx = op.bx();
                     let learn = bx & crate::compiler::bytecode::NEW_OBJECT_LEARN != 0
                         && bx & crate::compiler::bytecode::NEW_OBJECT_LOW_MASK == 0;
                     let object = if learn {
@@ -750,7 +776,7 @@ impl Vm {
                     } else {
                         super::new_object(self, bx)
                     };
-                    pin.set_reg(usize::from(decode_a(word)), object);
+                    pin.set_reg(usize::from(op.a()), object);
                 }
                 number::BitAndImm => bit_imm!(BitAnd, self, host, pin, word, ipc, pc),
                 number::BitOrImm => bit_imm!(BitOr, self, host, pin, word, ipc, pc),
@@ -759,9 +785,10 @@ impl Vm {
                 number::ShrImm => bit_imm!(Shr, self, host, pin, word, ipc, pc),
                 number::UshrImm => bit_imm!(Ushr, self, host, pin, word, ipc, pc),
                 number::MulImm => {
-                    let a = decode_a(word);
-                    let left = pin.reg(usize::from(decode_b(word)));
-                    let imm = i32::from(decode_c(word));
+                    let op = Reg2ImmU8::decode(word);
+                    let a = op.a();
+                    let left = pin.reg(usize::from(op.b()));
+                    let imm = i32::from(op.imm());
                     if let Some(value) = fast_mul_imm(left, imm) {
                         pin.set_reg(usize::from(a), value);
                     } else {
@@ -780,19 +807,18 @@ impl Vm {
                     }
                 }
                 number::BinaryConst => {
-                    let a = decode_a(word);
-                    let b = decode_b(word);
-                    let sub = decode_c(word);
+                    let op = BinaryConstOperands::decode(word);
+                    let a = op.a();
+                    let b = op.b();
                     let payload = second_word(ipc);
-                    let constant = pin.const_at(self, payload as usize);
+                    let constant = pin.const_at(self, BinaryConstOperands::const_idx(payload));
                     let operand = pin.reg(usize::from(b));
-                    let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
+                    let (left, right) = if op.const_on_left() {
                         (constant, operand)
                     } else {
                         (operand, constant)
                     };
-                    let spec = BinaryConstOp::from_u8(sub & !BINARY_CONST_LEFT)
-                        .unwrap_or(BinaryConstOp::Add);
+                    let spec = op.op().unwrap_or(BinaryConstOp::Add);
                     pc = ipc.wrapping_add(2);
                     if let Some(value) = fast_binary_const(spec, left, right) {
                         pin.set_reg(usize::from(a), value);

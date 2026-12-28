@@ -22,11 +22,12 @@ fn build_add_body() -> (u32, u16, crate::compiler::bytecode::ChunkBody) {
 }
 
 fn check_add_operands(word: u32, max_regs: u16) {
-    // Repeat the Add arm's three decoded operands here; vm/dispatch.rs is not compiled in.
+    // Add is decoded via the shared Reg3 layout used by vm/dispatch.rs.
     // Cover ensures the assumptions are non-vacuous up to the highest valid register slot.
-    let dst = usize::from(crate::compiler::bytecode::decode_a(word));
-    let left = usize::from(crate::compiler::bytecode::decode_b(word));
-    let right = usize::from(crate::compiler::bytecode::decode_c(word));
+    let op = crate::compiler::bytecode::Reg3::decode(word);
+    let dst = usize::from(op.a());
+    let left = usize::from(op.b());
+    let right = usize::from(op.c());
     let limit = usize::from(max_regs);
 
     kani::cover!(

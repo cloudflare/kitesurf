@@ -10,8 +10,8 @@ use super::ic::{RawView, is_own, view_own};
 use super::{OpResult, Vm, exception, ops};
 use crate::builtins::number_ops::to_int32;
 use crate::compiler::bytecode::{
-    CompareTest, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PrimKind, decode_a,
-    decode_b, decode_c, number,
+    CompareTest, LoadPrimsOperands, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PrimKind,
+    Reg2Ic, number,
 };
 use crate::compiler::case_table::{CaseFuel, find_case};
 use crate::host::HostHooks;
@@ -43,17 +43,18 @@ pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) 
     if next as u8 != number::GetPropIc {
         return pc;
     }
-    let cache = pin.ic_at(vm, decode_c(next));
+    let op = Reg2Ic::decode(next);
+    let cache = pin.ic_at(vm, op.ic());
     let slot_aux = cache.slot_aux;
     if !is_own(slot_aux as u32) {
         return pc;
     }
-    let obj = pin.reg(usize::from(decode_b(next)));
+    let obj = pin.reg(usize::from(op.b()));
     let value = view_own(vm, view.cells, cache.shape, slot_aux, obj);
     if value.is_empty() {
         return pc;
     }
-    pin.set_reg(usize::from(decode_a(next)), value);
+    pin.set_reg(usize::from(op.a()), value);
     pc.wrapping_add(1)
 }
 
@@ -246,12 +247,13 @@ pub(super) fn find_clause(vm: &mut Vm, first: u32, mask: u32, value: Value) -> u
 /// An uninlined call on this unconditional switch arm makes TurboFan spill `pc` and memory.
 #[inline(always)]
 pub(super) fn load_prims(vm: &mut Vm, word: u32) {
-    let first = vm.top_reg_base() + usize::from(decode_a(word));
-    let value = match decode_c(word) {
+    let op = LoadPrimsOperands::decode(word);
+    let first = vm.top_reg_base() + usize::from(op.base());
+    let value = match op.prim() {
         prim if prim == PrimKind::Empty as u8 => Value::EMPTY,
         _ => Value::UNDEFINED,
     };
-    let end = first + usize::from(decode_b(word));
+    let end = first + usize::from(op.count());
     if let Some(regs) = vm.regs.get_mut(first..end) {
         regs.fill(value);
     }
