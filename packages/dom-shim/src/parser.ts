@@ -1427,13 +1427,17 @@ Object.assign(ParsedDocument.prototype, {
   NOTATION_NODE: 12,
 });
 
-function makeParseErrorDocument(message: string, baseUrl: string): ParsedDocument {
+function makeParseErrorDocument(
+  message: string,
+  baseUrl: string,
+  contentType = "text/html",
+): ParsedDocument {
   const errorHtml =
     '<html><body><parsererror style="color:red">' +
     String(message).replace(/[<>&]/g, (c) => (c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&amp;")) +
     "</parsererror></body></html>";
   const handle = DomHandleCtor(errorHtml, baseUrl);
-  return new ParsedDocument(handle, baseUrl);
+  return new ParsedDocument(handle, baseUrl, contentType);
 }
 
 const XML_MIME_TYPES = new Set([
@@ -1482,9 +1486,13 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
       try {
         parsed = parseXml(input, baseUrl);
       } catch (err) {
-        return makeParseErrorDocument("DOMParser: XML parse error: " + errorMessage(err), baseUrl);
+        return makeParseErrorDocument(
+          "DOMParser: XML parse error: " + errorMessage(err),
+          baseUrl,
+          mime,
+        );
       }
-      if (!parsed) return makeParseErrorDocument("DOMParser: XML parse error", baseUrl);
+      if (!parsed) return makeParseErrorDocument("DOMParser: XML parse error", baseUrl, mime);
       return xmlDocumentFromHandle(
         parsed.handle,
         baseUrl,

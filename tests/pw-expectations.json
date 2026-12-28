@@ -1115,8 +1115,8 @@
     "reason": "times out"
   },
   "page-filechooser.spec.ts::should not trim big uploaded files": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-filechooser.spec.ts::should return the same file chooser when there are many watchdogs simultaneously": {
     "expected": "SKIP",
@@ -1950,8 +1950,8 @@
     "reason": "Error: Cannot set input files to detached element"
   },
   "page-set-input-files.spec.ts::should not trim big uploaded files": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-input-files.spec.ts::should throw an error if the file does not exist": {
     "expected": "FAIL",

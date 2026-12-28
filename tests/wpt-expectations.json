@@ -10661,8 +10661,8 @@
     "reason": null
   },
   "/dom/nodes/Element-tagName.html": {
-    "expected": "FAIL",
-    "reason": "5/6 subtests pass after the dom/nodes cross-doc instanceof + XHTML case-preservation fix (2026-06-27) \u2014 was 4/6. The two createDocument(NS, qname) subtests now pass (case-preserved tagName on XML-mode parsed elements + correct uppercase on importNode into HTML doc). Remaining 1: DOMParser.parseFromString('text/xml') wraps the root in <html>, so xmlel.tagName returns 'html' instead of 'div' \u2014 a separate XML-mode parser bug (XML namespace mangling)."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/nodes/Element-webkitMatchesSelector.html": {
     "expected": "FAIL",
@@ -11524,12 +11524,12 @@
     "reason": "Now FAILs cleanly (was TIMEOUT before getSelection wiring exposed faster test progress). Most subtests still fail on URL-pushstate semantics."
   },
   "/domparsing/DOMParser-parseFromString-xml-doctype.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined"
+    "expected": "PASS",
+    "reason": null
   },
   "/domparsing/DOMParser-parseFromString-xml-internal-subset.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined"
+    "expected": "PASS",
+    "reason": null
   },
   "/domparsing/DOMParser-parseFromString-xml-parsererror.html": {
     "expected": "FAIL",
@@ -18888,8 +18888,8 @@
     "reason": null
   },
   "/html/syntax/serializing-html-fragments/serializing-cdata-in-html-document.html": {
-    "expected": "FAIL",
-    "reason": "CDATA serialization in HTML context. Our serializer treats CDATA as text comments."
+    "expected": "PASS",
+    "reason": null
   },
   "/html/syntax/serializing-html-fragments/serializing-lt-gt.html": {
     "expected": "SKIP",
