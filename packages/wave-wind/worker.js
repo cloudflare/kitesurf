@@ -7,6 +7,146 @@
 import { RpcTarget, WorkerEntrypoint, abortIsolate } from "cloudflare:workers";
 import wasmModule from "./wave_wind.wasm";
 import galeManifest from "./gale_manifest.js";
+import {
+  bakedWasm,
+  manifest as wasmBakeManifest,
+  emptyModule as emptyWasmModule,
+} from "./__ks_wasm_registry.js";
+
+const WASM_SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+const WASM_SHA256_IV = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+const EMPTY_WASM_BYTES = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+let bakedWasmFpIndex = null;
+
+function wasmSha256HexSync(bytes) {
+  const h = new Uint32Array(WASM_SHA256_IV);
+  const w = new Uint32Array(64);
+  const compress = (block, offset) => {
+    for (let i = 0; i < 16; i++) {
+      const j = offset + i * 4;
+      w[i] = (block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15];
+      const y = w[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + WASM_SHA256_K[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h[0] = (h[0] + a) | 0; h[1] = (h[1] + b) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
+    h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + hh) | 0;
+  };
+  const full = bytes.length - (bytes.length % 64);
+  for (let offset = 0; offset < full; offset += 64) compress(bytes, offset);
+  const rest = bytes.length - full;
+  const tail = new Uint8Array(rest < 56 ? 64 : 128);
+  tail.set(bytes.subarray(full));
+  tail[rest] = 0x80;
+  const bits = bytes.length * 8;
+  const hi = Math.floor(bits / 0x100000000);
+  const lo = bits >>> 0;
+  const end = tail.length - 8;
+  tail[end] = hi >>> 24; tail[end + 1] = (hi >>> 16) & 0xff;
+  tail[end + 2] = (hi >>> 8) & 0xff; tail[end + 3] = hi & 0xff;
+  tail[end + 4] = lo >>> 24; tail[end + 5] = (lo >>> 16) & 0xff;
+  tail[end + 6] = (lo >>> 8) & 0xff; tail[end + 7] = lo & 0xff;
+  for (let offset = 0; offset < tail.length; offset += 64) compress(tail, offset);
+  let hex = "";
+  for (let i = 0; i < 8; i++) hex += (h[i] >>> 0).toString(16).padStart(8, "0");
+  return hex;
+}
+
+function wasmBytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function wasmEdgeB64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function wasmFastKey(u8) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < u8.length; i++) {
+    const b = u8[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ b, 0x85ebca6b) ^ (h1 >>> 13);
+  }
+  return `${u8.length}:${h1 >>> 0}:${h2 >>> 0}`;
+}
+
+function getBakedWasmIndex() {
+  if (bakedWasmFpIndex) return bakedWasmFpIndex;
+  bakedWasmFpIndex = new Map();
+  if (!wasmBakeManifest || typeof wasmBakeManifest !== "object") return bakedWasmFpIndex;
+  for (const [url, e] of Object.entries(wasmBakeManifest)) {
+    let decoded = null;
+    if (e.bytesB64) {
+      const bin = atob(e.bytesB64);
+      decoded = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) decoded[i] = bin.charCodeAt(i);
+    }
+    const key = decoded ? wasmFastKey(decoded) : `e:${e.size}:${e.head16}:${e.tail16}`;
+    const entry = { url, sha256: e.sha256, bytes: decoded };
+    const list = bakedWasmFpIndex.get(key);
+    if (list) list.push(entry);
+    else bakedWasmFpIndex.set(key, [entry]);
+  }
+  return bakedWasmFpIndex;
+}
+
+function matchBakedWasmByBytes(u8) {
+  if (u8.length === EMPTY_WASM_BYTES.length && wasmBytesEqual(u8, EMPTY_WASM_BYTES)) {
+    return emptyWasmModule;
+  }
+  const idx = getBakedWasmIndex();
+  if (idx.size === 0) return null;
+  // Fast O(1) exact-bytes bucket lookup first (zero SHA-256, zero edge collisions).
+  const fastCandidates = idx.get(wasmFastKey(u8));
+  if (fastCandidates) {
+    for (const e of fastCandidates) {
+      if (e.bytes && wasmBytesEqual(e.bytes, u8)) {
+        return bakedWasm[e.url] ?? null;
+      }
+    }
+  }
+  // Fallback for large modules baked without inline bytesB64: edge key + SHA-256.
+  const head = u8.subarray(0, Math.min(16, u8.length));
+  const tail = u8.subarray(Math.max(0, u8.length - 16));
+  const candidates = idx.get(`e:${u8.length}:${wasmEdgeB64(head)}:${wasmEdgeB64(tail)}`);
+  if (!candidates || candidates.length === 0) return null;
+  const digest = wasmSha256HexSync(u8);
+  for (const e of candidates) {
+    if (e.sha256 !== digest) continue;
+    return bakedWasm[e.url] ?? null;
+  }
+  return null;
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -2479,9 +2619,409 @@ function scanSubresources(html, baseUrl) {
 }
 
 function createWasm() {
-  const instance = new WebAssembly.Instance(wasmModule, {});
-  const ex = instance.exports;
-  const mem = ex.memory;
+  // Host-side WebAssembly bridge backed by workerd's native WebAssembly engine.
+  let ex = null;
+  let mem = null;
+  const wasmHandles = new Map();
+  let wasmObjToId = new WeakMap();
+  let wasmNextId = 1;
+  const wasmRefSentinels = new Map();
+  const wasmCbWrappers = new Map();
+  const WIND_REF_SYM = Symbol("ks_wind_ref");
+  const WIND_CB_SYM = Symbol("ks_wind_cb");
+  const hostF64 = new Float64Array(1);
+  const hostU32 = new Uint32Array(hostF64.buffer);
+
+  let lastNumFallback = null;
+  const resetWasmHostBridge = () => {
+    wasmHandles.clear();
+    wasmObjToId = new WeakMap();
+    wasmNextId = 1;
+    wasmRefSentinels.clear();
+    wasmCbWrappers.clear();
+    lastNumFallback = null;
+  };
+
+  const hostKindOf = (v) => {
+    if (typeof v === "function") return "function";
+    if (v instanceof WebAssembly.Module) return "module";
+    if (v instanceof WebAssembly.Instance) return "instance";
+    if (v instanceof WebAssembly.Memory) return "memory";
+    if (v instanceof WebAssembly.Table) return "table";
+    if (v instanceof WebAssembly.Global) return "global";
+    if (typeof WebAssembly.Tag === "function" && v instanceof WebAssembly.Tag) return "tag";
+    if (typeof WebAssembly.Exception === "function" && v instanceof WebAssembly.Exception) {
+      return "exception";
+    }
+    return "object";
+  };
+
+  const registerHostObj = (v) => {
+    const existing = wasmObjToId.get(v);
+    if (existing) return existing;
+    const id = wasmNextId++;
+    wasmHandles.set(id, v);
+    wasmObjToId.set(v, id);
+    return id;
+  };
+
+  const encodeHostVal = (v) => {
+    if (v === undefined) return { t: "u" };
+    if (v === null) return { t: "nl" };
+    const ty = typeof v;
+    if (ty === "boolean") return { t: "b", v };
+    if (ty === "bigint") return { t: "bi", v: v.toString() };
+    if (ty === "string") return { t: "s", v };
+    if (ty === "number") {
+      if (Number.isNaN(v) || !Number.isFinite(v) || Object.is(v, -0)) {
+        hostF64[0] = v;
+        return { t: "nb", lo: hostU32[0], hi: hostU32[1] };
+      }
+      return { t: "n", v };
+    }
+    if (Array.isArray(v)) {
+      return { t: "arr", v: v.map(encodeHostVal) };
+    }
+    if (ty === "object" && v[WIND_REF_SYM] !== undefined) {
+      return { t: "ref", id: v[WIND_REF_SYM] };
+    }
+    if (ty === "function" && v[WIND_CB_SYM] !== undefined) {
+      return { t: "cb", id: v[WIND_CB_SYM] };
+    }
+    const kind = hostKindOf(v);
+    const id = registerHostObj(v);
+    const meta = kind === "function" ? { length: v.length, name: v.name } : null;
+    return { t: "h", id, kind, meta };
+  };
+
+  const makeCbWrapper = (cbId) => {
+    let fn = wasmCbWrappers.get(cbId);
+    if (fn) return fn;
+    fn = function (...args) {
+      const argsBytes = enc.encode(JSON.stringify(args.map(encodeHostVal)));
+      const aPtr = ex.ww_alloc(argsBytes.length);
+      if (argsBytes.length > 0) new Uint8Array(mem.buffer, aPtr, argsBytes.length).set(argsBytes);
+      const outPtr = ex.ww_alloc(8);
+      const ok = ex.ww_wasm_invoke_cb(cbId, aPtr, argsBytes.length, outPtr);
+      ex.ww_dealloc(aPtr, argsBytes.length);
+      const view = new Uint32Array(mem.buffer, outPtr, 2);
+      const rPtr = view[0];
+      const rLen = view[1];
+      ex.ww_dealloc(outPtr, 8);
+      if (!ok || !rLen) return undefined;
+      const text = dec.decode(new Uint8Array(mem.buffer, rPtr, rLen));
+      ex.ww_dealloc(rPtr, rLen);
+      const res = JSON.parse(text);
+      if (!res.ok) {
+        if (res.errKind === "Exception" && res.handleId) {
+          throw wasmHandles.get(res.handleId);
+        }
+        if (res.errKind === "cb_ref" && res.refId) {
+          throw decodeHostVal({ t: "ref", id: res.refId });
+        }
+        const Ctor =
+          res.errKind === "CompileError" ? WebAssembly.CompileError :
+          res.errKind === "LinkError" ? WebAssembly.LinkError :
+          res.errKind === "RuntimeError" ? WebAssembly.RuntimeError :
+          res.errKind === "TypeError" ? TypeError :
+          res.errKind === "RangeError" ? RangeError : Error;
+        throw new Ctor(res.message || "callback error");
+      }
+      return decodeHostVal(res.v);
+    };
+    fn[WIND_CB_SYM] = cbId;
+    wasmCbWrappers.set(cbId, fn);
+    return fn;
+  };
+
+  const decodeHostVal = (d) => {
+    if (!d || typeof d !== "object") return undefined;
+    switch (d.t) {
+      case "u": return undefined;
+      case "nl": return null;
+      case "b": return !!d.v;
+      case "n": return d.v;
+      case "nb":
+        hostU32[0] = d.lo >>> 0;
+        hostU32[1] = d.hi >>> 0;
+        return hostF64[0];
+      case "bi": return BigInt(d.v);
+      case "s": return d.v;
+      case "h": return wasmHandles.get(d.id);
+      case "cb": return makeCbWrapper(d.id);
+      case "ref": {
+        let s = wasmRefSentinels.get(d.id);
+        if (!s) {
+          s = { [WIND_REF_SYM]: d.id };
+          wasmRefSentinels.set(d.id, s);
+        }
+        return s;
+      }
+      case "arr": return d.v.map(decodeHostVal);
+      default: return undefined;
+    }
+  };
+
+  const decodeDescriptor = (desc) => {
+    const out = {};
+    for (const [k, v] of Object.entries(desc || {})) {
+      out[k] = decodeHostVal(v);
+    }
+    return out;
+  };
+
+  const encodeHostError = (err) => {
+    if (typeof WebAssembly.Exception === "function" && err instanceof WebAssembly.Exception) {
+      return { ok: false, errKind: "Exception", handleId: registerHostObj(err) };
+    }
+    if (err && typeof err === "object" && err[WIND_REF_SYM] !== undefined) {
+      return { ok: false, errKind: "cb_ref", refId: err[WIND_REF_SYM], message: "" };
+    }
+    const errKind =
+      err instanceof WebAssembly.CompileError ? "CompileError" :
+      err instanceof WebAssembly.LinkError ? "LinkError" :
+      err instanceof WebAssembly.RuntimeError ? "RuntimeError" :
+      err instanceof TypeError ? "TypeError" :
+      err instanceof RangeError ? "RangeError" : "Error";
+    return {
+      ok: false,
+      errKind,
+      message: err && err.message !== undefined ? String(err.message) : String(err),
+    };
+  };
+
+  const ww_wasm_host_call = (reqPtr, reqLen, binPtr, binLen, outPairPtr) => {
+    let reply;
+    try {
+      const reqText = dec.decode(new Uint8Array(mem.buffer, reqPtr, reqLen));
+      const req = JSON.parse(reqText);
+      switch (req.op) {
+        case "validate": {
+          const bytes = new Uint8Array(mem.buffer, binPtr, binLen).slice();
+          reply = { ok: true, v: WebAssembly.validate(bytes) };
+          break;
+        }
+        case "new_module": {
+          const bytes = new Uint8Array(mem.buffer, binPtr, binLen).slice();
+          const mod = matchBakedWasmByBytes(bytes) ?? new WebAssembly.Module(bytes);
+          reply = { ok: true, id: registerHostObj(mod), imports: WebAssembly.Module.imports(mod) };
+          break;
+        }
+        case "mod_exports": {
+          const mod = wasmHandles.get(req.id);
+          reply = { ok: true, exports: WebAssembly.Module.exports(mod) };
+          break;
+        }
+        case "mod_imports": {
+          const mod = wasmHandles.get(req.id);
+          reply = { ok: true, imports: WebAssembly.Module.imports(mod) };
+          break;
+        }
+        case "mod_custom_sections": {
+          const mod = wasmHandles.get(req.id);
+          const secs = WebAssembly.Module.customSections(mod, req.name);
+          reply = { ok: true, sections: secs.map((ab) => bytesToBase64(new Uint8Array(ab))) };
+          break;
+        }
+        case "new_instance": {
+          const mod = wasmHandles.get(req.modId);
+          const importObj = Object.create(null);
+          for (const imp of req.imports || []) {
+            if (!importObj[imp.module]) importObj[imp.module] = Object.create(null);
+            importObj[imp.module][imp.name] = decodeHostVal(imp.val);
+          }
+          const inst = new WebAssembly.Instance(mod, importObj);
+          const id = registerHostObj(inst);
+          const exportsList = [];
+          for (const [name, val] of Object.entries(inst.exports)) {
+            const kind = hostKindOf(val);
+            const eid = registerHostObj(val);
+            const meta = kind === "function" ? { length: val.length, name: val.name } : null;
+            exportsList.push({ name, id: eid, kind, meta });
+          }
+          reply = { ok: true, id, exports: exportsList };
+          break;
+        }
+        case "take_last_call": {
+          reply = lastNumFallback ?? { ok: true, v: { t: "u" } };
+          lastNumFallback = null;
+          break;
+        }
+        case "call_fn": {
+          const fn = wasmHandles.get(req.id);
+          const args = (req.args || []).map(decodeHostVal);
+          const ret = fn.apply(undefined, args);
+          reply = { ok: true, v: encodeHostVal(ret) };
+          break;
+        }
+        case "new_memory": {
+          const m = new WebAssembly.Memory(decodeDescriptor(req.desc));
+          reply = { ok: true, id: registerHostObj(m) };
+          break;
+        }
+        case "mem_len": {
+          const m = wasmHandles.get(req.id);
+          reply = { ok: true, len: m.buffer.byteLength };
+          break;
+        }
+        case "mem_read": {
+          const m = wasmHandles.get(req.id);
+          const src = new Uint8Array(m.buffer);
+          const n = Math.min(binLen, src.byteLength);
+          if (n > 0) new Uint8Array(mem.buffer, binPtr, n).set(src.subarray(0, n));
+          reply = { ok: true, len: n };
+          break;
+        }
+        case "mem_write": {
+          const m = wasmHandles.get(req.id);
+          const dst = new Uint8Array(m.buffer);
+          const n = Math.min(binLen, dst.byteLength);
+          if (n > 0) dst.set(new Uint8Array(mem.buffer, binPtr, n));
+          reply = { ok: true, len: n };
+          break;
+        }
+        case "mem_grow": {
+          const m = wasmHandles.get(req.id);
+          reply = { ok: true, v: encodeHostVal(m.grow(decodeHostVal(req.delta))) };
+          break;
+        }
+        case "mem_to_fixed": {
+          const m = wasmHandles.get(req.id);
+          if (typeof m.toFixedLengthBuffer === "function") m.toFixedLengthBuffer();
+          reply = { ok: true };
+          break;
+        }
+        case "mem_to_resizable": {
+          const m = wasmHandles.get(req.id);
+          if (typeof m.toResizableBuffer === "function") m.toResizableBuffer();
+          reply = { ok: true };
+          break;
+        }
+        case "new_table": {
+          const desc = decodeDescriptor(req.desc);
+          const t = req.hasValue
+            ? new WebAssembly.Table(desc, decodeHostVal(req.value))
+            : new WebAssembly.Table(desc);
+          reply = { ok: true, id: registerHostObj(t) };
+          break;
+        }
+        case "table_len": {
+          const t = wasmHandles.get(req.id);
+          reply = { ok: true, v: encodeHostVal(t.length) };
+          break;
+        }
+        case "table_get": {
+          const t = wasmHandles.get(req.id);
+          reply = { ok: true, v: encodeHostVal(t.get(decodeHostVal(req.index))) };
+          break;
+        }
+        case "table_set": {
+          const t = wasmHandles.get(req.id);
+          const idx = decodeHostVal(req.index);
+          if (req.hasValue) t.set(idx, decodeHostVal(req.value));
+          else t.set(idx);
+          reply = { ok: true };
+          break;
+        }
+        case "table_grow": {
+          const t = wasmHandles.get(req.id);
+          const delta = decodeHostVal(req.delta);
+          const prev = req.hasValue ? t.grow(delta, decodeHostVal(req.value)) : t.grow(delta);
+          reply = { ok: true, v: encodeHostVal(prev) };
+          break;
+        }
+        case "new_global": {
+          const desc = decodeDescriptor(req.desc);
+          const g = req.hasValue
+            ? new WebAssembly.Global(desc, decodeHostVal(req.value))
+            : new WebAssembly.Global(desc);
+          reply = { ok: true, id: registerHostObj(g) };
+          break;
+        }
+        case "global_get": {
+          const g = wasmHandles.get(req.id);
+          reply = { ok: true, v: encodeHostVal(g.value) };
+          break;
+        }
+        case "global_set": {
+          const g = wasmHandles.get(req.id);
+          g.value = decodeHostVal(req.value);
+          reply = { ok: true };
+          break;
+        }
+        case "new_tag": {
+          const tag = new WebAssembly.Tag(decodeDescriptor(req.desc));
+          reply = { ok: true, id: registerHostObj(tag) };
+          break;
+        }
+        case "new_exception": {
+          const tag = wasmHandles.get(req.tagId);
+          const payload = (req.payload || []).map(decodeHostVal);
+          const exc = req.traceStack
+            ? new WebAssembly.Exception(tag, payload, { traceStack: true })
+            : new WebAssembly.Exception(tag, payload);
+          reply = { ok: true, id: registerHostObj(exc) };
+          break;
+        }
+        case "exc_is": {
+          const exc = wasmHandles.get(req.id);
+          const tag = wasmHandles.get(req.tagId);
+          reply = { ok: true, v: exc.is(tag) };
+          break;
+        }
+        case "exc_get_arg": {
+          const exc = wasmHandles.get(req.id);
+          const tag = wasmHandles.get(req.tagId);
+          reply = { ok: true, v: encodeHostVal(exc.getArg(tag, req.index)) };
+          break;
+        }
+        case "exc_stack": {
+          const exc = wasmHandles.get(req.id);
+          reply = { ok: true, v: typeof exc.stack === "string" ? exc.stack : null };
+          break;
+        }
+        default:
+          reply = { ok: false, errKind: "TypeError", message: "unknown wasm op: " + req.op };
+      }
+    } catch (err) {
+      reply = encodeHostError(err);
+    }
+    const outBytes = enc.encode(JSON.stringify(reply));
+    const resPtr = ex.ww_alloc(outBytes.length);
+    if (outBytes.length > 0) new Uint8Array(mem.buffer, resPtr, outBytes.length).set(outBytes);
+    const pair = new Uint32Array(mem.buffer, outPairPtr, 2);
+    pair[0] = resPtr;
+    pair[1] = outBytes.length;
+    return 1;
+  };
+
+  const ww_wasm_call_num = (fnId, argc, a0, a1, a2, a3, outF64Ptr) => {
+    const fn = wasmHandles.get(fnId);
+    try {
+      const ret =
+        argc === 0 ? fn() :
+        argc === 1 ? fn(a0) :
+        argc === 2 ? fn(a0, a1) :
+        argc === 3 ? fn(a0, a1, a2) :
+        fn(a0, a1, a2, a3);
+      if (typeof ret === "number") {
+        new Float64Array(mem.buffer, outF64Ptr, 1)[0] = ret;
+        return 1;
+      }
+      if (ret === undefined) return 2;
+      lastNumFallback = { ok: true, v: encodeHostVal(ret) };
+      return 0;
+    } catch (err) {
+      lastNumFallback = encodeHostError(err);
+      return 0;
+    }
+  };
+
+  const instance = new WebAssembly.Instance(wasmModule, {
+    env: { ww_wasm_host_call, ww_wasm_call_num },
+  });
+  ex = instance.exports;
+  mem = ex.memory;
   const writeBytes = (bytes) => {
     const ptr = ex.ww_alloc(bytes.length);
     if (bytes.length > 0) new Uint8Array(mem.buffer, ptr, bytes.length).set(bytes);
@@ -2625,6 +3165,7 @@ function createWasm() {
     }
   };
   return {
+    resetWasmHostBridge,
     init(width, height) {
       return ex.ww_init(width, height) === 0;
     },
@@ -5093,6 +5634,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.closePageSockets();
     this.pageEpoch += 1;
     this.cryptoKeys.clear();
+    this.wasm?.resetWasmHostBridge?.();
     if (!this.inited) {
       this.initWasm(vw, vh);
     } else if (vw !== this.viewportWidth || vh !== this.viewportHeight) {

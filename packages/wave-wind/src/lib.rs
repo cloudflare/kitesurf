@@ -1802,6 +1802,17 @@ pub extern "C" fn ww_gale_reattach_all() -> u32 {
     webgl::reattach_all_gale_shaders()
 }
 
+/// Re-entry callback invoked by `worker.js` when a host WebAssembly module calls a JS import.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_wasm_invoke_cb(
+    cb_id: u32,
+    args_ptr: *const u8,
+    args_len: u32,
+    out_pair: *mut u32,
+) -> u32 {
+    web_apis::wasm_bridge::handle_wasm_invoke_cb(cb_id, args_ptr, args_len, out_pair)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

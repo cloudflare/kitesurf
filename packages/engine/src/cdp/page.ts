@@ -2776,10 +2776,46 @@ async function pushNavigateToPageScriptInner(
       }),
     );
     // wave-wind fetches its scripts from these prefetched bodies and never uses the V8 bundle,
-    // so skip module walking, speculative baking, bundle building and wasm scanning.
+    // so skip module walking, speculative baking, and V8 bundle building; still bake WebAssembly
+    // modules when any script references WebAssembly (early-exits in <0.1 ms otherwise).
     if (dropV8) {
       scriptDescriptors = await prefetchClassic;
       prefetchedResourceTimings = prefetchedResourceTimingsFor(scriptDescriptors);
+      const wasmScanSources: Array<{ body: string; baseUrl: string }> = [];
+      for (const d of scriptDescriptors) {
+        if (!d.src && d.body) {
+          wasmScanSources.push({ body: d.body, baseUrl: url });
+        } else if (d.src && d.prefetchedSource) {
+          wasmScanSources.push({
+            body: d.prefetchedSource,
+            baseUrl: d.resolvedSrc ?? url,
+          });
+        }
+      }
+      if (wasmScanSources.some(({ body }) => body.includes("WebAssembly"))) {
+        try {
+          const wasmUrls = scanForWasmUrls(wasmScanSources);
+          const inlineWasm = scanForInlineWasm(wasmScanSources);
+          const stringWasm = scanForWasmStringLiterals(wasmScanSources);
+          if (wasmUrls.length > 0 || inlineWasm.length > 0 || stringWasm.length > 0) {
+            const prefetchedWasmBake = await prefetchWasmModules({
+              urls: wasmUrls,
+              pageUrl: url,
+              connectionId: ctx.connectionId,
+              mainFrameId: target.frameId,
+              mainLoaderId: target.loaderId,
+              extraHeaders: effectiveExtraHeaders(target),
+              cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+              sandboxOutbound: ctx.browser.sandboxOutbound,
+            });
+            wasmBake = prefetchedWasmBake;
+            if (inlineWasm.length > 0) await bakeInlineWasm(inlineWasm, prefetchedWasmBake);
+            if (stringWasm.length > 0) await bakeWasmStringLiterals(stringWasm, prefetchedWasmBake);
+          }
+        } catch {
+          wasmBake = null;
+        }
+      }
       break scriptPrep;
     }
     const earlySpeculativePrefetch = Promise.all([
@@ -2922,8 +2958,7 @@ async function pushNavigateToPageScriptInner(
       }),
     );
     try {
-      // wave-wind ignores wasmBake, so skip the scan and its speculative module fetches.
-      if (ctx.env.KITESURF_DROP_V8 !== "1") {
+      {
         const wasmScanSources: Array<{ body: string; baseUrl: string }> = [];
         for (const d of scriptDescriptors) {
           if (!d.src && d.body) {

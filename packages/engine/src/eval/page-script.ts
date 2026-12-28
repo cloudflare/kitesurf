@@ -905,6 +905,28 @@ function getOrCreateWaveWindPageScript(args: {
   } else {
     galeModules["gale_manifest.js"] = "export default [];";
   }
+  const bakedWasmModules: Record<string, string | { wasm: WebAssembly.Module | Uint8Array }> = {
+    "__ks_empty.wasm": { wasm: emptyWasmBytes() },
+  };
+  const wasmRegImports: string[] = ['import __ksEmpty from "./__ks_empty.wasm";'];
+  const wasmRegEntries: string[] = [];
+  const wasmBake = startupInput.wasmBake ?? null;
+  if (wasmBake) {
+    let wi = 0;
+    for (const [wUrl, wBytes] of Object.entries(wasmBake.modules)) {
+      const key = `__ks_baked_wasm_${wi}.wasm`;
+      bakedWasmModules[key] = { wasm: wBytes };
+      wasmRegImports.push(`import __w${wi} from ${JSON.stringify(`./${key}`)};`);
+      wasmRegEntries.push(`  ${JSON.stringify(wUrl)}: __w${wi},`);
+      wi++;
+    }
+  }
+  bakedWasmModules["__ks_wasm_registry.js"] =
+    `${wasmRegImports.join("\n")}\n` +
+    `export const emptyModule = __ksEmpty;\n` +
+    `export const bakedWasm = {\n${wasmRegEntries.join("\n")}\n};\n` +
+    `export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};\n`;
+
   const code: WorkerLoaderWorkerCode = {
     compatibilityDate: PAGE_SCRIPT_COMPAT_DATE,
     ...pageScriptCompatOptions(args.env),
@@ -913,6 +935,7 @@ function getOrCreateWaveWindPageScript(args: {
       "worker.js": waveWindWorkerSource,
       "wave_wind.wasm": { wasm: waveWindWasmModule },
       ...galeModules,
+      ...bakedWasmModules,
     },
     env: {
       KS_ISOLATE_STAMP: args.isolateStamp,

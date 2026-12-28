@@ -15,8 +15,9 @@ export class WaveWindShell {
   }
 
   static async create(wasmModule, width = 1280, height = 800) {
-    // wave_wind.wasm is a pure zero-import Wasm module (no wasm-bindgen, no js-sys, no getrandom).
-    const instance = await WebAssembly.instantiate(wasmModule, {});
+    const instance = await WebAssembly.instantiate(wasmModule, {
+      env: { ww_wasm_host_call: () => 0, ww_wasm_call_num: () => 0 },
+    });
     const shell = new WaveWindShell(instance);
     if (shell.exports.ww_init(width, height) !== 0) {
       throw new Error("ww_init failed");

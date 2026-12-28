@@ -843,24 +843,12 @@ wind_interface! {
     }
 }
 
-const GLOBAL_WEBASSEMBLY_JS: &str = r#"(function(g){
-if(typeof g.WebAssembly!=="undefined")return;
-function Memory(opts){
-if(!(this instanceof Memory)){throw new TypeError("Failed to construct 'Memory'");}
-opts=opts||{};
-var initial=Number(opts.initial)||0;
-var ctor=opts.shared?g.SharedArrayBuffer:g.ArrayBuffer;
-this.buffer=new ctor(initial*65536);
-}
-g.WebAssembly={Memory:Memory};
-})(globalThis);"#;
-
 pub(super) fn install_text_codecs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let encoder_proto = make_proto(vm, None);
     install_text_encoder_proto(vm, host, encoder_proto);
     let decoder_proto = make_proto(vm, None);
     install_text_decoder_proto(vm, host, decoder_proto);
-    let _ = vm.eval_source(GLOBAL_WEBASSEMBLY_JS, host);
+    super::wasm_bridge::install_webassembly(vm, host);
 }
 
 fn is_instance_of_global(

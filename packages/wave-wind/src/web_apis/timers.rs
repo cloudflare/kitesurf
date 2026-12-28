@@ -183,6 +183,10 @@ pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
 /// Maximum requestAnimationFrame callbacks one clock-advancing drain may run.
 const MAX_RAF_PER_DRAIN: usize = 2;
 
+/// Maximum microtasks drained in a single microtask checkpoint (bounds infinite promise loops
+/// while letting large promise_test suites like WPT wasm/core drain in one turn).
+const MAX_MICROTASKS_PER_CHECKPOINT: usize = 200_000;
+
 /// Maximum requestIdleCallback callbacks one drain may run before yielding.
 const MAX_IDLE_PER_DRAIN: usize = 8;
 
@@ -320,11 +324,10 @@ pub fn drain_timers_and_microtasks(
     let mut idle_count = 0usize;
     let mut interval_fires: HashMap<u32, usize> = HashMap::new();
     while steps < max_steps {
-        match wind::builtins::promise::drain_microtasks(vm, host, max_steps - steps) {
-            Ok(count) => steps += count,
+        match wind::builtins::promise::drain_microtasks(vm, host, MAX_MICROTASKS_PER_CHECKPOINT) {
+            Ok(_) => {}
             Err(err) => {
                 with_state_mut(|s| s.errors.push(format!("{err:?}")));
-                steps += 1;
             }
         }
         crate::observers::flush_mutation_observers(vm, host);

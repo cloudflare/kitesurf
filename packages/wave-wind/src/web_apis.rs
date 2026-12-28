@@ -48,6 +48,7 @@ mod viewport_navigation;
 mod browser_caps;
 mod webrtc_fonts;
 mod subtle_ws;
+pub(crate) mod wasm_bridge;
 mod window;
 mod install;
 
