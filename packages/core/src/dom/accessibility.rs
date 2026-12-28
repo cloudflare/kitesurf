@@ -133,6 +133,28 @@ pub(crate) fn collapse(value: &str) -> String {
     out
 }
 
+// Like collapse(&parts.join(" ")), but stops at the byte budget; whitespace costs none.
+fn collapse_parts(parts: &[&str], budget: usize) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let mut space = !out.is_empty();
+        for ch in part.chars() {
+            if js_ws(ch) {
+                space = !out.is_empty();
+                continue;
+            }
+            if out.len() + usize::from(space) + ch.len_utf8() > budget {
+                return out;
+            }
+            if std::mem::take(&mut space) {
+                out.push(' ');
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn split_js_ws(value: &str) -> impl Iterator<Item = &str> {
     let trimmed = js_trim(value);
     trimmed
@@ -1854,6 +1876,15 @@ fn focusable(doc: &Document, id: NodeId, name: &str) -> bool {
 
 impl<'a> Context<'a> {
     fn text_from_subtree(&self, node: NodeId, exclude: Option<NodeId>) -> String {
+        self.text_from_subtree_bounded(node, exclude, MAX_AX_NAME_BYTES)
+    }
+
+    fn text_from_subtree_bounded(
+        &self,
+        node: NodeId,
+        exclude: Option<NodeId>,
+        budget: usize,
+    ) -> String {
         let doc = self.doc;
         let mut parts = Vec::new();
         let mut stack: Vec<NodeId> = doc.children(node).into_iter().rev().collect();
@@ -1898,7 +1929,7 @@ impl<'a> Context<'a> {
                 _ => {}
             }
         }
-        collapse(&parts.join(" "))
+        collapse_parts(&parts, budget)
     }
 
     fn referenced_text(&self, value: &str) -> String {
@@ -1914,7 +1945,8 @@ impl<'a> Context<'a> {
             if !seen.insert(node) || self.doc.links(node).is_none() {
                 continue;
             }
-            let text = self.text_from_subtree(node, None);
+            let budget = MAX_AX_NAME_BYTES.saturating_sub(out.len() + usize::from(!out.is_empty()));
+            let text = self.text_from_subtree_bounded(node, None, budget);
             if text.is_empty() {
                 continue;
             }

@@ -1130,3 +1130,37 @@ fn accessibility_marks_the_controls_a_container_disables() {
     assert_eq!(state("#option-in-group"), (true, false));
     assert_eq!(state("#option-in-select"), (true, true));
 }
+
+fn partial_name(dom: &DomHandle, selector: &str) -> String {
+    let id = node_id(dom, selector);
+    let request = serde_json::json!({"method": "partial", "frameId": "F", "nodeId": id});
+    let reply: serde_json::Value =
+        serde_json::from_str(&build_json(dom, &request.to_string()).unwrap()).unwrap();
+    reply["nodes"][0]["name"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn labelledby_text_is_cut_at_the_name_budget() {
+    let text = "x".repeat(1024 * 1024);
+    let source = format!("<div id='t'>{text}</div><button id='b' aria-labelledby='t'></button>");
+    let dom = DomHandle::new(&source, "https://example.test/");
+    assert_eq!(partial_name(&dom, "#b"), "x".repeat(64 * 1024));
+}
+
+#[test]
+fn a_short_name_ignores_whitespace_beyond_the_budget() {
+    let spaces = " ".repeat(1024 * 1024);
+    let source = format!(
+        "<div id='t'>  Hello{spaces}World  </div>\
+         <button id='b' aria-labelledby='t'></button>\
+         <label for='i'>  Field{spaces}One  </label><input id='i'>\
+         <label>  Wrapped{spaces}Two  <input id='w'></label>"
+    );
+    let dom = DomHandle::new(&source, "https://example.test/");
+    assert_eq!(partial_name(&dom, "#b"), "Hello World");
+    assert_eq!(partial_name(&dom, "#i"), "Field One");
+    assert_eq!(partial_name(&dom, "#w"), "Wrapped Two");
+}
