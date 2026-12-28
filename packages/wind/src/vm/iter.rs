@@ -201,6 +201,7 @@ pub(super) fn create_generator(vm: &mut Vm, closure: ObjectId, argc: u16, meta: 
         argc,
         pc: meta.pc,
         reg: meta.reg,
+        saved_stale: false,
         closure: Some(closure),
         saved: regs,
         extra,
@@ -282,6 +283,7 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
             .is_some_and(|d| d.extra.is_some() && d.saved.capacity() >= count);
     if fast {
         if let Some(mut data) = vm.heap.generators.get_raw_mut_same_bytes(payload) {
+            debug_assert!(!data.saved_stale);
             resume::set_position(&mut data, frame.closure(), meta.pc, frame.argc(), meta.reg);
             data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
             resume::save_registers(&mut data, &vm.regs[start..end]);
@@ -292,6 +294,7 @@ fn suspend_generator(vm: &mut Vm, frame: CallFrame, gen_id: ObjectId, meta: GenM
             }
         }
     } else if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        debug_assert!(!data.saved_stale);
         resume::set_position(&mut data, frame.closure(), meta.pc, frame.argc(), meta.reg);
         data.flags = (data.flags & GEN_FLAG_ASYNC) | encode_flags(meta);
         resume::save_registers(&mut data, &vm.regs[start..end]);
@@ -438,6 +441,7 @@ fn suspend_prologue(vm: &mut Vm, frame: CallFrame) -> ExtOutcome {
     if vm.heap.generators.get_raw(payload).is_none() { return ExtOutcome::Unhandled; }
     let saved_upvalues = crate::vm::upvalue::suspend_upvalues(vm, frame.reg_base());
     if let Some(mut data) = vm.heap.generators.get_raw_mut(payload) {
+        debug_assert!(!data.saved_stale);
         data.saved = regs;
         if !saved_upvalues.is_empty() { data.extra_mut().saved_upvalues = saved_upvalues; }
     }

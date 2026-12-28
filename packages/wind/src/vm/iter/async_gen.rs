@@ -395,6 +395,7 @@ fn store_suspend_slow(
     let registers = vm.regs.get(base..end).unwrap_or(&[]);
     let mut mark_write = false;
     if let Some(mut data) = vm.heap.generators.get_raw_mut_removing(payload) {
+        debug_assert!(!data.saved_stale);
         mark_write = value.is_gc_managed() || !saved_upvalues.is_empty();
         mark_write |= super::resume::set_position(&mut data, closure, resume_pc, argc, dest_reg);
         data.flags = (data.flags & GEN_FLAG_ASYNC) | extra_flags;
@@ -461,6 +462,7 @@ fn suspend_invoke_fast_at(
     if !need_slow {
         let registers = vm.regs.get(base..end).unwrap_or(&[]);
         if let Some(data) = vm.heap.generators.slot_mut(payload) {
+            debug_assert!(!data.saved_stale);
             if data.saved.len() == registers.len() && data.extra.is_some() {
                 mark_write = value.is_gc_managed();
                 mark_write |= super::resume::set_position(data, closure, resume_pc, argc, dest_reg);

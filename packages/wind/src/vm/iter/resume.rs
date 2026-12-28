@@ -163,6 +163,7 @@ fn clear_rest(registers: &mut [Value], count: usize) {
 /// Copies `registers` into the saved list of a suspended generator.
 #[inline(always)]
 pub(super) fn save_registers(data: &mut GeneratorData, registers: &[Value]) -> bool {
+    debug_assert!(!data.saved_stale);
     data.saved.clear();
     data.saved.resize(registers.len(), Value::UNDEFINED);
     copy_values(registers, &mut data.saved)
@@ -314,6 +315,7 @@ pub(crate) fn yield_plain(
         .heap
         .generators
         .get_raw_mut_storing(payload, Value::UNDEFINED)?;
+    debug_assert!(!data.saved_stale);
     if data.saved.is_empty() {
         // `resume` cuts the registers off, and only `store` makes the list longer again.
         // The next step can then come here.

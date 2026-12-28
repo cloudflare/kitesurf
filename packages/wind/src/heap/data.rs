@@ -744,6 +744,9 @@ pub struct GeneratorData {
     pub argc: u16,
     pub pc: u32,
     pub reg: u16,
+    // True while an unparked async frame executes so GC skips stale `saved` slots without
+    // zeroing them on resume; reset on the next suspend or completion.
+    pub saved_stale: bool,
     pub closure: Option<ObjectId>,
     pub saved: Vec<Value>,
     pub extra: Option<Box<GenExtra>>,
@@ -763,6 +766,7 @@ impl Default for GeneratorData {
             argc: 0,
             pc: 0,
             reg: 0,
+            saved_stale: false,
             closure: None,
             saved: Vec::new(),
             extra: None,

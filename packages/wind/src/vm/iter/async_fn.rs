@@ -133,15 +133,7 @@ pub(crate) fn await_in_async_fn(
                 vm.chunk_body(chunk)
                     .map_or(0, |body| usize::from(body.max_regs))
             };
-            return park_inline_async(
-                vm,
-                host,
-                &Waiting {
-                    source: usize::from(source_reg),
-                    dest: dest_reg,
-                    in_use: in_use_count,
-                },
-            );
+            return park_inline_async(vm, host, usize::from(source_reg), dest_reg, in_use_count);
         }
     }
     vm.await_suspend =
@@ -218,16 +210,12 @@ fn try_handoff_to_await(
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(pc as u32 + 2);
     }
-    let waiting = Waiting {
-        source: usize::from(source_reg),
-        dest: dest_reg,
-        in_use: if in_use != 0 {
-            usize::from(in_use)
-        } else {
-            max_regs
-        },
+    let in_use = if in_use != 0 {
+        usize::from(in_use)
+    } else {
+        max_regs
     };
-    park_inline_async(vm, host, &waiting);
+    park_inline_async(vm, host, usize::from(source_reg), dest_reg, in_use);
     Some(crate::vm::ReturnOutcome::Resumed)
 }
 
@@ -350,13 +338,24 @@ fn alloc_task(vm: &mut Vm) -> Task {
 }
 
 #[inline(never)]
-fn park_inline_async(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, waiting: &Waiting) -> ExtOutcome {
+fn park_inline_async(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: usize,
+    dest: u8,
+    in_use: usize,
+) -> ExtOutcome {
+    let waiting = Waiting {
+        source,
+        dest,
+        in_use,
+    };
     let Some(frame) = vm.frames.last().copied() else {
         return ExtOutcome::Caught;
     };
     let ret_dst = frame.ret_dst();
     let Ok(promise) = with_roots(vm, |vm| {
-        let Turn::Wait(Task { record, promise }, operand) = park(vm, frame, waiting, None, None)
+        let Turn::Wait(Task { record, promise }, operand) = park(vm, frame, &waiting, None, None)
         else {
             unreachable!();
         };
@@ -439,6 +438,7 @@ fn save_async_frame(
                 data.saved.resize(count, Value::UNDEFINED);
             }
             mark_write |= super::resume::copy_values(registers, &mut data.saved);
+            data.saved_stale = false;
         } else {
             need_grow = true;
         }
@@ -482,6 +482,7 @@ fn park_grow_saved(
         }
         data.saved.resize(registers.len(), Value::UNDEFINED);
         mark_write |= super::resume::copy_values(registers, &mut data.saved);
+        data.saved_stale = false;
         let after_cap = data.saved.capacity();
         let delta = (after_cap != before_cap).then_some((
             before_cap * size_of::<Value>(),
@@ -571,11 +572,10 @@ fn park_for_await(
     Turn::ForAwait(task, inner_id)
 }
 
-fn unpark(vm: &mut Vm, record: ObjectId) -> Option<u64> {
+fn unpark(vm: &mut Vm, index: u32) -> Option<u64> {
     if vm.parked_gen.is_some() {
         crate::vm::iter::spill_parked(vm);
     }
-    let index = vm.heap.kind_payload_of(record).1;
     let position = vm
         .heap
         .generators
@@ -592,20 +592,17 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Option<u64> {
         None => unpark_push_slow(vm, closure, base, pc, argc, flags)?,
     };
     let mut captures = false;
-    if let Some(mut data) = vm
-        .heap
-        .generators
-        .get_raw_mut_storing(index, Value::UNDEFINED)
-    {
+    if let Some(data) = vm.heap.generators.slot_mut(index) {
         let registers = &mut vm.regs[base..reg_end as usize];
         let count = data.saved.len().min(registers.len());
-        super::resume::move_values(&mut data.saved[..count], &mut registers[..count]);
+        let _ = super::resume::copy_values(&data.saved[..count], &mut registers[..count]);
         if count < registers.len() {
             registers[count..].fill(Value::UNDEFINED);
         }
         if data.saved.len() > count {
             data.saved.truncate(count);
         }
+        data.saved_stale = true;
         data.state = GeneratorState::Executing;
         captures = data.has_upvalues();
     }
@@ -646,6 +643,8 @@ fn unpark_error(vm: &mut Vm) -> JsError {
         .unwrap_or_else(|| internal_error("async function is not waiting"))
 }
 
+#[cold]
+#[inline(never)]
 fn settle_unpark_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Task) {
     let error = unpark_error(vm);
     let reason = caught_value(vm, &error);
@@ -716,7 +715,8 @@ pub(crate) fn resume_async_fn(
         return;
     }
     let callers = vm.frames.len();
-    let (base, reg) = match unpark(vm, record) {
+    let index = vm.heap.kind_payload_of(record).1;
+    let (base, reg) = match unpark(vm, index) {
         Some(packed) => ((packed & 0xFFFF_FFFF) as usize, (packed >> 32) as u16),
         None => {
             settle_unpark_error(vm, host, task);
@@ -735,7 +735,12 @@ pub(crate) fn resume_async_fn(
             }
         }
     }
-    let (value, packed) = run_until_suspend(vm, host);
+    let value = loop {
+        if let RunStep::Return(v) = vm.run_bytecode(host) {
+            break v;
+        }
+    };
+    let packed = core::mem::replace(&mut vm.await_suspend, 0);
     if vm.pending_error.is_some() || vm.pending_throw.is_some() {
         settle_failure(vm, host, Some(task), callers);
         return;
@@ -748,10 +753,19 @@ pub(crate) fn resume_async_fn(
         resume_for_await(vm, host, task, packed);
         return;
     }
-    let Some(frame) = vm.frames.last().copied() else {
+    let Some((reg_base, reg_end, closure, pc, argc)) = vm.frames.last().map(|frame| {
+        (
+            frame.reg_base(),
+            frame.reg_end(),
+            frame.closure(),
+            frame.pc(),
+            frame.argc(),
+        )
+    }) else {
         settle_failure(vm, host, Some(task), callers);
         return;
     };
+    let base = reg_base as usize;
     let (source, dest, in_use) = if (packed >> 16) as u8 != 0 {
         (
             usize::from(packed as u8),
@@ -765,22 +779,39 @@ pub(crate) fn resume_async_fn(
         };
         (waiting.source, waiting.dest, waiting.in_use)
     };
-    let handoff = (packed & HANDOFF_PLAIN_SUSPEND != 0).then_some(value);
-    let waiting = Waiting {
-        source,
-        dest,
-        in_use,
+    let handoff = packed & HANDOFF_PLAIN_SUSPEND != 0;
+    let operand = if handoff {
+        value
+    } else {
+        vm.regs
+            .get_mut(base + source)
+            .map(core::mem::take)
+            .unwrap_or_default()
     };
-    let Turn::Wait(Task { record, promise }, operand) =
-        park(vm, frame, &waiting, Some(task), handoff)
-    else {
-        unreachable!();
-    };
+    let end = (base + in_use).min(reg_end as usize);
+    save_async_frame(
+        vm,
+        index,
+        base,
+        end,
+        closure,
+        pc,
+        argc,
+        u16::from(dest),
+        true,
+    );
+    if vm.open_upvals_top > reg_base {
+        close_captured(vm, index, 0, reg_base);
+    }
+    pop_top_frame_fast(vm);
+    if operand.is_gc_managed() {
+        vm.root_temp(operand);
+    }
     let reaction = Reaction::Await {
         frame: record,
         promise,
     };
-    if handoff.is_some() || !operand.is_object() {
+    if handoff || !operand.is_object() {
         enqueue_reaction(vm, host, reaction, Ok(operand));
     } else {
         wait_for(vm, host, operand, reaction);

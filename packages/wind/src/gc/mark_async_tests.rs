@@ -81,6 +81,141 @@ fn plain_generator_fast_mark_keeps_saved_values_upvalues_and_microtasks() {
 }
 
 #[test]
+fn revisit_generators_marks_young_saved_values_and_skips_stale() {
+    let mut heap = Heap::new();
+    let mut hooks = NoopHostHooks;
+    let (gen_live, gen_same, gen_stale, closure1, closure2, idx_live, idx_same, idx_stale) = {
+        let mut scope = RootScope::new(&mut heap);
+        let closure1 = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(closure1);
+        let closure2 = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(closure2);
+        let gen_live = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Generator));
+        scope.root_obj(gen_live);
+        let gen_same = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Generator));
+        scope.root_obj(gen_same);
+        let gen_stale = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Generator));
+        scope.root_obj(gen_stale);
+        let idx_live = scope.heap_mut().generators.alloc_raw(GeneratorData {
+            closure: Some(closure1),
+            saved: Vec::new(),
+            saved_stale: false,
+            ..GeneratorData::default()
+        });
+        scope.heap_mut().set_payload(gen_live, u64::from(idx_live));
+        let idx_same = scope.heap_mut().generators.alloc_raw(GeneratorData {
+            closure: Some(closure1),
+            saved: Vec::new(),
+            saved_stale: false,
+            ..GeneratorData::default()
+        });
+        scope.heap_mut().set_payload(gen_same, u64::from(idx_same));
+        let idx_stale = scope.heap_mut().generators.alloc_raw(GeneratorData {
+            closure: Some(closure2),
+            saved: Vec::new(),
+            saved_stale: false,
+            ..GeneratorData::default()
+        });
+        scope
+            .heap_mut()
+            .set_payload(gen_stale, u64::from(idx_stale));
+        (
+            gen_live, gen_same, gen_stale, closure1, closure2, idx_live, idx_same, idx_stale,
+        )
+    };
+    let roots = [
+        Value::from_object(gen_live),
+        Value::from_object(gen_same),
+        Value::from_object(gen_stale),
+    ];
+    collect(&mut heap, &roots, &mut hooks);
+    let (young_obj1, young_str, young_obj2, stale_only_obj) = {
+        let mut scope = RootScope::new(&mut heap);
+        scope.root_val(Value::from_object(gen_live));
+        scope.root_val(Value::from_object(gen_same));
+        scope.root_val(Value::from_object(gen_stale));
+        let young_obj1 = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(young_obj1);
+        let young_str = scope.heap_mut().alloc_latin1(b"young-gen-str");
+        scope.root_val(Value::from_string(young_str));
+        let young_obj2 = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(young_obj2);
+        let stale_only_obj = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(stale_only_obj);
+        (young_obj1, young_str, young_obj2, stale_only_obj)
+    };
+    heap.generators.revise(idx_live, |data| {
+        data.saved = vec![
+            Value::from_object(young_obj1),
+            Value::from_string(young_str),
+        ];
+        data.saved_stale = false;
+    });
+    heap.generators.note_write(idx_live);
+    heap.generators.revise(idx_same, |data| {
+        data.saved = vec![Value::from_object(young_obj2)];
+        data.saved_stale = false;
+    });
+    heap.generators.note_write(idx_same);
+    heap.generators.revise(idx_stale, |data| {
+        data.saved = vec![Value::from_object(stale_only_obj)];
+        data.saved_stale = true;
+    });
+    heap.generators.note_write(idx_stale);
+    collect_young(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(gen_live) && heap.is_live(gen_same) && heap.is_live(gen_stale));
+    assert!(heap.is_live(closure1) && heap.is_live(closure2));
+    assert!(heap.is_live(young_obj1) && heap.is_live(young_obj2));
+    assert!(heap.strings.get(young_str).is_some());
+    assert!(!heap.is_live(stale_only_obj));
+    assert!(heap.miscounted().is_empty());
+    let reparked_obj = {
+        let mut scope = RootScope::new(&mut heap);
+        scope.root_val(Value::from_object(gen_live));
+        scope.root_val(Value::from_object(gen_same));
+        scope.root_val(Value::from_object(gen_stale));
+        let reparked_obj = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(reparked_obj);
+        reparked_obj
+    };
+    heap.generators.revise(idx_stale, |data| {
+        data.saved = vec![Value::from_object(reparked_obj)];
+        data.saved_stale = false;
+    });
+    heap.generators.note_write(idx_stale);
+    collect_young(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(reparked_obj));
+    collect(&mut heap, &roots, &mut hooks);
+    assert!(heap.is_live(reparked_obj));
+    assert!(heap.miscounted().is_empty());
+    collect(&mut heap, &[], &mut hooks);
+    assert!(!heap.is_live(gen_live) && !heap.is_live(gen_same) && !heap.is_live(gen_stale));
+    assert!(!heap.is_live(closure1) && !heap.is_live(closure2));
+    assert!(!heap.is_live(young_obj1) && !heap.is_live(young_obj2));
+    assert!(heap.strings.get(young_str).is_none());
+    assert!(!heap.is_live(stale_only_obj) && !heap.is_live(reparked_obj));
+    assert!(heap.miscounted().is_empty());
+}
+
+#[test]
 fn inline_async_for_await_generators_survive_collections() {
     let mut engine = engine();
     let source = r#"
