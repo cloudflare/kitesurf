@@ -818,8 +818,8 @@ impl<'a> Parser<'a> {
         let end = span.end as usize;
         debug_assert!(start <= end && end <= self.source.len());
         debug_assert!(self.source.is_char_boundary(start) && self.source.is_char_boundary(end));
-        // SAFETY: spans come from lexer tokens or ASCII delimiters inside them, so
-        // their bounds are in range and on UTF-8 character boundaries.
+        // SAFETY: `source.len() <= u32::MAX` (`lazy_state.rs`) and lexer steps, seeks, and
+        // sub-spans advance only by UTF-8 chars or ASCII delimiters, keeping UTF-8 bounds valid.
         unsafe { self.source.get_unchecked(start..end) }
     }
     #[inline]

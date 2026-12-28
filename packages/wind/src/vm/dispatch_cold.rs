@@ -111,16 +111,16 @@ impl Pin {
     pub(super) fn reg(self, index: usize) -> Value {
         #[cfg(any(test, debug_assertions))]
         super::raw_check::check_reg(self.regs, index);
-        // SAFETY: `Pin` is refreshed whenever `vm.regs` grows and `drop_unused_registers` keeps
-        // live frame ranges; `verify_chunk` bounds every register operand below the frame's end.
+        // SAFETY: helpers and GC re-derive `regs`, `drop_unused_registers` keeps live frames,
+        // and `prepare` plus `verify_chunk` bound `index` below the active frame's `reg_end`.
         unsafe { *self.regs.add(index) }
     }
     #[inline(always)]
     pub(super) fn set_reg(self, index: usize, value: Value) {
         #[cfg(any(test, debug_assertions))]
         super::raw_check::check_reg(self.regs, index);
-        // SAFETY: `Pin` is refreshed whenever `vm.regs` grows and `drop_unused_registers` keeps
-        // live frame ranges; `verify_chunk` bounds every register operand below the frame's end.
+        // SAFETY: helpers and GC re-derive `regs`, `drop_unused_registers` keeps live frames,
+        // and `prepare` plus `verify_chunk` bound `index` below the active frame's `reg_end`.
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
@@ -150,8 +150,8 @@ impl Pin {
 }
 #[inline(always)]
 pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
-    // SAFETY: `vm` is the running one, which the debug_assert in active_chunk_body checks;
-    // its active frame pins the resident body while borrowed and verify_chunk bounds `ics`.
+    // SAFETY: `active_chunk_body(vm)` pins the running frame's resident `ChunkBody`, while
+    // `verify_chunk` and `warm_ics` ensure `index < body.ics.len()` before execution.
     unsafe { &*active_chunk_body(vm).ics.as_ptr().add(usize::from(index)) }
 }
 #[inline(always)]
@@ -185,8 +185,8 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     let cells = cells(vm);
     let id = obj.as_object()?;
     let base = cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
+    // only trailing free pages), and `cells` was just taken from `&Vm` with no allocation.
     let (word1, word3) = unsafe {
         (
             *cells.add((base + 1) as usize),
@@ -195,7 +195,8 @@ pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Val
     };
     let kind = (word3 >> 16) & 0xFF;
     if kind == ObjectKind::TypedArray as u64 {
-        // SAFETY: same object cell as above; payload word lies in the header.
+        // SAFETY: same live object header as above with no intervening allocation, so word 2
+        // (`payload`) lies inside the same 4-word header in `cells`.
         let payload = unsafe { *cells.add((base + 2) as usize) };
         return typed_get_fast(vm, payload, index);
     }
@@ -230,8 +231,8 @@ pub(super) fn fast_set_elem_index(vm: &mut Vm, target: Value, index: u32, value:
         return false;
     };
     let base = cell_base(id);
-    // SAFETY: ObjectId granules come from alloc_object cells, which never
-    // shrink; header words lie inside the object's cell.
+    // SAFETY: `id` is a live object whose 4-word header fits in `cells` (`trim_pages` drops
+    // only trailing free pages), and no heap mutation runs between `cells(vm)` and these loads.
     let (word1, word3) = unsafe {
         (
             *cells.add((base + 1) as usize),
@@ -240,7 +241,8 @@ pub(super) fn fast_set_elem_index(vm: &mut Vm, target: Value, index: u32, value:
     };
     let kind = (word3 >> 16) & 0xFF;
     if kind == ObjectKind::TypedArray as u64 {
-        // SAFETY: same object cell as above; payload word lies in the header.
+        // SAFETY: same live object header as above with no intervening heap mutation, so word 2
+        // (`payload`) lies inside the same 4-word header in `cells`.
         let payload = unsafe { *cells.add((base + 2) as usize) };
         return typed_set_fast(vm, payload, index, value) == Some(true);
     }
