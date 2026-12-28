@@ -998,13 +998,9 @@ fn is_soft_hyphen_boundary(text: &str, offset: usize) -> bool {
             .is_some_and(|bytes| bytes == b"\xC2\xAD")
 }
 
-// The LSTM model costs about 30k instructions per Thai character. The dictionary model is
-// ICU4X's faster complex-script segmenter, matches browser Thai breaking, and adds about
-// 0.7 MB of baked data over the LSTM tables it replaces.
-//
-// Dictionaries load at run time, so segmenters are cached per dictionary generation. At most
-// four registrations happen in a module's life, so the few small segmenters of an older
-// generation are leaked rather than freed.
+// The LSTM model costs about 30k instructions per Thai character. The dictionary model is faster
+// and matches how browsers break Thai. Dictionaries load at run time, so segmenters are cached per
+// dictionary generation. There are at most five, so the small old segmenters are never freed.
 fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
     static SEGMENTERS: [OnceLock<Vec<LineSegmenterBorrowed<'static>>>; 5] =
         [const { OnceLock::new() }; 5];

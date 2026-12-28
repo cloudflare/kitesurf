@@ -82,13 +82,16 @@ pub(crate) fn line_segmenter(options: LineBreakOptions<'_>) -> LineSegmenterBorr
 
 /// Provider that serves registered dictionaries and delegates other markers to `Baked`.
 struct LineDictionaryProvider {
+    /// Whether a script without a registered dictionary uses the built-in one. Never in Wasm.
+    #[cfg(not(target_arch = "wasm32"))]
     fallback: bool,
 }
 
 impl LineDictionaryProvider {
     const fn new() -> Self {
         Self {
-            fallback: cfg!(not(target_arch = "wasm32")),
+            #[cfg(not(target_arch = "wasm32"))]
+            fallback: true,
         }
     }
 }
