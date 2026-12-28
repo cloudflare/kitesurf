@@ -3355,20 +3355,8 @@ impl Document {
         self.set_attr_inner(node, local, ns, prefix, None, value)
     }
 
-    pub(crate) fn set_attr_with_custom_ns(
-        &mut self,
-        node: NodeId,
-        local: LocalName,
-        ns: NamespaceId,
-        prefix: Option<Prefix>,
-        custom_ns: Option<&Namespace>,
-        value: &str,
-    ) -> bool {
-        self.set_attr_inner(node, local, ns, prefix, custom_ns, value)
-    }
-
-    /// Public wrapper for setting an attribute with an exact custom XML namespace.
-    pub fn set_attr_with_custom_ns_public(
+    /// Set an attribute with an exact custom XML namespace.
+    pub fn set_attr_with_custom_ns(
         &mut self,
         node: NodeId,
         local: LocalName,
@@ -8344,7 +8332,7 @@ impl Document {
         }
         for (local, attr_ns, prefix, custom_ns, value) in attrs {
             if attr_ns == NamespaceId::Custom {
-                self.set_attr_with_custom_ns_public(
+                self.set_attr_with_custom_ns(
                     clone,
                     local,
                     attr_ns,

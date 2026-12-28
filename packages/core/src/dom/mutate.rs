@@ -1300,7 +1300,7 @@ fn copy_attributes(from: &Document, to: &mut Document, from_id: NodeId, to_id: N
         if attr.ns == NamespaceId::Custom {
             let slot = source.attr_start.saturating_add(index as u32);
             let custom = from.attr_pool().custom_attr_ns(slot).cloned();
-            to.set_attr_with_custom_ns_public(
+            to.set_attr_with_custom_ns(
                 to_id,
                 attr.local.clone(),
                 attr.ns,

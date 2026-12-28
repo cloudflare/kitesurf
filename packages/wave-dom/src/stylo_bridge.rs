@@ -2999,7 +2999,7 @@ const SELECTOR_CACHE_CAP: usize = 256;
 
 fn parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
     SelectorParser::parse_author_origin_no_namespace(selector, &doc.url_extra_data)
-        .map_err(|error| format!("{error:?}"))
+        .map_err(|_| "the selector could not be parsed".to_owned())
 }
 
 /// Parse a selector list against an explicit namespace map.
@@ -3029,7 +3029,7 @@ pub fn try_parse_selector_list_with_namespaces(
         for_supports_rule: false,
     };
     SelectorList::parse(&parser, &mut CssParser::new(input), ParseRelative::No)
-        .map_err(|error| format!("{error:?}"))
+        .map_err(|_| "the selector could not be parsed".to_owned())
 }
 
 fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
@@ -3156,38 +3156,35 @@ pub fn style_with_parent(
     parent: &ServoArc<ComputedValues>,
     layout_parent: Option<&ServoArc<ComputedValues>>,
 ) -> Option<ServoArc<ComputedValues>> {
-    crate::init_style_prefs();
-    if doc.element(node).is_none() || !doc.is_in_document(node) {
-        return None;
-    }
-    let _thread_guard = ThreadStateGuard::enter_layout();
-    let _doc_guard = DocGuard::set(doc);
-    let _hint_guard = InactiveHintGuard::enter(&doc.stylo_scratch);
-    let guard = doc.shared_lock.read();
-    let guards = StylesheetGuards::same(&guard);
-    let empty_snapshots = SnapshotMap::new();
-    let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
-    let shared = shared_style_context(doc, guards, snapshots, 0.0, TraversalFlags::empty());
-    let mut thread_local = ThreadLocalStyleContext::new();
-    let mut context = StyleContext {
-        shared: &shared,
-        thread_local: &mut thread_local,
-    };
-    let element = handle(node);
-    context.thread_local.bloom_filter.rebuild(element);
-    context.thread_local.current_dom_depth = context.thread_local.bloom_filter.matching_depth();
-    let primary = style::style_resolver::StyleResolverForElement::new(
-        element,
-        &mut context,
-        RuleInclusion::All,
-        style::style_resolver::PseudoElementResolution::IfApplicable,
-    )
-    .resolve_primary_style(Some(parent), layout_parent);
-    Some(primary.style.0)
+    with_style_context(doc, node, |context| {
+        let element = handle(node);
+        context.thread_local.bloom_filter.rebuild(element);
+        context.thread_local.current_dom_depth = context.thread_local.bloom_filter.matching_depth();
+        let primary = style::style_resolver::StyleResolverForElement::new(
+            element,
+            context,
+            RuleInclusion::All,
+            style::style_resolver::PseudoElementResolution::IfApplicable,
+        )
+        .resolve_primary_style(Some(parent), layout_parent);
+        primary.style.0
+    })
 }
 
 /// Compute the style of an undisplayed element without storing it.
 pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoArc<ComputedValues>> {
+    with_style_context(doc, node, |context| {
+        let styles = resolve_style(context, handle(node), RuleInclusion::All, None, None);
+        styles.primary().clone()
+    })
+}
+
+/// Run `resolve` with the Stylo context for a connected element in `doc`.
+fn with_style_context<R>(
+    doc: &Document,
+    node: NodeId,
+    resolve: impl FnOnce(&mut StyleContext<'_, WaveNode<'_>>) -> R,
+) -> Option<R> {
     crate::init_style_prefs();
     if doc.element(node).is_none() || !doc.is_in_document(node) {
         return None;
@@ -3205,8 +3202,7 @@ pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoAr
         shared: &shared,
         thread_local: &mut thread_local,
     };
-    let styles = resolve_style(&mut context, handle(node), RuleInclusion::All, None, None);
-    Some(styles.primary().clone())
+    Some(resolve(&mut context))
 }
 
 /// Gecko's `inherit_relative_selector_search_direction`.
