@@ -23,6 +23,7 @@ use crate::gc::ReachedCode;
 use crate::host::CodeStore;
 use crate::parser::LazyRefs;
 use crate::parser::ast::AstArena;
+use crate::small_map::SmallSet;
 use crate::value::{ChunkId, Value};
 
 pub(crate) fn trim_list<T>(list: &mut Vec<T>) {
@@ -44,6 +45,21 @@ fn push_chunk_slot(chunks: &mut Vec<Chunk>, chunk: Chunk) {
 /// follow each other. It means nothing after a collection, so no script may run in between.
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkMark(pub(super) usize);
+
+/// Retained bytecode and metadata counters across one VM's chunk arena and lazy store.
+/// Source text totals deduplicate shared script buffers across resident, swapped, and lazy code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodeStats {
+    pub blocks: usize,
+    pub blocks_run: usize,
+    pub source_texts: usize,
+    pub source_bytes: usize,
+    pub packed_bytes: usize,
+    pub expanded_bytes: usize,
+    pub ic_bytes: usize,
+    pub source_map_bytes: usize,
+    pub other_bytes: usize,
+}
 
 /// Owned arena of compiled chunks indexed by 1-based `ChunkId`.
 #[derive(Clone, Debug, Default)]
@@ -657,10 +673,35 @@ impl ChunkArena {
         }
     }
 
-    /// Aggregates resident bytecode and metadata counters across all chunks.
-    pub fn code_stats(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+    /// Counts distinct retained source texts and their total bytes across chunks and lazy entries.
+    /// Shared `SourceText` allocations are deduplicated by `Arc` identity so each is counted once.
+    #[optimize(size)]
+    pub fn source_stats(&self, lazy: &LazyStore) -> (usize, usize) {
+        let mut seen: SmallSet<usize> = SmallSet::default();
+        let mut texts = 0usize;
+        let mut bytes = 0usize;
+        for slot in self.sources.iter().flatten() {
+            if let Some(source) = &slot.text
+                && seen.insert(Arc::as_ptr(source) as usize)
+            {
+                texts += 1;
+                bytes += source.len();
+            }
+        }
+        for script in lazy.scripts.iter().flatten() {
+            if script.live > 0 && seen.insert(Arc::as_ptr(&script.source) as usize) {
+                texts += 1;
+                bytes += script.source.len();
+            }
+        }
+        (texts, bytes)
+    }
+
+    /// Aggregates bytecode, source text, and metadata counters across all chunks and lazy scripts.
+    /// Held source texts are counted once per distinct allocation rather than summed per function.
+    #[optimize(size)]
+    pub fn code_stats(&self, lazy: &LazyStore) -> CodeStats {
         let mut blocks_run = 0usize;
-        let mut source_bytes = 0usize;
         let mut packed_bytes = 0usize;
         let mut expanded_bytes = 0usize;
         let mut ic_bytes = 0usize;
@@ -686,10 +727,6 @@ impl ChunkArena {
             } else {
                 packed_bytes += code_bytes;
             }
-            if body.source_span.end != u32::MAX {
-                source_bytes +=
-                    body.source_span.end.saturating_sub(body.source_span.start) as usize;
-            }
             ic_bytes +=
                 body.ics.len() * size_of::<InlineCache>() + body.ic_atoms.len() * size_of::<Atom>();
             source_map_bytes += body.span_bytes();
@@ -711,16 +748,18 @@ impl ChunkArena {
                     .map(super::ClassDef::heap_bytes)
                     .sum::<usize>();
         }
-        (
-            self.used_len(),
+        let (source_texts, source_bytes) = self.source_stats(lazy);
+        CodeStats {
+            blocks: self.used_len(),
             blocks_run,
+            source_texts,
             source_bytes,
             packed_bytes,
             expanded_bytes,
             ic_bytes,
             source_map_bytes,
             other_bytes,
-        )
+        }
     }
 }
 

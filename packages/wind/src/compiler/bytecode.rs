@@ -6,7 +6,7 @@
 
 mod known_error;
 mod arena;
-pub use arena::{ChunkArena, ChunkMark};
+pub use arena::{ChunkArena, ChunkMark, CodeStats};
 pub(crate) use arena::trim_list;
 mod constants;
 pub use constants::ConstArray;

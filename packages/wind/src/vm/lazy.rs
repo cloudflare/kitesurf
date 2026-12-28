@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::compiler::bytecode::{ChunkMark, SourceText, source_text_from_str};
+use crate::compiler::bytecode::{ChunkMark, CodeStats, SourceText, source_text_from_str};
 use crate::compiler::lazy_store::{LazyMemStats, LazyPolicy};
 use crate::error::JsError;
 use crate::value::ChunkId;
@@ -76,6 +76,18 @@ impl Vm {
     /// Returns retained lazy-entry and snapshot memory for measurement.
     pub fn lazy_mem_stats(&self) -> LazyMemStats {
         self.lazy_store.mem_stats()
+    }
+
+    /// Returns bytecode, source-text, and metadata counters across chunks and lazy scripts.
+    /// Delegates to `ChunkArena::code_stats` so `lazy_store` stays crate-private.
+    pub fn code_stats(&self) -> CodeStats {
+        self.chunks.code_stats(&self.lazy_store)
+    }
+
+    /// Returns `(distinct_texts, total_bytes)` for source texts held by chunks and lazy scripts.
+    /// Delegates to `ChunkArena::source_stats` so `lazy_store` stays crate-private.
+    pub fn source_stats(&self) -> (usize, usize) {
+        self.chunks.source_stats(&self.lazy_store)
     }
 
     #[inline]
