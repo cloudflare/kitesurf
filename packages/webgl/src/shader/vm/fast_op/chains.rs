@@ -3,11 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{
-    activate, cross3_lanes, exec_unary_transcendental, exec_vec_op, mask_from_nonzero, push_depth,
-    reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set, Ctx, FastRegs, LaneMasks, Outs,
-    RegFile, FAST_REG_CAP,
+    activate, cross3_lanes, exec_vec_op, mask_from_nonzero, push_depth, reflect3_lanes,
+    scale_deriv, smoothstep_lanes, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile,
+    FAST_REG_CAP,
 };
-use super::math_ops::{cmp_mask_byte, dot3, exec_mul_add_unary_sin_fast};
+use super::math_ops::{cmp_mask_byte, dot3};
 use super::sample_ops::exec_sample_2d_shadow_cached;
 use super::vec_ops::{exec_vec_bin_s_mul_add_fast, exec_vec_op_fast, MARK_DIV_MIX_CHAIN};
 use super::{FastOp, Tag};
@@ -841,23 +841,6 @@ pub(super) fn exec_rare_arm(
                     exec_vec_op_fast(&mut regs[..], &masks.active, op, all_active);
                 }
             );
-            None
-        }
-        Tag::MulAddUnary => {
-            if (op.imm() >> 8) as u8 == 0 && op.imm() as u8 == op.a() {
-                exec_mul_add_unary_sin_fast(regs, &masks.active, all_active, op);
-            } else {
-                let mut regs = FastRegs(regs);
-                let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
-                regs.wr(op.ra(), v);
-                exec_unary_transcendental(
-                    &mut regs,
-                    (op.imm() >> 8) as u8,
-                    u16::from(op.e()),
-                    u16::from(op.imm() as u8),
-                    &masks.active,
-                );
-            }
             None
         }
         Tag::VecMixS => {

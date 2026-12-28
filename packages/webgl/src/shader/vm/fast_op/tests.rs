@@ -1599,4 +1599,63 @@ fn sub_mul_add_and_add_mul_fast_paths_match_the_wide_stream() {
     assert_parity(aliased_sub, 8, Vec::new());
 }
 
+#[test]
+fn discard_guard_fuses_only_outside_loops() {
+    let simple = vec![
+        Op::LoadInput { dst: 0, slot: 0 },
+        Op::Lt { dst: 1, a: 0, b: 2 },
+        Op::MaskPush { cond: 1, skip: 4 },
+        Op::Discard,
+        Op::MaskPop,
+        Op::StoreOutput { slot: 0, src: 0 },
+    ];
+    let (tags, _) = lowered_tags(&simple);
+    assert_eq!(
+        tags,
+        vec![Tag::LoadInput, Tag::Lt, Tag::MaskDiscard, Tag::StoreOutput]
+    );
+
+    let compare = vec![
+        Op::LoadInput { dst: 0, slot: 0 },
+        Op::LoadInput { dst: 1, slot: 1 },
+        Op::IfCmp {
+            op: CmpOp::Gt,
+            a: 0,
+            b: 1,
+            skip: 4,
+        },
+        Op::Discard,
+        Op::MaskPop,
+        Op::StoreOutput { slot: 0, src: 0 },
+    ];
+    let (tags, _) = lowered_tags(&compare);
+    assert_eq!(
+        tags,
+        vec![
+            Tag::LoadInput,
+            Tag::LoadInput,
+            Tag::MaskDiscard,
+            Tag::StoreOutput
+        ]
+    );
+
+    let looped = vec![
+        Op::LoadInput { dst: 0, slot: 0 },
+        Op::Lt { dst: 1, a: 0, b: 2 },
+        Op::LoopLt {
+            a: 3,
+            b: 4,
+            exit: 7,
+        },
+        Op::MaskPush { cond: 1, skip: 5 },
+        Op::Discard,
+        Op::MaskPop,
+        Op::LoopEnd { target: 2 },
+        Op::StoreOutput { slot: 0, src: 0 },
+    ];
+    let (tags, _) = lowered_tags(&looped);
+    assert!(tags.contains(&Tag::MaskPush), "{tags:?}");
+    assert!(!tags.contains(&Tag::MaskDiscard), "{tags:?}");
+}
+
 mod parity;

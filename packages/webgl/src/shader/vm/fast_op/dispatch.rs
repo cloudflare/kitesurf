@@ -3,9 +3,9 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{
-    activate, exec_discard, exec_divergent_return, exec_texel_fetch_fast, mask_from_nonzero,
-    merge_frag_return, push_depth, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile,
-    FAST_REG_CAP,
+    activate, exec_discard, exec_divergent_return, exec_texel_fetch_fast,
+    exec_unary_transcendental, mask_from_nonzero, merge_frag_return, push_depth, st, st_set, Ctx,
+    FastRegs, LaneMasks, Outs, RegFile, FAST_REG_CAP,
 };
 use super::chains::{
     exec_abs_fast, exec_deriv_fast, exec_dot3_max, exec_fract_fast, exec_masked_fast,
@@ -15,14 +15,14 @@ use super::chains::{
 };
 use super::cold_ops::{exec_cold_fast, exec_rare_fast};
 use super::math_ops::{
-    cmp_mask_byte, exec_arg_dot3_fast, exec_arg_dot3_vec_fmsub2_fast, exec_mul_fract_fast,
-    exec_reduce_dot3_fast, exec_scalar_sin_chain_fast, exec_scalar_sin_chain_masked,
-    exec_sin_mul_fract_active,
+    cmp_mask_byte, exec_arg_dot3_fast, exec_arg_dot3_vec_fmsub2_fast, exec_mul_add_unary_sin_fast,
+    exec_mul_fract_fast, exec_reduce_dot3_fast, exec_scalar_sin_chain_fast,
+    exec_scalar_sin_chain_masked, exec_sin_mul_fract_active,
 };
 use super::sample_ops::{
     exec_load_input_store_fast, exec_load_reg_indexed, exec_load_uniform_indexed,
     exec_sample_2d_fast, exec_sample_escape_fast, exec_sampler_other_fast, exec_vec_load,
-    exec_vec_load_return_fast, exec_vec_store,
+    exec_vec_load_return_fast, exec_vec_store, exec_zero_fast,
 };
 use super::span_ops::exec_uniform_span;
 use super::vec_ops::{
@@ -45,8 +45,7 @@ pub(super) struct ExitState {
     pub(super) stop: bool,
 }
 
-/// `discard` and the divergent `return vec4`. The first exit of a run is also where
-/// `retired`/`discarded` are initialized, so the hot loop's prologue stores neither.
+/// `discard` and the divergent `return vec4`; the run prologue clears both lane masks.
 #[inline(never)]
 fn exec_exit_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -57,10 +56,6 @@ fn exec_exit_fast(
     all_alive: bool,
     all_active: bool,
 ) -> ExitState {
-    if all_alive {
-        masks.retired = Lane16::zero();
-        masks.discarded = Lane16::zero();
-    }
     let (state, stop) = if op.tag() == Tag::Discard {
         exec_discard(
             &mut masks.stack,
@@ -1034,6 +1029,8 @@ pub(in crate::shader::vm) fn run(
     let mut sp = 0usize;
     st_set(&mut masks.stack, 0, active_in);
     masks.active = active_in;
+    masks.retired = Lane16::zero();
+    masks.discarded = Lane16::zero();
     let mut all_alive = true;
     let mut all_active = active_in.mask_all();
     let mut pc = 0usize;
@@ -1116,12 +1113,18 @@ pub(in crate::shader::vm) fn run(
                     }
                 }
             }
+            Tag::LoadBuiltin => match ctx.builtins.get(op.imm() as usize) {
+                Some(v) => regs.0[usize::from(op.a())] = *v,
+                None => exec_zero_fast(&mut *regs.0, op.a()),
+            },
+            Tag::LoadInput => match ctx.inputs.get(op.imm() as usize) {
+                Some(v) => regs.0[usize::from(op.a())] = *v,
+                None => exec_zero_fast(&mut *regs.0, op.a()),
+            },
             Tag::ArgDot3VecFmsub
             | Tag::Rsqrt
             | Tag::Not
             | Tag::Select
-            | Tag::LoadBuiltin
-            | Tag::LoadInput
             | Tag::MulMax
             | Tag::SubMax
             | Tag::SubMin
@@ -1309,7 +1312,6 @@ pub(in crate::shader::vm) fn run(
             | Tag::OrMaskedClearIf
             | Tag::VecMaskedMov
             | Tag::VecMixS
-            | Tag::MulAddUnary
             | Tag::MaskedAdd
             | Tag::MaskPush
             | Tag::IfCmpMov
@@ -1370,6 +1372,23 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
                 regs.wr(op.ra(), v);
             }
+            Tag::MulAddUnary => {
+                let code = (op.imm() >> 8) as u8;
+                if code == 0 && op.imm() as u8 == op.a() {
+                    exec_mul_add_unary_sin_fast(&mut *regs.0, &masks.active, all_active, op);
+                } else {
+                    let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
+                    regs.wr(op.ra(), v);
+                    let lo = u16::from(op.imm() as u8);
+                    exec_unary_transcendental(
+                        &mut regs,
+                        code,
+                        u16::from(op.e()),
+                        lo,
+                        &masks.active,
+                    );
+                }
+            }
             Tag::Neg => {
                 let v = regs.rd(op.rb()).neg();
                 regs.wr(op.ra(), v);
@@ -1390,7 +1409,10 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).sqrt();
                 regs.wr(op.ra(), v);
             }
-            Tag::SqrtMulMulAdd | Tag::Abs => {
+            Tag::SqrtMulMulAdd => {
+                exec_sqrt_mul_mul_add_fast(&mut *regs.0, op);
+            }
+            Tag::Abs => {
                 exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Floor => {
@@ -1428,21 +1450,26 @@ pub(in crate::shader::vm) fn run(
                     }
                 );
             }
-            Tag::VecBin | Tag::VecBinS | Tag::VecUn => {
-                exec_vec_loop_family_fast(
-                    &mut *regs.0,
-                    &masks.active,
-                    slow_ops,
-                    pc,
-                    op,
-                    all_active,
-                );
+            Tag::VecBin => {
+                exec_vec_bin_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
+            }
+            Tag::VecBinS => {
+                exec_vec_bin_s_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
+            }
+            Tag::VecUn => {
+                exec_vec_un_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
             }
             Tag::VecBinSMulAddS => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
+                exec_vec_bin_s_mul_add_fast(&mut *regs.0, op);
             }
-            Tag::VecBinSMulSub | Tag::VecBinSMulMul | Tag::VecFmadd => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
+            Tag::VecBinSMulSub => {
+                exec_vec_bin_s_mul_sub_fast(&mut *regs.0, op);
+            }
+            Tag::VecBinSMulMul => {
+                exec_vec_bin_s_mul_mul_fast(&mut *regs.0, op);
+            }
+            Tag::VecFmadd => {
+                exec_vec_fmadd_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecFmaddS => {
                 exec_vec_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
@@ -1463,7 +1490,7 @@ pub(in crate::shader::vm) fn run(
                 }
             }
             Tag::VecMaskedFmaddS => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
+                exec_vec_masked_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Lt | Tag::Le | Tag::Gt | Tag::Ge | Tag::Eq | Tag::Ne | Tag::Step => {
                 exec_cmp_fast(&mut *regs.0, op);
@@ -1752,6 +1779,18 @@ pub(in crate::shader::vm) fn run(
             Tag::Discard => {
                 exit!(op);
             }
+            Tag::MaskDiscard => {
+                let cond = if op.c() == 0xFF {
+                    mask_from_nonzero(regs.rd(op.ra()))
+                } else {
+                    cmp_mask_byte(op.c(), regs.rd(op.ra()), regs.rd(op.rb()))
+                };
+                let discarded = masks.discarded.or(cond.and(masks.active));
+                masks.discarded = discarded;
+                if masks.retired.or(discarded).mask_all() {
+                    break;
+                }
+            }
             Tag::MulFract => {
                 exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
@@ -1814,12 +1853,8 @@ pub(in crate::shader::vm) fn run(
         }
         pc += 1;
     }
-    // `discarded` is only written by an exit, which clears `all_alive`, so it is never stale here.
-    if all_alive {
-        Lane16::all_ones()
-    } else {
-        Lane16::all_ones().andnot(masks.discarded)
-    }
+    // `discarded` is cleared per run and OR'd by fused mask-discard ops and exits.
+    Lane16::all_ones().andnot(masks.discarded)
 }
 
 #[cfg(test)]

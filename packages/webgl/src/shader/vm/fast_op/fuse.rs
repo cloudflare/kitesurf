@@ -1294,6 +1294,43 @@ fn fuse_loops(ops: &[FastOp]) -> Vec<FastOp> {
     out
 }
 
+/// Fuses `MaskPush`/`IfCmp` + `Discard` + `MaskPop` into one discard op when no jump lands
+/// inside and `safe` excludes loops and exit regions.
+fn fuse_discard(
+    raw: &[FastOp],
+    i: usize,
+    targets: &[bool],
+    target_hits: &[u16],
+    frozen: &[bool],
+    safe: bool,
+) -> Option<(FastOp, usize)> {
+    if !safe
+        || i + 3 > raw.len()
+        || frozen[i..i + 3].iter().any(|&f| f)
+        || targets[i + 1]
+        || raw[i + 1].tag() != Tag::Discard
+        || raw[i + 2].tag() != Tag::MaskPop
+        || usize::from(raw[i].imm()) != i + 2
+        || target_hits[i + 2] != 1
+    {
+        return None;
+    }
+    let op = match raw[i].tag() {
+        Tag::MaskPush => FastOp::new(Tag::MaskDiscard, raw[i].a(), 0, 0xFF, 0, 0, 0),
+        Tag::IfCmp => FastOp::new(
+            Tag::MaskDiscard,
+            raw[i].a(),
+            raw[i].b(),
+            raw[i].c(),
+            0,
+            0,
+            0,
+        ),
+        _ => return None,
+    };
+    Some((op, 3))
+}
+
 /// Applies the adjacent-op peepholes until no rule fires, remapping jump targets and keeping
 /// uniform spans intact.
 pub(super) fn fuse_ops(raw: &[FastOp]) -> Option<Vec<FastOp>> {
@@ -1339,6 +1376,19 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
             target_hits[t] = target_hits[t].saturating_add(1);
         }
     }
+    let has_exit = raw.iter().any(|op| {
+        let t = op.tag();
+        t == Tag::ExitIf || t == Tag::ExitIfCmp || t == Tag::EndIfExit || t == Tag::EndIfExitMul
+    });
+    let last_loop = raw.iter().rposition(|op| {
+        let t = op.tag();
+        t == Tag::LoopPush
+            || t == Tag::LoopLt
+            || t == Tag::LoopLtAnd
+            || t == Tag::LoopEnd
+            || t == Tag::LoopEscapeChain
+            || t == Tag::Jump
+    });
     let mut out = Vec::with_capacity(n);
     let mut map = vec![0u16; n + 1];
     let mut i = 0usize;
@@ -1384,6 +1434,22 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
         }
         // `MaskElse` skips to the following `MaskPop` when no lane is active, so folding the
         // pop into the op still runs it on both paths; the skip target becomes the op after.
+        if let Some((fused, len)) = fuse_discard(
+            raw,
+            i,
+            &targets,
+            &target_hits,
+            &frozen,
+            !has_exit && last_loop.is_none_or(|k| k < i),
+        ) {
+            let at = u16::try_from(out.len()).ok()?;
+            out.push(fused);
+            for k in 0..len {
+                map[i + k] = at;
+            }
+            i += len;
+            continue;
+        }
         if i + 1 < n
             && !frozen[i]
             && !frozen[i + 1]

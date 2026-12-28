@@ -5,7 +5,11 @@
 use super::super::{compile, run, sin_lane16_fast, try_lower, Tag};
 use super::{assert_parity_masks, compiled, lowered_tags, parity_masks, test_inputs};
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{NullSampler, Op, MAX_MRT_OUTPUTS};
+use crate::shader::glsl::compile_stage;
+use crate::shader::ir::{
+    CompiledShader, GlApi, NullSampler, Op, ShaderStage, MAX_MRT_OUTPUTS, MAX_OUTS,
+};
+use crate::shader::opt::optimize_and_verify;
 use crate::shader::vm::{
     exec_rare_math, exec_sample, run_impl, Ctx, FastRegs, FragmentBuiltins, LaneMasks, Outs,
     ShaderVm, SliceRegs, FAST_REG_CAP,
@@ -2544,4 +2548,169 @@ fn extracted_fast_helpers_match_wide_ops() {
             assert_program_parity(&[op], &initial, active);
         }
     }
+}
+
+const SIMPLE: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy; out vec4 fragColor;
+void main() { if (v_xy.x < 0.5) discard; fragColor = vec4(v_xy, 0.25, 1.0); }"#;
+const NESTED: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy; out vec4 fragColor;
+void main() { if (v_xy.x > 0.25) { if (v_xy.x < 0.5) discard; }
+  fragColor = vec4(v_xy, 0.5, 1.0); }"#;
+const DOUBLE: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy; out vec4 fragColor;
+void main() { if (v_xy.x < 0.3) discard; if (v_xy.y > 0.7) discard;
+  fragColor = vec4(v_xy, 0.75, 1.0); }"#;
+const DERIV: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy; out vec4 fragColor;
+void main() { if (v_xy.x < 0.5) discard;
+  float value = v_xy.x * 3.0 + v_xy.y;
+  fragColor = vec4(dFdx(value), dFdy(value), value, 1.0); }"#;
+const DEPTH: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy;
+layout(location = 0) out vec4 c0; layout(location = 1) out vec4 c1;
+void main() { if (v_xy.x < 0.5) discard; gl_FragDepth = v_xy.y * 0.5 + 0.25;
+  c0 = vec4(v_xy, 0.25, 1.0); c1 = vec4(v_xy.yx, 0.75, 1.0); }"#;
+const LOOP: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy; out vec4 fragColor;
+void main() { float acc = 0.0; int n = int(v_xy.y * 3.0) + 1;
+  for (int i = 0; i < n; i++) { if (v_xy.x < 0.5) discard; acc += v_xy.y; }
+  fragColor = vec4(acc, v_xy.x, 0.0, 1.0); }"#;
+const EARLY: &str = r#"#version 300 es
+precision highp float; in vec2 v_xy; out vec4 fragColor;
+float pick(vec2 v) { if (v.y > 0.5) return 1.0; if (v.x < 0.5) discard; return v.x; }
+void main() { fragColor = vec4(pick(v_xy), v_xy.y, 0.0, 1.0); }"#;
+const MX: [f32; 16] = [
+    0.1, 0.7, 0.2, 0.8, 0.3, 0.9, 0.45, 0.55, 0.05, 0.95, 0.25, 0.75, 0.35, 0.65, 0.15, 0.85,
+];
+const MY: [f32; 16] = [
+    0.5, 0.1, 0.9, 0.2, 0.8, 0.3, 0.7, 0.4, 0.6, 0.05, 0.95, 0.15, 0.85, 0.25, 0.75, 0.35,
+];
+type Xs = [f32; 16];
+type Pred = fn(f32, f32) -> bool;
+type Case = (Name, Src, Xs, Xs, bool, Pred);
+type Name = &'static str;
+type Src = &'static str;
+fn mask16(bits: u16) -> Lane16 {
+    Lane16(core::array::from_fn(|q| {
+        Lane4::mask_from_bools(core::array::from_fn(|i| bits & (1 << (q * 4 + i)) != 0))
+    }))
+}
+fn assert_outputs_match_on(name: &str, mask: Lane16, a: &[[Lane16; 4]], b: &[[Lane16; 4]]) {
+    let bits = mask.to_u32_array();
+    for row in 0..MAX_OUTS {
+        for channel in 0..4 {
+            for lane in 0..16 {
+                if bits[lane] != 0 {
+                    let ab = a[row][channel].to_array().map(f32::to_bits);
+                    let bb = b[row][channel].to_array().map(f32::to_bits);
+                    assert_eq!(ab[lane], bb[lane], "{name}: {row}.{channel} lane {lane}");
+                }
+            }
+        }
+    }
+}
+/// Compiles a fragment shader and runs it on the packed stream and the wide interpreter,
+/// asserting equal alive masks and bit-identical outputs on the alive lanes.
+fn run_glsl_discard_parity(
+    name: &str,
+    src: &str,
+    inputs: &[Lane16],
+    active: Lane16,
+    expect_fused: bool,
+) -> (Lane16, [[Lane16; 4]; MAX_OUTS]) {
+    let raw = compile_stage(src, ShaderStage::Fragment, GlApi::WebGl2)
+        .unwrap_or_else(|e| panic!("{name}: compile failed: {e}"));
+    let shader = optimize_and_verify(raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let fast_ops = try_lower(&shader.ops).unwrap_or_else(|| panic!("{name}: no packed stream"));
+    let tags: Vec<u8> = fast_ops.iter().map(|op| op.tag()).collect();
+    let fused = tags.contains(&Tag::MaskDiscard);
+    let has_discard = tags.contains(&Tag::Discard);
+    assert_eq!(fused, expect_fused, "{name}: fused={fused}, tags={tags:?}");
+    assert!(expect_fused || has_discard, "{name}: {tags:?}");
+    let mut fast_shader = shader.clone();
+    fast_shader.fast_ops = Some(fast_ops);
+    fast_shader.ops = Vec::new();
+    let mut wide_shader = shader;
+    wide_shader.num_regs = FAST_REG_CAP + 1;
+    let z = Lane16::zero();
+    let builtins = FragmentBuiltins {
+        frag_coord_x: z,
+        frag_coord_y: z,
+        frag_coord_z: z,
+        frag_coord_w: z,
+        front_facing: z,
+        point_coord_x: z,
+        point_coord_y: z,
+    };
+    let run = |vm: &mut ShaderVm, shader: &CompiledShader, out: &mut [[Lane16; 4]; MAX_OUTS]| {
+        vm.init_draw(shader, &[], &NullSampler);
+        vm.exec_fragment(shader, &[], &NullSampler, &builtins, inputs, active, out)
+    };
+    let mut fo = [[Lane16::zero(); 4]; MAX_OUTS];
+    let mut wo = [[Lane16::zero(); 4]; MAX_OUTS];
+    let mut fast_vm = ShaderVm::new();
+    let mut wide_vm = ShaderVm::new();
+    let fa = run(&mut fast_vm, &fast_shader, &mut fo);
+    let wa = run(&mut wide_vm, &wide_shader, &mut wo);
+    assert_eq!(fa.to_u32_array(), wa.to_u32_array(), "{name}: alive");
+    assert_outputs_match_on(name, fa, &fo, &wo);
+    (fa, fo)
+}
+/// Runs one discard case and asserts the alive mask is the active lanes minus those
+/// its `discarded` predicate selects.
+fn check_discard_case(case: Case, active: Lane16) -> (Lane16, [[Lane16; 4]; MAX_OUTS]) {
+    let (name, src, x, y, expect_fused, discarded) = case;
+    let inputs = [Lane16::from_array(x), Lane16::from_array(y)];
+    let run = run_glsl_discard_parity(name, src, &inputs, active, expect_fused);
+    let active_bits = active.to_u32_array();
+    let bits = (0..16).fold(0u16, |bits, lane| {
+        let hit = active_bits[lane] != 0 && discarded(x[lane], y[lane]);
+        bits | (u16::from(hit) << lane)
+    });
+    let got = run.0.to_u32_array();
+    let want = mask16(!bits).to_u32_array();
+    assert_eq!(got, want, "{name}: alive mask");
+    run
+}
+fn simple_discard(active: Lane16) -> (Lane16, [[Lane16; 4]; MAX_OUTS]) {
+    let case: Case = ("simple", SIMPLE, MX, MY, true, |x, _| x < 0.5);
+    check_discard_case(case, active)
+}
+/// Every shape outside a loop fuses into `MaskDiscard` and matches the wide interpreter, also
+/// when a lane that returned early meets the discard condition; a discard in a loop stays unfused.
+#[test]
+fn discard_cases_match_the_wide_interpreter() {
+    let quad_x: [f32; 16] = core::array::from_fn(|i| if i % 4 == 0 { 0.2 } else { 0.7 });
+    let cases: [Case; 9] = [
+        ("mixed", SIMPLE, MX, MY, true, |x, _| x < 0.5),
+        ("all-off", SIMPLE, [0.05; 16], MY, true, |x, _| x < 0.5),
+        ("all-on", SIMPLE, [0.95; 16], MY, true, |x, _| x < 0.5),
+        ("nested", NESTED, MX, MY, true, |x, _| x > 0.25 && x < 0.5),
+        ("double", DOUBLE, MX, MY, true, |x, y| x < 0.3 || y > 0.7),
+        ("deriv", DERIV, quad_x, MY, true, |x, _| x < 0.5),
+        ("depth-mrt", DEPTH, MX, MY, true, |x, _| x < 0.5),
+        ("loop-neg", LOOP, MX, MY, false, |x, _| x < 0.5),
+        ("early", EARLY, MX, MY, true, |x, y| y <= 0.5 && x < 0.5),
+    ];
+    for case in cases {
+        check_discard_case(case, Lane16::all_ones());
+    }
+}
+/// A partial incoming active mask must not change the alive mask or outputs of its active
+/// lanes, and the inactive lanes must not be discarded.
+#[test]
+fn fused_discard_respects_a_partial_active_mask() {
+    let full = simple_discard(Lane16::all_ones());
+    let active = mask16(0xFDFB);
+    let partial = simple_discard(active);
+    let active_bits = active.to_u32_array();
+    let full_alive = full.0.to_u32_array();
+    let partial_alive = partial.0.to_u32_array();
+    for lane in 0..16 {
+        if active_bits[lane] != 0 {
+            assert_eq!(partial_alive[lane], full_alive[lane], "partial lane {lane}");
+        }
+    }
+    assert_outputs_match_on("partial", active, &partial.1, &full.1);
 }
