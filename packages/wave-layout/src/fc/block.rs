@@ -953,7 +953,7 @@ mod inner {
         ctx.fragments.set_ink_overflow(fragment_id, ink_overflow);
         ctx.fragments.set_scroll_overflow(fragment_id, scroll_overflow);
         if style.position == PositionKind::Sticky {
-            record_sticky(ctx, box_id, fragment_id, style, PhysicalSize { width: content_inline, height: content_block });
+            record_sticky(ctx, box_id, fragment_id, style, PhysicalRect { x: 0.0, y: 0.0, width: content_inline, height: content_block });
         }
         let is_resumable = !vertical && multicol_spec.is_none() && rendered_legend.is_none() && align_shift == 0.0
             && exclusions.is_empty();
@@ -978,9 +978,9 @@ mod inner {
     }
 
     #[inline(never)]
-    pub(crate) fn record_sticky(ctx: &mut LayoutCtx<'_>, box_id: BoxId, fragment_id: FragmentId, style: &BoxStyle, content: PhysicalSize) {
+    pub(crate) fn record_sticky(ctx: &mut LayoutCtx<'_>, box_id: BoxId, fragment_id: FragmentId, style: &BoxStyle, fallback: PhysicalRect) {
         let cb_frag = ctx.ancestor_fragment(box_id);
-        let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(PhysicalRect { x: 0.0, y: 0.0, width: content.width, height: content.height });
+        let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(fallback);
         let scroll = ctx.scroll_container_fragment(box_id);
         crate::fc::replaced_oof::record_sticky_constraint_in(ctx, fragment_id, style, cb_rect, cb_frag, scroll);
     }

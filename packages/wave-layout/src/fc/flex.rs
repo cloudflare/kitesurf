@@ -818,10 +818,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let scroll = scroll_size(border_rect, padding, mode, dir, (is_row, cross_reverse), (max_x, max_y, min_x, min_y));
     ctx.fragments.set_scroll_overflow(container_frag, scroll);
     if style.position == PositionKind::Sticky {
-        let cb_frag = ctx.ancestor_fragment(box_id);
-        let cb_rect = cb_frag.and_then(|id| ctx.fragments.get(id).map(|f| { let b = f.border(ctx.fragments); let p = f.padding_rect(ctx.fragments); PhysicalRect { x: b.left, y: b.top, width: p.width, height: p.height } })).unwrap_or(border_rect);
-        let scroll = ctx.scroll_container_fragment(box_id);
-        crate::fc::replaced_oof::record_sticky_constraint_in(ctx, container_frag, style, cb_rect, cb_frag, scroll);
+        crate::fc::block::record_sticky(ctx, box_id, container_frag, style, border_rect);
     }
     ctx.return_flex_scratch(scratch);
     container_frag
@@ -1685,7 +1682,7 @@ pub(crate) mod helpers {
         let frag = ctx.layout_child(item.box_id, cs, exclusions);
         item.frag = Some(frag); frag
     }
-    pub(super) fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, target: PhysicalRect, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges) {
+    pub(crate) fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, target: PhysicalRect, padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges) {
         let Some(fragment) = ctx.fragments.get(frag_id) else { return };
         let old_ink = fragment.ink_overflow(ctx.fragments);
         let old_scroll = fragment.scroll_overflow(ctx.fragments);
@@ -1699,10 +1696,7 @@ pub(crate) mod helpers {
         ctx.fragments.set_ink_overflow(frag_id, union_rect(border_local, old_ink));
         ctx.fragments.set_scroll_overflow(frag_id, PhysicalSize { width: old_scroll.width.max(target.width), height: old_scroll.height.max(target.height) });
     }
-    pub(crate) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
-    pub(crate) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
-        resolve_len(value, basis).map(|v| content_box_size(v, pb, sizing))
-    }
+    pub(crate) use crate::fc::replaced_oof::{resolve_length as resolve_len, resolve_size as resolve_box};
     pub(crate) fn clamp_size(value: f32, min: f32, max: f32) -> f32 { value.max(min).min(max.max(min)) }
     pub(super) fn clamp_border(value: f32, min: Option<f32>, max: Option<f32>, floor: f32) -> f32 {
         let min = min.unwrap_or(floor).max(floor); value.max(min).min(max.unwrap_or(f32::INFINITY).max(min))

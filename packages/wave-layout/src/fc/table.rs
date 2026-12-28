@@ -1805,7 +1805,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     laid[idx].natural = laid[idx].natural.min(height);
                 }
                 let target = rect(cr.x - row_origin.0, cr.y - row_origin.1, cr.width, cr.height);
-                place_fragment(run.ctx, frag, target, laid[idx].padding, laid[idx].border, [0.0; 4]);
+                crate::fc::flex::helpers::place_fragment(run.ctx, frag, target, pe(laid[idx].padding), pe(laid[idx].border), pe([0.0; 4]));
                 let cell_style = style_of(boxes, cell.box_id);
                 let cell_is_cb = cell_style.is_some_and(|s| s.is_abs_cb())
                     && run.ctx.boxes.split_block_node(cell.box_id).is_none();
@@ -2464,23 +2464,9 @@ fn place_captions(ctx: &mut Ctx<'_>, parent: FragmentId, caps: &[CapPlan], block
         .to_physical(table, mode, dir);
         placed.x += cap.offset.0;
         placed.y += cap.offset.1;
-        place_fragment(ctx, frag, placed, cap.padding, cap.border, cap.margin);
+        crate::fc::flex::helpers::place_fragment(ctx, frag, placed, pe(cap.padding), pe(cap.border), pe(cap.margin));
         ctx.fragments.append_child(parent, frag);
     }
-}
-#[rustfmt::skip]
-fn place_fragment(ctx: &mut Ctx<'_>, frag_id: FragmentId, r: PhysicalRect, padding: E4, border: E4, margin: E4) {
-    let Some(fragment) = ctx.fragments.get(frag_id) else { return };
-    let old_ink = fragment.ink_overflow(ctx.fragments);
-    let old_scroll = fragment.scroll_overflow(ctx.fragments);
-    if let Some(f) = ctx.fragments.get_mut(frag_id) {
-        f.border_rect = r;
-    }
-    ctx.fragments.set_padding(frag_id, pe(padding));
-    ctx.fragments.set_border(frag_id, pe(border));
-    ctx.fragments.set_margin(frag_id, pe(margin));
-    ctx.fragments.set_ink_overflow(frag_id, union_rect(rect(0.0, 0.0, r.width, r.height), old_ink));
-    ctx.fragments.set_scroll_overflow(frag_id, size(old_scroll.width.max(r.width), old_scroll.height.max(r.height)));
 }
 #[rustfmt::skip]
 fn accumulate_overflow(ctx: &Ctx<'_>, frag: FragmentId, origin_x: f32, origin_y: f32, ink: &mut PhysicalRect, max_x: &mut f32, max_y: &mut f32) {

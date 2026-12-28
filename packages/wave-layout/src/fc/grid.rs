@@ -303,15 +303,6 @@ struct OofGridContext<'a> {
     col_offset: usize,
     row_offset: usize,
 }
-struct FragmentPlacement {
-    id: FragmentId,
-    target: PhysicalRect,
-    padding: PhysicalEdges,
-    border: PhysicalEdges,
-    margin: LogicalEdges,
-    mode: WritingMode,
-    direction: Direction,
-}
 
 /// Measure the grid container's content-box min-content and max-content inline sizes.
 pub fn measure_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> IntrinsicSizes {
@@ -1792,17 +1783,13 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             block_start: child.bm[0],
             block_end: child.bm[1],
         };
-        place_fragment(
+        crate::fc::flex::helpers::place_fragment(
             ctx,
-            FragmentPlacement {
-                id: child.id,
-                target,
-                padding: child.padding,
-                border: child.border,
-                margin: margins,
-                mode,
-                direction: dir,
-            },
+            child.id,
+            target,
+            child.padding,
+            child.border,
+            margins.to_physical(mode, dir),
         );
         ctx.fragments.append_child(root, child.id);
         if let Some(fragment) = ctx.fragments.get(child.id) {
@@ -1871,25 +1858,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         },
     );
     if style.position == PositionKind::Sticky {
-        let cb_frag = ctx.ancestor_fragment(id);
-        let cb_rect = cb_frag
-            .and_then(|fid| {
-                ctx.fragments.get(fid).map(|f| {
-                    let b = f.border(ctx.fragments);
-                    let p = f.padding_rect(ctx.fragments);
-                    PhysicalRect {
-                        x: b.left,
-                        y: b.top,
-                        width: p.width,
-                        height: p.height,
-                    }
-                })
-            })
-            .unwrap_or(root_rect);
-        let scroll = ctx.scroll_container_fragment(id);
-        crate::fc::replaced_oof::record_sticky_constraint_in(
-            ctx, root, style, cb_rect, cb_frag, scroll,
-        );
+        crate::fc::block::record_sticky(ctx, id, root, style, root_rect);
     }
     root
 }
@@ -6765,38 +6734,6 @@ pub(crate) fn row_span_basis(
     Some(total + gap * (end - start - 1) as f32)
 }
 
-fn place_fragment(ctx: &mut LayoutCtx<'_>, placement: FragmentPlacement) {
-    let FragmentPlacement {
-        id,
-        target,
-        padding,
-        border,
-        margin,
-        mode,
-        direction: dir,
-    } = placement;
-    let Some(old) = ctx.fragments.get(id) else {
-        return;
-    };
-    let old_ink = old.ink_overflow(ctx.fragments);
-    let old_scroll = old.scroll_overflow(ctx.fragments);
-    if let Some(f) = ctx.fragments.get_mut(id) {
-        f.border_rect = target;
-    }
-    ctx.fragments.set_padding(id, padding);
-    ctx.fragments.set_border(id, border);
-    ctx.fragments.set_margin(id, margin.to_physical(mode, dir));
-    let border_local = rect(0.0, 0.0, target.width, target.height);
-    ctx.fragments
-        .set_ink_overflow(id, union_rect(border_local, old_ink));
-    ctx.fragments.set_scroll_overflow(
-        id,
-        PhysicalSize {
-            width: old_scroll.width.max(target.width),
-            height: old_scroll.height.max(target.height),
-        },
-    );
-}
 
 fn container_size(
     s: &BoxStyle,
