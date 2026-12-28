@@ -130,3 +130,145 @@ fn dense_string_search_matches_static_boundary_ids_against_dynamic_slices() {
     }
     vm.exit_roots(base);
 }
+
+#[test]
+fn packed_values_search_covers_array_from_numbers_holes_and_single_proto() {
+    let source = r#"(() => {
+        const nums = Array.from({ length: 32 }, (_, i) => (i * 7) % 31);
+        const checks = [
+            nums.indexOf(30) === 22,
+            nums.indexOf(30.0) === 22,
+            nums.includes(30),
+            nums.indexOf(30, 22) === 22,
+            nums.indexOf(30, 23) === -1,
+            nums.indexOf(0) === 0,
+            nums.indexOf(-0) === 0,
+            nums.indexOf(0, 1) === 31,
+            nums.lastIndexOf(0) === 31,
+            nums.lastIndexOf(30) === 22,
+            nums.indexOf(NaN) === -1,
+            !nums.includes(NaN),
+            nums.indexOf(30.5) === -1,
+        ];
+        for (const len of [0, 1, 2, 3, 4, 5, 7, 8, 9, 11]) {
+            const arr = Array.from({ length: len }, (_, i) => i + 10);
+            for (let target = 0; target < len; target++) {
+                checks.push(arr.indexOf(target + 10) === target);
+                checks.push(arr.includes(target + 10));
+            }
+            checks.push(arr.indexOf(999) === -1);
+            checks.push(!arr.includes(999));
+        }
+        const mixed = [10n, 1, 2.5, -0, NaN, undefined];
+        checks.push(mixed.indexOf(10n) === 0);
+        checks.push(mixed.includes(10n));
+        checks.push(mixed.indexOf(2.5) === 2);
+        checks.push(mixed.indexOf(0) === 3);
+        checks.push(mixed.indexOf(NaN) === -1);
+        checks.push(mixed.includes(NaN));
+        Object.prototype[0] = 77;
+        try {
+            const hole1 = [,];
+            const val1 = ["x"];
+            checks.push(hole1.indexOf(77) === 0);
+            checks.push(hole1.includes(77));
+            checks.push(hole1.lastIndexOf(77) === 0);
+            checks.push(val1.indexOf("x") === 0);
+            checks.push(val1.indexOf(77) === -1);
+        } finally {
+            delete Object.prototype[0];
+        }
+        return checks.every(Boolean);
+    })()"#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "true");
+}
+
+#[test]
+fn packed_values_shortcut_matches_mixed_boxes_and_holes_across_chunks() {
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    let base = vm.enter_roots();
+    let arr = packed_array(
+        vm,
+        vec![
+            Value::from_i32(1),
+            Value::from_f64(2.0),
+            Value::from_i32(3),
+            Value::from_f64(4.0),
+            Value::from_f64(5.0),
+            Value::from_i32(5),
+            Value::from_f64(-0.0),
+            Value::from_f64(f64::NAN),
+            Value::from_i32(9),
+        ],
+    );
+    vm.root_temp(arr);
+    let strict = IndexEqMode::StrictEq;
+    let same = IndexEqMode::SameValueZero;
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(2), strict),
+        Value::from_i32(1)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_f64(3.0), strict),
+        Value::from_i32(2)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(4), strict),
+        Value::from_i32(3)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(5), strict),
+        Value::from_i32(4)
+    );
+    assert_eq!(
+        search_shortcut_rev(vm, arr, Value::from_i32(5)),
+        Value::from_i32(5)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(0), strict),
+        Value::from_i32(6)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_f64(f64::NAN), strict),
+        Value::from_i32(-1)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_f64(f64::NAN), same),
+        Value::TRUE
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(9), strict),
+        Value::from_i32(8)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(99), strict),
+        Value::from_i32(-1)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, arr, Value::from_i32(99), same),
+        Value::FALSE
+    );
+
+    let holed = packed_array(
+        vm,
+        vec![
+            Value::from_i32(1),
+            Value::from_i32(2),
+            Value::from_i32(3),
+            Value::from_i32(4),
+            Value::EMPTY,
+            Value::UNDEFINED,
+        ],
+    );
+    vm.root_temp(holed);
+    assert_eq!(
+        search_shortcut_fwd(vm, holed, Value::UNDEFINED, strict),
+        Value::from_i32(5)
+    );
+    assert_eq!(
+        search_shortcut_fwd(vm, holed, Value::UNDEFINED, same),
+        Value::TRUE
+    );
+    vm.exit_roots(base);
+}
