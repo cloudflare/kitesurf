@@ -24,9 +24,13 @@ mod key;
 mod literal;
 mod short_cache;
 mod text;
+mod text_places;
 mod view;
 mod wide;
 pub(crate) use wide::{WIDE_PARENT, WideSlice};
+pub(crate) use text_places::MAX_CACHED_SHAPE;
+#[cfg(test)]
+pub(crate) use text_places::TextPlaceSlot;
 pub(crate) use view::{AsciiSlice, TextView, VIEW_CACHED_LEN};
 
 /// Maximum combined UTF-16 length of one rope allocation.
@@ -134,6 +138,7 @@ pub struct StringArena {
     /// can be that of another string by now, and its text has to be compared.
     literals: FxHashMap<u32, StringId>,
     short_cache: short_cache::ShortCacheSlot,
+    pub(crate) text_places: text_places::TextPlaceSlot,
     last_indexed_rope: (StringId, u32),
     pub(super) tail_unique: (StringId, u32),
     pub(super) scratch: Vec<u8>,
@@ -920,6 +925,7 @@ impl StringArena {
         };
         if freed > 0 {
             self.prune_short_cache();
+            self.text_places.clear();
         }
         if full {
             self.forget_freed_literals();
