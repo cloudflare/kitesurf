@@ -131,7 +131,7 @@ for (const [leafOrigin, destOrigin] of [
     const destLeaf = leafDoc(destOrigin, "arrived");
     const middle = wrapperDoc(startLeaf);
     await page.goto(topDoc(middle), LOAD);
-    await said(page).toEqual([`${leafOrigin} start 1`]);
+    await said(page).toEqual([`${leafOrigin} start 2`]);
     await waitForLeafLabel(page, "start");
 
     await cdpSession.send("Page.enable");
@@ -151,7 +151,7 @@ for (const [leafOrigin, destOrigin] of [
       }, destLeaf),
     );
 
-    await said(page).toEqual([`${leafOrigin} start 1`, `${destOrigin} arrived 2`]);
+    await said(page).toEqual([`${leafOrigin} start 2`, `${destOrigin} arrived 3`]);
     expect(navigated).toEqual([{ id: before.leafId, url: destLeaf }]);
 
     const after = await frameTreeAtDepth2(cdpSession);
@@ -172,7 +172,7 @@ test("nested leaf frame supports assign, replace, reload, and history back/forwa
   const replaced = leafDoc(OTHER, "replaced");
   const middle = wrapperDoc(first);
   await page.goto(topDoc(middle), LOAD);
-  await said(page).toEqual([`${OTHER} first 1`]);
+  await said(page).toEqual([`${OTHER} first 2`]);
   await waitForLeafLabel(page, "first");
 
   await cdpSession.send("Page.enable");
@@ -183,14 +183,14 @@ test("nested leaf frame supports assign, replace, reload, and history back/forwa
       location.assign(url);
     }, second),
   );
-  await said(page).toEqual([`${OTHER} first 1`, `${SITE} second 2`]);
+  await said(page).toEqual([`${OTHER} first 2`, `${SITE} second 3`]);
 
   await runAndWaitStopped(cdpSession, initial.leafId, () =>
     findDeepestFrame(page).evaluate((url: string) => {
       location.replace(url);
     }, replaced),
   );
-  await said(page).toEqual([`${OTHER} first 1`, `${SITE} second 2`, `${OTHER} replaced 2`]);
+  await said(page).toEqual([`${OTHER} first 2`, `${SITE} second 3`, `${OTHER} replaced 3`]);
 
   await runAndWaitStopped(cdpSession, initial.leafId, () =>
     findDeepestFrame(page).evaluate(() => {
@@ -198,10 +198,10 @@ test("nested leaf frame supports assign, replace, reload, and history back/forwa
     }),
   );
   await said(page).toEqual([
-    `${OTHER} first 1`,
-    `${SITE} second 2`,
-    `${OTHER} replaced 2`,
-    `${OTHER} replaced 2`,
+    `${OTHER} first 2`,
+    `${SITE} second 3`,
+    `${OTHER} replaced 3`,
+    `${OTHER} replaced 3`,
   ]);
 
   await runAndWaitStopped(cdpSession, initial.leafId, () =>
@@ -210,11 +210,11 @@ test("nested leaf frame supports assign, replace, reload, and history back/forwa
     }),
   );
   await said(page).toEqual([
-    `${OTHER} first 1`,
-    `${SITE} second 2`,
-    `${OTHER} replaced 2`,
-    `${OTHER} replaced 2`,
     `${OTHER} first 2`,
+    `${SITE} second 3`,
+    `${OTHER} replaced 3`,
+    `${OTHER} replaced 3`,
+    `${OTHER} first 3`,
   ]);
 
   await runAndWaitStopped(cdpSession, initial.leafId, () =>
@@ -223,12 +223,12 @@ test("nested leaf frame supports assign, replace, reload, and history back/forwa
     }),
   );
   await said(page).toEqual([
-    `${OTHER} first 1`,
-    `${SITE} second 2`,
-    `${OTHER} replaced 2`,
-    `${OTHER} replaced 2`,
     `${OTHER} first 2`,
-    `${OTHER} replaced 2`,
+    `${SITE} second 3`,
+    `${OTHER} replaced 3`,
+    `${OTHER} replaced 3`,
+    `${OTHER} first 3`,
+    `${OTHER} replaced 3`,
   ]);
 
   const finalTree = await frameTreeAtDepth2(cdpSession);
@@ -243,7 +243,7 @@ test("nested leaf frame link click navigates only the leaf frame", async ({ page
   const start = leafDoc(OTHER, "start", dest);
   const middle = wrapperDoc(start);
   await page.goto(topDoc(middle), LOAD);
-  await said(page).toEqual([`${OTHER} start 1`]);
+  await said(page).toEqual([`${OTHER} start 2`]);
   await waitForLeafLabel(page, "start");
 
   await cdpSession.send("Page.enable");
@@ -254,7 +254,7 @@ test("nested leaf frame link click navigates only the leaf frame", async ({ page
       document.querySelector<HTMLAnchorElement>("#go")!.click();
     }),
   );
-  await said(page).toEqual([`${OTHER} start 1`, `${SITE} clicked 2`]);
+  await said(page).toEqual([`${OTHER} start 2`, `${SITE} clicked 3`]);
 
   const after = await frameTreeAtDepth2(cdpSession);
   expect(after.middleId).toBe(before.middleId);
@@ -312,7 +312,7 @@ test("depth-3 nested frame navigates itself without disturbing outer or middle f
       href: location.href,
       historyLength: history.length,
     })),
-  ).toEqual({ label: "d3-dest", href: dest, historyLength: 2 });
+  ).toEqual({ label: "d3-dest", href: dest, historyLength: 3 });
 
   await runAndWaitStopped(cdpSession, before.leafId, () =>
     findDeepestFrame(page).evaluate(() => {
@@ -351,7 +351,7 @@ test("cross-origin middle isolate discovers static child iframe and updates it v
 
   await cdpSession.send("Page.enable");
   const before = await frameTreeAtDepth2(cdpSession);
-  expect(before.middleUrl).toBe(middle);
+  expect(before.middleUrl).toBe(new URL(middle).href);
   expect(before.leafUrl).toBe(inner1);
 
   const navigated: Array<{ id: string; url: string }> = [];
@@ -368,7 +368,56 @@ test("cross-origin middle isolate discovers static child iframe and updates it v
 
   const after = await frameTreeAtDepth2(cdpSession);
   expect(after.middleId).toBe(before.middleId);
-  expect(after.middleUrl).toBe(middle);
+  expect(after.middleUrl).toBe(new URL(middle).href);
   expect(after.leafId).toBe(before.leafId);
   expect(after.leafUrl).toBe(inner2);
+});
+
+// The middle frame says whether it can read the document of the frame it embeds.
+const probingMiddle = (childUrl: string) =>
+  htmlDoc(
+    OTHER,
+    `<script>
+      const say = (frame) => {
+        let seen = null;
+        try { seen = frame.contentDocument; } catch {}
+        parent.postMessage(seen ? "read " + seen.body.textContent.trim() : "blocked", "*");
+      };
+    </script><iframe src="${escapeAttr(childUrl)}" onload="say(this)"></iframe>`,
+  );
+
+const listeningTop = (middleUrl: string) =>
+  htmlDoc(
+    SITE,
+    `<script>
+      __messages = [];
+      onmessage = (e) => __messages.push(e.origin + " " + e.data);
+    </script><iframe src="${escapeAttr(middleUrl)}"></iframe>`,
+  );
+
+const secretOfTop = htmlDoc(SITE, "<p>secret</p>");
+
+for (const [name, childUrl, expected] of [
+  ["its own origin", htmlDoc(OTHER, "<p>mine</p>"), "read mine"],
+  ["the origin of the top page", secretOfTop, "blocked"],
+  [
+    "its own origin redirecting to that of the top page",
+    `${OTHER}/__fixtures/cors-redirect?to=${encodeURIComponent(secretOfTop)}`,
+    "blocked",
+  ],
+  ["a data: URL", "data:text/html,<p>opaque</p>", "blocked"],
+] as const) {
+  test(`cross-origin middle frame embeds ${name}: ${expected}`, async ({ page }) => {
+    await page.goto(listeningTop(probingMiddle(childUrl)), LOAD);
+    await said(page).toEqual([`${OTHER} ${expected}`]);
+  });
+}
+
+test("evaluating in a frame that a child isolate hosts runs in that frame", async ({ page }) => {
+  await page.goto(listeningTop(probingMiddle(htmlDoc(OTHER, `<p id="mine">mine</p>`))), LOAD);
+  await said(page).toEqual([`${OTHER} read mine`]);
+  const text = await findDeepestFrame(page).evaluate(
+    () => document.getElementById("mine")?.textContent ?? "wrong document",
+  );
+  expect(text).toBe("mine");
 });

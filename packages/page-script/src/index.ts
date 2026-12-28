@@ -2181,6 +2181,13 @@ async function loadDynamicIframe(
       );
     } catch {}
   }
+  // A redirect can leave this document's origin, and CORS makes the body readable to fetch only.
+  if (finalUrl !== url && facadeMustBeCrossOrigin(childSandbox(sandboxAttr ?? null), finalUrl)) {
+    installCrossOriginFacade(iframeEl, finalUrl);
+    emitFrameLifecycle(iframeEl.__ks_iframeFrameId, finalUrl, sandboxAttr);
+    fireIframeLoad(iframeEl);
+    return;
+  }
   html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "");
   let newDoc: Record<string, unknown> | null = null;
   if (decodedResponse) {

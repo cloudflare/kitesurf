@@ -134,7 +134,15 @@ function resolveExecutionContextTarget(
   if (frame.pageScript) {
     return { frame, childStub: frame.pageScript, parentHostedFrameId: undefined };
   }
-  if (isParentHostedSameOriginFrame(frame)) {
+  if (target && isParentHostedSameOriginFrame(frame)) {
+    // Its realm is in the isolate of the nearest ancestor that has one, else in the page's.
+    let host = frame.parentFrameId ? target.frames.get(frame.parentFrameId) : undefined;
+    while (host && !host.pageScript && host.parentFrameId !== null) {
+      host = target.frames.get(host.parentFrameId);
+    }
+    if (host?.pageScript && host.frameId !== target.frameId) {
+      return { frame: host, childStub: host.pageScript, parentHostedFrameId: frame.frameId };
+    }
     return { frame, childStub: null, parentHostedFrameId: frame.frameId };
   }
   return false;

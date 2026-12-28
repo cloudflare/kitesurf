@@ -412,6 +412,7 @@ function installPrototypeSurface(): void {
   installIdlHandlersOn(DocumentImpl.prototype);
 
   installEventTargetWhen(KsEventTarget.prototype);
+  finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
   finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
   // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after

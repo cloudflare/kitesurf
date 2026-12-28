@@ -669,11 +669,7 @@ function stepOwnerForRange(
 }
 
 // Moves the tab's history index across frame steps owned by a nested frame's embedder isolate.
-function traverseFrameStepHistory(
-  target: TargetState,
-  ownerFrameId: string,
-  delta: unknown,
-): void {
+function traverseFrameStepHistory(target: TargetState, ownerFrameId: string, delta: unknown): void {
   if (typeof delta !== "number" || delta === 0) return;
   const fromIndex = target.navigationHistoryIndex;
   const index = fromIndex + delta;
@@ -4004,11 +4000,7 @@ function scheduleLoadCompleteEmit(
       const ownerPs = frameOwnerPageScript(target, f);
       let removed = false;
       try {
-        if (
-          browser.wsClosing ||
-          target.navigateGeneration !== generationAtSchedule ||
-          f.detached
-        ) {
+        if (browser.wsClosing || target.navigateGeneration !== generationAtSchedule || f.detached) {
           releaseFrameDom(f);
           return;
         }
@@ -4057,14 +4049,10 @@ function scheduleLoadCompleteEmit(
       }
       if (f.url && f.url !== "about:blank" && frameNeedsIsolate(f) && ps) {
         await spawnOopifPipeline(ctx, target, f);
-      } else if (ps && isDirectChild) {
+      } else {
         announceParentHostedFrameContext(ctx, target, f);
       }
-      if (
-        !browser.wsClosing &&
-        target.navigateGeneration === generationAtSchedule &&
-        !f.detached
-      ) {
+      if (!browser.wsClosing && target.navigateGeneration === generationAtSchedule && !f.detached) {
         const children = [...target.frames.values()].filter(
           (child) =>
             child.parentFrameId === f.frameId &&
@@ -4607,7 +4595,8 @@ function frameAncestorUrls(target: TargetState, frame: FrameState): Set<string> 
   return urls;
 }
 
-// A nested frame can match the top origin while still differing from its immediate embedder.
+// A frame's embedder is its nearest ancestor with an origin of its own: about:blank and srcdoc
+// ancestors take theirs from further up. The top document is only the embedder of last resort.
 function isCrossOriginFrameUrl(
   target: TargetState,
   parentFrame: FrameState | undefined,
@@ -4615,14 +4604,19 @@ function isCrossOriginFrameUrl(
 ): boolean {
   if (resolvesToEmbedderOrigin(url)) return false;
   const urlOrigin = originOf(url);
-  if (urlOrigin !== originOf(target.url)) return true;
-  if (parentFrame && parentFrame.parentFrameId !== null) {
-    const parentUrl = parentFrame.pageScriptUrl ?? parentFrame.url;
-    if (!resolvesToEmbedderOrigin(parentUrl) && urlOrigin !== originOf(parentUrl)) {
-      return true;
+  // An origin with no host, such as that of a data: URL, is opaque and matches no other.
+  if (urlOrigin.endsWith("//")) return true;
+  let embedderUrl = target.url;
+  let ancestor = parentFrame;
+  while (ancestor && ancestor.parentFrameId !== null) {
+    const ancestorUrl = ancestor.pageScriptUrl ?? ancestor.url;
+    if (!resolvesToEmbedderOrigin(ancestorUrl)) {
+      embedderUrl = ancestorUrl;
+      break;
     }
+    ancestor = target.frames.get(ancestor.parentFrameId);
   }
-  return false;
+  return urlOrigin !== originOf(embedderUrl);
 }
 
 function frameNeedsIsolate(frame: FrameState): boolean {
@@ -5120,6 +5114,7 @@ function announceParentHostedFrameContext(
   frame: FrameState,
 ): void {
   if (frame.execContextId > 0 || !isParentHostedFrame(frame)) return;
+  if (!frameOwnerPageScript(target, frame)) return;
   const nextId = ctx.browser.execContextSeq ?? 2;
   ctx.browser.execContextSeq = nextId + 1;
   frame.execContextId = nextId;
@@ -5614,6 +5609,8 @@ async function installAndSpawnNestedChild(
   releaseFrameDom(child);
   if (child.url && child.url !== "about:blank" && frameNeedsIsolate(child) && target.pageScript) {
     await spawnOopifPipeline(ctx, target, child);
+  } else {
+    announceParentHostedFrameContext(ctx, target, child);
   }
   if (
     !ctx.browser.wsClosing &&
@@ -6577,7 +6574,7 @@ function handleChildFrameUpstreamEvent(
     if (!frame.pageScript && !frame.oopifSpawning) {
       if (frameNeedsIsolate(frame)) {
         ctx.ctx.waitUntil(spawnOopifPipeline(ctx, target, frame).catch(() => {}));
-      } else if (parentFrame.frameId === target.frameId) {
+      } else {
         announceParentHostedFrameContext(ctx, target, frame);
       }
     }
@@ -6752,9 +6749,7 @@ async function loadChildFrame(
       return;
     }
     if (finalUrl !== frame.url) {
-      frame.url = finalUrl;
-      frame.securityOrigin = originOf(finalUrl);
-      frame.isCrossOrigin = originOf(finalUrl) !== originOf(target.url);
+      setFrameUrl(target, frame, finalUrl);
       if (frame.isCrossOrigin) {
         try {
           await resp.body?.cancel();
