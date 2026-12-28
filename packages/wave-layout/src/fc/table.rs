@@ -2351,6 +2351,11 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
     ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
     ctx.fragments.append_child(grid_frag, frag);
 }
+fn resolve_deferred_style_transform(ctx: &Ctx<'_>, frag: FragmentId, style: &BoxStyle) {
+    if let Some(fragment) = ctx.fragments.get(frag) {
+        style.resolve_deferred_transform(fragment.border_rect.width, fragment.border_rect.height);
+    }
+}
 #[rustfmt::skip]
 fn allocate_empty_group_fragments(
     ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId,
@@ -2376,6 +2381,7 @@ fn allocate_empty_group_fragments(
                 .stacking_context(style.creates_stacking_context(false))
                 .positioned(style.position != PositionKind::Static),
         );
+        resolve_deferred_style_transform(ctx, frag, style);
         ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
         ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
         ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
@@ -2399,6 +2405,7 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             let style = style_of(boxes, id)?;
             let local = rect(group_rect.x - grid_origin.0, group_rect.y - grid_origin.1, group_rect.width, group_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(id, node.node_id, local).z_index(style.z_index()).stacking_context(style.creates_stacking_context(false)).positioned(style.position != PositionKind::Static));
+            resolve_deferred_style_transform(ctx, frag, style);
             ctx.fragments.set_transform(frag, style.transform(), style.transform_origin_pct());
             ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
             ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
@@ -2413,10 +2420,14 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             let Some(rid) = st.rows[r].0 else { continue };
             let Some(node) = boxes.get(rid) else { continue };
             let row_style = style_of(boxes, rid);
-            let (z, sc, transform, perspective, origin_pct, positioned, vis, pe) = row_style.map_or((None, false, None, None, [0.5, 0.5], false, false, false), |s| (s.z_index(), s.creates_stacking_context(false), s.transform(), s.transform_perspective(), s.transform_origin_pct(), s.position != PositionKind::Static, s.visibility_hidden(), s.pointer_events_none()));
+            let (z, sc, positioned, vis, pe) = row_style.map_or((None, false, false, false, false), |s| (s.z_index(), s.creates_stacking_context(false), s.position != PositionKind::Static, s.visibility_hidden(), s.pointer_events_none()));
             let (parent, parent_origin) = match group_frag { Some(g) => (g, group_origin), None => (grid_frag, grid_origin) };
             let local = rect(row_rect.x - parent_origin.0, row_rect.y - parent_origin.1, row_rect.width, row_rect.height);
             let frag = ctx.fragments.alloc_fragment(FragmentInit::new(rid, node.node_id, local).z_index(z).stacking_context(sc).positioned(positioned));
+            let (transform, perspective, origin_pct) = row_style.map_or((None, None, [0.5, 0.5]), |s| {
+                resolve_deferred_style_transform(ctx, frag, s);
+                (s.transform(), s.transform_perspective(), s.transform_origin_pct())
+            });
             ctx.fragments.set_transform(frag, transform, origin_pct);
             ctx.fragments.set_perspective_transform(frag, perspective, origin_pct);
             ctx.fragments.set_visibility_hidden(frag, vis);
@@ -3554,6 +3565,38 @@ mod tests {
         assert!(frags.get(group_id).expect("group").is_stacking_context());
         assert!(frags.get(row_id).expect("row").is_stacking_context());
         assert_eq!(frags.transform(row_id), Some([1.0, 0.0, 0.0, 1.0, 4.0, 0.0]));
+    }
+
+    #[test]
+    fn table_row_and_group_percent_transforms_resolve_against_own_rect() {
+        let calcs = crate::style_extract::CalcStore::default();
+        let _guard = calcs.enter();
+        let mut doc = wave_dom::Document::from_html("<div style=\"transform: translate(50%, 50%)\"></div>");
+        doc.resolve_styles();
+        let node = doc.query_selector(doc.root(), "div").expect("selector").expect("div");
+        let style = doc.with_computed_style(node, crate::style_extract::extract_box_style).expect("style");
+        let mut tree = BoxTree::new();
+        let table = add(&mut tree, None, BoxKind::Table, BoxStyle { width: LengthPctAuto::Px(200.0), ..BoxStyle::default() });
+        let group = add(&mut tree, Some(table), BoxKind::TableRowGroup, style.clone());
+        let col = add(&mut tree, Some(table), BoxKind::TableColumn, style.clone());
+        let r0 = row(&mut tree, group, style.clone());
+        cell(&mut tree, r0, px(200.0, 30.0), 1, 1);
+        let r1 = row(&mut tree, group, style.clone());
+        cell(&mut tree, r1, px(200.0, 70.0), 1, 1);
+        let (frags, root) = layout(&tree, table);
+        let group_id = find_id(&frags, root, group);
+        let group_rect = frags.get(group_id).expect("group").border_rect;
+        let group_transform = frags.transform(group_id).expect("group transform");
+        close(group_transform[4], group_rect.width / 2.0);
+        close(group_transform[5], group_rect.height / 2.0);
+        for (rid, height) in [(r0, 30.0), (r1, 70.0)] {
+            let id = find_id(&frags, root, rid);
+            let width = frags.get(id).expect("row").border_rect.width;
+            let transform = frags.transform(id).expect("row transform");
+            close(transform[4], width / 2.0);
+            close(transform[5], height / 2.0);
+        }
+        assert_eq!(frags.transform(find_id(&frags, root, col)), None);
     }
 
     #[test]
