@@ -117,6 +117,17 @@ impl CallCache {
             entries: None,
         }
     }
+
+    /// Empties cached chunk pointers when code is swapped out or freed.
+    /// Keeps the backing table allocated so later calls refill without reallocating.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear(&mut self) {
+        if let Some(entries) = self.entries.as_deref_mut() {
+            entries.fill(CallEntry::EMPTY);
+        }
+        self.code_epoch = 0;
+    }
 }
 
 impl Clone for CallCache {

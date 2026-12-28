@@ -265,6 +265,14 @@ impl SourceTables {
             .retain(|table| Arc::strong_count(&table.source) > 1);
         self.pos_cache.clear();
     }
+
+    /// Clears cached `(chunk, pc)` positions when code is swapped out.
+    /// Ensures swapped or reused chunks recompute line and column cleanly.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_pos_cache(&mut self) {
+        self.pos_cache.clear();
+    }
 }
 
 impl SourceTable {

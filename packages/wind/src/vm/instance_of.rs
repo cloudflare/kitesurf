@@ -403,6 +403,17 @@ pub(crate) fn clear_proto_caches(vm: &mut Vm) {
     clear_ctor_cache(vm);
 }
 
+/// Clears constructor and field-initializer tables holding raw code pointers.
+/// Entries rebuild lazily on the next `new` miss after code is swapped out.
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_code_caches(vm: &mut Vm) {
+    clear_ctor_cache(vm);
+    if let Some(table) = vm.constructor_shapes.field_init_targets.as_deref_mut() {
+        table.fill(FieldInitEntry::EMPTY);
+    }
+}
+
 fn ctor_proto_slot(vm: &Vm, callee: ObjectId, proto: ObjectId) -> Option<(u32, u32, u32, u64)> {
     let raw = callee.raw() as usize;
     let Some(&[g0, g1]) = vm.heap.cells.get(raw..raw + 2) else {

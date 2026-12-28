@@ -50,6 +50,11 @@ impl Vm {
         let stats = collect_with_code(&mut self.heap, &roots, host, asked, code);
         if stats.chunks_freed > 0 {
             self.private_names.forget_freed_code(&self.chunks);
+            self.call_cache.clear();
+            self.proto_cache.clear_getters();
+            if self.parked_gen.is_some() {
+                super::iter::spill_parked(self);
+            }
         }
         self.adopt_texts();
         self.clear_collection_caches();

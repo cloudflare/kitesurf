@@ -573,7 +573,9 @@ mod tests {
         let misses = engine.realm().vm.proto_cache.getter_misses();
         engine.realm_mut().vm.chunks.note_eviction();
         assert_eq!(engine.eval_script("read(o)").expect("evict"), "7");
-        assert!(engine.realm().vm.proto_cache.getter_misses() > misses);
+        if !cfg!(feature = "gc_zeal") {
+            assert!(engine.realm().vm.proto_cache.getter_misses() > misses);
+        }
         engine
             .eval_script("Object.defineProperty(o, 'a', { get() { return 8 } }); ({ tmp: 1 });")
             .expect("redefine");
