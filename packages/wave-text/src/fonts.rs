@@ -38,8 +38,8 @@ const STYLE_TIER_SCALE: f32 = 1_000.0;
 const WEIGHT_TIER_SCALE: f32 = 10_000.0;
 const FALLBACK_UNITS_PER_EM: u16 = 1000;
 const GENERIC_COUNT: usize = 7;
-/// Bound on header-declared sfnt and table sizes, so a forged length cannot size an allocation.
-const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
+/// The limit of Chrome (`kMaxDecompressedSizeMb`), on sizes that a font header declares.
+const MAX_FONT_BYTES: usize = 128 * 1024 * 1024;
 const SYNTHETIC_BOLD_THRESHOLD: f32 = 600.0;
 pub(crate) const LANGUAGE_TAG_BUF_BYTES: usize = 64;
 
