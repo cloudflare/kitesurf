@@ -3041,7 +3041,9 @@ function buildContextImpl(canvas: CanvasHost) {
       if (src.kind === "canvas") {
         try {
           clean = !!dom.canvasIsOriginClean(src.id);
-        } catch {}
+        } catch {
+          clean = false;
+        }
       } else if (src.kind === "img") {
         clean = src.oc;
       }

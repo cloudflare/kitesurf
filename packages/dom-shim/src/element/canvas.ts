@@ -64,7 +64,7 @@ function ensureCanvasOriginClean(canvas: HTMLCanvasElement): void {
   try {
     clean = !!dom.canvasIsOriginClean(canvas._id);
   } catch {
-    clean = true;
+    clean = false;
   }
   if (!clean) {
     throw new (ksGlobal.DOMException || Error)(
