@@ -20,7 +20,11 @@ import { fileURLToPath } from "node:url";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
 import { getWasmOpt } from "./wasm-opt.mjs";
-import { rewriteGetStringFromWasm, rewritePassStringToWasm } from "./wasm-str-glue.mjs";
+import {
+  rewriteArrayGlue,
+  rewriteGetStringFromWasm,
+  rewritePassStringToWasm,
+} from "./wasm-str-glue.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CORE_DIR = resolve(ROOT, "packages/core");
@@ -50,7 +54,8 @@ const reuseWasm = Boolean(process.env.KITESURF_REUSE_WASM);
 // Bazel compiles the wasm itself (rules_rust) and hands this script the raw wasm:
 // only the post-passes run, with the tools named by WASM_BINDGEN_BIN/WASM_OPT_BIN.
 const memprof = process.argv.includes("--memprof");
-const keepNames = process.argv.includes("--keep-names") || process.env.KITESURF_KEEP_WASM_NAMES === "1";
+const keepNames =
+  process.argv.includes("--keep-names") || process.env.KITESURF_KEEP_WASM_NAMES === "1";
 if (process.env.KITESURF_MEMPROF && !memprof) {
   console.error("[build-wasm] use `pnpm run build:wasm:memprof` for the Bazel memprof build");
   process.exit(2);
@@ -473,6 +478,19 @@ console.log("[build-wasm] post-pass: fast-path passStringToWasm0");
     writeFileSync(gluePath, rewritten);
     console.log("[build-wasm]   rewrote passStringToWasm0 string encoding");
   }
+}
+
+console.log("[build-wasm] post-pass: capture array, DataView, and import helpers");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  const rewritten = rewriteArrayGlue(original);
+  if (rewritten !== original) writeFileSync(gluePath, rewritten);
+  console.log(
+    rewritten === original
+      ? "[build-wasm]   marker present; skipping"
+      : "[build-wasm]   rewrote array views, copies, DataView, and imports",
+  );
 }
 
 console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");

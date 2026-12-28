@@ -14,6 +14,15 @@ const GET_STRING_PREAMBLE =
   "// GET-STRING-FAST-MARKER-v1 — see scripts/wasm-str-glue.mjs\n" +
   "const __ksFromCharCode = String.fromCharCode;\n" +
   "const __ksStrReflectApply = Reflect.apply;\n" +
+  "const __ksGetUint8Array = Uint8Array;\n" +
+  "const __ksGetTextDecoder = TextDecoder;\n" +
+  "const __ksGetTextDecode = TextDecoder.prototype.decode;\n" +
+  "const __ksGetDefineProp = Object.defineProperty;\n" +
+  "function __ksGetMakeDecoder() {\n" +
+  "    const dec = new __ksGetTextDecoder('utf-8', { ignoreBOM: true });\n" +
+  "    __ksGetDefineProp(dec, 'decode', { value: __ksGetTextDecode });\n" +
+  "    return dec;\n" +
+  "}\n" +
   "const __ksAsciiBufs = Array.from({ length: 25 }, (_, n) => new Array(n).fill(0));\n";
 
 const GET_STRING_REPLACEMENT = `function getStringFromWasm0(ptr, len) {
@@ -52,8 +61,10 @@ const GET_STRING_REPLACEMENT = `function getStringFromWasm0(ptr, len) {
             if (i === len) return __ksStrReflectApply(__ksFromCharCode, null, arr);
         }
     }
-    return decodeText(mem.subarray(ptr, ptr + len));
+    return decodeText(new __ksGetUint8Array(wasm.memory.buffer, ptr, len));
 }`;
+
+const DECODER_CREATE = "new TextDecoder('utf-8', { ignoreBOM: true })";
 
 /** @param {string} source @returns {string} */
 export function rewriteGetStringFromWasm(source) {
@@ -62,12 +73,17 @@ export function rewriteGetStringFromWasm(source) {
   if (at < 0 || source.indexOf(GET_STRING_TARGET, at + GET_STRING_TARGET.length) >= 0) {
     throw new Error("expected exactly one generated getStringFromWasm0 function");
   }
-  return (
-    GET_STRING_PREAMBLE +
+  if (!source.includes(DECODER_CREATE)) {
+    throw new Error("expected generated TextDecoder creation sites");
+  }
+  const replaced = (
     source.slice(0, at) +
     GET_STRING_REPLACEMENT +
     source.slice(at + GET_STRING_TARGET.length)
-  );
+  )
+    .split(DECODER_CREATE)
+    .join("__ksGetMakeDecoder()");
+  return GET_STRING_PREAMBLE + replaced;
 }
 
 export const PASS_STRING_FAST_MARKER = "// PASS-STRING-FAST-MARKER-v1";
@@ -132,6 +148,22 @@ const FINALIZE_INIT_RESET = "    cachedUint8ArrayMemory0 = null;\n";
 const PASS_STRING_PREAMBLE =
   "// PASS-STRING-FAST-MARKER-v1 — see scripts/wasm-str-glue.mjs\n" +
   "const __ksPassUint8Array = Uint8Array;\n" +
+  "const __ksPassReflectApply = Reflect.apply;\n" +
+  "const __ksPassStringSlice = String.prototype.slice;\n" +
+  "const __ksPassUint8ArraySet = Uint8Array.prototype.set;\n" +
+  "const __ksPassLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length').get;\n" +
+  "const __ksPassTextEncoder = TextEncoder;\n" +
+  "const __ksPassTextEncode = TextEncoder.prototype.encode;\n" +
+  "const __ksPassTextEncodeInto = TextEncoder.prototype.encodeInto;\n" +
+  "const __ksPassDefineProp = Object.defineProperty;\n" +
+  "function __ksPassMakeEncoder() {\n" +
+  "    const enc = new __ksPassTextEncoder();\n" +
+  "    __ksPassDefineProp(enc, 'encode', { value: __ksPassTextEncode });\n" +
+  "    if (typeof __ksPassTextEncodeInto === 'function') {\n" +
+  "        __ksPassDefineProp(enc, 'encodeInto', { value: __ksPassTextEncodeInto });\n" +
+  "    }\n" +
+  "    return enc;\n" +
+  "}\n" +
   "let __ksEncBuf = null;\n" +
   "let __ksEncPtr = -1;\n" +
   "let __ksEncCap = -1;\n" +
@@ -156,13 +188,15 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
     }
     if (realloc === undefined) {
         const buf = cachedTextEncoder.encode(arg);
-        const ptr = malloc(buf.length, 1) >>> 0;
-        getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
-        WASM_VECTOR_LEN = buf.length;
+        const bufLen = __ksPassReflectApply(__ksPassLengthGetter, buf, []);
+        const ptr = malloc(bufLen, 1) >>> 0;
+        const view = new __ksPassUint8Array(wasm.memory.buffer, ptr, bufLen);
+        __ksPassReflectApply(__ksPassUint8ArraySet, view, [buf]);
+        WASM_VECTOR_LEN = bufLen;
         return ptr;
     }
-
-    if (len > 20 && len <= 65536 && (len > 256 || arg.charCodeAt(0) > 0x7F)) {
+    // Longer strings start at one byte per unit: a spare 2 * len splits the heap around them.
+    if (len > 20 && len <= 4096 && (len > 256 || arg.charCodeAt(0) > 0x7F)) {
         const cap = len * 3;
         const ptr = malloc(cap, 1) >>> 0;
         const ret = cachedTextEncoder.encodeInto(arg, __ksGetEncodeView(ptr, cap));
@@ -177,7 +211,7 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
         const mem = getUint8ArrayMemory0();
         for (; offset < len; offset++) {
             const code = arg.charCodeAt(offset);
-            if (code > 0x7F) break;
+            if (code < 0 || code > 0x7F) break;
             mem[ptr + offset] = code;
         }
         read = offset;
@@ -189,22 +223,22 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
         const mem = getUint8ArrayMemory0();
         for (; offset < 64; offset++) {
             const code = arg.charCodeAt(offset);
-            if (code > 0x7F) break;
+            if (code < 0 || code > 0x7F) break;
             mem[ptr + offset] = code;
         }
         read = offset;
         if (offset === 64) {
-            const ret = cachedTextEncoder.encodeInto(arg, mem.subarray(ptr, ptr + len));
+            const ret = cachedTextEncoder.encodeInto(arg, new __ksPassUint8Array(wasm.memory.buffer, ptr, len));
             read = ret.read;
             offset = ret.written;
         }
     }
     if (read !== arg.length) {
         if (read !== 0) {
-            arg = arg.slice(read);
+            arg = __ksPassReflectApply(__ksPassStringSlice, arg, [read]);
         }
         ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
-        const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+        const view = new __ksPassUint8Array(wasm.memory.buffer, ptr + offset, len - offset);
         const ret = cachedTextEncoder.encodeInto(arg, view);
         offset += ret.written;
         ptr = realloc(ptr, len, offset, 1) >>> 0;
@@ -213,6 +247,9 @@ const PASS_STRING_REPLACEMENT = `function passStringToWasm0(arg, malloc, realloc
     WASM_VECTOR_LEN = offset;
     return ptr;
 }`;
+
+const ENCODER_CREATE = "const cachedTextEncoder = new TextEncoder();";
+const ENCODER_FALLBACK_SET = "        view.set(buf);";
 
 /** @param {string} source @returns {string} */
 export function rewritePassStringToWasm(source) {
@@ -228,11 +265,159 @@ export function rewritePassStringToWasm(source) {
   ) {
     throw new Error("expected exactly one cachedUint8ArrayMemory0 reset in finalize init");
   }
+  if (source.indexOf(ENCODER_CREATE) < 0) {
+    throw new Error("expected generated cachedTextEncoder creation");
+  }
+  if (source.indexOf(ENCODER_FALLBACK_SET) < 0) {
+    throw new Error("expected generated encodeInto fallback view.set");
+  }
   const resetReplacement =
     FINALIZE_INIT_RESET + "    __ksEncBuf = null;\n    __ksEncView = null;\n";
   const replaced = source
     .slice(0, at)
     .concat(PASS_STRING_REPLACEMENT, source.slice(at + PASS_STRING_TARGET.length))
-    .replace(FINALIZE_INIT_RESET, resetReplacement);
+    .replace(FINALIZE_INIT_RESET, resetReplacement)
+    .replace(ENCODER_CREATE, "const cachedTextEncoder = __ksPassMakeEncoder();")
+    .replace(
+      ENCODER_FALLBACK_SET,
+      "        __ksPassReflectApply(__ksPassUint8ArraySet, view, [buf]);",
+    );
   return PASS_STRING_PREAMBLE + replaced;
+}
+
+export const ARRAY_GLUE_MARKER = "// ARRAY-GLUE-MARKER-v1";
+
+const ARRAY_GLUE_PREAMBLE = `// ARRAY-GLUE-MARKER-v1 — see scripts/wasm-str-glue.mjs
+const __ksArrApply = Reflect.apply, __ksArrDef = Object.defineProperty, __ksArrSet = Uint8Array.prototype.set;
+const __ksArrU8 = Uint8Array, __ksArrU16 = Uint16Array, __ksArrU32 = Uint32Array, __ksArrI32 = Int32Array, __ksArrF32 = Float32Array, __ksArrF64 = Float64Array;
+const __ksArrDV = DataView;
+const __ksArrCrypto = globalThis.crypto, __ksArrRandom = __ksArrCrypto ? __ksArrCrypto.getRandomValues : null;
+// A getter or method that a page replaced on a prototype would get wasm memory as its receiver, so
+// the objects that reach wasm memory or the handle table carry the native ones as their own.
+const __ksArrDescs = (proto, names) => names.filter((n) => n !== 'constructor' && Object.hasOwn(proto, n))
+    .map((n) => [n, Object.setPrototypeOf(Object.getOwnPropertyDescriptor(proto, n), null)]);
+const __ksArrAll = (proto) => __ksArrDescs(proto, Object.getOwnPropertyNames(proto));
+const __ksArrDvDescs = __ksArrAll(DataView.prototype), __ksArrMemDescs = __ksArrAll(WebAssembly.Memory.prototype);
+const __ksArrTableDescs = __ksArrAll(WebAssembly.Table.prototype), __ksArrBufDescs = __ksArrDescs(ArrayBuffer.prototype, ['detached']);
+const __ksArrViewDescs = __ksArrDescs(Object.getPrototypeOf(Uint8Array.prototype), ['byteLength']);
+function __ksArrPin(obj, descs) {
+    for (let i = 0; i < descs.length; i++) __ksArrDef(obj, descs[i][0], descs[i][1]);
+    return obj;
+}
+function __ksArrPinExports(exports) {
+    __ksArrPin(exports.memory, __ksArrMemDescs);
+    if (exports.__wbindgen_externrefs) __ksArrPin(exports.__wbindgen_externrefs, __ksArrTableDescs);
+}
+function __ksArrMakeDataView(buf) {
+    return __ksArrPin(new __ksArrDV(__ksArrPin(buf, __ksArrBufDescs)), __ksArrDvDescs);
+}
+function __ksArrCopy(ctor, view) { return new ctor(view); }
+`;
+
+const ARRAY_SUFFIXES = ["U8", "U16", "U32", "I32", "F32", "F64"];
+/** @param {string} source @returns {string} */
+export function rewriteArrayGlue(source) {
+  if (source.includes(ARRAY_GLUE_MARKER)) return source;
+  let out = source;
+  const getterRe =
+    /function getArray(U8|U16|U32|I32|F32|F64)FromWasm0\(ptr, len\) \{\s*ptr = ptr >>> 0;\s*return get(?:Uint8|Uint16|Uint32|Int32|Float32|Float64)ArrayMemory0\(\)\.subarray\(ptr \/ \d+, ptr \/ \d+ \+ len\);\s*\}/g;
+  const getterCounts = {};
+  out = out.replace(getterRe, (_, type) => {
+    getterCounts[type] = (getterCounts[type] ?? 0) + 1;
+    return `function getArray${type}FromWasm0(ptr, len) {\n    ptr = ptr >>> 0;\n    return new __ksArr${type}(wasm.memory.buffer, ptr, len);\n}`;
+  });
+  for (const type of ARRAY_SUFFIXES) {
+    if (source.includes(`function getArray${type}FromWasm0(`) && getterCounts[type] !== 1) {
+      throw new Error(`expected generated getArray${type}FromWasm0 to be rewritten`);
+    }
+  }
+  const sliceRe = /getArray(U8|U16|U32|I32|F32|F64)FromWasm0\(([^()]*)\)\.slice\(\)/g;
+  out = out.replace(
+    sliceRe,
+    (_, type, args) => `__ksArrCopy(__ksArr${type}, getArray${type}FromWasm0(${args}))`,
+  );
+  if (/getArray(?:U8|U16|U32|I32|F32|F64)FromWasm0\([^()]*\)\.slice\(\)/.test(out)) {
+    throw new Error("expected generated getArray*FromWasm0 slice copies to be rewritten");
+  }
+  const setRe =
+    /(get(?:Uint8|Uint16|Uint32|Int32|Float32|Float64)ArrayMemory0\(\))\.set\(arg, (ptr \/ \d+)\);/g;
+  out = out.replace(
+    setRe,
+    (_, mem, offset) => `__ksArrApply(__ksArrSet, ${mem}, [arg, ${offset}]);`,
+  );
+  for (const match of out.match(
+    /function passArray(?!JsValue)\w+ToWasm0\(arg, malloc\) \{[\s\S]*?\}/g,
+  ) ?? []) {
+    if (!match.includes("Apply(") || match.includes(".set("))
+      throw new Error("expected generated passArray*ToWasm0 memory writes to be rewritten");
+  }
+  if (source.includes("function getDataViewMemory0()")) {
+    const dvRe = /cachedDataViewMemory0 = new DataView\(wasm\.memory\.buffer\);/g;
+    if ((out.match(dvRe) ?? []).length !== 1)
+      throw new Error("expected generated cached DataView creation to be rewritten");
+    out = out.replace(dvRe, "cachedDataViewMemory0 = __ksArrMakeDataView(wasm.memory.buffer);");
+  }
+  const cacheRe =
+    /(cached(Uint8|Uint16|Uint32|Int32|Float32|Float64)ArrayMemory0 = )new \w+\(wasm\.memory\.buffer\);/g;
+  out = out.replace(cacheRe, (_, target, type) => {
+    const ctor = `__ksArr${type.replace(/^(\w)\D*/, "$1")}`;
+    return `${target}__ksArrPin(new ${ctor}(wasm.memory.buffer), __ksArrViewDescs);`;
+  });
+  if (/ArrayMemory0 = new /.test(out))
+    throw new Error("expected generated cached memory views to be rewritten");
+  if (source.includes("function __wbg_finalize_init(")) {
+    const exportsLine = "    wasm = instance.exports;\n";
+    if (out.split(exportsLine).length !== 2)
+      throw new Error("expected generated __wbg_finalize_init to be rewritten");
+    out = out.replace(exportsLine, `${exportsLine}    __ksArrPinExports(wasm);\n`);
+  }
+  // Only Safari needs the count of decoded bytes, and reading it asks the view for its length.
+  if (source.includes("function decodeText(bytes)")) {
+    const decodeRe =
+      /(function decodeText\(bytes\) \{\n)    numBytesDecoded \+= bytes\.length;\n    if \([^\n]*\{\n(?:        [^\n]*\n)+    \}\n/;
+    if (!decodeRe.test(out)) throw new Error("expected generated decodeText to be rewritten");
+    out = out.replace(decodeRe, "$1");
+  }
+  const imports = [
+    [
+      /stringFromLatin1\(getArrayU8FromWasm0\(arg0, arg1\)\)/g,
+      "stringFromUtf16(__ksArrCopy(__ksArrU16, getArrayU8FromWasm0(arg0, arg1)))",
+      "stringFromUtf16(__ksArrCopy(__ksArrU16, getArrayU8FromWasm0(arg0, arg1)))",
+    ],
+    [
+      /stringFromUtf16\(getArrayU16FromWasm0\(arg0, arg1\)\)/g,
+      "stringFromUtf16(__ksArrCopy(__ksArrU16, getArrayU16FromWasm0(arg0, arg1)))",
+      "stringFromUtf16(__ksArrCopy(__ksArrU16, getArrayU16FromWasm0(arg0, arg1)))",
+    ],
+    // The page's `crypto` is a proxy, which the native method refuses as its receiver.
+    [
+      /arg0\.getRandomValues\(arg1\);/g,
+      "__ksArrApply(__ksArrRandom, __ksArrCrypto, [arg1]);",
+      "__ksArrApply(__ksArrRandom, __ksArrCrypto, [arg1]);",
+    ],
+    [
+      /(__wbg_prototypesetcall_[0-9a-f]+: function\(arg0, arg1, arg2\) \{\n\s*)Uint8Array\.prototype\.set\.call\(getArrayU8FromWasm0\(arg0, arg1\), arg2\);/g,
+      "$1__ksArrApply(__ksArrSet, getArrayU8FromWasm0(arg0, arg1), [arg2]);",
+      "__ksArrApply(__ksArrSet, getArrayU8FromWasm0(arg0, arg1), [arg2]);",
+    ],
+    [
+      /(__wbg_new_from_slice_[0-9a-f]+: function\(arg0, arg1\) \{\n\s*const ret = )new Uint8Array\(getArrayU8FromWasm0\(arg0, arg1\)\);/g,
+      "$1new __ksArrU8(getArrayU8FromWasm0(arg0, arg1));",
+      "new __ksArrU8(getArrayU8FromWasm0(arg0, arg1));",
+    ],
+    [
+      /(__wbg_getRandomValues_[0-9a-f]+: function\(arg0, arg1\) \{\n\s*)globalThis\.crypto\.getRandomValues\(getArrayU8FromWasm0\(arg0, arg1\)\);/g,
+      "$1__ksArrApply(__ksArrRandom, __ksArrCrypto, [getArrayU8FromWasm0(arg0, arg1)]);",
+      "__ksArrApply(__ksArrRandom, __ksArrCrypto, [getArrayU8FromWasm0(arg0, arg1)]);",
+    ],
+  ];
+  for (const [re, to, needle] of imports) {
+    const hits = source.match(re) ?? [];
+    out = out.replace(re, to);
+    if (hits.length > 0 && !out.includes(needle))
+      throw new Error("expected generated wasm memory view import to be rewritten");
+  }
+  if (/stringFrom(?:Latin1|Utf16)\(getArray/.test(out))
+    throw new Error("expected generated string imports to copy their units");
+  return ARRAY_GLUE_PREAMBLE + out;
 }

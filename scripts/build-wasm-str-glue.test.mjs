@@ -8,7 +8,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { rewriteGetStringFromWasm, rewritePassStringToWasm } from "./wasm-str-glue.mjs";
+import {
+  rewriteArrayGlue,
+  rewriteGetStringFromWasm,
+  rewritePassStringToWasm,
+} from "./wasm-str-glue.mjs";
 
 const GENERATED_GLUE = `let cachedDataViewMemory0 = null;
 let cachedFloat32ArrayMemory0 = null;
@@ -84,6 +88,24 @@ function passStringToWasm0(arg, malloc, realloc) {
     WASM_VECTOR_LEN = offset;
     return ptr;
 }
+function getArrayU8FromWasm0(ptr, len) { ptr = ptr >>> 0; return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len); }
+function getArrayU16FromWasm0(ptr, len) { ptr = ptr >>> 0; return getUint16ArrayMemory0().subarray(ptr / 2, ptr / 2 + len); }
+function getUint16ArrayMemory0() {
+    if (cachedUint16ArrayMemory0 === null || cachedUint16ArrayMemory0.byteLength === 0) {
+        cachedUint16ArrayMemory0 = new Uint16Array(wasm.memory.buffer);
+    }
+    return cachedUint16ArrayMemory0;
+}
+function stringFromUtf16(units) { return units.length > 32 ? new TextDecoder('utf-16le').decode(units) : String.fromCharCode.apply(null, units); }
+function stringFromLatin1(bytes) { return bytes.length > 32 ? stringFromUtf16(new Uint16Array(bytes)) : String.fromCharCode.apply(null, bytes); }
+function getFromExternrefTable0(idx) { return wasm.__wbindgen_externrefs.get(idx); }
+function getDataViewMemory0() {
+    if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || (cachedDataViewMemory0.buffer.detached === undefined && cachedDataViewMemory0.buffer !== wasm.memory.buffer)) {
+        cachedDataViewMemory0 = new DataView(wasm.memory.buffer);
+    }
+    return cachedDataViewMemory0;
+}
+function passArray8ToWasm0(arg, malloc) { const ptr = malloc(arg.length * 1, 1) >>> 0; getUint8ArrayMemory0().set(arg, ptr / 1); WASM_VECTOR_LEN = arg.length; return ptr; }
 
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 cachedTextDecoder.decode();
@@ -145,6 +167,14 @@ export function __ksTestPassString(arg, malloc, realloc) {
   const ptr = passStringToWasm0(arg, malloc, realloc);
   return { ptr, len: WASM_VECTOR_LEN };
 }
+export function __ksTestGetArrayU8(ptr, len) { return getArrayU8FromWasm0(ptr, len); }
+export function __ksTestLatin1(arg0, arg1) { return stringFromLatin1(getArrayU8FromWasm0(arg0, arg1)); }
+export function __ksTestUtf16(arg0, arg1) { return stringFromUtf16(getArrayU16FromWasm0(arg0, arg1)); }
+export function __ksTestHandle(idx) { return getFromExternrefTable0(idx); }
+export function __ksTestSliceU8(ptr, len) { return getArrayU8FromWasm0(ptr, len).slice(); }
+export function __ksTestPassArray8(arg, malloc) { const ptr = passArray8ToWasm0(arg, malloc); return { ptr, len: WASM_VECTOR_LEN }; }
+export function __ksTestDataViewSetU32(offset, value) { getDataViewMemory0().setUint32(offset, value, true); }
+export function __ksTestDataViewGetU32(offset) { return getDataViewMemory0().getUint32(offset, true); }
 `;
 
 const dir = mkdtempSync(join(tmpdir(), "wasm-str-glue-"));
@@ -152,7 +182,9 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 const fixturePath = join(dir, "fixture.mjs");
 writeFileSync(
   fixturePath,
-  rewritePassStringToWasm(rewriteGetStringFromWasm(GENERATED_GLUE)) + FIXTURE_EXPORTS,
+  rewriteArrayGlue(
+    rewritePassStringToWasm(rewriteGetStringFromWasm(GENERATED_GLUE + FIXTURE_EXPORTS)),
+  ),
 );
 const glue = await import(pathToFileURL(fixturePath).href);
 
@@ -386,10 +418,196 @@ test("passStringToWasm0 refreshes its cached encode view after memory growth", (
   assert.equal(new TextDecoder().decode(written), "b".repeat(32));
 });
 
+test("rewritten string glue ignores replaced prototypes after load", (t) => {
+  const memory = new WebAssembly.Memory({ initial: 2 });
+  initModule(memory);
+  const alloc = makeAllocator(memory);
+  const cases = [];
+  for (const length of [0, 20, 21, 256, 257, 65537]) {
+    cases.push(asciiString(length), "\u4e2d".repeat(length), "\u{1F600}".repeat(length));
+  }
+  const saved = {
+    encodeInto: TextEncoder.prototype.encodeInto,
+    decode: TextDecoder.prototype.decode,
+    subarray: Uint8Array.prototype.subarray,
+    constructor: Uint8Array.prototype.constructor,
+    slice: String.prototype.slice,
+  };
+  t.after(() => {
+    TextEncoder.prototype.encodeInto = saved.encodeInto;
+    TextDecoder.prototype.decode = saved.decode;
+    Uint8Array.prototype.subarray = saved.subarray;
+    Uint8Array.prototype.constructor = saved.constructor;
+    String.prototype.slice = saved.slice;
+  });
+  const touched = [];
+  const tamper = (name) => () => {
+    touched.push(name);
+    throw new Error(`tampered ${name}`);
+  };
+  TextEncoder.prototype.encodeInto = tamper("encodeInto");
+  TextDecoder.prototype.decode = tamper("decode");
+  Uint8Array.prototype.subarray = tamper("subarray");
+  Uint8Array.prototype.constructor = tamper("constructor");
+  String.prototype.slice = tamper("slice");
+  const results = [];
+  for (const text of cases) {
+    alloc.reset();
+    const result = glue.__ksTestPassString(text, alloc.malloc, alloc.realloc);
+    const actual = new Uint8Array(new Uint8Array(memory.buffer, result.ptr, result.len));
+    const decoded = glue.__ksTestGetString(result.ptr, result.len);
+    results.push({ text, actual, decoded, len: result.len });
+    alloc.free(result.ptr);
+  }
+  assert.deepEqual(touched, []);
+  for (const { text, actual, decoded, len } of results) {
+    const expected = encoder.encode(text);
+    assert.equal(len, expected.length, `encoded length ${text.length}`);
+    assert.deepEqual(actual, expected, `bytes ${text.length}`);
+    assert.equal(decoded, text, `decoded ${text.length}`);
+  }
+});
+
+/** Uses `module` while the getters and methods that could see wasm memory are replaced, and returns
+ *  the names of those that did. */
+function namesThatSawMemory(module) {
+  const memory = new WebAssembly.Memory({ initial: 2 });
+  const table = new WebAssembly.Table({ initial: 2, element: "externref" });
+  const { buffer } = memory;
+  table.set(1, "handle");
+  new Uint8Array(buffer).set(encoder.encode("a".repeat(40)), 64);
+  new Uint16Array(buffer).fill(0x4e2d, 128, 168);
+  module.__ksTestFinalizeInit({ memory, __wbindgen_externrefs: table, __wbindgen_start() {} });
+  const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+  const targets = [
+    [typedArray, "byteLength"],
+    [typedArray, "length"],
+    [typedArray, "subarray"],
+    [DataView.prototype, "buffer"],
+    [DataView.prototype, "getUint32"],
+    [ArrayBuffer.prototype, "detached"],
+    [WebAssembly.Memory.prototype, "buffer"],
+    [WebAssembly.Table.prototype, "get"],
+    [TextDecoder.prototype, "decode"],
+  ];
+  const saved = targets.map(([proto, key]) => Object.getOwnPropertyDescriptor(proto, key));
+  const arrayBuffer = Object.getOwnPropertyDescriptor(typedArray, "buffer").get;
+  const reachesMemory = (value) => {
+    if (value === memory || value === table || value === buffer || value instanceof DataView)
+      return true;
+    return ArrayBuffer.isView(value) && Reflect.apply(arrayBuffer, value, []) === buffer;
+  };
+  const seen = new Set();
+  const spy = (key, original) =>
+    function (...args) {
+      if (reachesMemory(this) || args.some(reachesMemory)) seen.add(key);
+      return Reflect.apply(original, this, args);
+    };
+  const results = [];
+  targets.forEach(([proto, key], i) => {
+    const desc = { ...saved[i] };
+    if (desc.get) desc.get = spy(key, desc.get);
+    else desc.value = spy(key, desc.value);
+    Object.defineProperty(proto, key, desc);
+  });
+  try {
+    for (let round = 0; round < 2; round++) {
+      results.push(
+        module.__ksTestGetString(64, 40),
+        module.__ksTestLatin1(64, 8),
+        module.__ksTestLatin1(64, 40),
+      );
+      results.push(
+        module.__ksTestUtf16(256, 8),
+        module.__ksTestUtf16(256, 40),
+        module.__ksTestHandle(1),
+      );
+      module.__ksTestDataViewSetU32(1024, 7);
+      results.push(module.__ksTestDataViewGetU32(1024));
+    }
+  } finally {
+    targets.forEach(([proto, key], i) => Object.defineProperty(proto, key, saved[i]));
+  }
+  const round = [
+    "a".repeat(40),
+    "a".repeat(8),
+    "a".repeat(40),
+    "\u4e2d".repeat(8),
+    "\u4e2d".repeat(40),
+    "handle",
+    7,
+  ];
+  assert.deepEqual(results, [...round, ...round]);
+  return [...seen].sort();
+}
+
+test("no replaced getter or method sees wasm memory or the handle table", async () => {
+  assert.deepEqual(namesThatSawMemory(glue), []);
+  const rawPath = join(dir, "raw.mjs");
+  writeFileSync(rawPath, GENERATED_GLUE + FIXTURE_EXPORTS);
+  const raw = await import(pathToFileURL(rawPath).href);
+  assert.deepEqual(namesThatSawMemory(raw), [
+    "buffer",
+    "byteLength",
+    "decode",
+    "detached",
+    "get",
+    "getUint32",
+    "length",
+    "subarray",
+  ]);
+});
+
 test("rewrites are idempotent and reject malformed glue", () => {
-  const once = rewritePassStringToWasm(rewriteGetStringFromWasm(GENERATED_GLUE));
+  const once = rewriteArrayGlue(rewritePassStringToWasm(rewriteGetStringFromWasm(GENERATED_GLUE)));
   assert.equal(rewriteGetStringFromWasm(once), once);
   assert.equal(rewritePassStringToWasm(once), once);
+  assert.equal(rewriteArrayGlue(once), once);
   assert.throws(() => rewriteGetStringFromWasm("function other() {}"), /getStringFromWasm0/);
   assert.throws(() => rewritePassStringToWasm("function other() {}"), /passStringToWasm0/);
+  const bad = GENERATED_GLUE.replace(
+    "getUint8ArrayMemory0().set(arg, ptr / 1)",
+    "getUint8ArrayMemory0().set(arg, 0)",
+  );
+  assert.throws(() => rewriteArrayGlue(bad), /passArray/);
+});
+test("rewritten array glue ignores replaced prototypes after load", (t) => {
+  const memory = new WebAssembly.Memory({ initial: 2 });
+  initModule(memory);
+  const alloc = makeAllocator(memory);
+  const targets = [
+    Uint8Array.prototype,
+    Uint8Array.prototype,
+    Uint8Array.prototype,
+    Uint8Array.prototype,
+    DataView.prototype,
+    DataView.prototype,
+  ];
+  const keys = ["set", "subarray", "slice", "constructor", "setUint32", "getUint32"];
+  const saved = keys.map((key, i) => targets[i][key]);
+  t.after(() =>
+    keys.forEach((key, i) => {
+      targets[i][key] = saved[i];
+    }),
+  );
+  const touched = [];
+  const tamper = (name) => () => {
+    touched.push(name);
+    throw new Error(`tampered ${name}`);
+  };
+  keys.forEach((key, i) => {
+    targets[i][key] = tamper(key);
+  });
+  const view = glue.__ksTestGetArrayU8(64, 4);
+  assert.equal(view.buffer, memory.buffer);
+  assert.equal(view.byteOffset, 64);
+  const passed = glue.__ksTestPassArray8([1, 2, 3, 4], alloc.malloc);
+  assert.deepEqual([...new Uint8Array(memory.buffer, passed.ptr, passed.len)], [1, 2, 3, 4]);
+  const copy = glue.__ksTestSliceU8(passed.ptr, 4);
+  new Uint8Array(memory.buffer)[passed.ptr] = 99;
+  assert.notEqual(copy[0], 99);
+  assert.notEqual(copy.buffer, memory.buffer);
+  glue.__ksTestDataViewSetU32(128, 0x12345678);
+  assert.equal(glue.__ksTestDataViewGetU32(128), 0x12345678);
+  assert.deepEqual(touched, []);
 });
