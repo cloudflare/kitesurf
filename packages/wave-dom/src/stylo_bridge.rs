@@ -279,14 +279,15 @@ fn current_doc_ptr() -> Option<NonNull<Document>> {
 }
 
 /// Restores the previous thread-local current document on drop.
-pub struct DocGuard {
+pub struct DocGuard<'doc> {
     inner: CellGuard<Option<NonNull<Document>>>,
     epoch: CellGuard<u32>,
+    marker: PhantomData<&'doc Document>,
 }
 
-impl DocGuard {
+impl<'doc> DocGuard<'doc> {
     /// Bind `doc` as the current document for the lifetime of this guard.
-    pub fn set(doc: &Document) -> Self {
+    pub fn set(doc: &'doc Document) -> Self {
         let ptr = NonNull::from(doc);
         let epoch = if CURRENT_DOC.with(Cell::get) == Some(ptr) {
             CURRENT_DOC_EPOCH.with(Cell::get)
@@ -300,6 +301,7 @@ impl DocGuard {
         Self {
             inner: CellGuard::enter(&CURRENT_DOC, Some(ptr)),
             epoch: CellGuard::enter(&CURRENT_DOC_EPOCH, epoch),
+            marker: PhantomData,
         }
     }
 
@@ -310,7 +312,7 @@ impl DocGuard {
     }
 }
 
-impl Drop for DocGuard {
+impl Drop for DocGuard<'_> {
     fn drop(&mut self) {
         self.inner.restore();
         self.epoch.restore();
@@ -492,7 +494,7 @@ fn lang_tag_matches(lang: &str, arg: &str) -> bool {
 impl<'a> WaveNode<'a> {
     /// Create a node handle for `id`.
     #[inline]
-    pub fn new(id: NodeId) -> Self {
+    pub(crate) fn new(id: NodeId) -> Self {
         handle(id)
     }
 
@@ -508,8 +510,8 @@ impl<'a> WaveNode<'a> {
                 "WaveNode used with a different document guard"
             );
         }
-        // SAFETY: DocGuard pins the document for the whole call and handles never
-        // escape that call, so the pointer is live for the returned lifetime.
+        // SAFETY: CURRENT_DOC is set only while a DocGuard borrows the document, so the
+        // pointer is live here. Callers must not keep a result after that guard drops.
         unsafe { ptr.as_ref() }
     }
 

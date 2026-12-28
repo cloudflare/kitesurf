@@ -738,10 +738,10 @@ impl DomHandle {
                 let lock = doc.shared_lock();
                 let guard = lock.read();
                 let guards = ::style::shared_lock::StylesheetGuards::same(&guard);
-                let _doc_guard = wave_dom::stylo_bridge::DocGuard::set(&doc);
+                let doc_guard = wave_dom::stylo_bridge::DocGuard::set(&doc);
                 doc.stylist().lazily_compute_pseudo_element_style(
                     &guards,
-                    wave_dom::stylo_bridge::WaveNode::new(node),
+                    doc_guard.node(node),
                     &pseudo_enum,
                     RuleInclusion::All,
                     &primary,
