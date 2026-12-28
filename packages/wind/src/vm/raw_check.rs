@@ -22,6 +22,7 @@ pub(in crate::vm) struct SavedState {
     regs_len: usize,
     frame_base: usize,
     frame_end: usize,
+    frame_depth: usize,
     code_ptr: usize,
     code_len: usize,
 }
@@ -33,6 +34,7 @@ impl SavedState {
         regs_len: 0,
         frame_base: 0,
         frame_end: 0,
+        frame_depth: 0,
         code_ptr: 0,
         code_len: 0,
     };
@@ -95,6 +97,7 @@ fn set_active_with_code(vm: &Vm, frame: &CallFrame, code_ptr: usize, code_len: u
         regs_len: vm.regs.len(),
         frame_base: frame.reg_base() as usize,
         frame_end: frame.reg_end() as usize,
+        frame_depth: vm.frames.len(),
         code_ptr,
         code_len,
     });
@@ -185,14 +188,18 @@ pub(in crate::vm) fn note_regs_change(vm: &Vm) {
 }
 
 /// Updates the tracked frame end after `claim_registers` extends the top frame.
-/// Keeps the active VM's register bounds aligned with `frame.reg_end()`.
+/// Ignores newly pushed frames that have not entered `run_bytecode` yet.
 #[inline(never)]
 pub(in crate::vm) fn note_frame_reg_end(vm: &Vm) {
     let mut state = STATE.with(Cell::get);
     if state.vm_addr == core::ptr::from_ref(vm).addr() {
         state.regs_ptr = vm.regs.as_ptr().addr();
         state.regs_len = vm.regs.len();
-        state.frame_end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
+        if vm.frames.len() == state.frame_depth
+            && let Some(frame) = vm.frames.last()
+        {
+            state.frame_end = frame.reg_end() as usize;
+        }
         store(state);
     }
 }
@@ -285,6 +292,45 @@ pub(in crate::vm) fn check_code_word(ipc: *const u32, offset: u32) {
         valid,
         "stale or out-of-bounds code word: ipc={addr:#x}, offset={offset}, \
          start={start:#x}, active={active:#x}, len={len}",
+    );
+}
+
+/// Verifies `pc` lies inside the top frame's live resident `code` slice and matches active state.
+/// Catches evicted, moved, misaligned, cross-chunk, or out-of-bounds instruction fetches.
+#[inline(never)]
+pub(in crate::vm) fn check_code_ptr(vm: &Vm, pc: *const u32) {
+    let addr = pc.addr();
+    let active_body = super::slot::active_body();
+    let active_code = super::slot::active_code();
+    let state = STATE.with(Cell::get);
+    let valid = vm.frames.last().is_some_and(|frame| {
+        let Some(body) = vm.chunks.get(frame.chunk()).and_then(|c| c.as_resident()) else {
+            return false;
+        };
+        let body_addr = core::ptr::from_ref(body).addr();
+        let start = body.code.as_ptr().addr();
+        let len = body.code.len();
+        let delta = addr.wrapping_sub(start);
+        let state_matches = state.vm_addr == core::ptr::from_ref(vm).addr()
+            && state.regs_ptr == vm.regs.as_ptr().addr()
+            && state.regs_len == vm.regs.len()
+            && state.frame_base == frame.reg_base() as usize
+            && state.frame_end == frame.reg_end() as usize
+            && state.frame_depth == vm.frames.len()
+            && state.code_ptr == start
+            && state.code_len == len;
+        body_addr == active_body
+            && frame.body() == active_body
+            && start == active_code
+            && state_matches
+            && addr >= start
+            && delta.is_multiple_of(size_of::<u32>())
+            && (delta / size_of::<u32>()) < len
+    });
+    assert!(
+        valid,
+        "stale or out-of-bounds instruction pointer: pc={addr:#x}, \
+         active_code={active_code:#x}, active_body={active_body:#x}",
     );
 }
 

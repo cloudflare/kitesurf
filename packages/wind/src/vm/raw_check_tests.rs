@@ -501,3 +501,98 @@ fn word_after_panics_on_stale_misaligned_oob_and_inactive() {
         slot::set_active_frame(0, 0, 0, 0);
     });
 }
+
+#[test]
+fn check_code_ptr_panics_on_oob_misaligned_evicted_stale_and_other_vm() {
+    slot::with_active_frame_guard(|| {
+        let mut realm = Realm::new().expect("realm");
+        realm
+            .vm
+            .eval_source(
+                "var __a = function a(x) { return x + 1; }; \
+                 var __b = function b(x) { return x + 2; }; __a(1); __b(1); 0",
+                &mut DefaultHost,
+            )
+            .expect("eval");
+        let closure_a = global_object(&mut realm.vm, "__a");
+        let closure_b = global_object(&mut realm.vm, "__b");
+        let (chunk_a, body_a, code_a, upvals_a, len_a) = closure_info(&mut realm.vm, closure_a);
+        let (_, _, code_b, _, _) = closure_info(&mut realm.vm, closure_b);
+        assert_ne!(code_a, code_b);
+        let vm = &mut realm.vm;
+        let code_a_len = vm.chunk_body(chunk_a).expect("resident").code.len();
+        vm.claim_registers(4);
+        let frame_a = CallFrame::new(
+            chunk_a,
+            closure_a,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u16::MAX,
+            4,
+            len_a,
+            upvals_a,
+            body_a,
+        );
+        vm.frames.push(frame_a);
+        let pc_a = Resume::at(vm, &frame_a).pc;
+        raw_check::check_code_ptr(vm, pc_a);
+        raw_check::check_code_ptr(vm, pc_a.wrapping_add(code_a_len - 1));
+
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| raw_check::check_code_ptr(
+                vm,
+                pc_a.wrapping_add(code_a_len)
+            )))
+            .is_err()
+        );
+
+        let unaligned = core::ptr::with_exposed_provenance::<u32>(code_a + 1);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| raw_check::check_code_ptr(
+                vm, unaligned
+            )))
+            .is_err()
+        );
+
+        let pc_b = core::ptr::with_exposed_provenance::<u32>(code_b);
+        assert!(catch_unwind(AssertUnwindSafe(|| raw_check::check_code_ptr(vm, pc_b))).is_err());
+
+        slot::set_active_frame(body_a, code_b, upvals_a, len_a);
+        assert!(catch_unwind(AssertUnwindSafe(|| raw_check::check_code_ptr(vm, pc_a))).is_err());
+        slot::set_active_frame(body_a, code_a, upvals_a, len_a);
+
+        let other = Realm::new().expect("other realm");
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| raw_check::check_code_ptr(
+                &other.vm, pc_a
+            )))
+            .is_err()
+        );
+
+        vm.frames.pop();
+        let store = MemStore::default();
+        assert!(vm.evict_chunk(chunk_a, &store).expect("evict"));
+        let stale_frame = CallFrame::new(
+            chunk_a,
+            closure_a,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u16::MAX,
+            4,
+            len_a,
+            upvals_a,
+            body_a,
+        );
+        vm.frames.push(stale_frame);
+        slot::set_active_frame(body_a, code_a, upvals_a, len_a);
+        assert!(catch_unwind(AssertUnwindSafe(|| raw_check::check_code_ptr(vm, pc_a))).is_err());
+        vm.frames.pop();
+        slot::set_active_frame(0, 0, 0, 0);
+    });
+}
