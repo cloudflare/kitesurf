@@ -12,7 +12,6 @@ use blitz_dom::{local_name, ElementData, LocalName};
 use blitz_traits::NodeId;
 use kitesurf_webgl::cmd::execute_commands;
 use kitesurf_webgl::gl::{constants, ContextConfig, GlContext, GlQuality, ParameterValue};
-use kitesurf_webgl::shader::gale::EmittedShaderModule;
 use kitesurf_webgl::shader::ir::GlApi;
 use wasm_bindgen::prelude::*;
 
@@ -1567,50 +1566,6 @@ impl DomHandle {
         let _ = (node_id, program);
     }
 
-    /// Emits the linked fragment program as a standalone Gale `wasm32+simd128` module.
-    ///
-    /// Returns `{ wasm, digest, buildId, abiVersion, inputs, uniforms, hasDiscard, usesAux }`,
-    /// or `undefined` when the fragment bytecode is outside the emitter's covered set.
-    #[wasm_bindgen(js_name = "webglEmitProgramWasm")]
-    pub fn webgl_emit_program_wasm(&self, node_id: u32, program: u32) -> JsValue {
-        let module = with_context(self, node_id, |ctx| ctx.emit_program_wasm(program)).flatten();
-        match module {
-            Some(module) => emitted_module_to_js(&module),
-            None => JsValue::UNDEFINED,
-        }
-    }
-
-    /// Installs a compiled Wasm fragment kernel living in `table_index` on a linked program.
-    ///
-    /// Returns `false` when the slot or the program cannot take a compiled kernel, so the
-    /// caller keeps the VM path.
-    #[wasm_bindgen(js_name = "webglAttachCompiledFs")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The wasm ABI exposes the kernel metadata as flat arguments."
-    )]
-    pub fn webgl_attach_compiled_fs(
-        &self,
-        node_id: u32,
-        program: u32,
-        table_index: u32,
-        inputs: u8,
-        uniforms: u8,
-        has_discard: bool,
-        uses_aux: bool,
-    ) -> bool {
-        let Some(shader) = crate::webgl_gale::frag_shader_from_table_index(
-            table_index,
-            inputs,
-            uniforms,
-            has_discard,
-            uses_aux,
-        ) else {
-            return false;
-        };
-        with_context(self, node_id, |ctx| ctx.attach_compiled_fs(program, shader)).unwrap_or(false)
-    }
-
     #[wasm_bindgen(js_name = "webglTexParameterf")]
     pub fn webgl_tex_parameterf(&self, node_id: u32, target: u32, pname: u32, param: f32) {
         with_context(self, node_id, |ctx| {
@@ -2853,53 +2808,6 @@ impl DomHandle {
         };
         copied
     }
-}
-
-/// Sets one property on a JS object, ignoring the failure of a non-extensible target.
-fn set_prop(object: &js_sys::Object, key: &str, value: JsValue) {
-    let _ = js_sys::Reflect::set(object, &JsValue::from_str(key), &value);
-}
-
-/// JS view of one emitted Gale shader module: bytes plus the metadata the linker needs.
-fn emitted_module_to_js(module: &EmittedShaderModule) -> JsValue {
-    let object = js_sys::Object::new();
-    set_prop(
-        &object,
-        "wasm",
-        js_sys::Uint8Array::from(module.wasm_bytes.as_slice()).into(),
-    );
-    set_prop(
-        &object,
-        "digest",
-        js_sys::Uint8Array::from(module.program_digest.as_slice()).into(),
-    );
-    set_prop(
-        &object,
-        "buildId",
-        js_sys::Uint8Array::from(module.build_id.as_slice()).into(),
-    );
-    set_prop(
-        &object,
-        "abiVersion",
-        JsValue::from_f64(f64::from(module.abi_version)),
-    );
-    set_prop(
-        &object,
-        "inputs",
-        JsValue::from_f64(f64::from(module.inputs)),
-    );
-    set_prop(
-        &object,
-        "uniforms",
-        JsValue::from_f64(f64::from(module.uniforms)),
-    );
-    set_prop(
-        &object,
-        "hasDiscard",
-        JsValue::from_bool(module.has_discard),
-    );
-    set_prop(&object, "usesAux", JsValue::from_bool(module.uses_aux));
-    object.into()
 }
 
 /// Maps a `getParameter` result to the JS value WebGL returns for that parameter.
