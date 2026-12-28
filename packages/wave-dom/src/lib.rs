@@ -3435,25 +3435,8 @@ impl Document {
         self.set_attr_inner(node, local, ns, prefix, None, value) != SetAttrOutcome::Missing
     }
 
-<<<<<<< HEAD
     /// Set an attribute with an exact custom XML namespace.
     pub fn set_attr_with_custom_ns(
-=======
-    pub(crate) fn set_attr_with_custom_ns(
-        &mut self,
-        node: NodeId,
-        local: LocalName,
-        ns: NamespaceId,
-        prefix: Option<Prefix>,
-        custom_ns: Option<&Namespace>,
-        value: &str,
-    ) -> bool {
-        self.set_attr_inner(node, local, ns, prefix, custom_ns, value) != SetAttrOutcome::Missing
-    }
-
-    /// Public wrapper for setting an attribute with an exact custom XML namespace.
-    pub fn set_attr_with_custom_ns_public(
->>>>>>> 9aee2cabb (wave-dom, core: skip core invalidation on equal and detached attribute writes)
         &mut self,
         node: NodeId,
         local: LocalName,

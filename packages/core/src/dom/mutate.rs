@@ -690,21 +690,8 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "setAttribute")]
     pub fn set_attribute(&self, node_id: u32, name: &str, value: &str) -> bool {
-<<<<<<< HEAD
-        self.mutate_node(node_id, |doc, node_id| {
-            let qname = attr_name_for_key(doc, node_id, name);
-            doc.note_svg_change(node_id);
-            doc.set_attribute_by_qname(node_id, &qname, value);
-            refresh_link_attr(doc, node_id, name);
-            refresh_image_attr(doc, node_id, name);
-        })
-=======
-        let Some(node_id) = self.resolve_node_id(node_id) else {
+        let Some((node_id, mut doc)) = self.write_node(node_id) else {
             return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return false,
         };
         if doc.links(node_id).is_none() {
             drop(doc);
@@ -722,7 +709,6 @@ impl DomHandle {
         refresh_image_attr(&mut doc, node_id, name);
         drop(doc);
         true
->>>>>>> 9aee2cabb (wave-dom, core: skip core invalidation on equal and detached attribute writes)
     }
 
     /// Write an attribute with its real namespace. The shim calls this for
