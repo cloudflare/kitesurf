@@ -1463,11 +1463,11 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return REPLACE_FALLBACK,
         };
-        let Some(new_links) = doc.links(new_child).copied() else {
+        let Some(new_links) = doc.links(new_child).cloned() else {
             drop(doc);
             return REPLACE_FALLBACK;
         };
-        let Some(old_links) = doc.links(old_child).copied() else {
+        let Some(old_links) = doc.links(old_child).cloned() else {
             drop(doc);
             return REPLACE_FALLBACK;
         };

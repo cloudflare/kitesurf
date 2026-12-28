@@ -4144,8 +4144,8 @@ mod tests {
     fn walk_all_without_id_index(doc: &Document, scope: NodeId, css: &str) -> Vec<NodeId> {
         let list = super::try_parse_selector_list(doc, css).unwrap();
         let _doc_guard = super::DocGuard::set(doc);
-        let _query_guard = super::QueryTemplateContentsGuard::enter();
-        let _light_guard = super::QueryLightTreeGuard::enter();
+        let _query_guard = super::CellGuard::enter(&super::QUERY_TEMPLATE_CONTENTS, true);
+        let _light_guard = super::CellGuard::enter(&super::QUERY_LIGHT_TREE, true);
         let mut results: super::QuerySelectorAllResult<super::WaveNode<'_>> = Default::default();
         super::stylo_query_selector::<super::WaveNode<'_>, super::QueryAll>(
             super::handle(scope),
@@ -4159,8 +4159,8 @@ mod tests {
     fn walk_first_without_id_index(doc: &Document, scope: NodeId, css: &str) -> Option<NodeId> {
         let list = super::try_parse_selector_list(doc, css).unwrap();
         let _doc_guard = super::DocGuard::set(doc);
-        let _query_guard = super::QueryTemplateContentsGuard::enter();
-        let _light_guard = super::QueryLightTreeGuard::enter();
+        let _query_guard = super::CellGuard::enter(&super::QUERY_TEMPLATE_CONTENTS, true);
+        let _light_guard = super::CellGuard::enter(&super::QUERY_LIGHT_TREE, true);
         let mut result: Option<super::WaveNode<'_>> = None;
         super::stylo_query_selector::<super::WaveNode<'_>, super::QueryFirst>(
             super::handle(scope),

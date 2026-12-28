@@ -12479,7 +12479,7 @@ mod tests {
                 doc.set_attr_outcome(div, name, NamespaceId::None, None, None, value),
                 SetAttrOutcome::Unchanged
             );
-            assert_eq!(doc.links(div).expect("links").flags & NODE_STYLE_DIRTY, 0);
+            assert_eq!(doc.links(div).expect("links").flags.get() & NODE_STYLE_DIRTY, 0);
             assert!(!doc.is_layout_dirty(div));
         }
         assert_eq!(
@@ -12493,7 +12493,7 @@ mod tests {
             ),
             SetAttrOutcome::Changed
         );
-        assert_ne!(doc.links(div).expect("links").flags & NODE_STYLE_DIRTY, 0);
+        assert_ne!(doc.links(div).expect("links").flags.get() & NODE_STYLE_DIRTY, 0);
 
         let blue = style::color::AbsoluteColor::srgb_legacy(0, 0, 255, 1.0);
         for _ in 0..2 {
@@ -12683,7 +12683,7 @@ mod tests {
             );
             doc.resolve_styles();
             let d = doc.get_element_by_id("d").expect("d");
-            assert_eq!(doc.links(d).expect("links").flags & NODE_STYLE_DIRTY, 0);
+            assert_eq!(doc.links(d).expect("links").flags.get() & NODE_STYLE_DIRTY, 0);
             if clear_layout {
                 doc.clear_all_layout_dirty();
                 doc.resolve_styles();
@@ -12696,7 +12696,7 @@ mod tests {
                 doc.set_attr_outcome(d, local_name!("title"), NamespaceId::None, None, None, "t2"),
                 SetAttrOutcome::Changed
             );
-            assert_ne!(doc.links(d).expect("links").flags & NODE_STYLE_DIRTY, 0);
+            assert_ne!(doc.links(d).expect("links").flags.get() & NODE_STYLE_DIRTY, 0);
             assert!(doc.is_layout_dirty(d));
             assert!(doc.has_dirty_layout_descendants(doc.root()));
             doc.resolve_styles();
@@ -12801,7 +12801,7 @@ mod tests {
                 let text = doc.text(node).unwrap_or("").to_owned();
                 doc.create_comment(&text)
             }
-            NodeKind::Element => doc.clone_element_slow(node).expect("element clone"),
+            NodeKind::Element => doc.clone_element_slow(node, CloneOptions::DOM).expect("element clone"),
             NodeKind::DocumentType => {
                 let info = doc.doctype_info(node).expect("doctype").clone();
                 doc.create_document_type(&info.name, &info.public_id, &info.system_id)
