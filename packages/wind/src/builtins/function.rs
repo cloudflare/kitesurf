@@ -268,7 +268,7 @@ fn function_ctor(
         if let Some(entry) = vm.chunks.get_mut(chunk) {
             match &mut entry.storage {
                 crate::compiler::bytecode::ChunkStorage::Resident(body) => {
-                    body.as_body_mut().inferred_name = anonymous;
+                    body.set_inferred_name(anonymous);
                 }
                 crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
                     if let Some(lazy) = vm.lazy_store.entry_mut(*id) {

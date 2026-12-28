@@ -229,11 +229,11 @@ pub(crate) fn shift_chunk_spans(
     delta: i64,
 ) -> Result<(), CError> {
     for id in chunks.since(mark).to_vec() {
-        let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut()) else {
+        let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_verified_mut()) else {
             continue;
         };
-        body.source_span = shift_span(body.source_span, delta)?;
-        if !body.spans.shift(delta) {
+        body.set_source_span(shift_span(body.source_span, delta)?);
+        if !body.shift_spans(delta) {
             return Err(shift_overflow());
         }
     }

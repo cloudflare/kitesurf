@@ -219,19 +219,12 @@ fn cache_class_shapes(
     proto: Option<ShapeId>,
     ctor: Option<ShapeId>,
 ) {
-    let Some(def) = vm
+    if let Some(body) = vm
         .chunks
         .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
-        .and_then(|body| body.class_defs_mut().get_mut(usize::from(def_idx)))
-    else {
-        return;
-    };
-    if let Some(shape) = proto {
-        def.proto_shape = shape;
-    }
-    if let Some(shape) = ctor {
-        def.ctor_shape = shape;
+        .and_then(|entry| entry.as_verified_mut())
+    {
+        body.cache_class_shapes(def_idx, proto, ctor);
     }
 }
 

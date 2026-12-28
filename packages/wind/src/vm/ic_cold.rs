@@ -44,10 +44,9 @@ pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineC
     if let Some(body) = vm
         .chunks
         .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
-        && let Some(slot) = body.ics.get_mut(index)
+        .and_then(|entry| entry.as_verified_mut())
     {
-        *slot = cache;
+        body.store_ic(index, cache);
     }
 }
 
@@ -96,20 +95,17 @@ fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: &PicTable) {
     if let Some(body) = vm
         .chunks
         .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
-        && let Some(slot) = body.pics.get_mut(index as usize)
+        .and_then(|entry| entry.as_verified_mut())
     {
-        *slot = table.clone();
+        body.store_pic(index, table);
     }
 }
 
 fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
-    let body = vm.chunks.get_mut(chunk)?.as_resident_mut()?;
-    let mut pics = core::mem::take(&mut body.pics).into_vec();
-    let index = pics.len() as u32;
-    pics.push(table.clone());
-    body.pics = pics.into_boxed_slice();
-    Some(index)
+    vm.chunks
+        .get_mut(chunk)?
+        .as_verified_mut()?
+        .alloc_pic(table)
 }
 
 fn pack_kind(kind: IcKind) -> u32 {

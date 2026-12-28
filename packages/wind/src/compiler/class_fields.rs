@@ -323,9 +323,9 @@ impl<'a> Compiler<'a> {
         if let Some(body) = self
             .chunks
             .get_mut(id)
-            .and_then(|entry| entry.as_resident_mut())
+            .and_then(|entry| entry.as_verified_mut())
         {
-            body.length = length;
+            body.set_length(length);
         }
         Ok(id)
     }

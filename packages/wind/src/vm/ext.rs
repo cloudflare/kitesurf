@@ -961,8 +961,8 @@ fn run_args(
             vm.exit_roots(roots);
             let id = built?;
             let value = Value::from_object(id);
-            if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_resident_mut()) {
-                body.consts[first] = value;
+            if let Some(body) = vm.chunks.get_mut(chunk).and_then(|e| e.as_verified_mut()) {
+                body.cache_template_const(first, value);
             }
             vm.chunks.renew_constants(chunk);
             Ok(put(vm, base, reg, value))

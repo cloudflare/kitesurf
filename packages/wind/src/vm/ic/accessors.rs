@@ -733,7 +733,7 @@ pub(crate) fn store_accessor_slot(
     vm: &mut Vm,
     chunk: ChunkId,
     ic_index: usize,
-    cache: InlineCache,
+    _cache: InlineCache,
     shape: ShapeId,
     slot: u32,
     is_trivial: bool,
@@ -742,38 +742,12 @@ pub(crate) fn store_accessor_slot(
     let Some(body) = vm
         .chunks
         .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
+        .and_then(|entry| entry.as_verified_mut())
     else {
         return;
     };
     let aux = IcKind::Accessor as u32 | if is_trivial { ACCESSOR_TRIVIAL_BIT } else { 0 };
-    if cache.aux() & 0xFF == IcKind::Accessor as u32 {
-        if let Some(ic) = body.ics.get_mut(ic_index) {
-            ic.set_slot_or_pic(slot);
-            if !is_setter {
-                ic.set_aux(aux);
-            }
-        }
-        return;
-    }
-    if cache.aux() != IcKind::Polymorphic as u32 {
-        return;
-    }
-    let Some(table) = body.pics.get_mut(cache.slot_or_pic() as usize) else {
-        return;
-    };
-    let len = table.len();
-    let found = table.shape_aux[..len].iter().position(|&shape_aux| {
-        let aux = (shape_aux >> 32) as u32;
-        ShapeId(shape_aux as u32) == shape && aux & 0xFF == IcKind::Accessor as u32
-    });
-    if let Some(index) = found {
-        table.slot_or_target[index] = slot;
-        if !is_setter {
-            let shape_bits = u64::from(table.shape_aux[index] as u32);
-            table.shape_aux[index] = shape_bits | (u64::from(aux) << 32);
-        }
-    }
+    body.store_accessor_slot(ic_index, shape, slot, aux, is_setter);
 }
 
 /// Whether a polymorphic site holds an accessor entry for `shape`.

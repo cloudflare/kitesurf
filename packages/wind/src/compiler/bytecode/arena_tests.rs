@@ -8,10 +8,10 @@
 use core::cell::RefCell;
 use std::sync::Arc;
 
-use super::{ChunkBody, ChunkId};
+use super::ChunkId;
 use crate::DefaultHost;
 use crate::compiler::bytecode::{
-    ChunkArena, Opcode, VerifiedChunkBody, encode_abx, source_text_from_str,
+    ChunkArena, ChunkBody, Opcode, VerifiedChunkBody, encode_abx, source_text_from_str,
 };
 use crate::compiler::lazy_store::LazyStore;
 use crate::compiler::{evict_chunk, evict_chunk_round, restore_chunk};

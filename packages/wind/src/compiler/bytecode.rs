@@ -895,11 +895,12 @@ impl Chunk {
         }
     }
 
-    /// Returns a mutable reference if the chunk is resident.
+    /// Returns a mutable verified handle if the chunk is resident.
+    /// Keeps mutations restricted to invariant-preserving methods on `VerifiedChunkBody`.
     #[inline]
-    pub(crate) fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
+    pub(crate) fn as_verified_mut(&mut self) -> Option<&mut VerifiedChunkBody> {
         match &mut self.storage {
-            ChunkStorage::Resident(body) => Some(body.as_body_mut()),
+            ChunkStorage::Resident(body) => Some(body),
             ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }

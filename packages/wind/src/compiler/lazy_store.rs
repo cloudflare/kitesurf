@@ -500,17 +500,17 @@ pub(crate) fn compile_lazy_entry(
         .map_err(|error| shift_error(error.into_inner(), delta))?;
     if let Some(body) = chunks
         .get_mut(chunk_id)
-        .and_then(|chunk| chunk.as_resident_mut())
+        .and_then(|chunk| chunk.as_verified_mut())
     {
-        body.name = entry_name;
-        body.inferred_name = inferred_name;
-        body.length = entry_length;
+        body.set_name(entry_name);
+        body.set_inferred_name(inferred_name);
+        body.set_length(entry_length);
     }
     shift_chunk_spans(chunks, first_id, delta).map_err(PError::into_inner)?;
     if kind == FunctionKind::Method {
         let span = Span::new(start_u32, end_u32);
-        if let Some(body) = chunks.get_mut(chunk_id).and_then(|c| c.as_resident_mut()) {
-            body.source_span = span;
+        if let Some(body) = chunks.get_mut(chunk_id).and_then(|c| c.as_verified_mut()) {
+            body.set_source_span(span);
         }
         if !is_ctor {
             chunks.set_text_span(chunk_id, span);

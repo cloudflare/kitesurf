@@ -544,9 +544,9 @@ fn compile_module_part(
     })?;
     if part != ModulePart::Link
         && program.has_top_level_await
-        && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_resident_mut())
+        && let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_verified_mut())
     {
-        body.flags.0 |= ChunkFlags::ASYNC;
+        body.mark_async();
     }
     Ok(id)
 }
