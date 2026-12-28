@@ -4263,7 +4263,7 @@ function retargetStorageCopiesForHotSwap(
 // Moves a live page's Wasm linear memory into a fresh isolate pre-loaded with its Gale AOT
 // shaders, reattaches them to the restored WebGL programs, and swaps the target's stub. Runs
 // at most once per navigation and never fails the old isolate if anything goes wrong.
-async function hotSwapGalePageScript(
+export async function hotSwapGalePageScript(
   ctx: DispatchCtx,
   target: TargetState,
   oldPs: PageScriptStub,
@@ -4477,7 +4477,7 @@ async function hotSwapGalePageScript(
   }
 }
 
-async function drainGaleEmitted(
+export async function drainGaleEmitted(
   ctx: DispatchCtx,
   target: TargetState,
   ps: PageScriptStub,
