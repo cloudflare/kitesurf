@@ -1,4 +1,5 @@
 load("//bazel/kani:defs.bzl", "kani_proof_test")
+load(":hot_proof.bzl", _WIND_HOT_PROOF_SRCS = "WIND_HOT_PROOF_SRCS", _hot_proof_test = "hot_proof_test", slow_proof_test = "slow_proof_test")
 
 _WIND_PROOF_SRCS = [
     "bytecode_shim.rs",
@@ -19,6 +20,7 @@ _WIND_PROOF_SRCS = [
     "//packages/wind:src/tuning.rs",
     "//packages/wind:src/value.rs",
 ]
+
 
 # Prepare real verify.rs for inline inclusion with a child proof harness.
 # Only inner doc comments are stripped and const_arrays is inlined from the real file.
@@ -89,6 +91,72 @@ sed -E -e '/^\\/\\/!/d' \
 grep -Fq 'Opcode::Add => {}' $(location verify_mutant_no_check.inc.rs)
 grep -Eq '^[[:space:]]*Opcode::Sub$$' $(location verify_mutant_no_check.inc.rs)
 sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_no_check.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "verify_mutant_bx_reg_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_bx_reg.inc.rs",
+        "const_arrays_mutant_bx_reg.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if decode_bx(word) >= max {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/if decode_bx(word) >= max {/if u16::from(b) >= max {/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_bx_reg.inc.rs)
+grep -Fq 'if u16::from(b) >= max {' $(location verify_mutant_bx_reg.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_bx_reg.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "verify_mutant_index_oob_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_index_oob.inc.rs",
+        "const_arrays_mutant_index_oob.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if (idx as usize) < len {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/if (idx as usize) < len {/if (idx as usize) <= len {/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_index_oob.inc.rs)
+grep -Fq 'if (idx as usize) <= len {' $(location verify_mutant_index_oob.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_index_oob.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "verify_mutant_return_iter_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_return_iter.inc.rs",
+        "const_arrays_mutant_return_iter.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if c == RETURN_ITER_RESULT {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e '/if c == RETURN_ITER_RESULT {/,/}/ s/check_reg(b, max)?;/check_reg(a, max)?;/' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_return_iter.inc.rs)
+grep -A1 -F 'if c == RETURN_ITER_RESULT {' $(location verify_mutant_return_iter.inc.rs) | grep -Fq 'check_reg(a, max)?;'
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_return_iter.inc.rs)
 """,
     tags = ["manual"],
 )
@@ -187,4 +255,160 @@ kani_proof_test(
     size = "large",
     src = "verify_add.rs",
     srcs = _WIND_PROOF_SRCS,
+)
+
+_hot_proof_test(
+    name = "verify_reg3_arith",
+    harness = "prove_reg3_arith_chunk",
+    expect_output = "5 of 5 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg3_bit",
+    harness = "prove_reg3_bit_chunk",
+    expect_output = "6 of 6 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg3_cmp_elem",
+    harness = "prove_reg3_cmp_elem_chunk",
+    expect_output = "6 of 6 cover properties satisfied",
+)
+
+slow_proof_test(
+    name = "verify_slow_dispatch",
+    harness = "prove_slow_dispatch_chunk",
+    expect_output = "4 of 4 cover properties satisfied",
+)
+
+slow_proof_test(
+    name = "verify_reg3_indexed",
+    harness = "prove_reg3_indexed_slow",
+    expect_output = "3 of 3 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg2_imm_bit",
+    harness = "prove_reg2_imm_bit_chunk",
+    expect_output = "7 of 7 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg2_imm8_keep",
+    harness = "prove_reg2_imm8_keep_chunk",
+    expect_output = "3 of 3 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg1_bx_reg",
+    harness = "prove_reg1_bx_reg_chunk",
+    expect_output = "3 of 3 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg1_imm",
+    harness = "prove_reg1_imm_chunk",
+    expect_output = "5 of 5 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_load_const",
+    harness = "prove_load_const_chunk",
+    expect_output = "1 of 1 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_upval",
+    harness = "prove_upval_chunk",
+    expect_output = "2 of 2 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_get_global_ic",
+    harness = "prove_get_global_ic_chunk",
+    expect_output = "1 of 1 cover properties satisfied",
+)
+
+slow_proof_test(
+    name = "verify_set_global_slot",
+    harness = "prove_set_global_slot_slow",
+    expect_output = "1 of 1 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg2_ic",
+    harness = "prove_reg2_ic_chunk",
+    expect_output = "6 of 6 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_binary_const",
+    harness = "prove_binary_const_chunk",
+    expect_output = "2 of 2 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_return",
+    harness = "prove_return_chunk",
+    expect_output = "3 of 3 cover properties satisfied",
+)
+
+_hot_proof_test(
+    name = "verify_reg1_bx_reg_mutant_fails",
+    harness = "prove_reg1_bx_reg_chunk",
+    verify_src = ":verify_mutant_bx_reg.inc.rs",
+    const_arrays = ":const_arrays_mutant_bx_reg.inc.rs",
+    expect_fail = True,
+    concrete_playback = True,
+    expect_output = "Concrete playback unit test for",
+)
+
+_hot_proof_test(
+    name = "verify_reg2_ic_mutant_fails",
+    harness = "prove_reg2_ic_chunk",
+    verify_src = ":verify_mutant_index_oob.inc.rs",
+    const_arrays = ":const_arrays_mutant_index_oob.inc.rs",
+    expect_fail = True,
+    concrete_playback = True,
+    expect_output = "Concrete playback unit test for",
+)
+
+_hot_proof_test(
+    name = "verify_return_mutant_fails",
+    harness = "prove_return_chunk",
+    verify_src = ":verify_mutant_return_iter.inc.rs",
+    const_arrays = ":const_arrays_mutant_return_iter.inc.rs",
+    expect_fail = True,
+    concrete_playback = True,
+    expect_output = "Concrete playback unit test for",
+)
+
+test_suite(
+    name = "hot_opcodes",
+    tags = ["manual"],
+    tests = [
+        ":verify_add",
+        ":verify_add_chunk",
+        ":verify_reg3_arith",
+        ":verify_reg3_bit",
+        ":verify_reg3_cmp_elem",
+        ":verify_slow_dispatch",
+        ":verify_reg3_indexed",
+        ":verify_reg2_imm_bit",
+        ":verify_reg2_imm8_keep",
+        ":verify_reg1_bx_reg",
+        ":verify_reg1_imm",
+        ":verify_load_const",
+        ":verify_upval",
+        ":verify_get_global_ic",
+        ":verify_set_global_slot",
+        ":verify_reg2_ic",
+        ":verify_binary_const",
+        ":verify_return",
+        ":verify_add_mutant_fails",
+        ":verify_add_mutant_no_check_fails",
+        ":verify_reg1_bx_reg_mutant_fails",
+        ":verify_reg2_ic_mutant_fails",
+        ":verify_return_mutant_fails",
+    ],
 )
