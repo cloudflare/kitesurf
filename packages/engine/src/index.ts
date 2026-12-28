@@ -155,11 +155,16 @@ const inspectorQuery = z.object({
     .optional()
     .transform((value) => value === "1"),
   ks_font_profile: z.enum(FONT_PROFILES).optional().catch(undefined),
+  session: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{1,128}$/)
+    .optional()
+    .catch(undefined),
 });
 app.get("/", async (c, next) => {
   const url = new URL(c.req.url);
   const query = inspectorQuery.parse(c.req.query());
-  if (query.url === undefined && !query.inspect) return next();
+  if (query.url === undefined && query.session === undefined && !query.inspect) return next();
   const inspectorBase = await resolveInspectorBaseUrl(c.env.env);
   if (inspectorBase === null) {
     return new Response(
@@ -179,6 +184,7 @@ app.get("/", async (c, next) => {
       url,
       host,
       initialUrl: query.url,
+      resumeSession: query.session,
       fontProfile: query.ks_font_profile,
     }),
     302,

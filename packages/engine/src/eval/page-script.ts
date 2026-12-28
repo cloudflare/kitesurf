@@ -792,6 +792,28 @@ export function hasCachedGaleShaders(origin: string): boolean {
   return !!shaders && shaders.size > 0;
 }
 
+export function exportCachedGaleShaders(origin: string): Array<{
+  digest: string;
+  inputs: number;
+  uniforms: number;
+  wasmBase64: string;
+}> {
+  const shaders = galeShaderCache.get(origin);
+  if (!shaders || shaders.size === 0) return [];
+  const out: Array<{ digest: string; inputs: number; uniforms: number; wasmBase64: string }> = [];
+  for (const entry of shaders.values()) {
+    let bin = "";
+    for (let i = 0; i < entry.wasm.byteLength; i++) bin += String.fromCharCode(entry.wasm[i]!);
+    out.push({
+      digest: entry.digest,
+      inputs: entry.inputs,
+      uniforms: entry.uniforms,
+      wasmBase64: btoa(bin),
+    });
+  }
+  return out;
+}
+
 // Spawns a fresh wave-wind isolate for a live hot-swap, carrying the origin's cached Gale shaders.
 export function createWaveWindHotSwapStub(args: {
   env: GetOrCreatePageScriptOptions["env"];

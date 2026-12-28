@@ -93,6 +93,11 @@ function inspectSection(url: URL, base: string): string {
 <input id="inspect-url" type="url" name="url" placeholder="Enter a URL to inspect" required spellcheck="false" autocapitalize="off">
 <button type="submit">Inspect</button>
 </form>
+<form class="omnibox" action="/" method="get" id="resume-form" autocomplete="off">
+<label class="sr-only" for="resume-session">Enter a saved session ID</label>
+<input id="resume-session" type="text" name="session" placeholder="Paste a saved session ID to resume" required spellcheck="false" autocapitalize="off" pattern="[A-Za-z0-9_-]{1,128}">
+<button type="submit">Resume</button>
+</form>
 <p>Or open an example page in DevTools:</p>
 <ul class="examples">
 ${examples}

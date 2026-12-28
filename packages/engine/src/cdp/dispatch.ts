@@ -82,6 +82,7 @@ export interface DispatchCtx {
     KITESURF_PAGE_CPU_MS_CAP?: string;
     KITESURF_PAGE_WALL_MS_CAP?: string;
     KITESURF_ALLOW_PRIVATE_NETWORK?: string;
+    SESSION_SNAPSHOTS?: R2Bucket;
     HOST_TRACER?: Tracer;
     HOST_CLOCK?: HostClock;
   };

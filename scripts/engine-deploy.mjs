@@ -52,7 +52,7 @@ function copyTree(source, target) {
  * Writes `out/worker` (bundle and wrangler.json) and `out/assets` from the built engine.
  * @param {string} engineDir @param {string} out
  * @returns {Promise<{wrangler: string, worker: string, inspector: string}>} */
-export async function stageDeploy(engineDir, out) {
+export async function stageDeploy(engineDir, out, extraR2 = []) {
   const worker = join(out, "worker");
   const assets = join(out, "assets");
   copyTree(join(engineDir, "dist"), worker);
@@ -68,6 +68,9 @@ export async function stageDeploy(engineDir, out) {
   delete flat.$schema;
   delete flat.env;
   flat.assets = { ...rawConfig.assets, directory: "../assets" };
+  if (extraR2.length > 0) {
+    flat.r2_buckets = [...(Array.isArray(flat.r2_buckets) ? flat.r2_buckets : []), ...extraR2];
+  }
   // A --config=devtools build ships the frontend; point the inspector routes at it unless the
   // config names one. A `--var KITESURF_INSPECTOR_BASE_URL:<url>` argument still wins.
   const inspector = join(assets, "inspector");
@@ -92,11 +95,25 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     : resolve(import.meta.dirname, "..");
   const out = mkdtempSync(join(tmpdir(), "kitesurf-deploy-"));
   try {
-    const staged = await stageDeploy(join(runfiles, "packages/engine"), out);
-    console.log(`[deploy] KITESURF_INSPECTOR_BASE_URL=${JSON.stringify(staged.inspector)}`);
     const preview = process.argv[2] === "--preview";
+    const rawRest = process.argv.slice(preview ? 3 : 2);
+    const extraR2 = [];
+    const rest = [];
+    for (let i = 0; i < rawRest.length; i++) {
+      if (rawRest[i] === "--r2" && i + 1 < rawRest.length) {
+        const spec = rawRest[++i];
+        const sep = spec.indexOf(":");
+        if (sep < 1 || sep === spec.length - 1) {
+          throw new Error(`--r2 expects BINDING:BUCKET, got ${spec}`);
+        }
+        extraR2.push({ binding: spec.slice(0, sep), bucket_name: spec.slice(sep + 1) });
+      } else {
+        rest.push(rawRest[i]);
+      }
+    }
+    const staged = await stageDeploy(join(runfiles, "packages/engine"), out, extraR2);
+    console.log(`[deploy] KITESURF_INSPECTOR_BASE_URL=${JSON.stringify(staged.inspector)}`);
     const command = preview ? ["versions", "upload"] : ["deploy"];
-    const rest = process.argv.slice(preview ? 3 : 2);
     const args = [staged.wrangler, ...command, "--config", "wrangler.json", ...rest];
     // `bazel run` sets BUILD_ID, which wrangler's CI detection reads as Jenkins. Wrangler would
     // then refuse to prompt, for example to pick one of several accounts.

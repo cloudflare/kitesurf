@@ -106,6 +106,36 @@ declare module "devtools-protocol" {
         ms: number;
       }
 
+      interface SaveSessionRequest extends TargetScopedRequest {
+        sessionId?: string;
+      }
+
+      interface SaveSessionResponse {
+        saved: boolean;
+        sessionId?: string;
+        url?: string;
+        memBytes?: number;
+        compressedBytes?: number;
+        wasmHandles?: number;
+        ms: number;
+        error?: string;
+      }
+
+      interface ResumeSessionRequest extends TargetScopedRequest {
+        sessionId: string;
+      }
+
+      interface ResumeSessionResponse {
+        resumed: boolean;
+        sessionId?: string;
+        url?: string;
+        memBytes?: number;
+        wasmHandles?: number;
+        reattached?: number;
+        ms: number;
+        error?: string;
+      }
+
       /** Reply of the per-target methods that fan out without a `targetId`. */
       interface ByTargetResponse<T> {
         byTarget: Record<Target.TargetID, T | null>;
@@ -573,6 +603,14 @@ declare module "devtools-protocol/types/protocol-mapping" {
       "Kitesurf.hotSwap": {
         paramsType: [Protocol.Kitesurf.HotSwapRequest?];
         returnType: Protocol.Kitesurf.HotSwapResponse;
+      };
+      "Kitesurf.saveSession": {
+        paramsType: [Protocol.Kitesurf.SaveSessionRequest?];
+        returnType: Protocol.Kitesurf.SaveSessionResponse;
+      };
+      "Kitesurf.resumeSession": {
+        paramsType: [Protocol.Kitesurf.ResumeSessionRequest];
+        returnType: Protocol.Kitesurf.ResumeSessionResponse;
       };
     }
   }

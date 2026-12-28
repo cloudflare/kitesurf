@@ -125,6 +125,8 @@ export interface ConnectionParams {
   layoutMode: "full" | "off";
   // From the `/?url=` inspector redirect: navigate without the user entering the URL.
   initialUrl: string | null;
+  // From the `/?session=` inspector redirect: resume a saved session on connect.
+  resumeSession: string | null;
   debug: boolean;
   cdpDebug: boolean;
   // Lower-only: the URL can shorten a deadline but never extend it.
@@ -138,6 +140,7 @@ export function parseConnectionParams(request: Request): ConnectionParams {
     connectionMode: "browser",
     layoutMode: "full",
     initialUrl: null,
+    resumeSession: null,
     debug: false,
     cdpDebug: false,
     idleMs: IDLE_SESSION_MS,
@@ -161,6 +164,10 @@ export function parseConnectionParams(request: Request): ConnectionParams {
           params.initialUrl = parsed.toString();
         }
       } catch {}
+    }
+    const rs = wsUrl.searchParams.get("resumeSession");
+    if (rs !== null && /^[A-Za-z0-9_-]{1,128}$/.test(rs)) {
+      params.resumeSession = rs;
     }
     const dbg = wsUrl.searchParams.get("debug");
     if (dbg === "1" || dbg === "true") {
@@ -646,23 +653,40 @@ export class ClientConnection {
       params: { targetInfo: { ...visibleInfo(initialPage, params.connectionMode) } },
     });
 
-    const initialUrl = params.initialUrl;
-    if (initialUrl !== null) {
+    if (params.resumeSession !== null) {
+      const sessionId = params.resumeSession;
       const syntheticReq: CdpRequest = {
         id: -1,
-        method: "Page.navigate",
-        params: { url: initialUrl },
+        method: "Kitesurf.resumeSession",
+        params: { sessionId },
       };
       void (async () => {
         try {
           const response = await this.#tracedDispatch(syntheticReq);
-          if (params.debug) {
-            console.log("[cdp auto-navigate]", initialUrl, "->", JSON.stringify(response));
-          }
+          console.log("[cdp auto-resume]", sessionId, "->", JSON.stringify(response));
         } catch (err) {
-          console.error("[cdp auto-navigate threw]", err);
+          console.error("[cdp auto-resume threw]", err);
         }
       })();
+    } else {
+      const initialUrl = params.initialUrl;
+      if (initialUrl !== null) {
+        const syntheticReq: CdpRequest = {
+          id: -1,
+          method: "Page.navigate",
+          params: { url: initialUrl },
+        };
+        void (async () => {
+          try {
+            const response = await this.#tracedDispatch(syntheticReq);
+            if (params.debug) {
+              console.log("[cdp auto-navigate]", initialUrl, "->", JSON.stringify(response));
+            }
+          } catch (err) {
+            console.error("[cdp auto-navigate threw]", err);
+          }
+        })();
+      }
     }
 
     server.addEventListener("message", (event) => this.#onMessage(event));

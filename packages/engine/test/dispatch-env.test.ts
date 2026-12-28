@@ -28,9 +28,11 @@ void _everyStringKeyListed;
 
 describe("buildDispatchEnv", () => {
   it("forwards every declared string env var (regression: silently-dead caps)", () => {
+    const sessionSnapshots = { name: "sentinel-session-snapshots" };
     const sentinelEnv: Record<string, unknown> = {
       LOADER: { load: () => {} },
       FONT_ASSETS: { fetch: () => {} },
+      SESSION_SNAPSHOTS: sessionSnapshots,
       HOST_TRACER: undefined,
       HOST_CLOCK: undefined,
     };
@@ -46,5 +48,6 @@ describe("buildDispatchEnv", () => {
     }
     expect(picked.LOADER).toBe(sentinelEnv.LOADER);
     expect(picked.FONT_ASSETS).toBe(sentinelEnv.FONT_ASSETS);
+    expect(picked.SESSION_SNAPSHOTS).toBe(sentinelEnv.SESSION_SNAPSHOTS);
   });
 });

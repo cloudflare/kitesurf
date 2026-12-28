@@ -79,11 +79,20 @@ function endpointHost(base: string, host: string): string {
 /** The frontend URL attached to this engine's page target, for the request that asked for it. */
 export function inspectorTargetUrl(
   base: string,
-  request: { url: URL; host: string; initialUrl?: string; fontProfile?: string },
+  request: {
+    url: URL;
+    host: string;
+    initialUrl?: string;
+    resumeSession?: string;
+    fontProfile?: string;
+  },
 ): string {
-  const { url, host, initialUrl, fontProfile } = request;
+  const { url, host, initialUrl, resumeSession, fontProfile } = request;
   const endpointParams: string[] = [];
   if (initialUrl !== undefined) endpointParams.push("initialUrl=" + encodeURIComponent(initialUrl));
+  if (resumeSession !== undefined) {
+    endpointParams.push("resumeSession=" + encodeURIComponent(resumeSession));
+  }
   if (fontProfile !== undefined) {
     endpointParams.push("ks_font_profile=" + encodeURIComponent(fontProfile));
   }

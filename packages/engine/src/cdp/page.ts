@@ -4244,7 +4244,7 @@ function galeSettleStateFor(target: TargetState, generation: number): GaleSettle
 }
 
 // Re-binds the document's Web Storage copies to the hot-swapped isolate; their old stub dies.
-function retargetStorageCopiesForHotSwap(
+export function retargetStorageCopiesForHotSwap(
   ctx: DispatchCtx,
   target: TargetState,
   newPs: PageScriptStub,

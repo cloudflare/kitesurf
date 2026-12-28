@@ -23,6 +23,7 @@ import { parseStorageState, storageStateOps } from "../state/storage-state.ts";
 import { sceneStreamCommand } from "./scene-stream.ts";
 import { sceneHostCommand } from "./scene-host.ts";
 import { hotSwapTargetNow } from "./page.ts";
+import { resumeSessionSnapshot, saveSessionSnapshot } from "./session-snapshot.ts";
 import {
   MAX_MISSING_RESOURCE_LIST_B64_CHARS,
   MISSING_RESOURCE_LIST_ENTRY_BYTES,
@@ -631,6 +632,34 @@ const kitesurfMethods = {
       includeJs: typeof req.params?.includeJs === "boolean" ? req.params.includeJs : undefined,
       force: typeof req.params?.force === "boolean" ? req.params.force : true,
     });
+    return cdpResult(req, result);
+  },
+  "Kitesurf.saveSession": async (ctx, req) => {
+    const explicitId = targetIdOf(req.params);
+    const target = explicitId
+      ? pageTargetFor(ctx, req.params)
+      : (pickTarget(ctx, req.sessionId) ?? firstPageTarget(ctx));
+    if (!target?.pageScript) {
+      return cdpResult(req, { saved: false, error: noPageScript(target), ms: 0 });
+    }
+    const sessionId =
+      typeof req.params?.sessionId === "string" ? req.params.sessionId : undefined;
+    const result = await saveSessionSnapshot(ctx, target, { sessionId });
+    return cdpResult(req, result);
+  },
+  "Kitesurf.resumeSession": async (ctx, req) => {
+    const explicitId = targetIdOf(req.params);
+    const target = explicitId
+      ? pageTargetFor(ctx, req.params)
+      : (pickTarget(ctx, req.sessionId) ?? firstPageTarget(ctx));
+    if (!target) {
+      return cdpResult(req, { resumed: false, error: "target not found", ms: 0 });
+    }
+    const sessionId = req.params?.sessionId;
+    if (typeof sessionId !== "string" || sessionId === "") {
+      return cdpResult(req, { resumed: false, error: "bad sessionId", ms: 0 });
+    }
+    const result = await resumeSessionSnapshot(ctx, target, sessionId);
     return cdpResult(req, result);
   },
 } satisfies Required<Pick<CdpDomainMethods<"Kitesurf">, keyof ProtocolMapping.KitesurfCommands>>;
