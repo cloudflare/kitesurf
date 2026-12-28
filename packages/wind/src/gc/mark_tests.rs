@@ -487,8 +487,7 @@ fn elements_has_values_tracks_numeric_skip_and_promotion_paths() {
         assert_eq!(
             scope
                 .heap_mut()
-                .elements
-                .push_one(empty_elems, Value::from_object(child_push)),
+                .push_element(empty_elems, Value::from_object(child_push)),
             Value::from_i32(1)
         );
         {
