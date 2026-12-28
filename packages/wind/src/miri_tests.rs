@@ -2,18 +2,20 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Focused Miri tests covering all remaining unsafe sites in Wind under forced cell moves.
+//! Focused Miri baseline tests covering Wind's unsafe sites across x86_64 and i686.
+//! Forced cell/register moves and deep runtime transitions live in `miri_tests::stress*`.
 
 use crate::atom::AtomTable;
 use crate::parser::{parse_module, parse_script};
 use crate::{Cold, Engine};
 
 mod stress;
+mod stress_mini;
 
-struct ForceMoveGuard;
+pub(super) struct ForceMoveGuard;
 
 impl ForceMoveGuard {
-    fn enable() -> Self {
+    pub(super) fn enable() -> Self {
         #[cfg(all(not(target_arch = "wasm32"), not(feature = "gc_zeal")))]
         crate::heap::room::set_force_move_cells(true);
         Self
@@ -103,7 +105,8 @@ fn miri_dispatch_arithmetic_and_jumps() {
     assert_eq!(got, "25");
 
     // Exercise Pin::reg, Pin::set_reg, Pin::const_at, and active_chunk_body across frame growth.
-    // Recursion with wide frames forces vm.regs to reallocate and tests pointer refresh.
+    // Recursion deep enough to grow vm.regs forces reallocation and tests pointer refresh.
+    let regs_cap_before = engine.realm().vm.regs.capacity();
     let deep = eval_str(
         &mut engine,
         "function deep(n) {
@@ -111,9 +114,10 @@ fn miri_dispatch_arithmetic_and_jumps() {
             if (n <= 0) return k0.length + k1 + k2 + k3 + k4 + k5 + k6 + k7;
             return deep(n - 1) + 1;
         }
-        deep(10);",
+        deep(100);",
     );
-    assert_eq!(deep, "40.5");
+    assert_eq!(deep, "130.5");
+    assert!(engine.realm().vm.regs.capacity() > regs_cap_before);
 
     // Exercise slow-path fused compare reload when valueOf allocates objects inside a loop.
     // Sixteen iterations stay fast under Miri while still exercising the compare slow path.
