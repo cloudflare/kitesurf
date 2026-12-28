@@ -15,6 +15,9 @@ use crate::FragmentId;
 
 use super::{starts_column, EPS, MAX_COLUMNS};
 
+/// Depth limit for recursive slicing; deeper boxes are left unsplit.
+const MAX_SLICE_DEPTH: usize = 512;
+
 #[derive(Default)]
 pub(super) struct Breaks {
     pub(super) cuts: Vec<f32>,
@@ -524,7 +527,7 @@ pub(super) fn collect_breaks(
         if starts_column(boxes, fragment.box_id) {
             breaks.force_before(previous, top);
         }
-        visit_breaks(boxes, tree, child, top, axis, breaks);
+        visit_breaks(boxes, tree, child, top, axis, breaks, 0);
         match flow_place(boxes, fragment) {
             FlowPlace::InFlow => {
                 breaks.note_margin(previous, top);
@@ -595,7 +598,13 @@ fn visit_breaks(
     top: f32,
     axis: BlockAxis,
     breaks: &mut Breaks,
+    depth: usize,
 ) -> f32 {
+    if crate::fc::stack_is_low() || depth >= MAX_SLICE_DEPTH {
+        return tree
+            .get(id)
+            .map_or(top, |fragment| top + axis.extent(fragment.border_rect));
+    }
     let Some(fragment) = tree.get(id) else {
         return top;
     };
@@ -753,7 +762,7 @@ fn visit_breaks(
             let end = previous.filter(|_| place != FlowPlace::OutOfFlow);
             breaks.force_before(end, child_top);
         }
-        let child_bottom = visit_breaks(boxes, tree, child, child_top, axis, breaks);
+        let child_bottom = visit_breaks(boxes, tree, child, child_top, axis, breaks, depth + 1);
         if !clips {
             deepest = deepest.max(child_bottom);
         }
@@ -1106,6 +1115,21 @@ pub(super) fn count_splits(
     cut_flow: f32,
     axis: BlockAxis,
 ) -> usize {
+    count_splits_at(tree, overflow, frag_id, frag_flow, cut_flow, axis, 0)
+}
+
+fn count_splits_at(
+    tree: &FragmentTree,
+    overflow: &Overflow,
+    frag_id: FragmentId,
+    frag_flow: f32,
+    cut_flow: f32,
+    axis: BlockAxis,
+    depth: usize,
+) -> usize {
+    if crate::fc::stack_is_low() || depth >= MAX_SLICE_DEPTH {
+        return 0;
+    }
     let Some(fragment) = tree.get(frag_id) else {
         return 0;
     };
@@ -1124,7 +1148,15 @@ pub(super) fn count_splits(
         if child_bottom <= cut_flow + EPS || child_top >= cut_flow - EPS {
             continue;
         }
-        count += count_splits(tree, overflow, child_id, child_top, cut_flow, axis);
+        count += count_splits_at(
+            tree,
+            overflow,
+            child_id,
+            child_top,
+            cut_flow,
+            axis,
+            depth + 1,
+        );
     }
     count
 }
@@ -1149,6 +1181,21 @@ pub(super) fn end_with_column(
     cut: ColumnCut,
     axis: BlockAxis,
 ) {
+    end_with_column_at(boxes, tree, id, top, cut, axis, 0);
+}
+
+fn end_with_column_at(
+    boxes: &BoxTree,
+    tree: &mut FragmentTree,
+    id: FragmentId,
+    top: f32,
+    cut: ColumnCut,
+    axis: BlockAxis,
+    depth: usize,
+) {
+    if crate::fc::stack_is_low() || depth >= MAX_SLICE_DEPTH {
+        return;
+    }
     let Some(fragment) = tree.get(id).copied() else {
         return;
     };
@@ -1185,7 +1232,7 @@ pub(super) fn end_with_column(
             continue;
         };
         let child_top = top + axis.child_offset(extent, rect);
-        end_with_column(boxes, tree, child, child_top, cut, axis);
+        end_with_column_at(boxes, tree, child, child_top, cut, axis, depth + 1);
         // Positions count from the left edge, which moves with lines from right to left.
         if let Some(child) = tree
             .get_mut(child)
@@ -1402,6 +1449,31 @@ pub(super) fn split_fragment(
     cut: ColumnCut,
     axis: BlockAxis,
 ) -> Option<FragmentId> {
+    split_fragment_at(
+        boxes,
+        tree,
+        (overflow, made),
+        frag_id,
+        frag_flow,
+        cut,
+        axis,
+        0,
+    )
+}
+
+fn split_fragment_at(
+    boxes: &BoxTree,
+    tree: &mut FragmentTree,
+    (overflow, made): (&mut Overflow, &mut Cuts),
+    frag_id: FragmentId,
+    frag_flow: f32,
+    cut: ColumnCut,
+    axis: BlockAxis,
+    depth: usize,
+) -> Option<FragmentId> {
+    if crate::fc::stack_is_low() || depth >= MAX_SLICE_DEPTH {
+        return None;
+    }
     let cut_flow = cut.flow;
     let fragment = *tree.get(frag_id)?;
     let cut_local = cut_flow - frag_flow;
@@ -1481,7 +1553,7 @@ pub(super) fn split_fragment(
             && (child_top >= cut_flow - EPS
                 || continues_after(tree, child_id, child_top, cut_flow, axis));
         if child_bottom <= cut_flow + EPS && !at_break {
-            end_with_column(boxes, tree, child_id, child_top, inner_cut, axis);
+            end_with_column_at(boxes, tree, child_id, child_top, inner_cut, axis, depth + 1);
             top_children.push(child_id);
         } else if child_top >= cut_flow - EPS {
             if let Some(child) = tree.get_mut(child_id) {
@@ -1490,7 +1562,7 @@ pub(super) fn split_fragment(
             bottom_children.push(child_id);
         } else {
             top_children.push(child_id);
-            if let Some(continuation) = split_fragment(
+            if let Some(continuation) = split_fragment_at(
                 boxes,
                 tree,
                 (overflow, made),
@@ -1498,6 +1570,7 @@ pub(super) fn split_fragment(
                 child_top,
                 inner_cut,
                 axis,
+                depth + 1,
             ) {
                 if let Some(child) = tree.get_mut(continuation) {
                     axis.shift_continuation(&mut child.border_rect, rest_at);

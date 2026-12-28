@@ -34,8 +34,8 @@ use style::animation::{AnimationSetKey, AnimationState};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::bloom::{id_hash32, AtomExt};
 use style::context::{
-    RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext, StyleContext,
-    ThreadLocalStyleContext,
+    RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
+    StackLimitChecker, StyleContext, ThreadLocalStyleContext,
 };
 use style::data::{ElementDataMut, ElementDataRef, ElementStyles};
 use style::device::servo::FontMetricsProvider;
@@ -55,6 +55,7 @@ use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
 };
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::parallel::{STACK_SAFETY_MARGIN_KB, STYLE_THREAD_STACK_SIZE_KB};
 use style::properties::style_structs::Font;
 use style::properties::{
     parse_style_attribute, CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclarationBlock,
@@ -116,14 +117,11 @@ thread_local! {
     static QUERY_ID_SCRATCH: QueryIdScratch = const { QueryIdScratch::new() };
 }
 
-type SlottedNodes = FxHashMap<NodeId, Box<[WaveNode<'static>]>>;
-
-/// Per-document style-pass scratch: parsed hint blocks, their cache, and slotted nodes.
+/// Per-document style-pass scratch: parsed hint blocks and their cache.
 pub(crate) struct StyleScratch {
     hint_blocks: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>>,
     hint_cache: RefCell<FxHashMap<Box<str>, (usize, bool)>>,
     active: Cell<bool>,
-    slotted: RefCell<Option<SlottedNodes>>,
 }
 
 /// Shared handle to a document's style scratch, cloned by pass guards.
@@ -136,7 +134,6 @@ impl StyleScratch {
             hint_blocks: RefCell::new(Vec::new()),
             hint_cache: RefCell::new(FxHashMap::default()),
             active: Cell::new(false),
-            slotted: RefCell::new(None),
         })
     }
 
@@ -197,7 +194,7 @@ const INLINE_ID_SCRATCH: usize = 16;
 const MAX_SORTED_ID_MATCHES: usize = 32;
 
 struct QueryIdScratch {
-    inline: [UnsafeCell<MaybeUninit<WaveNode<'static>>>; INLINE_ID_SCRATCH],
+    inline: UnsafeCell<[MaybeUninit<WaveNode<'static>>; INLINE_ID_SCRATCH]>,
     used: Cell<usize>,
     overflow_len: Cell<usize>,
     overflow: RefCell<Vec<Box<[WaveNode<'static>]>>>,
@@ -207,7 +204,7 @@ struct QueryIdScratch {
 impl QueryIdScratch {
     const fn new() -> Self {
         Self {
-            inline: [const { UnsafeCell::new(MaybeUninit::uninit()) }; INLINE_ID_SCRATCH],
+            inline: UnsafeCell::new([const { MaybeUninit::uninit() }; INLINE_ID_SCRATCH]),
             used: Cell::new(0),
             overflow_len: Cell::new(0),
             overflow: RefCell::new(Vec::new()),
@@ -299,8 +296,6 @@ fn parse_exportparts(attr: &str) -> impl Iterator<Item = (&str, &str)> {
 
 thread_local! {
     static CURRENT_DOC: Cell<Option<NonNull<Document>>> = const { Cell::new(None) };
-    static CURRENT_DOC_EPOCH: Cell<u32> = const { Cell::new(0) };
-    static NEXT_DOC_EPOCH: Cell<u32> = const { Cell::new(1) };
 }
 
 #[inline(always)]
@@ -308,62 +303,57 @@ fn current_doc_ptr() -> Option<NonNull<Document>> {
     CURRENT_DOC.with(Cell::get)
 }
 
-/// Restores the previous thread-local current document on drop.
-pub struct DocGuard<'doc> {
-    inner: CellGuard<Option<NonNull<Document>>>,
-    epoch: CellGuard<u32>,
-    marker: PhantomData<&'doc Document>,
-}
+/// Document scope handed to a `with_doc` closure.
+#[derive(Copy, Clone)]
+pub struct DocScope<'doc>(PhantomData<&'doc Document>);
 
-impl<'doc> DocGuard<'doc> {
-    /// Bind `doc` as the current document for the lifetime of this guard.
-    pub fn set(doc: &'doc Document) -> Self {
-        let ptr = NonNull::from(doc);
-        let epoch = if CURRENT_DOC.with(Cell::get) == Some(ptr) {
-            CURRENT_DOC_EPOCH.with(Cell::get)
-        } else {
-            NEXT_DOC_EPOCH.with(|next| {
-                let epoch = next.get();
-                next.set(epoch.wrapping_add(1).max(1));
-                epoch
-            })
-        };
-        Self {
-            inner: CellGuard::enter(&CURRENT_DOC, Some(ptr)),
-            epoch: CellGuard::enter(&CURRENT_DOC_EPOCH, epoch),
-            marker: PhantomData,
-        }
-    }
-
-    /// Create a node handle stamped with this guard's document epoch.
+impl<'doc> DocScope<'doc> {
+    /// Create a node handle bound to this scope's document.
     #[inline]
-    pub fn node(&self, id: NodeId) -> WaveNode<'_> {
+    pub fn node(self, id: NodeId) -> WaveNode<'doc> {
         handle(id)
     }
 }
 
-impl Drop for DocGuard<'_> {
+/// Restores the previous thread-local current document on drop.
+struct DocRestore(Option<NonNull<Document>>);
+
+impl Drop for DocRestore {
     fn drop(&mut self) {
-        self.inner.restore();
-        self.epoch.restore();
+        CURRENT_DOC.with(|cell| cell.set(self.0));
     }
 }
 
-/// Pointer-sized Stylo node handle (required by Stylo's StyleSharingCandidate size check).
+/// Run `f` with `doc` bound as the current document.
+pub fn with_doc<R>(doc: &Document, f: impl for<'doc> FnOnce(DocScope<'doc>) -> R) -> R {
+    let ptr = NonNull::from(doc);
+    let prev = CURRENT_DOC.with(|cell| cell.replace(Some(ptr)));
+    let _restore = DocRestore(prev);
+    assert!(
+        prev.is_none() || prev == Some(ptr),
+        "cannot nest with_doc for a different Document"
+    );
+    f(DocScope(PhantomData))
+}
+
+/// Stylo node handle. Stylo's sharing cache reinterprets candidates as holding a `usize` here, so
+/// the handle must have the size and alignment of one; Stylo's own check misses a field reorder.
 #[derive(Clone, Copy)]
+#[cfg_attr(target_pointer_width = "64", repr(align(8)))]
 pub struct WaveNode<'a> {
     id: NodeId,
-    #[cfg(target_pointer_width = "64")]
-    epoch: u32,
     marker: PhantomData<&'a Document>,
 }
+
+const _: () = assert!(
+    size_of::<WaveNode<'static>>() == size_of::<usize>()
+        && align_of::<WaveNode<'static>>() == align_of::<usize>()
+);
 
 #[inline(always)]
 fn handle<'a>(id: NodeId) -> WaveNode<'a> {
     WaveNode {
         id,
-        #[cfg(target_pointer_width = "64")]
-        epoch: CURRENT_DOC_EPOCH.with(Cell::get),
         marker: PhantomData,
     }
 }
@@ -531,17 +521,9 @@ impl<'a> WaveNode<'a> {
     #[inline(always)]
     #[allow(unsafe_code)]
     fn doc(&self) -> &'a Document {
-        let ptr = current_doc_ptr().expect("WaveNode used without a DocGuard");
-        #[cfg(target_pointer_width = "64")]
-        {
-            assert_eq!(
-                self.epoch,
-                CURRENT_DOC_EPOCH.with(Cell::get),
-                "WaveNode used with a different document guard"
-            );
-        }
-        // SAFETY: CURRENT_DOC is set only while a DocGuard borrows the document, so the
-        // pointer is live here. Callers must not keep a result after that guard drops.
+        let ptr = current_doc_ptr().expect("WaveNode used outside with_doc");
+        // SAFETY: `with_doc` binds CURRENT_DOC to the document for the whole call and
+        // rejects nesting another document; `DocScope` branding keeps handles inside it.
         unsafe { ptr.as_ref() }
     }
 
@@ -817,22 +799,6 @@ impl Drop for AutoDirCacheGuard {
     fn drop(&mut self) {
         self.caching.restore();
         AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
-    }
-}
-
-struct SlottedNodesGuard(StyleScratchRef);
-
-impl SlottedNodesGuard {
-    fn enter(scratch: &StyleScratchRef) -> Self {
-        let scratch = scratch.clone();
-        *scratch.slotted.borrow_mut() = Some(FxHashMap::default());
-        Self(scratch)
-    }
-}
-
-impl Drop for SlottedNodesGuard {
-    fn drop(&mut self) {
-        self.0.slotted.borrow_mut().take();
     }
 }
 
@@ -1195,32 +1161,12 @@ fn element_namespace(el: &ElementData) -> &M5Namespace {
     namespace_atom(el.ns)
 }
 
-/// Clears the hint block list around an undisplayed style query so it stays bounded.
-struct InactiveHintGuard(StyleScratchRef);
-
-impl InactiveHintGuard {
-    fn enter(scratch: &StyleScratchRef) -> Self {
-        let scratch = scratch.clone();
-        if !scratch.is_active() {
-            scratch.hint_blocks.borrow_mut().clear();
-        }
-        Self(scratch)
-    }
-}
-
-impl Drop for InactiveHintGuard {
-    fn drop(&mut self) {
-        if !self.0.is_active() {
-            self.0.hint_blocks.borrow_mut().clear();
-        }
-    }
-}
-
+/// Clears the hint block cache around a style pass; only `&mut Document` may clear blocks.
 struct HintCacheGuard(StyleScratchRef);
 
 impl HintCacheGuard {
-    fn enter(scratch: &StyleScratchRef) -> Self {
-        let scratch = scratch.clone();
+    fn enter(doc: &mut Document) -> Self {
+        let scratch = doc.stylo_scratch.clone();
         scratch.hint_blocks.borrow_mut().clear();
         scratch.hint_cache.borrow_mut().clear();
         scratch.active.set(true);
@@ -1241,11 +1187,9 @@ fn cached_style_block(
     css: &str,
 ) -> (ServoArc<Locked<PropertyDeclarationBlock>>, bool) {
     let scratch = &doc.stylo_scratch;
-    if scratch.is_active() {
-        if let Some((index, empty)) = scratch.hint_cache.borrow().get(css).copied() {
-            if let Some(arc) = scratch.hint_blocks.borrow().get(index).cloned() {
-                return (arc, empty);
-            }
+    if let Some((index, empty)) = scratch.hint_cache.borrow().get(css).copied() {
+        if let Some(arc) = scratch.hint_blocks.borrow().get(index).cloned() {
+            return (arc, empty);
         }
     }
     let block = parse_style_attribute(
@@ -1257,18 +1201,16 @@ fn cached_style_block(
     );
     let empty = block.is_empty();
     let arc = ServoArc::new(doc.shared_lock.wrap(block));
-    if scratch.is_active() {
-        let index = {
-            let mut blocks = scratch.hint_blocks.borrow_mut();
-            let index = blocks.len();
-            blocks.push(arc.clone());
-            index
-        };
-        scratch
-            .hint_cache
-            .borrow_mut()
-            .insert(Box::from(css), (index, empty));
-    }
+    let index = {
+        let mut blocks = scratch.hint_blocks.borrow_mut();
+        let index = blocks.len();
+        blocks.push(arc.clone());
+        index
+    };
+    scratch
+        .hint_cache
+        .borrow_mut()
+        .insert(Box::from(css), (index, empty));
     (arc, empty)
 }
 
@@ -1281,13 +1223,9 @@ where
     if empty {
         return;
     }
-    let scratch = &doc.stylo_scratch;
-    if !scratch.is_active() {
-        scratch.hint_blocks.borrow_mut().push(arc.clone());
-    }
     let ptr: *const Locked<PropertyDeclarationBlock> = &*arc;
-    // SAFETY: the document scratch owns an Arc clone until the next pass takes
-    // &mut Document or the document drops, both of which outlive 'a.
+    // SAFETY: hint_blocks owns an Arc clone and is cleared only under &mut Document,
+    // so no borrow tied to `&'a Document` can be live when the block is dropped.
     let borrow: ArcBorrow<'a, _> = unsafe { ArcBorrow::from_ref(&*ptr) };
     hints.push(ApplicableDeclarationBlock::from_declarations(
         StyleSourceBorrow::from_declarations(borrow),
@@ -1925,22 +1863,12 @@ impl<'doc> TElement for WaveNode<'doc> {
         let next = doc.links(self.node_id()).and_then(|links| links.first_child());
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
     }
-    #[allow(unsafe_code)]
     fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
         let doc = self.doc();
-        let Some(assigned) = doc.slot_assignments.get(&self.node_id()) else { return &[] };
-        let nodes = {
-            let mut kept = doc.stylo_scratch.slotted.borrow_mut();
-            kept.as_mut().map(|kept| {
-                let entry = kept.entry(self.node_id());
-                let nodes = entry.or_insert_with(|| assigned.iter().map(|&id| handle(id)).collect());
-                std::ptr::from_ref::<[WaveNode<'static>]>(nodes)
-            })
+        let Some(nodes) = doc.slotted_handles.get(&self.node_id()) else {
+            return &[];
         };
-        let Some(nodes) = nodes else { return &[] };
-        // SAFETY: the box lives in the document scratch until the guard drops,
-        // and WaveNode stores only a NodeId, so the slice outlives &self.
-        unsafe { &*nodes }
+        nodes.as_slice()
     }
     fn for_each_traversal_child_element<F>(&self, mut f: F)
     where
@@ -2678,11 +2606,40 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
     }
 }
 
+/// Nesting depth past which the recursive Stylo invalidation walks are skipped for a full
+/// restyle. Matches the parser's 512-level cap.
+const MAX_INVALIDATION_WALK_DEPTH: usize = 512;
+
+/// Whether the tree nests deeper than `limit`, walked iteratively so the check cannot overflow and
+/// stopping at the first branch past the limit.
+fn tree_exceeds_depth(doc: &Document, limit: usize) -> bool {
+    let mut stack = vec![(doc.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        let Some(links) = doc.links(node) else {
+            continue;
+        };
+        if let Some(shadow) = doc.element(node).and_then(|el| el.shadow_root()) {
+            stack.push((shadow, depth + 1));
+        }
+        let mut child = links.first_child();
+        while let Some(id) = child {
+            stack.push((id, depth + 1));
+            child = doc.links(id).and_then(|links| links.next_sibling);
+        }
+    }
+    false
+}
+
 /// Find what the changed elements restyle before the traversal starts. That goes from slot to slot,
 /// so by the time it meets a change it may be past the slot of a sibling that depends on it.
 fn handle_snapshots(shared: &SharedStyleContext<'_>, doc: &Document) {
-    let _guard = SlottedNodesGuard::enter(&doc.stylo_scratch);
     let mut caches = SelectorCaches::default();
+    // The guard the normal traversal gives its invalidation walks, so a deep tree stops safely.
+    let stack_limit_checker =
+        StackLimitChecker::new((STYLE_THREAD_STACK_SIZE_KB - STACK_SAFETY_MARGIN_KB) * 1024);
     for opaque in shared.snapshot_map.keys() {
         let id = u32::try_from(opaque.id()).ok().and_then(NodeId::from_raw);
         let Some(element) = id.and_then(|id| handle(id).as_element()) else {
@@ -2690,7 +2647,12 @@ fn handle_snapshots(shared: &SharedStyleContext<'_>, doc: &Document) {
         };
         let data = element.mutate_data();
         if let Some(mut data) = data {
-            data.invalidate_style_if_needed(element, shared, None, &mut caches);
+            data.invalidate_style_if_needed(
+                element,
+                shared,
+                Some(&stack_limit_checker),
+                &mut caches,
+            );
         }
     }
 }
@@ -2891,7 +2853,7 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
     crate::init_style_prefs();
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
-    let _hint_cache_guard = HintCacheGuard::enter(&doc.stylo_scratch);
+    let _hint_cache_guard = HintCacheGuard::enter(doc);
     let _report_guard = RestyleReportGuard::enter();
     crate::size_containers::begin_traversal();
     prepare_inline_styles(doc);
@@ -2900,7 +2862,7 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
     let has_child_changes = !child_changes.is_empty();
     let prior_damage = doc.take_damage();
     let preserve_damage = doc.take_preserve_damage();
-    let full_restyle = doc.full_restyle_needed;
+    let mut full_restyle = doc.full_restyle_needed;
     let rare = doc.rare_doc.as_mut();
     let has_new_shadow_rules =
         rare.is_some_and(|rare| std::mem::take(&mut rare.has_new_shadow_rules));
@@ -2979,12 +2941,23 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
             doc.stylist.flush(&guards)
         };
         let style_snapshots = doc.take_style_snapshots();
+        // Only the walk for changed rules has no stack guard of its own. It reads the whole page,
+        // so the depth check adds no walk to a change that has none.
+        let deep_tree = !full_restyle
+            && !invalidations.is_empty()
+            && tree_exceeds_depth(doc, MAX_INVALIDATION_WALK_DEPTH);
+        if deep_tree {
+            full_restyle = true;
+            doc.full_restyle_needed = true;
+            should_traverse = true;
+        }
         // A sheet that arrives after the page has styles restyles all of it, and then nothing needs
         // to look for the elements that its rules can match.
         let has_restyled_rules = !full_restyle && !invalidations.is_empty() && {
             let doc_ref: &Document = doc;
-            let _doc_guard = DocGuard::set(doc_ref);
-            invalidations.process_style(handle(root_id), style_snapshots.as_deref())
+            with_doc(doc_ref, |scope| {
+                invalidations.process_style(scope.node(root_id), style_snapshots.as_deref())
+            })
         };
         if has_restyled_rules {
             should_traverse = true;
@@ -3015,47 +2988,48 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
         // All `&mut Document` mutations are complete; derive the shared pointer strictly
         // from `&*doc` for the immutable Stylo traversal so Stacked/Tree Borrows hold.
         let doc_ref: &Document = doc;
-        let _doc_guard = DocGuard::set(doc_ref);
-        let guard = doc_ref.shared_lock.read();
-        let guards = StylesheetGuards::same(&guard);
-        let root = handle(root_id);
-        if full_restyle {
-            if let Some(data) = doc_ref.stylo_data(root_id) {
-                data.borrow_mut()
-                    .hint
-                    .insert(RestyleHint::restyle_subtree());
+        may_change_fixed_cb = with_doc(doc_ref, |_| {
+            let guard = doc_ref.shared_lock.read();
+            let guards = StylesheetGuards::same(&guard);
+            let root = handle(root_id);
+            if full_restyle {
+                if let Some(data) = doc_ref.stylo_data(root_id) {
+                    data.borrow_mut()
+                        .hint
+                        .insert(RestyleHint::restyle_subtree());
+                }
             }
-        }
-        let shared = shared_style_context(
-            doc_ref,
-            guards,
-            shared_snapshots,
-            now,
-            if full_restyle || has_new_shadow_rules {
-                TraversalFlags::ForCSSRuleChanges
-            } else {
-                TraversalFlags::empty()
-            },
-        );
-        if doc_ref.has_shadow_roots() {
-            handle_snapshots(&shared, doc_ref);
-        }
-        let recalc = RecalcStyle {
-            shared,
-            tracks_markers: doc_ref.has_marker_styles()
-                || doc_ref.may_have_pseudo_rules(&PseudoElement::Marker),
-            has_last_indexes: doc_ref
-                .rare_doc
-                .as_deref()
-                .is_some_and(|rare| !rare.last_indexes.is_empty()),
-            may_change_fixed_cb: std::sync::atomic::AtomicBool::new(false),
-        };
-        let token =
-            <RecalcStyle<'_> as DomTraversal<WaveNode<'_>>>::pre_traverse(root, &recalc.shared);
-        if token.should_traverse() {
-            traverse_dom(&recalc, token, None);
-        }
-        may_change_fixed_cb = recalc.may_change_fixed_cb.into_inner();
+            let shared = shared_style_context(
+                doc_ref,
+                guards,
+                shared_snapshots,
+                now,
+                if full_restyle || has_new_shadow_rules {
+                    TraversalFlags::ForCSSRuleChanges
+                } else {
+                    TraversalFlags::empty()
+                },
+            );
+            if doc_ref.has_shadow_roots() {
+                handle_snapshots(&shared, doc_ref);
+            }
+            let recalc = RecalcStyle {
+                shared,
+                tracks_markers: doc_ref.has_marker_styles()
+                    || doc_ref.may_have_pseudo_rules(&PseudoElement::Marker),
+                has_last_indexes: doc_ref
+                    .rare_doc
+                    .as_deref()
+                    .is_some_and(|rare| !rare.last_indexes.is_empty()),
+                may_change_fixed_cb: std::sync::atomic::AtomicBool::new(false),
+            };
+            let token =
+                <RecalcStyle<'_> as DomTraversal<WaveNode<'_>>>::pre_traverse(root, &recalc.shared);
+            if token.should_traverse() {
+                traverse_dom(&recalc, token, None);
+            }
+            recalc.may_change_fixed_cb.into_inner()
+        });
     }
     doc.finish_style_snapshots(style_snapshots);
     let last_indexes =
@@ -3301,15 +3275,22 @@ unsafe fn store_query_id_slice<'a>(nodes: &[WaveNode<'static>]) -> &'a [WaveNode
         let start = scratch.used.get();
         let end = start + nodes.len();
         if end <= INLINE_ID_SCRATCH {
-            for (offset, &node) in nodes.iter().enumerate() {
-                // SAFETY: Disjoint indices in `start..end` are written once per guard scope.
-                unsafe {
-                    (*scratch.inline[start + offset].get()).write(node);
+            // SAFETY: `inline` is one UnsafeCell over the whole array, so `base` covers
+            // every slot; `start..end` is written once per guard scope and disjoint.
+            unsafe {
+                let base = scratch
+                    .inline
+                    .get()
+                    .cast::<MaybeUninit<WaveNode<'static>>>();
+                for (offset, &node) in nodes.iter().enumerate() {
+                    base.add(start + offset).write(MaybeUninit::new(node));
                 }
+                scratch.used.set(end);
+                std::ptr::slice_from_raw_parts(
+                    base.add(start).cast::<WaveNode<'static>>(),
+                    nodes.len(),
+                )
             }
-            scratch.used.set(end);
-            let base = scratch.inline[start].get().cast::<WaveNode<'static>>();
-            std::ptr::slice_from_raw_parts(base, nodes.len())
         } else {
             let boxed: Box<[WaveNode<'static>]> = nodes.into();
             let raw = std::ptr::from_ref::<[WaveNode<'static>]>(&*boxed);
@@ -3362,12 +3343,19 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     selector_list: &SelectorList,
     results: &mut Q::Output,
 ) {
-    let _doc_guard = DocGuard::set(doc);
-    let _query_guard = CellGuard::enter(&QUERY_TEMPLATE_CONTENTS, true);
-    let _light_guard = CellGuard::enter(&QUERY_LIGHT_TREE, true);
-    let _id_guard = selector_allows_id_index(doc, selector_list).then(QueryIdScratchGuard::enter);
-    let root = handle(scope);
-    stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
+    with_doc(doc, |_| {
+        let _query_guard = CellGuard::enter(&QUERY_TEMPLATE_CONTENTS, true);
+        let _light_guard = CellGuard::enter(&QUERY_LIGHT_TREE, true);
+        let _id_guard =
+            selector_allows_id_index(doc, selector_list).then(QueryIdScratchGuard::enter);
+        let root = handle(scope);
+        stylo_query_selector::<WaveNode<'a>, Q>(
+            root,
+            selector_list,
+            results,
+            MayUseInvalidation::No,
+        );
+    });
 }
 
 fn plain_id_selector(selector: &str) -> Option<&str> {
@@ -3454,9 +3442,10 @@ pub fn matches_selector_raw(doc: &Document, node: NodeId, selector_list: &Select
     if doc.element(node).is_none() {
         return false;
     }
-    let _doc_guard = DocGuard::set(doc);
-    let node = handle(node);
-    element_matches(&node, selector_list, doc.quirks_mode())
+    with_doc(doc, |scope| {
+        let node = scope.node(node);
+        element_matches(&node, selector_list, doc.quirks_mode())
+    })
 }
 
 /// Whether `node` matches `selector_str`.
@@ -3468,9 +3457,10 @@ pub fn matches_selector(doc: &Document, node: NodeId, selector_str: &str) -> Res
 /// Find the closest matching element at or above `node`.
 pub fn closest_raw(doc: &Document, node: NodeId, selector_list: &SelectorList) -> Option<NodeId> {
     doc.element(node)?;
-    let _doc_guard = DocGuard::set(doc);
-    let node = handle(node);
-    element_closest(node, selector_list, doc.quirks_mode()).map(|matched| matched.node_id())
+    with_doc(doc, |scope| {
+        let node = scope.node(node);
+        element_closest(node, selector_list, doc.quirks_mode()).map(|matched| matched.node_id())
+    })
 }
 
 /// Resolve `node`'s own rules with `parent` as its inheritance parent. Used for inline content
@@ -3515,19 +3505,19 @@ fn with_style_context<R>(
         return None;
     }
     let _thread_guard = ThreadStateGuard::enter_layout();
-    let _doc_guard = DocGuard::set(doc);
-    let _hint_guard = InactiveHintGuard::enter(&doc.stylo_scratch);
-    let guard = doc.shared_lock.read();
-    let guards = StylesheetGuards::same(&guard);
-    let empty_snapshots = SnapshotMap::new();
-    let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
-    let shared = shared_style_context(doc, guards, snapshots, 0.0, TraversalFlags::empty());
-    let mut thread_local = ThreadLocalStyleContext::new();
-    let mut context = StyleContext {
-        shared: &shared,
-        thread_local: &mut thread_local,
-    };
-    Some(resolve(&mut context))
+    Some(with_doc(doc, |_| {
+        let guard = doc.shared_lock.read();
+        let guards = StylesheetGuards::same(&guard);
+        let empty_snapshots = SnapshotMap::new();
+        let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
+        let shared = shared_style_context(doc, guards, snapshots, 0.0, TraversalFlags::empty());
+        let mut thread_local = ThreadLocalStyleContext::new();
+        let mut context = StyleContext {
+            shared: &shared,
+            thread_local: &mut thread_local,
+        };
+        resolve(&mut context)
+    }))
 }
 
 /// Gecko's `inherit_relative_selector_search_direction`.
@@ -3597,8 +3587,21 @@ impl Document {
         } else {
             matches!(
                 name,
-                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul"
-                    | "ol" | "dl" | "menu" | "dir" | "pre" | "listing" | "xmp"
+                "p" | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "ul"
+                    | "ol"
+                    | "dl"
+                    | "menu"
+                    | "dir"
+                    | "pre"
+                    | "listing"
+                    | "xmp"
             )
         };
         if !listed {
@@ -3664,15 +3667,17 @@ impl Document {
         pseudo: Option<PseudoElement>,
         property: LonghandId,
     ) -> NodeId {
-        let _doc_guard = DocGuard::set(self);
-        let own = pseudo.and_then(|pseudo| Some((node, self.probe_pseudo_style(node, pseudo)?)));
-        let elements = std::iter::successors(Some(node), |&id| flat_parent_element(self, id));
-        let inherited = elements.filter_map(|id| Some((id, computed_style(self, id)?)));
-        let shadow = own.into_iter().chain(inherited).find_map(|(id, style)| {
-            let level = self.declaring_level(&style, property)?;
-            Some(level.get_shadow_root_for_scoped(handle(id)))
-        });
-        shadow.flatten().map_or(self.root, |root| root.node_id())
+        with_doc(self, |scope| {
+            let own =
+                pseudo.and_then(|pseudo| Some((node, self.probe_pseudo_style(node, pseudo)?)));
+            let elements = std::iter::successors(Some(node), |&id| flat_parent_element(self, id));
+            let inherited = elements.filter_map(|id| Some((id, computed_style(self, id)?)));
+            let shadow = own.into_iter().chain(inherited).find_map(|(id, style)| {
+                let level = self.declaring_level(&style, property)?;
+                Some(level.get_shadow_root_for_scoped(scope.node(id)))
+            });
+            shadow.flatten().map_or(self.root, |root| root.node_id())
+        })
     }
 
     /// The cascade level that `style` has its `property` from, or `None` if it inherits the value.
@@ -3766,50 +3771,51 @@ impl Document {
     pub(crate) fn invalidate_relative_selectors_for_removal(&self, node_id: NodeId) {
         use selectors::Element as _;
 
-        let _guard = DocGuard::set(self);
-        let Some(element) = self.relative_selector_mutation_target(node_id) else {
-            return;
-        };
-        let search_direction = element.relative_selector_search_direction();
-        if search_direction.is_empty() {
-            return;
-        }
-        let (prev, next) = (
-            element.prev_sibling_element(),
-            element.next_sibling_element(),
-        );
-        if let (Some(_), Some(_)) = (prev, next) {
-            if let Some(parent) = selectors::Element::parent_element(&element) {
-                let parent_flags = parent
-                    .element()
-                    .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags());
-                if parent_flags.intersects(
-                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
-                        | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
-                ) {
-                    if let Some(mut data) = parent.mutate_data() {
-                        data.hint |= RestyleHint::RESTYLE_SELF;
+        with_doc(self, |_| {
+            let Some(element) = self.relative_selector_mutation_target(node_id) else {
+                return;
+            };
+            let search_direction = element.relative_selector_search_direction();
+            if search_direction.is_empty() {
+                return;
+            }
+            let (prev, next) = (
+                element.prev_sibling_element(),
+                element.next_sibling_element(),
+            );
+            if let (Some(_), Some(_)) = (prev, next) {
+                if let Some(parent) = selectors::Element::parent_element(&element) {
+                    let parent_flags = parent
+                        .element()
+                        .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags());
+                    if parent_flags.intersects(
+                        ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
+                            | ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+                    ) {
+                        if let Some(mut data) = parent.mutate_data() {
+                            data.hint |= RestyleHint::RESTYLE_SELF;
+                        }
                     }
                 }
             }
-        }
-        let inherited = inherited_search_direction(element);
-        if inherited.is_empty() {
-            return;
-        }
-        if let Some(next) = next {
-            next.apply_selector_flags(search_direction);
-        }
-        if let (Some(prev), Some(next)) = (prev, next) {
-            self.invalidate_relative_selectors_for_sibling_side_effects(prev, next);
-        }
-        self.mutation_invalidator(element, SiblingTraversalMap::default())
-            .invalidate_relative_selectors_for_dom_mutation(
-                true,
-                &self.stylist,
-                inherited,
-                DomMutationOperation::Remove,
-            );
+            let inherited = inherited_search_direction(element);
+            if inherited.is_empty() {
+                return;
+            }
+            if let Some(next) = next {
+                next.apply_selector_flags(search_direction);
+            }
+            if let (Some(prev), Some(next)) = (prev, next) {
+                self.invalidate_relative_selectors_for_sibling_side_effects(prev, next);
+            }
+            self.mutation_invalidator(element, SiblingTraversalMap::default())
+                .invalidate_relative_selectors_for_dom_mutation(
+                    true,
+                    &self.stylist,
+                    inherited,
+                    DomMutationOperation::Remove,
+                );
+        });
     }
 
     fn restyle_relative_anchors_on_insert(&self, parent: WaveNode<'_>) {
@@ -3835,45 +3841,46 @@ impl Document {
     pub(crate) fn invalidate_relative_selectors_for_insertion(&self, node_id: NodeId) {
         use selectors::Element as _;
 
-        let _guard = DocGuard::set(self);
-        let Some(element) = self.relative_selector_mutation_target(node_id) else {
-            return;
-        };
-        let inherited = inherited_search_direction(element);
-        let siblings = (
-            element.prev_sibling_element(),
-            element.next_sibling_element(),
-        );
-        if let (Some(prev), Some(next)) = siblings {
-            if prev
-                .relative_selector_search_direction()
-                .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
-            {
-                element.apply_selector_flags(
-                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
-                );
-                self.invalidate_relative_selectors_for_sibling_side_effects(prev, next);
-            } else if let Some(parent) = selectors::Element::parent_element(&element) {
-                let can_break = self.has_relative_selectors()
-                    && parent
-                        .element()
-                        .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags())
-                        .intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS);
-                if can_break {
-                    self.restyle_relative_anchors_on_insert(parent);
+        with_doc(self, |_| {
+            let Some(element) = self.relative_selector_mutation_target(node_id) else {
+                return;
+            };
+            let inherited = inherited_search_direction(element);
+            let siblings = (
+                element.prev_sibling_element(),
+                element.next_sibling_element(),
+            );
+            if let (Some(prev), Some(next)) = siblings {
+                if prev
+                    .relative_selector_search_direction()
+                    .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+                {
+                    element.apply_selector_flags(
+                        ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
+                    );
+                    self.invalidate_relative_selectors_for_sibling_side_effects(prev, next);
+                } else if let Some(parent) = selectors::Element::parent_element(&element) {
+                    let can_break = self.has_relative_selectors()
+                        && parent
+                            .element()
+                            .map_or_else(ElementSelectorFlags::empty, |el| el.selector_flags())
+                            .intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS);
+                    if can_break {
+                        self.restyle_relative_anchors_on_insert(parent);
+                    }
                 }
             }
-        }
-        if inherited.is_empty() {
-            return;
-        }
-        self.mutation_invalidator(element, SiblingTraversalMap::default())
-            .invalidate_relative_selectors_for_dom_mutation(
-                true,
-                &self.stylist,
-                inherited,
-                DomMutationOperation::Insert,
-            );
+            if inherited.is_empty() {
+                return;
+            }
+            self.mutation_invalidator(element, SiblingTraversalMap::default())
+                .invalidate_relative_selectors_for_dom_mutation(
+                    true,
+                    &self.stylist,
+                    inherited,
+                    DomMutationOperation::Insert,
+                );
+        });
     }
 
     /// Invalidate `:has()` anchors reading an edge or `:nth-*` position.
@@ -3882,37 +3889,41 @@ impl Document {
         node_id: NodeId,
         state: TSStateForInvalidation,
     ) {
-        let _guard = DocGuard::set(self);
-        let Some(element) = self.relative_selector_mutation_target(node_id) else {
-            return;
-        };
-        self.mutation_invalidator(element, SiblingTraversalMap::default())
-            .invalidate_relative_selectors_for_this(
-                &self.stylist,
-                |element, scope, data, quirks_mode, collector| {
-                    data.relative_invalidation_map_attributes()
-                        .ts_state_to_selector
-                        .lookup_with_additional(
-                            *element,
-                            quirks_mode,
-                            None,
-                            &[],
-                            ElementState::empty(),
-                            |dependency| {
-                                if dependency.state.intersects(state) {
-                                    collector.add_dependency(&dependency.dep, *element, scope);
-                                }
-                                true
-                            },
-                        );
-                },
-            );
+        with_doc(self, |_| {
+            let Some(element) = self.relative_selector_mutation_target(node_id) else {
+                return;
+            };
+            self.mutation_invalidator(element, SiblingTraversalMap::default())
+                .invalidate_relative_selectors_for_this(
+                    &self.stylist,
+                    |element, scope, data, quirks_mode, collector| {
+                        data.relative_invalidation_map_attributes()
+                            .ts_state_to_selector
+                            .lookup_with_additional(
+                                *element,
+                                quirks_mode,
+                                None,
+                                &[],
+                                ElementState::empty(),
+                                |dependency| {
+                                    if dependency.state.intersects(state) {
+                                        collector.add_dependency(&dependency.dep, *element, scope);
+                                    }
+                                    true
+                                },
+                            );
+                    },
+                );
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{computed_style, matches_selector, query_selector, query_selector_all, resolve_styles};
+    use super::{
+        computed_style, matches_selector, query_selector, query_selector_all, reset_restyle_count,
+        resolve_styles, restyle_count,
+    };
     use crate::element::{NamespaceId, ShadowRootMode};
     use crate::{Damage, Document, NodeId, NodeKind, Viewport};
     use markup5ever::{local_name, LocalName};
@@ -3929,9 +3940,7 @@ mod tests {
     use stylo_dom::ElementState;
 
     fn hint_css_for(doc: &Document, node: NodeId) -> Option<String> {
-        let _guard = super::DocGuard::set(doc);
-        let handle: super::WaveNode<'_> = super::handle(node);
-        handle.hint_css()
+        super::with_doc(doc, |scope| scope.node(node).hint_css())
     }
 
     fn create(doc: &mut Document, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
@@ -4143,32 +4152,35 @@ mod tests {
 
     fn walk_all_without_id_index(doc: &Document, scope: NodeId, css: &str) -> Vec<NodeId> {
         let list = super::try_parse_selector_list(doc, css).unwrap();
-        let _doc_guard = super::DocGuard::set(doc);
-        let _query_guard = super::CellGuard::enter(&super::QUERY_TEMPLATE_CONTENTS, true);
-        let _light_guard = super::CellGuard::enter(&super::QUERY_LIGHT_TREE, true);
-        let mut results: super::QuerySelectorAllResult<super::WaveNode<'_>> = Default::default();
-        super::stylo_query_selector::<super::WaveNode<'_>, super::QueryAll>(
-            super::handle(scope),
-            &list,
-            &mut results,
-            super::MayUseInvalidation::No,
-        );
-        results.into_iter().map(|node| node.node_id()).collect()
+        super::with_doc(doc, |_| {
+            let _query_guard = super::CellGuard::enter(&super::QUERY_TEMPLATE_CONTENTS, true);
+            let _light_guard = super::CellGuard::enter(&super::QUERY_LIGHT_TREE, true);
+            let mut results: super::QuerySelectorAllResult<super::WaveNode<'_>> =
+                Default::default();
+            super::stylo_query_selector::<super::WaveNode<'_>, super::QueryAll>(
+                super::handle(scope),
+                &list,
+                &mut results,
+                super::MayUseInvalidation::No,
+            );
+            results.into_iter().map(|node| node.node_id()).collect()
+        })
     }
 
     fn walk_first_without_id_index(doc: &Document, scope: NodeId, css: &str) -> Option<NodeId> {
         let list = super::try_parse_selector_list(doc, css).unwrap();
-        let _doc_guard = super::DocGuard::set(doc);
-        let _query_guard = super::CellGuard::enter(&super::QUERY_TEMPLATE_CONTENTS, true);
-        let _light_guard = super::CellGuard::enter(&super::QUERY_LIGHT_TREE, true);
-        let mut result: Option<super::WaveNode<'_>> = None;
-        super::stylo_query_selector::<super::WaveNode<'_>, super::QueryFirst>(
-            super::handle(scope),
-            &list,
-            &mut result,
-            super::MayUseInvalidation::No,
-        );
-        result.map(|node| node.node_id())
+        super::with_doc(doc, |_| {
+            let _query_guard = super::CellGuard::enter(&super::QUERY_TEMPLATE_CONTENTS, true);
+            let _light_guard = super::CellGuard::enter(&super::QUERY_LIGHT_TREE, true);
+            let mut result: Option<super::WaveNode<'_>> = None;
+            super::stylo_query_selector::<super::WaveNode<'_>, super::QueryFirst>(
+                super::handle(scope),
+                &list,
+                &mut result,
+                super::MayUseInvalidation::No,
+            );
+            result.map(|node| node.node_id())
+        })
     }
 
     fn assert_id_query_matches_walk(doc: &Document, scope: NodeId, css: &str) -> Vec<NodeId> {
@@ -4196,8 +4208,7 @@ mod tests {
         let detached_h1 = create(&mut doc, "h1", &[("class", "hit")]);
         doc.append_child(detached, detached_h1);
         let root = doc.root();
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        super::with_doc(&doc, |_| {
             let _id_guard = super::QueryIdScratchGuard::enter();
             let root_handle: super::WaveNode<'_> = super::handle(root);
             let tail_handle: super::WaveNode<'_> = super::handle(tail);
@@ -4208,14 +4219,13 @@ mod tests {
                 TDocument::elements_with_id(&root_handle, &AtomIdent::from("missing"));
             let empty: &[super::WaveNode<'_>] = &[];
             assert_eq!(missing, Ok(empty));
-        }
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        });
+        super::with_doc(&doc, |_| {
             let root_handle: super::WaveNode<'_> = super::handle(root);
             let inactive: Result<&[super::WaveNode<'_>], ()> =
                 TDocument::elements_with_id(&root_handle, &AtomIdent::from("tail"));
             assert_eq!(inactive, Err(()));
-        }
+        });
         for css in [
             "#tail > h1",
             "#tail .hit",
@@ -4251,8 +4261,7 @@ mod tests {
         doc.append_child(nest, inner_nest);
         doc.append_child(doc.root(), nest);
         assert!(doc.insert_before(d1, d2));
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        super::with_doc(&doc, |_| {
             let _id_guard = super::QueryIdScratchGuard::enter();
             let root_handle: super::WaveNode<'_> = super::handle(doc.root());
             let d2_handle: super::WaveNode<'_> = super::handle(d2);
@@ -4260,7 +4269,7 @@ mod tests {
             let dup: Result<&[super::WaveNode<'_>], ()> =
                 TDocument::elements_with_id(&root_handle, &AtomIdent::from("dup"));
             assert_eq!(dup, Ok(&[d2_handle, d1_handle][..]));
-        }
+        });
         assert_id_query_matches_walk(&doc, doc.root(), "#dup");
         assert_id_query_matches_walk(&doc, doc.root(), "#dup > b");
         assert_id_query_matches_walk(&doc, doc.root(), "#nest > i");
@@ -4277,14 +4286,13 @@ mod tests {
             many_divs.push(div);
             many_spans.push(span);
         }
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        super::with_doc(&doc, |_| {
             let _id_guard = super::QueryIdScratchGuard::enter();
             let root_handle: super::WaveNode<'_> = super::handle(doc.root());
             let many: Result<&[super::WaveNode<'_>], ()> =
                 TDocument::elements_with_id(&root_handle, &AtomIdent::from("many"));
             assert_eq!(many, Err(()));
-        }
+        });
         assert_eq!(
             assert_id_query_matches_walk(&doc, doc.root(), "#many"),
             many_divs
@@ -4327,8 +4335,7 @@ mod tests {
         let det = create(&mut doc, "div", &[("id", "det")]);
         let di = create(&mut doc, "i", &[("id", "di")]);
         doc.append_child(det, di);
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        super::with_doc(&doc, |_| {
             let in_doc = |node: NodeId| {
                 let handle: super::WaveNode<'_> = super::handle(node);
                 TNode::is_in_document(&handle)
@@ -4339,9 +4346,8 @@ mod tests {
             assert!(!in_doc(s));
             assert!(!in_doc(det));
             assert!(!in_doc(det_shadow));
-        }
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        });
+        super::with_doc(&doc, |_| {
             let _id_guard = super::QueryIdScratchGuard::enter();
             let shadow_handle: super::WaveNode<'_> = super::handle(shadow);
             let det_shadow_handle: super::WaveNode<'_> = super::handle(det_shadow);
@@ -4360,7 +4366,7 @@ mod tests {
             let found_ds: Result<&[super::WaveNode<'_>], ()> =
                 TShadowRoot::elements_with_id(&det_shadow_handle, &AtomIdent::from("ds"));
             assert_eq!(found_ds, Ok(&[ds_handle][..]));
-        }
+        });
         for scope in [doc.root(), shadow, s, inner_shadow, det_shadow, det] {
             for css in ["#s > .in", "#slotted", "#deep", "#ds > u", "#di"] {
                 assert_id_query_matches_walk(&doc, scope, css);
@@ -4372,14 +4378,13 @@ mod tests {
         let span = create(&mut quirks, "span", &[]);
         quirks.append_child(div, span);
         quirks.append_child(quirks.root(), div);
-        {
-            let _doc_guard = super::DocGuard::set(&quirks);
+        super::with_doc(&quirks, |_| {
             let _id_guard = super::QueryIdScratchGuard::enter();
             let root_handle: super::WaveNode<'_> = super::handle(quirks.root());
             let result: Result<&[super::WaveNode<'_>], ()> =
                 TDocument::elements_with_id(&root_handle, &AtomIdent::from("foo"));
             assert_eq!(result, Err(()));
-        }
+        });
         assert_eq!(
             assert_id_query_matches_walk(&quirks, quirks.root(), "#foo > span"),
             vec![span]
@@ -4408,14 +4413,13 @@ mod tests {
             .expect("ts");
         let light_t = doc.get_element_by_id("t").expect("light t");
         let tb = doc.get_element_by_id("tb").expect("tb");
-        {
-            let _doc_guard = super::DocGuard::set(&doc);
+        super::with_doc(&doc, |_| {
             let _id_guard = super::QueryIdScratchGuard::enter();
             let root_handle: super::WaveNode<'_> = super::handle(doc.root());
             let result: Result<&[super::WaveNode<'_>], ()> =
                 TDocument::elements_with_id(&root_handle, &AtomIdent::from("t"));
             assert_eq!(result, Err(()));
-        }
+        });
         assert_eq!(
             assert_id_query_matches_walk(&doc, doc.root(), "#t"),
             vec![template_t, light_t]
@@ -6738,52 +6742,55 @@ mod tests {
     }
 
     #[test]
-    fn doc_guard_restores_nested_documents_and_clears_on_drop() {
+    fn with_doc_restores_and_rejects_nesting_another_document() {
         assert!(super::current_doc_ptr().is_none());
         let a = Document::new();
         let b = Document::new();
         let pa = &a as *const Document;
-        let pb = &b as *const Document;
-        {
-            let _ga = super::DocGuard::set(&a);
+        super::with_doc(&a, |_| {
             assert!(std::ptr::eq(
                 pa,
                 super::current_doc_ptr().expect("a pinned").as_ptr() as *const Document
             ));
-            {
-                let _gb = super::DocGuard::set(&b);
+            super::with_doc(&a, |_| {
                 assert!(std::ptr::eq(
-                    pb,
-                    super::current_doc_ptr().expect("b pinned").as_ptr() as *const Document
+                    pa,
+                    super::current_doc_ptr().expect("a still pinned").as_ptr() as *const Document
                 ));
-            }
+            });
+            let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::with_doc(&b, |_| {});
+            }));
+            assert!(nested.is_err(), "nesting another document must fail closed");
             assert!(std::ptr::eq(
                 pa,
                 super::current_doc_ptr().expect("a restored").as_ptr() as *const Document
             ));
-        }
+        });
         assert!(super::current_doc_ptr().is_none());
     }
 
     #[test]
-    fn wave_node_without_guard_panics_instead_of_dereferencing_stale_pointer() {
+    fn wave_node_without_scope_panics_instead_of_dereferencing_stale_pointer() {
         let doc = Document::new();
         let node = super::handle(doc.root());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = node.doc();
         }));
-        assert!(result.is_err(), "missing DocGuard must fail closed");
+        assert!(result.is_err(), "missing with_doc must fail closed");
         assert!(super::current_doc_ptr().is_none());
     }
 
     #[test]
     fn repeated_style_with_parent_on_display_none_elements_keeps_hint_blocks_bounded() {
-        let mut doc = Document::from_html(
-            "<!doctype html><body><font id=base color=red>x</font></body>",
-        );
+        let mut doc =
+            Document::from_html("<!doctype html><body><font id=base color=red>x</font></body>");
         doc.resolve_styles();
         let base = doc.get_element_by_id("base").expect("base");
-        let body = doc.links(base).and_then(|links| links.parent).expect("body");
+        let body = doc
+            .links(base)
+            .and_then(|links| links.parent)
+            .expect("body");
         let parent = computed_style(&doc, body).expect("body style");
         for index in 0..64 {
             let node = create(
@@ -6803,19 +6810,108 @@ mod tests {
         assert!(blocks <= 4, "hint blocks grew to {blocks}");
     }
 
-    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn wave_node_from_another_document_guard_panics() {
-        let a = Document::new();
-        let b = Document::new();
-        let node = {
-            let _guard = super::DocGuard::set(&a);
-            super::handle(a.root())
-        };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = super::DocGuard::set(&b);
-            let _ = node.doc();
-        }));
-        assert!(result.is_err(), "cross-document WaveNode must fail closed");
+    fn deep_tree_takes_full_restyle_after_stylesheet_change() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style id=s>#deep { color: rgb(1, 1, 1); }</style></head>\
+             <body id=body></body></html>",
+        );
+        let body = doc.get_element_by_id("body").expect("body");
+        let mut deepest = body;
+        for _ in 0..5_000 {
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            assert!(doc.append_child(deepest, div));
+            deepest = div;
+        }
+        assert!(doc.set_attr(
+            deepest,
+            LocalName::from("id"),
+            NamespaceId::None,
+            None,
+            "deep"
+        ));
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, deepest).expect("deep").get_color(),
+            AbsoluteColor::srgb_legacy(1, 1, 1, 1.0)
+        );
+        let style = doc.get_element_by_id("s").expect("style");
+        let text = doc.last_child(style).expect("style text");
+        assert!(doc.set_text(text, "#deep { color: rgb(2, 2, 2); }"));
+        assert!(!doc.full_restyle_needed);
+        reset_restyle_count();
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, deepest).expect("deep").get_color(),
+            AbsoluteColor::srgb_legacy(2, 2, 2, 1.0)
+        );
+        assert!(
+            restyle_count() > 512,
+            "a deep tree should take the full restyle path"
+        );
+    }
+
+    #[test]
+    fn a_has_anchor_above_a_deep_tree_restyles_its_deepest_element() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style>#leaf { color: rgb(1, 1, 1); }\
+             #top:has(> .on) #leaf { color: rgb(2, 2, 2); }</style></head>\
+             <body><div id=top><i id=switch></i></div></body></html>",
+        );
+        let mut deepest = doc.get_element_by_id("top").expect("top");
+        let switch = doc.get_element_by_id("switch").expect("switch");
+        for _ in 0..5_000 {
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            assert!(doc.append_child(deepest, div));
+            deepest = div;
+        }
+        assert!(doc.set_attr(
+            deepest,
+            LocalName::from("id"),
+            NamespaceId::None,
+            None,
+            "leaf"
+        ));
+        for (class, shade) in [("", 1), ("on", 2), ("", 1)] {
+            assert!(doc.set_attr(
+                switch,
+                LocalName::from("class"),
+                NamespaceId::None,
+                None,
+                class
+            ));
+            doc.resolve_styles();
+            assert_eq!(
+                *computed_style(&doc, deepest).expect("leaf").get_color(),
+                AbsoluteColor::srgb_legacy(shade, shade, shade, 1.0),
+                "class {class:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shallow_tree_keeps_targeted_stylesheet_invalidation() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><head><style id=s>#deep { color: rgb(1, 1, 1); }</style></head>\
+             <body><div><div><div><p id=deep>text</p></div></div></div></body></html>",
+        );
+        let deepest = doc.get_element_by_id("deep").expect("deep");
+        doc.resolve_styles();
+        let style = doc.get_element_by_id("s").expect("style");
+        let text = doc.last_child(style).expect("style text");
+        assert!(doc.set_text(text, "#deep { color: rgb(2, 2, 2); }"));
+        assert!(!doc.full_restyle_needed);
+        reset_restyle_count();
+        doc.resolve_styles();
+        assert_eq!(
+            *computed_style(&doc, deepest).expect("deep").get_color(),
+            AbsoluteColor::srgb_legacy(2, 2, 2, 1.0)
+        );
+        assert!(!doc.full_restyle_needed);
+        let restyled = restyle_count();
+        assert!(
+            restyled < 5,
+            "{restyled} elements restyled for one changed rule"
+        );
     }
 }

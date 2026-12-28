@@ -7,6 +7,7 @@
 use markup5ever::{local_name, LocalName};
 use rustc_hash::FxHashMap;
 
+use crate::stylo_bridge::WaveNode;
 use crate::{Damage, Document, NodeId, NodeKind, TreeLinks};
 #[cfg(test)]
 use crate::serialize::{serialize_inner_html, serialize_outer_html, VOID_ELEMENTS};
@@ -75,6 +76,7 @@ fn clear_assignments(
     let mut previous = Vec::with_capacity(slots.len());
     for slot in slots {
         let assigned = doc.slot_assignments.remove(slot);
+        doc.slotted_handles.remove(slot);
         for node in assigned.iter().flatten() {
             doc.assigned_slot.remove(node);
         }
@@ -97,6 +99,10 @@ fn assign_host_children(doc: &mut Document, host: NodeId, slots: &FxHashMap<Stri
             continue;
         };
         doc.slot_assignments.entry(slot).or_default().push(id);
+        doc.slotted_handles
+            .entry(slot)
+            .or_default()
+            .push(WaveNode::new(id));
         doc.assigned_slot.insert(id, slot);
     }
 }

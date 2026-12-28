@@ -78,6 +78,9 @@ const PREPARED_CACHE_BOXES: usize = 2048;
 pub struct BoxId(NonZeroU32);
 
 impl BoxId {
+    /// An id that no box gets, for a fragment whose box is gone.
+    pub(crate) const NO_BOX: Self = Self(NonZeroU32::MAX);
+
     /// Build an id from a zero-based arena index.
     pub fn from_index(index: u32) -> Option<Self> {
         index.checked_add(1).and_then(NonZeroU32::new).map(Self)
@@ -144,6 +147,8 @@ pub struct LayoutEngine {
     last_font_generation: u32,
     cache_hits: u32,
     cache_misses: u32,
+    /// Whether an in-place layout attempt put new boxes in the tree before it gave up.
+    in_place_changed: bool,
     inline_keep_extent: Option<(f32, f32)>,
     /// Width of the printed page to lay out for, if it is not that of the viewport.
     page_width: Option<f32>,
@@ -153,7 +158,7 @@ pub struct LayoutEngine {
     /// The first lines of the last layout, for evicted text that gets its lines later. Finding
     /// them visits every box of the page.
     first_line_sources: FxHashMap<BoxId, FirstLineSource>,
-    scroll_by_node: HashMap<NodeId, (BoxId, PhysicalPoint)>,
+    scroll_by_node: HashMap<NodeId, PhysicalPoint>,
     /// Elements with `content-visibility: auto` whose contents the next layout skips.
     auto_skipped: FxHashSet<NodeId>,
     /// The `auto` elements whose contents the current boxes skip.
@@ -243,11 +248,7 @@ fn push_banded(
 }
 
 /// Drop the entries of freed fragments from one banded list, fixing its max height.
-fn retain_banded(
-    entries: &mut Vec<SimpleEvicted>,
-    max_height: &mut f32,
-    removed: &DenseBits,
-) {
+fn retain_banded(entries: &mut Vec<SimpleEvicted>, max_height: &mut f32, removed: &DenseBits) {
     if entries.is_empty() {
         return;
     }
@@ -709,6 +710,8 @@ thread_local! {
     /// The boxes and fragments of the last layout that were there while new boxes were built. Both
     /// trees of a page at once are what a load needs the most memory for.
     static KEPT_FOR_BUILD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Set by a test to make the next layout pass panic part way through.
+    static PANIC_IN_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Columns lay their text out as one strip before they cut it, so its place there does not say
@@ -1105,8 +1108,31 @@ impl LayoutEngine {
         }
     }
 
+    /// Lay out, starting over from cold if the pass unwinds part way. A panic leaves the boxes,
+    /// fragments and cache half changed, so none of them can be kept.
+    fn layout_pass_once(&mut self, doc: &Document, text: &mut TextContext, incremental: bool) {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.layout_pass_once_inner(doc, text, incremental);
+        }));
+        if let Err(panic) = done {
+            self.has_laid_out = false;
+            self.laid_out_with = None;
+            self.boxes = BoxTree::new();
+            self.fragments.clear();
+            self.cache.clear();
+            self.scroll = ScrollState::default();
+            self.round_backup.release();
+            self.first_line_sources.clear();
+            self.shaped_view = None;
+            self.evicted_inlines = None;
+            self.auto_band.clear();
+            self.places.take();
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn layout_pass_once(
+    fn layout_pass_once_inner(
         &mut self,
         doc: &Document,
         text: &mut TextContext,
@@ -1121,6 +1147,12 @@ impl LayoutEngine {
         let inputs = self.inputs(doc, text);
         let has_same_inputs = self.laid_out_with.as_ref() == Some(&inputs);
         self.laid_out_with = Some(inputs);
+        #[cfg(test)]
+        PANIC_IN_PASS.with(|flag| {
+            if flag.replace(false) {
+                panic!("test panic inside a layout pass");
+            }
+        });
         let viewport = self.page_viewport(doc);
         let viewport_key = (viewport.width, viewport.height);
         let quirks = doc.quirks_mode() == style::context::QuirksMode::Quirks;
@@ -1186,6 +1218,8 @@ impl LayoutEngine {
             if can_stay && self.lay_out_in_place(doc, text, &dirty, changes) {
                 return &self.fragments;
             }
+            // The attempt can put new boxes in the tree before it gives up.
+            needs_boxes |= std::mem::take(&mut self.in_place_changed);
         }
         if !needs_boxes && has_known_changes && doc.child_changes_make_boxes() {
             needs_boxes = true;
@@ -1671,11 +1705,11 @@ impl LayoutEngine {
             let node = fragment.node_id?;
             let is_placed = id == root || fragment.parent.is_some();
             let is_first = tree.fragments_for_node(node).first() == Some(&id);
-            (is_placed && is_first).then_some((node, fragment.box_id, offset))
+            (is_placed && is_first).then_some((node, offset))
         });
-        for (node, box_id, offset) in placed {
+        for (node, offset) in placed {
             if offset.x != 0.0 || offset.y != 0.0 {
-                self.scroll_by_node.insert(node, (box_id, offset));
+                self.scroll_by_node.insert(node, offset);
             } else {
                 self.scroll_by_node.remove(&node);
             }
@@ -1685,13 +1719,8 @@ impl LayoutEngine {
 
     fn restore_scroll_offsets(&mut self, doc: &Document, page_scroll: Option<PhysicalPoint>) {
         self.scroll = ScrollState::default();
-        let entries: Vec<(NodeId, BoxId, PhysicalPoint)> = self
-            .scroll_by_node
-            .iter()
-            .map(|(&node, &(box_id, offset))| (node, box_id, offset))
-            .collect();
         let mut dropped = Vec::new();
-        for (node, box_id, offset) in entries {
+        for (&node, &offset) in &self.scroll_by_node {
             let id = self
                 .fragments
                 .fragments_for_node(node)
@@ -1707,7 +1736,7 @@ impl LayoutEngine {
                 continue;
             }
             let id = self.fragments.alloc_fragment(FragmentInit::new(
-                box_id,
+                BoxId::NO_BOX,
                 Some(node),
                 PhysicalRect::default(),
             ));
@@ -2365,7 +2394,7 @@ impl LayoutEngine {
     }
 
     /// Whether the frame of `id` scrolls past the root's at some scroll, so a band query cannot
-    /// place it. A sticky or fixed box, or one inside either, moves with the scroll.
+    /// place it. A box that is sticky or fixed, or that is inside one or inside a scroller, moves.
     fn frame_moves_at(&self, id: FragmentId, frame: BandFrame, is_complex: bool) -> bool {
         if self.frame_moves(frame) {
             return true;
@@ -2373,6 +2402,7 @@ impl LayoutEngine {
         if !is_complex {
             return false;
         }
+        let root = self.fragments.root();
         let mut current = Some(id);
         while let Some(step) = current {
             let Some(fragment) = self.fragments.get(step) else {
@@ -2380,6 +2410,10 @@ impl LayoutEngine {
             };
             let sticky = matches!(fragment.payload(), FragmentPayload::Sticky(_));
             if sticky || fragment.is_anchored() || fragment.is_fixed_position() {
+                return true;
+            }
+            // Only the entry's ancestors can scroll it, and the root's scroll moves every entry.
+            if step != id && Some(step) != root && fragment.clips_overflow() {
                 return true;
             }
             current = fragment.parent;
@@ -2523,14 +2557,7 @@ impl LayoutEngine {
         }
         let height = self.height_with_overflow(fragment);
         let is_moving = self.frame_moves_at(id, frame, is_complex);
-        cache.insert_entry(
-            id,
-            frame.y,
-            height,
-            is_complex,
-            is_moving,
-            &self.fragments,
-        );
+        cache.insert_entry(id, frame.y, height, is_complex, is_moving, &self.fragments);
         self.is_near_candidate(id, fragment, frame)
     }
 
@@ -5912,5 +5939,93 @@ mod tests {
             settled,
             "no state change rebuilds the boxes"
         );
+    }
+
+    #[test]
+    fn removing_a_middle_list_item_matches_a_fresh_layout() {
+        let (mut doc, mut text, mut engine) = incremental_layout(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <ol id='list'><li id='a'>1</li><li id='b'>2</li><li id='c'>3</li></ol></body></html>",
+        );
+        let b = node_id(&doc, "b");
+        doc.remove_node(b);
+        doc.resolve_styles();
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert_items_match_fresh(&doc, &engine, &["a", "c"]);
+        let mut fresh = LayoutEngine::new();
+        let _ = fresh.layout_document(&doc, &mut TextContext::new());
+        for id in ["a", "c"] {
+            let node = node_id(&doc, id);
+            assert_eq!(
+                outside_marker_rect(&engine, node),
+                outside_marker_rect(&fresh, node),
+                "marker in {id}"
+            );
+        }
+        assert!(engine.fragments().fragments_for_node(b).is_empty());
+    }
+
+    #[test]
+    fn a_panicking_pass_resets_the_engine() {
+        let (mut doc, mut text, mut engine) = incremental_layout(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='x'>hello</div></body></html>",
+        );
+        crate::PANIC_IN_PASS.with(|flag| flag.set(true));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        }));
+        assert!(panicked.is_err(), "the hook panics inside the pass");
+        assert!(!engine.has_laid_out);
+        assert!(engine.boxes.root().is_none());
+        assert!(engine.fragments.root().is_none());
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert!(engine.has_laid_out);
+        assert!(engine.boxes.root().is_some());
+        assert!(engine.fragments.root().is_some());
+    }
+
+    #[test]
+    fn a_hidden_scroller_keeps_its_offset_without_a_box_after_a_panic() {
+        let (mut doc, mut text, mut engine) = incremental_layout(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='sc' style='overflow:auto;height:20px'><div style='height:200px'></div></div>\
+             </body></html>",
+        );
+        let sc = node_id(&doc, "sc");
+        let frag = *engine
+            .fragments()
+            .fragments_for_node(sc)
+            .first()
+            .expect("scrolled fragment");
+        engine
+            .scroll_mut()
+            .set(frag, crate::geometry::PhysicalPoint { x: 0.0, y: 10.0 });
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert!(
+            engine.scroll_by_node.contains_key(&sc),
+            "scroll entry kept by node"
+        );
+        assert!(doc.set_attr(
+            sc,
+            style_attr(),
+            wave_dom::element::NamespaceId::None,
+            None,
+            "display:none"
+        ));
+        doc.resolve_styles();
+        crate::PANIC_IN_PASS.with(|flag| flag.set(true));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        }));
+        assert!(panicked.is_err(), "the hook panics inside the pass");
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        let stand_in = engine.fragments().fragments_for_node(sc)[0];
+        let fragment = engine.fragments().get(stand_in).expect("stand-in");
+        assert!(
+            engine.boxes.get(fragment.box_id).is_none(),
+            "a stand-in has no box"
+        );
+        assert_eq!(engine.scroll().get(stand_in).y, 10.0);
     }
 }

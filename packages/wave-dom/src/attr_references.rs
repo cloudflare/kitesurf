@@ -6,6 +6,9 @@
 
 use markup5ever::LocalName;
 
+/// The most names kept; past this any attribute may be read, so every change rebuilds.
+const MAX_ATTR_NAMES: usize = 256;
+
 /// Attribute names found in `attr()`, so that changing any other attribute keeps the boxes.
 /// Names are never removed: a sheet that is gone only costs an extra rebuild.
 #[derive(Clone, Debug, Default)]
@@ -26,6 +29,9 @@ impl AttrReferences {
 
     /// Add the name at the start of `arguments`, the text after `attr(`.
     pub(crate) fn add(&mut self, arguments: &str) {
+        if self.any {
+            return;
+        }
         let arguments = arguments.trim_start();
         // A placeholder such as `attr(<name>)` names no attribute.
         if arguments.starts_with('<') {
@@ -61,6 +67,11 @@ impl AttrReferences {
             self.any = true;
             return;
         }
+        if self.names.len() >= MAX_ATTR_NAMES {
+            self.any = true;
+            self.names.clear();
+            return;
+        }
         if self
             .names
             .iter()
@@ -73,6 +84,9 @@ impl AttrReferences {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.any |= other.any;
+        if self.any {
+            return;
+        }
         for name in other.names {
             if !self.names.contains(&name) {
                 self.names.push(name);
@@ -132,6 +146,16 @@ mod tests {
         ] {
             assert!(AttrReferences::in_css(css).is_empty(), "{css}");
         }
+    }
+
+    #[test]
+    fn many_attr_names_fall_back_to_may_name_every_attribute() {
+        let css: String = (0..300)
+            .map(|i| format!("a::after{{content:attr(a{i})}}"))
+            .collect();
+        let references = AttrReferences::in_css(&css);
+        assert!(!references.is_empty() && references.any && references.names.is_empty());
+        assert!(references.may_name(&LocalName::from("x")));
     }
 
     #[test]

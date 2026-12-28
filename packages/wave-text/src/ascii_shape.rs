@@ -65,7 +65,8 @@ impl AsciiTable {
             kern: None,
             kern_ready: false,
         };
-        study_ascii(bytes, face_index, varied, &mut table)?;
+        let mut ops = MAX_STUDY_OPS;
+        study_ascii(bytes, face_index, varied, &mut table, &mut ops)?;
         Some(table)
     }
 
@@ -260,11 +261,20 @@ fn pair_index(first: u8, second: u8) -> usize {
     ascii_index(first) * ASCII_COUNT + ascii_index(second)
 }
 
+const MAX_STUDY_OPS: usize = 65_536;
+
+#[inline]
+fn take_study_op(ops: &mut usize) -> Option<()> {
+    *ops = ops.checked_sub(1)?;
+    Some(())
+}
+
 fn study_ascii(
     bytes: &[u8],
     face_index: u32,
     varied: bool,
     table: &mut AsciiTable,
+    ops: &mut usize,
 ) -> Option<()> {
     let font = FontRef::from_index(bytes, face_index).ok()?;
     for tag in [b"morx", b"mort", b"kerx", b"trak"] {
@@ -295,6 +305,7 @@ fn study_ascii(
         let list = gsub.lookup_list().ok()?;
         let offsets = list.lookups();
         for index in lookups.iter() {
+            take_study_op(ops)?;
             let Ok(lookup) = offsets.get(usize::from(index)) else {
                 continue;
             };
@@ -304,25 +315,29 @@ fn study_ascii(
             match lookup.subtables().ok()? {
                 SubstitutionSubtables::Single(tables) => {
                     for sub in tables.iter() {
+                        take_study_op(ops)?;
                         let coverage = single_coverage(sub.ok()?)?;
-                        mark_coverage(&coverage, &glyphs, &mut table.slow);
+                        mark_coverage(&coverage, &glyphs, &mut table.slow, ops)?;
                     }
                 }
                 SubstitutionSubtables::Multiple(tables) => {
                     for sub in tables.iter() {
+                        take_study_op(ops)?;
                         let coverage = sub.ok()?.coverage().ok()?;
-                        mark_coverage(&coverage, &glyphs, &mut table.slow);
+                        mark_coverage(&coverage, &glyphs, &mut table.slow, ops)?;
                     }
                 }
                 SubstitutionSubtables::Alternate(tables) => {
                     for sub in tables.iter() {
+                        take_study_op(ops)?;
                         let coverage = alternate_coverage(sub.ok()?)?;
-                        mark_coverage(&coverage, &glyphs, &mut table.slow);
+                        mark_coverage(&coverage, &glyphs, &mut table.slow, ops)?;
                     }
                 }
                 SubstitutionSubtables::Ligature(tables) => {
                     for sub in tables.iter() {
-                        mark_ligature_pairs(sub.ok()?, &glyphs, table)?;
+                        take_study_op(ops)?;
+                        mark_ligature_pairs(sub.ok()?, &glyphs, table, ops)?;
                     }
                 }
                 SubstitutionSubtables::Contextual(_)
@@ -350,13 +365,14 @@ fn study_ascii(
         let list = gpos.lookup_list().ok()?;
         let offsets = list.lookups();
         for index in lookups.iter() {
+            take_study_op(ops)?;
             let Ok(lookup) = offsets.get(usize::from(index)) else {
                 continue;
             };
             if !lookup.intersects(&ascii).ok()? {
                 continue;
             }
-            collect_gpos_subtables(lookup.subtables().ok()?, &glyphs, table, varied)?;
+            collect_gpos_subtables(lookup.subtables().ok()?, &glyphs, table, varied, ops)?;
         }
     }
     if let Ok(kern) = font.kern() {
@@ -364,6 +380,7 @@ fn study_ascii(
             return None;
         }
         for subtable in kern.subtables() {
+            take_study_op(ops)?;
             let subtable = subtable.ok()?;
             if !subtable.is_horizontal()
                 || subtable.is_cross_stream()
@@ -375,6 +392,7 @@ fn study_ascii(
             match subtable.kind().ok()? {
                 SubtableKind::Format0(format0) if !has_gpos_kern => {
                     for pair in format0.pairs() {
+                        take_study_op(ops)?;
                         let first =
                             ascii_byte_for_glyph(&glyphs, GlyphId::new(pair.left().to_u32()));
                         let second =
@@ -404,46 +422,55 @@ fn collect_gpos_subtables(
     glyphs: &[u16; ASCII_COUNT],
     table: &mut AsciiTable,
     varied: bool,
+    ops: &mut usize,
 ) -> Option<()> {
     match subtables {
         PositionSubtables::Pair(tables) => {
             for sub in tables.iter() {
+                take_study_op(ops)?;
                 match sub.ok()? {
-                    PairPos::Format1(inner) => collect_pair_pos1(&inner, glyphs, table, varied)?,
-                    PairPos::Format2(inner) => collect_pair_pos2(&inner, glyphs, table, varied)?,
+                    PairPos::Format1(inner) => {
+                        collect_pair_pos1(&inner, glyphs, table, varied, ops)?;
+                    }
+                    PairPos::Format2(inner) => {
+                        collect_pair_pos2(&inner, glyphs, table, varied, ops)?;
+                    }
                     _ => return None,
                 }
             }
         }
         PositionSubtables::MarkToBase(tables) => {
             for sub in tables.iter() {
+                take_study_op(ops)?;
                 let coverage = match sub.ok()? {
                     MarkBasePos::Format1(inner) => inner.mark_coverage().ok()?,
                     MarkBasePos::Format2(inner) => inner.mark_coverage().ok()?,
                 };
-                if coverage_touches_ascii(&coverage, glyphs) {
+                if coverage_touches_ascii(&coverage, glyphs, ops) {
                     return None;
                 }
             }
         }
         PositionSubtables::MarkToLig(tables) => {
             for sub in tables.iter() {
+                take_study_op(ops)?;
                 let coverage = match sub.ok()? {
                     MarkLigPos::Format1(inner) => inner.mark_coverage().ok()?,
                     MarkLigPos::Format2(inner) => inner.mark_coverage().ok()?,
                 };
-                if coverage_touches_ascii(&coverage, glyphs) {
+                if coverage_touches_ascii(&coverage, glyphs, ops) {
                     return None;
                 }
             }
         }
         PositionSubtables::MarkToMark(tables) => {
             for sub in tables.iter() {
+                take_study_op(ops)?;
                 let coverage = match sub.ok()? {
                     MarkMarkPos::Format1(inner) => inner.mark1_coverage().ok()?,
                     MarkMarkPos::Format2(inner) => inner.mark1_coverage().ok()?,
                 };
-                if coverage_touches_ascii(&coverage, glyphs) {
+                if coverage_touches_ascii(&coverage, glyphs, ops) {
                     return None;
                 }
             }
@@ -459,15 +486,18 @@ fn collect_pair_pos1(
     glyphs: &[u16; ASCII_COUNT],
     table: &mut AsciiTable,
     varied: bool,
+    ops: &mut usize,
 ) -> Option<()> {
     let coverage = inner.coverage().ok()?;
     let sets = inner.pair_sets();
     for (first_gid, set) in coverage.iter().zip(sets.iter()) {
+        take_study_op(ops)?;
         let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
             continue;
         };
         let set = set.ok()?;
         for record in set.pair_value_records().iter() {
+            take_study_op(ops)?;
             let record = record.ok()?;
             let second_gid = GlyphId::new(record.second_glyph().to_u32());
             let Some(second_byte) = ascii_byte_for_glyph(glyphs, second_gid) else {
@@ -491,17 +521,20 @@ fn collect_pair_pos2(
     glyphs: &[u16; ASCII_COUNT],
     table: &mut AsciiTable,
     varied: bool,
+    ops: &mut usize,
 ) -> Option<()> {
     let coverage = inner.coverage().ok()?;
     let class1 = inner.class_def1().ok()?;
     let class2 = inner.class_def2().ok()?;
     let records = inner.class_value_records();
     for first_gid in coverage.iter() {
+        take_study_op(ops)?;
         let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
             continue;
         };
         let c1 = u16::try_from(class1.get(first_gid)).ok()?;
         for byte in ASCII_MIN..=ASCII_MAX {
+            take_study_op(ops)?;
             let second_gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
             let c2 = u16::try_from(class2.get(second_gid)).ok()?;
             let Some([r1, r2]) = records.get(c1, c2) else {
@@ -532,22 +565,10 @@ fn pair_delta(r1: &ValueRecord<'_>, r2: &ValueRecord<'_>, varied: bool) -> Optio
     for (record, keep) in [(r1, true), (r2, false)] {
         let format = record.format();
         let devices = [
-            (
-                ValueFormat::X_PLACEMENT_DEVICE,
-                record.x_placement_device(),
-            ),
-            (
-                ValueFormat::Y_PLACEMENT_DEVICE,
-                record.y_placement_device(),
-            ),
-            (
-                ValueFormat::X_ADVANCE_DEVICE,
-                record.x_advance_device(),
-            ),
-            (
-                ValueFormat::Y_ADVANCE_DEVICE,
-                record.y_advance_device(),
-            ),
+            (ValueFormat::X_PLACEMENT_DEVICE, record.x_placement_device()),
+            (ValueFormat::Y_PLACEMENT_DEVICE, record.y_placement_device()),
+            (ValueFormat::X_ADVANCE_DEVICE, record.x_advance_device()),
+            (ValueFormat::Y_ADVANCE_DEVICE, record.y_advance_device()),
         ];
         for (bit, device) in devices {
             if !format.contains(bit) {
@@ -602,18 +623,32 @@ fn alternate_coverage(table: AlternateSubst<'_>) -> Option<CoverageTable<'_>> {
     }
 }
 
-fn mark_coverage(coverage: &CoverageTable<'_>, glyphs: &[u16; ASCII_COUNT], slow: &mut [u64; 2]) {
+fn mark_coverage(
+    coverage: &CoverageTable<'_>,
+    glyphs: &[u16; ASCII_COUNT],
+    slow: &mut [u64; 2],
+    ops: &mut usize,
+) -> Option<()> {
     for byte in ASCII_MIN..=ASCII_MAX {
+        take_study_op(ops)?;
         let gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
         if coverage.get(gid).is_some() {
             let index = usize::from(byte);
             slow[index >> 6] |= 1u64 << (index & 63);
         }
     }
+    Some(())
 }
 
-fn coverage_touches_ascii(coverage: &CoverageTable<'_>, glyphs: &[u16; ASCII_COUNT]) -> bool {
+fn coverage_touches_ascii(
+    coverage: &CoverageTable<'_>,
+    glyphs: &[u16; ASCII_COUNT],
+    ops: &mut usize,
+) -> bool {
     (ASCII_MIN..=ASCII_MAX).any(|byte| {
+        if take_study_op(ops).is_none() {
+            return true;
+        }
         let gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
         coverage.get(gid).is_some()
     })
@@ -628,6 +663,7 @@ fn mark_ligature_pairs(
     table: LigatureSubst<'_>,
     glyphs: &[u16; ASCII_COUNT],
     ascii_table: &mut AsciiTable,
+    ops: &mut usize,
 ) -> Option<()> {
     let LigatureSubst::Format1(inner) = table else {
         return None;
@@ -635,11 +671,13 @@ fn mark_ligature_pairs(
     let coverage = inner.coverage().ok()?;
     let sets = inner.ligature_sets();
     for (first_gid, set) in coverage.iter().zip(sets.iter()) {
+        take_study_op(ops)?;
         let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
             continue;
         };
         let set = set.ok()?;
         for ligature in set.ligatures().iter() {
+            take_study_op(ops)?;
             let ligature = ligature.ok()?;
             mark_one_ligature(&ligature, first_byte, glyphs, ascii_table);
         }
@@ -709,4 +747,18 @@ fn is_ascii_script(tag: Tag) -> bool {
     [b"latn", b"zyyy", b"zzzz", b"DFLT"]
         .iter()
         .any(|script| tag == Tag::new(script))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_STUDY_OPS, take_study_op};
+
+    #[test]
+    fn study_op_budget_fails_closed() {
+        let mut ops = 1usize;
+        assert_eq!(take_study_op(&mut ops), Some(()));
+        assert_eq!(take_study_op(&mut ops), None);
+        assert_eq!(take_study_op(&mut ops), None);
+        assert!(MAX_STUDY_OPS > 1);
+    }
 }

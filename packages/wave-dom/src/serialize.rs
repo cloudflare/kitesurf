@@ -6,6 +6,7 @@
 //! parsed as XML.
 
 use markup5ever::{local_name, LocalName};
+use rustc_hash::FxHashSet;
 
 use crate::element::{AttrPool, ElementData, FormControlState, NamespaceId};
 use crate::{Document, NodeId, NodeKind};
@@ -127,7 +128,7 @@ pub fn serialized_children(
     doc: &Document,
     templates: &TemplateContents,
     node: NodeId,
-    entered: &mut Vec<NodeId>,
+    entered: &mut FxHashSet<NodeId>,
 ) -> Option<NodeId> {
     let is_template = doc
         .element(node)
@@ -146,10 +147,9 @@ pub fn serialized_children(
     let Some(contents) = contents else {
         return Some(node);
     };
-    if entered.contains(&node) {
+    if !entered.insert(node) {
         return None;
     }
-    entered.push(node);
     Some(contents)
 }
 
@@ -223,7 +223,7 @@ pub fn serialize_exact<'a>(
 /// `outerHTML` of `node`. A document or shadow root has no markup of its own, so it
 /// serializes its children.
 pub fn write_node_outer_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSink) {
-    let mut entered = Vec::new();
+    let mut entered = FxHashSet::default();
     write_outer_html(cx, node, out, &mut entered);
 }
 
@@ -232,7 +232,7 @@ pub fn write_inner_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSin
         .doc
         .element(node)
         .is_some_and(|data| is_raw_text_element(cx.doc, data, cx.scripting));
-    let mut entered = Vec::new();
+    let mut entered = FxHashSet::default();
     let mut stack = Vec::new();
     if let Some((root, markup)) = shadow_root_to_write(cx, node) {
         for part in markup.start_tag() {
@@ -318,7 +318,7 @@ fn write_steps(
     cx: HtmlContext<'_>,
     stack: &mut Vec<StreamStep>,
     out: &mut dyn HtmlSink,
-    entered: &mut Vec<NodeId>,
+    entered: &mut FxHashSet<NodeId>,
 ) {
     let doc = cx.doc;
     let xml = doc.is_xml();
@@ -326,15 +326,9 @@ fn write_steps(
     let mut scope_lens = Vec::new();
     while let Some(step) = stack.pop() {
         match step {
-            StreamStep::Open(node) => open_serialized_node(
-                cx,
-                node,
-                out,
-                stack,
-                entered,
-                &mut scope,
-                &mut scope_lens,
-            ),
+            StreamStep::Open(node) => {
+                open_serialized_node(cx, node, out, stack, entered, &mut scope, &mut scope_lens)
+            }
             StreamStep::RawText(node) => out.push_str(doc.text(node).unwrap_or("")),
             StreamStep::Close(node) => {
                 if let Some(data) = doc.element(node) {
@@ -361,7 +355,7 @@ fn open_serialized_node(
     node: NodeId,
     out: &mut dyn HtmlSink,
     stack: &mut Vec<StreamStep>,
-    entered: &mut Vec<NodeId>,
+    entered: &mut FxHashSet<NodeId>,
     scope: &mut Vec<(String, String)>,
     scope_lens: &mut Vec<(NodeId, usize)>,
 ) {
@@ -423,7 +417,7 @@ fn write_outer_html(
     cx: HtmlContext<'_>,
     root: NodeId,
     out: &mut dyn HtmlSink,
-    entered: &mut Vec<NodeId>,
+    entered: &mut FxHashSet<NodeId>,
 ) {
     let mut stack = vec![StreamStep::Open(root)];
     write_steps(cx, &mut stack, out, entered);
@@ -447,7 +441,7 @@ pub fn open_stream_node(
     node: NodeId,
     out: &mut dyn HtmlSink,
     stack: &mut Vec<StreamStep>,
-    entered: &mut Vec<NodeId>,
+    entered: &mut FxHashSet<NodeId>,
 ) {
     let mut scope = Vec::new();
     let mut scope_lens = Vec::new();
@@ -917,4 +911,26 @@ fn push_escaped<const ESCAPE_QUOTES: bool>(out: &mut dyn HtmlSink, text: &str) {
         start = at;
     }
     out.push_str(&text[start..]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_sibling_template_serializes_its_own_content() {
+        const TEMPLATES: usize = 5_000;
+        let html = format!(
+            "<!doctype html><div id=host>{}</div>",
+            "<template><b>x</b></template>".repeat(TEMPLATES)
+        );
+        let doc = Document::from_html(&html);
+        let host = doc
+            .query_selector(doc.root(), "#host")
+            .ok()
+            .flatten()
+            .expect("host");
+        let out = serialize_inner_html(&doc, host);
+        assert_eq!(out, "<template><b>x</b></template>".repeat(TEMPLATES));
+    }
 }

@@ -27,12 +27,19 @@ const ROOT_WEB_AREA_ROLE_ID: u32 = 144;
 const AX_REPLY_BUDGET_BYTES: usize = 24 * 1024 * 1024;
 // Rows nested deeper than this no longer mark a table as a layout table.
 const LAYOUT_TABLE_MAX_DEPTH: usize = 4;
+// Caps on `aria-labelledby` references and the name bytes they accumulate.
+const MAX_ARIA_REFS: usize = 64;
+const MAX_AX_NAME_BYTES: usize = 64 * 1024;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) trait JsonSink {
     fn push_str(&mut self, value: &str);
 
     fn node(&mut self) {}
+
+    fn exceeded(&self) -> bool {
+        false
+    }
 }
 
 impl JsonSink for String {
@@ -92,6 +99,10 @@ impl JsonSink for MeasureSink {
 
     fn node(&mut self) {
         self.nodes += 1;
+    }
+
+    fn exceeded(&self) -> bool {
+        self.bytes > self.budget
     }
 }
 
@@ -1891,12 +1902,38 @@ impl<'a> Context<'a> {
     }
 
     fn referenced_text(&self, value: &str) -> String {
-        let parts: Vec<String> = split_js_ws(value)
-            .filter_map(|id| self.index.id_to_node.get(id))
-            .filter(|id| self.doc.links(**id).is_some())
-            .map(|&id| self.text_from_subtree(id, None))
-            .collect();
-        js_trim(&parts.join(" ")).to_string()
+        let mut out = String::new();
+        let mut seen: FxHashSet<NodeId> = FxHashSet::default();
+        for id in split_js_ws(value) {
+            if seen.len() >= MAX_ARIA_REFS || out.len() >= MAX_AX_NAME_BYTES {
+                break;
+            }
+            let Some(&node) = self.index.id_to_node.get(id) else {
+                continue;
+            };
+            if !seen.insert(node) || self.doc.links(node).is_none() {
+                continue;
+            }
+            let text = self.text_from_subtree(node, None);
+            if text.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let remaining = MAX_AX_NAME_BYTES.saturating_sub(out.len());
+            if text.len() <= remaining {
+                out.push_str(&text);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&text[..end]);
+                break;
+            }
+        }
+        js_trim(&out).to_string()
     }
 
     fn wrapping_label(&self, node_id: NodeId) -> String {
@@ -2885,6 +2922,9 @@ impl<'a> Context<'a> {
             .and_then(|path| path.last().copied());
         if let Some(frame) = frame {
             for child in self.child_frames(frame) {
+                if out.exceeded() {
+                    break;
+                }
                 self.emit_frame(out, first, child);
             }
         }
@@ -2900,6 +2940,9 @@ impl<'a> Context<'a> {
             return;
         };
         for frame in path.iter().rev() {
+            if out.exceeded() {
+                break;
+            }
             self.emit_frame(out, first, *frame);
         }
         if self.path_reaches_root(path) {
@@ -2932,6 +2975,9 @@ impl<'a> Context<'a> {
             .into_iter()
             .collect();
         while let Some(frame) = stack.pop() {
+            if out.exceeded() {
+                break;
+            }
             if self.query_matches(frame) {
                 self.emit_frame(out, first, frame);
             }
@@ -2946,6 +2992,9 @@ impl<'a> Context<'a> {
         }
         let mut cursors = vec![ChildCursor::root(self.doc)];
         while let Some(frame) = self.next_cursor_frame(&mut cursors) {
+            if out.exceeded() {
+                break;
+            }
             if self.query_matches(frame) {
                 self.emit_frame(out, first, frame);
             }
@@ -2983,6 +3032,9 @@ impl<'a> Context<'a> {
         if let Some(frame) = path.last().copied() {
             let mut stack = vec![frame];
             while let Some(frame) = stack.pop() {
+                if out.exceeded() {
+                    break;
+                }
                 if !seen.insert(frame.node.key()) {
                     continue;
                 }

@@ -1471,7 +1471,9 @@ impl DomHandle {
             harvest_glyphs(&mut scene, &mut cache_ref, &mut seen_ref, &mut tables_ref);
             self.finish_recording_scene(scene, &mut cache_ref, &mut fonts_ref, &mut images_ref)
         }));
-        let scene = result.unwrap_or_default();
+        let Ok(scene) = result else {
+            return Default::default();
+        };
         clear_full_frame_damage(&mut doc);
         scene
     }

@@ -274,3 +274,15 @@ fn recorded_images_go_after_the_document_forgot_them() {
     let total = dom.doc_for_test().borrow().image_costs.total;
     assert!(total <= 20 * MEGABYTE + 4096, "{total} bytes");
 }
+
+#[test]
+fn a_compressed_raster_is_charged_its_decoded_bytes() {
+    let rgba = vec![0xffu8; 600 * 600 * 4];
+    let png = crate::paint::png_fast::encode_png_rgba(&rgba, 600, 600).expect("the PNG encodes");
+    assert!(png.len() < 64 * 1024, "compressed: {}", png.len());
+    let dom = unloaded("<div></div>");
+    let mut doc = dom.doc_for_test().borrow_mut();
+    doc.deliver_image_with_meta("https://test.example/big.png", None, &png, 0, None);
+    let total = doc.image_costs.total;
+    assert!(total >= 600 * 600 * 4, "{total} bytes");
+}

@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 16:12:48 +0000
+Subject: [PATCH] Bound the chain of unresolved custom properties
+
+Resolving var() against a partly resolved map recurses once per link and only stopped at cycles, so a long chain could use up the stack.
+---
+ substitution/var.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/substitution/var.rs b/substitution/var.rs
+index 2d456d8..1ab3b41 100644
+--- a/substitution/var.rs
++++ b/substitution/var.rs
+@@ -83,7 +83,9 @@ impl VarFunction {
+             // may not have gotten to this variable yet).
+             Some(v) => match v.as_universal() {
+                 Some(u) if u.has_references() => {
+-                    if context.seen.contains(name) {
++                    // Each link of the chain is a native frame, so its length is bounded too.
++                    const MAX_UNRESOLVED_CHAIN: usize = 256;
++                    if context.seen.len() >= MAX_UNRESOLVED_CHAIN || context.seen.contains(name) {
+                         // Cycle: the primary is guaranteed-invalid, so fall through to the
+                         // fallback (if any), like any other invalid primary.
+                         None

@@ -11,8 +11,8 @@ use rustc_hash::FxHashMap;
 use wave_dom::{Document, NodeId};
 
 use super::{
-    inline_svg_root, parse_usvg, rewrite_root_tag, synthetic_id, written_elements, SvgFontResolver,
-    SvgWriter, SYNTHETIC_ID_PREFIX,
+    inline_svg_root, no_image_href_resolver, parse_usvg, rewrite_root_tag, synthetic_id,
+    written_elements, SvgFontResolver, SvgWriter, SYNTHETIC_ID_PREFIX,
 };
 use crate::resources::fonts::with_wave_font_registry;
 
@@ -156,8 +156,8 @@ pub(crate) fn lay_out_text<T>(source: &str, read: impl FnOnce(&usvg::Text) -> T)
     let tree = with_wave_font_registry(|registry| {
         let font_resolver = SvgFontResolver { registry };
         let resolvers = usvg::Resolvers {
+            image_href: no_image_href_resolver(),
             font: &font_resolver,
-            ..Default::default()
         };
         parse_usvg(source, &options, &resolvers)
     });

@@ -7,16 +7,19 @@
 
 use std::iter::successors;
 
-use rustc_hash::FxHashSet;
+use markup5ever::{LocalName, Namespace};
+use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::matching::ElementSelectorFlags;
 use selectors::{Element as _, NthIndexCache};
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::restyle_hints::RestyleHint;
 
-use crate::element::ElementData;
+use crate::element::{ElementData, NamespaceId};
 use crate::selector_features::{EndReach, SelectorFeatures};
 use crate::stylo_bridge::WaveNode;
 use crate::{Document, NodeId, SelectorImpl};
+
+type TypeKey = (NamespaceId, LocalName, Option<Namespace>);
 
 const NTH_FLAGS: ElementSelectorFlags = ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
     .union(ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF);
@@ -382,7 +385,7 @@ impl Document {
         };
         let (child_limit, type_limit) = (limit(reach.child), limit(reach.of_type));
         let mut near = Vec::new();
-        let mut types = Vec::new();
+        let mut types: FxHashMap<TypeKey, u32> = FxHashMap::default();
         let mut from_end = 0u32;
         for id in successors(self.last_child(parent), |&id| self.prev_sibling(id)) {
             if self.element(id).is_none() {
@@ -404,25 +407,14 @@ impl Document {
 
     /// Count `node` among those of its type and return how many there are now. Two names that only
     /// differ in case count apart, which can only put more elements close to the end.
-    fn count_type(&self, types: &mut Vec<(NodeId, u32)>, node: NodeId) -> u32 {
+    fn count_type(&self, types: &mut FxHashMap<TypeKey, u32>, node: NodeId) -> u32 {
         let Some(a) = self.element(node) else {
-            types.push((node, 1));
             return 1;
         };
-        let same = |b: &ElementData| {
-            a.ns == b.ns
-                && a.local_name == b.local_name
-                && a.custom_namespace() == b.custom_namespace()
-        };
-        let found = types
-            .iter_mut()
-            .find(|(other, _)| self.element(*other).is_some_and(same));
-        if let Some((_, count)) = found {
-            *count += 1;
-            return *count;
-        }
-        types.push((node, 1));
-        1
+        let key = (a.ns, a.local_name.clone(), a.custom_namespace().cloned());
+        let count = types.entry(key).or_insert(0);
+        *count += 1;
+        *count
     }
 
     /// Keyframes keep what `sibling-count()` and `sibling-index()` were when the animation began.
@@ -449,3 +441,22 @@ impl Document {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod count_type_tests {
+    use super::{Document, FxHashMap};
+
+    #[test]
+    fn count_type_counts_each_type_apart() {
+        let doc = Document::from_html(
+            "<!doctype html><body><p id=p1></p><div id=d1></div><p id=p2></p></body></html>",
+        );
+        let ids = ["p1", "d1", "p2"].map(|id| doc.get_element_by_id(id).expect(id));
+        let mut types = FxHashMap::default();
+        let counts: Vec<_> = ids
+            .iter()
+            .map(|&id| doc.count_type(&mut types, id))
+            .collect();
+        assert_eq!(counts, [1, 1, 2]);
+    }
+}

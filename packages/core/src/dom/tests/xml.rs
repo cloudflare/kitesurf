@@ -377,3 +377,25 @@ fn returns_nothing_for_a_node_that_is_gone() {
 
     assert_eq!(dom.serialize_xml(empty, ""), "");
 }
+
+#[test]
+fn a_prefix_rebound_many_times_is_only_reused_when_it_still_names_the_namespace() {
+    let dom = fixture();
+    let root = dom.create_element_ns("uri1", "r");
+    assert!(dom.set_attribute(root, "xmlns:p", "urn:outer"));
+    let mut names = scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS);
+    let mut parent = root;
+    for index in 0..1_000 {
+        let child = dom.create_element_ns("uri1", "e");
+        assert!(dom.append_child_node(parent, child));
+        assert!(dom.set_attribute(child, "xmlns:p", &format!("urn:{index}")));
+        names += &scripted(child, "xmlns:p", "xmlns", "p", XMLNS_NS);
+        parent = child;
+    }
+    assert!(dom.set_attribute(parent, "a", "1") && dom.set_attribute(parent, "b", "2"));
+    names += &scripted(parent, "a", "", "a", "urn:999");
+    names += &scripted(parent, "b", "", "b", "urn:0");
+    let out = dom.serialize_xml(root, &names);
+    assert!(out.contains(r#"<e xmlns:p="urn:999" p:a="1" xmlns:ns1="urn:0" ns1:b="2"/>"#));
+    assert_eq!(out.matches("xmlns:p=").count(), 1_001);
+}

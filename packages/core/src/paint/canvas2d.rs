@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts;
 use std::fmt::Write as _;
+use std::io::Cursor;
 use std::sync::{Arc, LazyLock, Weak};
 
 use kurbo::{
@@ -72,6 +73,9 @@ const MAX_SHADOW_LAYERS_PER_FLUSH: u32 = 64;
 /// Pixels of SVG images that a frame may hold before they are drawn: one full canvas.
 const MAX_SVG_BYTES_PER_FLUSH: usize = (MAX_CANVAS_DIM as usize) * (MAX_CANVAS_DIM as usize) * 4;
 
+/// Total RGBA bytes of all live canvas backing stores; one 4096-square canvas fits.
+const MAX_TOTAL_CANVAS_BYTES: usize = 64 * 1024 * 1024;
+
 /// Dashes a stroke hit test may expand before it falls back to a solid pen.
 const MAX_STROKE_DASHES: f64 = 50_000.0;
 
@@ -94,6 +98,12 @@ pub enum ResolvedImage {
     Svg(SvgSource),
 }
 
+/// Allocation cap for one encoded image decode in a canvas draw.
+const MAX_CANVAS_IMAGE_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest straight RGBA buffer accepted from a decoded canvas image.
+const MAX_CANVAS_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
+
 impl RasterImage {
     fn decode(&self) -> Option<Pixmap> {
         let rgba_len = (self.width as usize)
@@ -102,9 +112,29 @@ impl RasterImage {
         if rgba_len == Some(self.bytes.len()) {
             return pixmap_from_straight_rgba(self.width, self.height, &self.bytes);
         }
-        let decoded = image::load_from_memory(&self.bytes).ok()?.into_rgba8();
+        let decoded = decode_bounded_rgba(&self.bytes)?;
         pixmap_from_straight_rgba(decoded.width(), decoded.height(), decoded.as_raw())
     }
+}
+
+/// Decodes encoded image bytes with dimension and allocation bounds before rasterizing.
+fn decode_bounded_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let (w, h) = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    let rgba_bytes = u128::from(w) * u128::from(h) * 4;
+    if w == 0 || h == 0 || rgba_bytes > u128::from(MAX_CANVAS_IMAGE_RGBA_BYTES) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_CANVAS_IMAGE_DECODE_BYTES);
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
 }
 
 fn rect_path(x: f64, y: f64, w: f64, h: f64) -> BezPath {
@@ -334,6 +364,29 @@ impl CanvasSurface {
 
     fn ctm(&self) -> Affine {
         self.state.transform
+    }
+
+    /// The stroke to draw `path` with. A dash pattern that would expand past
+    /// `MAX_STROKE_DASHES` falls back to a solid pen, as the hit test does.
+    fn bounded_stroke(&self, path: &BezPath) -> Stroke {
+        let mut stroke = self.state.stroke.clone();
+        if !stroke.dash_pattern.is_empty() {
+            let period: f64 = stroke.dash_pattern.iter().copied().sum();
+            let len = path_chord_length(path);
+            if !period.is_finite()
+                || period < 1e-3
+                || !len.is_finite()
+                || len / period > MAX_STROKE_DASHES
+            {
+                stroke.dash_pattern.clear();
+            }
+        }
+        stroke
+    }
+
+    /// RGBA bytes of this surface's backing store.
+    fn backing_bytes(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 4
     }
 
     /// Compose operators that must affect the whole clip region, not just the
@@ -685,7 +738,8 @@ impl CanvasSurface {
         let mut user_path = device_path.clone();
         user_path.apply_affine(ctm.inverse());
         self.rctx.set_transform(ctm);
-        self.rctx.set_stroke(self.state.stroke.clone());
+        let stroke = self.bounded_stroke(&user_path);
+        self.rctx.set_stroke(stroke);
         let pad_clip = self.pattern_pad_clip(true);
         let layered = self.begin_unbounded_blend();
         let shadowed = self.push_shadow_layer();
@@ -737,7 +791,12 @@ impl CanvasSurface {
     }
 
     fn put_image_data(&mut self, dx: f64, dy: f64, w: u32, h: u32, mut rgba: Vec<u8>) {
-        let plane_len = (w as usize) * (h as usize) * 4;
+        let Some(plane_len) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return;
+        };
         if dx == 0.0 && dy == 0.0 && w == self.width && h == self.height && rgba.len() >= plane_len
         {
             rgba.truncate(plane_len);
@@ -1530,6 +1589,18 @@ impl CanvasRegistry {
             .clone()
     }
 
+    /// Whether `node_id` may hold `w`x`h` pixels without the registry total passing the cap.
+    fn canvas_bytes_fit(&self, node_id: u32, w: u32, h: u32) -> bool {
+        let own = (w as usize) * (h as usize) * 4;
+        let others: usize = self
+            .surfaces
+            .iter()
+            .filter(|(id, _)| **id != node_id)
+            .map(|(_, s)| s.backing_bytes())
+            .sum();
+        others.saturating_add(own) <= MAX_TOTAL_CANVAS_BYTES
+    }
+
     pub fn apply_ops(
         &mut self,
         node_id: u32,
@@ -1540,10 +1611,11 @@ impl CanvasRegistry {
             Ok(v) => v,
             Err(_) => return -1,
         };
-        let mut surf = self
-            .surfaces
-            .remove(&node_id)
-            .unwrap_or_else(|| CanvasSurface::new(300, 150));
+        let mut surf = match self.surfaces.remove(&node_id) {
+            Some(surf) => surf,
+            None if self.canvas_bytes_fit(node_id, 300, 150) => CanvasSurface::new(300, 150),
+            None => return 0,
+        };
         let mut applied = 0;
         for op in &ops {
             if self.apply_one(node_id, &mut surf, op, resolve_image) {
@@ -1568,7 +1640,9 @@ impl CanvasRegistry {
             "resize" => {
                 let w = (n(0) as u32).clamp(1, MAX_CANVAS_DIM);
                 let h = (n(1) as u32).clamp(1, MAX_CANVAS_DIM);
-                surf.reset_all(w, h);
+                if self.canvas_bytes_fit(current_id, w, h) {
+                    surf.reset_all(w, h);
+                }
             }
             "save" => surf.save(),
             "restore" => surf.restore(),
@@ -1648,7 +1722,7 @@ impl CanvasRegistry {
                 };
             }
             "lineDash" => {
-                if a.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                if a.len() <= 1024 && a.iter().all(|v| v.is_finite() && *v >= 0.0) {
                     surf.state.stroke.dash_pattern = a.iter().copied().collect();
                 }
             }
@@ -1734,12 +1808,14 @@ impl CanvasRegistry {
             }
             "closePath" => surf.close_path(),
             "pathPush" => {
-                let parked = (
-                    std::mem::take(&mut surf.path),
-                    surf.cur.take(),
-                    surf.subpath_start.take(),
-                );
-                surf.parked_paths.push(parked);
+                if surf.parked_paths.len() < MAX_SAVE_DEPTH {
+                    let parked = (
+                        std::mem::take(&mut surf.path),
+                        surf.cur.take(),
+                        surf.subpath_start.take(),
+                    );
+                    surf.parked_paths.push(parked);
+                }
             }
             "pathPop" => {
                 if let Some((path, cur, start)) = surf.parked_paths.pop() {
@@ -2019,11 +2095,15 @@ impl CanvasRegistry {
         h: u32,
         rgba: Vec<u8>,
     ) {
-        let surf = self
-            .surfaces
-            .entry(node_id)
-            .or_insert_with(|| CanvasSurface::new(300, 150));
-        surf.put_image_data(dx, dy, w, h, rgba);
+        if !self.surfaces.contains_key(&node_id) {
+            if !self.canvas_bytes_fit(node_id, 300, 150) {
+                return;
+            }
+            self.surfaces.insert(node_id, CanvasSurface::new(300, 150));
+        }
+        if let Some(surf) = self.surfaces.get_mut(&node_id) {
+            surf.put_image_data(dx, dy, w, h, rgba);
+        }
     }
 
     pub fn get_image_data(&mut self, node_id: u32, sx: i64, sy: i64, sw: u32, sh: u32) -> Vec<u8> {
@@ -2154,18 +2234,7 @@ impl CanvasRegistry {
         // emit an unbounded number of dashes, and so would a long path with a
         // tiny period. Fall back to a solid stroke in both cases.
         let user_path = inverse * &surf.path;
-        let mut stroke = surf.state.stroke.clone();
-        if !stroke.dash_pattern.is_empty() {
-            let period: f64 = stroke.dash_pattern.iter().copied().sum();
-            let estimated_len = path_chord_length(&user_path);
-            let too_many_dashes = !period.is_finite()
-                || period < 1e-3
-                || !estimated_len.is_finite()
-                || estimated_len / period > MAX_STROKE_DASHES;
-            if too_many_dashes {
-                stroke.dash_pattern.clear();
-            }
-        }
+        let stroke = surf.bounded_stroke(&user_path);
         // The tolerance is in user-space units; divide it by the transform
         // scale so the flattening error stays roughly constant in device space.
         let scale_norm = determinant.abs().sqrt().max(1.0);
@@ -2488,7 +2557,8 @@ fn pixmap_from_straight_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
     }
     // Premultiply here, rounding to nearest: `Pixmap::from_parts` would
     // round with `(c * a + 255) >> 8` and shift putImageData bytes.
-    let mut data = Vec::with_capacity(expected);
+    let mut data = Vec::new();
+    data.try_reserve_exact(expected).ok()?;
     let mut may_have_transparency = false;
     for px in rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
@@ -4720,6 +4790,18 @@ mod hit_and_spacing_tests {
     }
 
     #[test]
+    fn stroke_bounds_the_dash_count_of_a_huge_path() {
+        let mut reg = CanvasRegistry::default();
+        let ops = r#"[{"o":"resize","a":[40,40]},{"o":"lineWidth","a":[4]},
+            {"o":"lineDash","a":[0.001,0.001]},
+            {"o":"beginPath"},{"o":"moveTo","a":[0,10]},{"o":"lineTo","a":[1000000000,10]},
+            {"o":"stroke"}]"#;
+        reg.apply_ops(1, ops, &mut no_images);
+        let rgba = reg.surfaces.get_mut(&1).expect("surface").render_rgba();
+        assert_eq!(rgba[(10 * 40 + 20) * 4 + 3], 255, "solid pen at x=20");
+    }
+
+    #[test]
     fn is_point_in_stroke_rejects_a_singular_transform() {
         let mut reg = CanvasRegistry::default();
         let ops = r#"[{"o":"resize","a":[40,40]},{"o":"scale","a":[0,0]},
@@ -5147,5 +5229,50 @@ mod save_depth_tests {
         surf.state.transform = Affine::translate((3.0, 4.0));
         surf.restore();
         assert_eq!(surf.state.transform, before);
+    }
+
+    #[test]
+    fn parked_paths_are_bounded() {
+        let mut reg = CanvasRegistry::default();
+        let pushes = r#"{"o":"pathPush"},"#.repeat(MAX_SAVE_DEPTH * 4);
+        let ops = format!(
+            "[{{\"o\":\"resize\",\"a\":[16,16]}},{}]",
+            &pushes[..pushes.len() - 1]
+        );
+        reg.apply_ops(1, &ops, &mut |_| None);
+        assert_eq!(
+            reg.surfaces.get(&1).expect("surface").parked_paths.len(),
+            MAX_SAVE_DEPTH
+        );
+    }
+
+    #[test]
+    fn canvas_backing_store_total_is_bounded() {
+        let mut reg = CanvasRegistry::default();
+        let full = r#"[{"o":"resize","a":[4096,4096]}]"#;
+        reg.apply_ops(1, full, &mut |_| None);
+        let mut plane = vec![0u8; 4096 * 4096 * 4];
+        plane[..4].copy_from_slice(&[9, 8, 7, 255]);
+        reg.put_image_data(1, 0.0, 0.0, 4096, 4096, plane);
+        assert_eq!(reg.apply_ops(2, full, &mut |_| None), 0);
+        assert!(
+            reg.surfaces.get(&2).is_none(),
+            "second full-size canvas refused"
+        );
+        assert_eq!(reg.get_image_data(1, 0, 0, 1, 1), vec![9, 8, 7, 255]);
+
+        let mut reg = CanvasRegistry::default();
+        let half = r#"[{"o":"resize","a":[512,512]}]"#;
+        reg.apply_ops(1, half, &mut |_| None);
+        reg.apply_ops(2, half, &mut |_| None);
+        assert_eq!(reg.surfaces.get(&1).expect("first").width, 512);
+        assert_eq!(reg.surfaces.get(&2).expect("second").width, 512);
+    }
+
+    #[test]
+    fn put_image_data_ignores_an_overflowing_size() {
+        let mut surf = CanvasSurface::new(16, 16);
+        surf.put_image_data(0.0, 0.0, u32::MAX, u32::MAX, Vec::new());
+        assert_eq!(surf.width, 16);
     }
 }

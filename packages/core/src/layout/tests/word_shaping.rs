@@ -236,7 +236,8 @@ fn measuring_in_context_leaves_the_glyphs_for_layout() {
         &mut out,
     );
     assert_eq!(first, again);
-    assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (2, 1));
+    // The one miss shapes through the ASCII table, which `cache_hits` counts too.
+    assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (3, 1));
 }
 
 fn joined_paragraph(content: &str) -> DomHandle {

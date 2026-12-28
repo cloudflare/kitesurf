@@ -291,7 +291,13 @@ fn set_inner_html_detaching(
     let (context_local, context_ns, target) = match kind {
         Some(NodeKind::Element) => {
             let el = doc.element(node).ok_or("setInnerHtml: not an element")?;
-            let local = el.local_name.clone();
+            // dom-shim backs a template's content with an element of this name. Its markup parses
+            // in the context of the template, so that a bare `<tr>` survives.
+            let local = if &*el.local_name == "#document-fragment" {
+                local_name!("template")
+            } else {
+                el.local_name.clone()
+            };
             let ns = el.ns;
             let target = if el.ns.is_html() && &*el.local_name == "template" {
                 el.template_contents().unwrap_or(node)
@@ -995,8 +1001,10 @@ impl DomHandle {
             drop(doc);
             return INSERT_FALLBACK;
         };
-        let is_leaf =
-            child_links.first_child().is_none() && doc.attached_shadow_root_id(child).is_none();
+        let is_leaf = child_links.first_child().is_none()
+            && doc.attached_shadow_root_id(child).is_none()
+            && doc.template_contents(child).is_none()
+            && self.template_contents.borrow().get(&child).is_none();
         if parent == child || (!is_leaf && is_inclusive_ancestor_node(&doc, child, parent)) {
             drop(doc);
             return INSERT_FALLBACK;
@@ -1144,6 +1152,18 @@ impl DomHandle {
         ) else {
             return false;
         };
+        let Some(doc) = self.borrow_doc() else {
+            return false;
+        };
+        let valid = doc.is_html_tag(template, &local_name!("template"))
+            && template != contents
+            && contents != doc.root()
+            && !is_inclusive_ancestor_node(&doc, template, contents)
+            && !is_inclusive_ancestor_node(&doc, contents, template);
+        if !valid {
+            return false;
+        }
+        drop(doc);
         self.template_contents
             .borrow_mut()
             .insert(template, contents);
@@ -1176,7 +1196,10 @@ impl DomHandle {
         let Some((node_id, mut doc)) = self.write_node(node_id) else {
             return false;
         };
-        if doc.links(node_id).is_none() {
+        if doc
+            .links(node_id)
+            .is_none_or(|links| links.kind == NodeKind::ShadowRoot)
+        {
             drop(doc);
             return false;
         }
@@ -1500,8 +1523,10 @@ impl DomHandle {
             drop(doc);
             return REPLACE_FALLBACK;
         }
-        let is_leaf =
-            new_links.first_child().is_none() && doc.attached_shadow_root_id(new_child).is_none();
+        let is_leaf = new_links.first_child().is_none()
+            && doc.attached_shadow_root_id(new_child).is_none()
+            && doc.template_contents(new_child).is_none()
+            && self.template_contents.borrow().get(&new_child).is_none();
         let is_self_replace = new_child == old_child;
         if parent == new_child || (!is_leaf && is_inclusive_ancestor_node(&doc, new_child, parent))
         {

@@ -9,6 +9,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::field::{Field, Visit};
@@ -25,6 +26,7 @@ thread_local! {
     static EMIT_HOOK: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 
     static SPANS: RefCell<Vec<SpanRec>> = const { RefCell::new(Vec::new()) };
+    static CURRENT_SPAN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 
     static JS_SPANS: RefCell<Vec<Option<tracing::span::EnteredSpan>>> =
         const { RefCell::new(Vec::new()) };
@@ -101,6 +103,7 @@ impl AttrValue {
 
 struct SpanRec {
     id: u64,
+    parent: u64,
     refs: u32,
     name: &'static str,
     start: u128,
@@ -161,9 +164,20 @@ fn next_span_id() -> u64 {
         let _ = getrandom::getrandom(&mut bytes);
         u64::from_be_bytes(bytes)
     });
-    seed.wrapping_add(NEXT_SPAN.fetch_add(1, Ordering::Relaxed)) | 1
+    seed.wrapping_add(NEXT_SPAN.fetch_add(1, Ordering::Relaxed) << 1) | 1
 }
 
+#[cfg(target_arch = "wasm32")]
+fn now_nanos() -> u128 {
+    let ms = js_sys::Date::now();
+    if ms.is_finite() && ms > 0.0 {
+        (ms as u128) * 1_000_000
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -180,7 +194,7 @@ fn emit(rec: SpanRec) {
                 .and_then(|(_, value)| value.as_str())
         })
         .flatten();
-    let parent = PARENT_SPAN.load(Ordering::Relaxed);
+    let parent = rec.parent;
     let mut line = String::with_capacity(256);
     line.push_str("{\"attributes\":[");
     let mut first = true;
@@ -250,8 +264,12 @@ impl Subscriber for KsSubscriber {
         let id = next_span_id();
         let mut fields = Vec::new();
         attrs.record(&mut FieldVisitor { attrs: &mut fields });
+        let parent = CURRENT_SPAN
+            .with(|stack| stack.borrow().last().copied())
+            .unwrap_or_else(|| PARENT_SPAN.load(Ordering::Relaxed));
         let rec = SpanRec {
             id,
+            parent,
             refs: 1,
             name: attrs.metadata().name(),
             start: now_nanos(),
@@ -276,9 +294,19 @@ impl Subscriber for KsSubscriber {
 
     fn event(&self, _event: &Event<'_>) {}
 
-    fn enter(&self, _span: &Id) {}
+    fn enter(&self, span: &Id) {
+        CURRENT_SPAN.with(|stack| stack.borrow_mut().push(span.into_u64()));
+    }
 
-    fn exit(&self, _span: &Id) {}
+    fn exit(&self, span: &Id) {
+        let target = span.into_u64();
+        CURRENT_SPAN.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&id| id == target) {
+                stack.remove(pos);
+            }
+        });
+    }
 
     fn clone_span(&self, id: &Id) -> Id {
         SPANS.with(|spans| {

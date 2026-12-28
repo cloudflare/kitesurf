@@ -152,6 +152,27 @@ fn an_unused_sheet_brings_no_imports() {
 }
 
 #[test]
+fn an_import_of_a_sheet_in_a_shadow_tree_stays_in_that_tree() {
+    let dom = open("<style>p { color: red }</style>");
+    let p = query_selector_id(&dom, "p");
+    let shadow = dom.attach_shadow(p, "open") as u32;
+    let inner = dom.create_element("p");
+    assert!(dom.append_child_node(shadow, inner));
+    let link = dom.create_element("link");
+    dom.set_attribute(link, "rel", "stylesheet");
+    dom.set_attribute(link, "href", "shadow.css");
+    assert!(dom.append_child_node(shadow, link));
+    assert!(dom.deliver_resource(1, b"@import url(more.css);".to_vec()));
+    let more = b"p { color: lime !important }".to_vec();
+    assert!(dom.deliver_resource(2, more));
+    assert_eq!(color(&dom), RED);
+    assert_eq!(
+        dom.computed_style_value(inner, "color").as_deref(),
+        Some(LIME)
+    );
+}
+
+#[test]
 fn a_sheet_in_a_shadow_tree_can_be_disabled_and_ignores_titles() {
     let dom = open("<style title=a>p { color: red }</style>");
     let host = query_selector_id(&dom, "p");

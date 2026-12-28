@@ -4,34 +4,16 @@
 
 //! Shadow roots and slot assignment.
 
-use std::cell::RefCell;
-use std::collections::HashSet;
-
+use rustc_hash::FxHashSet;
 use wasm_bindgen::prelude::*;
 use wave_dom::{NodeId, ShadowRootMode};
 
 use crate::DomHandle;
 
-// Shadow roots the Wave parser attached from declarative templates. The DOM shim owns the
-// declarative registry and must claim each one through attachShadow before pages see it.
-thread_local! {
-    static PENDING_DECLARATIVE_ROOTS: RefCell<HashSet<NodeId>> = RefCell::new(HashSet::new());
-}
-
-pub(crate) fn set_pending_declarative_roots(roots: Vec<NodeId>) {
-    PENDING_DECLARATIVE_ROOTS.with(|pending| {
-        let mut pending = pending.borrow_mut();
-        pending.clear();
-        pending.extend(roots);
-    });
-}
-
-fn is_pending_declarative(root: NodeId) -> bool {
-    PENDING_DECLARATIVE_ROOTS.with(|pending| pending.borrow().contains(&root))
-}
-
-fn claim_pending_declarative(root: NodeId) -> bool {
-    PENDING_DECLARATIVE_ROOTS.with(|pending| pending.borrow_mut().remove(&root))
+impl DomHandle {
+    fn is_pending_declarative(&self, root: NodeId) -> bool {
+        self.pending_declarative_roots.borrow().contains(&root)
+    }
 }
 
 #[wasm_bindgen]
@@ -54,13 +36,16 @@ impl DomHandle {
             return -1;
         }
         if let Some(existing) = doc.attached_shadow_root_id(host_id) {
-            if is_pending_declarative(existing) {
+            if self.is_pending_declarative(existing) {
                 let same_mode = doc
                     .shadow_root_data(existing)
                     .is_some_and(|data| data.mode == mode);
-                if !same_mode || !claim_pending_declarative(existing) {
+                if !same_mode {
                     return -1;
                 }
+                self.pending_declarative_roots
+                    .borrow_mut()
+                    .remove(&existing);
             }
             return self.external_node_id_i32(existing);
         }
@@ -81,7 +66,7 @@ impl DomHandle {
             return -1;
         };
         doc.attached_shadow_root_id(host_id)
-            .filter(|&id| !is_pending_declarative(id))
+            .filter(|&id| !self.is_pending_declarative(id))
             .map(|id| self.external_node_id_i32(id))
             .unwrap_or(-1)
     }
@@ -100,8 +85,9 @@ impl DomHandle {
         let templates = self.template_contents.borrow();
         let mut roots = Vec::new();
         let mut stack = vec![start];
+        let mut visited: FxHashSet<NodeId> = FxHashSet::default();
         while let Some(id) = stack.pop() {
-            if doc.links(id).is_none() {
+            if !visited.insert(id) || doc.links(id).is_none() {
                 continue;
             }
             if let Some(root) = doc.attached_shadow_root_id(id) {
@@ -192,7 +178,7 @@ impl DomHandle {
             .then_some(node_id)
             .or_else(|| {
                 doc.attached_shadow_root_id(node_id)
-                    .filter(|&id| !is_pending_declarative(id))
+                    .filter(|&id| !self.is_pending_declarative(id))
             })
             .or_else(|| doc.containing_shadow_root_id(node_id));
         drop(doc);

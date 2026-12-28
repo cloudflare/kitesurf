@@ -530,6 +530,23 @@ fn decoded_size_ok(w: u32, h: u32) -> bool {
     (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
 }
 
+/// Decodes image bytes with a hard allocation cap, sniffing the format when not given one.
+fn decode_with_limits(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+    max_alloc: u64,
+) -> Option<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(max_alloc);
+    let cursor = Cursor::new(bytes);
+    let mut reader = match format {
+        Some(format) => image::ImageReader::with_format(cursor, format),
+        None => image::ImageReader::new(cursor).with_guessed_format().ok()?,
+    };
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 pub(crate) fn decode_image_payload(
     w: u32,
     h: u32,
@@ -551,8 +568,19 @@ pub(crate) fn decode_image_payload(
             if !decoded_size_ok(w, h) {
                 return None;
             }
-            let decoded =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
+            let sniffed = image::ImageReader::with_format(
+                Cursor::new(bytes.as_ref()),
+                image::ImageFormat::WebP,
+            )
+            .into_dimensions();
+            if !matches!(sniffed, Ok((sw, sh)) if sw == w && sh == h) {
+                return None;
+            }
+            let decoded = decode_with_limits(
+                &bytes,
+                Some(image::ImageFormat::WebP),
+                DECODE_SRC_RGBA_BUDGET,
+            )?;
             let rgba = decoded.to_rgba8();
             if rgba.width() != w || rgba.height() != h {
                 return None;
@@ -590,7 +618,7 @@ pub(crate) fn decode_image_payload(
                     }
                 }
             }
-            let decoded = image::load_from_memory(&bytes).ok()?;
+            let decoded = decode_with_limits(&bytes, None, DECODE_SRC_RGBA_BUDGET)?;
             let (tw, th) = mip_dims(
                 decoded.width(),
                 decoded.height(),
@@ -1654,7 +1682,12 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
         gradient_cache: None,
         retained_bytes: 0,
     };
-    scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
+    let decoded = scene_decode::decode(scene_bytes, &mut vis);
+    // The band renderer panics on a layer left open by a malformed or cut-off scene.
+    while !vis.open_clip_paths.is_empty() {
+        scene_decode::SceneVisitor::on_pop_layer(&mut vis);
+    }
+    decoded.map_err(|e| e.to_string())?;
     Ok(ReplayStats {
         missing_fonts: vis.missing_fonts,
         missing_images: vis.missing_images,
@@ -1680,7 +1713,9 @@ const RENDERER_IMAGE_CACHE_PRUNE_FRAMES: u64 = 1;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RASTER_BAND_ROWS: u16 = 128;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const MAX_BANDED_SCENE_DIMENSION: u32 = u16::MAX as u32;
+/// Largest side the band rasterizer accepts. `vello_common` rounds a side up to a multiple of 4
+/// and panics past `u16::MAX`.
+const MAX_BANDED_SCENE_DIMENSION: u32 = (u16::MAX as u32) & !3;
 
 /// A recorded scene whose pixels are produced a bounded band at a time.
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -2092,10 +2127,11 @@ fn split_pdf_envelope(envelope: &[u8]) -> Vec<&[u8]> {
         }
         let len = u32_le(&envelope[off..off + PDF_ENVELOPE_U32_BYTES]) as usize;
         off += PDF_ENVELOPE_U32_BYTES;
-        if off + len > envelope.len() {
+        // usize is 32 bits on wasm32, so an unchecked sum can wrap past the bound.
+        let Some(part) = off.checked_add(len).and_then(|end| envelope.get(off..end)) else {
             break;
-        }
-        out.push(&envelope[off..off + len]);
+        };
+        out.push(part);
         off += len;
     }
     out
@@ -2414,8 +2450,9 @@ fn blit_rgba(
     let (dw, dh) = dst_size;
     let (sw, sh) = src_size;
     let (at_x, at_y) = at;
-    let sx0 = (-at_x).max(0) as u32;
-    let sy0 = (-at_y).max(0) as u32;
+    // `i32::MIN` has no `i32` negation, so `-at_x` would wrap and draw at the origin.
+    let sx0 = at_x.min(0).unsigned_abs();
+    let sy0 = at_y.min(0).unsigned_abs();
     let dx0 = at_x.max(0) as u32;
     let dy0 = at_y.max(0) as u32;
     if sx0 >= sw || sy0 >= sh || dx0 >= dw || dy0 >= dh {
@@ -3699,9 +3736,9 @@ mod tests {
             let scene = scene.finish_framed();
             for format in ["png", "jpeg"] {
                 assert!(raster.rasterize(&scene, format, 80, false).is_empty());
-                assert!(raster
-                    .last_rasterize_info()
-                    .contains("limit of 65535 pixels per axis"));
+                assert!(raster.last_rasterize_info().contains(&format!(
+                    "limit of {MAX_BANDED_SCENE_DIMENSION} pixels per axis"
+                )));
             }
         }
     }
@@ -4148,6 +4185,12 @@ mod tests {
                 "a whole cluster's span carries its text {text}:\n{streams}"
             );
         }
+    }
+
+    #[test]
+    fn banded_raster_rejects_a_side_that_rounds_past_u16() {
+        let scene = solid_scene(8, 65_533, Color::from_rgba8(1, 2, 3, 255));
+        assert!(SceneRasterizer::new().start_bands(&scene).is_err());
     }
 
     fn solid_scene(w: u32, h: u32, color: Color) -> Vec<u8> {
@@ -4900,6 +4943,16 @@ mod tests {
             );
         }
         scene.pop_layer();
+    }
+
+    #[test]
+    fn a_banded_scene_with_an_open_layer_does_not_panic() {
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(16, 5000, 0, 0);
+        let clip = Rect::new(0.0, 0.0, 8.0, 8.0).to_path(0.1);
+        rec.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &clip);
+        let scene = rec.finish_framed();
+        assert!(SceneRasterizer::new().start_jpeg(&scene, 80).is_ok());
     }
 
     #[test]

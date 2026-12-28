@@ -140,10 +140,8 @@ fn intern_fast_name(bytes: &[u8], has_upper: bool) -> Option<LocalName> {
     Some(LocalName::from(lower))
 }
 
-#[allow(unsafe_code)]
-fn tokenizer_buf_str(buf: &[u8]) -> &str {
-    // SAFETY: the tokenizer passes a StrTendril's bytes, which are valid UTF-8.
-    unsafe { std::str::from_utf8_unchecked(buf) }
+fn tokenizer_buf_str(buf: &[u8]) -> Option<&str> {
+    std::str::from_utf8(buf).ok()
 }
 
 impl TokenSink for SharedSink {
@@ -202,7 +200,9 @@ impl TokenSink for SharedSink {
                     };
                     attrs.push((local, vs, ve));
                 }
-                let buf_str = tokenizer_buf_str(buf);
+                let Some(buf_str) = tokenizer_buf_str(buf) else {
+                    return false;
+                };
                 TokenSink::try_process_fast_start_tag(
                     tb.as_ref(),
                     &name,
@@ -567,7 +567,11 @@ impl ParseStream {
             self.carry.clear();
             self.push_text(&tail);
         }
-        finish_parsed(self.parser.finish())
+        let mut doc = finish_parsed(self.parser.finish());
+        // Only a prefix parse shares these sheets. Kept, they would pin the first ones that
+        // scripts add for as long as the document lives.
+        doc.rare_doc_mut().inline_style_cache = None;
+        doc
     }
 
     /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
@@ -1534,11 +1538,11 @@ fn on_option_closed(doc: &mut Document, option: NodeId) {
             rare.select_has_selection = new_selected.is_some();
         }
         sync_selectedcontent(doc, select, new_selected);
-    } else if current == Some(option) {
-        sync_selectedcontent(doc, select, Some(option));
     }
 }
 
+/// The enabled `<selectedcontent>` elements of `select` in tree order. HTML disables those inside
+/// an `<option>`, a nested `<select>` or another `<selectedcontent>`, so a copy never feeds itself.
 fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
     let mut targets = Vec::new();
     let mut stack = Vec::new();
@@ -1552,7 +1556,9 @@ fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
             targets.push(id);
             continue;
         }
-        if is_html && el.local_name == local_name!("select") {
+        if is_html
+            && (el.local_name == local_name!("select") || el.local_name == local_name!("option"))
+        {
             continue;
         }
         doc.push_children_reversed(id, &mut stack);
@@ -1594,6 +1600,9 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
     false
 }
 
+/// Nodes one sync may clone, shared by all targets, before it stops copying further children.
+const MAX_SELECTEDCONTENT_NODES: usize = 1024;
+
 pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected: Option<NodeId>) {
     if !doc.has_selectedcontent_elements() {
         return;
@@ -1608,21 +1617,27 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
     } else {
         selected.filter(|&id| doc.links(id).is_some())
     };
-    for content in targets {
-        while let Some(child) = doc.links(content).and_then(|links| links.first_child()) {
-            doc.remove_node(child);
+    let mut children = Vec::new();
+    let mut child = option
+        .and_then(|option| doc.links(option))
+        .and_then(|links| links.first_child());
+    while let Some(id) = child {
+        children.push(id);
+        child = doc.links(id).and_then(|links| links.next_sibling);
+    }
+    for &content in &targets {
+        while let Some(old) = doc.links(content).and_then(|links| links.first_child()) {
+            doc.remove_node(old);
         }
-        if let Some(option) = option {
-            let mut children = Vec::new();
-            let mut child = doc.links(option).and_then(|links| links.first_child());
-            while let Some(id) = child {
-                children.push(id);
-                child = doc.links(id).and_then(|links| links.next_sibling);
+    }
+    let start_nodes = doc.live_node_count();
+    for content in targets {
+        for &child in &children {
+            if doc.live_node_count().saturating_sub(start_nodes) >= MAX_SELECTEDCONTENT_NODES {
+                break;
             }
-            for child in children {
-                if let Some(cloned) = doc.clone_subtree(child, CloneOptions::SELECTED_CONTENT) {
-                    doc.append_fresh_child(content, cloned);
-                }
+            if let Some(cloned) = doc.clone_subtree(child, CloneOptions::SELECTED_CONTENT) {
+                doc.append_fresh_child(content, cloned);
             }
         }
         doc.mark_node_dirty(content, true, true);
@@ -2482,6 +2497,21 @@ mod tests {
     }
 
     #[test]
+    fn selectedcontent_inside_option_does_not_expand() {
+        let mut html = String::from("<!doctype html><html><body><select><option>");
+        for _ in 0..64 {
+            html.push_str("<selectedcontent></selectedcontent>");
+        }
+        html.push_str("</option></select></body></html>");
+        let doc = parse(&html);
+        assert!(
+            doc.live_node_count() < 500,
+            "node count {}",
+            doc.live_node_count()
+        );
+    }
+
+    #[test]
     fn selectedcontent_template_shadow_and_omits_scripts_iframes() {
         let mut doc = parse(
             "<!doctype html><html><body><select id=\"s\">\
@@ -2748,7 +2778,11 @@ mod tests {
         let p = find_element(&doc, "p").expect("p");
         assert_eq!(doc.text_content(p), "hello");
         let mut xhtml_stream = ParseStream::new(base_url(), Viewport::default(), true, true);
-        for part in ["<?xml version=\"1.0\"?><html xmlns=\"", NS, "\"><body/></html>"] {
+        for part in [
+            "<?xml version=\"1.0\"?><html xmlns=\"",
+            NS,
+            "\"><body/></html>",
+        ] {
             xhtml_stream.feed(part.as_bytes());
         }
         let xhtml = xhtml_stream.finish();
@@ -2778,6 +2812,11 @@ mod tests {
             crate::SHEET_PARSES.get() - before,
             1,
             "finish reuses the sheet"
+        );
+        assert_eq!(
+            std::rc::Rc::strong_count(&cache),
+            1,
+            "a finished document lets go of the cache"
         );
         assert_eq!(doc.author_stylesheets.len(), 1);
         doc.resolve_styles();

@@ -38,8 +38,8 @@ use crate::fragment::{
     Fragment, FragmentInit, FragmentMark, FragmentPayload, FragmentTree, LayoutCache, SubtreeFlags,
 };
 use crate::geometry::{
-    Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalEdges, PhysicalRect, PhysicalSize,
-    WritingMode,
+    Direction, IntrinsicSizes, LogicalPoint, LogicalRect, PhysicalEdges, PhysicalRect,
+    PhysicalSize, WritingMode,
 };
 use crate::round_grid::LAYOUT_UNIT;
 use crate::style_extract::{
@@ -122,7 +122,7 @@ pub struct LayoutCtx<'a> {
 /// at the start of the memory and it grows down, so an address in it is the number of bytes left.
 #[cfg(target_arch = "wasm32")]
 #[inline]
-fn stack_is_low() -> bool {
+pub(crate) fn stack_is_low() -> bool {
     const RESERVE: usize = 64 * 1024;
     let marker = 0u8;
     (std::hint::black_box(&raw const marker) as usize) < RESERVE
@@ -130,7 +130,7 @@ fn stack_is_low() -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-fn stack_is_low() -> bool {
+pub(crate) fn stack_is_low() -> bool {
     false
 }
 
@@ -1204,7 +1204,8 @@ impl<'a> LayoutCtx<'a> {
             }
             let mut line = self.first_marker_line(child_id, mode, direction)?;
             let rect = child.border_rect;
-            let (shift_x, shift_y) = relative_offset(style, Some(size.width), None, style.direction);
+            let (shift_x, shift_y) =
+                relative_offset(style, Some(size.width), None, style.direction);
             let offset = if mode.is_vertical() {
                 rect.x - shift_x
             } else {
@@ -1491,10 +1492,7 @@ pub(crate) fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
 /// Whether `position` takes the box out of the flow of its parent.
 #[inline]
 pub(crate) fn is_out_of_flow(style: &BoxStyle) -> bool {
-    matches!(
-        style.position,
-        PositionKind::Absolute | PositionKind::Fixed
-    )
+    matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
 }
 
 /// How far `position: relative` moves a box, from its insets and containing block.
@@ -1581,7 +1579,10 @@ pub(crate) fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &BoxNode) -> b
     let (Some(node_id), Some(doc), Some(parent)) = (node.node_id, ctx.doc, node.parent) else {
         return false;
     };
-    if !doc.element(node_id).is_some_and(|el| &*el.local_name == "body") {
+    if !doc
+        .element(node_id)
+        .is_some_and(|el| &*el.local_name == "body")
+    {
         return false;
     }
     let Some(parent_node) = ctx.boxes.get(parent) else {

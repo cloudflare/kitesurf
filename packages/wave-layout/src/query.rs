@@ -638,7 +638,10 @@ pub fn compute_sticky_offset(
 ) -> PhysicalPoint {
     let sticky = sticky_offset(tree, frag_id, scroll).unwrap_or_default();
     let anchor = anchor_scroll_shift(tree, frag_id, scroll);
-    PhysicalPoint { x: sticky.x + anchor.x, y: sticky.y + anchor.y }
+    PhysicalPoint {
+        x: sticky.x + anchor.x,
+        y: sticky.y + anchor.y,
+    }
 }
 
 fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<PhysicalRect> {
@@ -656,11 +659,6 @@ fn node_rects(tree: &FragmentTree, node: NodeId, scroll: &ScrollState) -> Vec<Ph
         .filter_map(|&frag_id| absolute_border_rect(tree, frag_id, scroll))
         .collect();
     let inline_ids: Vec<FragmentId> = tree.inline_fragments_for_node(node).collect();
-    if inline_ids.is_empty() && rects.is_empty() {
-        if let Some(evicted) = sole_evicted_inline_rect(tree, scroll) {
-            rects.push(evicted);
-        }
-    }
     for frag_id in inline_ids {
         push_line_rects(tree, node, frag_id, scroll, &mut rects);
     }
@@ -694,28 +692,6 @@ fn push_line_rects(
             );
         }
     }
-}
-
-fn sole_evicted_inline_rect(tree: &FragmentTree, scroll: &ScrollState) -> Option<PhysicalRect> {
-    if !tree.has_evicted() {
-        return None;
-    }
-    let root = tree.root()?;
-    let mut found = None;
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        #[cfg(test)]
-        crate::lookup_steps::record();
-        let fragment = tree.get(id)?;
-        if matches!(fragment.payload(), FragmentPayload::EvictedInline { .. }) {
-            if found.is_some() {
-                return None;
-            }
-            found = absolute_border_rect(tree, id, scroll);
-        }
-        stack.extend(tree.children(id));
-    }
-    found
 }
 
 fn collect_line_item_rect(
@@ -763,8 +739,7 @@ pub fn bounding_client_rect(
 ) -> Option<PhysicalRect> {
     if let [id] = tree.fragments_for_node(node) {
         if tree.inline_fragment_for_node(node).is_none() {
-            return absolute_border_rect(tree, *id, scroll)
-                .or_else(|| sole_evicted_inline_rect(tree, scroll));
+            return absolute_border_rect(tree, *id, scroll);
         }
     }
     let rects = node_rects(tree, node, scroll);
@@ -995,8 +970,11 @@ pub(crate) fn point_in_clipping_ancestors(
                 width: (ancestor.border_rect.width - border.left - border.right).max(0.0),
                 height: (ancestor.border_rect.height - border.top - border.bottom).max(0.0),
             };
-            let clip_rect = transform_local_rect(matrix, local_padding);
-            if !rect_contains(clip_rect, hit_point) {
+            let Some(inv) = mat_invert(matrix) else {
+                return false;
+            };
+            let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
+            if !rect_contains(local_padding, point(lx, ly)) {
                 return false;
             }
         }
@@ -1057,7 +1035,7 @@ pub(crate) trait StackingWalk {
         (context, true)
     }
     fn order(&self, counter: usize, _: FragmentId, fragment: &Fragment) -> usize {
-        let fallback = u32::MAX as usize + counter;
+        let fallback = (u32::MAX as usize).saturating_add(counter);
         fragment
             .node_id
             .map_or(fallback, |node| node.index() as usize)
@@ -1079,6 +1057,9 @@ struct StackingRun<'a, W: StackingWalk> {
 
 impl<W: StackingWalk> StackingRun<'_, W> {
     fn participants(&mut self, parent: FragmentId, context: W::Context, flow: &mut FlowOrder) {
+        if crate::fc::stack_is_low() {
+            return;
+        }
         let (tree, walk) = (self.tree, self.walk);
         walk.for_children(tree, parent, context, &mut |child| {
             let Some(fragment) = tree.get(child) else {
@@ -1132,6 +1113,9 @@ pub(crate) fn collect_stacking_order<W: StackingWalk>(
 ) {
     if walk.emit_root(context) {
         out.push(root);
+    }
+    if crate::fc::stack_is_low() {
+        return;
     }
     let mut run = StackingRun {
         tree,
@@ -2329,5 +2313,69 @@ mod tests {
         )
         .expect("raw insets");
         assert_eq!(raw, [Some(20.0), None, None, Some(25.0)]);
+    }
+
+    #[test]
+    fn anonymous_stacking_context_sorts_above_same_z_index_elements() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
+        let flow = add(&mut tree, Some(1), rect(0.0, 0.0, 80.0, 80.0));
+        let anonymous = add(&mut tree, None, rect(0.0, 0.0, 40.0, 40.0));
+        edit(&mut tree, anonymous).set_stacking_context(true);
+        tree.set_z_index(anonymous, Some(1));
+        let real = add(&mut tree, Some(3), rect(0.0, 0.0, 60.0, 60.0));
+        edit(&mut tree, real).set_stacking_context(true);
+        tree.set_z_index(real, Some(1));
+        for child in [flow, anonymous, real] {
+            tree.append_child(root, child);
+        }
+        tree.set_root(root);
+        let mut order = Vec::new();
+        collect_stacking_order(&tree, &(), root, (), &mut order);
+        // The fallback key sorts above every node index, as it does on 64-bit targets.
+        assert_eq!(order, [root, flow, real, anonymous]);
+    }
+
+    #[test]
+    fn rotated_clipping_ancestor_clips_by_its_quad_not_its_bounds() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 300.0, 300.0));
+        let clipper = add(&mut tree, Some(1), rect(50.0, 50.0, 100.0, 100.0));
+        edit(&mut tree, clipper).set_clips_overflow(true);
+        let c = std::f32::consts::FRAC_1_SQRT_2;
+        tree.set_transform(clipper, Some([c, c, -c, c, 0.0, 0.0]), [0.5, 0.5]);
+        let child = add(&mut tree, Some(2), rect(0.0, 0.0, 200.0, 200.0));
+        tree.append_child(root, clipper);
+        tree.append_child(clipper, child);
+        tree.set_root(root);
+        let scroll = ScrollState::default();
+        // 60px past the clipper's right edge: inside its rotated bounds, outside its padding box.
+        let outside = 100.0 + 60.0 * c;
+        let hit = hit_test(&tree, point(outside, outside), &scroll).and_then(|r| r.node_id);
+        assert_eq!(hit, Some(node(0)));
+        let inside = hit_test(&tree, point(100.0, 100.0), &scroll).and_then(|r| r.node_id);
+        assert_eq!(inside, Some(node(2)));
+    }
+
+    #[test]
+    fn boxless_node_has_no_rects_when_text_is_evicted() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 200.0, 200.0));
+        let evicted = tree.alloc_fragment(
+            fragment(Some(1), rect(0.0, 0.0, 100.0, 20.0))
+                .payload(FragmentPayload::EvictedInline { line_count: 1 }),
+        );
+        tree.append_child(root, evicted);
+        tree.set_root(root);
+        assert!(tree.has_evicted());
+        let scroll = ScrollState::default();
+        assert_eq!(
+            node_rects(&tree, node(2), &scroll),
+            Vec::<PhysicalRect>::new()
+        );
+        assert_eq!(
+            node_rects(&tree, node(1), &scroll),
+            vec![rect(0.0, 0.0, 100.0, 20.0)]
+        );
     }
 }

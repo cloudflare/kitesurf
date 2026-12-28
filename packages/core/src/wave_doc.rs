@@ -21,7 +21,6 @@ use style::font_face::{
     Descriptors as FontFaceDescriptorsRule, FontFaceSourceFormat, FontFaceSourceFormatKeyword,
     FontStyleRange, Source, SourceList,
 };
-use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::properties::ComputedValues;
 use crate::style_change::{classify_style_change, compare_styles, StyleChange};
@@ -323,6 +322,8 @@ pub struct WaveDoc {
     marker_image_urls: FxHashSet<String>,
     content_image_urls: FxHashSet<String>,
     pub requested_stylesheets: FxHashSet<String>,
+    // The shadow roots whose sheets asked for the imports still in flight, by URL.
+    import_shadow_roots: FxHashMap<String, NodeId>,
     pub pending_redraw: Arc<AtomicBool>,
     pub last_resolve_layout_changed: bool,
     pub last_resolve_had_construct_damage: bool,
@@ -583,6 +584,7 @@ impl WaveDoc {
             marker_image_urls: FxHashSet::default(),
             content_image_urls: FxHashSet::default(),
             requested_stylesheets: FxHashSet::default(),
+            import_shadow_roots: FxHashMap::default(),
             pending_redraw: Arc::new(AtomicBool::new(false)),
             last_resolve_layout_changed: false,
             last_resolve_had_construct_damage: false,
@@ -967,16 +969,11 @@ impl WaveDoc {
         }
     }
 
-    /// Drop stale style snapshots after a cascade panic.
-    pub fn clear_style_snapshots(&mut self) {}
-
     /// Restyle the whole tree after a cascade panic.
     pub fn recover_from_layout_panic(&mut self) {
         self.clear_plan_style_cache();
         self.font_needs = None;
-        let root = self.dom.root();
-        self.dom
-            .set_restyle_hint(root, RestyleHint::restyle_subtree());
+        self.dom.recover_from_style_panic();
         self.dom
             .mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
     }
@@ -2640,6 +2637,7 @@ impl WaveDoc {
 
     /// Deliver a fetched stylesheet and queue its imports and font faces.
     pub fn deliver_stylesheet(&mut self, node_id: Option<NodeId>, url: &str, css: &str) {
+        let mut shadow = None;
         if let Some(node) = node_id {
             let media = self
                 .dom
@@ -2651,6 +2649,13 @@ impl WaveDoc {
             self.loaded_stylesheets.insert(node, index);
             self.loaded_stylesheet_media.insert(node, media);
             self.resource_nodes.insert(node);
+            shadow = wave_dom::flat_tree::containing_shadow_root(&self.dom, node);
+        } else if let Some(root) = self.import_shadow_roots.remove(url) {
+            if self.dom.links(root).is_none() {
+                return;
+            }
+            self.dom.add_shadow_stylesheet(root, css);
+            shadow = Some(root);
         } else {
             self.dom.add_author_stylesheet(css);
         }
@@ -2658,7 +2663,7 @@ impl WaveDoc {
         // An imported sheet applies on its own, whatever the state of the one that imports it.
         // So one that is not in use must not bring any.
         if node_id.and_then(|node| self.dom.stylesheet_disabled(node)) != Some(true) {
-            self.request_css_imports(url, css);
+            self.request_css_imports(url, css, shadow);
         }
         // A local sheet restyles only what its rules match, and the restyle reports the layout,
         // box and counter damage of what changed. Any other sheet sets the full damage itself.
@@ -2703,14 +2708,14 @@ impl WaveDoc {
             return;
         };
         let url: Arc<str> = url.into();
-        let factor = match data {
-            CoreImageData::Svg { .. } => SVG_TREE_FACTOR,
-            CoreImageData::Raster { .. } => 1,
+        let cost_bytes = match &data {
+            CoreImageData::Svg { .. } => bytes.len() * SVG_TREE_FACTOR,
+            CoreImageData::Raster { rgba, .. } => rgba.len().max(bytes.len()),
         };
         if self.image_cache.insert(url.clone(), data.clone()).is_some() {
             self.image_costs.remove(&url);
         }
-        let cost = IMAGE_ENTRY_BYTES + url.len() + bytes.len() * factor;
+        let cost = IMAGE_ENTRY_BYTES + url.len() + cost_bytes;
         self.image_costs.add(url.clone(), cost);
         if background || node_id.is_none() {
             self.dom
@@ -3451,7 +3456,8 @@ impl WaveDoc {
         base.join(trimmed).ok().map(|url| url.to_string())
     }
 
-    fn request_css_imports(&mut self, sheet_url: &str, css: &str) {
+    /// Fetch what a sheet imports. The rules of a sheet in a shadow tree stay in that tree.
+    fn request_css_imports(&mut self, sheet_url: &str, css: &str, shadow: Option<NodeId>) {
         let imports = extract_css_import_urls(css);
         if imports.is_empty() {
             return;
@@ -3467,6 +3473,9 @@ impl WaveDoc {
                 continue;
             };
             if self.requested_stylesheets.insert(resolved.clone()) {
+                if let Some(shadow) = shadow {
+                    self.import_shadow_roots.insert(resolved.clone(), shadow);
+                }
                 self.fetch_resource(resolved, "Stylesheet", None, None);
             }
         }

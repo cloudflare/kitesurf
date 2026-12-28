@@ -198,17 +198,21 @@ fn align(old: &[u64], new: &[u64]) -> Vec<Option<usize>> {
     if old == new {
         return (0..new.len()).map(Some).collect();
     }
-    let known: FxHashSet<u64> = old.iter().copied().collect();
+    let mut positions: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+    for (index, hash) in old.iter().enumerate() {
+        positions.entry(*hash).or_default().push(index);
+    }
+    let mut cursor: FxHashMap<u64, usize> = FxHashMap::default();
     let mut next = 0;
     let mut kept = Vec::with_capacity(new.len());
     for hash in new {
-        let rest = if known.contains(hash) {
-            &old[next..]
-        } else {
-            &[]
-        };
-        let found = rest.iter().position(|other| other == hash);
-        let found = found.map(|offset| next + offset);
+        let found = positions.get(hash).and_then(|indexes| {
+            let at = cursor.entry(*hash).or_insert(0);
+            while *at < indexes.len() && indexes[*at] < next {
+                *at += 1;
+            }
+            indexes.get(*at).copied()
+        });
         next = found.map_or(next, |found| found + 1);
         kept.push(found);
     }
@@ -218,6 +222,16 @@ fn align(old: &[u64], new: &[u64]) -> Vec<Option<usize>> {
 /// Whether Stylo finds every element that `rule` can affect. It has no answer for the other kinds
 /// of rules, or one that leaves out what they do to layout.
 pub(crate) fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
+    is_judged_at(rule, guard, 0)
+}
+
+/// Rules nested past this depth are not judged, so a deep tree cannot exhaust the stack.
+const MAX_JUDGED_DEPTH: usize = 64;
+
+fn is_judged_at(rule: &CssRule, guard: &SharedRwLockReadGuard, depth: usize) -> bool {
+    if depth > MAX_JUDGED_DEPTH {
+        return false;
+    }
     let is_known = match rule {
         CssRule::Style(rule) => {
             let selectors = &rule.read_with(guard).selectors;
@@ -231,7 +245,10 @@ pub(crate) fn is_judged(rule: &CssRule, guard: &SharedRwLockReadGuard) -> bool {
         _ => false,
     };
     let children = rule.children(guard);
-    is_known && children.iter().all(|child| is_judged(child, guard))
+    is_known
+        && children
+            .iter()
+            .all(|child| is_judged_at(child, guard, depth + 1))
 }
 
 /// A restyle compares these pseudo-elements. Boxes and paint look the others up when they need
@@ -530,4 +547,18 @@ fn removed_rules(old: &[CssRule], kept: &[Option<usize>]) -> Vec<CssRule> {
         .enumerate()
         .filter(|(at, _)| kept.next_if_eq(at).is_none());
     removed.map(|(_, rule)| rule.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align;
+
+    #[test]
+    fn aligns_only_rules_that_kept_their_order() {
+        assert_eq!(
+            align(&[7, 1, 2, 3], &[7, 7, 7, 7]),
+            [Some(0), None, None, None]
+        );
+        assert_eq!(align(&[1, 2, 3], &[2, 3]), [Some(1), Some(2)]);
+    }
 }

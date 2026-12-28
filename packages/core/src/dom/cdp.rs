@@ -1052,6 +1052,9 @@ pub(crate) fn describe_attributes(doc: &Document, id: NodeId) -> Option<Attribut
     })
 }
 
+/// The depth at which a described subtree stops descending, bounding recursion on deep trees.
+const MAX_CDP_SUBTREE_DEPTH: usize = 256;
+
 /// Describes node `id`; `subtree` None leaves out children and shadow roots.
 pub(crate) fn describe_node(
     doc: &Document,
@@ -1059,6 +1062,17 @@ pub(crate) fn describe_node(
     base_url: &str,
     subtree: Option<Subtree>,
     node_handles: &mut NodeHandleMap,
+) -> Option<CdpNode> {
+    describe_node_at(doc, id, base_url, subtree, node_handles, 0)
+}
+
+fn describe_node_at(
+    doc: &Document,
+    id: NodeId,
+    base_url: &str,
+    subtree: Option<Subtree>,
+    node_handles: &mut NodeHandleMap,
+    depth: usize,
 ) -> Option<CdpNode> {
     let kind = doc.links(id)?.kind;
 
@@ -1087,10 +1101,15 @@ pub(crate) fn describe_node(
     });
 
     let child_node_count = live_child_count(doc, id) as u32;
-    let children =
-        subtree.and_then(|subtree| describe_children(doc, id, base_url, subtree, node_handles));
-    let shadow_root =
-        subtree.and_then(|subtree| describe_shadow_root(doc, id, base_url, subtree, node_handles));
+    let descend = depth < MAX_CDP_SUBTREE_DEPTH;
+    let children = descend
+        .then(|| subtree.and_then(|s| describe_children(doc, id, base_url, s, node_handles, depth)))
+        .flatten();
+    let shadow_root = descend
+        .then(|| {
+            subtree.and_then(|s| describe_shadow_root(doc, id, base_url, s, node_handles, depth))
+        })
+        .flatten();
 
     Some(CdpNode {
         node_id: node_handles.external_for(id),
@@ -1128,12 +1147,13 @@ fn describe_children(
     base_url: &str,
     mut subtree: Subtree,
     node_handles: &mut NodeHandleMap,
+    depth: usize,
 ) -> Option<Vec<CdpNode>> {
     if subtree.depth == 0 {
         if doc.attached_shadow_root_id(node_id).is_none() {
             // A lone text child is cheap and shows the element's content without a round trip.
             let only = lone_text_child(doc, node_id)?;
-            return describe_node(doc, only, base_url, Some(subtree), node_handles)
+            return describe_node_at(doc, only, base_url, Some(subtree), node_handles, depth + 1)
                 .map(|c| vec![c]);
         }
         subtree.depth = 1;
@@ -1145,7 +1165,9 @@ fn describe_children(
         if is_document_doctype_child(doc, node_id, child) {
             continue;
         }
-        if let Some(described) = describe_node(doc, child, base_url, Some(below), node_handles) {
+        if let Some(described) =
+            describe_node_at(doc, child, base_url, Some(below), node_handles, depth + 1)
+        {
             out.push(described);
         }
     }
@@ -1159,11 +1181,15 @@ fn describe_shadow_root(
     base_url: &str,
     subtree: Subtree,
     node_handles: &mut NodeHandleMap,
+    depth: usize,
 ) -> Option<CdpNode> {
-    let depth = if subtree.pierce { subtree.depth } else { 0 };
-    let shadow = Subtree { depth, ..subtree };
+    let shadow_depth = if subtree.pierce { subtree.depth } else { 0 };
+    let shadow = Subtree {
+        depth: shadow_depth,
+        ..subtree
+    };
     let root = doc.attached_shadow_root_id(node_id)?;
-    describe_node(doc, root, base_url, Some(shadow), node_handles)
+    describe_node_at(doc, root, base_url, Some(shadow), node_handles, depth + 1)
 }
 
 #[wasm_bindgen]

@@ -19,6 +19,7 @@ const SLOT_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const PAGE_BITS: u32 = 8;
 const PAGE_WORDS: usize = 1 << (PAGE_BITS - 6);
 const RESULT_SLOTS: usize = 32;
+const MAX_COVERAGE_PAGES: usize = 4096;
 const INLINE_FAMILY_BYTES: usize = 24;
 const NO_FACE: u32 = u32::MAX;
 
@@ -81,7 +82,7 @@ struct FamilyFaces {
 
 /// For 256 characters in a row, which ones were looked up and which of those the face has.
 #[derive(Clone, Copy, Debug, Default)]
-struct CoveragePage {
+pub(super) struct CoveragePage {
     known: [u64; PAGE_WORDS],
     covered: [u64; PAGE_WORDS],
 }
@@ -109,7 +110,7 @@ impl Clone for SharedMemo {
 pub(super) struct FaceMemo {
     generation: u32,
     families: Vec<Option<FamilyFaces>>,
-    coverage: FxHashMap<(u32, u32), CoveragePage>,
+    pub(super) coverage: FxHashMap<(u32, u32), CoveragePage>,
     results: Vec<ResultSlot>,
 }
 
@@ -283,7 +284,12 @@ fn covers(
     if code < 128 {
         return font.covers_ascii(code);
     }
-    let page = coverage.entry((face, code >> PAGE_BITS)).or_default();
+    let key = (face, code >> PAGE_BITS);
+    if !coverage.contains_key(&key) && coverage.len() >= MAX_COVERAGE_PAGES {
+        return FontRef::from_index(font.blob.data(), font.face_index)
+            .is_ok_and(|font| font.charmap().map(ch).is_some());
+    }
+    let page = coverage.entry(key).or_default();
     let word = (code >> 6) as usize % PAGE_WORDS;
     let bit = 1u64 << (code & 63);
     if page.known[word] & bit == 0 {

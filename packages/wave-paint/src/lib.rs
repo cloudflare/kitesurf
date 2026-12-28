@@ -2200,9 +2200,11 @@ fn paint_replaced_content<S: PaintSink>(
     let Some(node) = view.node(piece) else {
         return;
     };
-    let replaced = doc.element(node).and_then(|el| el.replaced());
+    let el = doc.element(node);
+    let replaced = el.and_then(|el| el.replaced());
     let resource = resources.and_then(|provider| provider.replaced(node));
-    if replaced.is_none() && resource.is_none() {
+    let is_html_iframe = el.is_some_and(|el| el.ns.is_html() && &*el.local_name == "iframe");
+    if replaced.is_none() && resource.is_none() && !is_html_iframe {
         let paints_control = doc.default_form_control_state(node).is_some_and(|state| {
             !matches!(
                 state,
@@ -2246,11 +2248,9 @@ fn paint_replaced_content<S: PaintSink>(
     if let Some(clip) = overflow_clip {
         sink.push_clip(clip);
     }
-    let iframe = matches!(replaced, Some(ReplacedData::Iframe { .. }))
-        || matches!(resource, Some(ReplacedResource::Iframe { .. }))
-        || doc
-            .element(node)
-            .is_some_and(|el| el.ns.is_html() && &*el.local_name == "iframe");
+    let iframe = is_html_iframe
+        || matches!(replaced, Some(ReplacedData::Iframe { .. }))
+        || matches!(resource, Some(ReplacedResource::Iframe { .. }));
     if iframe {
         sink.begin_part(node, PaintPartKind::Iframe);
     }

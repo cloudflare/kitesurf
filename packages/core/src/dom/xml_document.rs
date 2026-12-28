@@ -222,11 +222,15 @@ pub(crate) fn parse_tree<'input>(
     text: &'input str,
     doctype: Option<&Doctype>,
 ) -> Result<Parsed<'input>, NotParsed> {
+    if let Err((read, message)) = check_entity_declarations(text) {
+        return Err(NotParsed::Malformed { read, message });
+    }
     if nesting_bound(text) > MAX_NESTING {
         return Err(NotParsed::TooDeep);
     }
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
+        nodes_limit: 200_000,
         ..Default::default()
     };
     match roxmltree::Document::parse_with_options(text, options) {
@@ -345,6 +349,91 @@ pub(crate) const MAX_NESTING: usize = 512;
 /// The entity expansions roxmltree nests before it reports a reference loop.
 pub(crate) const ENTITY_DEPTH_LIMIT: usize = 10;
 
+/// The most text that entity references may add to a document.
+const MAX_ENTITY_EXPANSION: usize = 16 * 1024 * 1024;
+
+/// Rejects entities that roxmltree would expand without a limit: a value that references another
+/// entity, or more references in the body than the longest value allows.
+pub(crate) fn check_entity_declarations(text: &str) -> Result<(), (usize, String)> {
+    let Some(doctype) = from_doctype(text.strip_prefix('\u{feff}').unwrap_or(text)) else {
+        return Ok(());
+    };
+    let start = text.len() - doctype.len();
+    let (end, _) = doctype_extent(doctype.as_bytes(), 0);
+    let bytes = &doctype.as_bytes()[..end];
+    let (mut entity, mut quote, mut literal_start, mut longest) = (false, None, 0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == q {
+                quote = None;
+                if entity && references_markup(&doctype[literal_start..i]) {
+                    let message = "entity values that reference entities are not supported";
+                    return Err((start, message.to_string()));
+                }
+                if entity {
+                    longest = longest.max(i - literal_start);
+                }
+            }
+        } else if let Some(end) = comment_or_instruction_end(bytes, i) {
+            i = end;
+            continue;
+        } else if bytes[i..].starts_with(b"<!ENTITY") {
+            entity = true;
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = Some(bytes[i]);
+            literal_start = i + 1;
+        } else if bytes[i] == b'>' {
+            entity = false;
+        }
+        i += 1;
+    }
+    let references = doctype.as_bytes()[end..]
+        .iter()
+        .filter(|&&b| b == b'&')
+        .count();
+    if longest.saturating_mul(references) > MAX_ENTITY_EXPANSION {
+        return Err((
+            start,
+            "entity references expand to too much text".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an entity value has a reference to another entity, or a character reference to `&` or
+/// `<`, which roxmltree reads as markup when it expands the entity.
+fn references_markup(value: &str) -> bool {
+    value.split('&').skip(1).any(|part| {
+        let Some((name, _)) = part.split_once(';') else {
+            return true;
+        };
+        let Some(number) = name.strip_prefix('#') else {
+            return !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos");
+        };
+        let code = match number.strip_prefix('x') {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        code.map_or(true, |code| {
+            code == u32::from(b'&') || code == u32::from(b'<')
+        })
+    })
+}
+
+/// The end of the comment or processing instruction at `start`, or `None` when neither is there.
+fn comment_or_instruction_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let (from, close): (usize, &[u8]) = if bytes[start..].starts_with(b"<!--") {
+        (start + 4, b"-->")
+    } else if bytes[start..].starts_with(b"<?") {
+        (start + 2, b"?>")
+    } else {
+        return None;
+    };
+    let at = bytes[from..].windows(close.len()).position(|w| w == close);
+    Some(at.map_or(bytes.len(), |at| from + at + close.len()))
+}
+
 /// An upper bound on how deep roxmltree nests for `text`: the open elements in the body, plus
 /// the deepest literal of the internal subset once per entity expansion, since an entity's
 /// replacement text nests where it is referenced, and itself or another entity in it.
@@ -416,6 +505,12 @@ fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
     let mut literal_start = 0;
     let mut i = start + 2;
     while i < bytes.len() {
+        if quote.is_none() {
+            if let Some(end) = comment_or_instruction_end(bytes, i) {
+                i = end;
+                continue;
+            }
+        }
         let b = bytes[i];
         match quote {
             Some(q) if b == q => {
@@ -423,14 +518,6 @@ fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
                 deepest = deepest.max(markup_depth(&bytes[literal_start..i]).0);
             }
             Some(_) => {}
-            None if bytes[i..].starts_with(b"<!--") || bytes[i..].starts_with(b"<?") => {
-                let end: &[u8] = if bytes[i + 1] == b'!' { b"-->" } else { b"?>" };
-                i = bytes[i + 2..]
-                    .windows(end.len())
-                    .position(|w| w == end)
-                    .map_or(bytes.len(), |at| i + 2 + at + end.len());
-                continue;
-            }
             None if b == b'"' || b == b'\'' => {
                 quote = Some(b);
                 literal_start = i + 1;
@@ -659,9 +746,8 @@ fn is_standalone(text: &str) -> bool {
         .is_some_and(|value| value == b"yes")
 }
 
-/// The doctype before the root element, after whitespace, comments and processing instructions.
-/// The scan reads markup well-formed or not; a document that is not well-formed is dropped later.
-pub(crate) fn leading_doctype(text: &str) -> Option<Doctype> {
+/// `text` from its `<!DOCTYPE`, past the comments and processing instructions before it.
+fn from_doctype(text: &str) -> Option<&str> {
     let mut rest = text;
     loop {
         rest = rest.trim_start_matches(is_xml_space_char);
@@ -673,7 +759,13 @@ pub(crate) fn leading_doctype(text: &str) -> Option<Doctype> {
             break;
         }
     }
-    let rest = rest.strip_prefix("<!DOCTYPE")?;
+    rest.starts_with("<!DOCTYPE").then_some(rest)
+}
+
+/// The doctype before the root element, after whitespace, comments and processing instructions.
+/// The scan reads markup well-formed or not; a document that is not well-formed is dropped later.
+pub(crate) fn leading_doctype(text: &str) -> Option<Doctype> {
+    let rest = from_doctype(text)?.strip_prefix("<!DOCTYPE")?;
     if !rest.starts_with(is_xml_space_char) {
         return None;
     }

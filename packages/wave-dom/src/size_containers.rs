@@ -20,6 +20,8 @@ use crate::{Damage, Document, NodeId};
 #[derive(Debug, Default)]
 pub(crate) struct SizeContainers {
     nodes: Vec<NodeId>,
+    /// The same nodes as `nodes`, to test membership in constant time.
+    node_set: FxHashSet<NodeId>,
     /// Content sizes. A side that queries cannot see is zero, so it never counts as a change.
     sizes: FxHashMap<NodeId, (f32, f32)>,
     /// Elements whose style asked for the size of a container. Can name some that no longer do.
@@ -107,10 +109,11 @@ pub(crate) fn end_element(
 impl Document {
     pub(crate) fn finish_container_traversal(&mut self) {
         let found = TRAVERSAL.with(|state| std::mem::take(&mut *state.borrow_mut()));
+        self.prune_size_containers();
         if !found.containers.is_empty() {
             let state = &mut self.rare_doc_mut().size_containers;
             for node in found.containers {
-                if !state.nodes.contains(&node) {
+                if state.node_set.insert(node) {
                     state.nodes.push(node);
                 }
             }
@@ -119,6 +122,31 @@ impl Document {
         if !found.dependents.is_empty() {
             let state = &mut self.rare_doc_mut().size_containers;
             state.dependents.extend(found.dependents);
+        }
+    }
+
+    /// Drop recorded containers that are gone or no longer ask for a size.
+    fn prune_size_containers(&mut self) {
+        let Some(rare) = self.rare_doc.as_deref_mut() else {
+            return;
+        };
+        let mut nodes = std::mem::take(&mut rare.size_containers.nodes);
+        let mut gone = Vec::new();
+        // `container_type` reads the document, so the recorded list is held aside meanwhile.
+        nodes.retain(|&node| {
+            let live = self.container_type(node).is_some();
+            if !live {
+                gone.push(node);
+            }
+            live
+        });
+        let Some(rare) = self.rare_doc.as_deref_mut() else {
+            return;
+        };
+        let state = &mut rare.size_containers;
+        state.nodes = nodes;
+        for node in gone {
+            state.node_set.remove(&node);
         }
     }
 
@@ -237,5 +265,45 @@ impl Document {
         data.borrow_mut().hint.insert(hint);
         self.mark_node_dirty(node, true, false);
         self.mark_damage(Damage::STYLE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Document, NamespaceId, NodeId};
+    use markup5ever::LocalName;
+
+    const PAGE: &str = "<!doctype html><html><head><style>\
+        .c { container-type: inline-size }</style></head>\
+        <body id=body><div id=a class=c></div></body></html>";
+
+    fn by_id(doc: &Document, id: &str) -> NodeId {
+        doc.get_element_by_id(id).expect("element with the id")
+    }
+
+    #[test]
+    fn removed_container_is_pruned_and_readded() {
+        let mut doc = Document::from_html(PAGE);
+        doc.resolve_styles();
+        let first = by_id(&doc, "a");
+        assert_eq!(doc.size_container_nodes(), vec![first]);
+
+        doc.remove_node(first);
+        doc.resolve_styles();
+        assert!(doc.size_container_nodes().is_empty());
+        assert!(!doc.has_size_container());
+
+        let again = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        assert!(doc.set_attr(
+            again,
+            LocalName::from("class"),
+            NamespaceId::None,
+            None,
+            "c"
+        ));
+        let body = by_id(&doc, "body");
+        doc.append_child(body, again);
+        doc.resolve_styles();
+        assert_eq!(doc.size_container_nodes(), vec![again]);
     }
 }

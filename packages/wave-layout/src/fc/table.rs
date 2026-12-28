@@ -10,7 +10,8 @@ use crate::context::{ConstraintSpace, ExclusionSpace, KeyHasher, OuterHeights};
 use crate::fc::block::{cell_block_sizing, ratio_border_box, solve_auto_margins};
 use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
 use crate::fc::{
-    border_box_size, box_border_size, content_box_size, rect, relative_offset, union_rect, LayoutCtx,
+    border_box_size, box_border_size, content_box_size, rect, relative_offset, union_rect,
+    LayoutCtx,
 };
 use crate::fragment::{FragmentInit, LayoutCache};
 use crate::geometry::{
@@ -36,6 +37,7 @@ type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const MAX_SPAN: usize = 1000;
 const MAX_COLUMNS: usize = 1024;
+/// Most collapsed-border grid segments one table may track (4 bytes each).
 const MAX_SEGMENTS: usize = 1_000_000;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cell {
@@ -65,16 +67,24 @@ struct OccGrid {
     cols: usize,
     rows: usize,
 }
+/// Cap on the occupancy grid, in cells (4 MB of bools).
+const MAX_OCC_CELLS: usize = 4_000_000;
 impl OccGrid {
-    fn ensure_rows(&mut self, rows: usize, cols: usize) {
+    fn ensure_rows(&mut self, rows: usize, cols: usize) -> bool {
         let new_cols = self.cols.max(cols);
         let new_rows = self.rows.max(rows);
+        if !new_rows
+            .checked_mul(new_cols)
+            .is_some_and(|n| n <= MAX_OCC_CELLS)
+        {
+            return false;
+        }
         if new_cols == self.cols {
             if new_rows != self.rows {
                 self.cells.resize(new_rows * new_cols, false);
                 self.rows = new_rows;
             }
-            return;
+            return true;
         }
         let mut next = vec![false; new_rows * new_cols];
         if self.cols > 0 {
@@ -88,6 +98,7 @@ impl OccGrid {
         self.cells = next;
         self.cols = new_cols;
         self.rows = new_rows;
+        true
     }
     fn is_occupied(&self, row: usize, col: usize) -> bool {
         if row >= self.rows || col >= self.cols {
@@ -321,7 +332,10 @@ impl Collapsed {
         }
         // Colspans and rowspans can make the grid far larger than its number of cells.
         let max_segments = MAX_SEGMENTS.max(st.cells.len().saturating_mul(4));
-        if rows == 0 || cols == 0 || (rows + 1) * cols + rows * (cols + 1) > max_segments {
+        let segments = (rows + 1)
+            .checked_mul(cols)
+            .and_then(|n| n.checked_add(rows.checked_mul(cols + 1)?));
+        if rows == 0 || cols == 0 || !segments.is_some_and(|n| n <= max_segments) {
             return Self { h: Vec::new(), v: Vec::new(), rows: 0, cols: 0, row_map, col_map };
         }
         let mut h = vec![EMPTY_CANDIDATE; (rows + 1) * cols];
@@ -812,7 +826,12 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             mut children,
         } = self.ctx.take_cell_scratch();
         let mut temp_boxes = BoxTree::new();
-        let temp_cell = copy_cell_subtree(self.boxes, cell_id, &mut temp_boxes, self.table_mode, orig_mode, &mut map, true);
+        let Some(temp_cell) = copy_cell_subtree(
+            self.boxes, cell_id, &mut temp_boxes, self.table_mode, orig_mode, &mut map, true, 0,
+        ) else {
+            self.ctx.return_cell_scratch(CellScratch { map, sources, stack, children });
+            return self.ctx.layout_child(cell_id, &child, &mut self.exclusions);
+        };
         let mut cache = LayoutCache::new();
         let mut exclusions = ExclusionSpace::new();
         let mut temp_ctx = LayoutCtx::new(self.ctx.doc, &temp_boxes, &mut *self.ctx.text, &mut *self.ctx.fragments, &mut cache);
@@ -2162,7 +2181,7 @@ fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize
     let mut col = 0;
     while col <= limit && (col..col + cs).any(|c| occ.is_occupied(row, c)) { col += 1; }
     let col_end = (col + cs).min(MAX_COLUMNS);
-    occ.ensure_rows(row + rs, col_end);
+    if !occ.ensure_rows(row + rs, col_end) { return; }
     for r in row..row + rs { occ.mark(r, col, col_end); }
     st.cols = st.cols.max(col_end);
     st.cells.push(Cell { box_id: id, row, col, row_span: rs, col_span: col_end - col });
@@ -2634,6 +2653,9 @@ fn cell_needs_inline_grouping(boxes: &BoxTree, cell_id: BoxId) -> bool {
     has_block && has_inline
 }
 
+/// Depth limit for copying a cell subtree; deeper boxes are not copied.
+const MAX_COPY_DEPTH: usize = 512;
+
 fn copy_cell_subtree(
     src: &BoxTree,
     id: BoxId,
@@ -2642,9 +2664,13 @@ fn copy_cell_subtree(
     orig_mode: WritingMode,
     map: &mut Vec<(BoxId, BoxId)>,
     normalize: bool,
-) -> BoxId {
+    depth: usize,
+) -> Option<BoxId> {
+    if crate::fc::stack_is_low() || depth >= MAX_COPY_DEPTH {
+        return None;
+    }
     let Some(node) = src.get(id) else {
-        return id;
+        return None;
     };
     let mut style = src.style_by_id(node.style_id).clone();
     if style.writing_mode == orig_mode {
@@ -2664,20 +2690,38 @@ fn copy_cell_subtree(
     let children: Vec<BoxId> = src.children(id).collect();
     if !normalize {
         for child in children {
-            let new_child = copy_cell_subtree(src, child, dst, table_mode, orig_mode, map, false);
-            dst.append_child(new_id, new_child);
+            let new_child = copy_cell_subtree(
+                src,
+                child,
+                dst,
+                table_mode,
+                orig_mode,
+                map,
+                false,
+                depth + 1,
+            );
+            if let Some(new_child) = new_child {
+                dst.append_child(new_id, new_child);
+            }
         }
-        return new_id;
+        return Some(new_id);
     }
-    let copied: Vec<(BoxId, BoxId)> = children
-        .iter()
-        .map(|child| {
-            (
-                *child,
-                copy_cell_subtree(src, *child, dst, table_mode, orig_mode, map, false),
-            )
-        })
-        .collect();
+    let mut copied: Vec<(BoxId, BoxId)> = Vec::with_capacity(children.len());
+    for child in children {
+        let new_child = copy_cell_subtree(
+            src,
+            child,
+            dst,
+            table_mode,
+            orig_mode,
+            map,
+            false,
+            depth + 1,
+        );
+        if let Some(new_child) = new_child {
+            copied.push((child, new_child));
+        }
+    }
     let is_inline = |child: BoxId| {
         let Some(cnode) = src.get(child) else {
             return false;
@@ -2705,7 +2749,7 @@ fn copy_cell_subtree(
         for (_, new_child) in copied {
             dst.append_child(new_id, new_child);
         }
-        return new_id;
+        return Some(new_id);
     }
     let mut index = 0usize;
     while index < copied.len() {
@@ -2728,7 +2772,7 @@ fn copy_cell_subtree(
         }
         dst.append_child(new_id, wrapper);
     }
-    new_id
+    Some(new_id)
 }
 
 #[rustfmt::skip]
@@ -2966,6 +3010,14 @@ pub(crate) fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell:
 #[rustfmt::skip]
 mod tests {
     use super::*; use crate::box_tree::BoxNode;
+    #[test]
+    fn occ_grid_refuses_oversized_allocation() {
+        let mut occ = OccGrid::default();
+        assert!(!occ.ensure_rows(150_000, 1000));
+        assert!(occ.cells.is_empty());
+        assert!(occ.ensure_rows(1_000, 1_000));
+        assert_eq!(occ.cells.len(), 1_000_000);
+    }
     use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LayoutCache};
     use crate::geometry::WritingMode;
     use crate::style_extract::LengthPct;
@@ -4133,5 +4185,48 @@ mod tests {
         rect_is(abs_rect(&frags, root, between), (10.0, 110.0, 100.0, 0.0));
         rect_is(abs_rect(&frags, root, g2), (10.0, 120.0, 100.0, 100.0));
         rect_is(abs_rect(&frags, root, after), (10.0, 220.0, 100.0, 0.0));
+    }
+    #[test]
+    fn collapsed_grid_refuses_too_many_segments() {
+        let mut tree = BoxTree::new();
+        let style = BoxStyle::default().with_rare_field(|rare| {
+            rare.border_collapse = BorderCollapse::Collapse;
+        });
+        let table = add(&mut tree, None, BoxKind::Table, style);
+        let rows = MAX_SEGMENTS / (2 * 1000) + 1;
+        for _ in 0..rows {
+            let r = row(&mut tree, table, BoxStyle::default());
+            cell(&mut tree, r, px(1.0, 1.0), 1000, 1);
+        }
+        // Automatic layout merges the columns that only a colspan uses, fixed layout keeps them.
+        let st = collect_structure(&tree, None, table, true);
+        assert_eq!(st.cols, 1000);
+        assert_eq!(st.rows.len(), rows);
+        assert_eq!(Collapsed::build(&tree, None, table, &st).rows, 0);
+    }
+    #[test]
+    fn copy_cell_subtree_skips_boxes_beyond_the_depth_cap() {
+        let mut src = BoxTree::new();
+        let mut parent = None;
+        let mut root = None;
+        for _ in 0..(MAX_COPY_DEPTH + 8) {
+            let id = add(&mut src, parent, BoxKind::Block, BoxStyle::default());
+            root.get_or_insert(id);
+            parent = Some(id);
+        }
+        let root = root.expect("root box");
+        let mut dst = BoxTree::new();
+        let mut map = Vec::new();
+        let mode = WritingMode::HorizontalTb;
+        let copied = copy_cell_subtree(&src, root, &mut dst, mode, mode, &mut map, true, 0)
+            .expect("root copied");
+        let mut count = 0usize;
+        let mut stack = vec![copied];
+        while let Some(id) = stack.pop() {
+            assert!(dst.get(id).is_some(), "foreign box id in the copy");
+            count += 1;
+            stack.extend(dst.children(id));
+        }
+        assert_eq!(count, MAX_COPY_DEPTH);
     }
 }

@@ -2044,7 +2044,7 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
     if let Some(snapshot) = V8_INTRINSICS.with(|c| c.borrow().clone()) {
         return snapshot;
     }
-    let global = js_sys::global();
+    let global = REAL_GLOBAL_THIS.with(JsValue::clone);
     let by_fn = WeakMap::new();
     let ctors: Vec<Option<JsValue>> = INTRINSIC_CTOR_NAMES
         .iter()
@@ -5335,6 +5335,9 @@ extern "C" {
         key: &JsValue,
         receiver: &JsValue,
     ) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(thread_local_v2, js_name = globalThis)]
+    static REAL_GLOBAL_THIS: JsValue;
 
     #[derive(Clone)]
     type BridgeHelper;

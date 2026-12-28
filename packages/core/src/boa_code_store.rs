@@ -24,9 +24,7 @@ impl boa_engine::CodeStore for JsCodeStore {
     }
 
     fn put(&self, bytes: &[u8]) -> Option<u32> {
-        // SAFETY: the view is dropped before this returns, and the call below runs no wasm,
-        // so linear memory cannot grow (detaching the view) while JS copies out of it.
-        let view = unsafe { js_sys::Uint8Array::view(bytes) };
+        let view = js_sys::Uint8Array::from(bytes);
         let key = self.put.call1(&JsValue::UNDEFINED, &view).ok()?.as_f64()?;
         (key >= 0.0 && key.fract() == 0.0 && key <= f64::from(u32::MAX)).then_some(key as u32)
     }

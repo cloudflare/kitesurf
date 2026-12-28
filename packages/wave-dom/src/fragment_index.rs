@@ -20,6 +20,9 @@ const _: () = assert!(size_of::<Slot>() == 8);
 /// The slot count a new table starts with.
 const INITIAL_SLOTS: usize = 8;
 
+/// Above this many carriers a lookup walks the tree instead of comparing carriers pairwise.
+pub(crate) const MAX_SCANNED_CARRIERS: usize = 16;
+
 /// The nodes that carry one id or one anchor name, found by a hash of the name. The name is read
 /// back from the node's attribute for equality, so the index keeps no copy of it. A slot holds
 /// the first node of a name; a name that several nodes share lists the others at the side. Every
@@ -71,6 +74,14 @@ impl FragmentIndex {
 
     pub(crate) fn len(&self) -> usize {
         self.used + self.shared.values().map(Vec::len).sum::<usize>()
+    }
+
+    /// An upper bound on the nodes that carry `name`, found without reading any node.
+    pub(crate) fn carriers_bound(&self, name: &str) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        1 + self.shared.get(&key_of(name)).map_or(0, Vec::len)
     }
 
     pub(crate) fn any_node(&self, mut pred: impl FnMut(NodeId) -> bool) -> bool {

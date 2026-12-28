@@ -101,7 +101,11 @@ fn inline_hit_at(
                     };
                     let child_rect =
                         rect(*x, *y, child.border_rect.width, child.border_rect.height);
-                    if rect_contains(child_rect, point) {
+                    if rect_contains(child_rect, point)
+                        && !child.visibility_hidden()
+                        && !child.pointer_events_none()
+                        && tree.transform(*fragment_id).is_none()
+                    {
                         box_hit = Some(HitTestResult {
                             fragment_id: *fragment_id,
                             node_id: child.node_id,
@@ -274,7 +278,7 @@ impl StackingWalk for HitWalk<'_> {
                 let origin = self.boxes?.pseudo_origin(fragment.box_id)?;
                 Some(origin.index() as usize * 2 + 1)
             })
-            .unwrap_or(u32::MAX as usize + counter)
+            .unwrap_or((u32::MAX as usize).saturating_add(counter))
     }
     fn splits_flow(&self, fragment: &Fragment) -> bool {
         fragment.is_float() || fragment.is_inline_level()
@@ -1122,5 +1126,33 @@ mod tests {
         tree.set_root(root);
         let ranges = node_y_ranges(&tree);
         assert_eq!(ranges, vec![(node(0), 0.0, 100.0), (node(1), 50.0, 70.0)]);
+    }
+
+    #[test]
+    fn inline_block_hit_skips_pointer_events_none_visibility_hidden_and_transforms() {
+        let (doc, engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
+             <div id='p' style='width:200px;height:60px'>\
+             <span id='none' style='display:inline-block;width:20px;height:20px;pointer-events:none'></span>\
+             <span id='hidden' style='display:inline-block;width:20px;height:20px;visibility:hidden'></span>\
+             <span id='auto' style='display:inline-block;width:20px;height:20px'></span>\
+             <span id='moved' style='display:inline-block;width:20px;height:20px;transform:translateX(100px)'></span>\
+             </div></body></html>",
+        );
+        let p = query_node(&doc, "p");
+        let auto = query_node(&doc, "auto");
+        let moved = query_node(&doc, "moved");
+        let hit = |x: f32, y: f32| {
+            crate::query::hit_test(engine.fragments(), point(x, y), engine.scroll())
+                .and_then(|hit| hit.node_id)
+        };
+        // The pointer-events:none and visibility:hidden inline blocks fall through to the div.
+        assert_eq!(hit(5.0, 5.0), Some(p));
+        assert_eq!(hit(25.0, 5.0), Some(p));
+        // Negative control: an inline block that takes pointer events still wins the hit.
+        assert_eq!(hit(45.0, 5.0), Some(auto));
+        // A transformed inline block is hit at its translated place, through its own fragment.
+        assert_eq!(hit(170.0, 5.0), Some(moved));
+        assert_eq!(hit(65.0, 5.0), Some(p));
     }
 }

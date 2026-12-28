@@ -49,8 +49,15 @@ fn top_hit(doc: &WaveDoc, x: f32, y: f32) -> Option<Hit> {
     let point = viewport_point(doc, x, y);
     doc.layout.with_view(&doc.dom, |view| {
         view.hit_candidates(point).find(|hit| {
-            hit.node
-                .is_some_and(|node| !clip_excludes_hit(doc, node, x, y))
+            hit.node.is_some_and(|node| {
+                !clip_excludes_hit(doc, node, x, y)
+                    // A pseudo-element has its own box and style, whatever its element has.
+                    && (view.hit_pseudo(hit.piece).is_some()
+                        || resolve_element(&doc.dom, node, true).is_some_and(|element| {
+                            !is_display_contents(&doc.dom, element)
+                                && !is_hit_test_transparent(&doc.dom, element)
+                        }))
+            })
         })
     })
 }

@@ -879,17 +879,21 @@ fn luminance(rgb: [u8; 3]) -> u32 {
 }
 
 fn fit_area(width: u32, height: u32, nwidth: u32, nheight: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (1, 1);
+    }
+    let max = f64::from(u16::MAX);
     let ratio = (nwidth as f64 / width as f64).min(nheight as f64 / height as f64);
-    let nw = ((width as f64 * ratio).round() as u64).max(1);
-    let nh = ((height as f64 * ratio).round() as u64).max(1);
-    if nw > u64::from(u16::MAX) {
-        let ratio = u16::MAX as f64 / width as f64;
-        (u32::MAX, ((height as f64 * ratio).round() as u32).max(1))
-    } else if nh > u64::from(u16::MAX) {
-        let ratio = u16::MAX as f64 / height as f64;
-        (((width as f64 * ratio).round() as u32).max(1), u32::MAX)
+    let clamp = |value: f64| (value.round() as u64).clamp(1, u64::from(u16::MAX)) as u32;
+    let (nw, nh) = (width as f64 * ratio, height as f64 * ratio);
+    if nw.round() > max {
+        let ratio = max / width as f64;
+        (u32::from(u16::MAX), clamp(height as f64 * ratio))
+    } else if nh.round() > max {
+        let ratio = max / height as f64;
+        (clamp(width as f64 * ratio), u32::from(u16::MAX))
     } else {
-        (nw as u32, nh as u32)
+        (clamp(nw), clamp(nh))
     }
 }
 
@@ -1928,6 +1932,14 @@ mod tests {
         assert!(g.placements.is_empty());
         assert_eq!(g.images_missing, 1);
         assert!(g.render_ansi().contains('\u{2591}'), "refused, so marked");
+    }
+
+    #[test]
+    fn fit_area_never_exceeds_the_u16_limit() {
+        let (w, h) = fit_area(100_000, 100, 100_000, 100);
+        assert!(w <= u32::from(u16::MAX) && h <= u32::from(u16::MAX));
+        assert_eq!(fit_area(0, 100, 10, 10), (1, 1));
+        assert_eq!(fit_area(100, 0, 10, 10), (1, 1));
     }
 
     #[test]

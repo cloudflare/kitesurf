@@ -374,7 +374,9 @@ fn write_scrolled_row(buf: &mut Buffer, area: Rect, text: &str, scroll: usize) {
     }
     let mut x = 0u16;
     let mut skip = scroll;
-    for symbol in UnicodeSegmentation::graphemes(text, true).filter(|symbol| *symbol != "\n") {
+    for symbol in UnicodeSegmentation::graphemes(text, true)
+        .filter(|symbol| !symbol.contains(|c: char| c.is_control()))
+    {
         let width = UnicodeWidthStr::width(symbol) as u16;
         if width == 0 || width > area.width {
             continue;
@@ -776,6 +778,13 @@ mod tests {
     fn an_emoji_url_still_fits_the_row() {
         let o = Omni::new(&format!("https://example.com/{}", "🎉".repeat(60)));
         assert_eq!(width(&o.render(COLS)), COLS - 1);
+    }
+
+    #[test]
+    fn a_control_character_in_the_url_is_not_drawn() {
+        let dirty = Omni::new("https://example.com/a\x1bZb");
+        let clean = Omni::new("https://example.com/aZb");
+        assert_eq!(dirty.render(COLS), clean.render(COLS));
     }
 
     #[test]

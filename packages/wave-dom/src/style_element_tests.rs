@@ -504,3 +504,67 @@ fn appends_to_a_large_style_do_not_copy_it_each_time() {
         "{reserved} bytes for {len}"
     );
 }
+
+const SHADOW_LINK_CSS: &str = "#outside{color:rgb(255,0,0)} span{color:rgb(0,0,255)}";
+
+/// A page with a host whose open shadow root holds a span, and an `#outside` sibling.
+fn shadow_page() -> (Document, NodeId) {
+    let mut doc = Document::from_html(
+        "<!doctype html><html><body><div id=host></div><div id=outside>o</div></body></html>",
+    );
+    let host = by_id(&doc, "host");
+    let shadow = doc
+        .attach_shadow(host, ShadowRootMode::Open)
+        .expect("shadow root");
+    let span = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+    assert!(doc.append_child(shadow, span));
+    (doc, shadow)
+}
+
+fn new_link(doc: &mut Document, parent: NodeId) -> NodeId {
+    let link = doc.create_element(LocalName::from("link"), NamespaceId::Html, None);
+    assert!(doc.append_child(parent, link));
+    link
+}
+
+#[test]
+fn a_shadow_link_sheet_styles_only_its_shadow_tree() {
+    let (mut doc, shadow) = shadow_page();
+    let link = new_link(&mut doc, shadow);
+    doc.add_linked_stylesheet(link, SHADOW_LINK_CSS, None);
+    doc.resolve_styles();
+    let span = doc
+        .links(shadow)
+        .and_then(|links| links.first_child())
+        .expect("shadow span");
+    assert_eq!(color_of(&doc, by_id(&doc, "outside")), rgb(0, 0, 0));
+    assert_eq!(color_of(&doc, span), rgb(0, 0, 255));
+}
+
+#[test]
+fn a_document_link_sheet_still_styles_the_page() {
+    let (mut doc, _) = shadow_page();
+    let body = doc
+        .query_selector_all(doc.root(), "body")
+        .expect("body query")[0];
+    let link = new_link(&mut doc, body);
+    doc.add_linked_stylesheet(link, SHADOW_LINK_CSS, None);
+    doc.resolve_styles();
+    assert_eq!(color_of(&doc, by_id(&doc, "outside")), rgb(255, 0, 0));
+}
+
+#[test]
+fn removing_a_shadow_link_removes_its_rules() {
+    let (mut doc, shadow) = shadow_page();
+    let link = new_link(&mut doc, shadow);
+    doc.add_linked_stylesheet(link, SHADOW_LINK_CSS, None);
+    doc.resolve_styles();
+    let span = doc
+        .links(shadow)
+        .and_then(|links| links.first_child())
+        .expect("shadow span");
+    assert_eq!(color_of(&doc, span), rgb(0, 0, 255));
+    assert!(doc.remove_stylesheet_for_node(link));
+    doc.resolve_styles();
+    assert_eq!(color_of(&doc, span), rgb(0, 0, 0));
+}

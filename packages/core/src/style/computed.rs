@@ -689,11 +689,8 @@ pub(crate) fn css_number_g6(v: f64) -> String {
 }
 
 fn for_each_longhand(mut visit: impl FnMut(LonghandId)) {
-    let n = property_counts::LONGHANDS;
-    // SAFETY: LonghandId is repr(u16) with consecutive values from the
-    // generated property list that defines `LONGHANDS`.
-    for i in 0..(n as u16) {
-        visit(unsafe { std::mem::transmute::<u16, LonghandId>(i) });
+    for id in NonCustomPropertyId::iter().filter_map(NonCustomPropertyId::as_longhand) {
+        visit(id);
     }
 }
 
@@ -738,16 +735,17 @@ impl DomHandle {
                 let lock = doc.shared_lock();
                 let guard = lock.read();
                 let guards = ::style::shared_lock::StylesheetGuards::same(&guard);
-                let doc_guard = wave_dom::stylo_bridge::DocGuard::set(&doc);
-                doc.stylist().lazily_compute_pseudo_element_style(
-                    &guards,
-                    doc_guard.node(node),
-                    &pseudo_enum,
-                    RuleInclusion::All,
-                    &primary,
-                    false,
-                    None,
-                )
+                wave_dom::stylo_bridge::with_doc(&doc, |scope| {
+                    doc.stylist().lazily_compute_pseudo_element_style(
+                        &guards,
+                        scope.node(node),
+                        &pseudo_enum,
+                        RuleInclusion::All,
+                        &primary,
+                        false,
+                        None,
+                    )
+                })
             };
             let stored = if use_eager {
                 doc.stylo_data(node)

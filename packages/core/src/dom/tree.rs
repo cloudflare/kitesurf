@@ -489,7 +489,7 @@ pub struct OuterHtmlStream {
     torn: bool,
     // The templates whose content this walk has entered, kept across pulls so the stream makes the
     // same choices as the one-pass serialization.
-    entered: Vec<NodeId>,
+    entered: rustc_hash::FxHashSet<NodeId>,
 }
 
 impl OuterHtmlStream {
@@ -715,7 +715,7 @@ impl DomHandle {
             len,
             emitted: 0,
             torn: false,
-            entered: Vec::new(),
+            entered: Default::default(),
         })
     }
 }
@@ -1518,7 +1518,8 @@ impl DomHandle {
             drop(handles);
             drop(doc);
         }
-        let mut pending_roots = Vec::new();
+        let mut pending_roots = self.pending_declarative_roots.borrow_mut();
+        pending_roots.clear();
         match self.doc.try_borrow_mut() {
             Ok(mut doc) => {
                 let mut handles = self.node_handles.borrow_mut();
@@ -1531,7 +1532,7 @@ impl DomHandle {
                             if let Some(template) = synthesize_shadow_template(&mut doc, host, root)
                             {
                                 out.shadow_templates.push(handles.external_for(template));
-                                pending_roots.push(root);
+                                pending_roots.insert(root);
                             }
                         }
                     }
@@ -1546,7 +1547,7 @@ impl DomHandle {
                 }
             }
         }
-        crate::dom::shadow::set_pending_declarative_roots(pending_roots);
+        drop(pending_roots);
         out
     }
 

@@ -287,7 +287,7 @@ impl ResolvedStyle {
         };
         Self {
             algorithm,
-            symbols: symbols.0.iter().map(symbol_text).collect(),
+            symbols: symbols.0.iter().map(capped_symbol).collect(),
             suffix: " ".to_owned(),
             ..Self::initial()
         }
@@ -376,24 +376,24 @@ impl ResolvedStyle {
         };
         let descriptors = rule.descriptors();
         if let Some(symbols) = &descriptors.symbols {
-            self.symbols = symbols.0.iter().map(symbol_text).collect();
+            self.symbols = symbols.0.iter().map(capped_symbol).collect();
         }
         if let Some(tuples) = &descriptors.additive_symbols {
             let weight = |integer: &Integer| integer.resolve().map_or(0, |n| i64::from(n).max(0));
             let tuples = tuples.0.iter();
             self.additive = tuples
-                .map(|tuple| (weight(&tuple.weight), symbol_text(&tuple.symbol)))
+                .map(|tuple| (weight(&tuple.weight), capped_symbol(&tuple.symbol)))
                 .collect();
         }
         if let Some(Negative(before, after)) = &descriptors.negative {
-            let after = after.as_ref().map(symbol_text);
-            self.negative = (symbol_text(before), after.unwrap_or_default());
+            let after = after.as_ref().map(capped_symbol);
+            self.negative = (capped_symbol(before), after.unwrap_or_default());
         }
         if let Some(prefix) = &descriptors.prefix {
-            self.prefix = symbol_text(prefix);
+            self.prefix = capped_symbol(prefix);
         }
         if let Some(suffix) = &descriptors.suffix {
-            self.suffix = symbol_text(suffix);
+            self.suffix = capped_symbol(suffix);
         }
         if let Some(ranges) = &descriptors.range {
             let ranges = ranges.0.iter();
@@ -565,6 +565,23 @@ fn symbol_text(symbol: &Symbol) -> String {
         Symbol::String(text) => text.to_string(),
         Symbol::Ident(ident) => ident.0.to_string(),
     }
+}
+
+/// The symbol's text, capped so a long author symbol cannot allocate without bound.
+fn capped_symbol(symbol: &Symbol) -> String {
+    cap_generated(symbol_text(symbol))
+}
+
+/// Truncate generated text at the character cap, on a character boundary.
+fn cap_generated(text: String) -> String {
+    if text.chars().count() <= MAX_GENERATED_CHARS as usize {
+        return text;
+    }
+    let end = text
+        .char_indices()
+        .nth(MAX_GENERATED_CHARS as usize)
+        .map_or(text.len(), |(index, _)| index);
+    text[..end].to_owned()
 }
 
 fn bound(bound: &CounterBound, infinite: i64) -> i64 {
@@ -752,5 +769,24 @@ mod tests {
         assert_eq!(marker("paren", 2), "(2) ");
         assert_eq!(marker("bare", 1), "<1>");
         assert_eq!(marker("dot", 1), "\u{2022} ");
+    }
+
+    #[test]
+    fn oversized_symbols_and_affixes_are_capped() {
+        let long = "x".repeat(500);
+        let doc = document(&format!(
+            "@counter-style long {{ system: cyclic; symbols: \"{long}\"; prefix: \"{long}\"; \
+             suffix: \"{long}\"; }}"
+        ));
+        let mut styles = AuthorCounterStyles::new(&doc);
+        let style = styles
+            .find(&named("long"), doc.root())
+            .expect("author style");
+        let out = styles.format_marker(&style, 1);
+        assert!(
+            out.chars().count() <= 3 * 120,
+            "marker length {} exceeds the generated text cap",
+            out.chars().count()
+        );
     }
 }

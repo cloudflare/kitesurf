@@ -913,6 +913,10 @@ fn split_simple_cycles(points: Vec<Point>) -> Vec<Vec<Point>> {
 }
 
 const MAX_CLIP_PATH_POINTS: usize = 2048;
+/// Coordinates beyond this make kurbo's 0.25px flattening subdivide without bound.
+const MAX_CLIP_PATH_COORD: f64 = 1e6;
+/// Cycles above this make the O(C^2) containment pass too slow.
+const MAX_CLIP_PATH_CYCLES: usize = 512;
 /// Normalized even-odd paths one thread keeps for the shapes that repeat across a paint.
 const EVENODD_CACHE_ENTRIES: usize = 16;
 /// Inputs above this element count are normalized without being cached.
@@ -951,10 +955,9 @@ fn hash_path(path: &BezPath) -> u64 {
 }
 
 /// Normalize an even-odd path into disjoint subpaths, reusing the result for a repeated shape.
-fn normalize_evenodd(path: &mut BezPath) {
+fn normalize_evenodd(path: &mut BezPath) -> bool {
     if path.elements().len() > EVENODD_CACHE_MAX_ELEMENTS {
-        normalize_evenodd_uncached(path);
-        return;
+        return normalize_evenodd_uncached(path);
     }
     let key = hash_path(path);
     let current: &BezPath = path;
@@ -967,10 +970,12 @@ fn normalize_evenodd(path: &mut BezPath) {
     });
     if let Some(normalized) = cached {
         *path = normalized;
-        return;
+        return true;
     }
     let input = path.clone();
-    normalize_evenodd_uncached(path);
+    if !normalize_evenodd_uncached(path) {
+        return false;
+    }
     let normalized = path.clone();
     EVENODD_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -979,13 +984,26 @@ fn normalize_evenodd(path: &mut BezPath) {
         }
         cache.push((key, input, normalized));
     });
+    true
 }
 
-fn normalize_evenodd_uncached(path: &mut BezPath) {
+fn normalize_evenodd_uncached(path: &mut BezPath) -> bool {
     let mut subpaths: Vec<Vec<Point>> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
     let mut total_points = 0usize;
     let mut overflow = false;
+    let in_range = |p: Point| p.x.abs() <= MAX_CLIP_PATH_COORD && p.y.abs() <= MAX_CLIP_PATH_COORD;
+    let bounded = path.elements().iter().all(|element| match *element {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => in_range(p),
+        PathEl::QuadTo(control, p) => in_range(control) && in_range(p),
+        PathEl::CurveTo(control1, control2, p) => {
+            in_range(control1) && in_range(control2) && in_range(p)
+        }
+        PathEl::ClosePath => true,
+    });
+    if !bounded {
+        return false;
+    }
     kurbo::flatten(path.elements().iter().copied(), 0.25, |el| {
         if overflow {
             return;
@@ -1028,7 +1046,7 @@ fn normalize_evenodd_uncached(path: &mut BezPath) {
         }
     });
     if overflow {
-        return;
+        return false;
     }
     if current.len() >= 3 {
         subpaths.push(current);
@@ -1038,7 +1056,10 @@ fn normalize_evenodd_uncached(path: &mut BezPath) {
         cycles.extend(split_simple_cycles(subpath));
     }
     if cycles.is_empty() {
-        return;
+        return true;
+    }
+    if cycles.len() > MAX_CLIP_PATH_CYCLES {
+        return false;
     }
     let areas: Vec<f64> = cycles.iter().map(|cycle| signed_area(cycle)).collect();
     let boxes: Vec<[f64; 4]> = cycles.iter().map(|cycle| cycle_bounds(cycle)).collect();
@@ -1067,6 +1088,7 @@ fn normalize_evenodd_uncached(path: &mut BezPath) {
         out.close_path();
     }
     *path = out;
+    true
 }
 
 /// A coordinate of `path()`, in pixels, or of `shape()`, which can be a percentage.
@@ -1270,8 +1292,8 @@ fn commands_to_clip<A, L: PathLength>(
         }
         last = curve;
     }
-    if fill == FillRule::Evenodd {
-        normalize_evenodd(&mut out);
+    if fill == FillRule::Evenodd && !normalize_evenodd(&mut out) {
+        return None;
     }
     (!out.elements().is_empty()).then_some(out)
 }
@@ -1292,6 +1314,16 @@ enum LastCurve {
     None,
     Cubic((f64, f64)),
     Quad((f64, f64)),
+}
+
+/// A zero-area clip for degenerate basic shapes, so `clip-path` fails closed.
+fn empty_clip(rect: PhysicalRect) -> ClipShape {
+    ClipShape::Rect(PhysicalRect {
+        x: rect.x,
+        y: rect.y,
+        width: 0.0,
+        height: 0.0,
+    })
 }
 
 fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
@@ -1330,8 +1362,8 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
             let center = resolve_shape_center(&circle.position, rect);
             let reference = ((rect.width * rect.width + rect.height * rect.height) * 0.5).sqrt();
             let radius = resolve_shape_radius(&circle.radius, reference, center, rect);
-            if radius <= 0.0 {
-                return None;
+            if radius <= 0.0 || !radius.is_finite() {
+                return Some(empty_clip(rect));
             }
             Some(ClipShape::RoundedRect {
                 rect: PhysicalRect {
@@ -1347,8 +1379,8 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
             let center = resolve_shape_center(&ellipse.position, rect);
             let rx = resolve_ellipse_radius(&ellipse.semiaxis_x, rect.width, center, rect, true);
             let ry = resolve_ellipse_radius(&ellipse.semiaxis_y, rect.height, center, rect, false);
-            if rx <= 0.0 || ry <= 0.0 {
-                return None;
+            if rx <= 0.0 || ry <= 0.0 || !rx.is_finite() || !ry.is_finite() {
+                return Some(empty_clip(rect));
             }
             Some(ClipShape::RoundedRectElliptical {
                 rect: PhysicalRect {
@@ -1362,7 +1394,7 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
         }
         BasicShape::Polygon(polygon) => {
             if polygon.coordinates.len() < 3 {
-                return None;
+                return Some(empty_clip(rect));
             }
             let mut path = BezPath::new();
             for (index, coord) in polygon.coordinates.iter().enumerate() {
@@ -1376,17 +1408,20 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
                 }
             }
             path.close_path();
-            if polygon.fill == FillRule::Evenodd {
-                normalize_evenodd(&mut path);
+            if polygon.fill == FillRule::Evenodd && !normalize_evenodd(&mut path) {
+                return Some(empty_clip(rect));
             }
             Some(ClipShape::Path(path))
         }
         BasicShape::PathOrShape(function) => {
             let path = match function {
-                PathOrShapeFunction::Path(path) => path_shape_to_clip(path, rect)?,
-                PathOrShapeFunction::Shape(shape) => computed_shape_to_clip(shape, rect)?,
+                PathOrShapeFunction::Path(path) => path_shape_to_clip(path, rect),
+                PathOrShapeFunction::Shape(shape) => computed_shape_to_clip(shape, rect),
             };
-            Some(ClipShape::Path(path))
+            Some(match path {
+                Some(path) => ClipShape::Path(path),
+                None => empty_clip(rect),
+            })
         }
     }
 }
@@ -2658,7 +2693,8 @@ fn extract_background_layers_inner(
     let shapes = border_corner_shapes(cv);
     let current = current_color(cv);
     let mut layers: Vec<BackgroundLayer> = solid_layer.into_iter().collect();
-    for index in (0..lists.images.len()).rev() {
+    let cap = crate::DEFAULT_MAX_LAYERS as usize;
+    for index in (0..lists.images.len().min(cap)).rev() {
         let image = &lists.images[index];
         if matches!(image, Image::None) {
             continue;
@@ -3611,6 +3647,31 @@ mod tests {
     }
 
     #[test]
+    fn background_image_layers_cap_at_default_max_layers() {
+        let cap = crate::DEFAULT_MAX_LAYERS as usize;
+        let gradients: Vec<String> = (0..cap + 32)
+            .map(|index| format!("linear-gradient({index}deg, red, blue)"))
+            .collect();
+        let css = format!("background-image: {};", gradients.join(", "));
+        let rect = PhysicalRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let layers = layers_for(&css, rect);
+        assert_eq!(layers.len(), cap);
+        let BackgroundLayer::LinearGradient { angle_deg, .. } = &layers[cap - 1] else {
+            panic!("expected linear gradient");
+        };
+        assert_close(*angle_deg, 0.0);
+        let BackgroundLayer::LinearGradient { angle_deg, .. } = &layers[0] else {
+            panic!("expected linear gradient");
+        };
+        assert_close(*angle_deg, (cap - 1) as f32);
+    }
+
+    #[test]
     fn normalize_evenodd_reuses_a_repeated_shape() {
         let polygon = || {
             let mut path = BezPath::new();
@@ -3647,7 +3708,7 @@ mod tests {
         simple.line_to(Point::new(10.0, 0.0));
         simple.line_to(Point::new(0.0, 10.0));
         simple.close_path();
-        normalize_evenodd(&mut simple);
+        assert!(normalize_evenodd(&mut simple));
         assert!(simple.elements().len() >= 4);
         assert_eq!(simple.elements().last(), Some(&PathEl::ClosePath));
 
@@ -3659,8 +3720,58 @@ mod tests {
             large.line_to(Point::new(x, y));
         }
         large.close_path();
-        let before = large.elements().len();
-        normalize_evenodd(&mut large);
-        assert_eq!(large.elements().len(), before);
+        assert!(!normalize_evenodd(&mut large));
+
+        let mut far = BezPath::new();
+        far.move_to(Point::new(0.0, 0.0));
+        far.curve_to(
+            Point::new(1e30, 1e30),
+            Point::new(1e30, 0.0),
+            Point::new(0.0, 0.0),
+        );
+        far.close_path();
+        assert!(!normalize_evenodd(&mut far));
+    }
+
+    #[test]
+    fn degenerate_basic_shapes_clip_to_an_empty_rect() {
+        let rect = PhysicalRect {
+            x: 1.0,
+            y: 2.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        for css in [
+            "circle(0px)",
+            "ellipse(0px 10px)",
+            "polygon(0 0, 10px 10px)",
+        ] {
+            let (doc, node) = style_of(&format!("clip-path: {css}"));
+            let clip = doc
+                .with_computed_style(node, |cv| {
+                    let radii = border_radii(cv, rect);
+                    let border = computed_border_widths(cv);
+                    let padding = PhysicalEdges::default();
+                    extract_clip_path(cv, rect, rect, rect, rect, radii, border, padding)
+                })
+                .expect("computed style")
+                .expect("clip path");
+            match clip {
+                ClipShape::Rect(got) => {
+                    assert_eq!(got.width, 0.0, "{css}");
+                    assert_eq!(got.height, 0.0, "{css}");
+                    assert_eq!((got.x, got.y), (rect.x, rect.y), "{css}");
+                }
+                other => panic!("expected empty rect clip for {css}, got {other:?}"),
+            }
+        }
+        let (doc, node) = style_of("clip-path: none");
+        let clip = doc.with_computed_style(node, |cv| {
+            let radii = border_radii(cv, rect);
+            let border = computed_border_widths(cv);
+            let padding = PhysicalEdges::default();
+            extract_clip_path(cv, rect, rect, rect, rect, radii, border, padding)
+        });
+        assert!(clip.expect("computed style").is_none());
     }
 }

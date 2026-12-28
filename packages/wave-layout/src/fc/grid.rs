@@ -39,6 +39,8 @@ use crate::style_extract::{
 use crate::{BoxId, FragmentId};
 
 pub(crate) const MAX_TRACKS: usize = 1024;
+/// Most line names one axis keeps after `repeat()` expansion.
+const MAX_AXIS_LINE_NAMES: usize = 2048;
 const MAX_SUBGRID_GAPS: usize = 64;
 const EPSILON: f32 = 1.0e-4;
 static AUTO_TRACK: TrackSize = TrackSize::Auto;
@@ -2847,6 +2849,12 @@ pub(crate) fn auto_repeat_iterations(style: &BoxStyle, axis: Axis, expanded_len:
     }
 }
 
+fn truncate_line_names(group: &mut Vec<String>, names: &mut usize) {
+    let take = MAX_AXIS_LINE_NAMES.saturating_sub(*names).min(group.len());
+    group.truncate(take);
+    *names += take;
+}
+
 fn expand_line_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<String>> {
     if !raw.auto_repeat {
         return raw.before.clone();
@@ -2856,23 +2864,35 @@ fn expand_line_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<Strin
         out.push(Vec::new());
     }
     let rlen = raw.repeated.len().saturating_sub(1);
+    let mut names: usize = out.iter().map(Vec::len).sum();
     for _ in 0..auto_count {
+        if names >= MAX_AXIS_LINE_NAMES {
+            break;
+        }
         if let Some(first) = raw.repeated.first() {
             if let Some(last) = out.last_mut() {
-                last.extend(first.iter().cloned());
+                let take = MAX_AXIS_LINE_NAMES.saturating_sub(names).min(first.len());
+                last.extend(first.iter().take(take).cloned());
+                names += take;
             }
         }
         for j in 0..rlen {
-            out.push(raw.repeated.get(j + 1).cloned().unwrap_or_default());
+            let mut group = raw.repeated.get(j + 1).cloned().unwrap_or_default();
+            truncate_line_names(&mut group, &mut names);
+            out.push(group);
         }
     }
     if let Some(first) = raw.after.first() {
         if let Some(last) = out.last_mut() {
-            last.extend(first.iter().cloned());
+            let take = MAX_AXIS_LINE_NAMES.saturating_sub(names).min(first.len());
+            last.extend(first.iter().take(take).cloned());
+            names += take;
         }
     }
     for boundary in raw.after.iter().skip(1) {
-        out.push(boundary.clone());
+        let mut group = boundary.clone();
+        truncate_line_names(&mut group, &mut names);
+        out.push(group);
     }
     out
 }
@@ -5739,7 +5759,11 @@ fn physical_side_offset(
         return Some(0.0);
     }
     if !start.is_horizontal() {
-        return Some(if align == AlignValue::Right { free } else { 0.0 });
+        return Some(if align == AlignValue::Right {
+            free
+        } else {
+            0.0
+        });
     }
     let side = if align == AlignValue::Left {
         PhysSide::Left
@@ -6754,7 +6778,6 @@ pub(crate) fn row_span_basis(
     }
     Some(total + gap * (end - start - 1) as f32)
 }
-
 
 fn container_size(
     s: &BoxStyle,
@@ -8707,5 +8730,36 @@ mod tests {
         assert!(tree_b.subgrid_names().borrow().is_empty());
         drop(lent);
         assert!(tree_a.subgrid_names().borrow().is_empty());
+    }
+
+    #[test]
+    fn auto_repeat_line_names_are_capped() {
+        let raw = GridLineNameList {
+            auto_repeat: true,
+            repeated: vec![(0..10).map(|i| format!("n{i}")).collect()],
+            ..GridLineNameList::default()
+        };
+        let names = expand_line_names(&raw, 1024);
+        let total: usize = names.iter().map(Vec::len).sum();
+        assert_eq!(total, MAX_AXIS_LINE_NAMES);
+    }
+
+    #[test]
+    fn auto_repeat_caps_each_line_name_group() {
+        let thousand = |prefix: &str| {
+            (0..1000)
+                .map(|i| format!("{prefix}{i}"))
+                .collect::<Vec<String>>()
+        };
+        let raw = GridLineNameList {
+            auto_repeat: true,
+            repeated: vec![Vec::new(), thousand("n"), thousand("m")],
+            after: vec![thousand("a"), vec!["z".to_string()]],
+            ..GridLineNameList::default()
+        };
+        let names = expand_line_names(&raw, 1);
+        assert_eq!(names.len(), 4, "one group per line is kept");
+        let total: usize = names.iter().map(Vec::len).sum();
+        assert_eq!(total, MAX_AXIS_LINE_NAMES);
     }
 }

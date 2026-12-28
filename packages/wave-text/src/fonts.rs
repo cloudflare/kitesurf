@@ -41,7 +41,7 @@ const GENERIC_COUNT: usize = 7;
 const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
 const SYNTHETIC_BOLD_THRESHOLD: f32 = 600.0;
-const LANGUAGE_TAG_BUF_BYTES: usize = 64;
+pub(crate) const LANGUAGE_TAG_BUF_BYTES: usize = 64;
 
 /// Identifier of a registered font face.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -1154,13 +1154,8 @@ impl FontRegistry {
         };
         let trimmed = language.trim();
         let mut buf = [0u8; LANGUAGE_TAG_BUF_BYTES];
-        let owned;
-        let language: &str = match normalized_language(trimmed, &mut buf) {
-            Some(tag) => tag,
-            None => {
-                owned = trimmed.to_ascii_lowercase().replace('_', "-");
-                &owned
-            }
+        let Some(language) = normalized_language(trimmed, &mut buf) else {
+            return &[];
         };
         if language.is_empty() {
             return &[];
@@ -1508,6 +1503,9 @@ fn validate_woff2_bounds(bytes: &[u8]) -> Result<(), FontError> {
     if bytes.len() < HEADER_LEN || &bytes[0..4] != b"wOF2" {
         return Err(FontError::DecompressFailed);
     }
+    if &bytes[4..8] == b"ttcf" {
+        return Err(FontError::DecompressFailed);
+    }
     let num_tables = usize::from(u16::from_be_bytes([bytes[12], bytes[13]]));
     if num_tables == 0 {
         return Err(FontError::DecompressFailed);
@@ -1522,7 +1520,16 @@ fn validate_woff2_bounds(bytes: &[u8]) -> Result<(), FontError> {
         return Err(FontError::DecompressFailed);
     }
     let mut offset = HEADER_LEN;
-    let mut sum_orig = 0usize;
+    let mut sum_orig = 12usize
+        .checked_add(
+            num_tables
+                .checked_mul(16)
+                .ok_or(FontError::DecompressFailed)?,
+        )
+        .ok_or(FontError::DecompressFailed)?;
+    if sum_orig > MAX_FONT_BYTES {
+        return Err(FontError::DecompressFailed);
+    }
     let mut sum_data = 0usize;
     for _ in 0..num_tables {
         let flags = *bytes.get(offset).ok_or(FontError::DecompressFailed)?;
@@ -1548,8 +1555,12 @@ fn validate_woff2_bounds(bytes: &[u8]) -> Result<(), FontError> {
         } else {
             orig_length
         };
+        let padded = orig_length
+            .checked_add(3)
+            .ok_or(FontError::DecompressFailed)?
+            & !3;
         sum_orig = sum_orig
-            .checked_add(orig_length)
+            .checked_add(padded)
             .ok_or(FontError::DecompressFailed)?;
         sum_data = sum_data
             .checked_add(data_length)
@@ -1576,17 +1587,37 @@ fn validate_woff1_bounds(bytes: &[u8], max_sfnt: usize) -> Result<(), FontError>
     if dir_end > bytes.len() {
         return Err(FontError::DecompressFailed);
     }
-    let mut sum: usize = 0;
+    let mut sum: usize = 12usize
+        .checked_add(
+            num_tables
+                .checked_mul(16)
+                .ok_or(FontError::DecompressFailed)?,
+        )
+        .ok_or(FontError::DecompressFailed)?;
+    if sum > max_sfnt {
+        return Err(FontError::DecompressFailed);
+    }
+    let be32 = |at: usize| -> usize {
+        u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
     for i in 0..num_tables {
         let off = 44 + i * 20;
-        let orig = u32::from_be_bytes([
-            bytes[off + 12],
-            bytes[off + 13],
-            bytes[off + 14],
-            bytes[off + 15],
-        ]) as usize;
-        sum = sum.checked_add(orig).ok_or(FontError::DecompressFailed)?;
-        if orig > max_sfnt || sum > max_sfnt {
+        let offset = be32(off + 4);
+        let comp_length = be32(off + 8);
+        let orig_length = be32(off + 12);
+        if comp_length > orig_length {
+            return Err(FontError::DecompressFailed);
+        }
+        match offset.checked_add(comp_length) {
+            Some(end) if end <= bytes.len() => {}
+            _ => return Err(FontError::DecompressFailed),
+        }
+        let padded = orig_length
+            .checked_add(3)
+            .ok_or(FontError::DecompressFailed)?
+            & !3;
+        sum = sum.checked_add(padded).ok_or(FontError::DecompressFailed)?;
+        if sum > max_sfnt {
             return Err(FontError::DecompressFailed);
         }
     }
@@ -1830,8 +1861,9 @@ fn font_box_without_outlines(font: &FontRef<'_>, glyph_id: u32, size_px: f32) ->
 mod tests {
     use super::{
         decode_font_blob, font_style_match_score, metrics_from_skrifa, sanitize_size,
-        stretch_match_score_range, style_match_score, validate_woff2_bounds, weight_match_score,
-        Blob, FontError, FontFaceDescriptors, FontFamilyRef, FontId, FontRegistry,
+        stretch_match_score_range, style_match_score, validate_woff1_bounds, validate_woff2_bounds,
+        weight_match_score, Blob, FontError, FontFaceDescriptors, FontFamilyRef, FontId,
+        FontRegistry,
         FontStyle::{Italic, Normal, Oblique},
         GenericFamily, UnicodeRange, MAX_FONT_BYTES, MAX_TOTAL_FONT_BYTES,
     };
@@ -2374,6 +2406,37 @@ mod tests {
             validate_woff2_bounds(&transform_bomb),
             Err(FontError::DecompressFailed)
         );
+    }
+
+    #[test]
+    fn woff_prechecks_reject_bad_directories_and_collections() {
+        let mut bad = woff2_header(1, 1024, 0);
+        bad[4..8].copy_from_slice(b"ttcf");
+        bad.push(0x01);
+        bad.extend(encode_base128(16));
+        assert_eq!(
+            validate_woff2_bounds(&bad),
+            Err(FontError::DecompressFailed)
+        );
+
+        let woff1 = |comp: u32, orig: u32| {
+            let mut bytes = vec![0u8; 44];
+            bytes[0..4].copy_from_slice(b"wOFF");
+            bytes[12..14].copy_from_slice(&1u16.to_be_bytes());
+            bytes[16..20].copy_from_slice(&64u32.to_be_bytes());
+            bytes.extend_from_slice(b"cmap");
+            bytes.extend_from_slice(&64u32.to_be_bytes());
+            bytes.extend_from_slice(&comp.to_be_bytes());
+            bytes.extend_from_slice(&orig.to_be_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.resize(72, 0);
+            bytes
+        };
+        assert_eq!(
+            validate_woff1_bounds(&woff1(16, 8), MAX_FONT_BYTES),
+            Err(FontError::DecompressFailed)
+        );
+        assert_eq!(validate_woff1_bounds(&woff1(8, 8), MAX_FONT_BYTES), Ok(()));
     }
 
     #[test]
@@ -3569,5 +3632,32 @@ mod tests {
         let upem = f32::from(Metrics::new(&font, unscaled, LocationRef::default()).units_per_em);
         let expected = glyph_advance / upem;
         assert!((advance - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn coverage_pages_stop_at_the_cap() {
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_bytes(real_font_bytes("Arimo.ttf"), Some("Cap"), Vec::new())
+            .expect("font registers");
+        for page in 1..=4351u32 {
+            let Some(ch) = char::from_u32((page << 8) | 0x20) else {
+                continue;
+            };
+            let _ = registry.covers(0, Some(ch));
+        }
+        assert_eq!(registry.memo.lock().coverage.len(), 4096);
+        assert!(registry.covers(0, Some('A')));
+    }
+
+    #[test]
+    fn over_long_language_tag_is_ignored() {
+        let mut registry = FontRegistry::new();
+        registry
+            .register_font_bytes(real_font_bytes("Arimo.ttf"), Some("Lang"), Vec::new())
+            .expect("font registers");
+        assert!(registry
+            .language_fallback_families(Some('ก'), Some(&"x".repeat(100_000)))
+            .is_empty());
     }
 }

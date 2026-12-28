@@ -33,6 +33,9 @@ const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
 const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
 const FALLBACK_WIDE_RATIO: f32 = 1.0;
 const FALLBACK_HALF_RATIO: f32 = 0.5;
+// GSUB can multiply glyphs up to 512 times per input glyph (harfrust Buffer::MAX_LEN_FACTOR).
+const GLYPH_INFLATION_FACTOR: usize = 8;
+const GLYPH_INFLATION_SLACK: usize = 64;
 const WORD_KEY_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const DEFAULT_WEIGHT: f32 = 400.0;
 const KERN_TAG: Tag = Tag::new(b"kern");
@@ -249,6 +252,7 @@ struct PairKey {
 #[derive(Clone, Copy, Debug, Default)]
 struct WordShapeEntry {
     variation_key: u64,
+    features_key: u64,
     word_start: u32,
     glyph_start: u32,
     font_id: u32,
@@ -257,7 +261,7 @@ struct WordShapeEntry {
     /// Word length in bits 0..8, glyph length in bits 8..24, flags in bits 24..32.
     packed: u32,
 }
-const _: () = assert!(size_of::<WordShapeEntry>() <= 32);
+const _: () = assert!(size_of::<WordShapeEntry>() <= 40);
 
 impl WordShapeEntry {
     #[inline]
@@ -480,7 +484,7 @@ impl WordShapeCache {
         &mut self,
         key: WordShapeKey,
         params: &ShapeRunParams<'_>,
-        variation: u64,
+        variation: (u64, u64),
     ) -> Option<WordShapeEntry> {
         let flags = word_shape_flags(params);
         let word_buf = &self.word_buf;
@@ -491,7 +495,8 @@ impl WordShapeCache {
             entry.font_id == params.font_id
                 && entry.font_generation == params.font_generation
                 && entry.flags() == flags
-                && entry.variation_key == variation
+                && entry.variation_key == variation.0
+                && entry.features_key == variation.1
                 && word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
         })
     }
@@ -502,7 +507,7 @@ impl WordShapeCache {
         params: &ShapeRunParams<'_>,
         glyphs: &[ShapedGlyph],
         advance: f32,
-        variation: u64,
+        variation: (u64, u64),
     ) {
         let word = params.text;
         let (Ok(word_len), Ok(glyph_len)) = (u8::try_from(word.len()), u16::try_from(glyphs.len()))
@@ -539,7 +544,8 @@ impl WordShapeCache {
         let flags = word_shape_flags(params) | (u8::from(full) << 4);
         let packed = u32::from(word_len) | (u32::from(glyph_len) << 8) | (u32::from(flags) << 24);
         let entry = WordShapeEntry {
-            variation_key: variation,
+            variation_key: variation.0,
+            features_key: variation.1,
             word_start,
             glyph_start,
             font_id: params.font_id,
@@ -919,10 +925,13 @@ impl Shaper {
         joined: &ShapeRunParams<'_>,
         context: ShapeContext<'_>,
         features: &ShapeFeatures,
-    ) -> Option<(WordShapeKey, u64)> {
+    ) -> Option<(WordShapeKey, (u64, u64))> {
         let (key, variation) = self.cache_entry_params(joined, features, false)?;
         let tag = context_key(context);
-        Some(((key ^ tag).wrapping_mul(WORD_KEY_MIX), variation ^ tag))
+        Some((
+            (key ^ tag).wrapping_mul(WORD_KEY_MIX),
+            (variation.0 ^ tag, variation.1),
+        ))
     }
 
     fn shape_joined(
@@ -1265,7 +1274,7 @@ impl Shaper {
         params: &ShapeRunParams<'_>,
         features: &ShapeFeatures,
         known_single_word: bool,
-    ) -> Option<(WordShapeKey, u64)> {
+    ) -> Option<(WordShapeKey, (u64, u64))> {
         let text = params.text;
         if self.cache.max_entries == 0
             || text.is_empty()
@@ -1281,8 +1290,13 @@ impl Shaper {
                 return None;
             }
         }
-        let variation = self.variation_key(params) ^ features_key(features);
-        Some((word_shape_key(params, text, variation), variation))
+        let variation = self.variation_key(params);
+        let features = features_key(features);
+        let combined = variation.wrapping_mul(WORD_KEY_MIX) ^ features;
+        Some((
+            word_shape_key(params, text, combined),
+            (variation, features),
+        ))
     }
 
     fn base_font_for(&mut self, params: &ShapeRunParams<'_>) -> &BaseFontEntry {
@@ -1410,6 +1424,14 @@ impl Shaper {
         self.shape_harfrust_units(params, features, font_key, units_per_em, out)
     }
 
+    /// True when a run shaped to more glyphs than its input could plausibly produce.
+    fn glyph_count_exceeds_limit(input_len: usize, glyph_count: usize) -> bool {
+        let limit = input_len
+            .saturating_mul(GLYPH_INFLATION_FACTOR)
+            .saturating_add(GLYPH_INFLATION_SLACK);
+        glyph_count > limit
+    }
+
     /// Shape with HarfRust when the ASCII table does not cover the run.
     #[inline(never)]
     fn shape_harfrust_units(
@@ -1433,6 +1455,10 @@ impl Shaper {
             variation,
         );
         if !shaped {
+            self.buffer.clear();
+            return shape_fallback_units(params, out);
+        }
+        if Self::glyph_count_exceeds_limit(params.text.len(), self.buffer.glyph_infos().len()) {
             self.buffer.clear();
             return shape_fallback_units(params, out);
         }
@@ -1847,19 +1873,16 @@ fn shape_with_cached_plan(
 }
 
 fn features_key(features: &ShapeFeatures) -> u64 {
-    let mut hash = 0u64;
-    hash =
-        (hash.rotate_left(5) ^ u64::from(caps_mode_code(features.caps))).wrapping_mul(WORD_KEY_MIX);
-    if features.synthetic_caps {
-        hash = (hash.rotate_left(5) ^ 2).wrapping_mul(WORD_KEY_MIX);
-    }
-    if features.small_caps {
-        hash = (hash.rotate_left(5) ^ 1).wrapping_mul(WORD_KEY_MIX);
-    }
-    if features.unicase_small_caps {
-        hash = (hash.rotate_left(5) ^ 4).wrapping_mul(WORD_KEY_MIX);
-    }
-    if let Some(language) = &features.language {
+    let packed = caps_mode_code(features.caps)
+        | (u64::from(features.synthetic_caps) << 4)
+        | (u64::from(features.small_caps) << 5)
+        | (u64::from(features.unicase_small_caps) << 6);
+    let mut hash = packed.wrapping_mul(WORD_KEY_MIX);
+    if let Some(language) = features
+        .language
+        .as_deref()
+        .filter(|tag| tag.len() <= crate::fonts::LANGUAGE_TAG_BUF_BYTES)
+    {
         for &byte in language.as_bytes() {
             hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(WORD_KEY_MIX);
         }
@@ -2483,26 +2506,27 @@ struct FallbackChar {
 
 fn fallback_chars(text: &str) -> impl Iterator<Item = FallbackChar> + '_ {
     let ascii = text.is_ascii();
-    text.grapheme_indices(true).flat_map(move |(start, grapheme)| {
-        let is_one_glyph = !ascii && is_one_wide_glyph(grapheme);
-        grapheme.char_indices().map(move |(local, ch)| {
-            let ratio = if ascii {
-                FALLBACK_ADVANCE_RATIO
-            } else if is_one_glyph && local == 0 {
-                FALLBACK_WIDE_RATIO
-            } else if is_one_glyph {
-                0.0
-            } else {
-                fallback_ratio(ch)
-            };
-            FallbackChar {
-                offset: start + local,
-                ch,
-                ratio,
-                starts_grapheme: local == 0,
-            }
+    text.grapheme_indices(true)
+        .flat_map(move |(start, grapheme)| {
+            let is_one_glyph = !ascii && is_one_wide_glyph(grapheme);
+            grapheme.char_indices().map(move |(local, ch)| {
+                let ratio = if ascii {
+                    FALLBACK_ADVANCE_RATIO
+                } else if is_one_glyph && local == 0 {
+                    FALLBACK_WIDE_RATIO
+                } else if is_one_glyph {
+                    0.0
+                } else {
+                    fallback_ratio(ch)
+                };
+                FallbackChar {
+                    offset: start + local,
+                    ch,
+                    ratio,
+                    starts_grapheme: local == 0,
+                }
+            })
         })
-    })
 }
 
 /// Whether a grapheme of several characters draws as a single full-width glyph: an emoji
@@ -2577,9 +2601,9 @@ fn push_fallback_unit_glyph(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_unit_glyph, contains_whitespace, features_key, shape_features,
+        build_unit_glyph, contains_whitespace, features_key, shape_features, CapsMode,
         ShapedBuffer, ShapedGlyph, ShapeFeatures, ShapeRunOptions, ShapeRunParams, Shaper,
-        WordShapeCache,
+        WordShapeCache, GLYPH_INFLATION_FACTOR, GLYPH_INFLATION_SLACK,
     };
     use crate::fonts::{FontFaceDescriptors, FontRegistry, FontStyle, GenericFamily};
     use harfrust::{
@@ -2627,6 +2651,13 @@ mod tests {
         let utf8 = shape_one(&mut shaper, params("éx"));
         assert_eq!((utf8.glyphs[0].cluster, utf8.glyphs[1].cluster), (0, 2));
         assert_eq!(utf8.runs[0].source_end, 3);
+    }
+    #[test]
+    fn glyph_inflation_limit_rejects_only_past_the_limit() {
+        let limit = 10 * GLYPH_INFLATION_FACTOR + GLYPH_INFLATION_SLACK;
+        assert!(!Shaper::glyph_count_exceeds_limit(10, limit));
+        assert!(Shaper::glyph_count_exceeds_limit(10, limit + 1));
+        assert!(!Shaper::glyph_count_exceeds_limit(usize::MAX, 0));
     }
     #[test]
     fn fallback_shapes_rtl_vertical_and_spacing() {
@@ -2929,20 +2960,12 @@ mod tests {
         p.font_bytes = &font_bytes;
         p.font_size_px = 16.0;
         let mut scratch = ShapedBuffer::default();
-        let first = shaper.measure_run_advance_with_features(
-            p,
-            &ShapeFeatures::default(),
-            5,
-            &mut scratch,
-        );
+        let first =
+            shaper.measure_run_advance_with_features(p, &ShapeFeatures::default(), 5, &mut scratch);
         assert_eq!(shaper.cache.entries.len(), 1);
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (0, 1));
-        let second = shaper.measure_run_advance_with_features(
-            p,
-            &ShapeFeatures::default(),
-            5,
-            &mut scratch,
-        );
+        let second =
+            shaper.measure_run_advance_with_features(p, &ShapeFeatures::default(), 5, &mut scratch);
         assert_eq!(first, second);
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (1, 1));
         assert_eq!(shaper.cache.entries.len(), 1);
@@ -2956,12 +2979,8 @@ mod tests {
             .sum();
         assert!((first.0 - total).abs() < 1e-4, "{first:?} vs {total}");
         assert!((first.1 - trailing).abs() < 1e-4, "{first:?} vs {trailing}");
-        let other_trim = shaper.measure_run_advance_with_features(
-            p,
-            &ShapeFeatures::default(),
-            2,
-            &mut scratch,
-        );
+        let other_trim =
+            shaper.measure_run_advance_with_features(p, &ShapeFeatures::default(), 2, &mut scratch);
         let expected_trailing: f32 = shaped
             .glyphs
             .iter()
@@ -3039,14 +3058,20 @@ mod tests {
             shaper.shape_run(variant, &mut out);
         }
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (5, 5));
-        let base_variation = shaper.variation_key(&base);
+        let key_of = |shaper: &mut Shaper, params: &ShapeRunParams<'_>| {
+            shaper
+                .cache_entry_params(params, &ShapeFeatures::default(), false)
+                .expect("cacheable")
+                .1
+        };
+        let base_variation = key_of(&mut shaper, &base);
         assert!(shaper
             .cache
             .lookup(base_key, &base, base_variation)
             .is_some());
-        for &variant in &variants {
-            let variation = shaper.variation_key(&variant);
-            assert!(shaper.cache.lookup(base_key, &variant, variation).is_none());
+        for variant in &variants {
+            let variation = key_of(&mut shaper, variant);
+            assert!(shaper.cache.lookup(base_key, variant, variation).is_none());
         }
     }
 
@@ -3686,8 +3711,8 @@ mod tests {
                 flags: 0,
             },
         ];
-        cache.insert(1, &p, &compact, 0.8, 0);
-        let entry = cache.lookup(1, &p, 0).expect("compact entry");
+        cache.insert(1, &p, &compact, 0.8, (0, 0));
+        let entry = cache.lookup(1, &p, (0, 0)).expect("compact entry");
         assert!(!entry.is_full());
         let mut out = ShapedBuffer::default();
         let advance = cache.append_cached(entry, &mut out, p);
@@ -3724,8 +3749,8 @@ mod tests {
             },
         ];
         let p = params("wide");
-        cache.insert(2, &p, &wide, 900.0, 0);
-        let entry = cache.lookup(2, &p, 0).expect("full entry");
+        cache.insert(2, &p, &wide, 900.0, (0, 0));
+        let entry = cache.lookup(2, &p, (0, 0)).expect("full entry");
         assert!(entry.is_full());
         let mut out = ShapedBuffer::default();
         cache.append_cached(entry, &mut out, p);
@@ -3757,13 +3782,13 @@ mod tests {
             .collect();
         let p = params("ab");
         for key in 0..100u64 {
-            cache.insert(key, &p, &glyphs, 4.0, 0);
+            cache.insert(key, &p, &glyphs, 4.0, (0, 0));
         }
         assert!(cache.entries.len() <= 1);
         assert!(cache.glyph_buf.len() <= 1024);
         assert!(cache.full_glyphs.is_empty());
         assert!(cache.word_buf.len() <= 1024);
-        assert!(cache.lookup(99, &p, 0).is_some());
+        assert!(cache.lookup(99, &p, (0, 0)).is_some());
     }
 
     fn assert_buffer_bit_equal(got: &ShapedBuffer, expected: &ShapedBuffer, context: &str) {
@@ -4000,5 +4025,28 @@ mod tests {
         assert!(!shaper.ascii_tables.is_empty());
         shaper.release_scratch();
         assert!(shaper.ascii_tables.is_empty());
+    }
+
+    #[test]
+    fn caps_feature_keys_keep_synthetic_and_small_caps_apart() {
+        let small = ShapeFeatures {
+            caps: CapsMode::AllSmallCaps,
+            ..ShapeFeatures::default()
+        };
+        let synthetic = ShapeFeatures {
+            caps: CapsMode::Normal,
+            synthetic_caps: true,
+            ..ShapeFeatures::default()
+        };
+        assert_ne!(features_key(&small), features_key(&synthetic));
+    }
+
+    #[test]
+    fn over_long_language_tag_is_ignored_by_the_features_key() {
+        let long = ShapeFeatures {
+            language: Some("x".repeat(100_000).into()),
+            ..ShapeFeatures::default()
+        };
+        assert_eq!(features_key(&long), features_key(&ShapeFeatures::default()));
     }
 }

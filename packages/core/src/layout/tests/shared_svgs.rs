@@ -5,6 +5,8 @@
 //! Pages repeat a few icons thousands of times. Equal ones share one picture, which nobody can
 //! tell from pictures of their own, and a change only costs what it touches.
 
+use std::sync::Arc;
+
 use super::form_control_baseline::deliver_ahem;
 use crate::svg_snapshot::{SERIALIZATIONS, TREES};
 use crate::test_support::query_selector_id;
@@ -293,4 +295,37 @@ fn a_new_font_only_reaches_pictures_with_text() {
     let (serialized, parsed, _) = cost(&dom, deliver_ahem);
     assert_eq!((serialized, parsed), (1, 1));
     assert!(draw(&dom) != plain, "the letter has the new shape");
+}
+
+#[test]
+fn svgs_with_images_do_not_share_a_picture() {
+    let mut dom =
+        page("<p><svg id=a width=12 height=12><image href=x.png width=8 height=8 /></svg></p>");
+    assert!(dom.deliver_resource(1, png()));
+    assert!(dom.set_history_url("https://other.example/"));
+    let svg = dom.create_element_ns(SVG_NS, "svg");
+    let image = dom.create_element_ns(SVG_NS, "image");
+    for (name, value) in [("width", "12"), ("height", "12")] {
+        assert!(dom.set_attribute(svg, name, value));
+    }
+    for (name, value) in [("href", "x.png"), ("width", "8"), ("height", "8")] {
+        assert!(dom.set_attribute(image, name, value));
+    }
+    assert!(dom.append_child_node(svg, image));
+    assert!(dom.append_child_node(query_selector_id(&dom, "body"), svg));
+    assert!(dom.deliver_resource(2, png()));
+    draw(&dom);
+    let doc = dom.doc_for_test().borrow();
+    let roots = doc.query_selector_all(doc.root(), "svg").expect("svg");
+    assert_eq!(roots.len(), 2);
+    let trees: Vec<_> = roots
+        .iter()
+        .filter_map(|&root| doc.svgs.tree(root))
+        .collect();
+    assert_eq!(trees.len(), 2);
+    assert!(!Arc::ptr_eq(trees[0], trees[1]));
+}
+
+fn png() -> Vec<u8> {
+    crate::paint::png_fast::encode_png_rgba(&[255u8; 8 * 8 * 4], 8, 8).expect("the PNG encodes")
 }

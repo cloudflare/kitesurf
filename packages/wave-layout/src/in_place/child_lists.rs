@@ -16,7 +16,7 @@ use super::blocks::NewContent;
 use crate::box_builder::{build_children, list_around, number_before_first, NewChildren};
 use crate::box_tree::is_inline_level_box;
 use crate::dirty_nodes::DirtyNodes;
-use crate::style_extract::{FloatSide, PositionKind};
+use crate::style_extract::{DisplayMode, FloatSide, PositionKind};
 use crate::{BoxId, LayoutEngine};
 
 /// Siblings without a block of their own that a gap can have around it. A long text with many
@@ -260,6 +260,21 @@ impl LayoutEngine {
             || is_much(self.fragments.dropped_count(), self.fragments.len())
     }
 
+    /// Whether any of the boxes or their children is an item of a list, which changes a counter.
+    fn subtree_has_item(&self, ids: &[BoxId]) -> bool {
+        let mut stack = ids.to_vec();
+        while let Some(id) = stack.pop() {
+            let is_item = self.boxes.style(id).is_some_and(|style| {
+                style.display == DisplayMode::ListItem || style.is_inline_list_item()
+            });
+            if is_item {
+                return true;
+            }
+            stack.extend(self.boxes.children(id));
+        }
+        false
+    }
+
     fn lay_out_gap(
         &mut self,
         text: &mut TextContext,
@@ -295,21 +310,23 @@ impl LayoutEngine {
         if !is_plain {
             return None;
         }
-        self.boxes
-            .replace_between(block, gap.before, gap.after, &new.boxes);
-        let dropped = self.boxes.drop_boxes(&removed);
         let is_at_end = gap.after.is_none();
         let counters = self.boxes.counters();
         // Items at the end of their list change the number of no other one.
         // They need the number in front of them if they show their own.
-        let has_items = new.has_loose_items || dropped.has_items;
+        let has_items = new.has_loose_items || self.subtree_has_item(&removed);
         let has_numbers = new.has_loose_numbers || counters.shows_numbers(list);
         let changes_numbers = has_numbers && !(is_at_end && number.is_some());
-        let changes_others = counters.are_read(dropped.counters)
+        let dropped_counters = self.boxes.changed_by_boxes(&removed);
+        let changes_others = counters.are_read(dropped_counters)
             || (has_items && (counters.reads_items() || changes_numbers));
         if changes_others {
             return None;
         }
+        self.in_place_changed = true;
+        self.boxes
+            .replace_between(block, gap.before, gap.after, &new.boxes);
+        let dropped = self.boxes.drop_boxes(&removed);
         // Waiting boxes go in front of the first layer after them. That stays the first if there is
         // one in the box before the gap.
         let has_layers = dropped.has_layers || self.boxes.may_have_layers(&new.boxes);

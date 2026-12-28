@@ -44,6 +44,8 @@ const MAX_SHAPED: usize = 64;
 const SEARCH_STEP: f32 = 8.0;
 /// Nothing on a page is this far away. A search that comes here takes all that is left at once.
 const FARTHEST: f32 = 1e8;
+/// Hard cap on search steps, so a stalled `f32` step cannot loop forever.
+const MAX_NEXT_SEARCH_STEPS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq)]
 struct LineRef {
@@ -247,21 +249,33 @@ impl LayoutEngine {
     /// The stop that is next from `from`. The search ends where it has seen all that can be beside
     /// the nearest one, so it does not depend on how long the page is.
     fn next_from(&self, doc: &Document, walk: &Walk, from: &Stop, goal: f32) -> Option<Stop> {
+        if !from.far.is_finite() || !from.near.is_finite() {
+            return None;
+        }
         let mut end = if walk.mode.is_vertical() {
             f32::INFINITY
         } else {
             from.far + SEARCH_STEP * (from.far - from.near).max(1.0)
         };
-        loop {
+        for _ in 0..MAX_NEXT_SEARCH_STEPS {
             let stops = self.stops_until(doc, walk, from, end);
             end = match next_stop(&stops, from, goal) {
                 Some((next, seen)) if seen <= end => return Some(next),
                 Some((_, seen)) => seen,
                 None if end == f32::INFINITY => return None,
-                None if end - from.far < FARTHEST => from.far + SEARCH_STEP * (end - from.far),
+                None if end - from.far < FARTHEST => {
+                    let next_end = from.far + SEARCH_STEP * (end - from.far);
+                    if next_end.is_finite() && next_end > end {
+                        next_end
+                    } else {
+                        f32::INFINITY
+                    }
+                }
                 None => f32::INFINITY,
             };
         }
+        let stops = self.stops_until(doc, walk, from, f32::INFINITY);
+        next_stop(&stops, from, goal).map(|(next, _)| next)
     }
 
     fn stop_of_box(
@@ -379,5 +393,38 @@ impl LayoutEngine {
         let along = if is_vertical { y } else { x };
         let (_, caret) = caret_on_line(tree, doc, found, is_vertical, along)?;
         Some(caret)
+    }
+}
+
+#[cfg(test)]
+mod next_search_guard_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn next_from_terminates_at_huge_coordinates() {
+        let mut doc = Document::from_html("<!doctype html><p>x</p>");
+        doc.resolve_styles();
+        let mut text = TextContext::new();
+        let mut engine = LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        let walk = Walk {
+            mode: WritingMode::HorizontalTb,
+            is_forward: true,
+        };
+        let from = Stop {
+            line: None,
+            holder: FragmentId(NonZeroU32::new(1).unwrap()),
+            near: 1e8 - 30.0,
+            far: 1e8,
+            start: 0.0,
+            end: 100.0,
+        };
+        assert!(engine.next_from(&doc, &walk, &from, 0.0).is_none());
+        let infinite = Stop {
+            far: f32::INFINITY,
+            ..from
+        };
+        assert!(engine.next_from(&doc, &walk, &infinite, 0.0).is_none());
     }
 }

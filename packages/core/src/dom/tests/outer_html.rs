@@ -458,6 +458,19 @@ fn element(dom: &DomHandle, id: &str) -> u32 {
 }
 
 #[test]
+fn markup_set_on_a_templates_content_keeps_table_rows() {
+    let dom = DomHandle::new(
+        "<html><head></head><body><template id=\"t\"></template></body></html>",
+        "https://example.test/",
+    );
+    let contents = move_template_content(&dom, element(&dom, "t"));
+    let ops =
+        format!(r#"[{{"kind":"setInnerHtml","node":{contents},"html":"<tr><td>x</td></tr>"}}]"#);
+    dom.apply_ops(&ops).expect("ops apply");
+    assert_eq!(dom.inner_html(contents), "<tr><td>x</td></tr>");
+}
+
+#[test]
 fn writes_a_templates_content_from_the_node_it_was_moved_to() {
     let dom = DomHandle::new(
         "<html><head></head><body>\

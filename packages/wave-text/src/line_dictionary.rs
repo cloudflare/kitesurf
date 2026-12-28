@@ -29,8 +29,7 @@ const SCRIPT_ALPHABETS: [(&str, &[u32], &str); 4] = [
     ("Thai", &[0x0E01, 0x0E4D], "thaidict"),
 ];
 
-static DICTIONARIES: [OnceLock<&'static DictionaryBreakData<'static>>; 4] =
-    [const { OnceLock::new() }; 4];
+static DICTIONARIES: [OnceLock<DictionaryBreakData<'static>>; 4] = [const { OnceLock::new() }; 4];
 static EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// Number of dictionary generations registered so far; segmenter caches key on it.
@@ -46,23 +45,35 @@ pub fn register_line_dictionary(script: &str, trie: Vec<u8>) -> bool {
     else {
         return false;
     };
-    if trie.is_empty() {
+    register_slot(
+        &DICTIONARIES[index],
+        SCRIPT_ALPHABETS[index].1,
+        trie,
+        &EPOCH,
+    )
+}
+
+fn register_slot(
+    slot: &OnceLock<DictionaryBreakData<'static>>,
+    alphabet: &[u32],
+    trie: Vec<u8>,
+    epoch: &AtomicU32,
+) -> bool {
+    if trie.is_empty() || slot.get().is_some() {
         return false;
     }
-    let Some(alphabet) =
-        CodePointInversionList::try_from_u32_inversion_list_slice(SCRIPT_ALPHABETS[index].1).ok()
+    let Some(alphabet) = CodePointInversionList::try_from_u32_inversion_list_slice(alphabet).ok()
     else {
         return false;
     };
-    let data: &'static DictionaryBreakData<'static> =
-        Box::leak(Box::new(DictionaryBreakData::ZeroTrie {
-            alphabet,
-            trie: ZeroTrieSimpleAscii::from_store(ZeroVec::from(trie)),
-        }));
-    if DICTIONARIES[index].set(data).is_err() {
+    let data = DictionaryBreakData::ZeroTrie {
+        alphabet,
+        trie: ZeroTrieSimpleAscii::from_store(ZeroVec::from(trie)),
+    };
+    if slot.set(data).is_err() {
         return false;
     }
-    EPOCH.fetch_add(1, Ordering::Relaxed);
+    epoch.fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -117,8 +128,8 @@ impl DataProvider<SegmenterDictionaryExtendedV2> for LineDictionaryProvider {
         req: DataRequest,
     ) -> Result<DataResponse<SegmenterDictionaryExtendedV2>, DataError> {
         let attributes = req.id.marker_attributes.as_str();
-        let registered = script_index_for_attributes(attributes)
-            .and_then(|index| DICTIONARIES[index].get().copied());
+        let registered =
+            script_index_for_attributes(attributes).and_then(|index| DICTIONARIES[index].get());
         if let Some(data) = registered {
             return Ok(DataResponse {
                 metadata: Default::default(),
@@ -135,3 +146,28 @@ impl DataProvider<SegmenterDictionaryExtendedV2> for LineDictionaryProvider {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_registration_keeps_epoch() {
+        let slot = OnceLock::new();
+        let epoch = AtomicU32::new(0);
+        assert!(register_slot(
+            &slot,
+            SCRIPT_ALPHABETS[3].1,
+            vec![1, 2, 3],
+            &epoch
+        ));
+        assert_eq!(epoch.load(Ordering::Relaxed), 1);
+        assert!(!register_slot(
+            &slot,
+            SCRIPT_ALPHABETS[3].1,
+            vec![4, 5, 6],
+            &epoch
+        ));
+        assert_eq!(epoch.load(Ordering::Relaxed), 1);
+    }
+}

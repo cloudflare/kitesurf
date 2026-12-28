@@ -133,3 +133,51 @@ fn pointer_events_all_restores_hits_under_an_inherited_none() {
         assert_eq!(cur, btn, "pointer-events:{value} did not take the hit back");
     }
 }
+
+// A pointer-events:none inline span must let elementFromPoint reach the block that paints under
+// it, and a span that takes pointer events still wins.
+#[test]
+fn pointer_events_none_inline_span_falls_through_to_its_block() {
+    let html = |span_style: &str| {
+        format!(
+            r#"<!DOCTYPE html><body style="margin:0">
+              <p id="p" style="margin:0;width:200px;height:40px">a<span id="s" style="padding:0 20px;{span_style}">b</span></p>"#
+        )
+    };
+    let dom = DomHandle::new(&html("pointer-events:none"), "https://test.example/");
+    dom.set_viewport(400, 200);
+    dom.resolve_layout();
+    let p = dom.query_selector("#p").expect("query parses");
+    let hit = dom.element_from_point(30.0, 10.0);
+    assert_eq!(hit, p, "a pointer-events:none span must not take the hit");
+
+    let dom = DomHandle::new(&html("pointer-events:auto"), "https://test.example/");
+    dom.set_viewport(400, 200);
+    dom.resolve_layout();
+    let s = dom.query_selector("#s").expect("query parses");
+    let hit = dom.element_from_point(30.0, 10.0);
+    assert_eq!(hit, s, "a pointer-events:auto span must still take the hit");
+}
+
+// The box of a pseudo-element takes the hit by its own style, not by that of its element.
+#[test]
+fn a_pseudo_element_takes_the_hit_by_its_own_pointer_events() {
+    for (link, after, expected) in [
+        ("display:contents", "", "#a"),
+        ("pointer-events:none", "pointer-events:auto", "#a"),
+        ("pointer-events:none", "", "#card"),
+    ] {
+        let dom = DomHandle::new(
+            &format!(
+                "<!DOCTYPE html><style>body{{margin:0}}#card{{position:relative;height:40px}}\
+                 #a{{{link}}}#a::after{{content:'';position:absolute;inset:0;{after}}}</style>\
+                 <div id=card><a id=a></a></div>"
+            ),
+            "https://test.example/",
+        );
+        dom.set_viewport(400, 200);
+        dom.resolve_layout();
+        let want = dom.query_selector(expected).expect("query parses");
+        assert_eq!(dom.element_from_point(30.0, 10.0), want, "{link} / {after}");
+    }
+}

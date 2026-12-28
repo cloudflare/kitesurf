@@ -13,6 +13,8 @@ use super::slice::{content_edge, continue_box, BlockAxis};
 
 /// Spanning boxes taken out of their parents in one multi-column box.
 const MAX_LIFTED: usize = 1024;
+/// Depth limit for recursive lifting; a deeper fragment is left uncut.
+const MAX_SPANNER_DEPTH: usize = 512;
 
 /// A spanning box and the block range of its margin box in the uncut flow.
 #[derive(Clone, Copy)]
@@ -36,6 +38,7 @@ pub(super) struct Lifter<'a> {
     boxes: &'a BoxTree,
     axis: BlockAxis,
     lifted: usize,
+    depth: usize,
 }
 
 impl<'a> Lifter<'a> {
@@ -44,6 +47,7 @@ impl<'a> Lifter<'a> {
             boxes,
             axis,
             lifted: 0,
+            depth: 0,
         }
     }
 
@@ -58,6 +62,10 @@ impl<'a> Lifter<'a> {
         edge: (f32, bool),
         out: &mut Vec<Piece>,
     ) -> f32 {
+        if crate::fc::stack_is_low() || self.depth >= MAX_SPANNER_DEPTH {
+            out.push(Piece::Flow(id, flow));
+            return 0.0;
+        }
         if let Some(spanner) = self.spanner(tree, id, flow, edge) {
             self.lifted += 1;
             out.push(Piece::Spanner(spanner));
@@ -67,7 +75,10 @@ impl<'a> Lifter<'a> {
             out.push(Piece::Flow(id, flow));
             return 0.0;
         }
-        self.cut_around_children(tree, id, flow, out)
+        self.depth += 1;
+        let grown = self.cut_around_children(tree, id, flow, out);
+        self.depth -= 1;
+        grown
     }
 
     fn spanner(

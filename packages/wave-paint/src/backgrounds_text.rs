@@ -299,6 +299,7 @@ pub(crate) fn paint_backgrounds_bounded<S: PaintSink>(
                         *layer_rect,
                         *repeat,
                         gradient_tile_cap(stops.len()),
+                        budget,
                         |sink, tile_rect, _, _| {
                             let (start, end) = linear_gradient_endpoints(tile_rect, *angle_deg);
                             if *repeating {
@@ -328,6 +329,7 @@ pub(crate) fn paint_backgrounds_bounded<S: PaintSink>(
                         *layer_rect,
                         *repeat,
                         gradient_tile_cap(stops.len()),
+                        budget,
                         |sink, tile_rect, dx, dy| {
                             let shifted = [center[0] + dx, center[1] + dy];
                             if *repeating {
@@ -362,6 +364,7 @@ pub(crate) fn paint_backgrounds_bounded<S: PaintSink>(
                         *layer_rect,
                         *repeat,
                         gradient_tile_cap(stops.len()),
+                        budget,
                         |sink, tile_rect, dx, dy| {
                             let shifted = [center[0] + dx, center[1] + dy];
                             if *repeating {
@@ -425,6 +428,7 @@ fn paint_gradient_tiles<S: PaintSink>(
     tile_rect: PhysicalRect,
     repeat: [bool; 2],
     max_tiles: usize,
+    budget: &mut crate::Budget,
     mut draw: impl FnMut(&mut S, PhysicalRect, f32, f32),
 ) {
     let clip_rect = clip.as_ref().map_or(border_rect, clip_bounds);
@@ -444,9 +448,11 @@ fn paint_gradient_tiles<S: PaintSink>(
         y: tile_rect.y,
     };
     if let Some(grid) = tile_grid(tile_position, tile_size, visible, repeat, max_tiles) {
-        for_each_tile(grid, tile_position, tile_size, |tile, dx, dy| {
-            draw(sink, tile, dx, dy);
-        });
+        if budget.charge(grid.total as u64) {
+            for_each_tile(grid, tile_position, tile_size, |tile, dx, dy| {
+                draw(sink, tile, dx, dy);
+            });
+        }
     }
     if clip.is_some() {
         sink.pop_clip();
@@ -550,6 +556,8 @@ fn paint_tiled_image<S: PaintSink>(
         if !budget.charge(tiles.saturating_mul(work)) {
             return;
         }
+    } else if !budget.charge(grid.total as u64) {
+        return;
     }
     for_each_tile(grid, tile_position, tile, |tile_rect, _, _| {
         sink.draw_image_ref(tile_rect, image_hash);
@@ -3379,7 +3387,7 @@ fn inset_rect(control: PhysicalRect) -> PhysicalRect {
 #[rustfmt::skip]
 mod tests {
     use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes, paint_line_boxes_with_context, rect};
-    use super::{BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
+    use super::{BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES, PAINT_WORK_BUDGET};
     use crate::selected_text::SelectedTexts;
     use crate::borders_shadows::CornerRadius;
     use crate::{BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
@@ -3533,6 +3541,25 @@ mod tests {
         ];
         paint_backgrounds(&mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &layers);
         assert_eq!(sink.gradients.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), ["linear", "radial", "conic"]);
+    }
+
+    #[test]
+    fn stacked_gradient_layers_charge_the_work_budget() {
+        assert!(PAINT_WORK_BUDGET >= MAX_TOTAL_TILES as u64);
+        let layer = BackgroundLayer::LinearGradient {
+            rect: rect(0.0, 0.0, 1.0, 1.0), angle_deg: 0.0, stops: Vec::new(),
+            space: GradientSpace::Srgb, repeating: false, repeat: [true, true], clip: None,
+        };
+        let border = rect(0.0, 0.0, 10.0, 10.0);
+        let layers = vec![layer; 64];
+        let mut sink = RecordingSink::default();
+        let mut budget = crate::Budget { work: Some(500), layers: crate::DEFAULT_MAX_LAYERS as usize };
+        super::paint_backgrounds_bounded(
+            &mut sink, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &layers, &mut budget,
+        );
+        assert!(sink.gradients.len() > 0);
+        assert_eq!(sink.gradients.len(), 500);
+        assert_eq!(budget.work, Some(0));
     }
 
     #[test]
@@ -3842,7 +3869,8 @@ mod tests {
             selection: None,
         };
         let mut last = None;
-        let generated = super::generated_text_for(&ctx, Some(own_box), &run, &mut last);
+        let line_box = BoxId::from_index(0).expect("box id");
+        let generated = super::generated_text_for(&ctx, Some(line_box), &run, &mut last);
         super::resolve_text_run_style(&ctx, generated, &run)
     }
 

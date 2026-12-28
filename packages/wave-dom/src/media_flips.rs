@@ -19,7 +19,7 @@ use style::stylesheets::{CssRule, OriginSet};
 
 use crate::rule_change::has_tracked_pseudo;
 use crate::selector_features::SelectorFeatures;
-use crate::stylo_bridge::{DocGuard, WaveNode};
+use crate::stylo_bridge::with_doc;
 use crate::{media_list_matches, Document, NodeId, SelectorImpl};
 use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY, NODE_STYLE_SUBTREE_DIRTY};
 
@@ -177,32 +177,33 @@ impl Document {
     /// Elements without a style are left out, as they match all rules when they get one. The
     /// others also note what the selectors looked at, for later changes around them.
     fn elements_matching(&self, rules: &FlippedRules) -> Vec<NodeId> {
-        let _doc_guard = DocGuard::set(self);
-        let mut caches = SelectorCaches::default();
-        let mut context = MatchingContext::new(
-            MatchingMode::Normal,
-            None,
-            &mut caches,
-            self.quirks_mode,
-            NeedsSelectorFlags::Yes,
-            MatchingForInvalidation::No,
-        );
-        let mut found = Vec::new();
-        let mut stack: Vec<NodeId> = self.document_element().into_iter().collect();
-        while let Some(id) = stack.pop() {
-            if !self.has_computed_style(id) {
-                continue;
+        with_doc(self, |scope| {
+            let mut caches = SelectorCaches::default();
+            let mut context = MatchingContext::new(
+                MatchingMode::Normal,
+                None,
+                &mut caches,
+                self.quirks_mode,
+                NeedsSelectorFlags::Yes,
+                MatchingForInvalidation::No,
+            );
+            let mut found = Vec::new();
+            let mut stack: Vec<NodeId> = self.document_element().into_iter().collect();
+            while let Some(id) = stack.pop() {
+                if !self.has_computed_style(id) {
+                    continue;
+                }
+                let element = scope.node(id);
+                let is_unmatched = rules.0.lookup(element, self.quirks_mode, None, |entry| {
+                    !matches_selector(&entry.selector, entry.offset, None, element, &mut context)
+                });
+                if !is_unmatched {
+                    found.push(id);
+                }
+                crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
             }
-            let element = WaveNode::new(id);
-            let is_unmatched = rules.0.lookup(element, self.quirks_mode, None, |entry| {
-                !matches_selector(&entry.selector, entry.offset, None, element, &mut context)
-            });
-            if !is_unmatched {
-                found.push(id);
-            }
-            crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
-        }
-        found
+            found
+        })
     }
 }
 

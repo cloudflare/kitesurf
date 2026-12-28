@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use html5ever::LocalName;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use kurbo::{Affine, Vec2};
 use wave_text::fonts::{FontFamilyRef, FontId, FontRegistry, FontStyle as WaveFontStyle, GenericFamily};
 use style::color::ColorSpace;
@@ -49,6 +49,9 @@ const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const SVG_SNAPSHOT_SEED: &str = "__ks_n_";
 const MAX_HOIST_BYTES: usize = 512 * 1024;
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_NESTED_SVG_DEPTH: u8 = 4;
+const MAX_NESTED_SVG_DOCS: u16 = 16;
 const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
 const SVG_RASTER_MAX_DIM: u32 = 600;
@@ -251,9 +254,40 @@ fn mentions_background(svg: &[u8]) -> bool {
     std::str::from_utf8(svg).is_ok_and(|text| text.contains(BACKGROUND))
 }
 
+thread_local! {
+    /// Live nested-SVG depth and total nested docs for the current top-level parse.
+    static NESTED_SVG_BUDGET: std::cell::Cell<(u8, u16)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Holds one level of nested-SVG depth; dropping it, including on a panic, frees the level.
+struct NestedSvgGuard;
+
+impl NestedSvgGuard {
+    fn enter() -> Option<Self> {
+        NESTED_SVG_BUDGET.with(|budget| {
+            let (depth, docs) = budget.get();
+            if depth >= MAX_NESTED_SVG_DEPTH || docs >= MAX_NESTED_SVG_DOCS {
+                return None;
+            }
+            budget.set((depth + 1, docs + 1));
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for NestedSvgGuard {
+    fn drop(&mut self) {
+        NESTED_SVG_BUDGET.with(|budget| {
+            let (depth, docs) = budget.get();
+            budget.set((depth.saturating_sub(1), docs));
+        });
+    }
+}
+
 /// The SVG that an SVG `<image>` draws. usvg keeps nothing but its tree, so a background is added
 /// by wrapping it in an SVG of the same size that fills itself first.
 fn nested_svg_kind(bytes: &[u8]) -> Option<usvg::ImageKind> {
+    let _budget = NestedSvgGuard::enter()?;
     let parsed = parse_svg_bytes(bytes, None, SvgRole::NestedImage).ok()?;
     let tree = parsed.tree;
     let Some(Rgba8([red, green, blue, alpha])) = parsed.background else {
@@ -296,11 +330,27 @@ fn svg_image_href_resolver(images: Option<&SvgImages>) -> usvg::ImageHrefResolve
             if mime == "image/svg+xml" && mentions_background(&data) {
                 return nested_svg_kind(&data);
             }
+            // usvg parses nested SVGs for both mimes, so the budget covers them.
+            let _budget = if matches!(mime, "image/svg+xml" | "text/plain") {
+                let guard = NestedSvgGuard::enter()?;
+                Some(guard)
+            } else {
+                None
+            };
             let kind =
                 usvg::ImageHrefResolver::default_data_resolver()(mime, data, opts, resolvers)?;
             validate_svg_image_kind(kind)
         }),
         resolve_string: Box::new(move |href, _, _| svg_image_kind_from_bytes(images?.get(href)?)),
+    }
+}
+
+/// An image href resolver that resolves nothing, so a parse never reads local files or loads
+/// images through a string href.
+pub(crate) fn no_image_href_resolver<'a>() -> usvg::ImageHrefResolver<'a> {
+    usvg::ImageHrefResolver {
+        resolve_data: Box::new(|_, _, _, _| None),
+        resolve_string: Box::new(|_, _, _| None),
     }
 }
 
@@ -344,7 +394,22 @@ fn split_var_arguments(input: &str) -> (&str, Option<&str>) {
     (input, None)
 }
 
+const MAX_VAR_DEPTH: usize = 32;
+const MAX_VAR_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_SVG_WRITE_NESTING: usize = 256;
+
 fn substitute_css_vars(input: &str, style: &ComputedValues) -> Option<String> {
+    substitute_css_vars_bounded(input, style, 0)
+}
+
+fn substitute_css_vars_bounded(
+    input: &str,
+    style: &ComputedValues,
+    depth: usize,
+) -> Option<String> {
+    if depth >= MAX_VAR_DEPTH || input.len() > MAX_VAR_OUTPUT_BYTES {
+        return None;
+    }
     if !input.contains("var(") {
         return Some(input.to_string());
     }
@@ -352,16 +417,25 @@ fn substitute_css_vars(input: &str, style: &ComputedValues) -> Option<String> {
     let mut rest = input;
     while let Some(position) = rest.find("var(") {
         out.push_str(&rest[..position]);
+        if out.len() > MAX_VAR_OUTPUT_BYTES {
+            return None;
+        }
         let after = &rest[position + 4..];
         let end = find_closing_paren(after)?;
         let inner = &after[..end];
         let (name, fallback) = split_var_arguments(inner);
         let resolved = custom_property_value(style, name.trim()).or_else(|| {
             let fallback = fallback?.trim();
-            substitute_css_vars(fallback, style)
+            substitute_css_vars_bounded(fallback, style, depth + 1)
         })?;
+        if out.len().saturating_add(resolved.len()) > MAX_VAR_OUTPUT_BYTES {
+            return None;
+        }
         out.push_str(&resolved);
         rest = &after[end + 1..];
+    }
+    if out.len().saturating_add(rest.len()) > MAX_VAR_OUTPUT_BYTES {
+        return None;
     }
     out.push_str(rest);
     Some(out)
@@ -414,31 +488,35 @@ pub(crate) fn choose_id_prefix(doc: &Document) -> String {
     PREFIX_CHOICES.set(PREFIX_CHOICES.get() + 1);
     let pool = doc.attr_pool();
     let strings = doc.strings();
-    let has_prefix = |prefix: &str| {
-        doc.iter_nodes().any(|(node, links)| {
-            if links.kind != NodeKind::Element {
-                return false;
+    let mut used = FxHashSet::default();
+    let mut seed_taken = false;
+    for (node, links) in doc.iter_nodes() {
+        if links.kind != NodeKind::Element {
+            continue;
+        }
+        let Some(element) = doc.element(node) else {
+            continue;
+        };
+        for attr in element.attrs(pool) {
+            if attr.ns != NamespaceId::None || &*attr.local != "id" {
+                continue;
             }
-            let Some(element) = doc.element(node) else {
-                return false;
-            };
-            element.attrs(pool).iter().any(|attr| {
-                attr.ns == NamespaceId::None
-                    && &*attr.local == "id"
-                    && strings.get(attr.value).starts_with(prefix)
-            })
-        })
-    };
-    if !has_prefix(SVG_SNAPSHOT_SEED) {
-        return SYNTHETIC_ID_PREFIX.to_string();
-    }
-    for suffix in 1u32.. {
-        let candidate = format!("__ks_n{suffix}_");
-        if !has_prefix(&candidate) {
-            return candidate;
+            let id = strings.get(attr.value);
+            seed_taken |= id.starts_with(SVG_SNAPSHOT_SEED);
+            if let Some(suffix) = id
+                .strip_prefix("__ks_n")
+                .and_then(|rest| rest.split('_').next())
+                .and_then(|n| n.parse::<u32>().ok())
+            {
+                used.insert(suffix);
+            }
         }
     }
-    SYNTHETIC_ID_PREFIX.to_string()
+    if !seed_taken && used.is_empty() {
+        return SYNTHETIC_ID_PREFIX.to_string();
+    }
+    let suffix = (1u32..).find(|n| !used.contains(n)).unwrap_or(1);
+    format!("__ks_n{suffix}_")
 }
 
 /// The synthetic id stamped on an SVG descendant that has no author id, which is the one at
@@ -613,19 +691,31 @@ pub(crate) fn parse_svg_image_data(
     parse_svg_bytes(data, fragment, SvgRole::Image)
 }
 
+/// Inflates a gzip payload into at most `cap` bytes, so a bomb cannot exhaust memory.
+fn decode_gzip_bounded(data: &[u8], cap: usize) -> Result<Vec<u8>, usvg::Error> {
+    let limit = (cap as u64).saturating_add(1);
+    let mut decoder = flate2::read::GzDecoder::new(data).take(limit);
+    let mut decoded = Vec::with_capacity(data.len().saturating_mul(2).min(cap));
+    decoder
+        .read_to_end(&mut decoded)
+        .map_err(|_| usvg::Error::MalformedGZip)?;
+    if decoded.len() > cap {
+        return Err(usvg::Error::MalformedGZip);
+    }
+    Ok(decoded)
+}
+
 fn parse_svg_bytes(
     data: &[u8],
     fragment: Option<&str>,
     role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
     let decompressed = if data.starts_with(&[0x1f, 0x8b]) {
-        let mut decoder = flate2::read::GzDecoder::new(data);
-        let mut decoded = Vec::with_capacity(data.len() * 2);
-        decoder
-            .read_to_end(&mut decoded)
-            .map_err(|_| usvg::Error::MalformedGZip)?;
-        Some(decoded)
+        Some(decode_gzip_bounded(data, MAX_SVG_BYTES)?)
     } else {
+        if data.len() > MAX_SVG_BYTES {
+            return Err(usvg::Error::ElementsLimitReached);
+        }
         None
     };
     let bytes = decompressed.as_deref().unwrap_or(data);
@@ -739,6 +829,9 @@ impl<'a> SvgWriter<'a> {
     }
 
     fn write_element(&mut self, node: NodeId, nesting: usize) {
+        if nesting >= MAX_SVG_WRITE_NESTING {
+            return;
+        }
         let Some(element) = self.doc.element(node) else {
             return;
         };
@@ -1726,8 +1819,17 @@ fn parse_svg_text_with_fonts(
     fragment: Option<&str>,
     role: SvgRole<'_>,
 ) -> Result<ParsedSvg, usvg::Error> {
+    if !matches!(role, SvgRole::NestedImage) {
+        NESTED_SVG_BUDGET.with(|budget| budget.set((0, 0)));
+    }
+    if crate::dom::xml_document::check_entity_declarations(text).is_err()
+        || crate::dom::xml_document::nesting_bound(text) > crate::dom::xml_document::MAX_NESTING
+    {
+        return Err(usvg::Error::ElementsLimitReached);
+    }
     let xml_options = roxmltree::ParsingOptions {
         allow_dtd: true,
+        nodes_limit: 200_000,
         ..Default::default()
     };
     let doc = roxmltree::Document::parse_with_options(text, xml_options)
@@ -1940,5 +2042,130 @@ mod tests {
         assert_eq!(image.background, Some(Rgba8([0, 0, 255, 255])));
         let inline = parse_svg_data(source.as_bytes(), Some("t")).expect("parse");
         assert_eq!(inline.background, None);
+    }
+
+    /// An SVG that embeds the next one as an `image/svg+xml` data URI, `levels` deep.
+    fn nested_svg(levels: usize) -> Vec<u8> {
+        let mut svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
+            <rect width='10' height='10' fill='blue'/></svg>"
+            .to_vec();
+        for _ in 0..levels {
+            let encoded: String = svg.iter().map(|b| format!("%{b:02x}")).collect();
+            svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' \
+                 style='background:red'><image width='10' height='10' \
+                 href='data:image/svg+xml,{encoded}'/></svg>"
+            )
+            .into_bytes();
+        }
+        svg
+    }
+
+    #[test]
+    fn gzip_payload_past_the_svg_cap_is_rejected() {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let zeros = vec![b' '; super::MAX_SVG_BYTES + 1];
+        encoder.write_all(&zeros).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(
+            bomb.len() < super::MAX_SVG_BYTES / 100,
+            "bomb compresses: {}",
+            bomb.len()
+        );
+        assert!(parse_svg_data(&bomb, None).is_err());
+    }
+
+    #[test]
+    fn nested_svg_data_uris_stop_at_the_parse_budget() {
+        let depth = usize::from(super::MAX_NESTED_SVG_DEPTH);
+        let deep = nested_svg(depth + 4);
+        let parsed = parse_svg_data(&deep, None).expect("parse");
+        assert_eq!(parsed.background, None);
+        let (live_depth, docs) = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
+        assert_eq!(live_depth, 0);
+        assert_eq!(docs, u16::from(super::MAX_NESTED_SVG_DEPTH));
+    }
+
+    /// An SVG without a background that embeds the next one as a data URI, `levels` deep.
+    fn nested_svg_without_background(levels: usize) -> Vec<u8> {
+        let mut svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
+            <rect width='10' height='10' fill='blue'/></svg>"
+            .to_vec();
+        for _ in 0..levels {
+            let encoded: String = svg.iter().map(|b| format!("%{b:02x}")).collect();
+            svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>\
+                 <image width='10' height='10' href='data:image/svg+xml,{encoded}'/></svg>"
+            )
+            .into_bytes();
+        }
+        svg
+    }
+
+    #[test]
+    fn nested_data_svgs_without_a_background_stop_at_the_parse_budget() {
+        let depth = usize::from(super::MAX_NESTED_SVG_DEPTH);
+        let deep = nested_svg_without_background(depth + 4);
+        let parsed = parse_svg_data(&deep, None).expect("parse");
+        assert_eq!(parsed.background, None);
+        let (live_depth, docs) = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
+        assert_eq!(live_depth, 0);
+        assert_eq!(docs, u16::from(super::MAX_NESTED_SVG_DEPTH));
+    }
+
+    fn count_images(group: &usvg::Group) -> usize {
+        group
+            .children()
+            .iter()
+            .map(|node| match node {
+                usvg::Node::Image(_) => 1,
+                usvg::Node::Group(group) => count_images(group),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn many_png_data_images_all_resolve() {
+        let png = crate::paint::png_fast::encode_png_rgba(&[255u8; 8 * 8 * 4], 8, 8)
+            .expect("png encodes");
+        let encoded: String = png.iter().map(|b| format!("%{b:02x}")).collect();
+        let images: String = (0..20)
+            .map(|i| {
+                format!("<image x='{i}' width='8' height='8' href='data:image/png,{encoded}'/>")
+            })
+            .collect();
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='10'>{images}</svg>"
+        );
+        let parsed = parse_svg_data(svg.as_bytes(), None).expect("parse");
+        assert_eq!(count_images(parsed.tree.root()), 20);
+        let (live_depth, docs) = super::NESTED_SVG_BUDGET.with(|budget| budget.get());
+        assert_eq!(live_depth, 0);
+        assert_eq!(docs, 0);
+    }
+
+    #[test]
+    fn nesting_past_the_xml_bound_is_rejected() {
+        let depth = crate::dom::xml_document::MAX_NESTING + 1;
+        let deep = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'>{}{}</svg>",
+            "<g>".repeat(depth),
+            "</g>".repeat(depth),
+        );
+        assert!(parse_svg_data(deep.as_bytes(), None).is_err());
+    }
+
+    #[test]
+    fn synthetic_id_prefix_skips_ids_an_author_already_used() {
+        let used = wave_dom::Document::from_html(
+            "<svg><g id='__ks_n_0'/><g id='__ks_n1_'/><g id='__ks_n2_'/></svg>",
+        );
+        assert_eq!(super::choose_id_prefix(&used), "__ks_n3_");
+        let numbered = wave_dom::Document::from_html("<svg><g id='__ks_n1_'/></svg>");
+        assert_eq!(super::choose_id_prefix(&numbered), "__ks_n2_");
+        let plain = wave_dom::Document::from_html("<p>x</p>");
+        assert_eq!(super::choose_id_prefix(&plain), super::SYNTHETIC_ID_PREFIX);
     }
 }

@@ -27,6 +27,7 @@ enum Case {
     Capitalize,
 }
 
+const MAX_INNER_TEXT_DEPTH: usize = 256;
 enum Item {
     Text {
         data: String,
@@ -101,7 +102,7 @@ pub(crate) fn inner_text(
         },
     );
     let mut items = Vec::new();
-    collect_children(doc, node_id, ctx, &mut items);
+    collect_children(doc, node_id, ctx, &mut items, 0);
     Some(resolve(&items))
 }
 
@@ -151,8 +152,8 @@ fn is_replaced_host(name: &LocalName) -> bool {
         || *name == local_name!("template")
 }
 
-fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
-    if doc.links(id).is_none() {
+fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>, depth: usize) {
+    if depth >= MAX_INNER_TEXT_DEPTH || doc.links(id).is_none() {
         return;
     }
     let own_name = doc.element(id).map(|e| e.local_name.clone());
@@ -211,7 +212,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
             || name == local_name!("optgroup")
         {
             out.push(Item::Required(1));
-            collect_children(doc, cid, child_ctx, out);
+            collect_children(doc, cid, child_ctx, out, depth + 1);
             out.push(Item::Required(1));
             continue;
         }
@@ -222,7 +223,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
             .unwrap_or((DisplayOutside::Inline, DisplayInside::Flow));
         if outside == DisplayOutside::None {
             if inside == DisplayInside::Contents {
-                collect_children(doc, cid, child_ctx, out);
+                collect_children(doc, cid, child_ctx, out, depth + 1);
             }
             continue;
         }
@@ -230,7 +231,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
         // Hidden visibility suppresses this element's text, but descendants can restore it.
         if !child_ctx.visible {
             if !replaced {
-                collect_children(doc, cid, child_ctx, out);
+                collect_children(doc, cid, child_ctx, out, depth + 1);
             }
             continue;
         }
@@ -240,7 +241,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
         }
         if name == local_name!("p") {
             out.push(Item::Required(2));
-            collect_children(doc, cid, child_ctx, out);
+            collect_children(doc, cid, child_ctx, out, depth + 1);
             out.push(Item::Required(2));
             continue;
         }
@@ -255,7 +256,7 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
                 out.push(Item::CellTab);
             }
             saw_cell = true;
-            collect_children(doc, cid, child_ctx, out);
+            collect_children(doc, cid, child_ctx, out, depth + 1);
             continue;
         }
         if is_row {
@@ -263,13 +264,13 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
                 out.push(Item::HardBreak);
             }
             saw_row = true;
-            collect_children(doc, cid, child_ctx, out);
+            collect_children(doc, cid, child_ctx, out, depth + 1);
             continue;
         }
         let is_atomic = outside == DisplayOutside::Inline && inside != DisplayInside::Flow;
         if is_atomic {
             let mut inner = Vec::new();
-            collect_children(doc, cid, child_ctx, &mut inner);
+            collect_children(doc, cid, child_ctx, &mut inner, depth + 1);
             out.push(Item::Atomic(inner));
             continue;
         }
@@ -284,11 +285,11 @@ fn collect_children(doc: &Document, id: NodeId, ctx: Ctx, out: &mut Vec<Item>) {
         if required > 0 {
             out.push(Item::Required(required));
             if !replaced {
-                collect_children(doc, cid, child_ctx, out);
+                collect_children(doc, cid, child_ctx, out, depth + 1);
             }
             out.push(Item::Required(required));
         } else if !replaced {
-            collect_children(doc, cid, child_ctx, out);
+            collect_children(doc, cid, child_ctx, out, depth + 1);
         }
     }
 }
@@ -375,7 +376,10 @@ impl Resolver {
         Some('\n')
     }
 
-    fn run(&mut self, items: &[Item]) {
+    fn run(&mut self, items: &[Item], depth: usize) {
+        if depth >= MAX_INNER_TEXT_DEPTH {
+            return;
+        }
         for item in items {
             match item {
                 Item::Required(n) => {
@@ -394,7 +398,7 @@ impl Resolver {
                     self.flush_breaks();
                     self.flush_space();
                     let mut sub = Resolver::new();
-                    sub.run(inner);
+                    sub.run(inner, depth + 1);
                     if let Some(c) = sub.last_char {
                         self.last_char = Some(c);
                     }
@@ -425,6 +429,6 @@ impl Resolver {
 
 fn resolve(items: &[Item]) -> String {
     let mut r = Resolver::new();
-    r.run(items);
+    r.run(items, 0);
     r.out
 }

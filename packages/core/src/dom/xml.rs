@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use rustc_hash::FxHashSet;
 use wasm_bindgen::prelude::*;
 use wave_dom::element::{AttrEntry, ElementData, NamespaceId};
 use wave_dom::{Document, NodeId, NodeKind};
@@ -58,7 +59,7 @@ struct XmlWriter<'a> {
     // Generated prefixes count up from ns1 across the whole call rather than per element, as
     // Chrome's do, so siblings get ns1 and ns2.
     next_prefix: u32,
-    entered: Vec<NodeId>,
+    entered: FxHashSet<NodeId>,
     out: String,
 }
 
@@ -141,13 +142,16 @@ impl<'a> XmlWriter<'a> {
     // A prefix in scope for `ns`, other than the default namespace, that no inner declaration has
     // rebound to something else.
     fn prefix_for(&self, ns: &str) -> Option<Cow<'a, str>> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|(bound, bound_ns)| {
-                !bound.is_empty() && *bound_ns == ns && self.namespace_of(bound) == Some(ns)
-            })
-            .map(|(bound, _)| bound.clone())
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for (bound, bound_ns) in self.bindings.iter().rev() {
+            if bound.is_empty() || !seen.insert(bound) {
+                continue;
+            }
+            if *bound_ns == ns {
+                return Some(bound.clone());
+            }
+        }
+        None
     }
 
     fn name(&mut self, prefix: &str, local: &str) {
@@ -408,7 +412,7 @@ impl DomHandle {
             scripted: &scripted,
             bindings: vec![(Cow::Borrowed("xml"), XML_NS)],
             next_prefix: 1,
-            entered: Vec::new(),
+            entered: FxHashSet::default(),
             out: String::new(),
         };
         writer.write(internal_id)

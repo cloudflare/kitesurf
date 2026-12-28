@@ -32,6 +32,10 @@ pub(crate) struct SharedSvg {
     tree: OnceCell<Option<Arc<usvg::Tree>>>,
 }
 
+fn has_image_references(text: &str) -> bool {
+    text.contains("<image") || text.contains("<feImage")
+}
+
 fn parse(source: &str, images: &SvgImages) -> Option<Arc<usvg::Tree>> {
     #[cfg(test)]
     TREES.set(TREES.get() + 1);
@@ -41,7 +45,7 @@ fn parse(source: &str, images: &SvgImages) -> Option<Arc<usvg::Tree>> {
 impl SharedSvg {
     fn new(source: &SvgSource, id_prefix: &str, images: &SvgImages) -> Self {
         let text = source.text.as_str();
-        let has_images = text.contains("<image");
+        let has_images = has_image_references(text);
         // Only the document has the bytes of other images, and it is not at hand when the SVG is
         // drawn.
         let tree = has_images.then(|| parse(text, images));
@@ -128,10 +132,17 @@ impl InlineSvgs {
         images: &SvgImages,
     ) -> Option<Rc<SharedSvg>> {
         self.outdated.remove(&root);
-        let known = self.by_source.get(&*source.text).cloned();
+        let has_images = has_image_references(&source.text);
+        let known = if has_images {
+            None
+        } else {
+            self.by_source.get(&*source.text).cloned()
+        };
         let svg = known.unwrap_or_else(|| {
             let svg = Rc::new(SharedSvg::new(&source, id_prefix, images));
-            self.by_source.insert(svg.source.clone(), svg.clone());
+            if !has_images {
+                self.by_source.insert(svg.source.clone(), svg.clone());
+            }
             svg
         });
         let old = self.shown.get(&root);

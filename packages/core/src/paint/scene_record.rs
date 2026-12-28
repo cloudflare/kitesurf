@@ -27,7 +27,10 @@ const OP_BOX_SHADOW: usize = 6;
 
 const OP_KIND_COUNT: usize = 7;
 
+/// Largest box-shadow parameter written to KSC0; a CSS length can overflow f32.
+const MAX_SHADOW_PARAM: f64 = 1e5;
 const MAX_RAW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GLYPH_OUTLINE_BYTES: usize = 32 * 1024 * 1024;
 const MIN_WEBP_IMAGE_BYTES: usize = 4096;
 
 pub const HEADER_MAGIC: [u8; 4] = *b"KSC0";
@@ -231,6 +234,7 @@ pub struct RecordingScene {
     fonts: Vec<(FontKey, FontMeta)>,
     images: FxHashMap<u64, ImageInfo>,
     image_rgba_bytes_total: usize,
+    glyph_outline_bytes: usize,
     glyph_outlines: FxHashMap<(u32, u32), Vec<u8>>,
     glyph_seen: GlyphSeen,
     font_bytes: FxHashMap<u64, (Blob<u8>, u32)>,
@@ -286,6 +290,7 @@ impl RecordingScene {
             fonts: Vec::new(),
             images: FxHashMap::default(),
             image_rgba_bytes_total: 0,
+            glyph_outline_bytes: 0,
             glyph_outlines: FxHashMap::default(),
             glyph_seen: GlyphSeen::default(),
             font_bytes: FxHashMap::default(),
@@ -491,6 +496,7 @@ impl RecordingScene {
         self.images.clear();
         self.image_rgba_bytes_total = 0;
         self.glyph_outlines.clear();
+        self.glyph_outline_bytes = 0;
         self.glyph_seen.fonts.clear();
         self.font_bytes.clear();
         self.font_tables.fonts.clear();
@@ -513,6 +519,7 @@ impl RecordingScene {
         }
         if self.glyph_outlines.capacity() > RETAINED_MAP_CAPACITY {
             self.glyph_outlines = FxHashMap::default();
+            self.glyph_outline_bytes = 0;
         }
         if self.images.capacity() > RETAINED_MAP_CAPACITY {
             self.images = FxHashMap::default();
@@ -553,6 +560,7 @@ impl RecordingScene {
     pub fn drain_glyph_outlines(&mut self) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.glyph_outlines.len());
         let outlines = std::mem::take(&mut self.glyph_outlines);
+        self.glyph_outline_bytes = 0;
         for ((font_id, glyph_id), path_bytes) in outlines {
             let stable = self.font_stable_hash(font_id);
             let wire_hash = mix64(stable, glyph_id);
@@ -1427,6 +1435,16 @@ impl RecordingScene {
             return;
         }
         let path_bytes = extract_glyph_outline(font, coords, glyph_id).unwrap_or_default();
+        self.store_glyph_outline(key, path_bytes);
+    }
+
+    fn store_glyph_outline(&mut self, key: (u32, u32), path_bytes: Vec<u8>) {
+        let total = self.glyph_outline_bytes.saturating_add(path_bytes.len());
+        if total > MAX_GLYPH_OUTLINE_BYTES {
+            self.glyph_outlines.insert(key, Vec::new());
+            return;
+        }
+        self.glyph_outline_bytes = total;
         self.glyph_outlines.insert(key, path_bytes);
     }
 
@@ -2195,6 +2213,17 @@ impl anyrender::PaintScene for RecordingScene {
         color: Color,
         kind: BoxShadowKind,
     ) {
+        // A CSS length can overflow f32; keep the wire finite and bounded.
+        let clamp = |v: f64| {
+            if v.is_finite() {
+                v.clamp(-MAX_SHADOW_PARAM, MAX_SHADOW_PARAM)
+            } else {
+                0.0
+            }
+        };
+        let (offset_x, offset_y) = (clamp(offset.x), clamp(offset.y));
+        let spread = clamp(spread);
+        let std_dev = clamp(std_dev);
         self.tag(TAG_BOX_SHADOW, OP_BOX_SHADOW);
         self.w_transform(transform);
         let r = box_shape.rect;
@@ -2211,8 +2240,8 @@ impl anyrender::PaintScene for RecordingScene {
             self.w_f32(v.x as f32);
             self.w_f32(v.y as f32);
         }
-        self.w_f32(offset.x as f32);
-        self.w_f32(offset.y as f32);
+        self.w_f32(offset_x as f32);
+        self.w_f32(offset_y as f32);
         self.w_f32(spread as f32);
         self.w_f32(std_dev as f32);
         self.w_rgba8(color.to_rgba8());
@@ -2741,6 +2770,23 @@ mod tests {
     }
 
     #[test]
+    fn glyph_outline_bytes_refuses_past_the_limit_and_resets() {
+        let mut scene = RecordingScene::new();
+        scene.glyph_outline_bytes = MAX_GLYPH_OUTLINE_BYTES - 3;
+        scene.store_glyph_outline((1, 1), vec![0; 4]);
+        assert_eq!(scene.glyph_outlines.get(&(1, 1)).map(Vec::len), Some(0));
+        assert_eq!(scene.glyph_outline_bytes, MAX_GLYPH_OUTLINE_BYTES - 3);
+        scene.store_glyph_outline((1, 2), vec![0; 3]);
+        assert_eq!(scene.glyph_outlines.get(&(1, 2)).map(Vec::len), Some(3));
+        assert_eq!(scene.glyph_outline_bytes, MAX_GLYPH_OUTLINE_BYTES);
+        scene.drain_glyph_outlines();
+        assert_eq!(scene.glyph_outline_bytes, 0);
+        scene.glyph_outline_bytes = 5;
+        scene.reset_page();
+        assert_eq!(scene.glyph_outline_bytes, 0);
+    }
+
+    #[test]
     fn a_named_path_is_copied_as_it_was_written() {
         let mut path = kurbo::BezPath::new();
         path.move_to((1.0, 1.0));
@@ -2878,6 +2924,91 @@ mod tests {
             !is_pure_skew(Affine::new([1.0, 0.3, 0.2, 1.0, 0.0, 0.0])),
             "a vertical shear is not something a terminal can drop"
         );
+    }
+
+    #[test]
+    fn box_shadow_parameters_are_clamped_and_finite() {
+        use crate::paint::scene_decode::{
+            decode, DecodedBoxShadow, DecodedCap, DecodedFillRule, DecodedJoin, DecodedPaint,
+            DecodedPathEl, DecodedTransform, SceneVisitor,
+        };
+        #[derive(Default)]
+        struct CaptureShadow(Option<DecodedBoxShadow>);
+        impl SceneVisitor for CaptureShadow {
+            fn on_push_layer(
+                &mut self,
+                _: u8,
+                _: u8,
+                _: f32,
+                _: DecodedTransform,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {}
+            fn on_pop_layer(&mut self) {}
+            fn on_fill(
+                &mut self,
+                _: DecodedFillRule,
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            #[allow(
+                clippy::too_many_arguments,
+                reason = "Matches the KSC0 Stroke visitor payload."
+            )]
+            fn on_stroke(
+                &mut self,
+                _: f32,
+                _: f32,
+                _: DecodedCap,
+                _: DecodedJoin,
+                _: f32,
+                _: &[f32],
+                _: DecodedTransform,
+                _: Option<DecodedTransform>,
+                _: DecodedPaint,
+                _: &[DecodedPathEl],
+            ) {
+            }
+            fn on_glyph_run(
+                &mut self,
+                _: u32,
+                _: f32,
+                _: &[i16],
+                _: DecodedTransform,
+                _: DecodedPaint,
+                _: &[(u32, f32, f32)],
+            ) {
+            }
+            fn on_box_shadow(&mut self, _: DecodedTransform, shadow: &DecodedBoxShadow) {
+                self.0 = Some(*shadow);
+            }
+        }
+        let record = |offset: Vec2, std_dev: f64| {
+            let mut scene = RecordingScene::for_replay();
+            scene.draw_box_shadow(
+                Affine::IDENTITY,
+                &kurbo::RoundedRect::from_rect(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0).into(),
+                offset,
+                0.0,
+                std_dev,
+                Color::from_rgba8(0, 0, 0, 255),
+                BoxShadowKind::Outset,
+            );
+            let framed = scene.finish_framed();
+            let mut vis = CaptureShadow::default();
+            decode(&framed, &mut vis).expect("decode");
+            vis.0.expect("box shadow captured")
+        };
+        let bad = record(Vec2::new(f64::NAN, 1.0), f64::INFINITY);
+        assert_eq!(bad.offset, (0.0, 1.0));
+        assert_eq!(bad.std_dev, 0.0);
+        assert!(bad.offset.0.is_finite() && bad.offset.1.is_finite());
+        assert!(bad.spread.is_finite() && bad.std_dev.is_finite());
+        assert_eq!(record(Vec2::ZERO, 8.0).std_dev, 8.0);
     }
 
     #[test]

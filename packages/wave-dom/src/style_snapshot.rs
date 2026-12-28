@@ -17,7 +17,7 @@ use style::servo::selector_parser::ServoElementSnapshot;
 use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
-use crate::stylo_bridge::{DocGuard, WaveNode};
+use crate::stylo_bridge::with_doc;
 use crate::{Document, NamespaceId, NodeId, NodeKind, NODE_HANDLED_SNAPSHOT, NODE_HAS_SNAPSHOT};
 
 #[cfg(test)]
@@ -418,6 +418,19 @@ impl Document {
         self.finish_style_snapshots(snapshots);
     }
 
+    /// Make the next pass restyle everything after a cascade that panicked. The snapshots it had
+    /// taken are gone, so the flags that promise Stylo one are cleared on every node.
+    pub fn recover_from_style_panic(&mut self) {
+        self.style_snapshots = None;
+        let nodes: Vec<NodeId> = self.iter_nodes().map(|(node, _)| node).collect();
+        for node in nodes {
+            if let Some(links) = self.links_mut(node) {
+                links.clear_flags(NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT);
+            }
+        }
+        self.full_restyle_needed = true;
+    }
+
     pub(crate) fn drop_style_snapshot(&mut self, node: NodeId) {
         let had = self
             .links_mut(node)
@@ -470,107 +483,108 @@ impl Document {
         if snapshot_map.is_empty() || !self.has_relative_selectors() {
             return;
         }
-        let _doc_guard = DocGuard::set(self);
-        let quirks_mode = self.stylist.quirks_mode();
-        let snapshots = Snapshots::new(snapshot_map);
-        for (opaque, snapshot) in snapshot_map.iter() {
-            let Some(node) = u32::try_from(opaque.id()).ok().and_then(NodeId::from_raw) else {
-                continue;
-            };
-            if self.links(node).is_none() {
-                continue;
-            }
-            let Some(element) = WaveNode::new(node).as_element() else {
-                continue;
-            };
-            let state_changes = snapshot
-                .state
-                .map_or_else(ElementState::empty, |state| state ^ element.state());
-            let has_attrs = snapshot.has_attrs();
-            let snapshot_id = if has_attrs { snapshot.id_attr() } else { None };
-            RelativeSelectorInvalidator {
-                element,
-                quirks_mode,
-                snapshots: Some(&snapshots),
-                invalidated: |anchor, result| {
-                    if result.has_invalidated_self()
-                        || result.has_invalidated_descendants()
-                        || result.has_invalidated_siblings()
-                    {
-                        anchor.mark_ancestors_dirty();
-                    }
-                },
-                sibling_traversal_map: SiblingTraversalMap::default(),
-            }
-            .invalidate_relative_selectors_for_this(
-                &self.stylist,
-                |element, scope, data, quirks_mode, collector| {
-                    let map = data.relative_selector_invalidation_map();
-                    if let Some(id) = element.id_str() {
-                        for dep in map
-                            .id_to_selector
-                            .get_str(id, quirks_mode)
-                            .into_iter()
-                            .flatten()
+        with_doc(self, |scope| {
+            let quirks_mode = self.stylist.quirks_mode();
+            let snapshots = Snapshots::new(snapshot_map);
+            for (opaque, snapshot) in snapshot_map.iter() {
+                let Some(node) = u32::try_from(opaque.id()).ok().and_then(NodeId::from_raw) else {
+                    continue;
+                };
+                if self.links(node).is_none() {
+                    continue;
+                }
+                let Some(element) = scope.node(node).as_element() else {
+                    continue;
+                };
+                let state_changes = snapshot
+                    .state
+                    .map_or_else(ElementState::empty, |state| state ^ element.state());
+                let has_attrs = snapshot.has_attrs();
+                let snapshot_id = if has_attrs { snapshot.id_attr() } else { None };
+                RelativeSelectorInvalidator {
+                    element,
+                    quirks_mode,
+                    snapshots: Some(&snapshots),
+                    invalidated: |anchor, result| {
+                        if result.has_invalidated_self()
+                            || result.has_invalidated_descendants()
+                            || result.has_invalidated_siblings()
                         {
-                            collector.add_dependency(dep, *element, scope);
+                            anchor.mark_ancestors_dirty();
                         }
-                    }
-                    if let Some(id) = snapshot_id {
-                        for dep in map
-                            .id_to_selector
-                            .get(id, quirks_mode)
-                            .into_iter()
-                            .flatten()
-                        {
-                            collector.add_dependency(dep, *element, scope);
-                        }
-                    }
-                    let mut each_class = |class: &AtomIdent| {
-                        for dep in map
-                            .class_to_selector
-                            .get(class, quirks_mode)
-                            .into_iter()
-                            .flatten()
-                        {
-                            collector.add_dependency(dep, *element, scope);
-                        }
-                    };
-                    element.each_class(&mut each_class);
-                    if has_attrs {
-                        snapshot.each_class(&mut each_class);
-                    }
-                    let mut each_attr = |name: &style::LocalName| {
-                        for dep in map
-                            .other_attribute_affecting_selectors
-                            .get(name)
-                            .into_iter()
-                            .flatten()
-                        {
-                            collector.add_dependency(dep, *element, scope);
-                        }
-                    };
-                    element.each_attr_name(&mut each_attr);
-                    snapshot.each_attr_changed(&mut each_attr);
-                    if state_changes.is_empty() {
-                        return;
-                    }
-                    map.state_affecting_selectors.lookup_with_additional(
-                        *element,
-                        quirks_mode,
-                        None,
-                        &[],
-                        state_changes,
-                        |dep| {
-                            if dep.state.intersects(state_changes) {
-                                collector.add_dependency(&dep.dep, *element, scope);
+                    },
+                    sibling_traversal_map: SiblingTraversalMap::default(),
+                }
+                .invalidate_relative_selectors_for_this(
+                    &self.stylist,
+                    |element, scope, data, quirks_mode, collector| {
+                        let map = data.relative_selector_invalidation_map();
+                        if let Some(id) = element.id_str() {
+                            for dep in map
+                                .id_to_selector
+                                .get_str(id, quirks_mode)
+                                .into_iter()
+                                .flatten()
+                            {
+                                collector.add_dependency(dep, *element, scope);
                             }
-                            true
-                        },
-                    );
-                },
-            );
-        }
+                        }
+                        if let Some(id) = snapshot_id {
+                            for dep in map
+                                .id_to_selector
+                                .get(id, quirks_mode)
+                                .into_iter()
+                                .flatten()
+                            {
+                                collector.add_dependency(dep, *element, scope);
+                            }
+                        }
+                        let mut each_class = |class: &AtomIdent| {
+                            for dep in map
+                                .class_to_selector
+                                .get(class, quirks_mode)
+                                .into_iter()
+                                .flatten()
+                            {
+                                collector.add_dependency(dep, *element, scope);
+                            }
+                        };
+                        element.each_class(&mut each_class);
+                        if has_attrs {
+                            snapshot.each_class(&mut each_class);
+                        }
+                        let mut each_attr = |name: &style::LocalName| {
+                            for dep in map
+                                .other_attribute_affecting_selectors
+                                .get(name)
+                                .into_iter()
+                                .flatten()
+                            {
+                                collector.add_dependency(dep, *element, scope);
+                            }
+                        };
+                        element.each_attr_name(&mut each_attr);
+                        snapshot.each_attr_changed(&mut each_attr);
+                        if state_changes.is_empty() {
+                            return;
+                        }
+                        map.state_affecting_selectors.lookup_with_additional(
+                            *element,
+                            quirks_mode,
+                            None,
+                            &[],
+                            state_changes,
+                            |dep| {
+                                if dep.state.intersects(state_changes) {
+                                    collector.add_dependency(&dep.dep, *element, scope);
+                                }
+                                true
+                            },
+                        );
+                    },
+                );
+            }
+        });
     }
 }
 

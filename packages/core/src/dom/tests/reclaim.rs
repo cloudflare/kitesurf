@@ -37,13 +37,10 @@ fn entries(out: &[u32]) -> (u32, Vec<(u32, u32, Vec<u32>)>) {
 
 fn mark_pending_image(dom: &DomHandle, node: u32) {
     let internal = dom.resolve_node_id(node).expect("image node");
-    let url: std::sync::Arc<str> = "https://test.example/pending.png".into();
+    assert!(dom.set_attribute(node, "src", "https://test.example/pending.png"));
     let mut doc = dom.doc.borrow_mut();
-    doc.image_node_urls.insert(internal, url.clone());
-    doc.pending_images
-        .entry(url.as_ref().to_string())
-        .or_default()
-        .insert(internal);
+    doc.load_image_for_node(internal);
+    assert!(doc.node_has_pending_image(internal));
 }
 
 #[test]
@@ -150,8 +147,11 @@ fn drop_detached_roots_frees_subtrees_and_retires_handles() {
         "<body><div id=connected></div></body>",
         "https://test.example/",
     );
-    let baseline = dom.node_count();
     let connected = id(&dom, "#connected");
+    // The first parse makes the scratch root that the document keeps for later ones.
+    let warm_up = format!(r#"[{{"kind":"setInnerHtml","node":{connected},"html":""}}]"#);
+    dom.apply_ops(&warm_up).expect("empty markup applied");
+    let baseline = dom.node_count();
     assert!(dom.drop_detached_roots(vec![connected]).is_empty());
     assert!(dom.resolve_node_id(connected).is_some());
 

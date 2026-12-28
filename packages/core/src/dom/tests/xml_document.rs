@@ -353,6 +353,30 @@ fn the_nesting_bound_counts_the_deepest_literal_once_per_expansion() {
 }
 
 #[test]
+fn entities_that_expand_without_a_limit_are_rejected() {
+    let nested = "[<!ENTITY a 'xx'><!ENTITY b '&a;&a;'>]><r>&b;</r>";
+    let huge = format!(
+        "[<!ENTITY a '{}'>]><r>{}</r>",
+        "x".repeat(64 * 1024),
+        "&a;".repeat(1024)
+    );
+    for subset in [nested, huge.as_str()] {
+        for before in ["", "\u{feff}", "<!-- <!DOCTYPE r> -->"] {
+            assert!(!well_formed(&format!("{before}<!DOCTYPE r {subset}")));
+        }
+    }
+    assert!(!well_formed(
+        "<!DOCTYPE r [<!--> \" --><!ENTITY a \"xx\"><!ENTITY b \"&a;\">]><r>&b;</r>"
+    ));
+    assert!(!well_formed(
+        "<!DOCTYPE r [<!ENTITY a '&#38;b;'>]><r>&a;</r>"
+    ));
+    assert!(well_formed(
+        "<!DOCTYPE r [<!ENTITY nbsp '&#160;'><!ENTITY ns 'http://www.w3.org/2000/svg'>]><r x='&ns;'>&nbsp;</r>"
+    ));
+}
+
+#[test]
 fn an_xml_prefix_declaration_keeps_its_namespace() {
     let dom = parse("<r xmlns:xml='http://www.w3.org/XML/1998/namespace'/>");
     assert_eq!(

@@ -144,7 +144,8 @@ pub(crate) fn rewrite_legacy_widget_pseudo_rules(css: &str, thumb_at: &[usize]) 
         }
         let selector = css[seg_start..brace].trim();
         let body_start = brace + 1;
-        let Some(rel_end) = css[body_start..].find('}') else {
+        // A nested rule ends the body too, so that nested thumbs do not each scan the whole sheet.
+        let Some(rel_end) = css[body_start..].find(['}', '{']) else {
             break;
         };
         let body = &css[body_start..body_start + rel_end];
@@ -270,5 +271,25 @@ mod tests {
             rewrite_legacy_widget_pseudo_rules("a { color: red }", &[]),
             None
         );
+    }
+
+    #[test]
+    fn nested_thumb_rules_without_a_colour_add_nothing() {
+        let css = "::-webkit-slider-thumb{".repeat(2_000) + "}";
+        let scan = SheetScan::of(&css);
+        assert_eq!(scan.thumb_at.len(), 2_000);
+        assert_eq!(
+            rewrite_legacy_widget_pseudo_rules(&css, &scan.thumb_at),
+            None
+        );
+    }
+
+    #[test]
+    fn thumb_rule_inside_media_is_rewritten() {
+        let css = "@media (min-width: 1px) { input::-webkit-slider-thumb \
+            { background-color: red; } }";
+        let scan = SheetScan::of(css);
+        let out = rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at).expect("rewrite");
+        assert!(out.ends_with("\ninput { accent-color: red; }"), "{out}");
     }
 }

@@ -26,8 +26,6 @@ mod js;
 mod json_js;
 #[cfg(target_arch = "wasm32")]
 mod boa_code_store;
-#[cfg(any(target_arch = "wasm32", test))]
-mod small_alloc;
 #[cfg(target_arch = "wasm32")]
 mod swap_alloc;
 
@@ -882,6 +880,9 @@ pub struct DomHandle {
     /// Elements whose aria-hidden the accessibility tree dropped because they held focus. Chrome
     /// keeps such an element exposed after focus moves on, for as long as the document lives.
     pub(crate) ax_discarded_aria_hidden: RefCell<HashSet<u32>>,
+    /// Shadow roots that the parser attached from declarative templates. The DOM shim must claim
+    /// each one through `attachShadow`, which records its mode, before the page can see it.
+    pub(crate) pending_declarative_roots: RefCell<rustc_hash::FxHashSet<wave_dom::NodeId>>,
     /// The document URL; relative URLs resolve against it.
     base_url: String,
     /// Whether the page's scripts run in this document, which decides how `<noscript>` parses,
@@ -1317,6 +1318,7 @@ impl DomHandle {
             doc: Rc::new(RefCell::new(doc)),
             node_handles: Rc::new(RefCell::new(node_handles)),
             ax_discarded_aria_hidden: RefCell::default(),
+            pending_declarative_roots: RefCell::default(),
             base_url: resolved_base,
             scripting,
             layout_dirty: LayoutDirty::new(),
@@ -1769,7 +1771,6 @@ impl DomHandle {
             Err(_) => {
                 self.cascade_panicked.set(true);
                 if let Ok(mut d) = self.doc.try_borrow_mut() {
-                    d.clear_style_snapshots();
                     d.recover_from_layout_panic();
                 }
             }

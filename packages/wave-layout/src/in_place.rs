@@ -50,6 +50,7 @@ impl LayoutEngine {
         dirty: &DirtyNodes<'_>,
         changes: &[ChildChange],
     ) -> bool {
+        self.in_place_changed = false;
         let is_plain_page =
             self.round_grid.is_none() && !self.boxes.uses_anchors() && !doc.has_unplaced_change();
         if !is_plain_page {
@@ -83,6 +84,7 @@ impl LayoutEngine {
         self.fragments.drop_undo_log();
         self.cache_hits = 0;
         self.cache_misses = 0;
+        self.in_place_changed = false;
         true
     }
 
