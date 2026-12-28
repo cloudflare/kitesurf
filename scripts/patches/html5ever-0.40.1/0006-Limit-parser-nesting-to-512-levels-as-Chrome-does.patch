@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 28 Dec 2026 09:57:36 +0000
+Subject: [PATCH] Limit parser nesting to 512 levels, as Chrome does
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/tree_builder/mod.rs | 35 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
+index 6b63704..bd32f7e 100644
+--- a/src/tree_builder/mod.rs
++++ b/src/tree_builder/mod.rs
+@@ -21,12 +21,22 @@ pub struct FastElementSlices<'a> {
+     pub attrs: &'a mut [(LocalName, u32, u32)],
+ }
+
++/// Chrome's `kMaximumHTMLParserDOMTreeDepth`: deeper elements and comments become siblings.
++const MAX_DOM_DEPTH: usize = 512;
++
+ /// Optional zero-copy fast-path hooks for [`TreeSink`] implementations.
+ ///
+ /// Implementing `FastTreeSink` with an empty `impl` preserves standard [`TreeSink`] behavior;
+ /// overriding the methods lets sinks consume `&str` slices directly without `StrTendril`
+ /// refcount churn or separate `create_element` + `append` borrows.
+ pub trait FastTreeSink: TreeSink {
++    /// The DOM parent of `handle`, or `handle` itself when it has none or the sink sets no limit
++    /// on nesting. New nodes go there once the stack of open elements passes [`MAX_DOM_DEPTH`].
++    #[inline]
++    fn parent_or_self(&self, handle: &Self::Handle) -> Self::Handle {
++        handle.clone()
++    }
++
+     /// When `true`, `clone_element_attrs` can reconstruct a formatting element's attributes from
+     /// its DOM handle, letting well-formed formatting pairs skip `Tag`/`Vec<Attribute>` cloning.
+     const SUPPORTS_DEFERRED_FMT_ATTRS: bool = false;
+@@ -536,9 +546,26 @@ where
+         InsertionPoint::LastChild(html_elem.clone())
+     }
+
++    /// Where a new node goes instead of `parent` when `open_len` is past the nesting limit.
++    #[inline]
++    fn capped_parent(&self, parent: &Handle, open_len: usize) -> Option<Handle> {
++        (open_len > MAX_DOM_DEPTH).then(|| self.sink.parent_or_self(parent))
++    }
++
++    /// Append `child`, moving it up at the nesting limit. Text stays where it is, as in Chrome.
++    fn append_capped(&self, parent: &Handle, child: NodeOrText<Handle>, open_len: usize) {
++        let capped = match child {
++            AppendNode(_) => self.capped_parent(parent, open_len),
++            AppendText(_) => None,
++        };
++        self.sink.append(capped.as_ref().unwrap_or(parent), child);
++    }
++
+     fn insert_at(&self, insertion_point: InsertionPoint<Handle>, child: NodeOrText<Handle>) {
+         match insertion_point {
+-            InsertionPoint::LastChild(parent) => self.sink.append(&parent, child),
++            InsertionPoint::LastChild(parent) => {
++                self.append_capped(&parent, child, self.open_elems.borrow().len())
++            },
+             InsertionPoint::BeforeSibling(sibling) => {
+                 self.sink.append_before_sibling(&sibling, child)
+             },
+@@ -1199,6 +1226,8 @@ where
+         } else {
+             top
+         };
++        let capped = self.capped_parent(target, open.len());
++        let target = capped.as_ref().unwrap_or(target);
+         let mut slices = FastElementSlices { buf, attrs };
+         let elem = self
+             .sink
+@@ -1545,7 +1574,7 @@ where
+             let open_elems = self.open_elems.borrow();
+             if let Some(current) = open_elems.last() {
+                 if !self.html_elem_named(current, local_name!("template")) {
+-                    self.sink.append(current, child);
++                    self.append_capped(current, child, open_elems.len());
+                     return;
+                 }
+             }
+@@ -2320,7 +2349,7 @@ where
+                     let form = self.form_elem.borrow().as_ref().unwrap().clone();
+                     self.sink.associate_with_form(&elem, &form, (current, None));
+                 }
+-                self.sink.append(current, AppendNode(elem.clone()));
++                self.append_capped(current, AppendNode(elem.clone()), open_elems.len());
+                 drop(open_elems);
+                 if matches!(push, PushFlag::Push) {
+                     self.push(&elem);

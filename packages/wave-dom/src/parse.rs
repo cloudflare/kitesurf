@@ -1788,6 +1788,14 @@ impl TreeSink for WaveTreeSink {
 }
 
 impl FastTreeSink for WaveTreeSink {
+    fn parent_or_self(&self, handle: &Self::Handle) -> Self::Handle {
+        let parent = self
+            .doc_ref()
+            .links(handle.id)
+            .and_then(|links| links.parent);
+        parent.map_or_else(|| handle.clone(), WaveHandle::non_element)
+    }
+
     fn append_text_slice(&self, parent: &Self::Handle, text: &str, _known_ascii: bool) {
         append_text(&mut self.doc(), parent.id, text);
     }
@@ -2718,7 +2726,49 @@ mod tests {
             }
             current = doc.links(id).and_then(|l| l.first_child());
         }
-        assert_eq!(depth, DEPTH);
+        // The parser stops nesting at level 512, and the option's children start at level 4.
+        assert_eq!(depth, 509);
+    }
+
+    /// Levels below `<html>`, by element id or text, recorded from Chrome 159.
+    #[test]
+    fn parser_nesting_stops_at_the_depth_chrome_allows() {
+        let level = |doc: &Document, mut id: NodeId| {
+            let mut level = 0;
+            while let Some(parent) = doc.links(id).and_then(|links| links.parent) {
+                level += 1;
+                id = parent;
+            }
+            level - 1
+        };
+        let tail = "<i id=a>t1<b id=b>t2</b></i>";
+        for (divs, a, b) in [
+            (509, 511, 512),
+            (510, 512, 512),
+            (511, 512, 512),
+            (600, 512, 512),
+        ] {
+            let doc = parse(&format!("<!doctype html>{}{tail}", "<div>".repeat(divs)));
+            let a_id = find_by_id(&doc, "i", "a").expect("a");
+            let b_id = find_by_id(&doc, "b", "b").expect("b");
+            assert_eq!(
+                (level(&doc, a_id), level(&doc, b_id)),
+                (a, b),
+                "{divs} divs"
+            );
+            for id in [a_id, b_id] {
+                let text = doc.links(id).and_then(|links| links.first_child());
+                assert!(text.is_some_and(|text| doc.element(text).is_none()));
+            }
+        }
+        let doc = parse(&format!(
+            "<!doctype html>{}<svg id=s><g id=g><path id=p></g></svg>",
+            "<div>".repeat(511)
+        ));
+        for (name, id) in [("svg", "s"), ("g", "g"), ("path", "p")] {
+            let node = find_by_id(&doc, name, id).expect(name);
+            assert_eq!(level(&doc, node), 512, "{name}");
+        }
     }
 
     #[test]
