@@ -51,7 +51,42 @@ pub(crate) mod number;
 mod operands;
 pub use operands::CompareTest;
 pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
+#[path = "../src/compiler/bytecode/known_error.rs"]
+mod known_error;
+pub(crate) use known_error::CALL_ITER_NEXT;
 #[path = "../src/compiler/bytecode/spans.rs"]
 mod spans;
 pub use spans::SpanTable;
 pub(crate) use spans::Checkpoint;
+
+// Mirror scan_ext from bytecode/entry.rs without pulling Chunk and VerifiedChunkBody into proofs.
+// These harnesses leave ChunkFlags::SCAN_VALID unset, so scan_bits does not alter verdicts.
+pub(crate) mod entry {
+    use super::ExtOp;
+
+    pub(crate) const SCAN_NEW_TARGET: u8 = 1 << 0;
+    pub(crate) const SCAN_AWAIT: u8 = 1 << 1;
+    pub(crate) const SCAN_EXTRA_ARGS: u8 = 1 << 2;
+
+    pub(crate) fn scan_ext(op: u8) -> u8 {
+        if op == ExtOp::Await as u8 {
+            return SCAN_AWAIT;
+        }
+        if op == ExtOp::CallDirectEval as u8 {
+            return SCAN_NEW_TARGET | SCAN_EXTRA_ARGS;
+        }
+        if op == ExtOp::GetNewTarget as u8 || op == ExtOp::SuperConstruct as u8 {
+            return SCAN_NEW_TARGET;
+        }
+        if op == ExtOp::CreateArguments as u8
+            || op == ExtOp::RestParams as u8
+            || op == ExtOp::GetArgumentsLength as u8
+            || op == ExtOp::GetArgument as u8
+            || op == ExtOp::CallSpread as u8
+            || op == ExtOp::ConstructSpread as u8
+        {
+            return SCAN_EXTRA_ARGS;
+        }
+        0
+    }
+}

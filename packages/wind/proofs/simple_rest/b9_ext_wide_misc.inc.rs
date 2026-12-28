@@ -83,8 +83,6 @@ verify_ext_proof!(
     }
 );
 
-// verify.rs checks heritage != 0xFFFF on 16 bits and validates heritage as u8, matching VM
-// dispatch while leaving heritage bits 24..31 unchecked by the verifier.
 verify_ext_proof!(
     prove_ext_create_class,
     unwind = 3,
@@ -104,7 +102,7 @@ verify_ext_proof!(
             "CreateClass child chunk out of bounds"
         );
         assert!(
-            heritage == 0xFFFF || usize::from(heritage as u8) < limit,
+            heritage == 0xFFFF || (heritage <= u32::from(u8::MAX) && (heritage as usize) < limit),
             "CreateClass heritage register out of bounds"
         );
         kani::cover!(
@@ -112,7 +110,7 @@ verify_ext_proof!(
             "CreateClass accepts sentinel heritage with last child chunk"
         );
         kani::cover!(
-            heritage != 0xFFFF && usize::from(heritage as u8) + 1 == limit,
+            heritage != 0xFFFF && (heritage as usize) + 1 == limit,
             "CreateClass accepts highest heritage register"
         );
     }
