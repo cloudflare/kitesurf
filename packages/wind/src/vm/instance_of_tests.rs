@@ -574,3 +574,187 @@ fn dict_constructor_prototype_cache_tracks_mutations_compaction_and_gc() {
         "true"
     );
 }
+
+#[test]
+fn trivial_ctor_cache_hits_and_nontrivial_exclusions() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var shared = { s: 1 };
+        function Empty() {}
+        class Plain {}
+        class Explicit { constructor() {} }
+        function Unused(a, b) {}
+        function RetNum() { return 42; }
+        function RetNull() { return null; }
+        function RetThis() { return this; }
+        function RetObj() { return { tag: 9 }; }
+        function RetShared() { return shared; }
+        class Pub { x = 1 }
+        class Priv { #x = 2; getX() { return this.#x; } }
+        class PrivM { #m() { return 7; } callM() { return this.#m(); } }
+        let defCalls = 0;
+        function Def(x = ++defCalls) {}
+        function Destr({ a }) {}
+        function Rest(...a) { this.n = a.length; }
+        class Base {}
+        class Sub extends Base {}
+        var saved = [];
+        function checkTrivial() {
+            const ctors = [Empty, Plain, Explicit, Unused, RetNum, RetNull, RetThis];
+            let ok = true;
+            saved = [];
+            for (const C of ctors) {
+                for (let i = 0; i < 20; i++) {
+                    const a = new C(1, 2);
+                    const b = new C(3, 4);
+                    ok = ok && a !== b
+                        && Object.getPrototypeOf(a) === C.prototype
+                        && Object.getPrototypeOf(b) === C.prototype
+                        && a instanceof C && b instanceof C;
+                    a.k = i;
+                    ok = ok && a.k === i;
+                    saved.push(a);
+                }
+            }
+            return ok;
+        }
+        function checkSaved() {
+            const ctors = [Empty, Plain, Explicit, Unused, RetNum, RetNull, RetThis];
+            let ok = saved.length === ctors.length * 20;
+            for (let c = 0; c < ctors.length; c++) {
+                const C = ctors[c];
+                for (let i = 0; i < 20; i++) {
+                    const o = saved[c * 20 + i];
+                    ok = ok && Object.getPrototypeOf(o) === C.prototype
+                        && o instanceof C && o.k === i;
+                }
+            }
+            return ok;
+        }
+        function checkNontrivial() {
+            let ok = true;
+            for (let i = 0; i < 20; i++) {
+                const r = new RetObj();
+                ok = ok && r.tag === 9 && !(r instanceof RetObj);
+                ok = ok && new RetShared() === shared;
+                ok = ok && new Pub().x === 1;
+                ok = ok && new Priv().getX() === 2;
+                ok = ok && new PrivM().callM() === 7;
+                new Def();
+                ok = ok && defCalls === i + 1;
+                ok = ok && new Rest(1, 2).n === 2;
+            }
+            for (let i = 0; i < 20; i++) {
+                const d = new Destr({ a: 1 });
+                ok = ok && Object.getPrototypeOf(d) === Destr.prototype;
+            }
+            let err = '';
+            try { new Destr(); } catch (e) { err = e.name; }
+            ok = ok && err === 'TypeError';
+            const sub = new Sub();
+            return ok && sub instanceof Sub && sub instanceof Base;
+        }
+    "#;
+    engine.eval_script(setup).expect("setup");
+    let before = total(Event::NestedRun);
+    assert_eq!(
+        engine
+            .eval_script("checkTrivial() && checkSaved()")
+            .expect("warm"),
+        "true"
+    );
+    assert_eq!(total(Event::NestedRun) - before, 1);
+    assert_eq!(
+        engine.eval_script("checkNontrivial()").expect("nontrivial"),
+        "true"
+    );
+    {
+        let vm = &mut engine.realm_mut().vm;
+        vm.collect_young(&mut crate::DefaultHost);
+        vm.collect_garbage(&mut crate::DefaultHost);
+    }
+    let before = total(Event::NestedRun);
+    assert_eq!(
+        engine
+            .eval_script("checkSaved() && checkTrivial() && checkSaved()")
+            .expect("after gc"),
+        "true"
+    );
+    assert_eq!(total(Event::NestedRun) - before, 1);
+    engine.realm_mut().vm.chunks.note_eviction();
+    let before = total(Event::NestedRun);
+    assert_eq!(
+        engine
+            .eval_script("checkSaved() && checkTrivial() && checkSaved()")
+            .expect("after eviction"),
+        "true"
+    );
+    assert_eq!(total(Event::NestedRun) - before, 1);
+}
+
+#[test]
+fn trivial_ctor_cache_bailouts_proto_dict_reflect_and_overflow() {
+    check(
+        r#"
+        function Mut() {}
+        for (let i = 0; i < 20; i++) new Mut();
+        Mut.prototype = { tag: 'p2' };
+        let ok = new Mut().tag === 'p2';
+        Mut.prototype = null;
+        ok = ok && Object.getPrototypeOf(new Mut()) === Object.prototype;
+        Mut.prototype = 7;
+        ok = ok && Object.getPrototypeOf(new Mut()) === Object.prototype;
+        const p3 = { tag: 'p3' };
+        Object.defineProperty(Mut, 'prototype', { value: p3, writable: true });
+        const m3 = new Mut();
+        ok && m3.tag === 'p3' && Object.getPrototypeOf(m3) === p3
+    "#,
+        "true",
+    );
+    check(
+        r#"
+        function DictEmpty() {}
+        for (let i = 0; i < 35; i++) DictEmpty['k' + i] = i;
+        delete DictEmpty.k0;
+        for (let i = 0; i < 20; i++) new DictEmpty();
+        DictEmpty.prototype = { d: 2 };
+        const a = new DictEmpty();
+        let ok = a.d === 2 && Object.getPrototypeOf(a) === DictEmpty.prototype;
+        DictEmpty.prototype = null;
+        ok && Object.getPrototypeOf(new DictEmpty()) === Object.prototype
+    "#,
+        "true",
+    );
+    check(
+        r#"
+        function Empty() {}
+        for (let i = 0; i < 20; i++) new Empty();
+        function Other() {}
+        Other.prototype.mark = 'o';
+        const r = Reflect.construct(Empty, [], Other);
+        let ok = r.mark === 'o' && Object.getPrototypeOf(r) === Other.prototype;
+        let g = 0;
+        const gp = { tag: 'g' };
+        const BoundEmpty = Empty.bind(null);
+        Object.defineProperty(BoundEmpty, 'prototype', {
+            configurable: true,
+            get() { g++; return gp; },
+        });
+        const bg = Reflect.construct(Empty, [], BoundEmpty);
+        ok = ok && bg.tag === 'g' && Object.getPrototypeOf(bg) === gp && g === 1;
+        ok && Object.getPrototypeOf(new Empty()) === Empty.prototype
+    "#,
+        "true",
+    );
+    check(
+        r#"
+        function Empty() {}
+        for (let i = 0; i < 20; i++) new Empty();
+        function rec() { new Empty(); rec(); }
+        let err = '';
+        try { rec(); } catch (e) { err = e.name; }
+        err === 'RangeError'
+    "#,
+        "true",
+    );
+}
