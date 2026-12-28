@@ -39,13 +39,6 @@ pub(super) fn fast_step(
 ) -> Option<i32> {
     let op = crate::vm::decode_extop(op_byte)?;
     match op {
-        ExtOp::ForInNext => {
-            let arg0 = decode_bx(word);
-            iter::for_in_next_fast(vm, pin, arg0 as u8, (arg0 >> 8) as u8, payload)
-                .map(NonZeroI32::get)
-        }
-        ExtOp::ForInStart => iter::for_in_start_fast(vm, pin, decode_bx(word) as u8, payload as u8)
-            .then_some(STEP_TWO.get()),
         ExtOp::In => keyed::in_op_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::DeleteElem => delete_elem_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::IterStepPair => Some(iter::builtin::step_pair_fast(vm, pin, word, payload).get()),

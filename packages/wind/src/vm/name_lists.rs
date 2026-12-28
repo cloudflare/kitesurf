@@ -164,7 +164,7 @@ struct ForInHint {
 
 impl ForInHint {
     const EMPTY: Self = Self {
-        shape_key: 0,
+        shape_key: u64::MAX,
         gc_offset: u64::MAX,
     };
 
@@ -516,6 +516,21 @@ impl NameLists {
         if self.hint.shape_key != want {
             return None;
         }
+        let gc_offset = self.hint.gc_offset;
+        ((gc_offset as u32) == gc_count).then_some((gc_offset >> 32) as u16)
+    }
+
+    /// Returns the packed `(shape, key)` word of the last `for-in` slot hint.
+    /// Callers compare the key half first so non-loop keyed reads miss in one load.
+    #[inline(always)]
+    pub(crate) fn hint_shape_key(&self) -> u64 {
+        self.hint.shape_key
+    }
+
+    /// Returns the cached slot offset when the hint's collection epoch still matches.
+    /// Callers must have already verified both key and dynamic shape against `hint_shape_key`.
+    #[inline(always)]
+    pub(crate) fn hint_offset_if_gc(&self, gc_count: u32) -> Option<u16> {
         let gc_offset = self.hint.gc_offset;
         ((gc_offset as u32) == gc_count).then_some((gc_offset >> 32) as u16)
     }

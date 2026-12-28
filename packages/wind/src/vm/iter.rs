@@ -50,9 +50,7 @@ pub(crate) use create::remember_generators;
 pub(crate) use create::try_call_special;
 mod delegate;
 mod for_in;
-pub(crate) use for_in::{
-    for_in_next_fast, for_in_next_register, for_in_start_fast, for_in_start_register,
-};
+pub(crate) use for_in::{for_in_fast, for_in_next_register, for_in_start_register};
 pub(super) mod protocol;
 use delegate::DelegatePhase;
 pub(crate) use protocol::get_iterator;
