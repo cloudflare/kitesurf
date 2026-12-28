@@ -25,7 +25,7 @@ use crate::heap::Heap;
 use crate::small_map::SmallMap;
 
 pub use crate::compiler::verify::verify_chunk;
-use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
+use crate::parser::ast::{AstArena, FnId, Range, StringPool};
 use crate::value::{ChunkId, Value};
 
 mod scope_ops;
@@ -181,6 +181,9 @@ pub(crate) struct FuncCtx {
     pub class_init: bool,
     /// Compiles a derived constructor, or an arrow or direct eval inside one.
     pub super_call: bool,
+    // True when this constructor owns instance field init; arrows do not inherit it
+    // because super_construct runs field init directly when called from another frame.
+    pub init_fields: bool,
     /// True when reading `this` must check that a derived constructor called `super()`.
     pub checks_uninitialized_this: bool,
     /// Compile-time proof that the current frame's `this` is already initialized.
@@ -259,6 +262,7 @@ impl FuncCtx {
             const_scan_done: false,
             class_init: false,
             super_call: false,
+            init_fields: false,
             checks_uninitialized_this: false,
             this_initialized: false,
             prove_this_initialized: false,
@@ -348,7 +352,6 @@ pub(crate) struct Compiler<'a> {
     pub(crate) buffers: BufferPool,
     #[allow(clippy::vec_box)]
     pub(super) spare_funcs: Vec<Box<FuncCtx>>,
-    pub(crate) pending_instance_fields: Vec<(PropKey, ExprId)>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     /// Set when this source needs more registers than exist. See `spill.rs`.
     pub(crate) spill: bool,
@@ -402,7 +405,6 @@ impl<'a> Compiler<'a> {
             scratch_jump,
             buffers,
             spare_funcs,
-            pending_instance_fields: Vec::new(),
             private_scopes: Vec::new(),
             spill,
             lazy_store: None,

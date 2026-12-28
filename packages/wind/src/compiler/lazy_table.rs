@@ -161,9 +161,6 @@ impl LazyEntry {
     pub(crate) fn ctx_flag(&self, bit: u32) -> bool {
         self.flags_ctx & bit != 0
     }
-    pub(crate) fn set_ctx_flag(&mut self, bit: u32) {
-        self.flags_ctx |= bit;
-    }
     pub(crate) fn name(&self) -> Atom {
         if self.ctx_flag(CTX_NAME_INFERRED) {
             Atom::INVALID

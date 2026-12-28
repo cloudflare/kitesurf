@@ -372,11 +372,10 @@ impl<'a> Compiler<'a> {
             ctx.prove_this_initialized = false;
             self.invalidate_snapshot(cur);
         }
-        if self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0
-            && !self.pending_instance_fields.is_empty()
-        {
-            let fields = std::mem::take(&mut self.pending_instance_fields);
-            self.emit_instance_fields(&fields, span)?;
+        // Derived constructors run field init immediately after their own super() call.
+        // Arrow and direct-eval frames keep init_fields false so super_construct runs it.
+        if self.ctx().init_fields && self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0 {
+            self.emit_ext(ExtOp::InitFields, 0, 0, span);
         }
         self.free_temps(mark);
         Ok(())

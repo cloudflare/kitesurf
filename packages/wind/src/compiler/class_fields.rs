@@ -15,7 +15,6 @@ use crate::parser::ast::*;
 use crate::shape::PropertyFlags;
 use crate::value::ChunkId;
 
-use super::class_fields_patch::{insert_fields_after_super, prepend_code};
 use super::private_atom;
 
 #[derive(Clone, Copy)]
@@ -41,32 +40,6 @@ pub(super) struct PrivateMethodInit {
     pub key: Atom,
     pub binding: Atom,
     pub kind: MethodKind,
-}
-
-/// Makes a constructor set the fields. That comes before its parameters are looked at, or
-/// right after `super()`, which an implicit constructor calls with its own arguments.
-#[optimize(size)]
-pub(crate) fn patch_constructor_fields_chunk(
-    chunks: &mut ChunkArena,
-    chunk: ChunkId,
-    empty_derived: bool,
-    span: Span,
-) -> Result<(), JsError> {
-    let body = chunks
-        .get_mut(chunk)
-        .and_then(|entry| entry.as_resident_mut())
-        .ok_or_else(|| JsError::new(ErrorKind::InternalError, "constructor chunk missing"))?;
-    let init = [encode_abx(Opcode::Ext, ExtOp::InitFields as u8, 0), 0];
-    if empty_derived {
-        let super_call = encode_abx(Opcode::Ext, ExtOp::SuperConstruct as u8, 0);
-        prepend_code(body, &[super_call, 0, init[0], init[1]], span);
-        return Ok(());
-    }
-    if body.flags.has(ChunkFlags::DERIVED_CTOR) {
-        return insert_fields_after_super(body, &init, span);
-    }
-    prepend_code(body, &init, span);
-    Ok(())
 }
 
 impl<'a> Compiler<'a> {
@@ -468,25 +441,6 @@ impl<'a> Compiler<'a> {
         });
         self.free_temps(mark);
         result
-    }
-
-    #[optimize(size)]
-    pub(super) fn patch_constructor_fields(
-        &mut self,
-        chunk: ChunkId,
-        empty_derived: bool,
-        span: Span,
-    ) -> Result<(), JsError> {
-        if let Some(crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id)) =
-            self.chunks.get(chunk).map(|c| &c.storage)
-        {
-            debug_assert!(!empty_derived);
-            if let Some(entry) = self.lazy_store.as_mut().and_then(|s| s.entry_mut(*lazy_id)) {
-                entry.set_ctx_flag(crate::compiler::lazy_table::CTX_PATCH_FIELDS);
-            }
-            return Ok(());
-        }
-        patch_constructor_fields_chunk(self.chunks, chunk, empty_derived, span)
     }
 
     #[optimize(size)]
