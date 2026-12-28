@@ -687,15 +687,25 @@ pub(in crate::vm) fn step_array_iter(
         return step_string_cursor(vm, pin, source, arg0, payload, pos);
     };
     let index = pos as usize;
-    let elements = vm
+    let item = match vm
         .heap
         .elements_of(id)
-        .and_then(|eid| vm.heap.elements.get(eid));
-    let seq = DenseSeq::of_elements(elements)?;
-    if seq.is_hole(index) {
-        return None;
-    }
-    let item = seq.get(index);
+        .and_then(|eid| vm.heap.elements.get(eid))
+    {
+        Some(ElementsKind::PackedValues(data)) => match data.get(index) {
+            Some(&v) if !v.is_empty() => Some(v),
+            Some(_) => return None,
+            None => None,
+        },
+        Some(ElementsKind::PackedI32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::PackedF64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
+        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data)
+            .get(index)
+            .map(|&v| Value::from_i32(v)),
+        Some(ElementsKind::InlineValue(value)) => (index == 0).then_some(*value),
+        Some(ElementsKind::Empty) | None => None,
+        Some(ElementsKind::Sparse(_)) => return None,
+    };
     let val_reg = usize::from(arg0 as u8);
     let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
     if let Some(value) = item {

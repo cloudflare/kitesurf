@@ -67,17 +67,6 @@ impl<'a> DenseSeq<'a> {
             _ => false,
         }
     }
-
-    /// Whether one slot is a hole, which needs the prototype lookup that `get` does not do.
-    #[inline(always)]
-    pub(in crate::vm::iter) fn is_hole(self, index: usize) -> bool {
-        match self {
-            Self::Dense(DenseView::Values(data)) => {
-                data.get(index).is_some_and(|value| value.is_empty())
-            }
-            _ => false,
-        }
-    }
 }
 
 /// Bounds-checked position in a `DenseSeq`.
