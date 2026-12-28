@@ -206,7 +206,7 @@ pub(super) fn call_known_fallback(
         return ran_to_packed(vm, slot, Ran::Unhandled);
     };
     let new_argc = (r >> 8) as u8;
-    if id != callee_id && native.shortcut_id() >= 2 {
+    if id != callee_id && !native.forwards() && native.shortcut_id() >= 2 {
         let sc = native.shortcut_id();
         return reenter_shortcut(vm, host, id, sc, slot, new_argc, site_bits);
     }

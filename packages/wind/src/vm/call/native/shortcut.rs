@@ -12,6 +12,8 @@ use super::super::rounds::Method;
 
 pub(in crate::vm) const SHORTCUT_DIRECT: u32 = 0x80;
 pub(in crate::vm) const SHORTCUT_MAP: u32 = 0x40;
+pub(in crate::vm) const SHORTCUT_FN_CALL: u32 = Shortcut::FN_CALL.0;
+pub(in crate::vm) const SHORTCUT_FN_CALL_NATIVE: u32 = Shortcut::FN_CALL_NATIVE.0;
 
 /// Names a built-in that calls treat in a special way. Its function object holds the number, so
 /// a page that replaces the method also gets rid of the shortcut.
@@ -47,6 +49,8 @@ impl Shortcut {
     pub(in crate::vm::call) const INDEX_OF: Self = Self(23);
     pub(in crate::vm::call) const INCLUDES: Self = Self(24);
     pub(in crate::vm::call) const JOIN: Self = Self(25);
+    pub(in crate::vm::call) const FN_CALL: Self = Self(26);
+    pub(in crate::vm::call) const FN_CALL_NATIVE: Self = Self(27);
     pub(in crate::vm::call) const WEAK_MAP_SET: Self = Self(29);
     pub(in crate::vm::call) const DATE_NOW: Self = Self(30);
     /// The `next` of generators, which run in the current loop, so it can push a frame. It has no

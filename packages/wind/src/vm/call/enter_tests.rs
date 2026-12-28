@@ -544,3 +544,148 @@ fn bound_calls_with_args_and_three_arg_apply_fast_paths() {
         ),
     ]);
 }
+
+#[test]
+fn fn_call_proto_shortcut_and_v8_edge_cases() {
+    check(&[
+        (
+            "(() => {
+                function strictShow(a, b, c) {
+                    'use strict';
+                    return [typeof this, String(this), a, b, arguments.length].join('|');
+                }
+                function sum9(a, b, c, d, e, f, g, h) {
+                    'use strict';
+                    return this.v + a + b + c + d + e + f + g + h;
+                }
+                function add3(a, b, c) {
+                    'use strict';
+                    return this.v + a + (b || 0) + (c || 0);
+                }
+                function sloppyShow(a) {
+                    const t = this === globalThis ? 'global' : typeof this + ':' + this;
+                    return t + '|' + a;
+                }
+                function strictThis(a) {
+                    'use strict';
+                    return typeof this + '|' + String(this) + '|' + a;
+                }
+                const box = { v: 100 };
+                const arr = [10, 20, 30];
+                let out;
+                for (let i = 0; i < 4; i++) {
+                    out = [
+                        strictShow.call(),
+                        strictShow.call(5),
+                        strictShow.call(5, 1),
+                        strictShow.call(5, 1, 2),
+                        strictShow.call(5, 1, 2, 3),
+                        strictShow.call(5, 1, 2, 3, 4),
+                        sum9.call(box, 1, 2, 3, 4, 5, 6, 7, 8),
+                        add3.call(box, arr[0]),
+                        add3.call(box, arr[0], arr[1], arr[2]),
+                        sloppyShow.call(),
+                        sloppyShow.call(null, 1),
+                        sloppyShow.call(undefined, 1),
+                        sloppyShow.call(5, 1),
+                        sloppyShow.call('s', 1),
+                        sloppyShow.call(true, 1),
+                        strictThis.call(null, 1),
+                        strictThis.call(undefined, 1),
+                        strictThis.call(5, 1),
+                    ].join(';');
+                }
+                return out;
+            })()",
+            "undefined|undefined|||0;number|5|||0;number|5|1||1;number|5|1|2|2;number|5|1|2|3;number|5|1|2|4;136;110;160;global|undefined;global|1;global|1;object:5|1;object:s|1;object:true|1;object|null|1;undefined|undefined|1;number|5|1",
+        ),
+        (
+            "(() => {
+                const errStr = (f) => { try { return String(f()); } catch (e) { return String(e); } };
+                const errName = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+                function strictThis(a) { 'use strict'; return typeof this + '|' + String(this) + '|' + a; }
+                function sloppyShow(a) {
+                    const t = this === globalThis ? 'global' : typeof this + ':' + this;
+                    return t + '|' + a;
+                }
+                function pair(a, b) { 'use strict'; return this.x + ':' + a + ':' + b; }
+                const call1 = (fn, self, x) => fn.call(self, x);
+                const callN = (fn, self, x) => fn.call(self, x);
+                for (let i = 0; i < 5; i++) {
+                    call1(strictThis, null, i);
+                    callN(Object.prototype.hasOwnProperty, { k: 1 }, 'k');
+                }
+                const own = function(a) { return a; };
+                own.call = function(t, a) { return 'shadow' + a; };
+                class A {}
+                const ownRes = call1(own, null, 1);
+                const classRes = errStr(() => call1(A, {}, 1));
+                const sloppyWarm = call1(sloppyShow, 5, 1);
+                const nativeOnClosure = String(call1(Object.prototype.hasOwnProperty, { k: 1 }, 'k'));
+                const closureOnNative = callN(strictThis, 5, 1);
+                const orig = Function.prototype.call;
+                Function.prototype.call = function(t, a) { return 'patched' + a; };
+                let patched;
+                try { patched = call1(strictThis, null, 2); } finally { Function.prototype.call = orig; }
+                const restored = call1(strictThis, 5, 2);
+                const log1 = [];
+                const g = function() {};
+                Object.defineProperty(g, 'call', {
+                    get() {
+                        log1.push('get');
+                        return function(t, x) { log1.push('call'); return 'g' + x; };
+                    },
+                });
+                const gr = g.call(null, (log1.push('arg'), 7));
+                const log2 = [];
+                function getCallee() {
+                    log2.push('callee');
+                    const h = function(x) { log2.push('body'); return x; };
+                    Object.defineProperty(h, 'call', {
+                        get() { log2.push('getcall'); return Function.prototype.call; },
+                    });
+                    return h;
+                }
+                const er = getCallee().call(null, (log2.push('arg'), 3));
+                const pTrap = new Proxy(function(a, b) { return a + b; }, {
+                    apply(t, self, args) { return 'trap:' + self + ':' + args.join(','); },
+                });
+                const pNoTrap = new Proxy(function(a) { return this.x + ':' + a; }, {});
+                const b0 = pair.bind({ x: 9 });
+                const b1 = pair.bind({ x: 9 }, 10);
+                let br0, br1, br2;
+                for (let i = 0; i < 4; i++) {
+                    br0 = b0.call({ x: 0 }, 1);
+                    br1 = b1.call({ x: 0 }, 2);
+                    br2 = b0.call();
+                }
+                const c = Function.prototype.call;
+                String.prototype.call = Function.prototype.call;
+                let primErr;
+                try { primErr = errName(() => 'a'.call(null)); } finally { delete String.prototype.call; }
+                return [
+                    ownRes,
+                    classRes,
+                    sloppyWarm,
+                    nativeOnClosure,
+                    closureOnNative,
+                    patched,
+                    restored,
+                    log1.join(',') + '=>' + gr,
+                    log2.join(',') + '=>' + er,
+                    pTrap.call(null, 1, 2),
+                    pNoTrap.call({ x: 9 }, 1),
+                    br0,
+                    br1,
+                    br2,
+                    c.call(pair, { x: 4 }, 1),
+                    errName(() => c()),
+                    pair.call.call(pair, { x: 5 }, 6, 7),
+                    Function.prototype.apply.call(pair, { x: 5 }, [6, 7]),
+                    primErr,
+                ].join(';');
+            })()",
+            "shadow1;TypeError: Class constructor A cannot be invoked without 'new';object:5|1;true;number|5|1;patched2;number|5|2;get,arg,call=>g7;callee,getcall,arg,body=>3;trap:null:1,2;9:1;9:1:undefined;9:10:2;9:undefined:undefined;4:1:undefined;TypeError;5:6:7;5:6:7;TypeError",
+        ),
+    ]);
+}

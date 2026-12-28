@@ -393,10 +393,7 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
 }
 
 #[inline(always)]
-fn call_forward_hot(vm: &mut Vm, callee: Value, window: usize, argc: u8) -> Option<Packed> {
-    if callee.as_object() != vm.intrinsics.function_call {
-        return None;
-    }
+fn call_forward_hot(vm: &mut Vm, window: usize, argc: u8) -> Option<Packed> {
     let (target, this, first, _second) = match argc {
         2 => {
             let &[t, this, first] = vm.regs.get(window + 1..window + 4)? else {
@@ -644,7 +641,7 @@ pub(in crate::vm::call) fn run_hot(
         };
     }
     match Shortcut(sc) {
-        Shortcut::FORWARD => match call_forward_hot(vm, callee, window, argc) {
+        Shortcut::FN_CALL | Shortcut::FN_CALL_NATIVE => match call_forward_hot(vm, window, argc) {
             Some(packed) => HotOutcome::Done(packed),
             None => HotOutcome::Rest,
         },
@@ -872,13 +869,16 @@ pub(in crate::vm::call) fn run_rest(
     let mut arg_window = window;
     let mut shortcut = Shortcut((win_sc >> 32) as u32);
     let mut eff_site = site_bits;
-    if shortcut == Shortcut::FORWARD
-        && let Some((target_sc, shifted)) =
+    if shortcut == Shortcut::FN_CALL || shortcut == Shortcut::FN_CALL_NATIVE {
+        if let Some((target_sc, shifted)) =
             super::super::forward::try_unwrap_shortcut(vm, callee, window, site_bits)
-    {
-        shortcut = target_sc;
-        arg_window = window + 1;
-        eff_site = shifted;
+        {
+            shortcut = target_sc;
+            arg_window = window + 1;
+            eff_site = shifted;
+        } else {
+            return super::super::known::call_known_fallback(vm, host, callee, site_bits);
+        }
     }
     if shortcut.0 >= 2 {
         let packed = super::run_shortcut(vm, host, shortcut, window, arg_window, eff_site);
