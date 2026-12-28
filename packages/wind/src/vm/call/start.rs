@@ -388,6 +388,8 @@ fn grow(vm: &mut Vm, end: usize) {
         vm.regs.resize(end + ROOM, Value::UNDEFINED);
     }
     vm.regs_limit = vm.regs.len();
+    #[cfg(any(test, debug_assertions))]
+    super::super::raw_check::note_regs_change(vm);
 }
 
 /// A stub has parameters but no registers for them, so they can lie outside of the stack. Its
@@ -583,6 +585,8 @@ impl Vm {
         let live = self.live_registers().len();
         self.regs.truncate(live);
         self.regs_limit = self.regs.len();
+        #[cfg(any(test, debug_assertions))]
+        super::super::raw_check::note_regs_change(self);
     }
 
     /// Clears the registers of the running function that got no argument. A function that suspends
@@ -600,6 +604,8 @@ impl Vm {
         if let Some(frame) = self.frames.last_mut() {
             frame.set_reg_end(frame.reg_end().max(end as u32));
         }
+        #[cfg(any(test, debug_assertions))]
+        super::super::raw_check::note_frame_reg_end(self);
     }
 
     /// `new.target` in `frame`. It is the function itself unless `super()` or a built-in called

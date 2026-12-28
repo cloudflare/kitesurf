@@ -28,6 +28,8 @@ thread_local! {
 
 struct ActiveFrameGuard {
     saved: (usize, usize, usize, u32),
+    #[cfg(any(test, debug_assertions))]
+    checked: super::raw_check::SavedState,
 }
 
 impl ActiveFrameGuard {
@@ -40,6 +42,8 @@ impl ActiveFrameGuard {
                 ACTIVE_UPVALS.with(Cell::get),
                 ACTIVE_UPVALS_LEN.with(Cell::get),
             ),
+            #[cfg(any(test, debug_assertions))]
+            checked: super::raw_check::capture(),
         }
     }
 }
@@ -48,6 +52,8 @@ impl Drop for ActiveFrameGuard {
     #[inline(always)]
     fn drop(&mut self) {
         set_active_frame(self.saved.0, self.saved.1, self.saved.2, self.saved.3);
+        #[cfg(any(test, debug_assertions))]
+        super::raw_check::restore(self.checked);
     }
 }
 

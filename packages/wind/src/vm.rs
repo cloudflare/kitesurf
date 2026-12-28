@@ -37,6 +37,8 @@ mod indexed_ops;
 mod packed;
 mod dispatch;
 mod dispatch_cold;
+#[cfg(any(test, debug_assertions))]
+mod raw_check;
 pub(crate) mod eval_scope;
 mod exception;
 pub(crate) use exception::{caught_value, thrown_error};
