@@ -452,6 +452,15 @@ pub fn start() {
     install_panic_hook();
     ks_tracing::init();
     style::cssom::init_style_prefs();
+    wave_dom::text_buf::set_text_hash_source(random_seed);
+}
+
+/// Per-isolate text hash seed, read on the first hash rather than in global scope.
+fn random_seed() -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes)
+        .ok()
+        .map(|()| u64::from_le_bytes(bytes))
 }
 
 /// Start counting time and allocations per probed function, for the profiling build.

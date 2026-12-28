@@ -3070,6 +3070,7 @@ dependencies = [
  "atomic_refcell",
  "cssparser",
  "euclid",
+ "foldhash",
  "html5ever",
  "markup5ever",
  "rustc-hash",

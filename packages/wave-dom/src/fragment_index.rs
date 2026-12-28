@@ -257,3 +257,35 @@ fn remove_shared(shared: &mut FxHashMap<u32, Vec<NodeId>>, key: u32, node: NodeI
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::FragmentIndex;
+    use crate::NodeId;
+    use std::collections::HashMap;
+
+    fn node(index: u32) -> NodeId {
+        NodeId::from_parts(index, 1).expect("node id")
+    }
+
+    #[test]
+    fn insert_lookup_remove_and_duplicate_ids() {
+        let first = node(0);
+        let second = node(1);
+        let names = HashMap::from([(first, "alpha"), (second, "alpha")]);
+        let name_of = |id: NodeId| names.get(&id).copied();
+        let mut index = FragmentIndex::default();
+        index.insert("alpha", first, &name_of);
+        index.insert("alpha", second, &name_of);
+        assert_eq!(index.count("alpha", &name_of), 2);
+        let mut seen = Vec::new();
+        index.for_each("alpha", &name_of, |id| seen.push(id));
+        assert_eq!(seen, vec![first, second]);
+        assert_eq!(index.carriers_bound("alpha"), 2);
+        index.remove("alpha", first, &name_of);
+        assert_eq!(index.count("alpha", &name_of), 1);
+        index.remove("alpha", second, &name_of);
+        assert_eq!(index.count("alpha", &name_of), 0);
+        assert_eq!(index.len(), 0);
+    }
+}
