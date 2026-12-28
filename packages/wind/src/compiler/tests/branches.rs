@@ -11,7 +11,7 @@ use crate::compiler::bytecode::{Opcode, decode_op};
 const SETUP: &str = "const log = []; const v = (name, value) => { log.push(name); return value };
     const values = [0, 1, NaN, '', 'a', null, undefined, {}, -0, 2, true, false, 1.5, 1n, '1'];";
 
-const CONDITIONS: [&str; 58] = [
+const CONDITIONS: [&str; 63] = [
     "A && B",
     "A || B",
     "!A",
@@ -70,6 +70,11 @@ const CONDITIONS: [&str; 58] = [
     "typeof A === 'string'",
     "'number' == typeof A || B",
     "typeof A != 'object' && typeof B !== 'undefined'",
+    "!(A ? B : C)",
+    "A ? B < C : B >= C",
+    "A ? (B ? C : !C) : (B || C)",
+    "(A ? B : C) && B",
+    "(A ? B : C) || B",
 ];
 
 #[test]
@@ -236,9 +241,94 @@ fn long_and_nested_conditions_compile() {
     let ands = vec!["a"; 400].join(" && ");
     let nots = "!".repeat(200);
     let nested = "(".repeat(100) + "a" + &" && b) || c".repeat(50) + &")".repeat(50);
-    for (condition, expected) in [(ands, "yes"), (format!("{nots}a"), "yes"), (nested, "yes")] {
+    let ternary_true = "a ? 1 : ".repeat(200) + "0";
+    let ternary_false = "b ? 1 : ".repeat(200) + "0";
+    for (condition, expected) in [
+        (ands, "yes"),
+        (format!("{nots}a"), "yes"),
+        (nested, "yes"),
+        (ternary_true, "yes"),
+        (ternary_false, "no"),
+    ] {
         let source =
             format!("[...[]]; const a = 1, b = 0, c = 1; if ({condition}) 'yes'; else 'no'");
         assert_eq!(crate::eval_fresh(&source).expect("eval"), expected);
     }
+}
+
+#[test]
+fn ternary_condition_jumps_from_arms_without_materializing_boolean() {
+    let source = "[...[]]; function f(s, i, e, d) { let n = 0; while (s < e ? i <= e : i >= e) { n = n + 1; i = i + d; } return n; } [f(1, 1, 5, 1), f(5, 5, 1, -1), f(1, 6, 5, 1), f(5, 0, 1, -1), f(3, 3, 3, -1)].join(',')";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
+        .find(|body| atoms.resolve(body.name) == Some("f"))
+        .expect("f");
+    verify_chunk(body).expect("verify");
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        let op = decode_op(word);
+        assert!(
+            !matches!(op, Opcode::Le | Opcode::JmpIfTrue | Opcode::Ext),
+            "{op:?} at {pc}"
+        );
+        pc += instruction_words(word);
+    }
+    assert_eq!(crate::eval_fresh(source).expect("eval"), "5,5,0,0,1");
+}
+
+#[test]
+fn generator_threads_body_jumps_and_preserves_parameter_prologue() {
+    let source = "[...[]]; function* filter(it, pred) { let i = 0; for (const x of it) { if (pred(x, i++)) yield x; } }";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let body = (1..=chunks.len() as u32)
+        .filter_map(core::num::NonZeroU32::new)
+        .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
+        .find(|body| atoms.resolve(body.name) == Some("filter"))
+        .expect("filter");
+    verify_chunk(body).expect("verify");
+    let mut pc = body.body_start() as usize;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        if decode_op(word) == Opcode::Jmp {
+            let target = crate::compiler::bytecode::decode::jump_target(&body.code, pc, word)
+                .expect("jump target");
+            assert_ne!(
+                decode_op(body.code[target as usize]),
+                Opcode::Jmp,
+                "threaded jmp at {pc}"
+            );
+        }
+        pc += instruction_words(word);
+    }
+    let sync_source = r#"const log = [];
+        function* g(a = (log.push('a'), 2), b = (log.push('b'), a + 3)) {
+            log.push('body');
+            for (let i = 0; i < b; i++) { if (i % 2 === 0) yield i; }
+        }
+        const it = g();
+        const before = log.join(',');
+        const vals = [...it].join(',');
+        function* h(n) {
+            function ok(x) { return x > 1; }
+            for (let i = 0; i < n; i++) { if (ok(i)) yield i; }
+        }
+        [before, log.join(','), vals, [...h(4)].join(',')].join('|')"#;
+    assert_eq!(
+        crate::eval_fresh(sync_source).expect("eval"),
+        "a,b|a,b,body|0,2,4|2,3"
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var out = []; \
+             async function* ag(k = 10) { \
+                 for (let i = 0; i < 4; i++) { if (i % 2 === 0) yield i + k; } \
+             } \
+             (async () => { for await (const v of ag()) out.push(v); })();",
+        )
+        .expect("eval");
+    assert_eq!(engine.eval_script("out.join(',')").expect("out"), "10,12");
 }

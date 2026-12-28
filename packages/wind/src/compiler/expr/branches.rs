@@ -154,6 +154,25 @@ impl Compiler<'_> {
                 }
                 return self.emit_test_jump(test, (left, right), label, when, node.span);
             }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } if self.chain_length(id, super::chains::ChainLink::Conditional)
+                <= CHAIN_LOOP_THRESHOLD =>
+            {
+                // Jump straight from each arm instead of building a boolean, while keeping
+                // long ternary chains on the iterative path so compilation stack stays bounded.
+                let alt_label = self.new_label();
+                let done_label = self.new_label();
+                self.emit_branch_false(test, alt_label, span)?;
+                self.emit_branch(consequent, label, when, span)?;
+                self.emit_jmp_label(done_label, span);
+                self.bind_label(alt_label);
+                self.emit_branch(alternate, label, when, span)?;
+                self.bind_label(done_label);
+                return Ok(());
+            }
             _ => {}
         }
         self.emit_truth_jump(id, label, when, span)

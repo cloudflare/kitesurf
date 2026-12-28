@@ -78,14 +78,21 @@ const MAX_HOPS: usize = 4;
 /// Lets each jump to another jump go where that one goes. Iterator instructions stay as they are,
 /// because only the jumps of the interpreter loop count a round when they go back.
 fn thread_jumps(f: &mut emit::FuncCtx) {
-    // A generator finds the end of its parameters by the jumps over their default values, which
-    // must not lead into its body.
-    let resumes = f.flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0;
-    if !crate::tuning::LOOP_AT_END || resumes {
+    if !crate::tuning::LOOP_AT_END {
         return;
     }
+    // Parameter-default jumps before a generator's body start must remain in the prologue.
+    // Jumps inside the body still thread as long as they stay at or after that boundary.
+    let body_start = f
+        .body_label
+        .and_then(|label| f.labels.get(label).copied().flatten())
+        .unwrap_or(0);
+    let resumes = f.flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0;
     for index in 0..f.fixups.len() {
         let fixup = f.fixups[index];
+        if resumes && fixup.pc < body_start {
+            continue;
+        }
         let op = f.code.get(fixup.pc).map(|&word| bytecode::decode_op(word));
         if op.is_none_or(|op| op == bytecode::Opcode::Ext) {
             continue;
@@ -99,7 +106,10 @@ fn thread_jumps(f: &mut emit::FuncCtx) {
         let mut label = fixup.label;
         for _ in 0..MAX_HOPS {
             let next = jump_behind(f, label);
-            let Some(next) = next.filter(|&next| !only_ahead || distance(next) > 0) else {
+            let Some(next) = next.filter(|&next| {
+                (!only_ahead || distance(next) > 0)
+                    && (!resumes || label_pos(f, next).is_ok_and(|at| at >= body_start))
+            }) else {
                 break;
             };
             label = next;
