@@ -11,6 +11,23 @@ import subprocess
 import sys
 
 
+def shorten_float_min_max(library):
+    """Test only `other` for NaN: the comparison already returns `other` when `self` is NaN.
+
+    LLVM's expansion tests both, which is longer at each of thousands of inlined calls."""
+    for width in ("f32", "f64"):
+        path = library / f"core/src/num/{width}.rs"
+        source = path.read_text()
+        for name, compare in (("maximum", ">"), ("minimum", "<")):
+            old = f"        intrinsics::{name}_number_nsz_{width}(self, other)\n"
+            if source.count(old) != 1:
+                raise ValueError(f"{path}: expected one {name}_number_nsz_{width} call")
+            new = f"        if self {compare} other || other != other {{ self }} else {{ other }}\n"
+            source = source.replace(old, new)
+        path.chmod(0o644)
+        path.write_text(source)
+
+
 def build(settings, work):
     rustc = Path(settings["rustc"]).absolute()
     cargo = Path(settings["cargo"]).absolute()
@@ -21,6 +38,7 @@ def build(settings, work):
     # Cargo may update the library lockfile. Both trees need stable paths because rustc
     # can otherwise include the sandbox's canonical source path in crate metadata.
     shutil.copytree(settings["library"], work / "library")
+    shorten_float_min_max(work / "library")
     (work / "src").mkdir()
     (work / "src/lib.rs").touch()
     (work / "Cargo.toml").write_text(settings["profile"])
