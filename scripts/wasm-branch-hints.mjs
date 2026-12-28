@@ -20,6 +20,7 @@ const NON_COLD_CALL_PATTERNS = [
   "vm::ext::exec$",
   "vm::iter::builtin::fast::step_array_iter$",
   "vm::iter::resume::object::step_object_iter$",
+  "vm::iter::for_in::for_in_fast$",
   "vm::ic_cold::elements::get_elem_by_name$",
   "vm::ic_cold::elements::set_elem_by_name$",
   "vm::packed::get_elem_slow$",

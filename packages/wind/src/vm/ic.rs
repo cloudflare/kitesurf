@@ -491,6 +491,37 @@ pub(super) fn view_own(
     view_own_id(vm, cells, shape, slot_aux, id)
 }
 
+/// Reads `obj[key]` from the last `for-in` step's slot hint without calling `get_elem_by_name`.
+/// Returns `Value::EMPTY` on any miss so the general keyed lookup runs untouched.
+#[inline(always)]
+pub(super) fn view_for_in_hint(vm: &Vm, obj: Value, key: Value) -> Value {
+    let Some(text) = key.as_string() else {
+        return Value::EMPTY;
+    };
+    let hint_sk = vm.name_lists.hint_shape_key();
+    if (hint_sk >> 32) as u32 != text.0 {
+        return Value::EMPTY;
+    }
+    let Some(id) = obj.as_object() else {
+        return Value::EMPTY;
+    };
+    let cells = vm.heap.cells.as_ptr() as *mut u64;
+    if header_word(cells, id, 0) as u32 != hint_sk as u32 {
+        return Value::EMPTY;
+    }
+    let Some(offset) = vm.name_lists.hint_offset_if_gc(vm.heap.gc_count() as u32) else {
+        return Value::EMPTY;
+    };
+    if (header_word(cells, id, 1) as u32) != 0 {
+        return Value::EMPTY;
+    }
+    let word3 = header_word(cells, id, 3);
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+        return Value::EMPTY;
+    }
+    own_value(vm, cells, id, word3, u32::from(offset))
+}
+
 #[inline(never)]
 fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> Value {
     let base = view_cell_base(id);

@@ -973,3 +973,80 @@ fn for_in_exotics_proxy_typed_array_string_arguments_and_gc() {
     expected.push("z=3".to_string());
     assert_eq!(engine.eval_script(rest).expect("rest"), expected.join(","));
 }
+
+#[test]
+fn for_in_hint_inline_read_edge_cases() {
+    let source = r#"(() => {
+const make = (m) => ({ p0: m, p1: m*2, p2: m*3, p3: m*4, p4: m*5, p5: m*6, p6: m*7, p7: m*8, p8: m*9, p9: m*10 });
+const first = String(({})[""]), second = String(({ "": 7 })[""]);
+const ek = { "": 7 }; const ekOut = []; for (const k in ek) ekOut.push(JSON.stringify(k) + ":" + ek[k]);
+const o = make(1), p = make(10); let sum = 0; for (const k in o) sum += p[k];
+const a = { x: 1, y: 2 }, b = { x: 10, y: 20 }; b[0] = 99; const r = [];
+for (const k in a) r.push(b[k]);
+const s = { a: 1, b: 2 }; const arr = [5]; arr.a = 7; arr.b = 8;
+const fn = function() {}; fn.a = 3; fn.b = 4;
+const px = new Proxy({ a: 11, b: 22 }, { get(t, k) { return t[k] + 1; } });
+const mixed = []; for (const k in s) mixed.push(arr[k], fn[k], px[k], "xy"[k]);
+let toStr = 0; const ok = { toString() { toStr++; return "a"; } }; const refVals = [];
+for (const k in s) refVals.push(s[ok]);
+return [first, second, ekOut.join(","), String(sum), r.join(","), mixed.join(","),
+    refVals.join(",") + ":" + toStr].join("|");
+})()"#;
+    assert_eq!(
+        eval(source),
+        "undefined|7|\"\":7|550|10,20|7,3,12,,8,4,23,|1,1:2"
+    );
+}
+
+#[test]
+fn for_in_eager_clear_on_final_key_across_loop_kinds() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"var d1 = { a: 1 }, d2 = { a: 1, b: 2 }, dict = {};
+for (var i = 0; i < 20; i++) dict["k" + i] = i;
+var dense = [10, 20], hole = []; hole[0] = 1; hole[5] = 2;
+var proto = { p: 1 }, child = Object.create(proto); child.own = 2;
+var mut = { a: 1, b: 2, c: 3 };
+function* walk(x) { for (var k in x) yield k; }
+function* walkMut(x) { for (var k in x) { yield k; if (k === "a") delete x.b; } }
+function warm(x) { for (var k in x) {} }
+warm(d1); warm(d2); warm(dict); warm(dense); warm(hole); warm(child); warm(mut);
+var g1 = walk(d1), g2 = walk(d2), gd = walk(dict), gden = walk(dense), ghole = walk(hole),
+    gchild = walk(child), gmut = walkMut(mut);
+var l1 = g1.next().value;
+g2.next().value; var l2 = g2.next().value;
+var ld; for (var i = 0; i < 20; i++) ld = gd.next().value;
+gden.next().value; var lden = gden.next().value;
+ghole.next().value; var lhole = ghole.next().value;
+gchild.next().value; var lchild = gchild.next().value;
+gmut.next().value; var lmut = gmut.next().value;
+[l1, l2, ld, lden, lhole, lchild, lmut].join(",")"#;
+    assert_eq!(engine.eval_script(setup).expect("setup"), "a,b,k19,1,5,p,c");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_young(&mut crate::DefaultHost);
+    vm.collect_garbage(&mut crate::DefaultHost);
+    let rest = r#"d1.z = 9; delete d1.a; d2.z = 9; delete d2.b; dict.z = 9; delete dict.k19;
+dense.push(30); delete dense[1]; hole[9] = 9; delete hole[5];
+proto.z = 9; delete proto.p; mut.z = 9; delete mut.c;
+[g1, g2, gd, gden, ghole, gchild, gmut].map(function (g) { return g.next().done; }).join(",")"#;
+    assert_eq!(
+        engine.eval_script(rest).expect("rest"),
+        "true,true,true,true,true,true,true"
+    );
+    let final_source = r#"(() => {
+const parts = [];
+{ const o = { a: 1, b: 2 }, out = [];
+  for (const k in o) { out.push(k); if (k === "b") { delete o.b; o.z = 9; } }
+  delete o.z; parts.push(out.join(",") + ":" + Object.keys(o).join(",")); }
+{ const d = {}; for (let i = 0; i < 20; i++) d["k" + i] = i; const out = [];
+  for (const k in d) { out.push(k); if (k === "k19") { delete d.k19; d.z = 9; } }
+  delete d.z; parts.push(out.length + ":" + Object.keys(d).length); }
+{ const a = [10, 20], out = [];
+  for (const k in a) { out.push(k); if (k === "1") { delete a[1]; a.z = 9; } }
+  delete a.z; parts.push(out.join(",") + ":" + Object.keys(a).join(",")); }
+{ const p = { p: 1 }, ch = Object.create(p); ch.own = 2; const out = [];
+  for (const k in ch) { out.push(k); if (k === "p") { delete p.p; p.z = 9; } }
+  delete p.z; parts.push(out.join(",") + ":" + Object.keys(p).join(",")); }
+return parts.join("|");
+})()"#;
+    assert_eq!(eval(final_source), "a,b:a|20:19|0,1:0|own,p:");
+}

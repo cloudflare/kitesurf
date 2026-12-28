@@ -304,6 +304,7 @@ const STRICT_CALLEES = [
   ["extExec", "wind[deadbeef]::vm::ext::exec"],
   ["stepArrayIter", "wind[deadbeef]::vm::iter::builtin::fast::step_array_iter"],
   ["stepObjectIter", "wind[deadbeef]::vm::iter::resume::object::step_object_iter"],
+  ["forInFast", "wind[deadbeef]::vm::iter::for_in::for_in_fast"],
   ["getElemByName", "wind[deadbeef]::vm::ic_cold::elements::get_elem_by_name"],
   ["setElemByName", "wind[deadbeef]::vm::ic_cold::elements::set_elem_by_name"],
   ["getElemSlow", "wind[deadbeef]::vm::packed::get_elem_slow"],
