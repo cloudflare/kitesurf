@@ -138,7 +138,11 @@ pub(crate) fn trace_closure(
     if let Some(home) = closure.home {
         edges.value(Value::from_object(home));
     }
-    for &upvalue in upval_lists.slice(closure.upvalues) {
+    for upvalue in upval_lists
+        .slice(closure.upvalues)
+        .iter()
+        .filter_map(super::upval_slab::UpvalSlot::try_get)
+    {
         edges.upvalue(upvalue);
     }
 }
@@ -454,7 +458,12 @@ impl Heap {
             if header.flags & FLAG_INLINE_UPVALS != 0
                 && let Some(id) = UpvalListId::from_raw(header.payload as u32)
             {
-                for &upvalue in self.upval_lists.slice(id) {
+                for upvalue in self
+                    .upval_lists
+                    .slice(id)
+                    .iter()
+                    .filter_map(super::upval_slab::UpvalSlot::try_get)
+                {
                     edges.upvalue(upvalue);
                 }
             }

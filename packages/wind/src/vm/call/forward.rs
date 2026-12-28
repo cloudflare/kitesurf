@@ -16,7 +16,7 @@ use crate::compiler::bytecode::{ChunkStorage, Entry};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_CTOR, ObjHeader, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ElementsId, ObjectId, UpvalId, Value};
+use crate::value::{ChunkId, ElementsId, ObjectId, Value};
 
 use super::super::frame::CallFrame;
 use super::super::iter::array_from_registers;
@@ -696,7 +696,9 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
     }
     let data = vm.heap.closures.get_raw(index)?;
     let target = Value::from_object(data.env?);
-    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value());
+    let read = |cell: &crate::heap::upval_slab::UpvalSlot| {
+        Some(vm.heap.upvalues.get_raw(cell.raw())?.value())
+    };
     let upvals = vm.heap.upval_lists.slice(data.upvalues);
     let this = match data.home {
         Some(object) => Value::from_object(object),

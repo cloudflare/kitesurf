@@ -259,7 +259,7 @@ fn trivial_upval(vm: &Vm, closure: ObjectId, idx: usize) -> TrivialGetter {
         };
         data.upvalues
     };
-    let Some(&upval) = vm.heap.upval_lists.slice(list_id).get(idx) else {
+    let Some(upval) = vm.heap.upval_lists.slice(list_id).get(idx) else {
         return TrivialGetter::None;
     };
     TrivialGetter::Upval(upval.raw())

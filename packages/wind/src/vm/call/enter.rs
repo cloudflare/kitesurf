@@ -268,7 +268,7 @@ fn push_bound_fast(
         Some(object) => Value::from_object(object),
         None => {
             let upvals = vm.heap.upval_lists.slice_small(data.upvalues);
-            let Some(&cell) = upvals.get(1) else {
+            let Some(cell) = upvals.get(1) else {
                 return PackedResume::NONE;
             };
             let Some(upval) = vm.heap.upvalues.get_raw(cell.raw()) else {

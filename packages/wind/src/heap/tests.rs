@@ -829,7 +829,8 @@ fn closures_reuse_the_lists_of_dead_ones() {
     let large = heap.upval_lists.alloc_slice(&[cell; 9]);
     assert_eq!(heap.upval_lists.slice(large).len(), 9);
     let reused = heap.upval_lists.alloc_one(cell);
-    assert_eq!(heap.upval_lists.slice(reused), &[cell]);
+    assert_eq!(heap.upval_lists.slice(reused).len(), 1);
+    assert_eq!(heap.upval_lists.slice(reused)[0].get(), cell);
     assert_eq!(heap.upval_lists.slice(reused).as_ptr(), list_ptr);
     heap.upval_lists.free(large);
     heap.upval_lists.free(reused);
