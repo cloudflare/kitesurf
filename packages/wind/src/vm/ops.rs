@@ -947,7 +947,7 @@ fn type_name(vm: &mut Vm, index: usize) -> Value {
     value
 }
 
-pub(crate) const TYPE_NAMES: [&str; 8] = [
+pub const TYPE_NAMES: [&str; 8] = [
     "undefined",
     "object",
     "boolean",

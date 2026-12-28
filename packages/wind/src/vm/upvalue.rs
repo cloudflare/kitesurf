@@ -169,6 +169,10 @@ fn write_closed(vm: &mut Vm, raw: u32, value: Value) -> bool {
         return false;
     };
     *cell = UpvalueCell::closed(value);
+    drop(cell);
+    if vm.gale.watches(raw) {
+        super::gale::cell_written(vm, raw);
+    }
     true
 }
 
@@ -247,34 +251,28 @@ pub(crate) fn close_upvalues(vm: &mut Vm, down_to: u32) {
     if vm.open_upvals_top <= down_to {
         return;
     }
-    let open_upvals = &mut vm.open_upvals;
-    let open_for_slot = &mut vm.open_for_slot;
-    let regs = vm.regs.as_slice();
-    let upvalues = &mut vm.heap.upvalues;
-    let mut len = open_upvals.len();
-    while len > 0 {
-        let entry = open_upvals[len - 1];
+    while let Some(&entry) = vm.open_upvals.last() {
         if entry.slot < down_to {
             break;
         }
-        len -= 1;
-        if let Some(slot_entry) = open_for_slot.get_mut(entry.slot as usize) {
+        vm.open_upvals.pop();
+        if let Some(slot_entry) = vm.open_for_slot.get_mut(entry.slot as usize) {
             *slot_entry = None;
         }
-        let value = regs
+        let value = vm
+            .regs
             .get(entry.slot as usize)
             .copied()
             .unwrap_or(Value::UNDEFINED);
-        if let Some(mut cell) = upvalues.get_raw_mut_storing(entry.upval.raw(), value) {
+        let raw = entry.upval.raw();
+        if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) {
             *cell = UpvalueCell::closed(value);
         }
+        if vm.gale.watches(raw) {
+            super::gale::cell_written(vm, raw);
+        }
     }
-    open_upvals.truncate(len);
-    vm.open_upvals_top = if len == 0 {
-        0
-    } else {
-        open_upvals[len - 1].max_top
-    };
+    vm.open_upvals_top = vm.open_upvals.last().map_or(0, |entry| entry.max_top);
 }
 
 #[inline(always)]
@@ -302,12 +300,12 @@ fn close_last_open(vm: &mut Vm, reg_base: u32, down_to: u32, wide_start: u32) ->
         .get(last.slot as usize)
         .copied()
         .unwrap_or(Value::UNDEFINED);
-    if let Some(mut cell) = vm
-        .heap
-        .upvalues
-        .get_raw_mut_storing(last.upval.raw(), value)
-    {
+    let raw = last.upval.raw();
+    if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) {
         *cell = UpvalueCell::closed(value);
+    }
+    if vm.gale.watches(raw) {
+        super::gale::cell_written(vm, raw);
     }
     vm.open_upvals_top = prev_top;
     true
@@ -402,6 +400,7 @@ fn close_scope_upvalues_rest(vm: &mut Vm, reg_base: u32, down_to: u32, wide_star
         open_upvals[scan_start - 1].max_top
     };
     let mut write = scan_start;
+    let mut closed: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
     for read in scan_start..open_upvals.len() {
         let mut entry = open_upvals[read];
         let close = entry.slot >= down_to && !(entry.slot >= fast_end && entry.slot < wide_from);
@@ -413,9 +412,11 @@ fn close_scope_upvalues_rest(vm: &mut Vm, reg_base: u32, down_to: u32, wide_star
                 .get(entry.slot as usize)
                 .copied()
                 .unwrap_or(Value::UNDEFINED);
-            if let Some(mut cell) = upvalues.get_raw_mut_storing(entry.upval.raw(), value) {
+            let raw = entry.upval.raw();
+            if let Some(mut cell) = upvalues.get_raw_mut_storing(raw, value) {
                 *cell = UpvalueCell::closed(value);
             }
+            closed.push(raw);
         } else {
             top = top.max(entry.slot.saturating_add(1));
             entry.max_top = top;
@@ -425,6 +426,11 @@ fn close_scope_upvalues_rest(vm: &mut Vm, reg_base: u32, down_to: u32, wide_star
     }
     open_upvals.truncate(write);
     vm.open_upvals_top = top;
+    for raw in closed {
+        if vm.gale.watches(raw) {
+            super::gale::cell_written(vm, raw);
+        }
+    }
 }
 
 /// Closes open upvalues at or above `frame_base`, keeping their register offsets.
@@ -440,29 +446,30 @@ pub(crate) fn suspend_into(vm: &mut Vm, frame_base: u32, saved: &mut Vec<(u16, U
     if vm.open_upvals_top <= frame_base {
         return;
     }
-    let open_upvals = &mut vm.open_upvals;
-    let open_for_slot = &mut vm.open_for_slot;
-    let regs = vm.regs.as_slice();
-    let upvalues = &mut vm.heap.upvalues;
-    while let Some(&entry) = open_upvals.last() {
+    while let Some(&entry) = vm.open_upvals.last() {
         if entry.slot < frame_base {
             break;
         }
-        open_upvals.pop();
+        vm.open_upvals.pop();
         let offset = (entry.slot - frame_base).min(u32::from(u16::MAX)) as u16;
         saved.push((offset, entry.upval));
-        if let Some(slot_entry) = open_for_slot.get_mut(entry.slot as usize) {
+        if let Some(slot_entry) = vm.open_for_slot.get_mut(entry.slot as usize) {
             *slot_entry = None;
         }
-        let value = regs
+        let value = vm
+            .regs
             .get(entry.slot as usize)
             .copied()
             .unwrap_or(Value::UNDEFINED);
-        if let Some(mut cell) = upvalues.get_raw_mut_storing(entry.upval.raw(), value) {
+        let raw = entry.upval.raw();
+        if let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) {
             *cell = UpvalueCell::closed(value);
         }
+        if vm.gale.watches(raw) {
+            super::gale::cell_written(vm, raw);
+        }
     }
-    vm.open_upvals_top = open_upvals.last().map_or(0, |entry| entry.max_top);
+    vm.open_upvals_top = vm.open_upvals.last().map_or(0, |entry| entry.max_top);
 }
 
 #[cold]
@@ -502,6 +509,7 @@ pub(crate) fn resume_upvalues(vm: &mut Vm, frame_base: u32, saved: &[(u16, Upval
             max_top: top,
         });
         vm.open_upvals_top = top;
+        vm.gale.cell_reopens(upval.raw());
         let idx = slot as usize;
         if let Some(entry) = vm.open_for_slot.get_mut(idx) {
             *entry = Some(upval);

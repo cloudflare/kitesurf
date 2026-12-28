@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ts-aot Mandelbrot Explorer — JS Worker vs Typed TS AOT WasmGC Worker</title>
+    <style>
+      :root {
+        --bg: #080b12;
+        --panel: #101622;
+        --border: #243045;
+        --text: #e6edf3;
+        --muted: #8b9bb4;
+        --accent: #38bdf8;
+        --wasm: #a855f7;
+        --js: #f59e0b;
+        --ok: #22c55e;
+        --err: #ef4444;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.85rem 1.25rem;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+      .title { font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em; }
+      .sub { font-size: 0.8rem; color: var(--muted); }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.6rem;
+        padding: 0.75rem 1.25rem;
+        border-bottom: 1px solid var(--border);
+        background: #0c111b;
+      }
+      button, select {
+        background: #182235;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0.38rem 0.7rem;
+        font-size: 0.82rem;
+        cursor: pointer;
+      }
+      button:hover, select:hover { border-color: var(--accent); }
+      button.active { background: #1d4ed8; border-color: #60a5fa; }
+      button.cold { background: #581c87; border-color: #c084fc; }
+      label.ctrl {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        font-size: 0.8rem;
+        color: var(--muted);
+      }
+      input[type="range"] { width: 110px; accent-color: var(--accent); }
+      .stage {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+        gap: 1rem;
+        padding: 1rem 1.25rem;
+      }
+      .pane {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .pane-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0.6rem 0.9rem;
+        border-bottom: 1px solid var(--border);
+        font-size: 0.85rem;
+      }
+      .badge {
+        display: inline-block;
+        padding: 0.14rem 0.5rem;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 700;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .badge-js { background: #f59e0b22; color: var(--js); border: 1px solid #f59e0b55; }
+      .badge-wasm { background: #a855f722; color: #d8b4fe; border: 1px solid #a855f755; }
+      .badge-ok { background: #22c55e22; color: #4ade80; border: 1px solid #22c55e55; }
+      .badge-err { background: #ef444422; color: #f87171; border: 1px solid #ef444455; }
+      .canvas-wrap {
+        position: relative;
+        background: #05070d;
+        cursor: grab;
+        user-select: none;
+      }
+      .canvas-wrap:active { cursor: grabbing; }
+      canvas {
+        display: block;
+        width: 100%;
+        height: auto;
+        image-rendering: pixelated;
+      }
+      .pane-foot {
+        display: flex;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 0.5rem 0.9rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.78rem;
+        color: var(--muted);
+        border-top: 1px solid var(--border);
+      }
+      .metric { color: var(--text); font-weight: 600; }
+      .summary {
+        margin: 0 1.25rem 1.25rem;
+        padding: 0.75rem 1rem;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.8rem;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem;
+      }
+      .hint { color: var(--muted); font-size: 0.76rem; }
+    </style>
+    <script id="mandelbrot-entry" src="./assets/mandelbrot.js"></script>
+  </head>
+  <body>
+    <header>
+      <div>
+        <div class="title">ts-aot Mandelbrot Explorer — Parallel Web Workers</div>
+        <div class="sub">
+          Same TypeScript kernel compiled once to <code>mandelbrot.js</code> (JS Worker) &amp;
+          <code>mandelbrot.gc.wasm</code> (Typed TS AOT WasmGC Worker) &amp; <code>mandelbrot.gale.wasm</code> (Kitesurf)
+        </div>
+      </div>
+      <div id="parity-badge" class="badge badge-ok">WAITING…</div>
+    </header>
+
+    <div class="controls">
+      <button data-preset="full">Full Set</button>
+      <button data-preset="seahorse">Seahorse Valley</button>
+      <button data-preset="elephant">Elephant Valley</button>
+      <button data-preset="spiral">Triple Spiral</button>
+      <button data-preset="mini">Mini-Mandelbrot</button>
+      <button id="autodive">Auto-Dive Race (Uncapped)</button>
+      <button id="coldrace" class="cold">Fresh Cold-Worker Race</button>
+      <label class="ctrl">
+        Iter: <input id="iter" type="range" min="128" max="2048" step="128" value="768" />
+        <span id="iter-val" class="metric">768</span>
+      </label>
+      <label class="ctrl">
+        Res:
+        <select id="res">
+          <option value="480x360">480×360</option>
+          <option value="640x480" selected>640×480</option>
+          <option value="800x600">800×600</option>
+        </select>
+      </label>
+      <label class="ctrl">
+        Palette:
+        <select id="palette">
+          <option value="ultra" selected>Blue &amp; Gold</option>
+          <option value="inferno">Inferno</option>
+          <option value="electric">Electric</option>
+          <option value="ocean">Ocean</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="stage">
+      <section class="pane">
+        <div class="pane-head">
+          <span><span class="badge badge-js">JS WORKER</span> V8 Universal JS (<code>assets/mandelbrot.js</code>)</span>
+          <span id="js-ms" class="metric">—</span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-js" width="640" height="480"></canvas></div>
+        <div class="pane-foot">
+          <span>Median(10): <span id="js-med" class="metric">—</span></span>
+          <span>Init: <span id="js-init" class="metric">—</span></span>
+          <span>Hash: <span id="js-hash" class="metric">—</span></span>
+        </div>
+      </section>
+
+      <section class="pane">
+        <div class="pane-head">
+          <span><span class="badge badge-wasm">AOT WASMGC + SIMD128</span> Typed TS 4×f64 SIMD (<code>mandelbrot.gc.wasm</code>)</span>
+          <span id="wasm-ms" class="metric">—</span>
+        </div>
+        <div class="canvas-wrap"><canvas id="cv-wasm" width="640" height="480"></canvas></div>
+        <div class="pane-foot">
+          <span>Median(10): <span id="wasm-med" class="metric">—</span></span>
+          <span>Frames / Size: <span id="wasm-init" class="metric">—</span></span>
+          <span>Hash: <span id="wasm-hash" class="metric">—</span></span>
+        </div>
+      </section>
+    </div>
+
+    <div class="summary">
+      <div>Speedup (JS / WasmGC): <span id="speedup" class="metric">—</span></div>
+      <div>Zoom: <span id="zoom" class="metric">1.0×</span></div>
+      <div>Center: <span id="coords" class="metric">-0.500000, 0.000000i</span></div>
+      <div class="hint">Drag to pan · Scroll to zoom at cursor · Click to zoom in · Shift/Right-click to zoom out</div>
+    </div>
+
+    <script type="module">
+      const PRESETS = {
+        full: { x: -0.5, y: 0.0, scale: 0.0052, iter: 512 },
+        seahorse: { x: -0.743643887037151, y: 0.13182590420533, scale: 0.000025, iter: 768 },
+        elephant: { x: 0.281717921930775, y: 0.5771052841488505, scale: 0.000035, iter: 768 },
+        spiral: { x: -0.74529, y: 0.113075, scale: 0.00004, iter: 1024 },
+        mini: { x: -1.7497591451303665, y: 0.0, scale: 0.000004, iter: 1024 },
+      };
+
+      const BASE_SCALE = PRESETS.full.scale;
+      let state = { ...PRESETS.seahorse, width: 640, height: 480, palette: "ultra" };
+      let syncEpoch = 0;
+      let autoDive = false;
+      let diveTarget = PRESETS.seahorse;
+      let wasmInfo = "";
+      let jsInfo = "";
+      let latest = { js: null, wasmgc: null };
+      const hist = { js: [], wasmgc: [] };
+      const race = {
+        js: { busy: false, pending: false, frames: 0, x: 0, y: 0, scale: BASE_SCALE },
+        wasmgc: { busy: false, pending: false, frames: 0, x: 0, y: 0, scale: BASE_SCALE },
+      };
+
+      const cvJs = document.getElementById("cv-js");
+      const cvWasm = document.getElementById("cv-wasm");
+      const ctxJs = cvJs.getContext("2d");
+      const ctxWasm = cvWasm.getContext("2d");
+
+      const el = (id) => document.getElementById(id);
+      const median = (xs) => {
+        if (!xs.length) return 0;
+        const s = [...xs].sort((a, b) => a - b);
+        return s[s.length >> 1];
+      };
+
+      let workerJs = null;
+      let workerWasm = null;
+
+      function spawnWorkers() {
+        if (workerJs) workerJs.terminate();
+        if (workerWasm) workerWasm.terminate();
+        hist.js = [];
+        hist.wasmgc = [];
+        latest = { js: null, wasmgc: null };
+        for (const k of ["js", "wasmgc"]) {
+          race[k].busy = false;
+          race[k].pending = false;
+          race[k].frames = 0;
+        }
+        workerJs = new Worker("./worker-js.js");
+        workerWasm = new Worker("./worker-wasmgc.js");
+        workerJs.onmessage = onWorkerMessage;
+        workerWasm.onmessage = onWorkerMessage;
+      }
+
+      function dispatchOne(engine, view, epoch) {
+        const slot = race[engine];
+        if (slot.busy) {
+          slot.pending = true;
+          return;
+        }
+        slot.busy = true;
+        slot.pending = false;
+        const worker = engine === "js" ? workerJs : workerWasm;
+        worker.postMessage({
+          type: "render",
+          frameId: epoch,
+          centerX: view.x,
+          centerY: view.y,
+          scale: view.scale,
+          width: state.width,
+          height: state.height,
+          maxIter: state.iter,
+          palette: state.palette,
+        });
+      }
+
+      function onWorkerMessage(event) {
+        const m = event.data;
+        if (m.type === "ready") {
+          if (m.engine === "js") {
+            jsInfo = `${m.initMs.toFixed(1)}ms`;
+            el("js-init").textContent = jsInfo;
+          } else {
+            wasmInfo = `${m.initMs.toFixed(1)}ms · ${m.wasmBytes}B`;
+            el("wasm-init").textContent = wasmInfo;
+          }
+          return;
+        }
+        if (m.type !== "frame") return;
+        const slot = race[m.engine];
+        slot.busy = false;
+        if (m.frameId !== syncEpoch) {
+          if (slot.pending) dispatchOne(m.engine, autoDive ? slot : state, syncEpoch);
+          return;
+        }
+
+        const img = new ImageData(new Uint8ClampedArray(m.buffer), m.width, m.height);
+        slot.frames++;
+        if (m.engine === "js") {
+          if (cvJs.width !== m.width || cvJs.height !== m.height) {
+            cvJs.width = m.width;
+            cvJs.height = m.height;
+          }
+          ctxJs.putImageData(img, 0, 0);
+          hist.js.push(m.renderMs);
+          if (hist.js.length > 10) hist.js.shift();
+          el("js-ms").textContent = `${m.renderMs.toFixed(1)}ms (${(1000 / Math.max(m.renderMs, 0.01)).toFixed(1)} FPS)`;
+          el("js-med").textContent = `${median(hist.js).toFixed(1)}ms`;
+          el("js-init").textContent = autoDive ? `${slot.frames} frames (${jsInfo})` : jsInfo;
+          el("js-hash").textContent = `0x${(m.checksum >>> 0).toString(16).padStart(8, "0")}`;
+          latest.js = m;
+        } else {
+          if (cvWasm.width !== m.width || cvWasm.height !== m.height) {
+            cvWasm.width = m.width;
+            cvWasm.height = m.height;
+          }
+          ctxWasm.putImageData(img, 0, 0);
+          hist.wasmgc.push(m.renderMs);
+          if (hist.wasmgc.length > 10) hist.wasmgc.shift();
+          el("wasm-ms").textContent = `${m.renderMs.toFixed(1)}ms (${(1000 / Math.max(m.renderMs, 0.01)).toFixed(1)} FPS)`;
+          el("wasm-med").textContent = `${median(hist.wasmgc).toFixed(1)}ms`;
+          el("wasm-init").textContent = autoDive ? `${slot.frames} frames · ${wasmInfo}` : wasmInfo;
+          el("wasm-hash").textContent = `0x${(m.checksum >>> 0).toString(16).padStart(8, "0")}`;
+          latest.wasmgc = m;
+        }
+
+        if (hist.js.length && hist.wasmgc.length) {
+          const medRatio = median(hist.js) / Math.max(median(hist.wasmgc), 0.001);
+          const curRatio = (latest.js?.renderMs ?? median(hist.js)) / Math.max(latest.wasmgc?.renderMs ?? median(hist.wasmgc), 0.001);
+          el("speedup").textContent = `${curRatio.toFixed(2)}x (median ${medRatio.toFixed(2)}x)`;
+        }
+
+        if (!autoDive && latest.js && latest.wasmgc && latest.js.frameId === latest.wasmgc.frameId) {
+          const ok = latest.js.checksum === latest.wasmgc.checksum;
+          const badge = el("parity-badge");
+          badge.className = `badge ${ok ? "badge-ok" : "badge-err"}`;
+          badge.textContent = ok ? "100% PIXEL PARITY" : "PARITY MISMATCH";
+        }
+
+        if (slot.pending) {
+          dispatchOne(m.engine, autoDive ? slot : state, syncEpoch);
+        } else if (autoDive) {
+          // Each worker advances independently at its own true FPS!
+          slot.x += (diveTarget.x - slot.x) * 0.14;
+          slot.y += (diveTarget.y - slot.y) * 0.14;
+          slot.scale *= 0.92;
+          if (slot.scale < 1e-13) {
+            slot.scale = BASE_SCALE;
+            slot.x = PRESETS.full.x;
+            slot.y = PRESETS.full.y;
+          }
+          const leadScale = Math.min(race.js.scale, race.wasmgc.scale);
+          const zoom = BASE_SCALE / leadScale;
+          el("zoom").textContent = zoom >= 1000 ? `${zoom.toExponential(2)}×` : `${zoom.toFixed(1)}×`;
+          el("parity-badge").className = "badge badge-wasm";
+          el("parity-badge").textContent = `UNCAPPED RACE: WasmGC ${race.wasmgc.frames} vs JS ${race.js.frames} frames`;
+          requestAnimationFrame(() => dispatchOne(m.engine, slot, syncEpoch));
+        }
+      }
+
+      function renderBoth() {
+        syncEpoch++;
+        latest = { js: null, wasmgc: null };
+        const zoom = BASE_SCALE / state.scale;
+        el("zoom").textContent = zoom >= 1000 ? `${zoom.toExponential(2)}×` : `${zoom.toFixed(1)}×`;
+        el("coords").textContent = `${state.x.toFixed(10)}, ${state.y.toFixed(10)}i`;
+        dispatchOne("js", state, syncEpoch);
+        dispatchOne("wasmgc", state, syncEpoch);
+      }
+
+      function attachCanvasControls(canvas) {
+        let dragging = false;
+        let moved = false;
+        let lastX = 0;
+        let lastY = 0;
+
+        canvas.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          dragging = true;
+          moved = false;
+          lastX = e.clientX;
+          lastY = e.clientY;
+        });
+
+        window.addEventListener("mousemove", (e) => {
+          if (!dragging) return;
+          const dx = e.clientX - lastX;
+          const dy = e.clientY - lastY;
+          if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+          lastX = e.clientX;
+          lastY = e.clientY;
+          const rect = canvas.getBoundingClientRect();
+          const scalePx = state.width / rect.width;
+          state.x -= dx * scalePx * state.scale;
+          state.y -= dy * scalePx * state.scale;
+          renderBoth();
+        });
+
+        window.addEventListener("mouseup", () => {
+          dragging = false;
+        });
+
+        canvas.addEventListener("click", (e) => {
+          if (moved) return;
+          autoDive = false;
+          el("autodive").classList.remove("active");
+          const rect = canvas.getBoundingClientRect();
+          const px = ((e.clientX - rect.left) / rect.width) * state.width;
+          const py = ((e.clientY - rect.top) / rect.height) * state.height;
+          state.x = state.x + (px - state.width * 0.5) * state.scale;
+          state.y = state.y + (py - state.height * 0.5) * state.scale;
+          state.scale *= e.shiftKey ? 2.5 : 0.4;
+          renderBoth();
+        });
+
+        canvas.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          autoDive = false;
+          el("autodive").classList.remove("active");
+          state.scale *= 2.5;
+          renderBoth();
+        });
+
+        canvas.addEventListener(
+          "wheel",
+          (e) => {
+            e.preventDefault();
+            autoDive = false;
+            el("autodive").classList.remove("active");
+            const rect = canvas.getBoundingClientRect();
+            const px = ((e.clientX - rect.left) / rect.width) * state.width;
+            const py = ((e.clientY - rect.top) / rect.height) * state.height;
+            const cx = state.x + (px - state.width * 0.5) * state.scale;
+            const cy = state.y + (py - state.height * 0.5) * state.scale;
+            const factor = e.deltaY < 0 ? 0.75 : 1.33;
+            state.scale *= factor;
+            state.x = cx - (px - state.width * 0.5) * state.scale;
+            state.y = cy - (py - state.height * 0.5) * state.scale;
+            renderBoth();
+          },
+          { passive: false },
+        );
+      }
+
+      attachCanvasControls(cvJs);
+      attachCanvasControls(cvWasm);
+
+      for (const btn of document.querySelectorAll("button[data-preset]")) {
+        btn.addEventListener("click", () => {
+          autoDive = false;
+          el("autodive").classList.remove("active");
+          const p = PRESETS[btn.dataset.preset];
+          state.x = p.x;
+          state.y = p.y;
+          state.scale = p.scale;
+          state.iter = p.iter;
+          el("iter").value = String(p.iter);
+          el("iter-val").textContent = String(p.iter);
+          diveTarget = p === PRESETS.full ? PRESETS.seahorse : p;
+          renderBoth();
+        });
+      }
+
+      el("autodive").addEventListener("click", () => {
+        autoDive = !autoDive;
+        el("autodive").classList.toggle("active", autoDive);
+        if (autoDive) {
+          syncEpoch++;
+          hist.js = [];
+          hist.wasmgc = [];
+          for (const k of ["js", "wasmgc"]) {
+            race[k].frames = 0;
+            race[k].x = PRESETS.full.x;
+            race[k].y = PRESETS.full.y;
+            race[k].scale = BASE_SCALE;
+          }
+          dispatchOne("js", race.js, syncEpoch);
+          dispatchOne("wasmgc", race.wasmgc, syncEpoch);
+        } else {
+          renderBoth();
+        }
+      });
+
+      el("coldrace").addEventListener("click", () => {
+        autoDive = false;
+        el("autodive").classList.remove("active");
+        spawnWorkers();
+        renderBoth();
+      });
+
+      el("iter").addEventListener("input", (e) => {
+        state.iter = Number(e.target.value);
+        el("iter-val").textContent = String(state.iter);
+        renderBoth();
+      });
+
+      el("res").addEventListener("change", (e) => {
+        const [w, h] = e.target.value.split("x").map(Number);
+        state.width = w;
+        state.height = h;
+        renderBoth();
+      });
+
+      el("palette").addEventListener("change", (e) => {
+        state.palette = e.target.value;
+        renderBoth();
+      });
+
+      spawnWorkers();
+      renderBoth();
+    </script>
+  </body>
+</html>

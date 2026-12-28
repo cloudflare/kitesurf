@@ -57,6 +57,7 @@ impl Clone for Vm {
             installing_builtins: self.installing_builtins,
             live_globals: self.live_globals.clone(),
             global_cache: self.global_cache.clone(),
+            gale: super::gale::State::default(),
             open_upvals: self.open_upvals.clone(),
             open_upvals_top: self.open_upvals_top,
             open_for_slot: self.open_for_slot.clone(),

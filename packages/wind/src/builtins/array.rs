@@ -9,6 +9,7 @@ mod extra;
 mod format;
 pub(crate) mod from;
 mod cold_prelude;
+pub(crate) const COLD_PRELUDE: &str = cold_prelude::PRELUDE;
 mod generic;
 mod iter_slots;
 pub(crate) mod join;

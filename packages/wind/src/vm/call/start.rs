@@ -210,6 +210,12 @@ fn closure_upval_list(
     }
 }
 
+#[inline(always)]
+fn entered_parts((entry, body): (Entry, &ChunkBody)) -> (Entry, usize, usize) {
+    let code = body.code.as_ptr().expose_provenance();
+    (entry, code, core::ptr::from_ref(body).expose_provenance())
+}
+
 /// Looks up what a frame needs. `flags` are those of `Entry`, one of which the code must have,
 /// and `index` is where the closure has its data.
 #[inline(always)]
@@ -221,17 +227,10 @@ pub(super) fn find(
     marks: u16,
     flags: u64,
 ) -> Option<Target> {
-    let parts = |(entry, body): (Entry, &ChunkBody)| {
-        let code = body.code.as_ptr().expose_provenance();
-        (entry, code, core::ptr::from_ref(body).expose_provenance())
-    };
-    let found = vm.chunks.get_mut(chunk)?.enter(flags).map(parts);
+    let found = vm.chunks.get_mut(chunk)?.enter(flags).map(entered_parts);
     let (entry, code, body) = match found {
         Some(found) => found,
-        None => {
-            load_for_entry(vm, chunk, flags);
-            parts(vm.chunks.get_mut(chunk)?.enter(flags)?)
-        }
+        None => find_again(vm, closure, index, chunk, flags)?,
     };
     let (mut upvals, mut upvals_len) = (0, 0);
     if entry.has(Entry::CAPTURES) {
@@ -249,6 +248,29 @@ pub(super) fn find(
         upvals,
         upvals_len,
     })
+}
+
+/// The chunk could not enter its fast path. Gale may admit it, or it has to be loaded.
+#[cold]
+#[inline(never)]
+fn find_again(
+    vm: &mut Vm,
+    closure: ObjectId,
+    index: u32,
+    chunk: ChunkId,
+    flags: u64,
+) -> Option<(Entry, usize, usize)> {
+    if vm.gale_admits(chunk) {
+        let marks = closure_parts(vm, closure)?.2;
+        let target = find(vm, closure, index, chunk, marks, flags)?;
+        return Some((target.entry, target.code, target.body));
+    }
+    if flags != Entry::RUNS && vm.chunks.get(chunk).is_some_and(|c| c.asks_gale()) {
+        return None;
+    }
+    load_for_entry(vm, chunk, flags);
+    let entered = vm.chunks.get_mut(chunk)?.enter(flags)?;
+    Some(entered_parts(entered))
 }
 
 #[inline(always)]
@@ -463,6 +485,28 @@ pub(crate) fn restart_frame(vm: &mut Vm) {
     }
 }
 
+/// Gives a frame made by Gale the parts of its code that the interpreter reads.
+pub(crate) fn complete_frame(vm: &mut Vm, at: usize) {
+    let Some(frame) = vm.frames.get(at).copied() else {
+        return;
+    };
+    let target = find_any(vm, frame.chunk(), frame.closure());
+    vm.frames[at] = CallFrame::new(
+        frame.chunk(),
+        frame.closure(),
+        frame.pc(),
+        frame.reg_base(),
+        frame.ret_dst(),
+        frame.argc(),
+        frame.flags(),
+        frame.cold_idx(),
+        frame.reg_end(),
+        target.upvals_len,
+        target.upvals,
+        target.body,
+    );
+}
+
 fn find_any(vm: &mut Vm, chunk: ChunkId, closure: ObjectId) -> Target {
     let (_, index, marks) = vm.heap.callee_words(closure);
     find(vm, closure, index, chunk, marks, Entry::RUNS).unwrap_or(Target {
@@ -581,6 +625,10 @@ impl Vm {
     pub fn drop_unused_registers(&mut self) {
         super::super::iter::spill_parked(self);
         let live = self.live_registers().len();
+        if self.gale.runs() {
+            // Compiled code writes above them without looking at the length.
+            return self.regs[live..].fill(Value::UNDEFINED);
+        }
         self.regs.truncate(live);
         self.regs_limit = self.regs.len();
     }

@@ -171,6 +171,7 @@ impl Vm {
     }
 
     pub(super) fn visit_data_roots(&self, visit: &mut impl FnMut(Value)) {
+        self.gale.visit_roots(visit);
         for frame in &self.frames {
             let gen_slot = usize::from(frame.has_flag(FRAME_IS_GENERATOR));
             let start = (frame.reg_base() as usize).saturating_sub(gen_slot);

@@ -64,7 +64,7 @@ pub(super) fn push_spread_resume(
             caller.call_depth(vm.heap.call_limit()),
         )
     };
-    if vm.frames.len() >= depth_limit || !iter::arrays_are_intact(vm) {
+    if vm.frames.len() >= depth_limit || vm.gale.is_alone() || !iter::arrays_are_intact(vm) {
         return None;
     }
     let arg0 = decode_bx(word);
@@ -140,7 +140,7 @@ fn push_spread_construct(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) ->
             caller.call_depth(vm.heap.call_limit()),
         )
     };
-    if vm.frames.len() >= depth_limit || !iter::arrays_are_intact(vm) {
+    if vm.frames.len() >= depth_limit || vm.gale.is_alone() || !iter::arrays_are_intact(vm) {
         return None;
     }
     let arg0 = decode_bx(word);

@@ -577,7 +577,7 @@ impl ElementsKind {
 /// Arena of elements buffers indexed by one-based `ElementsId`.
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
-    pub(super) slots: Arena<ElementsKind>,
+    pub(crate) slots: Arena<ElementsKind>,
     #[cfg(any(test, debug_assertions))]
     shared: rustc_hash::FxHashSet<u32>,
     pub(super) has_values: super::bits::BitSet,
@@ -701,6 +701,19 @@ impl ElementsArena {
         self.slots.get_raw_mut_storing(id.raw(), Value::UNDEFINED)
     }
 
+    /// Mutably borrows the elements buffer at `id`, noting that entry `at` may change.
+    #[inline(always)]
+    pub(crate) fn get_mut_at(
+        &mut self,
+        id: ElementsId,
+        at: u32,
+    ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.assert_mutable(id);
+        self.bump_layout_epoch();
+        self.mark_has_values(id.raw());
+        self.slots.get_raw_mut_at(id.raw(), at as usize)
+    }
+
     /// Mutably borrows the elements buffer at `id` without changing its buffer bytes.
     #[inline(always)]
     pub fn get_mut_same_bytes(
@@ -775,6 +788,62 @@ impl ElementsArena {
         };
         self.bump_layout_epoch();
         pushed
+    }
+
+    /// Appends one dense value, returning its new length or `None` when sparse.
+    #[inline(always)]
+    pub(crate) fn push_fast(&mut self, id: ElementsId, value: Value) -> Option<i32> {
+        self.push_one(id, value).as_i32().filter(|&len| len > 0)
+    }
+
+    /// Appends two values in place when both fit without growth, else `None`.
+    #[inline(always)]
+    pub(crate) fn push2_fast(&mut self, id: ElementsId, v0: Value, v1: Value) -> Option<i32> {
+        self.assert_mutable(id);
+        let raw = id.raw();
+        let max = MAX_DENSE_ARRAY_LEN as usize;
+        let (len, at, managed0, managed1) = {
+            let slot = self.slots.slot_mut(raw)?;
+            match slot {
+                ElementsKind::PackedI32(data)
+                    if v0.is_i32()
+                        && v1.is_i32()
+                        && data.len() + 2 <= data.capacity()
+                        && data.len() + 2 <= max =>
+                {
+                    data.push(v0.as_i32_unchecked());
+                    data.push(v1.as_i32_unchecked());
+                    (data.len(), 0, false, false)
+                }
+                ElementsKind::PackedF64(data)
+                    if v0.is_number()
+                        && v1.is_number()
+                        && data.len() + 2 <= data.capacity()
+                        && data.len() + 2 <= max =>
+                {
+                    data.push(v0.as_f64().unwrap_or(f64::NAN));
+                    data.push(v1.as_f64().unwrap_or(f64::NAN));
+                    (data.len(), 0, false, false)
+                }
+                ElementsKind::PackedValues(data)
+                    if data.len() + 2 <= data.capacity() && data.len() + 2 <= max =>
+                {
+                    let at = data.len();
+                    data.push(v0);
+                    data.push(v1);
+                    (data.len(), at, v0.is_gc_managed(), v1.is_gc_managed())
+                }
+                _ => return None,
+            }
+        };
+        if managed0 {
+            self.slots.note_write_at(raw, at);
+        }
+        if managed1 {
+            self.slots.note_write_at(raw, at + 1);
+        }
+        self.bump_layout_epoch();
+        Some(len as i32)
     }
 
     #[inline(never)]

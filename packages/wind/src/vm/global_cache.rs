@@ -20,6 +20,8 @@ use super::Vm;
 /// object that would have to follow a write.
 const BARE: u16 = u16::MAX;
 const UNKNOWN: u16 = BARE - 1;
+/// Compiled code has a copy of the value, so it has to hear of every change.
+const WATCHED: u16 = BARE - 2;
 
 const _: () = assert!(core::mem::size_of::<GlobalBinding>() == 16);
 
@@ -33,7 +35,7 @@ pub struct GlobalBinding {
     pub atom: Atom,
     // Where the property is in the dictionary of the global object. This is only a guess, which
     // every write checks, because properties move without telling the binding.
-    place: u16,
+    pub(crate) place: u16,
     pub defined: bool,
     held: bool,
 }
@@ -149,6 +151,7 @@ impl Vm {
         }
         let fresh = GlobalBinding::new(atom, value, defined);
         if let Some(slot) = self.global_index.get(atom) {
+            self.unwatch_global(slot);
             let binding = &mut self.globals[slot as usize];
             binding.value = fresh.value;
             binding.defined = defined;
@@ -177,6 +180,7 @@ impl Vm {
         let Some(slot) = self.global_index.remove(atom) else {
             return;
         };
+        self.unwatch_global(slot);
         let binding = &mut self.globals[slot as usize];
         let held = binding.held;
         *binding = GlobalBinding {
@@ -241,6 +245,7 @@ impl Vm {
         } else {
             self.global_property_place(atom)
         };
+        self.unwatch_global(u32::from(slot));
         self.globals[usize::from(slot)].place = place.unwrap_or(UNKNOWN);
         place.is_some()
     }
@@ -251,14 +256,39 @@ impl Vm {
             return None;
         }
         let place = self.heap.dicts.get_raw(header.aux)?.position(atom)?;
-        u16::try_from(place).ok().filter(|&place| place < UNKNOWN)
+        u16::try_from(place).ok().filter(|&place| place < WATCHED)
     }
 
     /// Forgets where writes to `atom` go. A lexical declaration can take over a name that was
     /// a property until then.
     pub(super) fn forget_place(&mut self, atom: Atom) {
         if let Some(slot) = self.global_index.get(atom) {
+            self.unwatch_global(slot);
             self.globals[slot as usize].place = UNKNOWN;
+        }
+    }
+
+    /// Lets compiled code keep a copy of the value in `slot` until it hears of a change.
+    pub(super) fn watch_global(&mut self, slot: u16) {
+        if let Some(binding) = self.globals.get_mut(usize::from(slot)) {
+            binding.place = WATCHED;
+            binding.held = true;
+        }
+    }
+
+    /// For compiled code that reads the binding in `slot` from its place.
+    pub(super) fn keep_global(&mut self, slot: u16) {
+        if let Some(binding) = self.globals.get_mut(usize::from(slot)) {
+            binding.held = true;
+        }
+    }
+
+    #[inline]
+    fn unwatch_global(&mut self, slot: u32) {
+        let binding = &mut self.globals[slot as usize];
+        if binding.place == WATCHED {
+            binding.place = UNKNOWN;
+            super::gale::global_changed(slot as u16);
         }
     }
 
@@ -305,6 +335,7 @@ impl Vm {
         else {
             return;
         };
+        self.unwatch_global(slot);
         self.remove_binding(atom);
         self.global_cache.vacated.remove(&atom);
         self.declare_global(atom, value, defined);
@@ -325,6 +356,8 @@ impl Vm {
         for binding in &mut self.globals {
             binding.held = false;
         }
+        (0..self.globals.len() as u32).for_each(|slot| self.unwatch_global(slot));
+        super::gale::globals_have_names(self);
     }
 
     /// Rewrites a chunk that came back from the store while globals are looked up by name.
@@ -369,6 +402,9 @@ fn set_global_property_at_body(vm: &mut Vm, slot: u16, value: Value) -> bool {
     let Some(binding) = vm.globals.get_mut(usize::from(slot)) else {
         return false;
     };
+    if binding.place >= WATCHED {
+        return false;
+    }
     let place = usize::from(binding.place);
     let dicts = &mut vm.heap.dicts;
     let dict = dicts.get_raw_mut_storing_at(header.aux, place, value);

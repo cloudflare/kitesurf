@@ -1,0 +1,218 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_run_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:checks.bzl", "node_test")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+js_library(
+    name = "workspace_configs",
+    srcs = ["examples/tsconfig.json"],
+    visibility = ["//:__pkg__"],
+)
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+rust_library(
+    name = "ts_aot",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_name = "ts_aot",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//packages/gale",
+        "//packages/ts-aot-ir:ts_aot_ir",
+        "//packages/wind:wind_gale",
+        "@crates//:rustc-hash",
+    ],
+)
+
+rust_binary(
+    name = "ts_aot_cli",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ts_aot",
+        "//packages/gale",
+        "//packages/ts-aot-ir:ts_aot_ir",
+        "//packages/wind:wind_gale",
+    ],
+)
+
+rust_test(
+    name = "ts_aot_test",
+    crate = ":ts_aot",
+    edition = "2024",
+    deps = [
+        "//packages/gale",
+        "//packages/ts-aot-ir:ts_aot_ir",
+        "//packages/wind:wind_gale",
+        "@crates//:rustc-hash",
+    ],
+)
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(targets = [
+    "ts_aot",
+    "ts_aot_cli",
+])
+
+genrule(
+    name = "workloads_json",
+    outs = ["workloads.json"],
+    cmd = "$(execpath :ts_aot_cli) > $@",
+    tools = [":ts_aot_cli"],
+)
+
+node_test(
+    name = "plugin_test",
+    args = ["plugin/plugin.test.mjs"],
+    data = [
+        ":ts_aot_cli",
+        "//packages/ts-aot-wasmgc:ts_aot_wasmgc_cli",
+    ] + glob(["plugin/*.mjs"]),
+    env = {
+        "TS_AOT_CLI": "$(rootpath :ts_aot_cli)",
+        "TS_AOT_WASMGC_CLI": "$(rootpath //packages/ts-aot-wasmgc:ts_aot_wasmgc_cli)",
+    },
+)
+
+node_test(
+    name = "e2e_dual_bundle_test",
+    args = ["plugin/e2e-dual-bundle.test.mjs"],
+    data = [
+        ":workloads_json",
+        "//packages/gale-bench:engine",
+        "//packages/gale-bench:engine_lib",
+        "//packages/ts-aot-wasmgc:ts_aot_wasmgc_cli",
+    ] + glob(["plugin/*.mjs"]),
+    env = {
+        "GALE_ENGINE_WASM": "$(rootpath //packages/gale-bench:engine)",
+        "WORKLOADS_JSON": "$(rootpath :workloads_json)",
+        "TS_AOT_WASMGC_CLI": "$(rootpath //packages/ts-aot-wasmgc:ts_aot_wasmgc_cli)",
+    },
+)
+
+node_test(
+    name = "conformance_test",
+    size = "medium",
+    args = ["test/conformance.test.mjs"],
+    data = [
+        ":ts_aot_cli",
+        "//packages/gale-bench:cases_lib",
+        "//packages/gale-bench:engine",
+        "//packages/gale-bench:engine_lib",
+        "@test262//file",
+        "test/conformance.test.mjs",
+    ],
+    env = {
+        "GALE_ENGINE_WASM": "$(rootpath //packages/gale-bench:engine)",
+        "TS_AOT_CLI": "$(rootpath :ts_aot_cli)",
+        "TEST262_ARCHIVE": "$(rootpath @test262//file)",
+    },
+    no_copy_to_bin = ["@test262//file"],
+)
+
+js_binary(
+    name = "example01_builder",
+    data = [
+        ":ts_aot_cli",
+        "//packages/gale-bench:engine",
+        "//packages/gale-bench:engine_lib",
+        "//packages/ts-aot-wasmgc:ts_aot_wasmgc_cli",
+    ] + glob([
+        "plugin/*.mjs",
+        "examples/_shared/*.mjs",
+        "examples/01-dual-bundle-app/*.mjs",
+        "examples/01-dual-bundle-app/*.html",
+        "examples/01-dual-bundle-app/src/*.ts",
+    ]),
+    entry_point = "examples/01-dual-bundle-app/build.mjs",
+    env = {
+        "GALE_ENGINE_WASM": "$(rootpath //packages/gale-bench:engine)",
+        "TS_AOT_CLI": "$(rootpath :ts_aot_cli)",
+        "TS_AOT_WASMGC_CLI": "$(rootpath //packages/ts-aot-wasmgc:ts_aot_wasmgc_cli)",
+    },
+)
+
+js_run_binary(
+    name = "example01_dist",
+    args = [
+        "--out",
+        "example01-dist",
+    ],
+    chdir = package_name(),
+    out_dirs = ["example01-dist"],
+    tool = ":example01_builder",
+)
+
+js_binary(
+    name = "mandelbrot_builder",
+    data = [
+        ":ts_aot_cli",
+        "//packages/gale-bench:engine",
+        "//packages/gale-bench:engine_lib",
+        "//packages/ts-aot-wasmgc:ts_aot_wasmgc_cli",
+    ] + glob([
+        "plugin/*.mjs",
+        "examples/_shared/*.mjs",
+        "examples/04-mandelbrot-explorer/*.mjs",
+        "examples/04-mandelbrot-explorer/*.js",
+        "examples/04-mandelbrot-explorer/*.html",
+        "examples/04-mandelbrot-explorer/src/*.ts",
+    ]),
+    entry_point = "examples/04-mandelbrot-explorer/build.mjs",
+    env = {
+        "GALE_ENGINE_WASM": "$(rootpath //packages/gale-bench:engine)",
+        "TS_AOT_CLI": "$(rootpath :ts_aot_cli)",
+        "TS_AOT_WASMGC_CLI": "$(rootpath //packages/ts-aot-wasmgc:ts_aot_wasmgc_cli)",
+    },
+)
+
+js_run_binary(
+    name = "mandelbrot_dist",
+    args = [
+        "--out",
+        "mandelbrot-dist",
+    ],
+    chdir = package_name(),
+    out_dirs = ["mandelbrot-dist"],
+    tool = ":mandelbrot_builder",
+)
+
+node_test(
+    name = "examples_test",
+    args = ["examples/examples.test.mjs"],
+    data = [
+        ":ts_aot_cli",
+        "//packages/gale-bench:engine",
+        "//packages/gale-bench:engine_lib",
+        "//packages/ts-aot-wasmgc:ts_aot_wasmgc_cli",
+    ] + glob([
+        "plugin/*.mjs",
+        "examples/**/*.mjs",
+        "examples/**/*.js",
+        "examples/**/*.ts",
+        "examples/**/*.html",
+    ]),
+    env = {
+        "GALE_ENGINE_WASM": "$(rootpath //packages/gale-bench:engine)",
+        "TS_AOT_CLI": "$(rootpath :ts_aot_cli)",
+        "TS_AOT_WASMGC_CLI": "$(rootpath //packages/ts-aot-wasmgc:ts_aot_wasmgc_cli)",
+    },
+)

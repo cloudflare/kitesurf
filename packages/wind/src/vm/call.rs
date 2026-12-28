@@ -7,6 +7,7 @@ mod cache;
 mod callback;
 mod enter;
 mod forward;
+pub(crate) mod gale;
 mod leave;
 mod native;
 mod rounds;
@@ -17,6 +18,7 @@ mod spread;
 mod super_call;
 mod trap;
 pub(crate) use cache::{CallCache, PairPtr};
+pub(crate) use native::object_to_string;
 pub(crate) use spread::copy_elements_to_regs;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
@@ -142,7 +144,7 @@ pub(crate) use native::{mark_shortcuts, native_getter_magic, raise_regexp_error,
 pub(crate) use rounds::finish_round;
 pub(crate) use spread::push_apply_arguments_fast;
 pub(crate) use start::{
-    Place, Target, closure_parts, closure_payload, find_plain, pop_top_frame_fast,
+    Place, Target, closure_parts, closure_payload, complete_frame, find_plain, pop_top_frame_fast,
     push_async_generator_end, push_async_inline, push_frame, push_generator, push_generator_end,
     push_suspended, restart_frame,
 };
@@ -262,6 +264,11 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
+    if vm.gale.takes(chunk)
+        && let Some(outcome) = vm.gale_call(host, callee, (a, argc), construct, resume_pc)
+    {
+        return outcome;
+    }
     if construct {
         if !super::call_cold::closure_is_constructor(vm, callee) {
             return fail_constructor(vm, instr_pc, Value::from_object(callee));
@@ -939,6 +946,11 @@ fn invoke_closure_frame(
     }
     if vm.heap.header(callee).flags & FLAG_CTOR != 0 {
         return Err(call_text::class_without_new(vm, callee, chunk));
+    }
+    if vm.gale.takes(chunk)
+        && let Some(result) = vm.gale_invoke(host, callee, this, args)
+    {
+        return result;
     }
     let (strict, arrow, generator, is_async, _) = chunk_layout(vm, chunk)?;
     let this = coerce_sloppy_this(vm, host, this, strict, arrow)?;

@@ -406,6 +406,9 @@ fn pop_unusual(vm: &mut Vm, reg_base: u32, value: Value) -> Value {
 }
 
 fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume> {
+    if vm.gale.learns() {
+        return None;
+    }
     let len = vm.frames.len();
     if len < 2 {
         return None;

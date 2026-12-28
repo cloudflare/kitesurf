@@ -15,6 +15,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::FLAG_CTOR;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
+use crate::vm::gale::rt::{GaleCallback, GaleSession};
 
 use super::super::frame::{
     FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
@@ -46,6 +47,7 @@ pub(super) struct Direct {
     pub(super) this: Value,
     pub(super) params: u16,
     pub(super) bound: SmallVec<[Value; 8]>,
+    gale: Option<GaleCallback>,
 }
 
 /// What a function sees as `this`, if that is the same in every call. A sloppy function gets a
@@ -81,12 +83,19 @@ impl Direct {
             bound = function.args;
         }
         let target = find_plain(vm, closure)?;
+        let this = constant_receiver(vm, target.entry, this)?;
+        let gale = if bound.is_empty() {
+            vm.gale_prepare_callback(closure, this)
+        } else {
+            None
+        };
         Some(Self {
             closure,
             chunk: target.chunk,
-            this: constant_receiver(vm, target.entry, this)?,
+            this,
             params: target.entry.parameters() as u16,
             bound,
+            gale,
         })
     }
 
@@ -134,6 +143,18 @@ impl Callback {
         self.invoke(vm, host, args)
     }
 
+    /// Runs `body` in a Gale session when `self` is an unbound compiled callback.
+    pub(crate) fn with_gale_session<T>(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        argc: usize,
+        body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, &GaleSession) -> T,
+    ) -> Option<T> {
+        let gale = self.direct.as_ref()?.gale.as_ref()?;
+        vm.gale_with_session(gale, host, argc, body)
+    }
+
     #[inline]
     fn invoke(
         &self,
@@ -157,6 +178,11 @@ impl Callback {
             return vm.call_value(self.callee, self.this, args, host);
         };
         vm.clear_pending_thrown();
+        if let Some(gale) = &direct.gale
+            && let Some(result) = vm.gale_run_callback(gale, host, args)
+        {
+            return result;
+        }
         if list || !direct.bound.is_empty() {
             direct.push_list(vm, args)?;
         } else {
@@ -602,6 +628,248 @@ fn classify_sort_slow(
     Ok(result? < 0.0)
 }
 
+/// Returns the direction of a comparator that is exactly `a - b` or `b - a`.
+fn numeric_sub_direction(vm: &Vm, chunk: ChunkId) -> Option<bool> {
+    use crate::compiler::bytecode::{
+        ChunkFlags, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
+    };
+    let body = vm.chunks.get(chunk)?.as_resident()?;
+    if body.body_start() != 0
+        || body.param_count < 2
+        || body.flags.has(
+            ChunkFlags::GENERATOR
+                | ChunkFlags::ASYNC
+                | ChunkFlags::CONSTRUCTOR
+                | ChunkFlags::DERIVED_CTOR
+                | ChunkFlags::BOUND,
+        )
+        || body.code.len() < 2
+    {
+        return None;
+    }
+    let (w0, w1) = (body.code[0], body.code[1]);
+    if decode_op(w0) != Opcode::Sub || decode_op(w1) != Opcode::Return || decode_bx(w1) != 0 {
+        return None;
+    }
+    let dst = decode_a(w0);
+    if decode_a(w1) != dst {
+        return None;
+    }
+    match (decode_b(w0), decode_c(w0)) {
+        (1, 2) => Some(true),
+        (2, 1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Returns the property and direction of `(a, b) => a.prop - b.prop` or `b.prop - a.prop`.
+fn numeric_prop_sub_direction(vm: &Vm, chunk: ChunkId) -> Option<(crate::atom::Atom, bool)> {
+    use crate::compiler::bytecode::{
+        ChunkFlags, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
+    };
+    let body = vm.chunks.get(chunk)?.as_resident()?;
+    if body.body_start() != 0
+        || body.param_count < 2
+        || body.flags.has(
+            ChunkFlags::GENERATOR
+                | ChunkFlags::ASYNC
+                | ChunkFlags::CONSTRUCTOR
+                | ChunkFlags::DERIVED_CTOR
+                | ChunkFlags::BOUND,
+        )
+        || !body.handlers().is_empty()
+        || body.code.len() != 4
+    {
+        return None;
+    }
+    let code = &body.code;
+    let (w0, w1, w2, w3) = (code[0], code[1], code[2], code[3]);
+    if decode_op(w0) != Opcode::GetPropIc
+        || decode_op(w1) != Opcode::GetPropIc
+        || decode_op(w2) != Opcode::Sub
+        || decode_op(w3) != Opcode::Return
+        || decode_bx(w3) != 0
+    {
+        return None;
+    }
+    let dst = decode_a(w2);
+    if decode_a(w3) != dst {
+        return None;
+    }
+    let (obj0, obj1) = (decode_b(w0), decode_b(w1));
+    if !matches!((obj0, obj1), (1, 2) | (2, 1)) {
+        return None;
+    }
+    let (t0, t1) = (decode_a(w0), decode_a(w1));
+    if t0 == t1 || t0 == obj1 {
+        return None;
+    }
+    let atom0 = body.ic_atom(usize::from(decode_c(w0)))?;
+    let atom1 = body.ic_atom(usize::from(decode_c(w1)))?;
+    if atom0 != atom1 || atom0.is_invalid() || super::super::call_cold::is_private_atom(atom0) {
+        return None;
+    }
+    let (from_first, from_second) = if obj0 == 1 { (t0, t1) } else { (t1, t0) };
+    let (lhs, rhs) = (decode_b(w2), decode_c(w2));
+    let asc = if lhs == from_first && rhs == from_second {
+        true
+    } else if lhs == from_second && rhs == from_first {
+        false
+    } else {
+        return None;
+    };
+    Some((atom0, asc))
+}
+
+/// Reads a finite numeric own data property from each object, or `None` to fall back.
+fn extract_own_numeric_keys(
+    vm: &Vm,
+    values: &[Value],
+    atom: crate::atom::Atom,
+) -> Option<SmallVec<[(f64, Value); 16]>> {
+    let mut keys: SmallVec<[(f64, Value); 16]> = SmallVec::new();
+    let mut cached: Option<(crate::value::ShapeId, u16)> = None;
+    for &value in values {
+        let id = value.as_object()?;
+        let header = vm.heap.header(id);
+        if !matches!(
+            header.kind,
+            crate::heap::ObjectKind::Ordinary | crate::heap::ObjectKind::Array
+        ) {
+            return None;
+        }
+        let shape = header.shape;
+        let offset = if let Some((cached_shape, cached_offset)) = cached
+            && shape == cached_shape
+        {
+            cached_offset
+        } else {
+            if !shape.is_dynamic() {
+                return None;
+            }
+            let slot = vm.heap.shapes.lookup(shape, atom)?;
+            if slot.flags.is_accessor() {
+                return None;
+            }
+            cached = Some((shape, slot.offset));
+            slot.offset
+        };
+        let stored = super::super::property::read_own_slot(vm, id, header, offset);
+        let num = if stored.is_i32() {
+            f64::from(stored.as_i32_unchecked())
+        } else if stored.is_f64() {
+            let f = stored.as_f64_unchecked();
+            if !f.is_finite() {
+                return None;
+            }
+            f
+        } else {
+            return None;
+        };
+        keys.push((num, value));
+    }
+    Some(keys)
+}
+
+#[inline]
+fn key_order(left: f64, right: f64) -> core::cmp::Ordering {
+    left.partial_cmp(&right)
+        .unwrap_or(core::cmp::Ordering::Equal)
+}
+
+/// Sorts pure-numeric `(a, b) => a - b` or `(a, b) => a.k - b.k` directly in Rust.
+fn try_sort_numeric_fast(
+    vm: &mut Vm,
+    chunk: ChunkId,
+    values: &mut Vec<Value>,
+) -> Result<bool, JsError> {
+    if values.len() < 2 || (vm.fuel != u64::MAX && values.len() < 8) {
+        return Ok(false);
+    }
+    if let Some(asc) = numeric_sub_direction(vm, chunk) {
+        let mut all_number = true;
+        let mut all_i32 = true;
+        let mut all_f64 = true;
+        for &value in values.iter() {
+            if !value.is_number() {
+                all_number = false;
+                break;
+            }
+            let int = value.is_i32();
+            all_i32 &= int;
+            all_f64 &= !int;
+        }
+        if all_number {
+            let n = values.len() as u64;
+            let log2 = u64::from(usize::BITS - values.len().leading_zeros());
+            vm.charge_work(ELEMENT_ACCESS_WORK.saturating_mul(n.saturating_mul(log2)))?;
+            if all_i32 {
+                if asc {
+                    values.sort_unstable_by_key(|a| a.as_i32_unchecked());
+                } else {
+                    values.sort_unstable_by_key(|a| core::cmp::Reverse(a.as_i32_unchecked()));
+                }
+                return Ok(true);
+            }
+            let cmp = |left: Value, right: Value| -> Result<core::cmp::Ordering, JsError> {
+                let l = if all_f64 {
+                    left.as_f64_unchecked()
+                } else if left.is_i32() {
+                    f64::from(left.as_i32_unchecked())
+                } else {
+                    left.as_f64_unchecked()
+                };
+                let r = if all_f64 {
+                    right.as_f64_unchecked()
+                } else if right.is_i32() {
+                    f64::from(right.as_i32_unchecked())
+                } else {
+                    right.as_f64_unchecked()
+                };
+                let d = if asc { l - r } else { r - l };
+                Ok(if d < 0.0 {
+                    core::cmp::Ordering::Less
+                } else if d > 0.0 {
+                    core::cmp::Ordering::Greater
+                } else {
+                    core::cmp::Ordering::Equal
+                })
+            };
+            crate::builtins::sort::power_sort_values(values, cmp)?;
+            return Ok(true);
+        }
+    }
+    if values.len() >= 4
+        && let Some((atom, asc)) = numeric_prop_sub_direction(vm, chunk)
+        && let Some(mut keyed) = extract_own_numeric_keys(vm, values, atom)
+    {
+        let n = values.len() as u64;
+        let log2 = u64::from(usize::BITS - values.len().leading_zeros());
+        vm.charge_work(ELEMENT_ACCESS_WORK.saturating_mul(n.saturating_mul(log2)))?;
+        let in_order = keyed.windows(2).all(|pair| {
+            let order = key_order(pair[0].0, pair[1].0);
+            if asc {
+                order != core::cmp::Ordering::Greater
+            } else {
+                order != core::cmp::Ordering::Less
+            }
+        });
+        if in_order {
+            return Ok(true);
+        }
+        if asc {
+            keyed.sort_by(|left, right| key_order(left.0, right.0));
+        } else {
+            keyed.sort_by(|left, right| key_order(right.0, left.0));
+        }
+        for (slot, (_, value)) in values.iter_mut().zip(keyed) {
+            *slot = value;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn run_sort_driver(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -609,6 +877,9 @@ fn run_sort_driver(
     values: &mut Vec<Value>,
     callers: usize,
 ) -> Result<(), JsError> {
+    if direct.bound.is_empty() && try_sort_numeric_fast(vm, direct.chunk, values)? {
+        return Ok(());
+    }
     let (mut active, saved) = match vm.active_sort.take() {
         Some(existing) if !existing.is_active() => (existing, None),
         other => (Box::new(ActiveSort::new()), other),
@@ -623,11 +894,73 @@ fn run_sort_driver(
     vm.active_sort = Some(active);
     let guard = ActiveSortGuard { vm, saved, callers };
 
-    if guard.vm.fuel != u64::MAX {
-        charge_order_work(guard.vm)?;
+    if let Some(gale) = &direct.gale
+        && direct.bound.is_empty()
+    {
+        let mut left = first_left;
+        let mut right = first_right;
+        let mut fell_back = false;
+        let session_res = guard
+            .vm
+            .gale_with_session(gale, host, 2, |vm, host, session| {
+                loop {
+                    if vm.fuel != u64::MAX {
+                        charge_order_work(vm)?;
+                    }
+                    let Some(res) = vm.gale_call_2(session, host, left, right) else {
+                        fell_back = true;
+                        return Ok(());
+                    };
+                    let result = res?;
+                    let less = match negative_fast(result) {
+                        Some(less) => less,
+                        None => {
+                            let base = vm.enter_roots();
+                            vm.root_temp(result);
+                            let n = to_num(vm, host, result);
+                            vm.exit_roots(base);
+                            n? < 0.0
+                        }
+                    };
+                    let mut pair = [Value::UNDEFINED; 2];
+                    let more = vm
+                        .active_sort
+                        .as_deref_mut()
+                        .is_some_and(|sort| sort.machine.step_into(less, &mut pair));
+                    if !more {
+                        return Ok(());
+                    }
+                    left = pair[0];
+                    right = pair[1];
+                }
+            });
+        if let Some(result) = session_res {
+            result?;
+            if !fell_back {
+                if let Some(sort) = guard.vm.active_sort.as_deref_mut() {
+                    *values = sort.machine.take_values();
+                }
+                return Ok(());
+            }
+            if guard.vm.fuel != u64::MAX {
+                charge_order_work(guard.vm)?;
+            }
+            direct.push(guard.vm, &[left, right], FRAME_IS_ROUND)?;
+            driver::sync_frame(guard.vm, driver::ActiveKind::Sort);
+        } else {
+            if guard.vm.fuel != u64::MAX {
+                charge_order_work(guard.vm)?;
+            }
+            direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
+            driver::sync_frame(guard.vm, driver::ActiveKind::Sort);
+        }
+    } else {
+        if guard.vm.fuel != u64::MAX {
+            charge_order_work(guard.vm)?;
+        }
+        direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
+        driver::sync_frame(guard.vm, driver::ActiveKind::Sort);
     }
-    direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
-    driver::sync_frame(guard.vm, driver::ActiveKind::Sort);
 
     let roots = guard.vm.heap.roots.len();
     let mut on_return =

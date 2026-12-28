@@ -637,6 +637,18 @@ impl<T: BufferBytes> Arena<T> {
         &self.slots
     }
 
+    /// Borrows the slot vector, for taking addresses of its header.
+    #[inline(always)]
+    pub(crate) fn slots_vec(&self) -> &Vec<Option<T>> {
+        &self.slots
+    }
+
+    /// Borrows the clean-bit word vector, for taking addresses of its header.
+    #[inline(always)]
+    pub(crate) fn clean_vec(&self) -> &Vec<u64> {
+        self.meta.clean.words_vec()
+    }
+
     /// The caller has to call `note_write` itself when it stores something that the collector
     /// has to know about.
     #[inline(always)]

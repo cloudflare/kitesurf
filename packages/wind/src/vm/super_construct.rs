@@ -145,7 +145,7 @@ pub(super) fn init_fields(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, instr_pc: u
         return ExtOutcome::Unhandled;
     };
     let object = vm.regs[frame.reg_base() as usize];
-    if enter_field_init(vm, init, object, instr_pc) {
+    if !vm.gale.is_alone() && enter_field_init(vm, init, object, instr_pc) {
         return ExtOutcome::Pushed;
     }
     match vm.call_value(init, object, &[], host) {

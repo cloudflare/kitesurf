@@ -174,7 +174,10 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
     let mut header = vm.heap.header(id);
     header.flags |= FLAG_ERROR;
     vm.heap.set_header(id, &header);
-    let frames = stack_limit(vm).map(|limit| limited_frames(vm, limit));
+    let frames = stack_limit(vm).map(|limit| {
+        vm.gale_places(limit);
+        limited_frames(vm, limit)
+    });
     store_trace(vm, id, frames, Some(StringId::EMPTY));
     if !vm.proposals {
         install_error_accessor(vm, id);
@@ -216,6 +219,7 @@ pub(crate) fn alloc_error(
     header.aux = vm.heap.dicts.alloc_raw(dict);
     header.flags |= FLAG_ERROR;
     if let Some(limit) = stack_limit(vm) {
+        vm.gale_places(limit);
         let frames = limited_frames(vm, limit);
         let text = Some(message.unwrap_or(StringId::EMPTY));
         let slot = vm
@@ -351,7 +355,10 @@ fn capture_stack_trace(
         ));
     }
     let constructor_opt = arg(args, 1);
-    let frames = stack_limit(vm).map(|limit| constructor_frames(vm, constructor_opt, limit));
+    let frames = stack_limit(vm).map(|limit| {
+        vm.gale_places(limit);
+        constructor_frames(vm, constructor_opt, limit)
+    });
     let message = trace_of(vm, id).and_then(|trace| match trace {
         StackTraceData::Frames(_, message) => *message,
         _ => None,

@@ -1,0 +1,14 @@
+[package]
+name = "ts-aot"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+gale = { path = "../gale" }
+rustc-hash = "2.1.3"
+ts-aot-ir = { path = "../ts-aot-ir" }
+wind = { path = "../wind", default-features = false, features = ["annex-b"] }

@@ -34,10 +34,10 @@ pub const FLAG_ERROR: u16 = 1 << 10;
 pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
 /// Header flag on `ObjectKind::Array`: `elements` is shared with `payload`'s owner array.
 /// Every write must copy the buffer, clear this bit and zero `payload` before mutating.
-pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
+pub const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
 /// Header flag on `ObjectKind::Closure`: low 32 bits of `payload` hold `UpvalListId` directly.
 /// Only set when `env` and `home` are `None` and `FLAG_BOUND` is clear; spills on mutation.
-pub(crate) const FLAG_INLINE_UPVALS: u16 = 1 << 13;
+pub const FLAG_INLINE_UPVALS: u16 = 1 << 13;
 /// Header flag on `ObjectKind::NativeFn`: `payload` low 32 bits hold a promise `ObjectId`
 /// directly (no `NativeSlots` arena slot), armed while the promise has `uses == 0`.
 pub(crate) const FLAG_INLINE_RESOLVING: u16 = 1 << 13;

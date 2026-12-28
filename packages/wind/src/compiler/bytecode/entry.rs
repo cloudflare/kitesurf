@@ -12,13 +12,13 @@ use crate::value::Value;
 
 /// Set in the operand `c` of `Call` when no register holds a receiver. The call fills it in,
 /// which saves an instruction in front of every call that is not a method call.
-pub(crate) const NO_RECEIVER: u8 = 1;
+pub const NO_RECEIVER: u8 = 1;
 /// The operand `bx` of a `Return` that ignores its register. Most functions that return nothing
 /// would otherwise load `undefined` first.
-pub(crate) const RETURN_UNDEFINED: u16 = 1;
+pub const RETURN_UNDEFINED: u16 = 1;
 /// The operand `c` of a `Return` whose `a` is `value` and `b` is `done`, returning an iterator
 /// result object or filling a sync `for-of` loop directly.
-pub(crate) const RETURN_ITER_RESULT: u8 = 1;
+pub const RETURN_ITER_RESULT: u8 = 1;
 
 /// The number of registers, the number of parameters and the flags below. Zero stands for a
 /// function that has not run since its code was loaded.
@@ -26,6 +26,8 @@ pub(crate) const RETURN_ITER_RESULT: u8 = 1;
 pub(crate) struct Entry(u64);
 
 impl Entry {
+    /// Not looked at yet.
+    pub(crate) const UNKNOWN: Self = Self(0);
     /// Set for every function that can run. The other kinds of call start with it when they
     /// have checked the function in their own way.
     pub(crate) const RUNS: u64 = 1 << 32;
@@ -54,6 +56,24 @@ impl Entry {
     pub(crate) const NEEDS_NEW_TARGET: u64 = 1 << 42;
     pub(crate) const ASYNC_SYNC: u64 = 1 << 43;
     pub(crate) const READS_EXTRA_ARGS: u64 = 1 << 44;
+    /// Sentinel in the 3-bit trivial-tag field marking chunks Gale has not admitted yet.
+    pub(crate) const ASKS_GALE: u64 = 0b111 << TRIVIAL_TAG_SHIFT;
+
+    /// Whether Gale has not yet admitted this chunk to fast entry paths.
+    #[inline(always)]
+    pub(crate) const fn asks_gale(self) -> bool {
+        (self.0 & TRIVIAL_TAG_MASK) == Self::ASKS_GALE
+    }
+
+    /// Sets or clears the `ASKS_GALE` sentinel without growing `Chunk`.
+    #[inline(always)]
+    pub(crate) fn set_asks_gale(&mut self, asks: bool) {
+        if asks {
+            self.0 = (self.0 & !TRIVIAL_TAG_MASK) | Self::ASKS_GALE;
+        } else if self.asks_gale() {
+            self.0 &= !TRIVIAL_TAG_MASK;
+        }
+    }
 
     /// The getter pattern that `of` found for this function's code, or `TrivialTag::None`.
     #[inline(always)]
@@ -188,6 +208,7 @@ impl TrivialTag {
 }
 
 const TRIVIAL_TAG_SHIFT: u32 = 45;
+const TRIVIAL_TAG_MASK: u64 = 0b111 << TRIVIAL_TAG_SHIFT;
 const TRIVIAL_ARG_SHIFT: u32 = 48;
 
 /// Whether a constant can stand in for running a getter: no object, and not the empty sentinel.
@@ -369,10 +390,17 @@ impl Chunk {
         if self.entry.has(Entry::RUNS) {
             return None;
         }
+        let asks = self.asks_gale();
         let body = self.as_resident_mut()?;
-        let entry = Entry::of(body)?;
+        let mut entry = Entry::of(body)?;
+        if asks {
+            entry.0 = (entry.0
+                & !(Entry::CALLS | Entry::CONSTRUCTS | Entry::CONSTRUCTS_CLASS | TRIVIAL_TAG_MASK))
+                | Entry::ASKS_GALE;
+        }
         body.warm_ics();
         body.flags.0 |= ChunkFlags::HAS_RUN;
+        crate::vm::gale::first_run(body);
         self.entry = entry;
         entry.has(flags).then_some(())
     }

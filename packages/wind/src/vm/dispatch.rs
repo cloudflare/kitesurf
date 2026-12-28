@@ -137,16 +137,19 @@ impl Vm {
     /// Runs bytecode from the top frame until return, exception, or tier-up.
     #[inline(always)]
     fn run_u32_body(&mut self, host: &mut dyn HostHooks<Vm>) -> RunStep {
+        let alone = self.gale.starts_loop();
         let mut back_edges = BackEdges::new(self.tier_up.threshold);
         let mut rounds = back_edges.left;
-        loop {
+        let step = loop {
             if let Some(step) = self.run_frames(host, &mut rounds, &mut back_edges) {
-                return step;
+                break step;
             }
             if let Some(promise) = self.pending_rejection.take() {
                 crate::builtins::promise::report_deferred_rejection(self, host, promise);
             }
-        }
+        };
+        self.gale.ends_loop(alone);
+        step
     }
 
     /// Constant-address loop instance; only `slot::run_bytecode` and `slot::run_outer` call it.
@@ -1021,9 +1024,13 @@ impl Vm {
                     return if started { None } else { ENDED };
                 }
                 number::Ext => ext_arm!(self, host, pin, word, ipc, pc),
-                // This is the default of the jump table, which also covers all higher numbers.
-                // `verify_chunk` lets none of them through.
-                _ => return ENDED,
+                // `verify_chunk` lets none of them through, but Gale makes some.
+                _ => {
+                    pc = self.gale_sees(pin.index(ipc), word);
+                    if pc.is_null() {
+                        return ENDED;
+                    }
+                }
             }
         }
     }

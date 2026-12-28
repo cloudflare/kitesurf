@@ -156,7 +156,7 @@ pub struct ShapeTable {
     /// Capped at `MAX_SHAPE_SYMBOLS` so unbounded local symbol keys spill to dictionaries.
     symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
-    global_proto_epoch: u64,
+    pub(crate) global_proto_epoch: u64,
     proto_write_epoch: u32,
     plain_array_word0: u64,
     own_accessor_epoch: u32,
@@ -973,6 +973,7 @@ impl ShapeTable {
         let slot = &mut self.proto_epochs[bucket & (PROTO_EPOCH_BUCKETS - 1)];
         *slot = slot.wrapping_add(1);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        crate::vm::gale::prototypes_changed();
         self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         *slot
@@ -989,6 +990,7 @@ impl ShapeTable {
             *epoch = epoch.wrapping_add(1);
         }
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        crate::vm::gale::prototypes_changed();
         self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
@@ -1002,6 +1004,7 @@ impl ShapeTable {
             *epoch = epoch.wrapping_add(1);
         }
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
+        crate::vm::gale::prototypes_changed();
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
         self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);

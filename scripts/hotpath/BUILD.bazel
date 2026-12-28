@@ -1,4 +1,4 @@
-load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_test")
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_test")
 load("@crates_hotpath//:defs.bzl", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library")
 load("@bazel_lib//lib:copy_file.bzl", "copy_file")
@@ -12,6 +12,12 @@ exports_files([
     "boa-cases.mjs",
     "external-timing.patch",
 ])
+
+js_library(
+    name = "boa_cases_source",
+    srcs = ["boa-cases.mjs"],
+    visibility = ["//packages/gale-bench:__pkg__"],
+)
 
 bool_flag(
     name = "wasm",

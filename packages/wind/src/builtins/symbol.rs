@@ -199,7 +199,7 @@ fn symbol_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     } else {
         Some(to_str(vm, host, arg(args, 0))?)
     };
-    Ok(Value::from_symbol(vm.heap.alloc_symbol(description, false)))
+    Ok(Value::from_symbol(vm.make_symbol(description, false)))
 }
 
 #[optimize(size)]
@@ -213,7 +213,7 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
         if let Some(entry) = own_entry(vm, registry, atom) {
             return Ok(entry.value);
         }
-        let symbol = Value::from_symbol(vm.heap.alloc_symbol(Some(key_id), true));
+        let symbol = Value::from_symbol(vm.make_symbol(Some(key_id), true));
         vm.root_temp(symbol);
         crate::vm::property::add_property(vm, registry, atom, PropertyFlags::DEFAULT, symbol)?;
         Ok(symbol)

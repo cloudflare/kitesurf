@@ -18,6 +18,18 @@ pub(crate) use text::Text;
 pub use ascii::JsStringData;
 pub(crate) use ascii::SHORT as SHORT_ASCII;
 
+/// The flat storage a dynamic string borrows from its heap slot.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) enum StringKind<'a> {
+    /// ASCII text.
+    Ascii(&'a str),
+    /// Latin-1 bytes.
+    Latin1(&'a [u8]),
+    /// UTF-16 code units.
+    Utf16(&'a [u16]),
+}
+
 mod ascii;
 mod build;
 mod key;
@@ -590,23 +602,26 @@ impl StringArena {
         self.alloc_rope(left, right, left_len.saturating_add(right_len))
     }
 
-    /// Creates a rope, rejecting lengths past `MAX_STRING_UNITS`.
-    pub fn try_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
+    /// Creates a rope, or `None` when its length exceeds `MAX_STRING_UNITS`.
+    pub fn try_rope_opt(&mut self, left: StringId, right: StringId) -> Option<StringId> {
         let left_len = self.len(left);
         let right_len = self.len(right);
         if left_len == 0 {
-            return Ok(right);
+            return Some(right);
         }
         if right_len == 0 {
-            return Ok(left);
+            return Some(left);
         }
-        let Some(len) = left_len
+        let len = left_len
             .checked_add(right_len)
-            .filter(|&len| len <= MAX_STRING_UNITS)
-        else {
-            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
-        };
-        Ok(self.alloc_rope(left, right, len))
+            .filter(|&len| len <= MAX_STRING_UNITS)?;
+        Some(self.alloc_rope(left, right, len))
+    }
+
+    /// Creates a rope, rejecting lengths past `MAX_STRING_UNITS`.
+    pub fn try_rope(&mut self, left: StringId, right: StringId) -> Result<StringId, JsError> {
+        self.try_rope_opt(left, right)
+            .ok_or_else(invalid_string_length)
     }
 
     fn pending_of(&self, id: StringId) -> Pending {
@@ -816,6 +831,40 @@ impl StringArena {
         }
     }
 
+    /// Returns flat Latin-1 bytes and whether they are ASCII, without flattening.
+    #[inline]
+    pub(crate) fn latin1_with_ascii(&self, id: StringId) -> Option<(&[u8], bool)> {
+        self.flat_latin1(id)
+    }
+
+    fn flat_latin1(&self, id: StringId) -> Option<(&[u8], bool)> {
+        if !id.is_gc_managed() {
+            return Self::static_latin1(id).map(|bytes| (bytes, true));
+        }
+        let data = self.get(id)?;
+        match data {
+            JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. } => {
+                Some((data.ascii_bytes()?, true))
+            }
+            JsStringData::Latin1 { bytes, .. } => Some((bytes, data.is_ascii())),
+            JsStringData::Slice { parent, start, .. } if *parent == StringId::EMPTY => {
+                Some((self.shared_text(*start)?.as_bytes(), data.is_ascii()))
+            }
+            JsStringData::Slice { parent, start, .. } if *parent == BUFFER_PARENT => {
+                Some((self.buffer_bytes(*start)?, data.is_ascii()))
+            }
+            JsStringData::Slice {
+                parent, start, len, ..
+            } if parent.is_gc_managed() => {
+                let (bytes, ascii) = self.flat_latin1(*parent)?;
+                let begin = (*start as usize).min(bytes.len());
+                let end = begin.saturating_add(*len as usize).min(bytes.len());
+                Some((&bytes[begin..end], ascii))
+            }
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn known_hash_fast(&self, id: StringId) -> u32 {
         self.get(id).map_or(0, JsStringData::known_hash_raw)
@@ -939,6 +988,132 @@ impl StringArena {
             self.tail_unique = (StringId::EMPTY, 0);
         }
         freed
+    }
+}
+
+/// Offsets of the `JsStringData` slot fields that compiled code reads directly.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StringLayout {
+    pub(crate) stride: u32,
+    pub(crate) tag: u32,
+    pub(crate) tag_short: u8,
+    pub(crate) tag_long: u8,
+    pub(crate) tag_latin1: u8,
+    pub(crate) tag_utf16: u8,
+    pub(crate) tag_slice: u8,
+    pub(crate) tag_rope: u8,
+    pub(crate) short_len: u32,
+    pub(crate) short_bytes: u32,
+    pub(crate) flat_ptr: u32,
+    pub(crate) flat_len: u32,
+    pub(crate) view_len: u32,
+}
+
+/// Reads the tag byte and field offsets of `Option<JsStringData>` off real instances.
+pub(crate) fn string_layout() -> StringLayout {
+    let samples = [
+        Some(JsStringData::from_ascii("abc")),
+        Some(JsStringData::from_ascii("zzzzzzz")),
+        Some(JsStringData::from_ascii("0123456789abc")),
+        Some(JsStringData::from_ascii("abcdefghijklm")),
+        Some(JsStringData::latin1(
+            vec![b'a'; 13].into_boxed_slice(),
+            true,
+        )),
+        Some(JsStringData::latin1(
+            vec![b'b'; 17].into_boxed_slice(),
+            false,
+        )),
+        Some(JsStringData::utf16(
+            vec![b'a' as u16; 13].into_boxed_slice(),
+        )),
+        Some(JsStringData::utf16(
+            vec![b'b' as u16; 17].into_boxed_slice(),
+        )),
+        Some(JsStringData::slice(StringId(5), 1, 3, true, false)),
+        Some(JsStringData::slice(StringId(7), 2, 5, false, true)),
+        Some(JsStringData::rope(StringId(5), StringId(6), 3, true, false)),
+        Some(JsStringData::rope(
+            StringId(8),
+            StringId(9),
+            11,
+            false,
+            true,
+        )),
+    ];
+    let stride = core::mem::size_of::<Option<JsStringData>>();
+    let mut raw = [[0u8; 64]; 12];
+    let limit = stride.min(64);
+    for (i, sample) in samples.iter().enumerate() {
+        // SAFETY: `sample` lives through the copy and `limit` is inside its storage.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                sample as *const Option<JsStringData> as *const u8,
+                raw[i].as_mut_ptr(),
+                limit,
+            );
+        }
+    }
+    let mut tag = 0u32;
+    let mut tags = [0u8; 6];
+    #[allow(clippy::needless_range_loop)]
+    for off in 0..limit {
+        let mut here = [0u8; 6];
+        let mut good = true;
+        for pair in 0..6 {
+            let byte = raw[pair * 2][off];
+            if byte != raw[pair * 2 + 1][off] || here[..pair].contains(&byte) {
+                good = false;
+                break;
+            }
+            here[pair] = byte;
+        }
+        if good {
+            tag = off as u32;
+            tags = here;
+            break;
+        }
+    }
+    let short = Some(JsStringData::ascii_short([0; SHORT_ASCII], 3));
+    let short_base = core::ptr::from_ref(&short) as usize;
+    let (short_len, short_bytes) = match &short {
+        Some(JsStringData::AsciiShort { hi, bytes, .. }) => (
+            (core::ptr::from_ref(hi) as usize - short_base) as u32,
+            (core::ptr::from_ref(bytes) as usize - short_base) as u32,
+        ),
+        _ => (0, 0),
+    };
+    let long = Some(JsStringData::from_ascii("0123456789abc"));
+    let long_base = core::ptr::from_ref(&long) as usize;
+    let (flat_ptr, flat_len) = match &long {
+        Some(JsStringData::AsciiLong { text, .. }) => {
+            let off = (core::ptr::from_ref(text) as usize - long_base) as u32;
+            (off, off + core::mem::size_of::<usize>() as u32)
+        }
+        _ => (0, 0),
+    };
+    let slice = Some(JsStringData::slice(StringId(5), 1, 3, true, false));
+    let slice_base = core::ptr::from_ref(&slice) as usize;
+    let view_len = match &slice {
+        Some(JsStringData::Slice { len, .. }) => {
+            (core::ptr::from_ref(len) as usize - slice_base) as u32
+        }
+        _ => 0,
+    };
+    StringLayout {
+        stride: stride as u32,
+        tag,
+        tag_short: tags[0],
+        tag_long: tags[1],
+        tag_latin1: tags[2],
+        tag_utf16: tags[3],
+        tag_slice: tags[4],
+        tag_rope: tags[5],
+        short_len,
+        short_bytes,
+        flat_ptr,
+        flat_len,
+        view_len,
     }
 }
 

@@ -27,7 +27,7 @@ const INTRINSICS: [&[&str]; 4] = [
 
 const NATIVES: [PreludeExtra; 1] = [PreludeExtra::Native("setPrim", set_ops_prim)];
 
-const PRELUDE: &str = concat!(
+pub(super) const PRELUDE: &str = concat!(
     r#"(function(functionCall,TypeErrorCtor,RangeErrorCtor,mathTrunc,setPrim){"use strict";var DONE={};func"#,
     r#"tion newSet(){return setPrim(0);}function cloneSet(set){return setPrim(1,set);}function setSize(set)"#,
     r#"{return setPrim(2,set);}function setHas(set,value){return setPrim(3,set,value);}function setAdd(set,"#,

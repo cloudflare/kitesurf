@@ -30,6 +30,7 @@ mod shortcut;
 pub(super) use shortcut::Shortcut;
 pub(in crate::vm) use shortcut::{SHORTCUT_DIRECT, SHORTCUT_MAP};
 pub(crate) use shortcut::is_string_replace;
+pub(crate) use to_string::object_to_string;
 
 macro_rules! miss {
     ($value:expr) => {
@@ -365,6 +366,10 @@ pub(super) fn run_shortcut(
     site_bits: u64,
 ) -> u64 {
     let argc = (site_bits >> 8) as u8;
+    // Both of these run something in the loop that called them.
+    if vm.gale.is_alone() && (shortcut == Shortcut::NEXT || Method::of(shortcut.0).is_some()) {
+        return Value::EMPTY.to_bits();
+    }
     let Some((this, first, second)) = read_operands_fast(vm, arg_window, argc) else {
         return Value::EMPTY.to_bits();
     };

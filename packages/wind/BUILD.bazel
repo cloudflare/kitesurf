@@ -58,6 +58,40 @@ rust_library(
     deps = all_crate_deps(normal = True),
 )
 
+[
+    rust_library(
+        name = name,
+        srcs = glob(["src/**/*.rs"]),
+        aliases = aliases(),
+        crate_features = [
+            "annex-b",
+            "local-unicode-normalize",
+            "local-date-parse",
+            "local-number-formatters",
+            "local-uri",
+            "local-base64-hex",
+            "local-math-cold",
+            "local-disposable",
+        ] + extra,
+        crate_name = "wind",
+        crate_root = "src/lib.rs",
+        edition = "2024",
+        proc_macro_deps = all_crate_deps(proc_macro = True),
+        rustc_env_files = [":cargo_env"],
+        visibility = [
+            "//packages/gale:__pkg__",
+            "//packages/gale-engine:__pkg__",
+            "//packages/ts-aot:__pkg__",
+            "//packages/wave-wind:__pkg__",
+        ],
+        deps = all_crate_deps(normal = True),
+    )
+    for name, extra in [
+        ("wind_gale", []),
+        ("wind_gale_gc_zeal", ["gc_zeal"]),
+    ]
+]
+
 rust_library(
     name = "wind_full",
     srcs = glob(["src/**/*.rs"]),

@@ -803,6 +803,10 @@ pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Valu
     } else if let Some(register) = vm.regs.get_mut(cell.slot_unchecked()) {
         *register = value;
     }
+    drop(cell);
+    if vm.gale.watches(raw) {
+        super::gale::cell_written(vm, raw);
+    }
     true
 }
 #[cold]

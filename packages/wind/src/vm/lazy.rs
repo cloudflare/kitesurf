@@ -286,6 +286,9 @@ pub(super) fn lazy_op(vm: &mut Vm, _lazy_id: u32, instr_pc: u32) -> bool {
     };
     match vm.load_chunk(chunk) {
         Ok(true) => {
+            if vm.gale.runs() {
+                vm.gale_constants(chunk);
+            }
             super::call::restart_frame(vm);
             true
         }

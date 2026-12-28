@@ -6,6 +6,7 @@
 //! settled without resolving functions, which only page code and other constructors can see.
 
 mod combinators;
+pub(crate) const COMBINATORS_PRELUDE: &str = combinators::PRELUDE;
 mod functions;
 mod jobs;
 mod protocol;

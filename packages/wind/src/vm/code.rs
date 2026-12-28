@@ -52,6 +52,7 @@ impl Vm {
         let stats = collect_with_code(&mut self.heap, &roots, host, asked, code);
         if stats.chunks_freed > 0 {
             self.private_names.forget_freed_code(&self.chunks);
+            self.gale_forget_code();
         }
         self.adopt_texts();
         self.clear_collection_caches();

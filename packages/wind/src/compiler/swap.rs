@@ -856,7 +856,7 @@ pub fn restore_chunk(
         return Err(corrupt("unknown chunk id for restore"));
     };
     chunk.storage = ChunkStorage::Resident(Box::new(body));
-    chunk.entry = Entry::default();
+    chunk.reset_entry();
     chunks.set_chunk_source_id(id, source_id);
     chunks.set_spare_rounds(id, SPARE_ROUNDS);
     store.release(key32, byte_len as usize);

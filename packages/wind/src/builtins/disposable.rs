@@ -30,6 +30,11 @@ use crate::vm::{Vm, get_property};
 use super::object::{define_data, get_global, own_entry};
 use super::{R, alloc_proto, arg, ctor, err, fresh_object, sval, to_text, with_roots};
 
+#[cfg(feature = "local-disposable")]
+pub(crate) use imp::DISPOSABLE_PRELUDE;
+#[cfg(not(feature = "local-disposable"))]
+pub(crate) const DISPOSABLE_PRELUDE: &str = "";
+
 #[rustfmt::skip]
 mod imp {
 use super::*;
@@ -144,7 +149,7 @@ const DISPOSABLE_NATIVES: [PreludeExtra; 1] =
     [PreludeExtra::Native("ctorProto", disposable_ctor_proto)];
 
 #[cfg(feature = "local-disposable")]
-const DISPOSABLE_PRELUDE: &str = r##"(function(syncKey,asyncKey,disposeSymbol,asyncDisposeSymbol,PromiseCtor,SuppressedErrorCtor,TypeErrorCtor,ReferenceErrorCtor,functionCall,objectCreate,getOwnPropertyDescriptor,defineProperty,getPrototypeOf,globalObject,syncProto,asyncProto,ctorProto){"use strict";
+pub(crate) const DISPOSABLE_PRELUDE: &str = r##"(function(syncKey,asyncKey,disposeSymbol,asyncDisposeSymbol,PromiseCtor,SuppressedErrorCtor,TypeErrorCtor,ReferenceErrorCtor,functionCall,objectCreate,getOwnPropertyDescriptor,defineProperty,getPrototypeOf,globalObject,syncProto,asyncProto,ctorProto){"use strict";
 function isObject(v){return v!==null&&(typeof v==="object"||typeof v==="function");}
 function stackName(kind){return kind===0?"DisposableStack":"AsyncDisposableStack";}
 function callMethod(method,receiver){return functionCall.call(method,receiver);}

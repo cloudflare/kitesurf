@@ -422,7 +422,9 @@ fn step(
         }
     } else if let Some((tag, cursor)) = decode_tagged_cursor(iterator) {
         step_collection_cursor(vm, host, regs.iter, next, tag, cursor)?
-    } else if let Some(generator) = resume::original(vm, iterator, next) {
+    } else if !vm.gale.is_alone()
+        && let Some(generator) = resume::original(vm, iterator, next)
+    {
         match resume::step_loop(vm, host, generator, resume_pc)? {
             Step::Item(item) => item,
             Step::Running => return Ok(Advanced::Pushed),

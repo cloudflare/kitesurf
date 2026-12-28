@@ -17,6 +17,7 @@ pub(crate) mod external;
 pub(crate) mod header;
 mod ordered;
 mod outside;
+pub(crate) use outside::OVERFLOW_ROOMS;
 mod own_elements;
 mod pace;
 mod pages;
@@ -55,12 +56,17 @@ pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
 pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
-    FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
+    FLAG_FROZEN, FLAG_INLINE_UPVALS, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, FLAG_TRACE,
+    ObjHeader, ObjectKind,
 };
-pub(crate) use header::{FLAG_CLEAN, FLAG_INLINE_UPVALS, FLAG_SHARED_ELEMENTS, FLAG_VAR_OBJECT};
+pub(crate) use header::{FLAG_CLEAN, FLAG_VAR_OBJECT};
 
 use crate::bigint::BigInt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use rustc_hash::FxHashMap;
+
+/// Whether a helper asked the collector to rest while compiled code holds values.
+static RESTS: AtomicBool = AtomicBool::new(false);
 
 use crate::atom::Atom;
 use crate::gc::RootStack;
@@ -205,7 +211,7 @@ pub struct Heap {
     last_room_request: (usize, usize),
     alloc_count: u64,
     freed_count: u64,
-    gc_count: u64,
+    pub(crate) gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
@@ -721,7 +727,9 @@ impl Heap {
     #[inline]
     pub fn alloc_object(&mut self, class: SlabClass, mut header: ObjHeader) -> ObjectId {
         #[cfg(feature = "gc_zeal")]
-        crate::gc::collect_before_allocation(self);
+        if !RESTS.load(Ordering::Relaxed) {
+            crate::gc::collect_before_allocation(self);
+        }
         debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
         header.inline_cap = class.inline_slots();
         let granule = self.take_granule(class);
@@ -761,6 +769,48 @@ impl Heap {
         self.alloc_count += 1;
         self.allocs_since_gc[class.index()] = self.allocs_since_gc[class.index()].saturating_add(1);
         ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
+    }
+
+    /// Pauses collections while compiled code holds values it alone knows; returns the old state.
+    #[inline]
+    pub(crate) fn rests(&mut self, rest: bool) -> bool {
+        RESTS.swap(rest, Ordering::Relaxed)
+    }
+
+    /// Allocates an object and copies `values` into its inline slots.
+    pub(crate) fn alloc_object_inline_slice(
+        &mut self,
+        class: SlabClass,
+        header: ObjHeader,
+        values: &[Value],
+    ) -> ObjectId {
+        let id = self.alloc_object(class, header);
+        let start = id.raw() as usize + 2;
+        let cap = usize::from(class.inline_slots()).min(values.len());
+        let mut index = 0usize;
+        while index < cap {
+            self.cells[start + index / 2][index % 2] = values[index].to_bits();
+            index += 1;
+        }
+        id
+    }
+
+    /// Records `shape` and writes its new slot when the value fits inline.
+    pub(crate) fn push_shaped_slot(
+        &mut self,
+        id: ObjectId,
+        shape: ShapeId,
+        slot: u16,
+        value: Value,
+    ) -> bool {
+        let header = self.header(id);
+        if slot < u16::from(header.inline_cap) {
+            self.set_inline_value(id, slot as u8, value);
+            self.set_shape(id, shape);
+            return true;
+        }
+        self.set_shape(id, shape);
+        false
     }
 
     /// Allocates an empty ordinary instance without passing a 32-byte header on the stack.

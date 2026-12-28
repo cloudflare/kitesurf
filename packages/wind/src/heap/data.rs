@@ -114,7 +114,7 @@ impl UpvalueCell {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-enum BufferKind {
+pub(crate) enum BufferKind {
     #[default]
     Owned = 0,
     Host = 1,
@@ -128,7 +128,7 @@ enum BufferKind {
 pub struct ArrayBufferData {
     pub(crate) bytes: Box<[u8]>,
     host_len: u32,
-    kind: BufferKind,
+    pub(crate) kind: BufferKind,
 }
 
 #[cfg(target_pointer_width = "32")]

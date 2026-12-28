@@ -566,7 +566,7 @@ pub(crate) fn push_call(
     callee: ObjectId,
     site: CallSite,
 ) -> Option<CallFrame> {
-    if vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
+    if vm.gale.is_alone() || vm.frames.len() >= vm.top_frame()?.call_depth(limit) {
         return None;
     }
     let (index, chunk, marks) = closure_parts(vm, callee)?;

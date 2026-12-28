@@ -89,12 +89,19 @@ impl ChunkBody {
         self.ics = atoms.iter().copied().map(InlineCache::new).collect();
     }
 
-    #[cfg(test)]
-    pub(crate) fn ic_atom(&self, index: usize) -> Option<Atom> {
+    pub fn ic_atom(&self, index: usize) -> Option<Atom> {
         if self.ics.is_empty() {
             self.ic_atoms.get(index).copied()
         } else {
             self.ics.get(index).map(|ic| ic.atom)
+        }
+    }
+
+    pub fn ic_len(&self) -> usize {
+        if self.ics.is_empty() {
+            self.ic_atoms.len()
+        } else {
+            self.ics.len()
         }
     }
 
@@ -129,6 +136,13 @@ impl ChunkBody {
     #[inline]
     pub fn const_arrays(&self) -> &[ConstArray] {
         self.cold.as_deref().map_or(&[], |cold| &cold.const_arrays)
+    }
+
+    #[inline]
+    pub(crate) fn const_arrays_mut(&mut self) -> &mut [ConstArray] {
+        self.cold
+            .as_deref_mut()
+            .map_or(&mut [], |cold| &mut cold.const_arrays)
     }
 
     #[inline]

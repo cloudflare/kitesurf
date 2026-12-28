@@ -243,6 +243,7 @@ pub(crate) fn propagate(vm: &mut Vm, instruction_pc: u32) -> OpResult {
             return OpResult::Unhandled;
         };
         let frame = vm.frames[frame_index];
+        vm.gale_handlers(frame.chunk());
         let handler = vm
             .chunks
             .get(frame.chunk())

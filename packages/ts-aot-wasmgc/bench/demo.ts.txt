@@ -1,0 +1,43 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+interface Vec2 {
+  x: number;
+  y: number;
+}
+
+function dotSum(n: number): number {
+  let acc: number = 0.0;
+  for (let i: number = 0; i < n; i++) {
+    const a: Vec2 = { x: i * 0.5, y: i * 1.5 };
+    const b: Vec2 = { x: 2.0, y: 3.0 };
+    acc = acc + (a.x * b.x + a.y * b.y);
+  }
+  return Math.round(acc);
+}
+
+function sieveCount(limit: number): number {
+  const flags = new Int32Array(limit);
+  let count: number = 0;
+  for (let i: number = 2; i < limit; i++) {
+    if (flags[i] === 0) {
+      count = count + 1;
+      let j: number = i + i;
+      while (j < limit) {
+        flags[j] = 1;
+        j = j + i;
+      }
+    }
+  }
+  return count;
+}
+
+function hashAscii(s: string): number {
+  const n: number = s.length;
+  let h: number = 216613626;
+  for (let i: number = 0; i < n; i++) {
+    h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
+  }
+  return h;
+}

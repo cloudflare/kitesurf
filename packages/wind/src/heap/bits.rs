@@ -78,6 +78,12 @@ impl BitSet {
         &mut self.words
     }
 
+    /// Borrows the backing word vector, for taking addresses of its header.
+    #[inline(always)]
+    pub(crate) fn words_vec(&self) -> &Vec<u64> {
+        &self.words
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.words
             .iter()

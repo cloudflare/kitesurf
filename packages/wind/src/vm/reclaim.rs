@@ -77,6 +77,7 @@ impl Vm {
             }
         }
         self.chunks.visit_atoms(|atom| mark(&mut live, atom));
+        self.gale_atoms(&mut |atom| mark(&mut live, atom));
         self.lazy_store
             .visit_atoms(&mut |atom| mark(&mut live, atom));
         let freed = self.atoms.reclaim(&live);

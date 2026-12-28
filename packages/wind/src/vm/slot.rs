@@ -212,6 +212,7 @@ fn empty_placeholder() -> Vm {
         installing_builtins: false,
         live_globals: FxHashMap::default(),
         global_cache: super::global_cache::GlobalCache::default(),
+        gale: super::gale::State::default(),
         open_upvals: Vec::new(),
         open_upvals_top: 0,
         open_for_slot: Vec::new(),

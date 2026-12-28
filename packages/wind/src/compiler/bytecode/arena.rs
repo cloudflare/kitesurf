@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::{
-    Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk,
-    UpvalueDesc, WeakSourceText,
+    Chunk, ChunkBody, ChunkFlags, ChunkStorage, InlineCache, SourceText, SwappedChunk, UpvalueDesc,
+    WeakSourceText,
 };
 use super::source_text::{ChunkArenaCold, ChunkSource, is_function_text};
 use crate::atom::Atom;
@@ -595,7 +595,7 @@ impl ChunkArena {
                 }
                 // The stub had fewer registers.
                 // Whatever a call wants to know is worked out again.
-                stub.entry = Entry::default();
+                stub.reset_entry();
             }
             self.renew_constants(target);
             // Cached getter targets never name a stub, so replacing one keeps their bodies

@@ -117,6 +117,14 @@ impl CallCache {
             entries: None,
         }
     }
+
+    /// Drops cached chunk entries after Gale arms or swaps compiled code.
+    #[cold]
+    pub(crate) fn clear(&mut self) {
+        if let Some(entries) = self.entries.as_deref_mut() {
+            entries.fill(CallEntry::EMPTY);
+        }
+    }
 }
 
 impl Clone for CallCache {

@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ts-aot Dual-Bundle Demo (Chrome WasmGC + Kitesurf Gale)</title>
+    <style>
+      body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 860px; margin: 2rem auto; padding: 0 1rem; background: #0f1117; color: #e6edf3; }
+      h1 { font-size: 1.35rem; margin-bottom: 0.25rem; }
+      p.sub { color: #8b949e; margin-top: 0; }
+      .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; }
+      table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; }
+      th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid #21262d; }
+      th { color: #8b949e; font-weight: 600; }
+      .ok { color: #3fb950; font-weight: 700; }
+      .fail { color: #f85149; font-weight: 700; }
+      .pill { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 999px; background: #1f6feb33; color: #79c0ff; font-size: 0.85rem; }
+      button { background: #238636; color: #fff; border: 0; border-radius: 6px; padding: 0.45rem 0.9rem; font: inherit; cursor: pointer; }
+      button:hover { background: #2ea043; }
+      pre { overflow-x: auto; font-size: 0.82rem; color: #c9d1d9; }
+    </style>
+    <script id="app-entry" src="./assets/app.js"></script>
+  </head>
+  <body>
+    <h1>ts-aot Dual-Bundle Full-Stack Demo</h1>
+    <p class="sub">
+      One build emits <code>app.js</code> (universal JS), <code>app.gale.wasm</code> (Kitesurf Visit-0 AOT),
+      and <code>app.gc.wasm</code> (Chrome/V8 WasmGC + <code>wasm:js-string</code> builtins).
+    </p>
+
+    <div class="card">
+      <div><strong>Stamped <code>&lt;script&gt;</code> attributes:</strong></div>
+      <pre id="attrs">loading…</pre>
+      <button id="rerun" type="button">Re-run Chrome JS vs WasmGC Benchmark</button>
+    </div>
+
+    <div class="card">
+      <div><strong>Live Chrome Execution: V8 TurboFan JS vs Typed TS WasmGC (<code>.gc.wasm</code>)</strong></div>
+      <div id="status" class="sub" style="margin-top:0.4rem;">running…</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Parity</th>
+            <th>JS (V8 Warm)</th>
+            <th>WasmGC (<code>.gc.wasm</code>)</th>
+            <th>WasmGC / JS</th>
+            <th>Output</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div><strong><code>aot-report.json</code> (Agent Soundness Diagnostics)</strong></div>
+      <pre id="report">loading…</pre>
+    </div>
+
+    <script type="module">
+      const scriptEl = document.getElementById("app-entry");
+      const attrsEl = document.getElementById("attrs");
+      const statusEl = document.getElementById("status");
+      const rowsEl = document.getElementById("rows");
+      const reportEl = document.getElementById("report");
+
+      const ksWasm = scriptEl.getAttribute("data-ks-wasm");
+      const ksAbi = scriptEl.getAttribute("data-ks-abi");
+      const ksWasmGc = scriptEl.getAttribute("data-ks-wasmgc");
+      attrsEl.textContent =
+        `src="${scriptEl.getAttribute("src")}"\n` +
+        `data-ks-wasm="${ksWasm}" (Kitesurf Visit-0 Gale Wasm, ignored by Chrome)\n` +
+        `data-ks-abi="${ksAbi}"\n` +
+        `data-ks-wasmgc="${ksWasmGc}" (Browser-universal WasmGC + wasm:js-string)`;
+
+      const median = (xs) => {
+        const s = [...xs].sort((a, b) => a - b);
+        return s[s.length >> 1];
+      };
+
+      const bigAscii = '{"id":1042,"name":"kitesurf_aot","active":true,"score":9876}'.repeat(200);
+      let gcExports = null;
+      let gcMeta = "";
+
+      async function loadArtifacts() {
+        const reportResp = await fetch("./aot-report.json");
+        if (reportResp.ok) {
+          reportEl.textContent = JSON.stringify(await reportResp.json(), null, 2);
+        }
+        if (!ksWasmGc) {
+          statusEl.textContent = "No data-ks-wasmgc artifact stamped.";
+          return;
+        }
+        const resp = await fetch(ksWasmGc);
+        const bytes = await resp.arrayBuffer();
+        const t0 = performance.now();
+        const mod = await WebAssembly.compile(bytes, { builtins: ["js-string"] });
+        const inst = await WebAssembly.instantiate(mod);
+        const compileMs = performance.now() - t0;
+        gcExports = inst.exports;
+        gcMeta = `Loaded ${ksWasmGc} (${bytes.byteLength} bytes, compiled in ${compileMs.toFixed(2)}ms with { builtins: ["js-string"] })`;
+      }
+
+      function runBenchmarks() {
+        if (!gcExports) return;
+        const cases = [
+          { name: "dotSum(50,000) — WasmGC structs", js: () => window.dotSum(50_000), gc: () => gcExports.dotSum(50_000) },
+          { name: "sieveCount(80,000) — WasmGC i32[]", js: () => window.sieveCount(80_000), gc: () => gcExports.sieveCount(80_000) },
+          { name: "hashAscii(12KB) — wasm:js-string", js: () => window.hashAscii(bigAscii), gc: () => gcExports.hashAscii(bigAscii) },
+        ];
+        rowsEl.innerHTML = "";
+        let allOk = true;
+        for (const c of cases) {
+          const jsVal = c.js();
+          const gcVal = c.gc();
+          const ok = jsVal === gcVal;
+          if (!ok) allOk = false;
+          for (let i = 0; i < 8; i++) {
+            c.js();
+            c.gc();
+          }
+          const jsT = [];
+          const gcT = [];
+          for (let r = 0; r < 11; r++) {
+            const t0 = performance.now();
+            c.js();
+            jsT.push(performance.now() - t0);
+            const t1 = performance.now();
+            c.gc();
+            gcT.push(performance.now() - t1);
+          }
+          const jsMs = median(jsT);
+          const gcMs = median(gcT);
+          const ratio = gcMs > 0 ? jsMs / gcMs : 1;
+          const tr = document.createElement("tr");
+          tr.innerHTML =
+            `<td>${c.name}</td>` +
+            `<td class="${ok ? "ok" : "fail"}">${ok ? "OK" : "FAIL"}</td>` +
+            `<td>${jsMs.toFixed(3)}ms</td>` +
+            `<td>${gcMs.toFixed(3)}ms</td>` +
+            `<td><span class="pill">${ratio.toFixed(2)}x</span></td>` +
+            `<td><code>${gcVal}</code></td>`;
+          rowsEl.appendChild(tr);
+        }
+        statusEl.innerHTML = `${gcMeta} — <span class="${allOk ? "ok" : "fail"}">${allOk ? "100% PARITY" : "PARITY MISMATCH"}</span>`;
+      }
+
+      document.getElementById("rerun").addEventListener("click", runBenchmarks);
+      try {
+        await loadArtifacts();
+        runBenchmarks();
+      } catch (err) {
+        statusEl.innerHTML = `<span class="fail">Error: ${String(err)}</span>`;
+      }
+    </script>
+  </body>
+</html>

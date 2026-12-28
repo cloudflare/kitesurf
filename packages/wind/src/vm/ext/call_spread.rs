@@ -275,6 +275,28 @@ pub(in crate::vm) fn dispatch_window(
     construct: bool,
     instr_pc: u32,
 ) -> ExtOutcome {
+    if vm.gale.is_alone() {
+        let callee = read_reg(vm, base, callee_reg);
+        let first = base + usize::from(callee_reg) + if construct { 1 } else { 2 };
+        let args: smallvec::SmallVec<[Value; 8]> = vm
+            .regs
+            .get(first..first + usize::from(argc))
+            .unwrap_or(&[])
+            .into();
+        let result = if construct {
+            super::super::call::construct_value(vm, host, callee, &args)
+        } else {
+            let receiver = read_reg(vm, base, callee_reg.saturating_add(1));
+            vm.call_value(callee, receiver, &args, host)
+        };
+        return match result {
+            Ok(value) => {
+                set_dest(vm, base + usize::from(callee_reg), value);
+                ExtOutcome::Continue
+            }
+            Err(error) => super::error_outcome(vm, instr_pc, error),
+        };
+    }
     let resume_pc = instr_pc + 2;
     if !construct && let Some(callee_id) = read_reg(vm, base, callee_reg).as_object() {
         let site = super::super::call::CallSite {

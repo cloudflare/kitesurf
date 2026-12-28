@@ -223,7 +223,7 @@ pub(super) fn write_resume_value(
 #[inline(always)]
 fn resume_plain(vm: &mut Vm, generator: ObjectId, sent: Value, consumer: Consumer) -> Option<()> {
     let (kind, payload) = vm.heap.kind_payload_of(generator);
-    if kind != ObjectKind::Generator || vm.frames.len() >= MAX_CALL_DEPTH {
+    if kind != ObjectKind::Generator || vm.frames.len() >= MAX_CALL_DEPTH || vm.gale.is_alone() {
         return None;
     }
     let data = vm.heap.generators.get_raw(payload)?;

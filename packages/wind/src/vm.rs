@@ -42,6 +42,7 @@ mod exception;
 pub(crate) use exception::{caught_value, thrown_error};
 mod fast_ops;
 mod frame;
+pub mod gale;
 mod global_cache;
 pub use global_cache::{GlobalBinding, GlobalIndex};
 mod host_class;
@@ -356,6 +357,7 @@ pub struct Vm {
     pub(crate) pinned_atoms_end: usize,
     pub(crate) atoms_watermark: usize,
     pub chunks: ChunkArena,
+    pub gale: gale::State,
     /// The embedder's store for evicted chunks. Without one, swapped code stays unavailable.
     code_store: Option<Arc<SharedCodeStore>>,
     pub(crate) lazy_store: crate::compiler::lazy_store::LazyStore,
@@ -517,6 +519,7 @@ impl Vm {
             pinned_atoms_end: 0,
             atoms_watermark: 0,
             chunks: ChunkArena::new(),
+            gale: gale::State::default(),
             code_store: None,
             lazy_store: crate::compiler::lazy_store::LazyStore::default(),
             lazy_policy: crate::compiler::lazy_store::LazyPolicy::default(),

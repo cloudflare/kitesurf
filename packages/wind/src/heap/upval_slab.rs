@@ -337,6 +337,11 @@ impl UpvalSlab {
         self.live_bytes
     }
 
+    #[inline(always)]
+    pub(crate) fn chunks_vec(&self) -> &Vec<Option<Box<[UpvalId; CHUNK_LEN]>>> {
+        &self.chunks
+    }
+
     pub(crate) fn trim(&mut self, at_once: bool) {
         let empty_chunks = self
             .chunks

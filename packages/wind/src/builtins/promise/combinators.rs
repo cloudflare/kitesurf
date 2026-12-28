@@ -78,7 +78,7 @@ const OUTPUTS: [PreludeOutput; 8] = [
 ];
 
 #[rustfmt::skip]
-const PRELUDE: &str = concat!(
+pub(super) const PRELUDE: &str = concat!(
     r#"(function(functionCall,functionApply,objectCreate,defineProperty,getOwnPropertyDescriptor,"#,
     r#"iteratorSymbol,TypeErrorCtor,RangeErrorCtor,capability,aggregateError,resolvePromise,reject"#,
     r#"Promise,ownKeys){"use strict";var EMPTY={};function isObject(v){return v!==null&&(typeof v"#,

@@ -284,13 +284,45 @@ pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
     make_array_owned(vm, values.to_vec())
 }
 
-pub(crate) fn alloc_dense_values(len: usize) -> R<Vec<Value>> {
+/// Returns `len` copies of `Value::EMPTY`, mapping allocation failure to `RangeError`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn empty_values(len: usize) -> R<Vec<Value>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| err(ErrorKind::RangeError, "Array allocation failed"))?;
+    use core::arch::wasm32::{u64x2_splat, v128, v128_store};
+    let pattern = u64x2_splat(Value::EMPTY.to_bits());
+    let ptr: *mut Value = values.as_mut_ptr();
+    let mut at = 0usize;
+    // SAFETY: `try_reserve_exact` reserved `len` slots; each pair store and the odd
+    // tail write stay below `len`, and `set_len` runs after all slots are written.
+    unsafe {
+        while at + 2 <= len {
+            v128_store(ptr.add(at).cast::<v128>(), pattern);
+            at += 2;
+        }
+        if at < len {
+            ptr.add(at).write(Value::EMPTY);
+        }
+        values.set_len(len);
+    }
+    Ok(values)
+}
+
+/// Returns `len` copies of `Value::EMPTY`, mapping allocation failure to `RangeError`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn empty_values(len: usize) -> R<Vec<Value>> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(len)
         .map_err(|_| err(ErrorKind::RangeError, "Array allocation failed"))?;
     values.resize(len, Value::EMPTY);
     Ok(values)
+}
+
+pub(crate) fn alloc_dense_values(len: usize) -> R<Vec<Value>> {
+    empty_values(len)
 }
 
 pub(crate) fn grow_dense_values(values: &mut Vec<Value>, len: usize) -> R<()> {

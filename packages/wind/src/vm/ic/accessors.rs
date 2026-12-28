@@ -205,6 +205,9 @@ pub(crate) fn record_shape_getter(
 #[cold]
 #[inline(never)]
 pub(super) fn bind_trivial(vm: &Vm, target: crate::vm::call::Target) -> TrivialGetter {
+    if vm.gale.learns() {
+        return TrivialGetter::None;
+    }
     let entry = target.entry;
     let Some(body) = vm
         .chunks

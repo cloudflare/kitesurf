@@ -89,15 +89,34 @@ pub(super) fn install_extra(
     );
 }
 
+/// Calls a Gale-compiled callback in the register window of one session.
+struct GaleCall3<'a> {
+    session: &'a crate::vm::gale::rt::GaleSession,
+}
+
+impl GaleCall3<'_> {
+    #[inline]
+    fn call(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        args: [Value; 3],
+    ) -> Option<R<Value>> {
+        let [value, index, source] = args;
+        vm.gale_call_3(self.session, host, value, index, source)
+    }
+}
+
 /// What a method that calls a function for each element works with. The length is the one at
 /// the start, because elements that the function adds are not visited.
-struct Elements<'a> {
+struct Elements<'a, 'b> {
     source: Value,
     len: u64,
     callback: &'a Callback,
+    gale: Option<GaleCall3<'b>>,
 }
 
-impl Elements<'_> {
+impl Elements<'_, '_> {
     #[inline]
     fn call(
         &self,
@@ -106,12 +125,38 @@ impl Elements<'_> {
         index: u64,
         value: Value,
     ) -> R<Value> {
-        let args = [value, index_key(index), self.source];
+        let key = index_key(index);
+        if let Some(gale) = &self.gale
+            && let Some(result) = gale.call(vm, host, [value, key, self.source])
+        {
+            return result;
+        }
+        let args = [value, key, self.source];
         self.callback.call(vm, host, &args)
     }
 }
 
-type ElementsBody<'a> = dyn FnMut(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<Value> + 'a;
+type ElementsBody<'a> =
+    dyn FnMut(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_, '_>) -> R<Value> + 'a;
+
+#[inline]
+fn run_elements<'a, 'b>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    body: &mut ElementsBody<'_>,
+    source: Value,
+    len: u64,
+    callback: &'a Callback,
+    gale: Option<GaleCall3<'b>>,
+) -> R<Value> {
+    let list = Elements {
+        source,
+        len,
+        callback,
+        gale,
+    };
+    body(vm, host, list)
+}
 
 #[inline]
 fn with_elements(
@@ -132,12 +177,15 @@ fn with_elements(
         require_callable(vm, callback)?;
         let mut out = None;
         with_callback_dyn(vm, host, callback, this_arg, &mut |vm, host, callback| {
-            let list = Elements {
-                source,
-                len,
-                callback,
+            let session = callback.with_gale_session(vm, host, 3, |vm, host, session| {
+                let gale = GaleCall3 { session };
+                run_elements(vm, host, body, source, len, callback, Some(gale))
+            });
+            let result = match session {
+                Some(result) => result?,
+                None => run_elements(vm, host, body, source, len, callback, None)?,
             };
-            out = Some(body(vm, host, list)?);
+            out = Some(result);
             Ok(())
         })?;
         out.ok_or_else(|| err(ErrorKind::InternalError, "callback body did not run"))
@@ -269,7 +317,7 @@ fn rooted_results(vm: &mut Vm, start: usize) -> R<Value> {
     Ok(crate::vm::new_array(vm, kind))
 }
 
-fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
+fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_, '_>) -> R<Value> {
     let target = species_target(vm, host, list.source, list.len)?;
     let mut results = match target {
         Some(_) => Vec::new(),
@@ -289,7 +337,7 @@ fn map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -
     finish_results(vm, target, results)
 }
 
-fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
+fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_, '_>) -> R<Value> {
     let target = species_target(vm, host, list.source, 0)?;
     let start = vm.heap.roots.len();
     let mut count = 0;
@@ -316,7 +364,11 @@ fn filter_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>
 }
 
 #[optimize(size)]
-fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'_>) -> R<Value> {
+fn flat_map_elements(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    list: Elements<'_, '_>,
+) -> R<Value> {
     let target = species_target(vm, host, list.source, 0)?;
     let mut out: Vec<Value> = Vec::new();
     for index in 0..list.len {

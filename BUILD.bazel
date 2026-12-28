@@ -72,11 +72,13 @@ _CONFIG_PACKAGES = [
     "packages/engine",
     "packages/engine/test/e2e",
     "packages/engine-server",
+    "packages/gale-bench",
     "packages/jsrpc-types",
     "packages/kitesurf-cli",
     "packages/page-renderer",
     "packages/page-script",
     "packages/script-gate",
+    "packages/ts-aot",
     "packages/worker-script",
 ]
 

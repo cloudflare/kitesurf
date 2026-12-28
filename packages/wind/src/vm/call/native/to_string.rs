@@ -206,7 +206,7 @@ fn fast_object_to_string(vm: &mut Vm, this: Value) -> Value {
 /// Fast path for `Object.prototype.toString` on primitives, common built-in kinds, plain
 /// objects, and cached ASCII `Symbol.toStringTag` values; other cases return `Value::EMPTY`.
 #[inline(never)]
-pub(super) fn object_to_string(vm: &mut Vm, this: Value) -> Value {
+pub(crate) fn object_to_string(vm: &mut Vm, this: Value) -> Value {
     if this.is_undefined() {
         return cached_to_string_tag(vm, TAG_UNDEFINED);
     }
@@ -252,14 +252,21 @@ pub(super) fn object_to_string(vm: &mut Vm, this: Value) -> Value {
         ObjectKind::RegExp => TAG_REGEXP,
         ObjectKind::Date => TAG_DATE,
         ObjectKind::Arguments => TAG_ARGUMENTS,
+        ObjectKind::BoxedString => TAG_STRING,
         ObjectKind::Ordinary | ObjectKind::DomNode => {
-            let Some(bytes) = ordinary_to_string_bytes(vm, id, header) else {
-                return Value::EMPTY;
-            };
-            if bytes == b"[object Error]" {
-                TAG_ERROR
+            if let Some(bytes) = ordinary_to_string_bytes(vm, id, header) {
+                if bytes == b"[object Error]" {
+                    TAG_ERROR
+                } else {
+                    TAG_OBJECT
+                }
             } else {
-                TAG_OBJECT
+                match crate::builtins::number::boxed_tag_name(vm, id) {
+                    Some("String") => TAG_STRING,
+                    Some("Number") => TAG_NUMBER,
+                    Some("Boolean") => TAG_BOOLEAN,
+                    _ => return Value::EMPTY,
+                }
             }
         }
         _ => return Value::EMPTY,

@@ -36,10 +36,11 @@ pub(crate) mod entry;
 pub(crate) mod fuse;
 pub(crate) mod number;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
-pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_ITER_RESULT, RETURN_UNDEFINED};
+pub use entry::{NO_RECEIVER, RETURN_UNDEFINED};
+pub use entry::RETURN_ITER_RESULT;
+pub(crate) use entry::Entry;
 mod operands;
-pub use operands::CompareTest;
-pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
+pub use operands::{CompareTest, ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
 
 /// The 39 hot opcodes plus `Ext` (40 arms total) for the `run_u32` `br_table`.
 #[repr(u8)]
@@ -240,7 +241,7 @@ impl Opcode {
 
 impl ExtOp {
     /// Decodes the cold sub-opcode byte from an `Opcode::Ext` header.
-    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+    pub const fn from_byte(byte: u8) -> Option<Self> {
         Some(match byte {
             0 => Self::Nop,
             1 => Self::Pow,
@@ -417,8 +418,8 @@ pub(crate) const YIELD_RETURN_PATH: u16 = 1 << 8;
 pub(crate) const WIDE_SLOT_BASE: u16 = 256;
 pub(crate) const DEFINE_FUNCTION_NAME: u16 = 1;
 /// High flag of Opcode::NewObject's operand: the low bits presize the property store.
-pub(crate) const NEW_OBJECT_PRESIZE: u16 = 1 << 12;
-pub(crate) const NEW_OBJECT_LOW_MASK: u16 = 0x0FFF;
+pub const NEW_OBJECT_PRESIZE: u16 = 1 << 12;
+pub const NEW_OBJECT_LOW_MASK: u16 = 0x0FFF;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]
@@ -532,37 +533,37 @@ pub enum ExtOp {
 
 /// High-byte flag on `ExtOp::IterStep` when `target` is a 1-word `JmpIfTrue` on `exhausted`.
 /// Producing an item jumps one word further, skipping the redundant done check in `for-of`.
-pub(crate) const ITER_STEP_SKIP_DONE: u32 = 1 << 24;
+pub const ITER_STEP_SKIP_DONE: u32 = 1 << 24;
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.
 /// `ext::fast_step` writes `argc - leading` without reserving extra slots.
-pub(crate) const REST_LENGTH_ONLY: u8 = 0xFF;
+pub const REST_LENGTH_ONLY: u8 = 0xFF;
 /// High byte of `ExtOp::NewRegExp` for `x.replace(/lit/flags, y)`.
 /// `ext::fast_step` writes the result without allocating a `RegExp`.
-pub(crate) const REGEXP_REPLACE_LIT: u8 = 1;
+pub const REGEXP_REPLACE_LIT: u8 = 1;
 /// High byte of `ExtOp::NewRegExp` for `/lit/flags.test(inert)`.
 /// `ext::fast_step` writes the result without allocating a `RegExp`.
-pub(crate) const REGEXP_TEST_LIT: u8 = 2;
+pub const REGEXP_TEST_LIT: u8 = 2;
 /// High byte of `ExtOp::RestParams` to materialize a kept rest array on demand.
 /// `ext::fast_step` skips it once the destination register holds an object.
-pub(crate) const REST_MATERIALIZE: u8 = 0xFE;
+pub const REST_MATERIALIZE: u8 = 0xFE;
 /// `b2` mode of `CallSpread`/`ConstructSpread` for trailing kept rest arguments.
 /// `b0..b0+b1` hold unboxed prefix args, `arg0>>8` is `obj_reg`, `b3` is `leading`.
-pub(crate) const SPREAD_REST_MODE: u8 = 2;
+pub const SPREAD_REST_MODE: u8 = 2;
 /// `b2` mode of `CallSpread`/`ConstructSpread` for one trailing spread expression.
 /// `b0..b0+b1` hold unboxed prefix args and `b0+b1` holds the spread iterable.
-pub(crate) const SPREAD_TAIL_MODE: u8 = 3;
+pub const SPREAD_TAIL_MODE: u8 = 3;
 
 /// Operand of `CmpPrimJmp` that matches `undefined` and `null`, as `== null` does.
-pub(crate) const PRIM_NULLISH: u16 = 6;
-pub(crate) const PRIM_STRICT_NULLISH: u16 = 7;
+pub const PRIM_NULLISH: u16 = 6;
+pub const PRIM_STRICT_NULLISH: u16 = 7;
 /// From here on the operand of `CmpPrimJmp` numbers a type in the order of `TYPE_NAMES`. Scripts
 /// ask for the type of a value to test it, and need no string for that.
-pub(crate) const PRIM_TYPE: u16 = 8;
-pub(crate) const PRIM_TYPE_LAST: u16 = PRIM_TYPE + 7;
+pub const PRIM_TYPE: u16 = 8;
+pub const PRIM_TYPE_LAST: u16 = PRIM_TYPE + 7;
 
 /// Second word of `Opcode::Switch` when its eight jumps are indexed directly by `typeof`.
 /// Constant-table starts are indices into `consts`, so `u32::MAX` never collides with them.
-pub(crate) const TYPEOF_SWITCH_TABLE: u32 = u32::MAX;
+pub const TYPEOF_SWITCH_TABLE: u32 = u32::MAX;
 
 /// Immediate operand tags for `Opcode::LoadPrim`.
 #[repr(u16)]
@@ -603,7 +604,7 @@ pub const fn encode_sjx(op: Opcode, delta: i32) -> u32 {
 /// Decodes opcode byte from instruction word.
 #[inline]
 pub const fn decode_op(word: u32) -> Opcode {
-    Opcode::from_u8(word as u8)
+    Opcode::from_u8((word & !SHOW_GALE) as u8)
 }
 
 /// Decodes operand `a` (`u8`).
@@ -838,6 +839,9 @@ pub enum ChunkStorage {
     Freed(Atom),
 }
 
+/// High opcode bit set by Gale to route an instruction through `Vm::gale_sees`.
+pub(crate) const SHOW_GALE: u32 = 0x80;
+
 /// Arena slot holding a compiled chunk. The running frames are what protects one from eviction,
 /// because counting them here would add two writes to every call.
 #[derive(Clone, Debug)]
@@ -867,10 +871,40 @@ impl Chunk {
     }
 
     fn with_storage(storage: ChunkStorage) -> Self {
-        Self {
-            entry: Entry::default(),
-            storage,
-        }
+        let entry = if crate::vm::gale::runs_code() {
+            Entry::from_raw(Entry::ASKS_GALE)
+        } else {
+            Entry::UNKNOWN
+        };
+        Self { entry, storage }
+    }
+
+    /// Returns whether this chunk slot has been freed.
+    #[inline(always)]
+    pub(crate) fn is_freed(&self) -> bool {
+        matches!(self.storage, ChunkStorage::Freed(_))
+    }
+
+    /// Returns whether Gale has not admitted this chunk yet.
+    #[inline(always)]
+    pub(crate) fn asks_gale(&self) -> bool {
+        self.entry.asks_gale()
+    }
+
+    /// Marks whether Gale should inspect this chunk before fast entry.
+    #[inline(always)]
+    pub(crate) fn set_asks_gale(&mut self, asks: bool) {
+        self.entry.set_asks_gale(asks);
+    }
+
+    /// Clears cached entry facts while keeping the `ASKS_GALE` gate.
+    #[inline(always)]
+    pub(crate) fn reset_entry(&mut self) {
+        self.entry = if self.asks_gale() {
+            Entry::from_raw(Entry::ASKS_GALE)
+        } else {
+            Entry::UNKNOWN
+        };
     }
 
     /// Returns a shared reference if the chunk is resident.

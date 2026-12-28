@@ -31,7 +31,7 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
 /// Where the install-time `queueMicrotask` waits for the first `waitAsync` call.
 const WAIT_HELPER_CAPTURED: &str = "\0ks_atomics_wait_microtask";
-const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
+pub(crate) const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
   var MAX_WAITERS = 65536;
   var buckets = new WeakMap();
   var liveCount = 0;

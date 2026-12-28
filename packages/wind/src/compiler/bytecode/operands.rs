@@ -29,13 +29,13 @@ pub enum CompareTest {
 
 /// Set in the second word of a compare-and-jump instruction that jumps on a true result.
 /// The distance fills the low 24 bits, and the test is between the two.
-pub(crate) const JUMP_WHEN_TRUE: u32 = 1 << 31;
+pub const JUMP_WHEN_TRUE: u32 = 1 << 31;
 
 impl CompareTest {
     /// Reads the comparison from the second word of an instruction.
     /// An unknown one is an error that `verify_chunk` reports.
     #[inline(always)]
-    pub(crate) const fn from_payload(payload: u32) -> Option<Self> {
+    pub const fn from_payload(payload: u32) -> Option<Self> {
         Some(match (payload >> 24) & 0x7F {
             0 => Self::StrictEq,
             1 => Self::LooseEq,
@@ -74,7 +74,7 @@ impl CompareTest {
 /// How `GetElemAt` and `SetElemAt` get the index: key plus offset, shifted right. Then the key
 /// takes a step. An offset, shift or step of 0 does nothing, so no form needs a branch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct ElemIndex(u32);
+pub struct ElemIndex(u32);
 
 impl ElemIndex {
     const SHIFT: u32 = 16;
@@ -84,7 +84,7 @@ impl ElemIndex {
     const VALUE_TO_INT: u32 = 25;
 
     #[inline(always)]
-    pub(crate) const fn from_word(word: u32) -> Self {
+    pub const fn from_word(word: u32) -> Self {
         Self(word)
     }
 
@@ -128,26 +128,26 @@ impl ElemIndex {
     }
 
     #[inline(always)]
-    pub(crate) const fn offset(self) -> i32 {
+    pub const fn offset(self) -> i32 {
         self.0 as u16 as i16 as i32
     }
 
     #[inline(always)]
-    pub(crate) const fn shift(self) -> u32 {
+    pub const fn shift(self) -> u32 {
         (self.0 >> Self::SHIFT) & 31
     }
 
     /// What is added to the key afterwards: -1, 0 or 1.
     /// The field has two bits, and the upper one is the sign.
     #[inline(always)]
-    pub(crate) const fn step_by(self) -> i32 {
+    pub const fn step_by(self) -> i32 {
         ((self.0 << (30 - Self::STEP)) as i32) >> 30
     }
 
     /// Returns the non-negative element index for a key inside `small_int`'s range.
     /// Negative shifted results return `None` so the general path handles them.
     #[inline(always)]
-    pub(crate) const fn index_u32(self, key: i32) -> Option<u32> {
+    pub const fn index_u32(self, key: i32) -> Option<u32> {
         let index = (key + self.offset()) >> self.shift();
         if index >= 0 { Some(index as u32) } else { None }
     }
@@ -155,24 +155,24 @@ impl ElemIndex {
     /// An element with fewer bits than this needs a conversion. Integers have the largest tag, so
     /// one comparison serves both `a[i]`, where nothing is too small, and `a[i] | 0`.
     #[inline(always)]
-    pub(crate) const fn least_bits(self) -> u64 {
+    pub const fn least_bits(self) -> u64 {
         let wants_int = (self.0 >> Self::VALUE_TO_INT) & 1;
         (wants_int as u64).wrapping_neg() & TAG_INT32
     }
 
-    pub(crate) const fn steps(self) -> bool {
+    pub const fn steps(self) -> bool {
         self.step_by() != 0
     }
 
-    pub(crate) const fn subtracts(self) -> bool {
+    pub const fn subtracts(self) -> bool {
         self.0 & Self::SUBTRACTS != 0
     }
 
-    pub(crate) const fn to_int(self) -> bool {
+    pub const fn to_int(self) -> bool {
         self.0 & Self::TO_INT != 0
     }
 
-    pub(crate) const fn value_to_int(self) -> bool {
+    pub const fn value_to_int(self) -> bool {
         self.least_bits() != 0
     }
 }
@@ -180,7 +180,7 @@ impl ElemIndex {
 /// What `AddWrap` adds to the left operand: the register, the low 16 bits, or neither negated by
 /// a branch. The top bits count the high bits that a mask such as `& 255` clears in the sum.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct WrapOperand(u32);
+pub struct WrapOperand(u32);
 
 impl WrapOperand {
     const REGISTER: u32 = 16;
@@ -188,7 +188,7 @@ impl WrapOperand {
     const CLEARED: u32 = 24;
 
     #[inline(always)]
-    pub(crate) const fn from_word(word: u32) -> Self {
+    pub const fn from_word(word: u32) -> Self {
         Self(word)
     }
 
@@ -256,7 +256,7 @@ impl WrapOperand {
 
     /// The constant as the source has it, or `None` when the right operand is a register.
     /// Only operands that are not integers need to know.
-    pub(crate) const fn constant(self) -> Option<i32> {
+    pub const fn constant(self) -> Option<i32> {
         if self.0 & (1 << Self::REGISTER) != 0 {
             return None;
         }
@@ -264,7 +264,7 @@ impl WrapOperand {
         Some(if self.subtracts() { -ready } else { ready })
     }
 
-    pub(crate) const fn subtracts(self) -> bool {
+    pub const fn subtracts(self) -> bool {
         self.0 & (1 << Self::SUBTRACTS) != 0
     }
 
@@ -274,13 +274,13 @@ impl WrapOperand {
     }
 
     #[inline(always)]
-    pub(crate) const fn cut(self, sum: i32) -> i32 {
+    pub const fn cut(self, sum: i32) -> i32 {
         ((sum as u32) & self.mask()) as i32
     }
 
     /// The operator and constant that cut the sum in the source.
     /// Operands that are not numbers go through both steps one by one.
-    pub(crate) const fn cutter(self) -> (Opcode, i32) {
+    pub const fn cutter(self) -> (Opcode, i32) {
         match self.mask() {
             u32::MAX => (Opcode::BitOr, 0),
             mask => (Opcode::BitAnd, mask as i32),

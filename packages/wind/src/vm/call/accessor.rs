@@ -175,6 +175,9 @@ fn fast_setter(
     {
         return None;
     }
+    if vm.gale.is_alone() {
+        return None;
+    }
     let target = setter_at(vm, header, id, cache.atom, slot)?;
     match target {
         FastTarget::Js(target) => {
@@ -264,7 +267,7 @@ pub(crate) fn enter_field_init_resume(
     instr_pc: u32,
 ) -> Option<Resume> {
     let callee = init.as_object()?;
-    if vm.frames.len() >= MAX_CALL_DEPTH {
+    if vm.frames.len() >= MAX_CALL_DEPTH || vm.gale.is_alone() {
         return None;
     }
     let target = find_plain(vm, callee)?;
@@ -310,7 +313,7 @@ fn cache_entered_accessor(
 /// functions, generators and async functions do more than to run a frame, or throw.
 fn enter(vm: &mut Vm, call: Call) -> Option<Target> {
     let callee = call.function.as_object()?;
-    if vm.frames.len() >= MAX_CALL_DEPTH {
+    if vm.frames.len() >= MAX_CALL_DEPTH || vm.gale.is_alone() {
         return None;
     }
     let target = find_plain(vm, callee)?;

@@ -1,0 +1,90 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
+load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+
+exports_files(
+    ["Cargo.lock", "Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+js_binary(
+    name = "preamble_tool",
+    entry_point = "preamble.mjs",
+)
+
+# The flags that cargo would take from .cargo/config.toml. Compiled code is put into the engine's
+# own function table, so the table has to be exported and able to grow.
+_FLAGS = [
+    "-Clto=fat",
+    "-Clink-arg=--export-table",
+    "-Clink-arg=--growable-table",
+    "-Clink-arg=--export=__stack_pointer",
+    "-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+]
+
+# The engine with Gale, one that collects at every point where a collection can happen, and Wind
+# alone to compare with.
+_ENGINES = [
+    ("", ["gale"], ["//packages/gale", "//packages/wind:wind_gale"]),
+    ("_alone", [], ["//packages/wind:wind_gale"]),
+    (
+        "_gc_zeal",
+        ["gale", "gc_zeal"],
+        ["//packages/gale:gale_gc_zeal", "//packages/wind:wind_gale_gc_zeal"],
+    ),
+]
+
+[
+    rust_shared_library(
+        name = "gale_engine" + suffix,
+        srcs = glob(["src/**/*.rs"]),
+        crate_features = features,
+        crate_name = "gale_engine" + suffix,
+        crate_root = "src/lib.rs",
+        edition = "2024",
+        platform = "//bazel/rust:wasm32_scene_host",
+        rustc_flags = _FLAGS,
+        deps = deps + [
+            "//packages/wave-dom:wave_dom",
+            "@crates//:markup5ever",
+            "@crates//:rustc-hash",
+            "@crates//:url",
+        ],
+    )
+    for suffix, features, deps in _ENGINES
+]
+
+[
+    genrule(
+        name = "wasm" + suffix,
+        srcs = [":gale_engine" + suffix],
+        outs = ["gale%s.wasm" % suffix],
+        cmd = " ".join([
+            "$(execpath //bazel:wasm_opt) $(execpath :gale_engine%s)" % suffix,
+            "-o $@.opt" if "gale" in features else "-o $@",
+            "-O3 -g --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int",
+            "--enable-sign-ext --enable-mutable-globals --enable-reference-types",
+            "--enable-multivalue",
+        ] + (["&& BAZEL_BINDIR=. $(execpath :preamble_tool) $$PWD/$@.opt $$PWD/$@ && rm -f $@.opt"] if "gale" in features else [])),
+        exec_properties = RUST,
+        tools = [
+            "//bazel:wasm_opt",
+            "//bazel:wasm_opt_runtime",
+        ] + ([":preamble_tool"] if "gale" in features else []),
+        visibility = ["//packages/gale-bench:__pkg__"],
+    )
+    for suffix, features, _ in _ENGINES
+]
+
+rust_nesting_test(
+    name = "nesting_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+rust_lint_tests(targets = ["gale_engine"])

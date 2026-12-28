@@ -8,6 +8,9 @@ mod core;
 mod helpers;
 mod methods;
 mod prelude;
+/// Script source of the iterator helpers, compiled when first needed.
+pub(crate) const ITERATOR_HELPERS: &str = prelude::ITERATOR_HELPERS;
+pub(crate) const ITERATOR_METHODS: &str = methods::ITERATOR_METHODS;
 pub(crate) mod slots;
 #[cfg(test)]
 mod async_tests;

@@ -1,0 +1,112 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_test")
+load("//bazel:checks.bzl", "node_test", "workspace_configs")
+load("//bazel:executors.bzl", "E2E")
+load("//bazel:host_run.bzl", "host_run")
+
+workspace_configs()
+
+_LIB = [
+    ":cases_lib",
+    ":engine_lib",
+] + glob(
+    [
+        "env/*.js",
+        "lib/*",
+    ],
+    exclude = ["lib/engine.mjs"],
+)
+
+js_library(
+    name = "engine_lib",
+    srcs = ["lib/engine.mjs"],
+    visibility = ["//packages/ts-aot:__pkg__"],
+)
+
+js_library(
+    name = "cases_lib",
+    srcs = glob(["cases/*scripts.mjs"]),
+    deps = ["//scripts/hotpath:boa_cases_source"],
+    visibility = ["//packages/ts-aot:__pkg__"],
+)
+
+genrule(
+    name = "engine",
+    srcs = ["//packages/gale-engine:wasm"],
+    outs = ["dist/gale.wasm"],
+    cmd = "cp $< $@",
+    visibility = ["//packages/ts-aot:__pkg__"],
+)
+
+# `bazel run --config=bazelflare //packages/gale-bench:stage_engine` copies the engine to
+# dist/ in the source tree, where `cases/run.mjs` and `side/` find it.
+js_binary(
+    name = "stage_tool",
+    entry_point = "stage.mjs",
+)
+
+host_run(
+    name = "stage_engine",
+    data = [":engine"],
+    tool = ":stage_tool",
+)
+
+# Small scripts in V8, interpreted and compiled, also with fallbacks at random points.
+js_test(
+    name = "cases_test",
+    size = "medium",
+    data = [":engine"] + _LIB,
+    entry_point = "cases/run.mjs",
+    env = {"STRESS": "0,1"},
+    exec_properties = E2E,
+)
+
+js_test(
+    name = "mismatch_test",
+    size = "small",
+    data = [":engine"] + _LIB,
+    entry_point = "cases/mismatch.mjs",
+    exec_properties = E2E,
+)
+
+js_test(
+    name = "statics_test",
+    size = "small",
+    data = [":engine"] + _LIB,
+    entry_point = "cases/statics.mjs",
+    exec_properties = E2E,
+)
+
+js_test(
+    name = "sizes_test",
+    size = "small",
+    data = [":engine"] + _LIB,
+    entry_point = "cases/sizes.mjs",
+    exec_properties = E2E,
+)
+
+_SIDE = [
+    ":engine_lib",
+    "lib/files.mjs",
+] + glob(["side/**"])
+
+# `node side/side.mjs FILE.js` shows what V8 and Gale make of the same JavaScript.
+node_test(
+    name = "side_test",
+    args = glob(["side/test/*.test.mjs"]),
+    data = [":engine"] + _SIDE,
+    exec_properties = E2E,
+)
+
+# The whole way with known counts. It needs Docker, so it runs on this machine and only when asked:
+# `bazel run --config=bazelflare //packages/gale-bench:side_count_test`.
+js_binary(
+    name = "side_count_tool",
+    data = _SIDE,
+    entry_point = "side/test/count.mjs",
+)
+
+host_run(
+    name = "side_count_test",
+    data = [":engine"],
+    tool = ":side_count_tool",
+)

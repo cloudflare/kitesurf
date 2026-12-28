@@ -12,7 +12,7 @@ use crate::vm::frame::FRAME_IS_SAMPLED;
 
 /// Instances get the largest size until this many of them have shown what they need. The
 /// prototype keeps the record, because every instance leads to it, whoever constructs it.
-const SAMPLES: u32 = 8;
+pub(crate) const SAMPLES: u32 = 8;
 const SAMPLE: u32 = 1 << 8;
 const NEED_SHIFT: u32 = 16;
 /// Tells a record apart from the tags that boxed values and other special objects keep in the
@@ -98,10 +98,26 @@ pub(crate) fn class_for_create(
     }
 }
 
+/// Compiled code knows objects in the sizes that they had in the recorded visit.
+fn keep_large(vm: &mut Vm, proto: Option<ObjectId>) {
+    if let Some(proto) = proto
+        && let Some((mut header, word)) = record(vm, proto)
+        && samples(word) == 0
+        && vm.gale_saw_few(proto)
+    {
+        let need = u32::from(SlabClass::Class4.inline_slots());
+        header.aux_u32 = RECORD | (need << NEED_SHIFT) | (SAMPLES * SAMPLE);
+        vm.heap.set_header(proto, &header);
+    }
+}
+
 /// Allocates what `new` hands to a constructor, together with the flag for its frame. The
 /// prototype must be reachable from something else.
 #[inline]
 pub(crate) fn create(vm: &mut Vm, proto: Option<ObjectId>) -> (Value, u16) {
+    if vm.gale.runs() {
+        keep_large(vm, proto);
+    }
     let (class, sampled) = class_for(vm, proto);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
@@ -125,6 +141,9 @@ pub(super) fn create_inline_with_class(
     vm: &mut Vm,
     proto: Option<ObjectId>,
 ) -> (Value, u16, SlabClass) {
+    if vm.gale.runs() {
+        keep_large(vm, proto);
+    }
     let (class, sampled) = class_for(vm, proto);
     #[cfg(not(feature = "gc_zeal"))]
     let id = vm.heap.alloc_ordinary_empty_fast(class, proto);

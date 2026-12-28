@@ -144,6 +144,7 @@ fn push<const N: usize>(
         .frames
         .last()
         .is_some_and(|caller| depth < caller.call_depth(limit))
+        || vm.gale.is_alone()
     {
         return None;
     }
@@ -570,7 +571,7 @@ fn invoke_trap_fast(
 }
 
 fn fast_single_proxy(vm: &Vm, id: ObjectId, atom: Atom) -> Option<(u32, ProxyData)> {
-    if is_private_atom(atom) || vm.frames.len() >= MAX_CALL_DEPTH {
+    if is_private_atom(atom) || vm.frames.len() >= MAX_CALL_DEPTH || vm.gale.is_alone() {
         return None;
     }
     let (kind, payload) = vm.heap.kind_payload_of(id);

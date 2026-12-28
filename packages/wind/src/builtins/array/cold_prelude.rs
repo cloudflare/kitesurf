@@ -119,7 +119,7 @@ pub(super) const NATIVES: &[PreludeExtra] = &[
 ];
 
 #[rustfmt::skip]
-const PRELUDE: &str = concat!(
+pub(super) const PRELUDE: &str = concat!(
     "(function(functionCall,IntrinsicArray,RangeErrorCtor,TypeErrorCtor,mathFloor,",
     "asyncIteratorSymbol,iteratorSymbol,ObjectCtor,globalObject,isConstructor,construct,toObject,",
     "lengthOf,defineElement,isSloppy,promiseIntrinsic){",

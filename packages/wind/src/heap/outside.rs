@@ -21,6 +21,8 @@ const LARGEST: usize = SIZES - 1;
 const ROOMS: [u16; SIZES] = [
     2, 4, 6, 8, 10, 12, 16, 24, 28, 32, 40, 50, 64, 128, 256, 512,
 ];
+/// Slot capacities indexed by the 4-bit overflow size class, for compiled Wasm bounds checks.
+pub(crate) static OVERFLOW_ROOMS: [u16; SIZES] = ROOMS;
 /// Maps `granules.trailing_zeros()` for power-of-two granule counts `1..=256` into `ROOMS`.
 /// Keeps binary halving in `take_buffer` O(1) without scanning the size table.
 const POW2_SIZES: [u8; 9] = [0, 1, 3, 6, 9, 12, 13, 14, 15];
