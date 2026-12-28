@@ -2,86 +2,56 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Bind Wind's real bytecode submodules and include the verbatim ISA slice from bytecode.rs.
-// ConstArray, Return flags, and private_place are copied here; Add register checks skip them.
+// Bind Wind's real bytecode leaf modules directly for the standalone proof crate.
+// Re-exports mirror bytecode.rs so real verifier and layout sources compile unchanged.
 
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::tuning;
-use crate::value::{ChunkId, SymbolId, Value};
+use crate::value::{ChunkId, Value};
 
+#[path = "../src/compiler/bytecode/body.rs"]
+mod body;
+pub use body::{ChunkBody, ChunkFlags, ExceptionHandler, UpvalueDesc};
+#[path = "../src/compiler/bytecode/isa.rs"]
+mod isa;
+pub use isa::{BINARY_CONST_LEFT, BinaryConstOp, ExtOp, Opcode, PrimKind};
+pub(crate) use isa::{
+    DEFINE_FUNCTION_NAME, DEFINE_OWN, DEFINE_SETTER, HAS_THROUGH_CACHE, ITER_STEP_SKIP_DONE,
+    NEW_OBJECT_LEARN, NEW_OBJECT_LOW_MASK, NEW_OBJECT_PRESIZE, PRIM_NULLISH, PRIM_STRICT_NULLISH,
+    PRIM_TYPE, PRIM_TYPE_LAST, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
+    REST_MATERIALIZE, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE, TYPEOF_SWITCH_TABLE,
+    WIDE_SLOT_BASE, YIELD_RETURN_PATH,
+};
+#[path = "../src/compiler/bytecode/layout.rs"]
+pub(crate) mod layout;
+pub use layout::{
+    decode_a, decode_b, decode_bx, decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    encode_abc, encode_abci, encode_abx, encode_sjx,
+};
+pub(crate) use layout::{
+    BinaryConstOperands, CallOperands, ConstructOperands, LoadPrimsOperands, NO_RECEIVER,
+    RETURN_ITER_RESULT, RETURN_UNDEFINED, Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic, Reg2Imm8,
+    Reg2ImmU8, Reg3, ReturnOperands,
+};
 #[path = "../src/compiler/bytecode/cache.rs"]
 mod cache;
+pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 #[path = "../src/compiler/bytecode/cold.rs"]
 mod cold;
+pub(crate) use cold::*;
+#[path = "../src/compiler/bytecode/const_array.rs"]
+mod const_array;
+pub use const_array::ConstArray;
 #[path = "../src/compiler/bytecode/decode.rs"]
 pub(crate) mod decode;
 #[path = "../src/compiler/bytecode/number.rs"]
 pub(crate) mod number;
 #[path = "../src/compiler/bytecode/operands.rs"]
 mod operands;
-#[path = "../src/compiler/bytecode/spans.rs"]
-mod spans;
-
-pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
-pub(crate) use cold::*;
 pub use operands::CompareTest;
 pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
+#[path = "../src/compiler/bytecode/spans.rs"]
+mod spans;
 pub use spans::SpanTable;
 pub(crate) use spans::Checkpoint;
-
-pub(crate) const RETURN_UNDEFINED: u16 = 1;
-pub(crate) const RETURN_ITER_RESULT: u8 = 1;
-
-#[derive(Clone, Debug)]
-pub enum ConstArray {
-    I32(Box<[i32]>),
-    F64(Box<[f64]>),
-    Values(Box<[Value]>),
-}
-
-impl ConstArray {
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::I32(items) => items.len(),
-            Self::F64(items) => items.len(),
-            Self::Values(items) => items.len(),
-        }
-    }
-
-    pub(crate) fn heap_bytes(&self) -> usize {
-        match self {
-            Self::I32(items) => items.len() * core::mem::size_of::<i32>(),
-            Self::F64(items) => items.len() * core::mem::size_of::<f64>(),
-            Self::Values(items) => items.len() * core::mem::size_of::<Value>(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_primitive_value(value: Value) -> bool {
-        if value.is_f64() {
-            return !value.as_f64_unchecked().is_nan()
-                || value.to_bits() == crate::value::CANON_NAN;
-        }
-        if value.is_string() {
-            return value.to_bits() >> 32 == crate::value::TAG_STRING >> 32;
-        }
-        value.is_i32() || value.is_null() || value.is_undefined() || value.is_bool()
-    }
-}
-
-impl InlineCache {
-    pub(crate) const PRIVATE_NAME: u32 = 0x6800_0000;
-
-    #[inline]
-    pub(crate) const fn private_place(&self) -> Option<u32> {
-        match self.atom.symbol_id() {
-            Some(SymbolId(name)) if name & Self::PRIVATE_NAME == Self::PRIVATE_NAME => {
-                Some(name & !Self::PRIVATE_NAME)
-            }
-            _ => None,
-        }
-    }
-}
-
-include!(env!("WIND_BYTECODE_ISA"));

@@ -8,7 +8,7 @@
 use super::dispatch_cold::{Pin, fast_get_elem, fast_get_elem_index, fast_set_elem_index};
 use super::{ExtOutcome, OpResult, Vm, ic, ops};
 use crate::builtins::number_ops::to_int32;
-use crate::compiler::bytecode::{ElemIndex, Opcode, WrapOperand, decode_a, decode_b, decode_c};
+use crate::compiler::bytecode::{ElemIndex, Opcode, Reg3, WrapOperand};
 use crate::host::HostHooks;
 use crate::value::{TAG_INT32, Value};
 
@@ -92,8 +92,9 @@ fn number_to_f64_bits(value: Value) -> u64 {
 /// Non-numbers and out-of-range doubles (`|sum| >= 2^63` or `±Infinity`) go to `add_wrap_rest`.
 #[inline(always)]
 pub(super) fn fast_add_wrap(pin: Pin, word: u32, operand: u32) -> bool {
-    let left = pin.reg(usize::from(decode_b(word)));
-    let right = pin.reg(usize::from(decode_c(word)));
+    let op = Reg3::decode(word);
+    let left = pin.reg(usize::from(op.b()));
+    let right = pin.reg(usize::from(op.c()));
     let operand = WrapOperand::from_word(operand);
     let raw = if Value::both_i32(left, right) {
         operand.raw_sum(left.as_i32_unchecked(), right.as_i32_unchecked())
@@ -103,7 +104,7 @@ pub(super) fn fast_add_wrap(pin: Pin, word: u32, operand: u32) -> bool {
         return false;
     };
     let cut = operand.cut(raw);
-    pin.set_reg(usize::from(decode_a(word)), Value::from_i32(cut));
+    pin.set_reg(usize::from(op.a()), Value::from_i32(cut));
     true
 }
 
@@ -128,14 +129,15 @@ fn fast_add_wrap_f64(operand: WrapOperand, left: Value, right: Value) -> Option<
 
 #[inline(never)]
 pub(super) fn add_wrap_rest(vm: &mut Vm, word: u32, operand: u32, pc: u32, host: Host<'_>) -> Ran {
+    let op = Reg3::decode(word);
     let operand = WrapOperand::from_word(operand);
-    let left = *register(vm, decode_b(word));
+    let left = *register(vm, op.b());
     let right = match operand.constant() {
         Some(constant) => Value::from_i32(constant),
-        None => *register(vm, decode_c(word)),
+        None => *register(vm, op.c()),
     };
     let result = add_and_cut(vm, host, operand, (left, right), pc);
-    settle(vm, result, Some(decode_a(word)))
+    settle(vm, result, Some(op.a()))
 }
 
 fn add_and_cut(
@@ -166,15 +168,16 @@ fn add_and_cut(
 /// anything has happened. It must not use closures: only this function is sure to be inlined.
 #[inline(always)]
 pub(super) fn fast_get_at(vm: &Vm, pin: Pin, word: u32, index: u32) -> bool {
+    let op = Reg3::decode(word);
     let index = ElemIndex::from_word(index);
-    let slot = usize::from(decode_c(word));
+    let slot = usize::from(op.c());
     let Some(key) = small_int(pin.reg(slot)) else {
         return false;
     };
     let Some(at) = index.index_u32(key) else {
         return false;
     };
-    let object = pin.reg(usize::from(decode_b(word)));
+    let object = pin.reg(usize::from(op.b()));
     let Some(value) = fast_get_elem_index(vm, object, at) else {
         return false;
     };
@@ -182,7 +185,7 @@ pub(super) fn fast_get_at(vm: &Vm, pin: Pin, word: u32, index: u32) -> bool {
         return false;
     }
     pin.set_reg(slot, Value::from_i32(key + index.step_by()));
-    pin.set_reg(usize::from(decode_a(word)), value);
+    pin.set_reg(usize::from(op.a()), value);
     true
 }
 
@@ -190,16 +193,17 @@ pub(super) fn fast_get_at(vm: &Vm, pin: Pin, word: u32, index: u32) -> bool {
 /// the key may take its step afterwards.
 #[inline(always)]
 pub(super) fn fast_set_at(vm: &mut Vm, pin: Pin, word: u32, index: u32) -> bool {
+    let op = Reg3::decode(word);
     let index = ElemIndex::from_word(index);
-    let slot = usize::from(decode_b(word));
+    let slot = usize::from(op.b());
     let Some(key) = small_int(pin.reg(slot)) else {
         return false;
     };
     let Some(at) = index.index_u32(key) else {
         return false;
     };
-    let target = pin.reg(usize::from(decode_a(word)));
-    let value = pin.reg(usize::from(decode_c(word)));
+    let target = pin.reg(usize::from(op.a()));
+    let value = pin.reg(usize::from(op.c()));
     if !fast_set_elem_index(vm, target, at, value) {
         return false;
     }
@@ -211,9 +215,10 @@ pub(super) fn fast_set_at(vm: &mut Vm, pin: Pin, word: u32, index: u32) -> bool 
 /// Nothing of it has happened yet.
 #[inline(never)]
 pub(super) fn get_at_rest(vm: &mut Vm, word: u32, index: u32, pc: u32, host: Host<'_>) -> Ran {
+    let op = Reg3::decode(word);
     let index = ElemIndex::from_word(index);
-    let object = *register(vm, decode_b(word));
-    let place = (vm.top_reg_base() + usize::from(decode_c(word)), index);
+    let object = *register(vm, op.b());
+    let place = (vm.top_reg_base() + usize::from(op.c()), index);
     let result = if let Some(key) = number_key(vm, place) {
         read_at(vm, host, (object, key), index, pc)
     } else {
@@ -229,7 +234,7 @@ pub(super) fn get_at_rest(vm: &mut Vm, word: u32, index: u32, pc: u32, host: Hos
         vm.exit_roots(roots);
         result
     };
-    settle(vm, result, Some(decode_a(word)))
+    settle(vm, result, Some(op.a()))
 }
 
 fn read_at(
@@ -261,10 +266,11 @@ fn read_at(
 /// still need a conversion.
 #[inline(never)]
 pub(super) fn set_at_rest(vm: &mut Vm, word: u32, index: u32, pc: u32, host: Host<'_>) -> Ran {
+    let op = Reg3::decode(word);
     let index = ElemIndex::from_word(index);
-    let target = *register(vm, decode_a(word));
-    let value = *register(vm, decode_c(word));
-    let place = (vm.top_reg_base() + usize::from(decode_b(word)), index);
+    let target = *register(vm, op.a());
+    let value = *register(vm, op.c());
+    let place = (vm.top_reg_base() + usize::from(op.b()), index);
     let result = if let Some(key) = number_key(vm, place) {
         write_at(vm, host, target, key, value, pc)
     } else {

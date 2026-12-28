@@ -6,19 +6,10 @@
 //! word to read per call, which matters for functions that do little more than return.
 
 use super::{
-    Chunk, ChunkBody, ChunkFlags, ExtOp, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
+    Chunk, ChunkBody, ChunkFlags, ExtOp, Opcode, RETURN_UNDEFINED, decode_a, decode_b, decode_bx,
+    decode_c, decode_op,
 };
 use crate::value::Value;
-
-/// Set in the operand `c` of `Call` when no register holds a receiver. The call fills it in,
-/// which saves an instruction in front of every call that is not a method call.
-pub(crate) const NO_RECEIVER: u8 = 1;
-/// The operand `bx` of a `Return` that ignores its register. Most functions that return nothing
-/// would otherwise load `undefined` first.
-pub(crate) const RETURN_UNDEFINED: u16 = 1;
-/// The operand `c` of a `Return` whose `a` is `value` and `b` is `done`, returning an iterator
-/// result object or filling a sync `for-of` loop directly.
-pub(crate) const RETURN_ITER_RESULT: u8 = 1;
 
 /// The number of registers, the number of parameters and the flags below. Zero stands for a
 /// function that has not run since its code was loaded.

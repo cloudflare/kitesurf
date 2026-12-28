@@ -14,25 +14,10 @@ use crate::value::SymbolId;
 pub(crate) const OWNED_IC_SLOT_LIMIT: usize = 192;
 
 impl InlineCache {
-    /// Set in the name of a private member's cache. Each evaluation of a class makes a new key, so
-    /// the other bits name the captured variable that holds it, and above that how it is used.
-    pub(crate) const PRIVATE_NAME: u32 = 0x6800_0000;
-
     /// Creates an empty cache for the private member at `place`. No property is ever called that,
     /// so a lookup by this name finds nothing.
     pub(crate) const fn private(place: u32) -> Self {
         Self::new(Atom::from_symbol(SymbolId(place | Self::PRIVATE_NAME)))
-    }
-
-    /// Returns the place of the key if this is the cache of a private member.
-    #[inline]
-    pub(crate) const fn private_place(&self) -> Option<u32> {
-        match self.atom.symbol_id() {
-            Some(SymbolId(name)) if name & Self::PRIVATE_NAME == Self::PRIVATE_NAME => {
-                Some(name & !Self::PRIVATE_NAME)
-            }
-            _ => None,
-        }
     }
 
     /// Empties the cache of a private member and leaves all others alone.

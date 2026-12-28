@@ -119,9 +119,10 @@ macro_rules! jump_delta {
 
 macro_rules! bit_arm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
-        let a = decode_a($word);
-        let left = $pin.reg(usize::from(decode_b($word)));
-        let right = $pin.reg(usize::from(decode_c($word)));
+        let op = Reg3::decode($word);
+        let a = op.a();
+        let left = $pin.reg(usize::from(op.b()));
+        let right = $pin.reg(usize::from(op.c()));
         if let Some(value) = fast_bit_op(Opcode::$op, left, right) {
             $pin.set_reg(usize::from(a), value);
         } else {
@@ -137,9 +138,10 @@ macro_rules! bit_arm {
 }
 macro_rules! bit_imm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
-        let a = decode_a($word);
-        let left = $pin.reg(usize::from(decode_b($word)));
-        let imm = i32::from(decode_c($word));
+        let op = Reg2ImmU8::decode($word);
+        let a = op.a();
+        let left = $pin.reg(usize::from(op.b()));
+        let imm = i32::from(op.imm());
         if let Some(value) = fast_bit_imm(Opcode::$op, left, imm) {
             $pin.set_reg(usize::from(a), value);
         } else {
@@ -156,9 +158,10 @@ macro_rules! bit_imm {
 }
 macro_rules! ordered_arm {
     ($op:ident, $vm:expr, $host:expr, $pin:expr, $word:expr, $ipc:expr, $pc:expr) => {{
-        let a = decode_a($word);
-        let left = $pin.reg(usize::from(decode_b($word)));
-        let right = $pin.reg(usize::from(decode_c($word)));
+        let op = Reg3::decode($word);
+        let a = op.a();
+        let left = $pin.reg(usize::from(op.b()));
+        let right = $pin.reg(usize::from(op.c()));
         if let Some(result) = compare_fast(Opcode::$op, left, right) {
             $pin.set_reg(usize::from(a), bool_value(result));
         } else {

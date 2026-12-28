@@ -4,10 +4,14 @@ _WIND_PROOF_SRCS = [
     "bytecode_shim.rs",
     "support.rs",
     "verify_add_harness.inc.rs",
+    "//packages/wind:src/compiler/bytecode/body.rs",
     "//packages/wind:src/compiler/bytecode/cache.rs",
     "//packages/wind:src/compiler/bytecode/class_def.rs",
     "//packages/wind:src/compiler/bytecode/cold.rs",
+    "//packages/wind:src/compiler/bytecode/const_array.rs",
     "//packages/wind:src/compiler/bytecode/decode.rs",
+    "//packages/wind:src/compiler/bytecode/isa.rs",
+    "//packages/wind:src/compiler/bytecode/layout.rs",
     "//packages/wind:src/compiler/bytecode/number.rs",
     "//packages/wind:src/compiler/bytecode/operands.rs",
     "//packages/wind:src/compiler/bytecode/spans.rs",
@@ -15,24 +19,6 @@ _WIND_PROOF_SRCS = [
     "//packages/wind:src/tuning.rs",
     "//packages/wind:src/value.rs",
 ]
-
-# Extract Opcode..ChunkBody verbatim from real bytecode.rs so decoding never drifts from Wind.
-# Only top-level compiler/GC module declarations outside the ISA slice are excluded.
-genrule(
-    name = "bytecode_isa_rs",
-    srcs = ["//packages/wind:src/compiler/bytecode.rs"],
-    outs = ["bytecode_isa.inc.rs"],
-    cmd = """
-awk '
-  /^\\/\\/\\/ The 39 hot opcodes/ { on = 1 }
-  /^\\/\\/\\/ Metadata for a bytecode chunk/ { on = 0 }
-  on { print }
-' $(location //packages/wind:src/compiler/bytecode.rs) > $@
-grep -q 'pub const fn decode_a' $@
-grep -q 'pub struct ChunkBody' $@
-""",
-    tags = ["manual"],
-)
 
 # Prepare real verify.rs for inline inclusion with a child proof harness.
 # Only inner doc comments are stripped and const_arrays is inlined from the real file.
@@ -134,7 +120,6 @@ kani_proof_test(
 kani_proof_test(
     name = "verify_add",
     env_paths = {
-        "WIND_BYTECODE_ISA": ":bytecode_isa_rs",
         "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
         "WIND_VERIFY_SRC": ":verify_real.inc.rs",
     },
@@ -152,7 +137,6 @@ kani_proof_test(
 kani_proof_test(
     name = "verify_add_chunk",
     env_paths = {
-        "WIND_BYTECODE_ISA": ":bytecode_isa_rs",
         "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
         "WIND_VERIFY_SRC": ":verify_real.inc.rs",
     },
@@ -171,7 +155,6 @@ kani_proof_test(
     name = "verify_add_mutant_fails",
     concrete_playback = True,
     env_paths = {
-        "WIND_BYTECODE_ISA": ":bytecode_isa_rs",
         "WIND_CONST_ARRAYS": ":const_arrays_mutant.inc.rs",
         "WIND_VERIFY_SRC": ":verify_mutant.inc.rs",
     },
@@ -191,7 +174,6 @@ kani_proof_test(
     name = "verify_add_mutant_no_check_fails",
     concrete_playback = True,
     env_paths = {
-        "WIND_BYTECODE_ISA": ":bytecode_isa_rs",
         "WIND_CONST_ARRAYS": ":const_arrays_mutant_no_check.inc.rs",
         "WIND_VERIFY_SRC": ":verify_mutant_no_check.inc.rs",
     },
