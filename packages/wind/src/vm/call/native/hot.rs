@@ -557,7 +557,7 @@ fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win
 }
 
 /// Calls an unmarked stateless built-in directly from the caller's window.
-/// Keeps general native functions off the cold forwarding path when their arguments are short.
+/// Returns one word (`Value::EMPTY` on fallback), so that its caller needs no stack frame.
 #[inline(never)]
 fn run_general_native(
     vm: &mut Vm,
@@ -565,20 +565,20 @@ fn run_general_native(
     callee: Value,
     site_bits: u64,
     win_sc: u64,
-) -> HotOutcome {
+) -> u64 {
     let Some(id) = callee.as_object() else {
-        return HotOutcome::Fallback;
+        return Value::EMPTY.to_bits();
     };
     let Some(native) = super::Native::find(vm, id) else {
-        return HotOutcome::Fallback;
+        return Value::EMPTY.to_bits();
     };
     let argc = (site_bits >> 8) as u8;
     if native.forwards() || native.has_state || usize::from(argc) > super::FAST_ARGS {
-        return HotOutcome::Fallback;
+        return Value::EMPTY.to_bits();
     }
     let window = win_sc as u32 as usize;
     let Some(entry) = vm.natives.get(native.index as usize).copied() else {
-        return HotOutcome::Fallback;
+        return Value::EMPTY.to_bits();
     };
     let resume_pc = (site_bits >> 32) as u32;
     let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
@@ -593,7 +593,7 @@ fn run_general_native(
     let get = |at: usize| vm.regs.get(at).copied().unwrap_or_default();
     let few = [first, second, get(extra), get(extra + 1)];
     match entry.invoke(vm, host, this, &few[..usize::from(argc)]) {
-        Ok(value) => HotOutcome::Done(Packed::from_bits(value.to_bits())),
+        Ok(value) => value.to_bits(),
         Err(error) => {
             let site = super::super::CallSite {
                 caller_base,
@@ -602,9 +602,7 @@ fn run_general_native(
                 instr_pc,
                 resume_pc,
             };
-            HotOutcome::Done(Packed::from_call(super::failed(
-                vm, host, native, site, error,
-            )))
+            Packed::from_call(super::failed(vm, host, native, site, error)).to_bits()
         }
     }
 }
@@ -621,7 +619,12 @@ pub(in crate::vm::call) fn run_hot(
 ) -> HotOutcome {
     let sc = (win_sc >> 32) as u32;
     if sc == 0 {
-        return run_general_native(vm, host, callee, site_bits, win_sc);
+        let bits = run_general_native(vm, host, callee, site_bits, win_sc);
+        return if bits != Value::EMPTY.to_bits() {
+            HotOutcome::Done(Packed::from_bits(bits))
+        } else {
+            HotOutcome::Fallback
+        };
     }
     if sc == Shortcut::DATE_NOW.0 {
         let val = number(date_math::time_clip(host.now_ms()));
