@@ -564,6 +564,26 @@ impl<E: Entry> OrderedTable<E> {
         self.next_live_scan(start + 1, cursor)
     }
 
+    /// Marks the table as observed only on the first step so subsequent iterations avoid an
+    /// unconditional store and bounds check on `first` while keeping `clear`/`compact` safe.
+    #[inline]
+    pub(crate) fn next_live_iterated(&mut self, cursor: &mut u64) -> Option<E> {
+        let first_raw = self.first;
+        if (first_raw & ITER_FLAG) == 0 {
+            self.first = first_raw | ITER_FLAG;
+        }
+        if self.iter.is_some() {
+            return self.next_live_cold(cursor);
+        }
+        let start = (*cursor as usize).max((first_raw & FIRST_MASK) as usize);
+        let &entry = self.entries.get(start)?;
+        if !entry.key().is_empty() {
+            *cursor = (start + 1) as u64;
+            return Some(entry);
+        }
+        self.next_live_scan(start + 1, cursor)
+    }
+
     #[cold]
     #[inline(never)]
     fn next_live_scan(&self, start: usize, cursor: &mut u64) -> Option<E> {

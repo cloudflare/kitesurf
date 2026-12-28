@@ -240,7 +240,7 @@ fn decode_collection_cursor(value: Value) -> Option<u64> {
 }
 
 /// Steps a register-backed `Map` or `Map.prototype.entries()` iterator into `(k, v)`.
-/// Returns `true` when a pair was written; `false` falls back or marks exhaustion.
+/// Returns the word offset past the fallback when a pair is yielded, or `2` otherwise.
 #[inline]
 pub(in crate::vm) fn step_pair_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI32 {
     let fallthrough = NonZeroI32::new(2).unwrap();
@@ -249,6 +249,46 @@ pub(in crate::vm) fn step_pair_fast(vm: &mut Vm, pin: Pin, word: u32, payload: u
     let iter_reg = usize::from(arg0 >> 8);
     let iterator = pin.reg(iter_reg);
     let source = pin.reg(iter_reg + 1);
+    let Some(int) = iterator.as_i32() else {
+        return step_pair_other(vm, pin, word, payload, iterator, source);
+    };
+    let raw = (!int) as u32;
+    if int >= 0 || raw > CURSOR_MASK || !is_intact(vm) {
+        return fallthrough;
+    }
+    let Some(id) = source.as_object() else {
+        return fallthrough;
+    };
+    let (kind, map_payload) = vm.heap.kind_payload_of(id);
+    if kind != ObjectKind::Map {
+        return fallthrough;
+    }
+    let mut cursor = u64::from(raw);
+    let Some((key, value)) = collections::keyed::next_entry(vm, map_payload, &mut cursor) else {
+        pin.set_reg(iter_reg + 2, Value::TRUE);
+        return fallthrough;
+    };
+    pin.set_reg(iter_reg, encode_collection_cursor(cursor));
+    pin.set_reg(val_reg, key);
+    pin.set_reg(val_reg + 1, value);
+    NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32).unwrap_or(fallthrough)
+}
+
+/// Out-of-line pair step for wide `f64` cursors and explicit `Map.prototype.entries()`
+/// iterators so `step_pair_fast` stays compact in `vm::ext::exec` on 32-bit cursors.
+#[inline(never)]
+fn step_pair_other(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    iterator: Value,
+    source: Value,
+) -> NonZeroI32 {
+    let fallthrough = NonZeroI32::new(2).unwrap();
+    let arg0 = decode_bx(word);
+    let val_reg = usize::from(arg0 as u8);
+    let iter_reg = usize::from(arg0 >> 8);
     let pair = if let Some(mut cursor) = decode_collection_cursor(iterator) {
         if !is_intact(vm) {
             return fallthrough;
