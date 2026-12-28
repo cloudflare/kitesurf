@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    ChunkBody, ChunkStorage, Opcode, SpanTable, SwappedChunk, decode_op, encode_abx, encode_sjx,
+    ChunkBody, ChunkStorage, Opcode, SpanTable, SwappedChunk, VerifiedChunkBody, decode_op,
+    encode_abx, encode_sjx,
 };
 use crate::compiler::{deserialize_chunk, restore_chunk, serialize_chunk, verify_chunk};
 use crate::error::{ErrorKind, JsError};
@@ -486,10 +487,12 @@ fn swapped_meta(key: [u64; 2], bytes: &[u8], roots: Vec<Value>) -> SwappedChunk 
 }
 
 fn forged_chunk(vm: &mut Vm, bytes: Vec<u8>, roots: Vec<Value>) -> ChunkId {
-    let id = vm.chunks.push(ChunkBody {
-        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
-        ..ChunkBody::default()
-    });
+    let id = vm
+        .chunks
+        .push(VerifiedChunkBody::verified_for_test(ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ..ChunkBody::default()
+        }));
     let meta = swapped_meta(vm.chunks.swap_key(), &bytes, roots);
     vm.chunks.get_mut(id).expect("chunk").storage = ChunkStorage::Swapped(Box::new(meta));
     id

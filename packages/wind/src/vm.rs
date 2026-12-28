@@ -140,7 +140,7 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::atom::{Atom, AtomTable};
-use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, encode_abx};
+use crate::compiler::bytecode::{ChunkArena, ExtOp, Opcode, VerifiedChunkBody, encode_abx};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{Heap, ObjectKind, ObjHeader, SlabClass};
 use crate::host::{HostHandle, HostHooks};
@@ -596,7 +596,7 @@ impl Vm {
 
     /// Registers a compiled chunk and returns its id. The caller can run it at any time, so it
     /// is never freed.
-    pub fn register_chunk(&mut self, body: ChunkBody) -> ChunkId {
+    pub fn register_chunk(&mut self, body: VerifiedChunkBody) -> ChunkId {
         let id = self.chunks.push(body);
         self.chunks.hold(id);
         id

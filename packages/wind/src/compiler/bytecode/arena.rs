@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::{
     Chunk, ChunkBody, ChunkFlags, ChunkStorage, Entry, InlineCache, SourceText, SwappedChunk,
-    UpvalueDesc, WeakSourceText,
+    UpvalueDesc, VerifiedChunkBody, WeakSourceText,
 };
 use super::source_text::{ChunkArenaCold, ChunkSource, is_function_text};
 use crate::atom::Atom;
@@ -217,8 +217,8 @@ impl ChunkArena {
         }
     }
 
-    /// Inserts a resident `ChunkBody` and returns its `ChunkId`.
-    pub fn push(&mut self, body: ChunkBody) -> ChunkId {
+    /// Inserts a verified resident body and returns its `ChunkId`.
+    pub fn push(&mut self, body: VerifiedChunkBody) -> ChunkId {
         self.push_chunk(Chunk::resident(body))
     }
 
@@ -625,7 +625,7 @@ impl ChunkArena {
 
     /// Returns a mutable reference to `id`.
     #[inline]
-    pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
+    pub(crate) fn get_mut(&mut self, id: ChunkId) -> Option<&mut Chunk> {
         self.chunks.get_mut(id.index())
     }
 

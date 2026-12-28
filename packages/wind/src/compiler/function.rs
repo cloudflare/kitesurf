@@ -940,7 +940,7 @@ impl<'a> Compiler<'a> {
             ctor_samples: 0,
             source_id: 0,
         };
-        crate::compiler::verify::verify_chunk_inner(&body)?;
+        let body = crate::compiler::bytecode::VerifiedChunkBody::verify_inner(body)?;
         debug_assert_eq!(
             crate::compiler::bytecode::entry::scan_code(&body.code),
             Some(scan_bits)

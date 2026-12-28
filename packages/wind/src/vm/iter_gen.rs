@@ -925,7 +925,7 @@ fn build_prologue_chunk(
         source_id: 0,
     };
     chunk.set_class_defs(body.class_defs().into());
-    crate::compiler::verify::verify_chunk_inner(&chunk)
+    let chunk = crate::compiler::bytecode::VerifiedChunkBody::verify_inner(chunk)
         .map_err(crate::parser::PError::into_inner)?;
     let sid = vm.chunks.source_id_of(original);
     let id = vm.chunks.push(chunk);

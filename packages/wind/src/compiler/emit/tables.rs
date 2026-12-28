@@ -9,9 +9,8 @@ use super::FuncCtx;
 use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::entry;
-use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExceptionHandler};
+use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExceptionHandler, VerifiedChunkBody};
 use crate::compiler::scope::ScopeFrame;
-use crate::compiler::verify::verify_chunk_inner;
 use crate::error::ErrorKind;
 use crate::parser::LazyRefs;
 use crate::parser::PError as JsError;
@@ -537,9 +536,9 @@ impl super::Compiler<'_> {
                 &mut self.scratch_jump,
             );
         }
-        verify_chunk_inner(&body)?;
-        debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         body.flags.0 |= entry::flags_from_scan(f.scan_bits);
+        let body = VerifiedChunkBody::verify_inner(body)?;
+        debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         let parent = f.parent;
         let hint = crate::heap::cell_table_hint();
         if self.spare_funcs.len() < SPARE_FUNCS_CAP

@@ -8,6 +8,8 @@ mod known_error;
 mod arena;
 pub use arena::{ChunkArena, ChunkMark, CodeStats};
 pub(crate) use arena::trim_list;
+mod verified;
+pub use verified::VerifiedChunkBody;
 mod constants;
 pub use constants::ConstArray;
 pub(crate) use constants::{CONST_ARRAY_MIN_LEN, pack_const_array};
@@ -833,7 +835,7 @@ impl SwappedChunk {
 /// Resident or swapped storage state (illegal mixed states unrepresentable).
 #[derive(Clone, Debug)]
 pub enum ChunkStorage {
-    Resident(Box<ChunkBody>),
+    Resident(Box<VerifiedChunkBody>),
     Swapped(Box<SwappedChunk>),
     Lazy(u32),
     /// Nothing could run the code any more. The name stays while a stack trace mentions the
@@ -846,7 +848,7 @@ pub enum ChunkStorage {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub(crate) entry: Entry,
-    pub storage: ChunkStorage,
+    pub(crate) storage: ChunkStorage,
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -861,9 +863,17 @@ pub(crate) struct Prologue {
 }
 
 impl Chunk {
-    /// Wraps a resident `ChunkBody`.
-    pub fn resident(body: ChunkBody) -> Self {
+    /// Wraps a verified resident body so only verified bytecode can enter a `Chunk`.
+    /// Construction is infallible because verification ran before wrapping.
+    pub fn resident(body: VerifiedChunkBody) -> Self {
         Self::with_storage(ChunkStorage::Resident(Box::new(body)))
+    }
+
+    /// Exposes chunk storage read-only so external callers can inspect without mutating it.
+    /// Direct field writes stay crate-private to preserve verified bytecode invariants.
+    #[inline]
+    pub fn storage(&self) -> &ChunkStorage {
+        &self.storage
     }
     pub(crate) fn lazy(lazy_id: u32) -> Self {
         Self::with_storage(ChunkStorage::Lazy(lazy_id))
@@ -880,16 +890,16 @@ impl Chunk {
     #[inline]
     pub fn as_resident(&self) -> Option<&ChunkBody> {
         match &self.storage {
-            ChunkStorage::Resident(body) => Some(body),
+            ChunkStorage::Resident(body) => Some(body.as_body()),
             ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }
 
     /// Returns a mutable reference if the chunk is resident.
     #[inline]
-    pub fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
+    pub(crate) fn as_resident_mut(&mut self) -> Option<&mut ChunkBody> {
         match &mut self.storage {
-            ChunkStorage::Resident(body) => Some(body),
+            ChunkStorage::Resident(body) => Some(body.as_body_mut()),
             ChunkStorage::Lazy(_) | ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => None,
         }
     }

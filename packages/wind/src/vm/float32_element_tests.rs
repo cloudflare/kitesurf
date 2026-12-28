@@ -6,7 +6,7 @@
 //! cannot tell which of the two served an access.
 
 use crate::DefaultHost;
-use crate::compiler::bytecode::{Opcode, encode_abx};
+use crate::compiler::bytecode::{Opcode, VerifiedChunkBody, encode_abx};
 use crate::realm::Realm;
 use crate::value::{CANON_NAN, ObjectId, Value};
 use crate::vm::call::push_entry_frame;
@@ -29,7 +29,9 @@ impl Fixture {
         let floats = global("var floats = new Float32Array(2); floats");
         let words = global("var words = new Uint32Array(floats.buffer); words");
         let code = vec![encode_abx(Opcode::Return, 0, 0)];
-        let chunk = realm.vm.register_chunk(super::body(1, code));
+        let chunk = realm
+            .vm
+            .register_chunk(VerifiedChunkBody::verified_for_test(super::body(1, code)));
         push_entry_frame(&mut realm.vm, chunk, Value::UNDEFINED, &[]).expect("frame");
         Self {
             realm,

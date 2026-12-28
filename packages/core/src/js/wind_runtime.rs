@@ -288,7 +288,7 @@ impl WindRuntime {
                     continue;
                 };
                 blocks += 1;
-                match &chunk.storage {
+                match chunk.storage() {
                     ChunkStorage::Resident(body) => {
                         resident += 1;
                         expanded += body.code.len() as u64 * 4;

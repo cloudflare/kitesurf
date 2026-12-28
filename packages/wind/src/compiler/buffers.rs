@@ -9,11 +9,11 @@ use core::mem::size_of;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
-    Checkpoint, ChunkArena, ChunkBody, ChunkFlags, ExceptionHandler, SpanTable, SpanWriter, entry,
+    Checkpoint, ChunkArena, ChunkBody, ChunkFlags, ExceptionHandler, SpanTable, SpanWriter,
+    VerifiedChunkBody, entry,
 };
 use crate::compiler::bytecode::fuse::fuse_superinstructions;
 use crate::compiler::emit::FuncCtx;
-use crate::compiler::verify::verify_chunk_inner;
 use crate::heap::Heap;
 use crate::parser::PError;
 use crate::value::{ChunkId, Value};
@@ -365,9 +365,9 @@ pub(crate) fn finalize_detached(
         let mut targets = Vec::new();
         fuse_superinstructions(&mut body, &mut targets);
     }
-    verify_chunk_inner(&body)?;
-    debug_assert_eq!(entry::scan_code(&body.code), Some(func.scan_bits));
     body.flags.0 |= entry::flags_from_scan(func.scan_bits);
+    let body = VerifiedChunkBody::verify_inner(body)?;
+    debug_assert_eq!(entry::scan_code(&body.code), Some(func.scan_bits));
     let id = chunks.push(body);
     heap.external.set_code_bytes(chunks.page_bytes());
     Ok(id)
