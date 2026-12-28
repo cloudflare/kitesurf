@@ -5,6 +5,7 @@
 mod float_index;
 
 use std::cell::Cell;
+use std::hash::Hasher;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -528,10 +529,10 @@ impl ExclusionSpace {
     }
     /// Return a deterministic fingerprint of all tracked floats.
     pub fn fingerprint(&self) -> u64 {
-        let mut hasher = Fnv1a::new();
+        let mut hasher = KeyHasher::new();
         hasher.write_len(self.floats.len());
         for exclusion in self.floats.as_slice() {
-            hasher.write_byte(exclusion.side as u8);
+            hasher.write_u64(exclusion.side as u64);
             hasher.write_rect(exclusion.rect);
         }
         hasher.finish()
@@ -1087,7 +1088,7 @@ impl ConstraintSpace {
             | (u64::from(self.ruby_under.is_some()) << 7));
         hash
     }
-    fn write_common_constraints(&self, hasher: &mut Fnv1a, heights: OuterHeights) {
+    fn write_common_constraints(&self, hasher: &mut KeyHasher, heights: OuterHeights) {
         hasher.write_f32(self.available.inline);
         if heights == OuterHeights::All {
             hasher.write_f32(self.available.block);
@@ -1099,9 +1100,9 @@ impl ConstraintSpace {
         hasher.write_option_f32(self.pct_inline);
         hasher.write_option_f32(self.fixed_inline);
         hasher.write_option_f32(self.fixed_block);
-        hasher.write_byte(self.writing_mode as u8);
-        hasher.write_byte(self.cb_writing_mode as u8);
-        hasher.write_byte(self.direction as u8);
+        hasher.write_u64(self.writing_mode as u64);
+        hasher.write_u64(self.cb_writing_mode as u64);
+        hasher.write_u64(self.direction as u64);
         hasher.write_bool(self.is_new_bfc);
         hasher.write_bool(self.quirks_mode);
         hasher.write_bool(self.stretch_collapses.0);
@@ -1121,7 +1122,7 @@ impl ConstraintSpace {
         hasher.write_bool(self.trim_end);
         hasher.write_f32(self.tab_origin);
         hasher.write_bool(self.ruby_keeps_space);
-        hasher.write_byte(self.ruby_under.map_or(2, u8::from));
+        hasher.write_u64(self.ruby_under.map_or(2, u64::from));
         hasher.write_bool(self.ruby_ends_line);
         hasher.write_f32(self.ruby_extra);
         hasher.write_bool(self.ruby_grows.0);
@@ -1136,7 +1137,7 @@ impl ConstraintSpace {
             .is_some_and(|(top, bottom)| abs_block_y + block_size >= top && abs_block_y <= bottom);
         band_hit || extent_hit
     }
-    fn write_border_override(&self, hasher: &mut Fnv1a) {
+    fn write_border_override(&self, hasher: &mut KeyHasher) {
         hasher.write_bool(self.border_override.is_some());
         if let Some(border) = self.border_override {
             for value in border {
@@ -1144,20 +1145,20 @@ impl ConstraintSpace {
             }
         }
     }
-    fn write_keep_extent(&self, hasher: &mut Fnv1a) {
+    fn write_keep_extent(&self, hasher: &mut KeyHasher) {
         hasher.write_bool(self.keep_inline_extent.is_some());
         if let Some((top, bottom)) = self.keep_inline_extent {
             hasher.write_f32(top);
             hasher.write_f32(bottom);
         }
     }
-    fn write_keep_constraints(&self, hasher: &mut Fnv1a) {
+    fn write_keep_constraints(&self, hasher: &mut KeyHasher) {
         hasher.write_f32(self.keep_inline_band.0);
         hasher.write_f32(self.keep_inline_band.1);
         self.write_keep_extent(hasher);
         hasher.write_bool(self.definite_block);
     }
-    fn write_size_constraints(&self, hasher: &mut Fnv1a) {
+    fn write_size_constraints(&self, hasher: &mut KeyHasher) {
         hasher.write_option_f32(self.used_inline);
         hasher.write_option_f32(self.used_block);
         self.write_border_override(hasher);
@@ -1167,7 +1168,7 @@ impl ConstraintSpace {
     }
     /// Hash constraints that affect local fragment geometry for incremental reuse.
     pub fn constraint_hash(&self) -> u64 {
-        let mut hasher = Fnv1a::new();
+        let mut hasher = KeyHasher::new();
         self.write_common_constraints(&mut hasher, OuterHeights::All);
         hasher.write_f32(self.fragmentainer_offset);
         hasher.write_f32(self.top_strut.positive);
@@ -1181,7 +1182,7 @@ impl ConstraintSpace {
     /// Hash constraints for subtree cache lookup. Absolute block offsets only count for pagination,
     /// and of the heights around the box only `heights` do.
     pub fn layout_cache_hash(&self, heights: OuterHeights) -> u64 {
-        let mut hasher = Fnv1a::new();
+        let mut hasher = KeyHasher::new();
         self.write_common_constraints(&mut hasher, heights);
         let offset = if self.fragmentainer_block_size.is_some() {
             self.fragmentainer_offset
@@ -1196,7 +1197,7 @@ impl ConstraintSpace {
     }
     /// Hash these constraints and an exclusion fingerprint for layout caching.
     pub fn cache_key(&self, exclusion_fingerprint: u64) -> u64 {
-        let mut hasher = Fnv1a::new();
+        let mut hasher = KeyHasher::new();
         self.write_common_constraints(&mut hasher, OuterHeights::All);
         hasher.write_option_f32(self.fragmentainer_block_size);
         hasher.write_f32(self.fragmentainer_offset);
@@ -1301,8 +1302,6 @@ fn canonical_f32_bits(value: f32) -> u64 {
     u64::from(value.to_bits())
 }
 
-struct Fnv1a(u64);
-
 /// Distinct constraints one table shares. A page with more than this has more to save by keeping
 /// its memory than by sharing every one.
 const MAX_SHARED_SPACES: usize = 256;
@@ -1362,18 +1361,7 @@ impl SharedSpaces {
     }
 }
 
-impl Fnv1a {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-    fn write_byte(&mut self, byte: u8) {
-        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    fn write_u64(&mut self, value: u64) {
-        for byte in value.to_le_bytes() {
-            self.write_byte(byte);
-        }
-    }
+impl KeyHasher {
     fn write_len(&mut self, len: usize) {
         self.write_u64(u64::try_from(len).unwrap_or(u64::MAX));
     }
@@ -1381,15 +1369,15 @@ impl Fnv1a {
         self.write_u64(canonical_f32_bits(value));
     }
     fn write_bool(&mut self, value: bool) {
-        self.write_byte(u8::from(value));
+        self.write_u64(u64::from(value));
     }
     fn write_option_f32(&mut self, value: Option<f32>) {
         match value {
             Some(value) => {
-                self.write_byte(1);
+                self.write_u64(1);
                 self.write_f32(value);
             }
-            None => self.write_byte(0),
+            None => self.write_u64(0),
         }
     }
     fn write_rect(&mut self, rect: LogicalRect) {
@@ -1400,10 +1388,10 @@ impl Fnv1a {
     }
     fn write_subgrid(&mut self, tracks: Option<&SubgridTracks>) {
         let Some(tracks) = tracks else {
-            self.write_byte(0);
+            self.write_u64(0);
             return;
         };
-        self.write_byte(1);
+        self.write_u64(1);
         self.write_len(tracks.track_sizes.len());
         for &size in &tracks.track_sizes {
             self.write_f32(size);
@@ -1412,10 +1400,10 @@ impl Fnv1a {
     }
     fn write_subgrid_gaps(&mut self, gaps: Option<&SubgridGaps>) {
         let Some(gaps) = gaps else {
-            self.write_byte(0);
+            self.write_u64(0);
             return;
         };
-        self.write_byte(1);
+        self.write_u64(1);
         for list in [&gaps.rows, &gaps.cols] {
             self.write_len(list.len());
             for &(start, count, delta) in list {
@@ -1424,9 +1412,6 @@ impl Fnv1a {
                 self.write_f32(delta);
             }
         }
-    }
-    fn finish(self) -> u64 {
-        self.0
     }
 }
 
@@ -1448,7 +1433,7 @@ impl KeyHasher {
     }
 }
 
-impl std::hash::Hasher for KeyHasher {
+impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
         self.0
     }
@@ -1471,6 +1456,7 @@ impl std::hash::Hasher for KeyHasher {
     fn write_u32(&mut self, value: u32) {
         self.write_u64(u64::from(value));
     }
+    #[inline]
     fn write_u64(&mut self, value: u64) {
         self.0 = mix_key(self.0, value);
     }
