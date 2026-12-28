@@ -591,6 +591,14 @@ impl Cursor {
             pos: 0,
         }
     }
+    pub fn token_count(&self) -> usize {
+        self.toks.len()
+    }
+
+    pub fn append(&mut self, tokens: Tokens) {
+        self.toks.extend(tokens.toks);
+        self.lines.extend(tokens.lines);
+    }
 
     pub fn peek(&self) -> &Tok {
         self.peek_at(0)

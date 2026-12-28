@@ -6946,3 +6946,83 @@ void main() { c = vec4(var); }
     crate::shader::compile_and_link(vs_mismatch, fs_match, g2, &[])
         .expect("a fragment input may match a declared vertex output");
 }
+
+#[test]
+fn prelude_pack_and_unpack_tables() {
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  vec2 u = unpackUnorm2x16(packUnorm2x16(vec2(0.25, 0.75)));
+  vec2 s = unpackSnorm2x16(packSnorm2x16(vec2(-0.5, 0.5)));
+  vec4 u4 = unpackUnorm4x8(packUnorm4x8(vec4(0.25, 0.5, 0.75, 1.0)));
+  vec4 s4 = unpackSnorm4x8(packSnorm4x8(vec4(-0.5, 0.0, 0.5, 1.0)));
+  fragColor = vec4(u.x + s.x + u4.x + s4.x, u.y, u4.y, s4.w);
+}"#;
+    let o = run_fragment_uniforms(src, GlApi::WebGl2, &[], &NullSampler);
+    let v: Vec<f32> = (0..4).map(|i| o[0][i].to_array()[0]).collect();
+    // Packing rounds to 16 or 8 bits, so the expected values are the stored fractions.
+    let x = 16384.0 / 65535.0 - 16384.0 / 32767.0 + 64.0 / 255.0 - 64.0 / 127.0;
+    for (got, want) in v.iter().zip([x, 49151.0 / 65535.0, 128.0 / 255.0, 1.0]) {
+        assert!((got - want).abs() < 1e-6, "{v:?}");
+    }
+}
+
+#[test]
+fn prelude_half2x16_specials() {
+    let src = r#"#version 300 es
+precision highp float;
+uniform float u;
+out vec4 fragColor;
+void main(){
+  uint p = packHalf2x16(vec2(u, 0.0));
+  fragColor = vec4(float(p), unpackHalf2x16(p), 1.0);
+}"#;
+    let cases = [
+        (0.99951171875f32, 0x3bffu32),
+        (5.9604645e-8, 1),
+        (-0.0, 0x8000),
+        (f32::INFINITY, 0x7c00),
+    ];
+    for &(u, bits) in &cases {
+        let o = run_fragment_uniforms(src, GlApi::WebGl2, &[u], &NullSampler);
+        let v: Vec<f32> = (0..4).map(|i| o[0][i].to_array()[0]).collect();
+        assert_eq!(v[0] as u32, bits, "pack({u:?})");
+        assert_eq!(v[1].to_bits(), u.to_bits(), "unpack({u:?})");
+    }
+    let nan = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(unpackHalf2x16(0x7E00).x, 0.0, 0.0, 1.0); }"#;
+    assert!(red_channel(nan, &[]).is_nan());
+}
+
+#[test]
+fn prelude_const_and_errors_and_similar_names() {
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+const uint p = packUnorm2x16(vec2(1.0, 0.0));
+float packUnorm2x16x(float x) { return x * 2.0; }
+void main(){
+  fragColor = vec4(float(p), unpackUnorm2x16(p).x, packUnorm2x16x(0.5), 1.0);
+}"#;
+    let o = run_fragment_uniforms(src, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(o[0][0].to_array()[0], 65535.0);
+    assert_eq!(o[0][1].to_array()[0], 1.0);
+    assert_eq!(o[0][2].to_array()[0], 1.0);
+    let err_src = |call: &str| {
+        format!(
+            "#version 300 es\nprecision highp float;\nout vec4 fragColor;\nvoid main(){{ fragColor = vec4({call}); }}"
+        )
+    };
+    for call in [
+        "packUnorm2x16(vec3(1.0))",
+        "packUnorm2x16()",
+        "refract(vec2(0.0), vec3(0.0), 1.0)",
+    ] {
+        let _ = err(&err_src(call), ShaderStage::Fragment, GlApi::WebGl2);
+    }
+    let hidden = err_src("__ks_pack_unorm2x16(vec2(1.0))");
+    let _ = err(&hidden, ShaderStage::Fragment, GlApi::WebGl2);
+}

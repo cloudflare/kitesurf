@@ -193,7 +193,9 @@ impl Compiler {
     fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
         let decl_pos = self.toks.pos;
         let name = self.toks.expect_ident()?;
-        validate_user_ident(&name, self.version, self.ident_limit)?;
+        if !self.in_prelude() {
+            validate_user_ident(&name, self.version, self.ident_limit)?;
+        }
         if let Some(ret) = &ret {
             if self.version == Version::Essl100 && self.type_contains_array(ret) {
                 return Err(format!(
@@ -298,7 +300,9 @@ impl Compiler {
             let name = match self.toks.peek() {
                 Tok::Ident(_) => {
                     let name = self.toks.expect_ident()?;
-                    validate_user_ident(&name, self.version, self.ident_limit)?;
+                    if !self.in_prelude() {
+                        validate_user_ident(&name, self.version, self.ident_limit)?;
+                    }
                     name
                 }
                 _ => String::new(),
@@ -377,6 +381,7 @@ impl Compiler {
             .map(|old| old.decl_pos)
             .min()
             .unwrap_or(decl_pos);
+        let first_decl_pos = if self.in_prelude() { 0 } else { first_decl_pos };
         self.function_decls.push(decl);
         if !has_body {
             return Ok(());

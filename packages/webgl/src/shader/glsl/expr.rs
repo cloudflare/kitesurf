@@ -620,7 +620,7 @@ impl Compiler {
             | Tok::PlusPlus
             | Tok::MinusMinus => true,
             Tok::Ident(name) if *self.toks.tok(i + 1) == Tok::LParen => {
-                self.function_overloads(name).is_some()
+                self.resolves_user_function(name)
                     || is_texture_function(name)
                     || matches!(name.as_bytes(), b"modf" | b"frexp")
             }
@@ -1284,6 +1284,9 @@ impl Compiler {
     /// After `name(`: a constructor, user function or builtin call.
     #[optimize(size)]
     fn call(&mut self, name: &str, line: u32) -> Result<Val, String> {
+        if !self.in_prelude() && name.starts_with(super::prelude::PREFIX) {
+            return Err(err_unknown_function(name));
+        }
         if let Some(ty) = self.try_type_named(name)? {
             let args = self.value_args()?;
             if args.iter().any(|arg| self.is_void_value(arg)) {
@@ -1313,7 +1316,7 @@ impl Compiler {
             return result;
         }
         let active = self.active_extensions(line);
-        let special = if self.function_overloads(name).is_some() {
+        let special = if self.resolves_user_function(name) {
             Some(0usize)
         } else if is_texture_function(name) {
             if self.version != Version::Essl300 && is_es3_texture(name) {
@@ -1344,6 +1347,8 @@ impl Compiler {
             None
         } else if self.version != Version::Essl300 && is_es3_builtin(name) {
             return Err(err_builtin_needs_es3(name));
+        } else if super::prelude::entry(name).is_some() {
+            Some(6)
         } else {
             match name {
                 "modf" => Some(2),
@@ -1641,7 +1646,7 @@ impl Compiler {
 
     /// Comma-separated arguments up to and including `)`.
     #[inline(never)]
-    fn value_args(&mut self) -> Result<Vec<Val>, String> {
+    pub(super) fn value_args(&mut self) -> Result<Vec<Val>, String> {
         if self.toks.eat(&Tok::RParen) {
             return Ok(Vec::new());
         }
@@ -1859,8 +1864,15 @@ impl Compiler {
         if !self.compiled_bodies.contains(&f.body) {
             self.compiled_bodies.push(f.body);
         }
+        let prelude = f.name.starts_with(super::prelude::PREFIX);
+        if prelude {
+            self.prelude_depth += 1;
+        }
         self.toks.pos = f.body;
         let body = self.shared_block();
+        if prelude {
+            self.prelude_depth -= 1;
+        }
         self.toks.pos = saved_pos;
         self.cleared.truncate(saved_cleared);
         let frame = self.frames.pop().ok_or("missing call frame")?;
@@ -2097,13 +2109,18 @@ fn call_bitfield_insert_handler(c: &mut Compiler, _: &str) -> Result<Val, String
     c.bitfield_insert_call()
 }
 
-const SPECIAL_CALLS: [SpecialCallFn; 6] = [
+fn call_prelude_handler(c: &mut Compiler, name: &str) -> Result<Val, String> {
+    c.prelude_call(name)
+}
+
+const SPECIAL_CALLS: [SpecialCallFn; 7] = [
     call_user_handler,
     call_texture_handler,
     call_modf_handler,
     call_frexp_handler,
     call_bitfield_extract_handler,
     call_bitfield_insert_handler,
+    call_prelude_handler,
 ];
 
 fn pick_overload_index(overloads: &[Function], args: &[Arg]) -> Option<usize> {

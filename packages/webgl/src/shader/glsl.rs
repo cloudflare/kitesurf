@@ -10,6 +10,7 @@
 mod decl;
 mod expr;
 mod ident;
+mod prelude;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -600,6 +601,7 @@ pub(crate) struct Compiler {
     pub unsigned: Vec<u64>,
     /// Current statement/expression nesting, capped at `MAX_PARSE_DEPTH`.
     depth: usize,
+    pub prelude_depth: usize,
     /// Body tokens times trips the remaining unrolled loops may still compile.
     pub unroll_tokens_remaining: usize,
     /// Reusable call-argument buffers, one per nested call depth.
@@ -677,6 +679,7 @@ impl Compiler {
             sampler_aliases: Vec::new(),
             unsigned: Vec::new(),
             depth: 0,
+            prelude_depth: 0,
             unroll_tokens_remaining: UNROLL_TOKEN_BUDGET,
             arg_pool: Vec::new(),
             precisions: vec![PrecisionDefaults::for_stage(stage)],
@@ -715,6 +718,9 @@ impl Compiler {
 
     pub(super) fn is_void_value(&self, v: &Val) -> bool {
         v.lanes().iter().any(|lane| self.void_regs.contains(lane))
+    }
+    pub(super) fn in_prelude(&self) -> bool {
+        self.prelude_depth > 0
     }
 
     /// True when `ty` is an array or a struct containing an array field, recursively.
