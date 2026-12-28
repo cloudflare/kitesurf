@@ -2134,12 +2134,12 @@ fn merge_inherited_names(
     let inherited = |rows: bool| names.borrow().get(&(id, rows)).cloned();
     if matches!(style.grid_template_columns(), GridTrackList::Subgrid) {
         if let Some(names) = inherited(false) {
-            *col_names = merge_subgrid_names(names, col_names);
+            *col_names = merge_subgrid_names(names, std::mem::take(col_names));
         }
     }
     if matches!(style.grid_template_rows(), GridTrackList::Subgrid) {
         if let Some(names) = inherited(true) {
-            *row_names = merge_subgrid_names(names, row_names);
+            *row_names = merge_subgrid_names(names, std::mem::take(row_names));
         }
     }
 }
@@ -5571,17 +5571,14 @@ fn slice_line_names(
     out
 }
 
-fn merge_subgrid_names(mut inherited: Vec<Vec<String>>, own: &[Vec<String>]) -> Vec<Vec<String>> {
+/// Append the parent's line names to a subgrid's own lists, clamping overflow onto the last line.
+/// A name may sit on a line twice: lookups test presence only, and per-name scans are quadratic.
+fn merge_subgrid_names(mut inherited: Vec<Vec<String>>, own: Vec<Vec<String>>) -> Vec<Vec<String>> {
     let Some(last) = inherited.len().checked_sub(1) else {
         return inherited;
     };
-    for (idx, list) in own.iter().enumerate() {
-        let target = idx.min(last);
-        for name in list {
-            if !inherited[target].contains(name) {
-                inherited[target].push(name.clone());
-            }
-        }
+    for (idx, list) in own.into_iter().enumerate() {
+        inherited[idx.min(last)].extend(list);
     }
     inherited
 }
@@ -5596,11 +5593,7 @@ fn collapse_auto_fit_names(names: &mut Vec<Vec<String>>, keep: &[bool]) {
         if *kept {
             out.push(line);
         } else if let Some(last) = out.last_mut() {
-            for name in line {
-                if !last.contains(&name) {
-                    last.push(name);
-                }
-            }
+            last.extend(line);
         }
     }
     if names.len() > keep.len() + 1 {
@@ -8674,6 +8667,24 @@ mod tests {
         let names = expand_line_names(&raw, 1024);
         let total: usize = names.iter().map(Vec::len).sum();
         assert_eq!(total, 10 * 1024);
+    }
+
+    #[test]
+    fn merge_subgrid_names_keeps_duplicates_for_line_lookup() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let inherited = vec![names(&["a"]), names(&["b"]), Vec::new()];
+        let own = vec![names(&["a"]), names(&["c"]), names(&["a"])];
+        let merged = merge_subgrid_names(inherited, own);
+        let named = NamedGridLine {
+            name: "a".to_string(),
+            line_num: 2,
+            is_span: false,
+        };
+        let line = axis_line(GridLine::Auto, Some(&named), &merged, 4, true);
+        assert!(
+            matches!(line, AxisLine::Line(2)),
+            "duplicate on line 0 counts once"
+        );
     }
 
     #[test]

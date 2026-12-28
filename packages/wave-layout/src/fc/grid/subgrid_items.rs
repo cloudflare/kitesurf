@@ -417,7 +417,7 @@ fn child_names(
         if reversed {
             inherited.reverse();
         }
-        merge_subgrid_names(inherited, &subgrid_line_names(style, axis, parent_span))
+        merge_subgrid_names(inherited, subgrid_line_names(style, axis, parent_span))
     } else {
         let list = match axis {
             Axis::Columns => style.grid_template_columns(),
