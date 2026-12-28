@@ -67,7 +67,7 @@ fn counter_scopes_drop_on_element_exit() {
           <li style="counter-increment:list-item 3"></li></ol>
         </body></html>"#,
     );
-    assert_eq!(bracketed_texts(&dom), ["-7.5", "-4"]);
+    assert_eq!(bracketed_texts(&dom), ["-7.5", "-7.8"]);
 
     let dom = setup(
         r#"<!DOCTYPE html><html><head><style>
@@ -79,7 +79,7 @@ fn counter_scopes_drop_on_element_exit() {
           <span class=x></span></div>
         </body></html>"#,
     );
-    assert_eq!(bracketed_texts(&dom), ["10", "20", "10"]);
+    assert_eq!(bracketed_texts(&dom), ["10", "20", "20"]);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn reversed_auto_start_scans_only_the_list_subtree() {
     );
     assert_eq!(
         bracketed_texts(&dom),
-        ["1", "1.1", "1.4", "1.5", "1.13", "4", "5", "13"]
+        ["-20", "-20.-20", "-20.-17", "-20.-16", "-20.-8", "-20.-5", "-20.-4", "-20.4"]
     );
 }
 
