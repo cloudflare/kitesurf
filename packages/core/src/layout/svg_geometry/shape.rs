@@ -198,7 +198,8 @@ impl Reader<'_> {
 
     pub(super) fn stroke_contains(&self, node: NodeId, point: Point) -> bool {
         let width = self.inherited_attr(node, "stroke-width");
-        let width = width.and_then(|width| self.parse_length(node, "stroke-width", width));
+        let basis = || self.percent_basis(node, "stroke-width");
+        let width = width.and_then(|width| self.parse_length(node, width, basis));
         let style = Stroke::new(width.unwrap_or(1.0))
             .with_caps(Cap::Butt)
             .with_join(Join::Miter);

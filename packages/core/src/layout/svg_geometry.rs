@@ -211,14 +211,30 @@ impl<'a> Reader<'a> {
     /// The size of `svg` in the user space around it, which its viewBox can divide into other
     /// units for its content.
     fn outer_size(&self, svg: NodeId) -> Size {
-        if self.root == Some(svg) {
-            return self.root_size();
+        let mut inside = Vec::new();
+        let mut node = svg;
+        let mut size = loop {
+            if self.root == Some(node) {
+                break self.root_size();
+            }
+            inside.push(node);
+            let Some(parent) = self.viewport_element(node) else {
+                break self.root_size();
+            };
+            if let Some([_, _, width, height]) = self.view_box(parent) {
+                break Size::new(f64::from(width), f64::from(height));
+            }
+            node = parent;
+        };
+        while let Some(svg) = inside.pop() {
+            let side = |name: &str, basis: f64| {
+                let text = self.attr(svg, name);
+                let length = text.and_then(|text| self.parse_length(svg, text, || basis));
+                length.unwrap_or(basis)
+            };
+            size = Size::new(side("width", size.width), side("height", size.height));
         }
-        let around = self.viewport_size(svg);
-        Size::new(
-            self.length(svg, "width").unwrap_or(around.width),
-            self.length(svg, "height").unwrap_or(around.height),
-        )
+        size
     }
 
     /// The size that the percentages of `node` refer to: that of the nearest SVG around it, or
@@ -242,7 +258,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn parse_length(&self, node: NodeId, name: &str, text: &str) -> Option<f64> {
+    fn parse_length(&self, node: NodeId, text: &str, basis: impl FnOnce() -> f64) -> Option<f64> {
         let doc = &self.doc.dom;
         let font_size = |node| f64::from(computed_font_size(doc, node));
         let Ok(length) = text.trim().parse::<Length>() else {
@@ -259,13 +275,14 @@ impl<'a> Reader<'a> {
             LengthUnit::Mm => 96.0 / 25.4,
             LengthUnit::Pt => 96.0 / 72.0,
             LengthUnit::Pc => 16.0,
-            LengthUnit::Percent => self.percent_basis(node, name) / 100.0,
+            LengthUnit::Percent => basis() / 100.0,
         };
         Some(length.number * unit)
     }
 
     fn length(&self, node: NodeId, name: &str) -> Option<f64> {
-        self.parse_length(node, name, self.attr(node, name)?)
+        let text = self.attr(node, name)?;
+        self.parse_length(node, text, || self.percent_basis(node, name))
     }
 
     fn origin(&self, node: NodeId) -> Vec2 {
@@ -312,7 +329,13 @@ impl<'a> Reader<'a> {
         if self.tag(node) != "svg" {
             return self.own_transform(node);
         }
-        let content = self.view_box_matrix(node, self.outer_size(node));
+        let wanted = self.root == Some(node) || self.view_box(node).is_some();
+        let size = if wanted {
+            self.outer_size(node)
+        } else {
+            Size::ZERO
+        };
+        let content = self.view_box_matrix(node, size);
         if self.root == Some(node) {
             return content;
         }
@@ -627,7 +650,7 @@ impl DomHandle {
     #[wasm_bindgen(js_name = "svgLength")]
     pub fn svg_length(&self, node_id: u32, name: &str, length: &str) -> Option<f64> {
         self.read_svg(node_id, |reader, node| {
-            reader.parse_length(node, name, length)
+            reader.parse_length(node, length, || reader.percent_basis(node, name))
         })
         .flatten()
     }

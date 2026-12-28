@@ -383,3 +383,69 @@ fn points_follow_the_path_that_is_asked() {
     assert!(dom.set_attribute(q, "d", "M0 9H100"));
     assert_eq!(height(q, 1.0), 9.0);
 }
+
+#[test]
+fn nested_svg_sizes_resolve_from_the_outside_in() {
+    let dom = page(
+        "<!DOCTYPE html><style>body { margin: 0 }</style>\
+         <svg id=s width=400 height=200><svg id=a width='50%' height='50%'>\
+         <svg id=b width='50%' height='50%'><svg id=c width='50%' height='50%'>\
+         <rect id=r width='100%' height='100%'/></svg></svg></svg>",
+    );
+    for (name, width) in [("a", 200.0), ("b", 100.0), ("c", 50.0)] {
+        assert_eq!(dom.svg_length(id(&dom, name), "width", "50%"), Some(width));
+        assert_eq!(
+            dom.svg_length(id(&dom, name), "height", "50%"),
+            Some(width / 2.0)
+        );
+    }
+    assert_box(&dom, "r", [0.0, 0.0, 50.0, 25.0]);
+}
+
+#[test]
+fn a_nested_svg_percentage_uses_the_parent_view_box() {
+    let dom = page(
+        "<!DOCTYPE html><style>body { margin: 0 }</style>\
+         <svg id=s width=400 height=200 viewBox='0 0 200 100'>\
+         <svg id=n width='50%' height='50%'><rect id=r width='100%' height='100%'/></svg></svg>",
+    );
+    assert_eq!(dom.svg_length(id(&dom, "n"), "width", "50%"), Some(100.0));
+    assert_eq!(dom.svg_length(id(&dom, "n"), "height", "50%"), Some(50.0));
+    assert_box(&dom, "r", [0.0, 0.0, 100.0, 50.0]);
+}
+
+#[test]
+fn thirty_nested_percent_svgs_finish() {
+    let mut html = String::from(
+        "<!DOCTYPE html><style>body { margin: 0 }</style><svg id=s width=400 height=200>",
+    );
+    for _ in 0..30 {
+        html.push_str("<svg width='50%' height='50%'>");
+    }
+    html.push_str("<rect id=r width='100%' height='100%'/></svg>");
+    let dom = page(&html);
+    let want = 400.0 / 1_073_741_824.0;
+    assert_eq!(dom.svg_length(id(&dom, "r"), "width", "100%"), Some(want));
+    let width = dom.svg_box(id(&dom, "r"))[2] as f64;
+    assert!((width - want).abs() < 1e-9, "{width} vs {want}");
+}
+
+#[test]
+fn deeply_nested_svgs_return_a_matrix_without_overflow() {
+    let dom = page("<!DOCTYPE html><style>body { margin: 0 }</style><body></body>");
+    let body = query_selector_id(&dom, "body");
+    let mut node = add(
+        &dom,
+        body,
+        "svg",
+        &[("width", "400"), ("height", "200")],
+        "",
+    );
+    for _ in 0..5_000 {
+        let attributes = [("width", "50%"), ("height", "50%")];
+        node = add(&dom, node, "svg", &attributes, "");
+    }
+    let matrix = dom.svg_matrix(node, true);
+    assert_eq!(matrix.len(), 6);
+    assert!(matrix.iter().all(|number| number.is_finite()), "{matrix:?}");
+}
