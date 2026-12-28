@@ -87,7 +87,6 @@ fn f64_le_bytes(value: f64) -> [u8; 8] {
     bits.to_le_bytes()
 }
 
-#[optimize(size)]
 fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl Fn(T) -> f64) {
     match kind {
         Kind::Float32 => {
@@ -109,6 +108,49 @@ fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl 
             let size = kind.elem_size() as usize;
             for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
                 write_le(chunk, number_bits(kind, to_f64(item)).unwrap_or(0));
+            }
+        }
+    }
+}
+
+/// Encodes packed `i32` elements directly without `f64` NaN checks or float-to-int round-trips.
+/// Kept apart from `encode_into` so `new TypedArray([i32...])` avoids `#[optimize(size)]` spills.
+fn encode_i32_into(kind: Kind, items: &[i32], bytes: &mut [u8]) {
+    match kind {
+        Kind::Float32 => {
+            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&(f64::from(value) as f32).to_bits().to_le_bytes());
+            }
+        }
+        Kind::Uint16 | Kind::Int16 => {
+            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
+                chunk.copy_from_slice(&(value as u16).to_le_bytes());
+            }
+        }
+        Kind::Int32 | Kind::Uint32 => {
+            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&(value as u32).to_le_bytes());
+            }
+        }
+        Kind::Int8 | Kind::Uint8 => {
+            for (&value, slot) in items.iter().zip(bytes.iter_mut()) {
+                *slot = value as u8;
+            }
+        }
+        Kind::Uint8Clamped => {
+            for (&value, slot) in items.iter().zip(bytes.iter_mut()) {
+                *slot = value.clamp(0, 255) as u8;
+            }
+        }
+        Kind::Float64 => {
+            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
+                chunk.copy_from_slice(&f64::from(value).to_bits().to_le_bytes());
+            }
+        }
+        _ => {
+            let size = kind.elem_size() as usize;
+            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
+                write_le(chunk, number_bits(kind, f64::from(value)).unwrap_or(0));
             }
         }
     }
@@ -141,7 +183,7 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
     bytes.resize(byte_len, 0);
     match dense {
         DenseView::Empty => {}
-        DenseView::I32(items) => encode_into(kind, items, &mut bytes, f64::from),
+        DenseView::I32(items) => encode_i32_into(kind, items, &mut bytes),
         DenseView::F64(items) => encode_into(kind, items, &mut bytes, |value| value),
         DenseView::Values(items) => {
             encode_into(kind, items, &mut bytes, |value| value.as_number_unchecked());
@@ -150,7 +192,6 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
     Some(Ok(bytes))
 }
 
-#[inline(never)]
 fn make_from_iterable(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -523,6 +564,58 @@ mod tests {
                  try{Reflect.construct(Float32Array,[[1,2,3,4]],nt); 'no'}\
                  catch(e){e.name+':'+e.message}",
                 "RangeError:stop",
+            ),
+        ];
+        for (source, expected) in rows {
+            assert_eq!(run(source), *expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn float64_from_packed_array_and_fallback_edge_cases() {
+        let rows: &[(&str, &str)] = &[
+            (
+                "var out=[]; for(var i=0;i<6;i++){out.push(new Float64Array([1,2,3,4]).join());} \
+                 out.join('|')",
+                "1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4|1,2,3,4",
+            ),
+            (
+                "var p=Object.getPrototypeOf([][Symbol.iterator]()); var orig=p.next; var i=0; \
+                 p.next=function(){return i<2?{value:10+i++,done:false}:{value:undefined,done:true};}; \
+                 var r=new Float64Array([1,2,3,4]).join(); p.next=orig; r",
+                "10,11",
+            ),
+            (
+                "Object.defineProperty(Array.prototype,1,{value:42,configurable:true}); \
+                 var r=new Float64Array([1,,3,4]).join(); delete Array.prototype[1]; r",
+                "1,42,3,4",
+            ),
+            (
+                "var b=new ArrayBuffer(32,{maxByteLength:64}); \
+                 var l={valueOf:function(){b.resize(8); return 4;}}; \
+                 try{new Float64Array(b,0,l); 'no'}catch(e){e.name}",
+                "RangeError",
+            ),
+            (
+                "var b=new ArrayBuffer(32); var o={valueOf:function(){b.transfer(); return 0;}}; \
+                 try{new Float64Array(b,o,2); 'no'}catch(e){e.name}",
+                "TypeError",
+            ),
+            (
+                "try{new Float64Array(0x40000000); 'no'}catch(e){e.name}",
+                "RangeError",
+            ),
+            (
+                "var err; try{new BigInt64Array([1,2,3,4]); err='no'}catch(e){err=e.name} \
+                 err+'|'+new BigInt64Array([1n,2n,3n,4n]).join()",
+                "TypeError|1,2,3,4",
+            ),
+            (
+                "class Sub extends Float64Array { static get [Symbol.species]() { return Float32Array; } } \
+                 var s=new Sub([1,2,3,4]); var c=s.slice(1,3); \
+                 [s instanceof Sub, Object.getPrototypeOf(s)===Sub.prototype, s.join(), \
+                  c instanceof Float32Array, c.join()].join('|')",
+                "true|true|1,2,3,4|true|2,3",
             ),
         ];
         for (source, expected) in rows {
