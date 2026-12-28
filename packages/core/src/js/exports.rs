@@ -198,6 +198,7 @@ pub fn ks_bridge_shim_get_id(handle: f64, key_id: u32) -> f64 {
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ks_bridge_shim_set(
     handle: f64,
     key_id: u32,
@@ -285,6 +286,7 @@ pub fn ks_bridge_call1(
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ks_bridge_call2(
     handle: f64,
     tags: u32,
@@ -299,6 +301,7 @@ pub fn ks_bridge_call2(
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ks_bridge_call3(
     handle: f64,
     tags: u32,
@@ -357,6 +360,7 @@ pub fn ks_bridge_call_s4(
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ks_bridge_call_s5(
     handle: f64,
     tags: u32,
@@ -429,6 +433,7 @@ pub fn ks_bridge_method1(
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ks_bridge_method2(
     fn_handle: f64,
     recv_handle: f64,
@@ -454,6 +459,7 @@ pub fn ks_bridge_method2(
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn ks_bridge_method3(
     fn_handle: f64,
     recv_handle: f64,

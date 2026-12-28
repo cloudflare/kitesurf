@@ -147,10 +147,9 @@ pub(crate) fn set_baseline_context_ptr(ptr: *mut Context) {
 }
 
 // Bidirectional side channel shared with the glue's module-private TypedArray view.
-// Words [0, 1] carry Boa->V8 returns; words [2, 3] carry V8->Boa returns, so a
-// nested call in either direction never clobbers the other pair's pending result.
-// Word [4] holds V8->Boa lease flags, [5] lease dirty/live state, [6] the lease epoch,
-// [7] index snapshot buffer id, [8] V8 lease extra/holder and [9] construct outcome.
+// Words [0, 1] carry Boa->V8 returns; [2, 3] V8->Boa returns, so nested calls never
+// clobber the other pair's pending result. [4] V8->Boa lease flags, [5] dirty/live,
+// [6] lease epoch, [7] index snapshot buffer id, [8] V8 lease extra/holder, [9] construct.
 static BRIDGE_RET_META: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
 static BRIDGE_STR_BUF: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
 // Up to 256 f64 elements as u32 pairs for V8->Boa numeric index snapshot/writeback.
@@ -7409,15 +7408,15 @@ fn classify_call_this(
         } else {
             host_trap_call_inherited_this(this_arg, h, ctx)
         };
-        return classify_js_value_for_call(v);
+        classify_js_value_for_call(v)
     } else if this_arg
         .with_object(|o| JsObject::equals(o, &ctx.global_object()))
         .unwrap_or(false)
     {
-        return (ARG_TAG_JSVAL, 0.0, js_sys::global().into());
+        (ARG_TAG_JSVAL, 0.0, js_sys::global().into())
     } else {
         let (tag, num, v8, _) = classify_boa_value_parts(this_arg, ctx);
-        return (tag, num, v8);
+        (tag, num, v8)
     }
 }
 
@@ -7480,23 +7479,23 @@ fn scratch_call_args(args: &[BoaValue]) -> Option<([u32; 5], [f64; 5])> {
 
 fn write_scratch_call_args(args: &[BoaValue], tags: &[u32; 5], nums: &mut [f64; 5]) {
     for (i, arg) in args.iter().enumerate() {
-        if tags[i] == ARG_SCRATCH_UTF16_VALID
-            || tags[i] == ARG_SCRATCH_ASCII
-            || tags[i] == ARG_SCRATCH_UTF16
+        let tag = tags[i];
+        if tag != ARG_SCRATCH_UTF16_VALID && tag != ARG_SCRATCH_ASCII && tag != ARG_SCRATCH_UTF16 {
+            continue;
+        }
+        let JsVariant::String(s) = arg.variant() else {
+            continue;
+        };
+        let (tag, len) = write_boa_string_buf(&s, (nums[i] as u32 >> 16) as usize);
+        debug_assert_eq!(tag, tags[i]);
+        debug_assert_eq!(len, nums[i] as u32 & 0xffff);
+        if s.len() <= STR_INTERN_AUTO_MAX_LEN
+            && str_intern_has_room()
+            && boa_string_intern_id(&s).is_none()
+            && str_seen_twice_rust(&s)
         {
-            if let JsVariant::String(s) = arg.variant() {
-                let (tag, len) = write_boa_string_buf(&s, (nums[i] as u32 >> 16) as usize);
-                debug_assert_eq!(tag, tags[i]);
-                debug_assert_eq!(len, nums[i] as u32 & 0xffff);
-                if s.len() <= STR_INTERN_AUTO_MAX_LEN
-                    && str_intern_has_room()
-                    && boa_string_intern_id(&s).is_none()
-                    && str_seen_twice_rust(&s)
-                {
-                    if let Some(new_id) = alloc_rust_str_id(&s) {
-                        nums[i] = f64::from(new_id) * 4294967296.0 + nums[i];
-                    }
-                }
+            if let Some(new_id) = alloc_rust_str_id(&s) {
+                nums[i] += f64::from(new_id) * 4294967296.0;
             }
         }
     }
@@ -7702,6 +7701,103 @@ fn host_trap_call_fused(
     host_call_finish(r, ctx)
 }
 
+#[inline(always)]
+fn host_trap_get_dom_webgl_fast(
+    handle: u64,
+    key_js: &JsString,
+    target: &JsObject,
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    let dom_brands = dom_fastpath::has_brands();
+    let webgl_ctx = crate::js::webgl_fastpath::has_context(handle);
+    if !dom_brands && !webgl_ctx {
+        return None;
+    }
+    let mut ascii_buf = [0u8; 24];
+    let fast_key = short_ascii_key(key_js, &mut ascii_buf)?;
+    if dom_brands {
+        if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
+            return Some(fast);
+        }
+    }
+    // The WebGL matcher is a 56-arm name match, so only a bound context pays it.
+    if webgl_ctx {
+        if let Some(fast) = crate::js::webgl_fastpath::try_fast_get(handle, fast_key, target, ctx) {
+            return Some(fast);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn host_trap_get_lease_hit(
+    handle: u64,
+    key_id: Option<u32>,
+    target: &JsObject,
+    ctx: &mut Context,
+) -> (bool, Option<BoaValue>) {
+    let (Some(slot), Some(key_id)) = (lease_slot(handle), key_id) else {
+        return (false, None);
+    };
+    let hit = prop_lease_read_hit(slot, key_id, handle, target, ctx);
+    (true, hit)
+}
+
+#[inline(always)]
+fn host_trap_get_len_fast(
+    handle: u64,
+    slot: u32,
+    target: &JsObject,
+    is_length: bool,
+    is_byte_length: bool,
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    if is_length {
+        if let Some(value) = super::index_lease::try_index_length(slot) {
+            return Some(value);
+        }
+        if !target.is_callable() && !index_churn_should_skip(handle) {
+            return super::index_lease::try_probe_typed_len_props(handle, slot, false, ctx);
+        }
+        return None;
+    }
+    if !is_byte_length {
+        return None;
+    }
+    if let Some(value) = super::index_lease::try_index_byte_length(slot) {
+        return Some(value);
+    }
+    if target.is_callable() {
+        return None;
+    }
+    super::index_lease::try_probe_typed_len_props(handle, slot, true, ctx)
+}
+
+#[inline(always)]
+fn host_trap_get_slot_key(
+    handle: u64,
+    slot: u32,
+    key_id: u32,
+    key_js: &JsString,
+    target: &JsObject,
+    checked_lease: bool,
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    if !checked_lease {
+        if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx) {
+            return Ok(v);
+        }
+    }
+    if let Some(v) = prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)? {
+        return Ok(v);
+    }
+    if let Some(v) = prop_lease_fill(slot, key_id, Some(key_js), handle, target, true, ctx)? {
+        return Ok(v);
+    }
+    let r = with_v8(ctx, || __ks_v8_get_id(slot, key_id));
+    host_call_finish_get(r, Some(key_js), handle, target, ctx)
+}
+
 fn host_trap_get(
     target: &JsObject,
     key: &PropertyKey,
@@ -7717,25 +7813,8 @@ fn host_trap_get(
         PropertyKey::String(key_js) => {
             // boa→blitz DOM short-circuit: whitelisted reads on branded node proxies answer
             // inside the wasm (dom_fastpath.rs); None falls through to the crossing below.
-            let dom_brands = dom_fastpath::has_brands();
-            let webgl_ctx = crate::js::webgl_fastpath::has_context(handle);
-            if dom_brands || webgl_ctx {
-                let mut ascii_buf = [0u8; 24];
-                if let Some(fast_key) = short_ascii_key(key_js, &mut ascii_buf) {
-                    if dom_brands {
-                        if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
-                            return Ok(fast);
-                        }
-                    }
-                    // The WebGL matcher is a 56-arm name match, so only a bound context pays it.
-                    if webgl_ctx {
-                        if let Some(fast) =
-                            crate::js::webgl_fastpath::try_fast_get(handle, fast_key, target, ctx)
-                        {
-                            return Ok(fast);
-                        }
-                    }
-                }
+            if let Some(fast) = host_trap_get_dom_webgl_fast(handle, key_js, target, ctx) {
+                return Ok(fast);
             }
             let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
             if recv.is_none() {
@@ -7748,36 +7827,17 @@ fn host_trap_get(
                 };
                 let mut checked_lease = false;
                 if !is_length && !is_byte_length {
-                    if let (Some(slot), Some(key_id)) = (lease_slot(handle), key_id) {
-                        checked_lease = true;
-                        if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx) {
-                            return Ok(v);
-                        }
+                    let (checked, hit) = host_trap_get_lease_hit(handle, key_id, target, ctx);
+                    checked_lease = checked;
+                    if let Some(v) = hit {
+                        return Ok(v);
                     }
                 }
                 if let Some(slot) = fast_v8_slot(handle) {
-                    if is_length {
-                        if let Some(value) = super::index_lease::try_index_length(slot) {
-                            return Ok(value);
-                        }
-                        if !target.is_callable() && !index_churn_should_skip(handle) {
-                            if let Some(value) = super::index_lease::try_probe_typed_len_props(
-                                handle, slot, false, ctx,
-                            ) {
-                                return Ok(value);
-                            }
-                        }
-                    } else if is_byte_length {
-                        if let Some(value) = super::index_lease::try_index_byte_length(slot) {
-                            return Ok(value);
-                        }
-                        if !target.is_callable() {
-                            if let Some(value) = super::index_lease::try_probe_typed_len_props(
-                                handle, slot, true, ctx,
-                            ) {
-                                return Ok(value);
-                            }
-                        }
+                    if let Some(value) =
+                        host_trap_get_len_fast(handle, slot, target, is_length, is_byte_length, ctx)
+                    {
+                        return Ok(value);
                     }
                     let key_id = if is_length || is_byte_length {
                         resolve_boa_key_id(key_js)
@@ -7785,24 +7845,15 @@ fn host_trap_get(
                         key_id
                     };
                     if let Some(key_id) = key_id {
-                        if !checked_lease {
-                            if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx)
-                            {
-                                return Ok(v);
-                            }
-                        }
-                        if let Some(v) =
-                            prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
-                        {
-                            return Ok(v);
-                        }
-                        if let Some(v) =
-                            prop_lease_fill(slot, key_id, Some(key_js), handle, target, true, ctx)?
-                        {
-                            return Ok(v);
-                        }
-                        let r = with_v8(ctx, || __ks_v8_get_id(slot, key_id));
-                        return host_call_finish_get(r, Some(key_js), handle, target, ctx);
+                        return host_trap_get_slot_key(
+                            handle,
+                            slot,
+                            key_id,
+                            key_js,
+                            target,
+                            checked_lease,
+                            ctx,
+                        );
                     }
                 }
             }
@@ -8569,6 +8620,66 @@ fn host_trap_call_invoke(
     }
 }
 
+#[inline(always)]
+fn host_trap_call_scalar(
+    fn_slot: u32,
+    this_tag: u32,
+    this_num: f64,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<f64> {
+    if args.iter().any(BoaValue::is_string) {
+        if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
+            let mut tags = this_tag;
+            for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
+                tags |= arg_tag << (4 * (i + 1));
+            }
+            let r = with_v8(ctx, || {
+                write_scratch_call_args(args, &arg_tags, &mut nums);
+                if args.len() == 4 {
+                    __ks_v8_call_s4(fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3])
+                } else {
+                    __ks_v8_call_s5(
+                        fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3], nums[4],
+                    )
+                }
+            });
+            return Some(r);
+        }
+    }
+    let (arg_tags, nums, pins) = classify_long_scalar_args(args, ctx)?;
+    let tags = this_tag | (arg_tags << 4);
+    let prehydrated = maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
+    let r = with_v8(ctx, || {
+        if args.len() == 4 {
+            __ks_v8_call_s4(fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3])
+        } else {
+            __ks_v8_call_s5(
+                fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3], nums[4],
+            )
+        }
+    });
+    if prehydrated {
+        clear_prehydrate();
+    }
+    Some(r)
+}
+
+#[inline(always)]
+fn host_trap_call_finish(
+    r: f64,
+    fn_handle: u64,
+    this_handle: Option<u64>,
+    this_arg: &BoaValue,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> JsResult<BoaValue> {
+    if r.is_nan() && host_slot_miss() {
+        return host_trap_call_fallback(fn_handle, this_handle, this_arg, args, ctx);
+    }
+    host_call_finish(r, ctx)
+}
+
 fn host_trap_call(
     target: &JsObject,
     this_arg: &BoaValue,
@@ -8588,65 +8699,8 @@ fn host_trap_call(
         if let Some(fn_slot) = fast_v8_slot(fn_handle) {
             let (this_tag, this_num, _) = classify_call_this(this_arg, this_handle, ctx);
             if scalar_call_tag(this_tag) {
-                if args.iter().any(BoaValue::is_string) {
-                    if let Some((arg_tags, mut nums)) = scratch_call_args(args) {
-                        let mut tags = this_tag;
-                        for (i, &arg_tag) in arg_tags[..args.len()].iter().enumerate() {
-                            tags |= arg_tag << (4 * (i + 1));
-                        }
-                        let r = with_v8(ctx, || {
-                            write_scratch_call_args(args, &arg_tags, &mut nums);
-                            if args.len() == 4 {
-                                __ks_v8_call_s4(
-                                    fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
-                                )
-                            } else {
-                                __ks_v8_call_s5(
-                                    fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
-                                    nums[4],
-                                )
-                            }
-                        });
-                        if r.is_nan() && host_slot_miss() {
-                            return host_trap_call_fallback(
-                                fn_handle,
-                                this_handle,
-                                this_arg,
-                                args,
-                                ctx,
-                            );
-                        }
-                        return host_call_finish(r, ctx);
-                    }
-                }
-                if let Some((arg_tags, nums, pins)) = classify_long_scalar_args(args, ctx) {
-                    let tags = this_tag | (arg_tags << 4);
-                    let prehydrated = maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
-                    let r = with_v8(ctx, || {
-                        if args.len() == 4 {
-                            __ks_v8_call_s4(
-                                fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
-                            )
-                        } else {
-                            __ks_v8_call_s5(
-                                fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
-                                nums[4],
-                            )
-                        }
-                    });
-                    if prehydrated {
-                        clear_prehydrate();
-                    }
-                    if r.is_nan() && host_slot_miss() {
-                        return host_trap_call_fallback(
-                            fn_handle,
-                            this_handle,
-                            this_arg,
-                            args,
-                            ctx,
-                        );
-                    }
-                    return host_call_finish(r, ctx);
+                if let Some(r) = host_trap_call_scalar(fn_slot, this_tag, this_num, args, ctx) {
+                    return host_trap_call_finish(r, fn_handle, this_handle, this_arg, args, ctx);
                 }
             }
         }
@@ -9210,6 +9264,31 @@ fn cancel_construct_reservation(handle: u64, weak: u64) {
     });
 }
 
+#[inline(always)]
+fn construct_scalar_finish(
+    pre_handle: u64,
+    pre_weak: u64,
+    v: JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsObject> {
+    if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
+        cancel_construct_reservation(pre_handle, pre_weak);
+        return Err(trap_construct_error("construct: pin reservation lost"));
+    }
+    let proxy = make_v8_proxy(pre_handle, false, None, false, ctx);
+    let weak = proxy.downgrade();
+    if !WEAK_BOA.with(|t| t.borrow_mut().fill(pre_weak, weak)) {
+        WEAK_BOA.with(|t| {
+            t.borrow_mut().cancel(pre_weak);
+        });
+        release_v8_value(pre_handle);
+        return Err(trap_construct_error("construct: weak reservation lost"));
+    }
+    maybe_drain_v8_releases();
+    PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, pre_weak));
+    Ok(proxy)
+}
+
 #[inline(never)]
 fn host_trap_construct(
     target: &JsObject,
@@ -9274,24 +9353,7 @@ fn host_trap_construct(
                 let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
                 match outcome {
-                    1 => {
-                        if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
-                            cancel_construct_reservation(pre_handle, pre_weak);
-                            return Err(trap_construct_error("construct: pin reservation lost"));
-                        }
-                        let proxy = make_v8_proxy(pre_handle, false, None, false, ctx);
-                        let weak = proxy.downgrade();
-                        if !WEAK_BOA.with(|t| t.borrow_mut().fill(pre_weak, weak)) {
-                            WEAK_BOA.with(|t| {
-                                t.borrow_mut().cancel(pre_weak);
-                            });
-                            release_v8_value(pre_handle);
-                            return Err(trap_construct_error("construct: weak reservation lost"));
-                        }
-                        maybe_drain_v8_releases();
-                        PIN_WEAK_BOA.with(|m| m.borrow_mut().insert(pre_handle, pre_weak));
-                        return Ok(proxy);
-                    }
+                    1 => return construct_scalar_finish(pre_handle, pre_weak, v, ctx),
                     2 => {
                         cancel_construct_reservation(pre_handle, pre_weak);
                         return Err(v8_error_to_boa(v, ctx));
@@ -9760,6 +9822,44 @@ fn host_trap_set_named_pure(
     }
 }
 
+#[inline(always)]
+fn host_trap_set_negative_string(
+    slot: u32,
+    key_id: u32,
+    value: &BoaValue,
+    ctx: &mut Context,
+) -> Option<JsResult<bool>> {
+    let s = value.as_string()?;
+    if let Some(id) = boa_string_intern_id(&s) {
+        let (res, ran) = with_v8_flag(ctx, || {
+            __ks_v8_set_id_direct(slot, key_id, ARG_TAG_CACHED_STR, f64::from(id))
+        });
+        return Some(finish_host_set_id(slot, key_id, res, ran, 0, ctx));
+    }
+    let eligible = match s.as_str().variant() {
+        JsStrVariant::Latin1(bytes) if bytes.is_ascii() => !bytes.is_empty() && bytes.len() <= 2048,
+        JsStrVariant::Latin1(bytes) => !bytes.is_empty() && bytes.len() <= 1024,
+        JsStrVariant::Utf16(units) => !units.is_empty() && units.len() <= 1024,
+    };
+    if !eligible {
+        return Some(host_trap_set_id_miss(slot, key_id, value, ctx));
+    }
+    let (res, ran) = with_v8_flag(ctx, || {
+        let (scratch_tag, len) = write_boa_string_buf(&s, 2048);
+        let mut send_flag = if scratch_tag == ARG_SCRATCH_ASCII {
+            len
+        } else {
+            0x8000 | len
+        };
+        if s.len() <= STR_INTERN_AUTO_MAX_LEN && str_intern_has_room() && str_seen_twice_rust(&s) {
+            let new_id = alloc_rust_str_id(&s).unwrap_or(0);
+            send_flag |= new_id << 17;
+        }
+        __ks_v8_set_id_str_buf_direct(slot, key_id, send_flag)
+    });
+    Some(finish_host_set_id(slot, key_id, res, ran, 0, ctx))
+}
+
 // Named direct `[[Set]]`: `SetPropertyByName` on a proxy has the proxy as receiver,
 // so no inherited-receiver walk is possible; the key id comes from the caller's IC.
 #[inline(never)]
@@ -9797,40 +9897,8 @@ fn host_trap_set_named_direct(
     if let Some(slot) = fast_v8_slot(handle) {
         if key_id != 0 {
             if negative_lease {
-                if let Some(s) = value.as_string() {
-                    if let Some(id) = boa_string_intern_id(&s) {
-                        let (res, ran) = with_v8_flag(ctx, || {
-                            __ks_v8_set_id_direct(slot, key_id, ARG_TAG_CACHED_STR, f64::from(id))
-                        });
-                        return finish_host_set_id(slot, key_id, res, ran, 0, ctx);
-                    }
-                    let eligible = match s.as_str().variant() {
-                        JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
-                            !bytes.is_empty() && bytes.len() <= 2048
-                        }
-                        JsStrVariant::Latin1(bytes) => !bytes.is_empty() && bytes.len() <= 1024,
-                        JsStrVariant::Utf16(units) => !units.is_empty() && units.len() <= 1024,
-                    };
-                    if !eligible {
-                        return host_trap_set_id_miss(slot, key_id, value, ctx);
-                    }
-                    let (res, ran) = with_v8_flag(ctx, || {
-                        let (scratch_tag, len) = write_boa_string_buf(&s, 2048);
-                        let mut send_flag = if scratch_tag == ARG_SCRATCH_ASCII {
-                            len
-                        } else {
-                            0x8000 | len
-                        };
-                        if s.len() <= STR_INTERN_AUTO_MAX_LEN
-                            && str_intern_has_room()
-                            && str_seen_twice_rust(&s)
-                        {
-                            let new_id = alloc_rust_str_id(&s).unwrap_or(0);
-                            send_flag |= new_id << 17;
-                        }
-                        __ks_v8_set_id_str_buf_direct(slot, key_id, send_flag)
-                    });
-                    return finish_host_set_id(slot, key_id, res, ran, 0, ctx);
+                if let Some(res) = host_trap_set_negative_string(slot, key_id, value, ctx) {
+                    return res;
                 }
                 let scalar = match value.variant() {
                     JsVariant::Undefined => Some((HOST_TAG_UNDEFINED, 0.0)),
@@ -10409,10 +10477,7 @@ fn trap_delete_property(
                     invalidate_index_leases();
                 }
             }
-            if ran {
-                invalidate_value_leases();
-                invalidate_proto_cache();
-            } else if deleted && is_proto {
+            if ran || (deleted && is_proto) {
                 invalidate_value_leases();
                 invalidate_proto_cache();
             }
@@ -10597,11 +10662,11 @@ fn host_trap_is_own_property_enumerable(
     }
     if let Some(slot) = fast_v8_slot(handle) {
         if let PropertyKey::String(key_js) = key {
-            if let Some(key_id) = resolve_boa_key_id(key_js) {
-                if let Some((_lv, flags)) = prop_lease_lookup(slot, key_id) {
-                    if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) == 0 {
-                        return Ok(Some(flags & PROP_FLAG_ENUMERABLE != 0));
-                    }
+            if let Some((_lv, flags)) =
+                resolve_boa_key_id(key_js).and_then(|key_id| prop_lease_lookup(slot, key_id))
+            {
+                if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) == 0 {
+                    return Ok(Some(flags & PROP_FLAG_ENUMERABLE != 0));
                 }
             }
         }
@@ -10904,7 +10969,6 @@ fn make_proxy_handler(callable: bool, proto: &Option<JsObject>) -> JsObject {
             read_prop_lease: Some(host_trap_read_prop_lease),
             write_prop_lease_num: Some(host_trap_write_prop_lease_num),
             instance_of: Some(host_trap_instance_of),
-            ..HostProxyTraps::default()
         },
     )
 }
@@ -11393,7 +11457,7 @@ impl ProtoPackBuilder {
         let key_units = if key_word & 0xc000_0000 != 0 {
             0
         } else {
-            ((key_word as usize) + 1) / 2
+            (key_word as usize).div_ceil(2)
         };
         let word_count = 4 + key_units;
         if self.count >= PROTO_METHOD_PACK_ENTRIES
@@ -11434,7 +11498,7 @@ fn proto_method_pack_replay(pack: &ProtoMethodPack, start: usize) -> Option<()> 
         let key_units = if key_word & 0xc000_0000 != 0 {
             0
         } else {
-            ((key_word as usize) + 1) / 2
+            (key_word as usize).div_ceil(2)
         };
         let len = 4 + key_units;
         if pos + len > pack.words.len() || dst + len > BRIDGE_NEW_OBJ.len() {
@@ -11649,65 +11713,65 @@ fn prepare_proto_method_entries(
         }
         let proto_idx = builder.record_proto(&c);
         let shape_id = c.ks_shape_id();
-        if let Some((shape_addr, shape_ver)) = shape_id {
-            if let Some((cache_idx, cache_count)) =
-                proto_method_cache_get(&c, shape_addr, shape_ver, epoch)
-            {
-                let mut cache_ok = true;
-                for pos in 0..cache_count {
-                    let Some(entry) = proto_method_cache_key(cache_idx, pos) else {
-                        cache_ok = false;
-                        break;
-                    };
-                    let Some(key_str) = boa_key_string_by_id(entry.key_id) else {
-                        cache_ok = false;
-                        break;
-                    };
-                    if seen[..seen_len]
-                        .iter()
-                        .any(|k| k.as_ref() == Some(&key_str))
-                    {
-                        continue;
-                    }
-                    if seen_len >= seen.len() {
-                        return count;
-                    }
-                    seen[seen_len] = Some(key_str.clone());
-                    seen_len += 1;
-                    if count >= max {
-                        return count;
-                    }
-                    let key = PropertyKey::String(key_str.clone());
-                    let own_shadow = o
-                        .try_borrow()
-                        .map(|b| b.properties().get(&key).is_some())
-                        .unwrap_or(true);
-                    if own_shadow {
-                        continue;
-                    }
-                    if key_str.len() > NEW_OBJ_KEY_WORDS * 2 {
-                        continue;
-                    }
-                    let (val, slot) = match c.ks_ic_get(shape_addr, shape_ver, entry.slot) {
-                        Some(v) => (v, entry.slot),
-                        None => match c.ks_own_data_slot(&key) {
-                            Some((_, _, slot, _, v)) => (v, slot),
-                            None => continue,
-                        },
-                    };
-                    let base = 6 + (start + count) * NEW_OBJ_ENTRY_WORDS;
-                    if emit_proto_method_entry(handle, base, &key_str, &val, ctx) {
-                        mark_leased_key(&key_str);
-                        builder.record_entry(proto_idx, base, slot, handle, &key_str, &val);
-                        count += 1;
-                    }
-                }
-                if cache_ok {
-                    cur = c.prototype();
+        let cached = shape_id.and_then(|(shape_addr, shape_ver)| {
+            proto_method_cache_get(&c, shape_addr, shape_ver, epoch)
+                .map(|(cache_idx, cache_count)| (shape_addr, shape_ver, cache_idx, cache_count))
+        });
+        if let Some((shape_addr, shape_ver, cache_idx, cache_count)) = cached {
+            let mut cache_ok = true;
+            for pos in 0..cache_count {
+                let Some(entry) = proto_method_cache_key(cache_idx, pos) else {
+                    cache_ok = false;
+                    break;
+                };
+                let Some(key_str) = boa_key_string_by_id(entry.key_id) else {
+                    cache_ok = false;
+                    break;
+                };
+                if seen[..seen_len]
+                    .iter()
+                    .any(|k| k.as_ref() == Some(&key_str))
+                {
                     continue;
                 }
-                proto_method_cache_clear(cache_idx);
+                if seen_len >= seen.len() {
+                    return count;
+                }
+                seen[seen_len] = Some(key_str.clone());
+                seen_len += 1;
+                if count >= max {
+                    return count;
+                }
+                let key = PropertyKey::String(key_str.clone());
+                let own_shadow = o
+                    .try_borrow()
+                    .map(|b| b.properties().get(&key).is_some())
+                    .unwrap_or(true);
+                if own_shadow {
+                    continue;
+                }
+                if key_str.len() > NEW_OBJ_KEY_WORDS * 2 {
+                    continue;
+                }
+                let found = c
+                    .ks_ic_get(shape_addr, shape_ver, entry.slot)
+                    .map(|v| (v, entry.slot))
+                    .or_else(|| c.ks_own_data_slot(&key).map(|(_, _, slot, _, v)| (v, slot)));
+                let Some((val, slot)) = found else {
+                    continue;
+                };
+                let base = 6 + (start + count) * NEW_OBJ_ENTRY_WORDS;
+                if emit_proto_method_entry(handle, base, &key_str, &val, ctx) {
+                    mark_leased_key(&key_str);
+                    builder.record_entry(proto_idx, base, slot, handle, &key_str, &val);
+                    count += 1;
+                }
             }
+            if cache_ok {
+                cur = c.prototype();
+                continue;
+            }
+            proto_method_cache_clear(cache_idx);
         }
         let keys = c.own_property_keys(ctx).unwrap_or_default();
         if keys.len() > 32 {
@@ -12064,8 +12128,9 @@ fn finish_scalar_call(res: JsResult<BoaValue>, ctx: &mut Context) -> f64 {
 }
 
 thread_local! {
-    static HAS_INSTANCE_PK: PropertyKey = PropertyKey::Symbol(JsSymbol::has_instance());
-    static PROTOTYPE_PK: PropertyKey = PropertyKey::String(js_string!("prototype"));
+    static HAS_INSTANCE_PK: PropertyKey =
+        const { PropertyKey::Symbol(JsSymbol::has_instance()) };
+    static PROTOTYPE_PK: PropertyKey = const { PropertyKey::String(js_string!("prototype")) };
 }
 
 fn is_boa_intrinsic_has_instance(jsfn: &JsObject, ctx: &Context) -> bool {
@@ -12599,6 +12664,7 @@ pub(crate) fn bridge_call1(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_call2(
     handle: f64,
     tags: u32,
@@ -12624,6 +12690,7 @@ pub(crate) fn bridge_call2(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_call3(
     handle: f64,
     tags: u32,
@@ -12875,6 +12942,7 @@ pub(crate) fn bridge_call_s4(
     bridge_call_many_scalar::<4>(handle, tags, this_num, [a0, a1, a2, a3])
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_call_s5(
     handle: f64,
     tags: u32,
@@ -13066,6 +13134,7 @@ pub(crate) fn bridge_method1(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_method2(
     fn_handle: f64,
     recv_handle: f64,
@@ -13092,6 +13161,7 @@ pub(crate) fn bridge_method2(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_method3(
     fn_handle: f64,
     recv_handle: f64,
@@ -14260,15 +14330,15 @@ fn lease_flags_from_attrs(attrs: u8) -> u32 {
 }
 
 fn plain_scalar_value(v: &BoaValue) -> bool {
-    match v.variant() {
+    matches!(
+        v.variant(),
         JsVariant::Undefined
-        | JsVariant::Null
-        | JsVariant::Boolean(_)
-        | JsVariant::Integer32(_)
-        | JsVariant::Float64(_)
-        | JsVariant::String(_) => true,
-        _ => false,
-    }
+            | JsVariant::Null
+            | JsVariant::Boolean(_)
+            | JsVariant::Integer32(_)
+            | JsVariant::Float64(_)
+            | JsVariant::String(_)
+    )
 }
 
 fn index_lease_value_ok(v: &BoaValue) -> bool {
@@ -14723,6 +14793,39 @@ fn own_data_lease_eligible(o: &JsObject, ctx: &Context) -> bool {
         && !JsObject::equals(o, &ctx.intrinsics().constructors().function().prototype())
 }
 
+#[inline(always)]
+fn ic_accessor_getter(o: &JsObject, entry: PropIcEntry) -> Option<Option<JsFunction>> {
+    if entry.slot == PROP_IC_ACCESSOR_SLOT {
+        return None;
+    }
+    let (getter, _setter) = o.ks_ic_accessor_get(entry.shape_addr, entry.shape_ver, entry.slot)?;
+    Some(getter.as_callable().and_then(JsFunction::from_object))
+}
+
+#[inline(always)]
+fn ic_accessor_setter(o: &JsObject, entry: PropIcEntry) -> Option<Option<JsFunction>> {
+    if entry.slot == PROP_IC_ACCESSOR_SLOT {
+        return None;
+    }
+    let (_getter, setter) = o.ks_ic_accessor_get(entry.shape_addr, entry.shape_ver, entry.slot)?;
+    Some(setter.as_callable().and_then(JsFunction::from_object))
+}
+
+#[inline(always)]
+fn own_desc_accessor_setter(
+    o: &JsObject,
+    key_id: u32,
+    key: &JsValue,
+    ctx: &mut Context,
+) -> Option<Option<JsFunction>> {
+    let desc = own_desc_by_key_id(o, key_id, key, ctx)?;
+    if !desc.is_accessor_descriptor() {
+        return None;
+    }
+    let (_getter, setter) = accessor_parts(&desc);
+    Some(setter)
+}
+
 #[inline(never)]
 fn shim_get_ctx(
     handle: u64,
@@ -14743,13 +14846,8 @@ fn shim_get_ctx(
     if !inherited && !is_fn_proto {
         if let Some(entry) = prop_ic_lookup(&o, key_id) {
             if entry.attrs & PROP_ATTR_ACCESSOR != 0 {
-                if entry.slot != PROP_IC_ACCESSOR_SLOT {
-                    if let Some((getter, _setter)) =
-                        o.ks_ic_accessor_get(entry.shape_addr, entry.shape_ver, entry.slot)
-                    {
-                        let getter = getter.as_callable().and_then(JsFunction::from_object);
-                        return finish_accessor_get(&o, getter, handle, ctx);
-                    }
+                if let Some(getter) = ic_accessor_getter(&o, entry) {
+                    return finish_accessor_get(&o, getter, handle, ctx);
                 }
             } else if let Some(v) = o.ks_ic_get(entry.shape_addr, entry.shape_ver, entry.slot) {
                 let r = finish_shim_get_own_data(
@@ -15444,9 +15542,7 @@ fn set_own_writable_data(
     if !o.is_ordinary() || matches!(key, PropertyKey::Index(_)) {
         return None;
     }
-    let Some((shape_addr, shape_ver, slot, writable, _)) = o.ks_own_data_slot(key) else {
-        return None;
-    };
+    let (shape_addr, shape_ver, slot, writable, _) = o.ks_own_data_slot(key)?;
     if !writable || !o.ks_ic_set(shape_addr, shape_ver, slot, value) {
         return None;
     }
@@ -15485,13 +15581,8 @@ fn shim_set_id_value_ctx(
     if key_id > 0 {
         if let Some(entry) = prop_ic_lookup(o, key_id) {
             if entry.attrs & PROP_ATTR_ACCESSOR != 0 {
-                if entry.slot != PROP_IC_ACCESSOR_SLOT {
-                    if let Some((_getter, setter)) =
-                        o.ks_ic_accessor_get(entry.shape_addr, entry.shape_ver, entry.slot)
-                    {
-                        let setter = setter.as_callable().and_then(JsFunction::from_object);
-                        return finish_accessor_set(o, setter, bv, ctx);
-                    }
+                if let Some(setter) = ic_accessor_setter(o, entry) {
+                    return finish_accessor_set(o, setter, bv, ctx);
                 }
             } else if entry.attrs & PROP_ATTR_WRITABLE != 0
                 && o.ks_ic_set(entry.shape_addr, entry.shape_ver, entry.slot, &bv)
@@ -15612,6 +15703,7 @@ pub(crate) fn bridge_set_id_str_buf(handle: f64, key_id: u32, len_flag: u32) -> 
     shim_set_status(res.map(|r| r.map(|(ok, _)| ok)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bridge_shim_set(
     handle: f64,
     key_id: u32,
@@ -15643,23 +15735,15 @@ pub(crate) fn bridge_shim_set(
         if !inherited && key_id > 0 {
             if let Some(entry) = prop_ic_lookup(&o, key_id) {
                 if entry.attrs & PROP_ATTR_ACCESSOR != 0 {
-                    if entry.slot != PROP_IC_ACCESSOR_SLOT {
-                        if let Some((_getter, setter)) =
-                            o.ks_ic_accessor_get(entry.shape_addr, entry.shape_ver, entry.slot)
-                        {
-                            let setter = setter.as_callable().and_then(JsFunction::from_object);
-                            return finish_accessor_set(&o, setter, bv, ctx)
-                                .map(|(ok, _)| ok)
-                                .unwrap_or(false);
-                        }
+                    if let Some(setter) = ic_accessor_setter(&o, entry) {
+                        return finish_accessor_set(&o, setter, bv, ctx)
+                            .map(|(ok, _)| ok)
+                            .unwrap_or(false);
                     }
-                    if let Some(desc) = own_desc_by_key_id(&o, key_id, &key, ctx) {
-                        if desc.is_accessor_descriptor() {
-                            let (_getter, setter) = accessor_parts(&desc);
-                            return finish_accessor_set(&o, setter, bv, ctx)
-                                .map(|(ok, _)| ok)
-                                .unwrap_or(false);
-                        }
+                    if let Some(setter) = own_desc_accessor_setter(&o, key_id, &key, ctx) {
+                        return finish_accessor_set(&o, setter, bv, ctx)
+                            .map(|(ok, _)| ok)
+                            .unwrap_or(false);
                     }
                 } else if entry.attrs & PROP_ATTR_WRITABLE != 0
                     && o.ks_ic_set(entry.shape_addr, entry.shape_ver, entry.slot, &bv)

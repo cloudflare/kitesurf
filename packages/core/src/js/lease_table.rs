@@ -246,6 +246,8 @@ pub(crate) struct PropLeaseEntry {
 const _: () = assert!(std::mem::size_of::<PropLeaseEntry>() == 32);
 
 impl PropLeaseEntry {
+    // Only an array initializer for `entries`, never shared as a value.
+    #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: Self = Self {
         id: Cell::new(0),
         bits: Cell::new(0),
@@ -778,6 +780,7 @@ impl PropLeaseTable {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
         slot: u32,
@@ -1259,7 +1262,7 @@ mod tests {
             "coalesced and in first-dirty order"
         );
         assert!(table.take_dirty().is_empty());
-        assert!(table.has_dirty_key(1, 1) == false);
+        assert!(!table.has_dirty_key(1, 1));
         table.update(1, 1, num(12), 1);
         assert!(table.has_dirty_key(1, 1));
         assert!(!table.has_dirty_key(1, 2));
@@ -1322,19 +1325,13 @@ mod tests {
         let mut table = PropLeaseTable::new();
         record_plain(&mut table, 1, 1, 4, 1);
         let checks = std::cell::Cell::new(0);
-        let mut creatable = || {
+        let creatable = || {
             checks.set(checks.get() + 1);
             true
         };
-        assert_eq!(
-            table.try_set_scalar(1, 1, num(5), 1, &mut creatable),
-            Some(1)
-        );
+        assert_eq!(table.try_set_scalar(1, 1, num(5), 1, creatable), Some(1));
         assert_eq!(checks.get(), 0);
-        assert_eq!(
-            table.try_set_scalar(1, 2, num(6), 1, &mut creatable),
-            Some(2)
-        );
+        assert_eq!(table.try_set_scalar(1, 2, num(6), 1, creatable), Some(2));
         assert_eq!(checks.get(), 1);
         assert_eq!(table.take_dirty(), vec![(1, 1, num(5)), (1, 2, num(6))]);
     }

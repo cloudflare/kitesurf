@@ -2,10 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! `KSQ2` lossless RGBA8 codec: 2x2 quad deduplication with a solid-band shortcut.
-//!
-//! Header: magic `KSQ2`, little-endian width, little-endian height. Rows are processed as
-//! 2-row bands; each band has a 1-byte tag (`0` = solid band + RGBA word, `1` = mask bytes
+//! `KSQ2` lossless RGBA8 codec: 2x2 quad deduplication with a solid-band shortcut. Header:
+//! magic `KSQ2`, little-endian width, little-endian height. Rows are processed as 2-row
+//! bands; each band has a 1-byte tag (`0` = solid band + RGBA word, `1` = mask bytes
 //! followed by per-quad literals) and odd widths/trailing rows keep raw RGBA8 pixels.
 
 const HEADER_BYTES: usize = 12;

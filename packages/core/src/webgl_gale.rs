@@ -7,7 +7,9 @@
 //! strictly `#![forbid(unsafe_code)]`.
 
 use kitesurf_webgl::math::Lane16;
+#[cfg(target_arch = "wasm32")]
 use kitesurf_webgl::raster::TapeAux;
+#[cfg(target_arch = "wasm32")]
 use kitesurf_webgl::shader::gale::{
     CompiledFragShader, CTX_OFF_ACTIVE_PTR, CTX_OFF_DERIV_SCALE, CTX_OFF_DISCARD_MASK_PTR,
     CTX_OFF_FRAG_X_PTR, CTX_OFF_FRAG_Y_PTR, CTX_OFF_INPUTS_PTR, CTX_OFF_OUTS_PTR,
@@ -54,7 +56,6 @@ struct SamplerBox<'a> {
 }
 
 /// Host import `env.webgl_gale_sample_2d_16` called by Gale-linked shader Wasm modules.
-///
 /// # Safety
 /// `ctx` must come from `invoke_table_slot`, and `u_ptr`/`v_ptr`/`out_ptr` must be valid
 /// for 16, 16, and 64 `f32`s respectively.
@@ -153,7 +154,6 @@ fn invoke_table_slot(
 }
 
 /// Builds a `CompiledFragShader` backed by a Gale-linked `__indirect_function_table` slot.
-///
 /// # Safety
 /// `table_index` must be a live `shade_batch(ctx_ptr: *mut ShaderExecCtx) -> i32` entry
 /// installed via `table.grow(1); table.set(index, shade_batch)` on this Wasm instance.

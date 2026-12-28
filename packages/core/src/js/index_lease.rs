@@ -2,11 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Epoch-guarded element leases for small V8 TypedArrays and dense Arrays.
-//!
-//! Snapshots are guarded by the Boa-visible epoch so any V8-crossing call that may mutate
-//! the object invalidates them. Dirty writes are transactional: every path that can observe
-//! V8 state flushes them back through one bulk writeback call per slot before the epoch bump.
+//! Epoch-guarded element leases for small V8 TypedArrays and dense Arrays. Snapshots are
+//! guarded by the Boa-visible epoch so any V8-crossing call that may mutate the object
+//! invalidates them. Dirty writes are transactional: every path that can observe V8 state
+//! flushes them back through one bulk writeback call per slot before the epoch bump.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -540,8 +539,7 @@ pub(crate) fn try_probe_typed_len_props(
         return Some(BoaValue::from(r));
     }
     let can_store = epoch != 0
-        && kind >= IDX_KIND_F32
-        && kind < IDX_KIND_ARRAY
+        && (IDX_KIND_F32..IDX_KIND_ARRAY).contains(&kind)
         && len >= 1
         && usize::from(len) <= IDX_LEASE_MAX
         && !idx_buf_aliased(slot, epoch, buf_id)
@@ -571,7 +569,7 @@ fn js_to_uint32(x: f64) -> u32 {
         return 0;
     }
     let t = x.trunc();
-    if t >= 0.0 && t < 4294967296.0 {
+    if (0.0..4294967296.0).contains(&t) {
         return t as u32;
     }
     if t < 0.0 && t > -4294967296.0 {
@@ -579,7 +577,7 @@ fn js_to_uint32(x: f64) -> u32 {
     }
     let m = t % 4294967296.0;
     let m = if m < 0.0 { m + 4294967296.0 } else { m };
-    if m >= 4294967296.0 || m < 0.0 {
+    if !(0.0..4294967296.0).contains(&m) {
         0
     } else {
         m as u32
@@ -690,7 +688,7 @@ pub(crate) fn try_index_set(
         return None;
     };
     let narrowed = narrow_idx_value(kind, n);
-    idx_lease_set_value(slot, idx, narrowed).map(|ok| Ok(ok))
+    idx_lease_set_value(slot, idx, narrowed).map(Ok)
 }
 
 // Drops every index lease without writeback; only legal when no dirty slot is pending.
