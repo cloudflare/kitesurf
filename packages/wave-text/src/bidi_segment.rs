@@ -1905,8 +1905,8 @@ mod tests {
             if matches!(b, b'\t' | b'\n' | b'\r' | 0x0c) {
                 return k;
             }
-            let next_is_space = k + 1 == len
-                || matches!(bytes[k + 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+            let next_is_space =
+                k + 1 == len || matches!(bytes[k + 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
             if b == b' ' && next_is_space {
                 return k;
             }
@@ -2172,7 +2172,9 @@ mod tests {
             find_next_collapse_point(long_clean.as_bytes(), 0),
             long_clean.len()
         );
-        let gaps = ["  ", " \t", " \n", " \r", "\r\n", "\t\t", " \t ", " \x0c", "\x0c"];
+        let gaps = [
+            "  ", " \t", " \n", " \r", "\r\n", "\t\t", " \t ", " \x0c", "\x0c",
+        ];
         for mode in modes {
             for trim in [true, false] {
                 for &input in &fixed_inputs {

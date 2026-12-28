@@ -52,7 +52,8 @@ fn transform_and_opacity_keep_the_grid_cache() {
 fn width_change_lays_the_grid_out_again() {
     const STYLE: &str = "display: grid; grid-template-columns: repeat(4, auto); width: 300px";
     let rects = |dom: &DomHandle| {
-        ["#g", "#g > :nth-child(2)", "#g > :nth-child(4)", "#dot"].map(|selector| rect(dom, selector))
+        ["#g", "#g > :nth-child(2)", "#g > :nth-child(4)", "#dot"]
+            .map(|selector| rect(dom, selector))
     };
     let (dom, grid, _dot) = setup();
     dom.set_attribute(grid, "style", STYLE);

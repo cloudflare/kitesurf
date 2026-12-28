@@ -377,5 +377,8 @@ fn animation_range_rejects_none_keyword() {
     dom.set_inline_style_property(t, "animation-range-start", "normal", false);
     dom.set_inline_style_property(t, "animation-range-end", "cover 50%", false);
     assert_eq!(dom.inline_style_value(t, "animation-range-start"), "normal");
-    assert_eq!(dom.inline_style_value(t, "animation-range-end"), "cover 50%");
+    assert_eq!(
+        dom.inline_style_value(t, "animation-range-end"),
+        "cover 50%"
+    );
 }

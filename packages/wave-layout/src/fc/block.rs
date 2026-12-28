@@ -43,14 +43,26 @@ pub(crate) use inner::{
 };
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.
-pub(crate) fn orthogonal_fit(ctx: &LayoutCtx<'_>, sizes: IntrinsicSizes, vertical: bool, room: Option<f32>, outer: f32) -> f32 {
+pub(crate) fn orthogonal_fit(
+    ctx: &LayoutCtx<'_>,
+    sizes: IntrinsicSizes,
+    vertical: bool,
+    room: Option<f32>,
+    outer: f32,
+) -> f32 {
     let room = (room.unwrap_or_else(|| screen_extent(ctx, vertical)) - outer).max(0.0);
     sizes.max_content.min(room).max(sizes.min_content).max(0.0)
 }
 
 pub(crate) fn screen_extent(ctx: &LayoutCtx<'_>, vertical: bool) -> f32 {
     let screen = ctx.doc.map(|doc| doc.viewport());
-    screen.map_or(f32::INFINITY, |size| if vertical { size.height } else { size.width })
+    screen.map_or(f32::INFINITY, |size| {
+        if vertical {
+            size.height
+        } else {
+            size.width
+        }
+    })
 }
 
 #[rustfmt::skip]

@@ -11,12 +11,24 @@ use crate::DomHandle;
 const CASES: &[(&str, &str, &str)] = &[
     (TABLE, "colspan", "2"),
     (TABLE, "rowspan", "2"),
-    ("<table><tr><th id=x ATTR>a<th>b<tr><td>cc<td>dd<td>e</table>", "colspan", "2"),
+    (
+        "<table><tr><th id=x ATTR>a<th>b<tr><td>cc<td>dd<td>e</table>",
+        "colspan",
+        "2",
+    ),
     ("<table id=x ATTR><tr><td>a</table>", "cellpadding", "9"),
-    ("<table id=x ATTR><tr><td>a<td>b</table>", "cellspacing", "9"),
+    (
+        "<table id=x ATTR><tr><td>a<td>b</table>",
+        "cellspacing",
+        "9",
+    ),
     (SELECT, "size", "3"),
     (SELECT, "multiple", ""),
-    ("<select size=4><optgroup id=x ATTR><option>a</select>", "label", "group"),
+    (
+        "<select size=4><optgroup id=x ATTR><option>a</select>",
+        "label",
+        "group",
+    ),
     ("<input id=x ATTR>", "type", "checkbox"),
     ("<input id=x ATTR>", "size", "40"),
     ("<input id=x type=submit ATTR>", "value", "a longer label"),
@@ -28,8 +40,16 @@ const CASES: &[(&str, &str, &str)] = &[
     ("<canvas id=x ATTR></canvas>", "width", "90"),
     ("<canvas id=x ATTR></canvas>", "height", "90"),
     ("<svg id=x height=9 ATTR></svg>", "width", "90"),
-    ("<fieldset><legend id=x ATTR>a</legend>b</fieldset>", "align", "right"),
-    ("<details id=x ATTR><summary>a</summary>b</details>", "open", ""),
+    (
+        "<fieldset><legend id=x ATTR>a</legend>b</fieldset>",
+        "align",
+        "right",
+    ),
+    (
+        "<details id=x ATTR><summary>a</summary>b</details>",
+        "open",
+        "",
+    ),
     ("<img id=x ATTR>", "alt", "a picture"),
     ("<img id=x ATTR>", "title", "a picture"),
     (LIST, "start", "9"),
@@ -40,7 +60,11 @@ const CASES: &[(&str, &str, &str)] = &[
     ("<ol><li id=x ATTR>a<li>b</ol>", "type", "A"),
     // No rule here uses `:lang()`, so only layout reads this one. Japanese and Chinese can break
     // a line before a wave dash, other languages cannot.
-    ("<div id=x ATTR><p style='width:1px'>\u{3042}\u{301c}\u{3044}</p></div>", "lang", "ja"),
+    (
+        "<div id=x ATTR><p style='width:1px'>\u{3042}\u{301c}\u{3044}</p></div>",
+        "lang",
+        "ja",
+    ),
 ];
 const TABLE: &str = "<table><tr><td id=x ATTR>a<td>b<tr><td>cc<td>dd<td>e</table>";
 const SELECT: &str = "<select id=x ATTR><option>a<option>b<option>c</select>";

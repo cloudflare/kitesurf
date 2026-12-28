@@ -171,8 +171,16 @@ fn adjacent_fullwidth_punctuation_shares_half_an_em() {
     near(rect(&dom, "open")[2], 24.0, "two opening marks");
     near(rect(&dom, "clop")[2], 24.0, "closing then opening");
     near(rect(&dom, "stop")[2], 32.0, "stops do not trim");
-    near(rect(&dom, "blank")[2], 32.0, "marks around an ideographic space");
-    near(rect(&dom, "dots")[2], 48.0, "marks around a dot and a colon");
+    near(
+        rect(&dom, "blank")[2],
+        32.0,
+        "marks around an ideographic space",
+    );
+    near(
+        rect(&dom, "dots")[2],
+        48.0,
+        "marks around a dot and a colon",
+    );
     near(rect(&dom, "dotcl")[2], 32.0, "a closing mark after a dot");
     near(rect(&dom, "low")[2], 32.0, "low quotes");
     near(rect(&dom, "dotop")[2], 24.0, "colon then opening");

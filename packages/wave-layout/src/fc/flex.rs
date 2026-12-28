@@ -11,8 +11,8 @@ use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins
 use crate::fc::probe::Trial;
 use crate::fc::replaced_oof::compressed_control;
 use crate::fc::{
-    box_border_size, content_box_size, is_out_of_flow, physical_edges, rect,
-    relative_offset, union_rect, LayoutCtx,
+    box_border_size, content_box_size, is_out_of_flow, physical_edges, rect, relative_offset,
+    union_rect, LayoutCtx,
 };
 use crate::fragment::FragmentInit;
 use crate::geometry::{

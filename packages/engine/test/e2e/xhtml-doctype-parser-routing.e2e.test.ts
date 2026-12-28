@@ -146,9 +146,7 @@ async function loadIntercepted(
   await page.goto(`https://ks.invalid${path}`, { waitUntil: "load", timeout: 30_000 });
 }
 
-test("an application/xhtml+xml document uses the XML parser", async ({
-  page,
-}) => {
+test("an application/xhtml+xml document uses the XML parser", async ({ page }) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await loadIntercepted(

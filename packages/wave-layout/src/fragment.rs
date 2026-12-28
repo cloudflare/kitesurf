@@ -1427,7 +1427,8 @@ impl FragmentTree {
 
     /// Empty space below the last line of `id`, when it holds lines.
     pub fn inline_bottom_gap(&self, id: FragmentId) -> Option<f32> {
-        self.extras_of(id).and_then(|record| record.inline_bottom_gap)
+        self.extras_of(id)
+            .and_then(|record| record.inline_bottom_gap)
     }
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
@@ -2722,7 +2723,12 @@ impl FragmentTree {
         };
         let old = std::mem::replace(&mut fragment.border_rect, rect);
         let has_new_band = old.y != rect.y || old.height != rect.height;
-        if has_new_band && self.paint_stale.as_ref().is_some_and(|ids| ids.contains(&id)) {
+        if has_new_band
+            && self
+                .paint_stale
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&id))
+        {
             self.paint_stale = None;
         }
         true

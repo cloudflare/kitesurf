@@ -46,11 +46,11 @@ function parseIpv6(host: string): number[] | null {
   if (zone >= 0) text = text.slice(0, zone);
   const lastColon = text.lastIndexOf(":");
   if (lastColon >= 0 && text.includes(".", lastColon)) {
-    const tail = text.slice(lastColon + 1).split(".").map(Number);
-    if (
-      tail.length !== 4 ||
-      tail.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
-    ) {
+    const tail = text
+      .slice(lastColon + 1)
+      .split(".")
+      .map(Number);
+    if (tail.length !== 4 || tail.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
       return null;
     }
     const [a = 0, b = 0, c = 0, d = 0] = tail;

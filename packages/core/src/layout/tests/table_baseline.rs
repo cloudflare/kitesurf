@@ -604,15 +604,30 @@ fn a_row_grows_until_its_baseline_aligned_cells_fit() {
         rect(&dom, "#row").3
     };
     let cases = [
-        ("<td style='padding-top:20px'>x<td style='padding-bottom:20px'>x", 60.0),
-        ("<td style='padding-top:20px'>x<td style='padding-bottom:20px;vertical-align:top'>x", 40.0),
-        ("<td style='padding-top:20px'>x<td style='padding-bottom:20px'>", 40.0),
+        (
+            "<td style='padding-top:20px'>x<td style='padding-bottom:20px'>x",
+            60.0,
+        ),
+        (
+            "<td style='padding-top:20px'>x<td style='padding-bottom:20px;vertical-align:top'>x",
+            40.0,
+        ),
+        (
+            "<td style='padding-top:20px'>x<td style='padding-bottom:20px'>",
+            40.0,
+        ),
         ("<td>x<td style='height:40px'>", 40.0),
-        ("<td style='padding-top:20px'>x<td style='height:40px'>x", 40.0),
+        (
+            "<td style='padding-top:20px'>x<td style='height:40px'>x",
+            40.0,
+        ),
     ];
     for (cells, expected) in cases {
         let got = row_height(cells);
-        assert!(close(got, expected), "{cells}: got {got}, expected {expected}");
+        assert!(
+            close(got, expected),
+            "{cells}: got {got}, expected {expected}"
+        );
     }
     let with_block = row_height("<td>x<td><div style='height:60px;width:9px'></div>");
     assert!(
@@ -843,10 +858,26 @@ fn an_inline_table_baseline_is_the_bottom_of_its_first_row_content() {
          <div id=e style='display:flow-root'><u><table style='display:inline-table'>\
          <tr><td></table></u><span id=q class=probe></span></div>",
     );
-    assert!(close(rect(&dom, "#p").1, 23.0), "baseline: {:?}", rect(&dom, "#p"));
-    assert!(close(rect(&dom, "#d").3, 27.0), "line height: {:?}", rect(&dom, "#d"));
-    assert!(close(rect(&dom, "#u").1, 6.0), "underline top: {:?}", rect(&dom, "#u"));
-    assert!(close(rect(&dom, "#e").3, 20.0), "empty table line: {:?}", rect(&dom, "#e"));
+    assert!(
+        close(rect(&dom, "#p").1, 23.0),
+        "baseline: {:?}",
+        rect(&dom, "#p")
+    );
+    assert!(
+        close(rect(&dom, "#d").3, 27.0),
+        "line height: {:?}",
+        rect(&dom, "#d")
+    );
+    assert!(
+        close(rect(&dom, "#u").1, 6.0),
+        "underline top: {:?}",
+        rect(&dom, "#u")
+    );
+    assert!(
+        close(rect(&dom, "#e").3, 20.0),
+        "empty table line: {:?}",
+        rect(&dom, "#e")
+    );
 }
 
 #[test]

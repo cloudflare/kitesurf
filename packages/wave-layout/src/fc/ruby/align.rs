@@ -28,7 +28,11 @@ struct NestedColumn {
 fn nested_column(fragments: &FragmentTree, id: FragmentId) -> Option<NestedColumn> {
     let is_spread = fragments.ruby_extents(id)?.is_spread;
     let mut parts = fragments.children(id);
-    Some(NestedColumn { base: parts.next()?, note: parts.next()?, is_spread })
+    Some(NestedColumn {
+        base: parts.next()?,
+        note: parts.next()?,
+        is_spread,
+    })
 }
 
 fn run_glyphs(fragments: &FragmentTree, start: u32, len: u32) -> &[FragmentGlyph] {
@@ -51,7 +55,12 @@ impl PartChars {
         for item in fragment_items(ctx, frag) {
             let from = self.chars.len();
             match item {
-                LineItem::TextRun { node_id, glyph_start, glyph_len, .. } if !in_object => {
+                LineItem::TextRun {
+                    node_id,
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } if !in_object => {
                     let text = node_id.and_then(|node| ctx.doc.and_then(|doc| doc.text(node)));
                     let glyphs = run_glyphs(ctx.fragments, glyph_start, glyph_len);
                     self.chars.extend(glyphs.iter().map(|glyph| {
@@ -81,7 +90,13 @@ impl PartChars {
     fn gaps(&self) -> (Vec<ItemGaps>, usize) {
         let gaps = gaps_in(&self.chars);
         let count = count_gaps(&gaps);
-        (self.runs.iter().map(|&(from, to)| gaps[from..to].to_vec()).collect(), count)
+        (
+            self.runs
+                .iter()
+                .map(|&(from, to)| gaps[from..to].to_vec())
+                .collect(),
+            count,
+        )
     }
 }
 
@@ -97,19 +112,39 @@ struct StretchMarks {
 
 impl StretchMarks {
     /// Add the content of `frag`, which starts at `origin`. `added` is the space before it.
-    fn add(&mut self, fragments: &FragmentTree, frag: FragmentId, origin: f32, gaps: &mut std::slice::Iter<'_, ItemGaps>, added: &mut f32) {
+    fn add(
+        &mut self,
+        fragments: &FragmentTree,
+        frag: FragmentId,
+        origin: f32,
+        gaps: &mut std::slice::Iter<'_, ItemGaps>,
+        added: &mut f32,
+    ) {
         let Some(fragment) = fragments.get(frag) else {
             return;
         };
-        for item in fragments.lines_for(fragment).iter().flat_map(|line| fragments.line_items(line)) {
+        for item in fragments
+            .lines_for(fragment)
+            .iter()
+            .flat_map(|line| fragments.line_items(line))
+        {
             let Some(gaps_here) = gaps.next() else {
                 return;
             };
             match item {
-                LineItem::TextRun { x, y, glyph_start, glyph_len, .. } => {
+                LineItem::TextRun {
+                    x,
+                    y,
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } => {
                     let mut pen = origin + if self.vertical { *y } else { *x };
                     self.points.push((pen, *added));
-                    for (glyph, &gap) in run_glyphs(fragments, *glyph_start, *glyph_len).iter().zip(gaps_here) {
+                    for (glyph, &gap) in run_glyphs(fragments, *glyph_start, *glyph_len)
+                        .iter()
+                        .zip(gaps_here)
+                    {
                         pen += glyph.advance;
                         *added += self.per_gap * count_gaps(&[gap]) as f32;
                         self.points.push((pen, *added));
@@ -152,21 +187,32 @@ impl StretchMarks {
             return self.target;
         }
         let index = self.points.partition_point(|point| point.0 <= x + SLACK);
-        x + self.offset + index.checked_sub(1).map_or(0.0, |index| self.points[index].1)
+        x + self.offset
+            + index
+                .checked_sub(1)
+                .map_or(0.0, |index| self.points[index].1)
     }
 }
 
 /// The size of a fragment along the line.
 fn line_size(fragments: &FragmentTree, id: FragmentId, vertical: bool) -> f32 {
     fragments.get(id).map_or(0.0, |fragment| {
-        if vertical { fragment.border_rect.height } else { fragment.border_rect.width }
+        if vertical {
+            fragment.border_rect.height
+        } else {
+            fragment.border_rect.width
+        }
     })
 }
 
 fn set_line_size(fragments: &mut FragmentTree, id: FragmentId, size: f32, vertical: bool) {
     if let Some(fragment) = fragments.get_mut(id) {
         let rect = &mut fragment.border_rect;
-        *if vertical { &mut rect.height } else { &mut rect.width } = size;
+        *if vertical {
+            &mut rect.height
+        } else {
+            &mut rect.width
+        } = size;
     }
 }
 
@@ -221,16 +267,35 @@ impl Stretch {
         let gaps = self.gaps.next().unwrap_or_default();
         match item {
             LineItem::InlineBoxDecoration { rect, .. } => {
-                let (pos, size) = if vertical { (&mut rect.y, &mut rect.height) } else { (&mut rect.x, &mut rect.width) };
+                let (pos, size) = if vertical {
+                    (&mut rect.y, &mut rect.height)
+                } else {
+                    (&mut rect.x, &mut rect.width)
+                };
                 let old = from + *pos;
                 let start = self.marks.at(old, false);
-                let end = if *size > 0.0 || self.marks.is_flat() { self.marks.at(old + *size, true) } else { start };
+                let end = if *size > 0.0 || self.marks.is_flat() {
+                    self.marks.at(old + *size, true)
+                } else {
+                    start
+                };
                 *pos = start - to;
                 *size = end - start;
             }
-            LineItem::TextRun { x, y, width, glyph_start, glyph_len, .. } => {
+            LineItem::TextRun {
+                x,
+                y,
+                width,
+                glyph_start,
+                glyph_len,
+                ..
+            } => {
                 *if vertical { y } else { x } += from - to + self.marks.offset + self.added;
-                self.trailing = if gaps.last().is_some_and(|gap| gap.1) { self.marks.per_gap } else { 0.0 };
+                self.trailing = if gaps.last().is_some_and(|gap| gap.1) {
+                    self.marks.per_gap
+                } else {
+                    0.0
+                };
                 let count = count_gaps(&gaps);
                 if count == 0 || self.marks.per_gap == 0.0 {
                     return;
@@ -250,7 +315,9 @@ impl Stretch {
                 let pos = if vertical { y } else { x };
                 self.trailing = 0.0;
                 let shift = match nested_column(ctx.fragments, *fragment_id) {
-                    Some(column) => self.move_column(ctx, *fragment_id, &column, from + *pos) - to - *pos,
+                    Some(column) => {
+                        self.move_column(ctx, *fragment_id, &column, from + *pos) - to - *pos
+                    }
                     None => from - to + self.marks.offset + self.added,
                 };
                 *pos += shift;
@@ -262,10 +329,18 @@ impl Stretch {
     /// Stretch the column that starts at `old` and return where it starts now. Its annotation
     /// takes the space inside the base's text, but not the space around that text.
     #[inline(never)]
-    fn move_column(&mut self, ctx: &mut LayoutCtx<'_>, id: FragmentId, column: &NestedColumn, old: f32) -> f32 {
+    fn move_column(
+        &mut self,
+        ctx: &mut LayoutCtx<'_>,
+        id: FragmentId,
+        column: &NestedColumn,
+        old: f32,
+    ) -> f32 {
         let vertical = self.marks.vertical;
         let start = self.marks.at(old, false);
-        let end = self.marks.at(old + line_size(ctx.fragments, id, vertical), true);
+        let end = self
+            .marks
+            .at(old + line_size(ctx.fragments, id, vertical), true);
         let before = self.added;
         self.apply(ctx, column.base, (old, start));
         let inside = self.added - before - self.trailing;
@@ -273,11 +348,21 @@ impl Stretch {
             set_line_size(ctx.fragments, part, (end - start).max(0.0), vertical);
         }
         let boxes = ctx.boxes;
-        let style = ctx.fragments.get(id).and_then(|fragment| boxes.style(fragment.box_id));
+        let style = ctx
+            .fragments
+            .get(id)
+            .and_then(|fragment| boxes.style(fragment.box_id));
         if let Some(style) = style.filter(|_| inside > 0.0) {
             let natural = line_size(ctx.fragments, column.note, vertical);
             let limit = font_size(ctx, column.note);
-            align_fragment(ctx, column.note, (natural + inside, natural), PartAlign::Ruby(style.ruby_align()), limit, Sides::new(style));
+            align_fragment(
+                ctx,
+                column.note,
+                (natural + inside, natural),
+                PartAlign::Ruby(style.ruby_align()),
+                limit,
+                Sides::new(style),
+            );
             set_line_size(ctx.fragments, column.note, natural + inside, vertical);
         }
         start
@@ -286,18 +371,43 @@ impl Stretch {
 
 fn font_size(ctx: &LayoutCtx<'_>, id: FragmentId) -> f32 {
     let fragment = ctx.fragments.get(id);
-    fragment.and_then(|fragment| ctx.boxes.style(fragment.box_id)).map_or(0.0, |style| style.font_size)
+    fragment
+        .and_then(|fragment| ctx.boxes.style(fragment.box_id))
+        .map_or(0.0, |style| style.font_size)
 }
 
 /// Spread the content of a part over `target`. It is `natural` wide. Around content that takes
 /// space inside, `space-around` leaves at most `edge_limit` on each side.
-pub(super) fn align_fragment(ctx: &mut LayoutCtx<'_>, frag: FragmentId, (target, natural): (f32, f32), align: PartAlign, edge_limit: f32, sides: Sides) {
-    align_with_oofs(ctx, frag, (target, natural), align, edge_limit, sides, usize::MAX);
+pub(super) fn align_fragment(
+    ctx: &mut LayoutCtx<'_>,
+    frag: FragmentId,
+    (target, natural): (f32, f32),
+    align: PartAlign,
+    edge_limit: f32,
+    sides: Sides,
+) {
+    align_with_oofs(
+        ctx,
+        frag,
+        (target, natural),
+        align,
+        edge_limit,
+        sides,
+        usize::MAX,
+    );
 }
 
 /// The same, and move the out-of-flow boxes of the part along. They are the ones from
 /// `first_oof` on that count from `frag`.
-pub(super) fn align_with_oofs(ctx: &mut LayoutCtx<'_>, frag: FragmentId, (target, natural): (f32, f32), align: PartAlign, edge_limit: f32, sides: Sides, first_oof: usize) {
+pub(super) fn align_with_oofs(
+    ctx: &mut LayoutCtx<'_>,
+    frag: FragmentId,
+    (target, natural): (f32, f32),
+    align: PartAlign,
+    edge_limit: f32,
+    sides: Sides,
+    first_oof: usize,
+) {
     let extra = (target - natural).max(0.0);
     let mut chars = PartChars::default();
     chars.add(ctx, frag, false);
@@ -325,14 +435,38 @@ pub(super) fn align_with_oofs(ctx: &mut LayoutCtx<'_>, frag: FragmentId, (target
     };
     // The content of a right-to-left part starts at the inline end, so the space beside it
     // moves it back toward the start instead of forward.
-    let offset = if is_rtl && !matches!(align, PartAlign::Ruby(RubyAlign::Start)) { inset - extra } else { inset };
-    let mut marks = StretchMarks { points: Vec::new(), offset, per_gap, target, vertical: sides.vertical };
+    let offset = if is_rtl && !matches!(align, PartAlign::Ruby(RubyAlign::Start)) {
+        inset - extra
+    } else {
+        inset
+    };
+    let mut marks = StretchMarks {
+        points: Vec::new(),
+        offset,
+        per_gap,
+        target,
+        vertical: sides.vertical,
+    };
     marks.add(ctx.fragments, frag, 0.0, &mut gaps.iter(), &mut 0.0);
-    for candidate in ctx.oof_candidates.iter_mut().skip(first_oof).filter(|candidate| candidate.origin == Some(frag)) {
+    for candidate in ctx
+        .oof_candidates
+        .iter_mut()
+        .skip(first_oof)
+        .filter(|candidate| candidate.origin == Some(frag))
+    {
         let place = &mut candidate.static_pos;
-        let pos = if sides.vertical { &mut place.y } else { &mut place.x };
+        let pos = if sides.vertical {
+            &mut place.y
+        } else {
+            &mut place.x
+        };
         *pos = marks.place_of(*pos);
     }
-    let mut stretch = Stretch { marks, gaps: gaps.into_iter(), added: 0.0, trailing: 0.0 };
+    let mut stretch = Stretch {
+        marks,
+        gaps: gaps.into_iter(),
+        added: 0.0,
+        trailing: 0.0,
+    };
     stretch.apply(ctx, frag, (0.0, 0.0));
 }

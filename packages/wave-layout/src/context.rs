@@ -700,7 +700,9 @@ impl ConstraintSpace {
     }
     /// Set one rare field, allocating storage only for a non-default value.
     pub(crate) fn rare_mut(&mut self) -> &mut ConstraintSpaceRare {
-        let rare = self.rare.get_or_insert_with(|| Rc::new(ConstraintSpaceRare::default()));
+        let rare = self
+            .rare
+            .get_or_insert_with(|| Rc::new(ConstraintSpaceRare::default()));
         Rc::make_mut(rare)
     }
     fn rare_eq(&self, other: &Self) -> bool {
@@ -1016,7 +1018,11 @@ impl ConstraintSpace {
             || self.fixed_block.is_some()
             || self.replaced_block.is_some()
             || self.content_sized.is_some();
-        let block = if uses_block { self.available.block } else { 0.0 };
+        let block = if uses_block {
+            self.available.block
+        } else {
+            0.0
+        };
         mix(canonical_f32_bits(block));
         for value in [
             self.pct_inline,
@@ -1468,8 +1474,9 @@ impl Hasher for KeyHasher {
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, KeyHasher, MarginStrut,
-        OofStaticPosition, OuterHeights, Rc, SharedSpaces, SubgridGaps, SubgridTracks, clamp_band,
+        Arc, ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, KeyHasher,
+        MarginStrut, OofStaticPosition, OuterHeights, Rc, SharedSpaces, SubgridGaps, SubgridTracks,
+        clamp_band,
     };
     use crate::geometry::{
         Direction, LogicalPoint, LogicalRect, LogicalSize, PhysicalSize, WritingMode,
@@ -1983,11 +1990,17 @@ mod tests {
         assert_eq!(left.constraint_hash(), right.constraint_hash());
 
         let mut other = left.clone();
-        assert!(Rc::ptr_eq(left.rare.as_ref().unwrap(), other.rare.as_ref().unwrap()));
+        assert!(Rc::ptr_eq(
+            left.rare.as_ref().unwrap(),
+            other.rare.as_ref().unwrap()
+        ));
         other.set_trim_end(true);
         assert!(!left.trim_end);
         assert!(other.trim_end);
-        assert!(!Rc::ptr_eq(left.rare.as_ref().unwrap(), other.rare.as_ref().unwrap()));
+        assert!(!Rc::ptr_eq(
+            left.rare.as_ref().unwrap(),
+            other.rare.as_ref().unwrap()
+        ));
         assert_ne!(left, other);
         assert_ne!(left.shared_hash(false), other.shared_hash(false));
 

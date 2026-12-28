@@ -60,7 +60,13 @@ pub(crate) fn start_side_from(horizontal: bool, at_end: bool) -> PhysSide {
 /// The physical indices of the inline start, inline end, block start and block end sides.
 #[inline]
 pub(crate) fn side_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
-    let probe = PhysicalEdges { top: 0.0, right: 1.0, bottom: 2.0, left: 3.0 }.to_logical(mode, dir);
+    let probe = PhysicalEdges {
+        top: 0.0,
+        right: 1.0,
+        bottom: 2.0,
+        left: 3.0,
+    }
+    .to_logical(mode, dir);
     (
         probe.inline_start as usize,
         probe.inline_end as usize,

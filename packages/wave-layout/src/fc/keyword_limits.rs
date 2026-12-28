@@ -69,7 +69,8 @@ fn edges(style: &BoxStyle, inline: bool, basis: Option<f32>) -> f32 {
     } else {
         [1, 3]
     };
-    let side = |i: usize| style.padding()[i].resolve_or_zero(basis).max(0.0) + style.border[i].max(0.0);
+    let side =
+        |i: usize| style.padding()[i].resolve_or_zero(basis).max(0.0) + style.border[i].max(0.0);
     side(sides[0]) + side(sides[1])
 }
 
@@ -148,8 +149,7 @@ impl LayoutCtx<'_> {
         let space = if space.writing_mode.is_vertical() == style.writing_mode.is_vertical() {
             space
         } else {
-            local_space =
-                super::block::reproject_space(space, style.writing_mode, style.direction);
+            local_space = super::block::reproject_space(space, style.writing_mode, style.direction);
             &local_space
         };
         let basis = space.pct_inline.or(Some(space.available.inline));
@@ -182,12 +182,19 @@ impl LayoutCtx<'_> {
         style: &mut BoxStyle,
         space: &ConstraintSpace,
     ) {
-        let is_table = self.boxes.get(id).is_some_and(|node| node.kind == BoxKind::Table);
+        let is_table = self
+            .boxes
+            .get(id)
+            .is_some_and(|node| node.kind == BoxKind::Table);
         if is_table || !has_block_limits(style) {
             return;
         }
         let border_box = self.content_height(id, style, space);
-        let edges = edges(style, false, space.pct_inline.or(Some(space.available.inline)));
+        let edges = edges(
+            style,
+            false,
+            space.pct_inline.or(Some(space.available.inline)),
+        );
         let height = length(style, (border_box - edges).max(0.0), edges);
         let resolved = limits(style, false).map(|value| {
             if is_content_size(value) {
@@ -247,7 +254,11 @@ impl LayoutCtx<'_> {
         {
             return sizes;
         }
-        if style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_))) {
+        if style
+            .padding()
+            .iter()
+            .any(|value| !matches!(value, LengthPct::Px(_)))
+        {
             self.reads_room = true;
         }
         let content = self.content_sizes(id, space);

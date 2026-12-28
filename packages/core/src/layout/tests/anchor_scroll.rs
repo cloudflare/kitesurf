@@ -50,12 +50,21 @@ fn an_anchored_box_follows_its_anchor_scrolling() {
     let after = client_origin(&dom, t);
     assert!(close(after.1, before.1 - 30.0), "{after:?}");
     assert!(close(after.0, before.0), "{after:?}");
-    assert_eq!(dom.element_from_point(after.0 + 5.0, after.1 + 5.0), t as i32);
-    assert_ne!(dom.element_from_point(before.0 + 5.0, before.1 + 5.0), t as i32);
+    assert_eq!(
+        dom.element_from_point(after.0 + 5.0, after.1 + 5.0),
+        t as i32
+    );
+    assert_ne!(
+        dom.element_from_point(before.0 + 5.0, before.1 + 5.0),
+        t as i32
+    );
     assert!(dom.write_scroll_offset(sc, 0.0, 0.0).is_some());
     dom.resolve_layout();
     let back = client_origin(&dom, t);
-    assert!(close(back.0, before.0) && close(back.1, before.1), "{back:?}");
+    assert!(
+        close(back.0, before.0) && close(back.1, before.1),
+        "{back:?}"
+    );
 }
 
 #[test]
@@ -81,7 +90,10 @@ body { margin: 0 }
 
 #[test]
 fn a_positioned_box_without_an_anchor_does_not_move() {
-    let html = PAGE.replace("top: anchor(bottom); left: anchor(left);", "top: 10px; left: 10px;");
+    let html = PAGE.replace(
+        "top: anchor(bottom); left: anchor(left);",
+        "top: 10px; left: 10px;",
+    );
     let dom = laid_out(&html);
     let sc = query_selector_id(&dom, "#sc");
     let t = query_selector_id(&dom, "#t");
@@ -98,7 +110,9 @@ fn an_anchored_box_keeps_its_own_text_and_grid() {
         let dom = laid_out(html);
         let doc = dom.doc_for_test().borrow();
         let fragments = doc.layout.fragments();
-        let node = dom.resolve_node_id(query_selector_id(&dom, "#t")).expect("node");
+        let node = dom
+            .resolve_node_id(query_selector_id(&dom, "#t"))
+            .expect("node");
         let id = fragments.fragments_for_node(node)[0];
         let payload = fragments.get(id).expect("fragment").payload();
         std::mem::discriminant(&payload)

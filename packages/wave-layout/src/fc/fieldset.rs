@@ -103,16 +103,30 @@ pub(crate) fn prepare_legend(
     let margin = fragment_ref.margin(ctx.fragments);
     let style = ctx.boxes.style(legend)?;
     let (block_size, block_end_margin) = if mode.is_vertical() {
-        (rect.width, if mode.starts_right() { margin.left } else { margin.right })
+        (
+            rect.width,
+            if mode.starts_right() {
+                margin.left
+            } else {
+                margin.right
+            },
+        )
     } else {
         (rect.height, margin.bottom)
     };
-    let (inline_start, inline_end) = if mode.is_vertical() { (0usize, 2usize) } else { (3usize, 1usize) };
+    let (inline_start, inline_end) = if mode.is_vertical() {
+        (0usize, 2usize)
+    } else {
+        (3usize, 1usize)
+    };
     Some(Legend {
         fragment,
         inset: content_inset(border_block, block_size, block_end_margin),
         margin,
-        is_auto: [style.margin[inline_start].is_auto(), style.margin[inline_end].is_auto()],
+        is_auto: [
+            style.margin[inline_start].is_auto(),
+            style.margin[inline_end].is_auto(),
+        ],
     })
 }
 
@@ -168,9 +182,17 @@ impl Legend {
         };
         let vertical = mode.is_vertical();
         let (legend_inline, start_margin, end_margin) = if vertical {
-            (legend.border_rect.height, self.margin.top, self.margin.bottom)
+            (
+                legend.border_rect.height,
+                self.margin.top,
+                self.margin.bottom,
+            )
         } else {
-            (legend.border_rect.width, self.margin.left, self.margin.right)
+            (
+                legend.border_rect.width,
+                self.margin.left,
+                self.margin.right,
+            )
         };
         let free = content_inline - legend_inline;
         let offset = if is_align("center") {

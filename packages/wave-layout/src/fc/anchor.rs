@@ -378,7 +378,9 @@ impl Anchors {
 
     /// The default anchor's fragment and the axes it placed the box in, when any.
     pub(crate) fn link(&self) -> Option<(FragmentId, u8)> {
-        self.anchor.filter(|_| self.axes != 0).map(|a| (a, self.axes))
+        self.anchor
+            .filter(|_| self.axes != 0)
+            .map(|a| (a, self.axes))
     }
 }
 

@@ -4,11 +4,7 @@
 
 import { afterEach, expect, it } from "vitest";
 import type { DocumentImpl } from "../src/document.js";
-import {
-  COMMENT_NODE,
-  DOCTYPE_NODE,
-  PROCESSING_INSTRUCTION_NODE,
-} from "../src/constants.js";
+import { COMMENT_NODE, DOCTYPE_NODE, PROCESSING_INSTRUCTION_NODE } from "../src/constants.js";
 import type * as Idl from "../src/idl/types.generated.js";
 import { linkLoadFired, resetRegistries } from "../src/registries.js";
 import { isValidXmlName, validateAndExtract } from "../src/util/validation.js";

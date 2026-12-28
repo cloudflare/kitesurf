@@ -108,7 +108,10 @@ export function frameStepOwner(step: NavigationHistoryEntry): string | undefined
   return stepOwnerFrames.get(step);
 }
 
-export function setNestedFrameStep(step: NavigationHistoryEntry, transition: NestedFrameStep): void {
+export function setNestedFrameStep(
+  step: NavigationHistoryEntry,
+  transition: NestedFrameStep,
+): void {
   nestedFrameSteps.set(step, transition);
 }
 

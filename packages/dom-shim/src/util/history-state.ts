@@ -70,8 +70,7 @@ function primitiveCell(value: unknown): Cell {
 }
 
 function objectCell(value: object, put: Put): Cell {
-  const members = (): Members =>
-    Object.entries(value).map(([key, member]) => [key, put(member)]);
+  const members = (): Members => Object.entries(value).map(([key, member]) => [key, put(member)]);
   if (Array.isArray(value)) return ["array", value.length, members()];
   if (value instanceof Map) {
     return ["map", Array.from(value, ([k, v]): [number, number] => [put(k), put(v)])];

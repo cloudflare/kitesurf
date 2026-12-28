@@ -66,12 +66,19 @@ pub(super) enum BaseContent {
 
 /// Whether the annotation of a column has text or a box in it.
 pub(super) fn has_annotation(ctx: &LayoutCtx<'_>, column: BoxId) -> bool {
-    let mut stack: Vec<BoxId> = column_parts(ctx.boxes, column).map(|(_, note)| note).into_iter().collect();
+    let mut stack: Vec<BoxId> = column_parts(ctx.boxes, column)
+        .map(|(_, note)| note)
+        .into_iter()
+        .collect();
     while let Some(id) = stack.pop() {
         for child in ctx.boxes.children(id) {
             match ctx.boxes.get(child).map(|node| node.kind) {
                 Some(BoxKind::Text) => {
-                    if ctx.box_text(child).chars().any(|ch| !ch.is_ascii_whitespace()) {
+                    if ctx
+                        .box_text(child)
+                        .chars()
+                        .any(|ch| !ch.is_ascii_whitespace())
+                    {
                         return true;
                     }
                 }
@@ -86,10 +93,23 @@ pub(super) fn has_annotation(ctx: &LayoutCtx<'_>, column: BoxId) -> bool {
 
 /// The characters that stand for a column's base in the text around it. A box in the base, or a
 /// base without content, counts as an object character.
-pub(super) fn base_text_ends(ctx: &LayoutCtx<'_>, column: BoxId, keeps_space: bool) -> BaseTextEnds {
-    let mut ends = BaseTextEnds { first: OBJECT, last: OBJECT, single: true, space_after: false, content: BaseContent::Nothing };
+pub(super) fn base_text_ends(
+    ctx: &LayoutCtx<'_>,
+    column: BoxId,
+    keeps_space: bool,
+) -> BaseTextEnds {
+    let mut ends = BaseTextEnds {
+        first: OBJECT,
+        last: OBJECT,
+        single: true,
+        space_after: false,
+        content: BaseContent::Nothing,
+    };
     let mut count = 0usize;
-    let mut stack: Vec<BoxId> = column_parts(ctx.boxes, column).map(|(base, _)| base).into_iter().collect();
+    let mut stack: Vec<BoxId> = column_parts(ctx.boxes, column)
+        .map(|(base, _)| base)
+        .into_iter()
+        .collect();
     while let Some(id) = stack.pop() {
         let Some(node) = ctx.boxes.get(id) else {
             continue;
@@ -104,10 +124,19 @@ pub(super) fn base_text_ends(ctx: &LayoutCtx<'_>, column: BoxId, keeps_space: bo
             note_base_char(&mut ends, &mut count, OBJECT, false);
             continue;
         }
-        let collapses = ctx.boxes.style_by_id(node.style_id).white_space.collapses_spaces();
+        let collapses = ctx
+            .boxes
+            .style_by_id(node.style_id)
+            .white_space
+            .collapses_spaces();
         for ch in ctx.box_text(id).chars() {
             let space = collapses && matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c');
-            let dropped = space && if count == 0 { !keeps_space } else { ends.space_after };
+            let dropped = space
+                && if count == 0 {
+                    !keeps_space
+                } else {
+                    ends.space_after
+                };
             if !dropped {
                 note_base_char(&mut ends, &mut count, if space { ' ' } else { ch }, space);
             }
@@ -132,14 +161,22 @@ fn note_base_char(ends: &mut BaseTextEnds, count: &mut usize, ch: char, space: b
 }
 
 /// Border, padding and margin of an annotation, in the order over, end, under, start.
-fn annotation_edges(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> ([f32; 4], [f32; 4]) {
+fn annotation_edges(
+    ctx: &LayoutCtx<'_>,
+    id: BoxId,
+    space: &ConstraintSpace,
+) -> ([f32; 4], [f32; 4]) {
     let Some(style) = ctx.boxes.style(id) else {
         return ([0.0; 4], [0.0; 4]);
     };
     let sides = Sides::new(style);
     let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
-    let margin = style.margin.map(|value| value.resolve(Some(basis)).unwrap_or(0.0));
-    let mut inner = style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
+    let margin = style
+        .margin
+        .map(|value| value.resolve(Some(basis)).unwrap_or(0.0));
+    let mut inner = style
+        .padding()
+        .map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
     for (side, border) in inner.iter_mut().zip(style.border) {
         *side += border.max(0.0);
     }
@@ -147,7 +184,12 @@ fn annotation_edges(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) -> 
 }
 
 /// Widths of a column's base and of its annotation with its margins.
-fn natural_widths(ctx: &mut LayoutCtx<'_>, base: BoxId, text: BoxId, space: &ConstraintSpace) -> (f32, f32) {
+fn natural_widths(
+    ctx: &mut LayoutCtx<'_>,
+    base: BoxId,
+    text: BoxId,
+    space: &ConstraintSpace,
+) -> (f32, f32) {
     let (margin, _) = annotation_edges(ctx, text, space);
     let base_width = ctx.measure_intrinsic(base, space).max_content;
     let text_width = ctx.measure_intrinsic(text, space).max_content + margin[1] + margin[3];
@@ -163,7 +205,13 @@ pub(super) struct Neighbour {
 
 /// How far a column's annotation reaches over the text before and after the column: the space it
 /// leaves beside the base, up to what `ruby-overhang` lets the text there give.
-pub(super) fn overhang(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &ConstraintSpace, before: Neighbour, after: Neighbour) -> (f32, f32) {
+pub(super) fn overhang(
+    ctx: &mut LayoutCtx<'_>,
+    column: BoxId,
+    space: &ConstraintSpace,
+    before: Neighbour,
+    after: Neighbour,
+) -> (f32, f32) {
     let _tab_guard = TabOriginGuard::new(space.tab_origin);
     let Some((base, text)) = column_parts(ctx.boxes, column) else {
         return (0.0, 0.0);
@@ -173,11 +221,26 @@ pub(super) fn overhang(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &Constrain
     if base_width <= 0.0 || extra <= 0.0 {
         return (0.0, 0.0);
     }
-    let half = ctx.boxes.style(text).map_or(0.0, |style| (style.font_size * 0.5).floor());
-    let (align, over_text) = ctx.boxes.style(column).map_or((RubyAlign::SpaceAround, true), |style| {
-        (style.ruby_align(), style.ruby_overhang() == RubyOverhang::Auto)
-    });
-    let limit = |side: Neighbour| if over_text { half.min(side.run * 0.5) } else { side.blank };
+    let half = ctx
+        .boxes
+        .style(text)
+        .map_or(0.0, |style| (style.font_size * 0.5).floor());
+    let (align, over_text) =
+        ctx.boxes
+            .style(column)
+            .map_or((RubyAlign::SpaceAround, true), |style| {
+                (
+                    style.ruby_align(),
+                    style.ruby_overhang() == RubyOverhang::Auto,
+                )
+            });
+    let limit = |side: Neighbour| {
+        if over_text {
+            half.min(side.run * 0.5)
+        } else {
+            side.blank
+        }
+    };
     let (start, end) = match align {
         RubyAlign::Start => (0.0, extra),
         RubyAlign::Center => (extra * 0.5, extra * 0.5),
@@ -196,7 +259,11 @@ pub(super) fn overhang(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &Constrain
 
 /// The number of places in a column's base that grow when its line is justified. A base under a
 /// wider annotation is spread already, so it has none and keeps its size.
-pub(super) fn justified_gaps(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &ConstraintSpace) -> Option<usize> {
+pub(super) fn justified_gaps(
+    ctx: &mut LayoutCtx<'_>,
+    column: BoxId,
+    space: &ConstraintSpace,
+) -> Option<usize> {
     let _tab_guard = TabOriginGuard::new(space.tab_origin);
     let (base, text) = column_parts(ctx.boxes, column)?;
     let (base_width, text_width) = natural_widths(ctx, base, text, space);
@@ -204,7 +271,9 @@ pub(super) fn justified_gaps(ctx: &mut LayoutCtx<'_>, column: BoxId, space: &Con
 }
 
 fn count_gaps(gaps: &[(bool, bool)]) -> usize {
-    gaps.iter().map(|&(before, after)| usize::from(before) + usize::from(after)).sum()
+    gaps.iter()
+        .map(|&(before, after)| usize::from(before) + usize::from(after))
+        .sum()
 }
 
 fn push_base_char(text: &mut Vec<char>, ch: char, collapses: bool, keeps_first_space: bool) {
@@ -224,7 +293,11 @@ fn base_gaps(ctx: &mut LayoutCtx<'_>, base: BoxId, space: &ConstraintSpace) -> u
             continue;
         };
         if node.kind == BoxKind::Text {
-            let collapses = ctx.boxes.style_by_id(node.style_id).white_space.collapses_spaces();
+            let collapses = ctx
+                .boxes
+                .style_by_id(node.style_id)
+                .white_space
+                .collapses_spaces();
             for ch in ctx.box_text(id).chars() {
                 push_base_char(&mut text, ch, collapses, space.ruby_keeps_space);
             }
@@ -289,21 +362,37 @@ impl Sides {
     }
 
     fn block(self, rect: PhysicalRect) -> f32 {
-        if self.vertical { rect.width } else { rect.height }
+        if self.vertical {
+            rect.width
+        } else {
+            rect.height
+        }
     }
 
     fn set_block(self, rect: &mut PhysicalRect, size: f32) {
-        if self.vertical { rect.width = size } else { rect.height = size }
+        if self.vertical {
+            rect.width = size
+        } else {
+            rect.height = size
+        }
     }
 
     /// Turns a distance from the physical start into one from the over side, and back.
     fn from_over(self, start: f32, size: f32, total: f32) -> f32 {
-        if self.over_is_right { total - start - size } else { start }
+        if self.over_is_right {
+            total - start - size
+        } else {
+            start
+        }
     }
 
     /// Turns a baseline measured from the block-start side into one from the over side, and back.
     fn flip_baseline(self, baseline: f32, total: f32) -> f32 {
-        if self.starts_over { baseline } else { total - baseline }
+        if self.starts_over {
+            baseline
+        } else {
+            total - baseline
+        }
     }
 
     /// Distance of a fragment's baseline from its over side.
@@ -314,7 +403,11 @@ impl Sides {
 
     /// The extents of a font around the baseline that lines in this mode use.
     fn split(self, (over, under): (f32, f32)) -> (f32, f32) {
-        if self.central { crate::fc::inline::central_split(over, under) } else { (over, under) }
+        if self.central {
+            crate::fc::inline::central_split(over, under)
+        } else {
+            (over, under)
+        }
     }
 
     /// The over, inline-end, under and inline-start side of `[top, right, bottom, left]`.
@@ -328,14 +421,23 @@ impl Sides {
 
     fn place(self, rect: &mut PhysicalRect, inline: f32, over: f32, total: f32) {
         let block = self.from_over(over, self.block(*rect), total);
-        (rect.x, rect.y) = if self.vertical { (block, inline) } else { (inline, block) };
+        (rect.x, rect.y) = if self.vertical {
+            (block, inline)
+        } else {
+            (inline, block)
+        };
     }
 }
 
 /// How far the em box of a font reaches over and under its baseline, at most as far as the
 /// font's own ascent and descent. The central baseline is
 /// halfway, so there the two halves need no rounding.
-pub(super) fn em_box(fonts: &wave_text::fonts::FontRegistry, font: wave_text::fonts::FontId, size: f32, central: bool) -> (f32, f32) {
+pub(super) fn em_box(
+    fonts: &wave_text::fonts::FontRegistry,
+    font: wave_text::fonts::FontId,
+    size: f32,
+    central: bool,
+) -> (f32, f32) {
     if central {
         return (size * 0.5, size * 0.5);
     }
@@ -360,7 +462,12 @@ fn content_em_box(ctx: &LayoutCtx<'_>, frag: FragmentId, sides: Sides) -> Option
     let mut found = false;
     for item in &items {
         match item {
-            LineItem::TextRun { font_id, font_size_px, width, .. } => {
+            LineItem::TextRun {
+                font_id,
+                font_size_px,
+                width,
+                ..
+            } => {
                 if *width <= 0.0 && is_blank_run(ctx, item) {
                     continue;
                 }
@@ -380,7 +487,10 @@ fn content_em_box(ctx: &LayoutCtx<'_>, frag: FragmentId, sides: Sides) -> Option
                     descent = descent.max(under);
                     continue;
                 }
-                let size = ctx.fragments.get(*fragment_id).map_or(0.0, |f| sides.block(f.border_rect));
+                let size = ctx
+                    .fragments
+                    .get(*fragment_id)
+                    .map_or(0.0, |f| sides.block(f.border_rect));
                 let start = if sides.vertical { *x } else { *y };
                 let over = sides.from_over(start, size, total);
                 ascent = ascent.max((baseline - over).max(0.0));
@@ -400,8 +510,13 @@ fn resize_part(ctx: &mut LayoutCtx<'_>, frag: FragmentId, baseline: f32, block: 
     let from_start = sides.flip_baseline(baseline, block);
     let old = fragment.first_baseline().unwrap_or(0.0);
     // The lines keep their distance from the block-start side when the box changes its size.
-    let resized = if sides.mode.starts_right() { sides.block(fragment.border_rect) - block } else { 0.0 };
-    ctx.fragments.shift_lines_and_items(frag, from_start - old + resized, sides.mode);
+    let resized = if sides.mode.starts_right() {
+        sides.block(fragment.border_rect) - block
+    } else {
+        0.0
+    };
+    ctx.fragments
+        .shift_lines_and_items(frag, from_start - old + resized, sides.mode);
     if let Some(fragment) = ctx.fragments.get_mut(frag) {
         sides.set_block(&mut fragment.border_rect, block);
         fragment.set_first_baseline(Some(from_start));
@@ -410,7 +525,13 @@ fn resize_part(ctx: &mut LayoutCtx<'_>, frag: FragmentId, baseline: f32, block: 
 }
 
 fn is_blank_run(ctx: &LayoutCtx<'_>, item: &LineItem) -> bool {
-    let LineItem::TextRun { node_id: Some(node), source_start, source_end, .. } = item else {
+    let LineItem::TextRun {
+        node_id: Some(node),
+        source_start,
+        source_end,
+        ..
+    } = item
+    else {
         return false;
     };
     let range = *source_start as usize..*source_end as usize;
@@ -473,27 +594,67 @@ fn part_space(space: &ConstraintSpace, inline: f32) -> ConstraintSpace {
     space
 }
 
-fn layout_base(ctx: &mut LayoutCtx<'_>, base: BoxId, width: f32, natural: f32, align: PartAlign, sides: Sides, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> Part {
+fn layout_base(
+    ctx: &mut LayoutCtx<'_>,
+    base: BoxId,
+    width: f32,
+    natural: f32,
+    align: PartAlign,
+    sides: Sides,
+    space: &ConstraintSpace,
+    exclusions: &mut ExclusionSpace,
+) -> Part {
     let first_oof = ctx.oof_candidates.len();
     let fragment = ctx.layout_child(base, &part_space(space, width), exclusions);
     let Some(em) = content_em_box(ctx, fragment, sides) else {
-        align_with_oofs(ctx, fragment, (width, natural), align, f32::INFINITY, sides, first_oof);
+        align_with_oofs(
+            ctx,
+            fragment,
+            (width, natural),
+            align,
+            f32::INFINITY,
+            sides,
+            first_oof,
+        );
         let part = empty_base(ctx, base, fragment, width, align, sides);
         move_oofs_to_line(ctx, &part, sides, first_oof);
         return part;
     };
-    let block = ctx.fragments.get(fragment).map_or(0.0, |f| sides.block(f.border_rect));
+    let block = ctx
+        .fragments
+        .get(fragment)
+        .map_or(0.0, |f| sides.block(f.border_rect));
     let baseline = sides.baseline(ctx, fragment, block).unwrap_or(block);
     let line = (baseline, block - baseline);
-    let mut part = Part { fragment, baseline, em, line, has_content: true };
+    let mut part = Part {
+        fragment,
+        baseline,
+        em,
+        line,
+        has_content: true,
+    };
     // Boxes without a height leave the base as empty as no content at all.
     if em.0.max(em.1) < 1e-3 {
         let font_box = base_font_box(ctx, base, sides);
         resize_part(ctx, fragment, font_box.0, font_box.0 + font_box.1, sides);
-        part = Part { fragment, baseline: font_box.0, em: font_box, line, has_content: false };
+        part = Part {
+            fragment,
+            baseline: font_box.0,
+            em: font_box,
+            line,
+            has_content: false,
+        };
         move_oofs_to_line(ctx, &part, sides, first_oof);
     }
-    align_with_oofs(ctx, fragment, (width, natural), align, f32::INFINITY, sides, first_oof);
+    align_with_oofs(
+        ctx,
+        fragment,
+        (width, natural),
+        align,
+        f32::INFINITY,
+        sides,
+        first_oof,
+    );
     part
 }
 
@@ -503,17 +664,31 @@ fn move_oofs_to_line(ctx: &mut LayoutCtx<'_>, part: &Part, sides: Sides, first_o
     if sides.vertical {
         return;
     }
-    for candidate in ctx.oof_candidates.iter_mut().skip(first_oof).filter(|candidate| candidate.origin == Some(part.fragment)) {
+    for candidate in ctx
+        .oof_candidates
+        .iter_mut()
+        .skip(first_oof)
+        .filter(|candidate| candidate.origin == Some(part.fragment))
+    {
         candidate.static_pos.y += part.em.0 - part.line.0;
     }
 }
 
 fn base_font_box(ctx: &LayoutCtx<'_>, base: BoxId, sides: Sides) -> (f32, f32) {
-    ctx.boxes.style(base).map_or((0.0, 0.0), |style| sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style)))
+    ctx.boxes.style(base).map_or((0.0, 0.0), |style| {
+        sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style))
+    })
 }
 
 /// A base without content: its box is its font's box, and its line is an empty line.
-fn empty_base(ctx: &mut LayoutCtx<'_>, base: BoxId, fragment: FragmentId, width: f32, align: PartAlign, sides: Sides) -> Part {
+fn empty_base(
+    ctx: &mut LayoutCtx<'_>,
+    base: BoxId,
+    fragment: FragmentId,
+    width: f32,
+    align: PartAlign,
+    sides: Sides,
+) -> Part {
     let line = ctx.boxes.style(base).map_or((0.0, 0.0), |style| {
         let metrics = crate::fc::inline::style_font_metrics(&ctx.text.fonts, style);
         let extents = crate::fc::inline::leading_extents(&metrics, style);
@@ -521,76 +696,152 @@ fn empty_base(ctx: &mut LayoutCtx<'_>, base: BoxId, fragment: FragmentId, width:
     });
     let em = base_font_box(ctx, base, sides);
     resize_part(ctx, fragment, em.0, em.0 + em.1, sides);
-    let inline = if matches!(align, PartAlign::Ruby(RubyAlign::Start)) { 0.0 } else { width * 0.5 };
+    let inline = if matches!(align, PartAlign::Ruby(RubyAlign::Start)) {
+        0.0
+    } else {
+        width * 0.5
+    };
     synthesize_empty_base_line(ctx, base, fragment, em, inline, sides);
-    Part { fragment, baseline: em.0, em, line, has_content: false }
+    Part {
+        fragment,
+        baseline: em.0,
+        em,
+        line,
+        has_content: false,
+    }
 }
 
 /// Lay out an annotation. Its border box is its font's box with its own padding and border, and
 /// its extent is its em box with its padding, border and margin.
-fn layout_annotation(ctx: &mut LayoutCtx<'_>, text: BoxId, width: f32, natural: f32, align: RubyAlign, sides: Sides, space: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> Part {
+fn layout_annotation(
+    ctx: &mut LayoutCtx<'_>,
+    text: BoxId,
+    width: f32,
+    natural: f32,
+    align: RubyAlign,
+    sides: Sides,
+    space: &ConstraintSpace,
+    exclusions: &mut ExclusionSpace,
+) -> Part {
     let (margin, inner) = annotation_edges(ctx, text, space);
     let around = margin[1] + margin[3] + inner[1] + inner[3];
     let content = (width - around).max(0.0);
     let fragment = ctx.layout_child(text, &part_space(space, content), exclusions);
     let em = content_em_box(ctx, fragment, sides);
-    let font_box = em.and_then(|_| ctx.boxes.style(text)).map_or((0.0, 0.0), |style| sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style)));
+    let font_box = em
+        .and_then(|_| ctx.boxes.style(text))
+        .map_or((0.0, 0.0), |style| {
+            sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style))
+        });
     let baseline = inner[0] + font_box.0;
     let block = baseline + font_box.1 + inner[2];
     resize_part(ctx, fragment, baseline, block, sides);
     let edge_limit = ctx.boxes.style(text).map_or(0.0, |style| style.font_size);
-    align_fragment(ctx, fragment, (content, (natural - around).max(0.0)), PartAlign::Ruby(align), edge_limit, sides);
+    align_fragment(
+        ctx,
+        fragment,
+        (content, (natural - around).max(0.0)),
+        PartAlign::Ruby(align),
+        edge_limit,
+        sides,
+    );
     // With space of its own in the block axis an annotation takes its whole font box.
-    let has_space = [margin[0], margin[2], inner[0], inner[2]].iter().any(|&size| size != 0.0);
-    let em = if has_space { font_box } else { em.unwrap_or((0.0, 0.0)) };
+    let has_space = [margin[0], margin[2], inner[0], inner[2]]
+        .iter()
+        .any(|&size| size != 0.0);
+    let em = if has_space {
+        font_box
+    } else {
+        em.unwrap_or((0.0, 0.0))
+    };
     let extent = (margin[0] + inner[0] + em.0, em.1 + inner[2] + margin[2]);
-    Part { fragment, baseline, em: extent, line: extent, has_content: true }
+    Part {
+        fragment,
+        baseline,
+        em: extent,
+        line: extent,
+        has_content: true,
+    }
 }
 
 /// Lay out a ruby column: a base with its annotation over or under it, on the base's baseline.
-pub fn layout_ruby(
-    ctx: &mut LayoutCtx<'_>,
-    box_id: BoxId,
-    space: &ConstraintSpace,
-) -> FragmentId {
+pub fn layout_ruby(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintSpace) -> FragmentId {
     let _tab_guard = TabOriginGuard::new(space.tab_origin);
-    let (Some(style), Some((base, text))) = (ctx.boxes.style(box_id), column_parts(ctx.boxes, box_id)) else {
+    let (Some(style), Some((base, text))) =
+        (ctx.boxes.style(box_id), column_parts(ctx.boxes, box_id))
+    else {
         return ctx.alloc_empty_fragment(box_id);
     };
-    let (align, under, sides) = (style.ruby_align(), space.ruby_under.unwrap_or(style.ruby_under()), Sides::new(style));
+    let (align, under, sides) = (
+        style.ruby_align(),
+        space.ruby_under.unwrap_or(style.ruby_under()),
+        Sides::new(style),
+    );
     let own = sides.split(crate::fc::inline::style_font_box(&ctx.text.fonts, style));
     let (base_natural, text_natural) = natural_widths(ctx, base, text, space);
     let width = base_natural.max(text_natural) + space.ruby_extra;
-    let base_align = if space.ruby_extra > 0.0 { PartAlign::Justified(space.ruby_grows) } else { PartAlign::Ruby(align) };
+    let base_align = if space.ruby_extra > 0.0 {
+        PartAlign::Justified(space.ruby_grows)
+    } else {
+        PartAlign::Ruby(align)
+    };
     // The column already stands clear of the floats on its line.
     let floats = &mut ExclusionSpace::new();
-    let base = layout_base(ctx, base, width, base_natural, base_align, sides, space, floats);
+    let base = layout_base(
+        ctx,
+        base,
+        width,
+        base_natural,
+        base_align,
+        sides,
+        space,
+        floats,
+    );
     let margin_start = annotation_edges(ctx, text, space).0[3];
     let note = layout_annotation(ctx, text, width, text_natural, align, sides, space, floats);
     let baseline = own.0;
     let block = own.0 + own.1;
-    let (rect_width, rect_height) = if sides.vertical { (block, width) } else { (width, block) };
-    let rect = PhysicalRect { x: 0.0, y: 0.0, width: rect_width, height: rect_height };
+    let (rect_width, rect_height) = if sides.vertical {
+        (block, width)
+    } else {
+        (width, block)
+    };
+    let rect = PhysicalRect {
+        x: 0.0,
+        y: 0.0,
+        width: rect_width,
+        height: rect_height,
+    };
     let from_start = Some(sides.flip_baseline(baseline, block));
-    let column = ctx.fragments.alloc_fragment(
-        FragmentInit::new(box_id, None, rect).baselines(from_start, from_start),
-    );
-    let note_baseline = if under { baseline + base.em.1 + note.em.0 } else { baseline - base.em.0 - note.em.1 };
-    for (part, inline, over) in [(&base, 0.0, baseline - base.baseline), (&note, margin_start, note_baseline - note.baseline)] {
+    let column = ctx
+        .fragments
+        .alloc_fragment(FragmentInit::new(box_id, None, rect).baselines(from_start, from_start));
+    let note_baseline = if under {
+        baseline + base.em.1 + note.em.0
+    } else {
+        baseline - base.em.0 - note.em.1
+    };
+    for (part, inline, over) in [
+        (&base, 0.0, baseline - base.baseline),
+        (&note, margin_start, note_baseline - note.baseline),
+    ] {
         if let Some(fragment) = ctx.fragments.get_mut(part.fragment) {
             sides.place(&mut fragment.border_rect, inline, over, block);
         }
         ctx.fragments.append_child(column, part.fragment);
     }
-    ctx.fragments.set_ruby_extents(column, RubyExtents {
-        line: base.line,
-        base: base.em,
-        note: note.em,
-        note_distance: (note_baseline - baseline).abs(),
-        has_base: base.has_content,
-        is_under: under,
-        is_spread: base_natural < text_natural,
-    });
+    ctx.fragments.set_ruby_extents(
+        column,
+        RubyExtents {
+            line: base.line,
+            base: base.em,
+            note: note.em,
+            note_distance: (note_baseline - baseline).abs(),
+            has_base: base.has_content,
+            is_under: under,
+            is_spread: base_natural < text_natural,
+        },
+    );
     column
 }
 
@@ -616,7 +867,9 @@ impl Level {
     }
 
     fn reach(self, line: f32) -> f32 {
-        if self.note == (0.0, 0.0) && self.base.is_none() { return f32::NEG_INFINITY; }
+        if self.note == (0.0, 0.0) && self.base.is_none() {
+            return f32::NEG_INFINITY;
+        }
         self.base(line) + self.note.0 + self.note.1
     }
 }
@@ -635,17 +888,25 @@ pub(super) struct Levels {
 
 impl Levels {
     pub(super) fn new(line: (f32, f32)) -> Self {
-        Self { line, ..Self::default() }
+        Self {
+            line,
+            ..Self::default()
+        }
     }
 
     pub(super) fn add(&mut self, column: &RubyExtents) {
         self.has_ruby = true;
-        let (over, under) = if column.has_base { column.base } else { self.line };
+        let (over, under) = if column.has_base {
+            column.base
+        } else {
+            self.line
+        };
         if column.has_base {
             self.bases = (self.bases.0.max(over), self.bases.1.max(under));
         }
         if column.is_under {
-            self.under.add(column.has_base.then_some(under), column.note);
+            self.under
+                .add(column.has_base.then_some(under), column.note);
         } else {
             self.over.add(column.has_base.then_some(over), column.note);
         }
@@ -690,7 +951,11 @@ impl Levels {
             shift = -shift;
         }
         let rect = &mut note.border_rect;
-        *if mode.is_vertical() { &mut rect.x } else { &mut rect.y } -= shift;
+        *if mode.is_vertical() {
+            &mut rect.x
+        } else {
+            &mut rect.y
+        } -= shift;
     }
 }
 

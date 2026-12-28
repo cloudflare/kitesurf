@@ -1519,8 +1519,7 @@ pub fn register_line_dictionary(bytes: Vec<u8>, script_tag: String) -> bool {
         bytes = bytes.len(),
     )
     .entered();
-    if bytes.is_empty()
-        || !wave_text::line_dictionary::register_line_dictionary(&script_tag, bytes)
+    if bytes.is_empty() || !wave_text::line_dictionary::register_line_dictionary(&script_tag, bytes)
     {
         return false;
     }

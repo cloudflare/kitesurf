@@ -900,9 +900,9 @@ impl<'a> LayoutView<'a> {
         piece: Piece,
         scroll: &ScrollState,
     ) -> impl Iterator<Item = PhysicalPoint> {
-        let anchor = self.fragment_id(piece).map(|id| {
-            query::anchor_scroll_shift(self.fragments, id, scroll)
-        });
+        let anchor = self
+            .fragment_id(piece)
+            .map(|id| query::anchor_scroll_shift(self.fragments, id, scroll));
         let anchor = anchor.filter(|s| s.x != 0.0 || s.y != 0.0).into_iter();
         self.fragment_id(piece)
             .map_or_else(Vec::new, |id| {
@@ -1111,4 +1111,3 @@ impl<'a> LayoutView<'a> {
         fallback
     }
 }
-

@@ -185,7 +185,12 @@ impl<'a> Hints<'a> {
     fn colors(&self, css: &mut String) {
         let table_part = self.name == "table" || TABLE_CELL_PARTS.contains(&self.name);
         if table_part || matches!(self.name, "body" | "marquee") {
-            push_parsed(css, "background-color", self.attr("bgcolor"), validate_html_color);
+            push_parsed(
+                css,
+                "background-color",
+                self.attr("bgcolor"),
+                validate_html_color,
+            );
         }
         if table_part || self.name == "body" {
             push_parsed(css, "background-image", self.attr("background"), css_url);
@@ -450,7 +455,11 @@ fn parse_positive_integer_attr(raw: &str) -> Option<u64> {
 
 fn validate_html_dimension(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.is_empty() || value.bytes().any(|byte| matches!(byte, b';' | b'{' | b'}' | b':')) {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b';' | b'{' | b'}' | b':'))
+    {
         return None;
     }
     let bytes = value.as_bytes();
