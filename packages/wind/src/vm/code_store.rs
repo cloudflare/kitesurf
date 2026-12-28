@@ -96,4 +96,12 @@ impl Vm {
         }
         self.evict_chunk(id, store)
     }
+
+    /// Restores an evicted chunk from `store` and renames globals when name lookup is active.
+    /// Binds restoration to `Vm` so external callers cannot mutate the chunk arena directly.
+    pub fn restore_chunk(&mut self, id: ChunkId, store: &dyn CodeStore) -> Result<(), JsError> {
+        restore_chunk(&mut self.chunks, id, store)?;
+        self.name_restored_globals(id);
+        Ok(())
+    }
 }

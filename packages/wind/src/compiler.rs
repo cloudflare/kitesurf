@@ -37,7 +37,10 @@ mod tests;
 
 pub(crate) use module::module_root_bindings;
 pub use emit::verify_chunk;
-pub use swap::{deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk};
+pub use swap::{deserialize_chunk, serialize_chunk};
+pub(crate) use swap::restore_chunk;
+#[cfg(test)]
+pub(crate) use swap::{evict_chunk, evict_chunk_round};
 #[cfg(test)]
 pub(crate) use bytecode::decode::instruction_words;
 

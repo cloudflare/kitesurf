@@ -355,7 +355,7 @@ pub struct Vm {
     pub atoms: AtomTable,
     pub(crate) pinned_atoms_end: usize,
     pub(crate) atoms_watermark: usize,
-    pub chunks: ChunkArena,
+    pub(crate) chunks: ChunkArena,
     /// The embedder's store for evicted chunks. Without one, swapped code stays unavailable.
     code_store: Option<Arc<SharedCodeStore>>,
     pub(crate) lazy_store: crate::compiler::lazy_store::LazyStore,
@@ -600,6 +600,38 @@ impl Vm {
         let id = self.chunks.push(body);
         self.chunks.hold(id);
         id
+    }
+
+    /// Exposes the chunk arena read-only so embedders can inspect chunks without replacing it.
+    /// Mutable arena operations stay behind `Vm` methods that preserve active-frame invariants.
+    #[inline]
+    pub fn chunks(&self) -> &ChunkArena {
+        &self.chunks
+    }
+
+    /// Compiles a parsed script into this VM's arena without exposing mutable arena access.
+    /// Delegates to `compiler::compile_script` with the VM's heap, atoms, and chunk arena.
+    pub fn compile_script(
+        &mut self,
+        program: &crate::parser::ast::Program,
+        allow_return: bool,
+    ) -> Result<ChunkId, JsError> {
+        crate::compiler::compile_script(
+            program,
+            &mut self.heap,
+            &mut self.atoms,
+            &mut self.chunks,
+            allow_return,
+        )
+    }
+
+    /// Compiles a parsed module into this VM's arena without exposing mutable arena access.
+    /// Delegates to `compiler::compile_module` with the VM's heap, atoms, and chunk arena.
+    pub fn compile_module(
+        &mut self,
+        program: &crate::parser::ast::Program,
+    ) -> Result<ChunkId, JsError> {
+        crate::compiler::compile_module(program, &mut self.heap, &mut self.atoms, &mut self.chunks)
     }
 
     fn register_native_entry(&mut self, native: NativeFn) -> Value {
