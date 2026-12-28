@@ -818,3 +818,4 @@ bazelflare_profiles.profile(
 )
 
 include("//bazel/miri:miri.MODULE.bazel")
+include("//bazel/kani:kani.MODULE.bazel")
