@@ -4289,7 +4289,19 @@ async function hotSwapGalePageScript(
     const metaInFlight =
       (typeof meta.inFlightLoads === "number" ? meta.inFlightLoads : 0) +
       ctx.browser.networkEvents.getInFlight();
-    if (metaInFlight > 0 || meta.pageLoaded === false) {
+    const metaOpenSockets = typeof meta.openSockets === "number" ? meta.openSockets : 0;
+    const metaWasmHandles = typeof meta.wasmHandles === "number" ? meta.wasmHandles : 0;
+    const metaCryptoKeys = typeof meta.cryptoKeys === "number" ? meta.cryptoKeys : 0;
+    // Host-side WebAssembly and WebCrypto handles live in worker.js JS maps outside Wasm linear
+    // memory, so migrating linear memory would orphan them for the rest of this navigation.
+    if (metaWasmHandles > 0 || metaCryptoKeys > 0) {
+      console.log(
+        `[gale-aot] skipping live hot-swap origin=${origin} ` +
+          `wasmHandles=${metaWasmHandles} cryptoKeys=${metaCryptoKeys}`,
+      );
+      return;
+    }
+    if (metaInFlight > 0 || metaOpenSockets > 0 || meta.pageLoaded === false) {
       galeHotSwappedGen.delete(target);
       return;
     }
@@ -4503,17 +4515,31 @@ async function drainGaleEmitted(
   const inFlightLoads =
     (typeof done.inFlightLoads === "number" ? done.inFlightLoads : 0) +
     ctx.browser.networkEvents.getInFlight();
+  const openSockets = typeof done.openSockets === "number" ? done.openSockets : 0;
+  const wasmHandles = typeof done.wasmHandles === "number" ? done.wasmHandles : 0;
+  const cryptoKeys = typeof done.cryptoKeys === "number" ? done.cryptoKeys : 0;
   const pageLoaded = done.pageLoaded === true;
-  if (added === 0 && settle.seenEmitted && attached === 0 && pageLoaded && inFlightLoads === 0) {
+  if (wasmHandles > 0 || cryptoKeys > 0) {
+    if (settle.seenEmitted && galeHotSwappedGen.get(target) !== generation) {
+      galeHotSwappedGen.set(target, generation);
+      console.log(
+        `[gale-aot] skipping live hot-swap origin=${origin} ` +
+          `wasmHandles=${wasmHandles} cryptoKeys=${cryptoKeys}`,
+      );
+    }
+    return;
+  }
+  const busy = inFlightLoads > 0 || openSockets > 0;
+  if (added === 0 && settle.seenEmitted && attached === 0 && pageLoaded && !busy) {
     settle.quietTicks += 1;
-  } else if (inFlightLoads > 0) {
+  } else if (busy) {
     settle.quietTicks = 0;
   }
   if (
     settle.seenEmitted &&
     attached === 0 &&
     pageLoaded &&
-    inFlightLoads === 0 &&
+    !busy &&
     target.pageScript === ps &&
     galeHotSwappedGen.get(target) !== generation &&
     (settle.quietTicks >= GALE_SETTLE_QUIET_TICKS || remaining <= 1)

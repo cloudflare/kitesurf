@@ -3292,6 +3292,9 @@ function createWasm() {
       }
       return { ok: hasReattach, reattached };
     },
+    wasmHandleCount() {
+      return wasmHandles.size;
+    },
   };
 }
 
@@ -6989,6 +6992,9 @@ class RetainedPageScriptSession extends RpcTarget {
           height: this.viewportHeight,
           inFlightLoads:
             this.activeAsyncDeliveries + this.preloadTasks.size + this.pendingPreloads.length,
+          openSockets: this.wsSockets.size,
+          wasmHandles: this.wasm.wasmHandleCount(),
+          cryptoKeys: this.cryptoKeys.size,
           pageLoaded: this.pageLoaded === true,
         };
       case "readMemoryChunk":
@@ -7042,6 +7048,9 @@ class RetainedPageScriptSession extends RpcTarget {
           stats: this.wasm.galeStats(),
           inFlightLoads:
             this.activeAsyncDeliveries + this.preloadTasks.size + this.pendingPreloads.length,
+          openSockets: this.wsSockets.size,
+          wasmHandles: this.wasm.wasmHandleCount(),
+          cryptoKeys: this.cryptoKeys.size,
           pageLoaded: this.pageLoaded === true,
         };
       default:

@@ -452,6 +452,9 @@ export interface QueryDomMethods {
       }>;
       stats?: Record<string, unknown> & { attached?: number };
       inFlightLoads?: number;
+      openSockets?: number;
+      wasmHandles?: number;
+      cryptoKeys?: number;
       pageLoaded?: boolean;
     };
   };
@@ -469,6 +472,9 @@ export interface QueryDomMethods {
       width: number;
       height: number;
       inFlightLoads?: number;
+      openSockets?: number;
+      wasmHandles?: number;
+      cryptoKeys?: number;
       pageLoaded?: boolean;
     };
   };
