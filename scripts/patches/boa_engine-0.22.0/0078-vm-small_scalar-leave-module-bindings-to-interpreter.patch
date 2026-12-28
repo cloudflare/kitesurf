@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0000
+Subject: [PATCH] vm: small_scalar: leave module bindings to the interpreter
+
+A module environment can hold a live-export marker. The plan returned the
+marker object itself, so an imported counter reached V8 as an empty object.
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/vm/small_scalar.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+diff --git a/src/vm/small_scalar.rs b/src/vm/small_scalar.rs
+--- a/src/vm/small_scalar.rs
++++ b/src/vm/small_scalar.rs
+@@ -1008,7 +1008,9 @@ fn read_small_names(
+         let Environment::Declarative(env) = envs.get(env_index)? else {
+             return None;
+         };
+-        if env.is_deleted_binding(binding) {
++        // A module environment can hold a live-export marker, which only the
++        // interpreter's `get_binding_live` resolves to a value.
++        if env.kind().as_module().is_some() || env.is_deleted_binding(binding) {
+             return None;
+         }
+         names[index] = env.get(binding)?;
