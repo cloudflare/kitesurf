@@ -214,7 +214,17 @@ fn create_closure_for_body(
     chunk: ChunkId,
     use_many_slot: bool,
 ) -> Option<ObjectId> {
-    let (flags, has_slots, descriptors) = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?;
+    let body = match &vm.chunks.get(chunk)?.storage {
+        crate::compiler::bytecode::ChunkStorage::Resident(body) => body,
+        crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
+            return create_lazy_closure(vm, reg_base, parent_override, chunk, *id, use_many_slot);
+        }
+        crate::compiler::bytecode::ChunkStorage::Swapped(_)
+        | crate::compiler::bytecode::ChunkStorage::Freed(_) => return None,
+    };
+    let flags = body.flags;
+    let has_slots = body.expected_slots != 0;
+    let descriptors = body.upvalues.as_slice();
     #[cfg(test)]
     crate::counters::count(crate::counters::Event::Closure);
     if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
@@ -238,26 +248,15 @@ fn create_closure_for_body(
                 return finish_closure_with_home(vm, reg_base, parent, chunk, proto, home, class);
             }
         }
-        let (raw, inline_upvals) = resolve_inline_upvals(
+        finish_plain_closure(
             &mut vm.heap,
             &mut vm.open_upvals,
             &mut vm.open_upvals_top,
             &mut vm.open_for_slot,
             &vm.frames,
             (reg_base, parent_override, use_many_slot),
-            descriptors,
-        )?;
-        let payload = closure_payload(raw, Some(chunk));
-        if class != SlabClass::Class0 {
-            return Some(alloc_closure_cell_sized(
-                &mut vm.heap,
-                class,
-                proto,
-                payload,
-                inline_upvals,
-            ));
-        }
-        vm.heap.alloc_closure_cell(proto, payload, inline_upvals)
+            (chunk, proto, class, descriptors),
+        )
     }
     #[cfg(feature = "gc_zeal")]
     {
@@ -273,6 +272,103 @@ fn create_closure_for_body(
         };
         finish_closure_zeal(vm, reg_base, parent, chunk, proto, home, class)
     }
+}
+
+/// Out-of-line lazy path so `SmallMap` lookups in `plan_descs` neither de-inline resident
+/// metadata nor force a shadow-stack sret frame onto `create_closure_to_reg_slot`.
+#[inline(never)]
+fn create_lazy_closure(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_override: Option<ObjectId>,
+    chunk: ChunkId,
+    lazy_id: u32,
+    use_many_slot: bool,
+) -> Option<ObjectId> {
+    let entry = vm.lazy_store.entry(lazy_id)?;
+    let flags = ChunkFlags(entry.chunk_flags());
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::Closure);
+    if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
+        return create_special_closure(vm, reg_base, parent_override, chunk);
+    }
+    let proto = vm.intrinsics.function_proto;
+    let is_ctor = flags.0 & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) != 0;
+    let class = if is_ctor {
+        SlabClass::Class2
+    } else {
+        SlabClass::Class0
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        if flags.has(ChunkFlags::ARROW) {
+            let parent = match parent_override {
+                Some(id) => id,
+                None => vm.frames.last()?.closure(),
+            };
+            if let Some(home) = closure_home(vm, parent) {
+                return finish_closure_with_home(vm, reg_base, parent, chunk, proto, home, class);
+            }
+        }
+        let descriptors = vm.lazy_store.plan_descs(lazy_id);
+        finish_plain_closure(
+            &mut vm.heap,
+            &mut vm.open_upvals,
+            &mut vm.open_upvals_top,
+            &mut vm.open_for_slot,
+            &vm.frames,
+            (reg_base, parent_override, use_many_slot),
+            (chunk, proto, class, descriptors),
+        )
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let _ = use_many_slot;
+        let parent = match parent_override {
+            Some(id) => id,
+            None => vm.frames.last()?.closure(),
+        };
+        let home = if flags.has(ChunkFlags::ARROW) {
+            closure_home(vm, parent)
+        } else {
+            None
+        };
+        finish_closure_zeal(vm, reg_base, parent, chunk, proto, home, class)
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn finish_plain_closure(
+    heap: &mut crate::heap::Heap,
+    open_upvals: &mut Vec<OpenUpvalue>,
+    open_upvals_top: &mut u32,
+    open_for_slot: &mut Vec<Option<UpvalId>>,
+    frames: &[crate::vm::CallFrame],
+    capture: (u32, Option<ObjectId>, bool),
+    spec: (ChunkId, Option<ObjectId>, SlabClass, &[UpvalueDesc]),
+) -> Option<ObjectId> {
+    let (chunk, proto, class, descriptors) = spec;
+    let (raw, inline_upvals) = resolve_inline_upvals(
+        heap,
+        open_upvals,
+        open_upvals_top,
+        open_for_slot,
+        frames,
+        capture,
+        descriptors,
+    )?;
+    let payload = closure_payload(raw, Some(chunk));
+    if class != SlabClass::Class0 {
+        return Some(alloc_closure_cell_sized(
+            heap,
+            class,
+            proto,
+            payload,
+            inline_upvals,
+        ));
+    }
+    heap.alloc_closure_cell(proto, payload, inline_upvals)
 }
 
 #[cold]
