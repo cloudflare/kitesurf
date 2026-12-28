@@ -160,6 +160,7 @@ pub struct ShapeTable {
     global_proto_epoch_u32: u32,
     proto_write_epoch: u32,
     plain_array_word0: u64,
+    pub(super) clean_add: flags::CleanAddProtos,
     own_accessor_epoch: u32,
     gc_object_epoch: u32,
     shapes_for_deletes: u16,
@@ -203,6 +204,7 @@ impl ShapeTable {
             global_proto_epoch_u32: 0,
             proto_write_epoch: 0,
             plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
+            clean_add: flags::CleanAddProtos::EMPTY,
             own_accessor_epoch: 0,
             gc_object_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
@@ -767,6 +769,7 @@ impl ShapeTable {
         {
             flags_byte |= SHAPE_HAS_SYMBOL;
         }
+        flags_byte |= flags::writable_data_flag(parent_flags, atom, flags);
         let parent_bloom = self.key_bloom.get(parent.0 as usize).copied().unwrap_or(0);
         let id = ShapeId(self.hot.len() as u32);
         self.hot.push(ShapeHot {
@@ -975,7 +978,7 @@ impl ShapeTable {
         Self::bump_sat(&mut self.global_proto_epoch_u32);
         Self::bump_sat(&mut self.proto_write_epoch);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
-        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+        self.clear_proto_fast_caches();
         next
     }
 
@@ -994,7 +997,7 @@ impl ShapeTable {
         Self::bump_sat(&mut self.own_accessor_epoch);
         Self::bump_sat(&mut self.gc_object_epoch);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
-        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+        self.clear_proto_fast_caches();
     }
 
     /// Invalidates object-id prototype caches after GC freed objects without bumping
@@ -1007,7 +1010,7 @@ impl ShapeTable {
         Self::bump_sat(&mut self.own_accessor_epoch);
         Self::bump_sat(&mut self.gc_object_epoch);
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
-        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+        self.clear_proto_fast_caches();
     }
 
     /// Resets every 32-bit epoch to `1` after the VM clears all caches that read them.
@@ -1020,7 +1023,7 @@ impl ShapeTable {
         self.proto_write_epoch = 1;
         self.own_accessor_epoch = 1;
         self.gc_object_epoch = 1;
-        self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
+        self.clear_proto_fast_caches();
     }
 
     #[cfg(test)]
