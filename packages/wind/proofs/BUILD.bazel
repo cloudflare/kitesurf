@@ -1,0 +1,25 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+kani_proof_test(
+    name = "smoke_pass",
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    harnesses = ["smoke_holds"],
+    src = "smoke.rs",
+)
+
+kani_proof_test(
+    name = "smoke_fail",
+    expect_fail = True,
+    expect_output = "Verification failed for - smoke_fails",
+    harnesses = ["smoke_fails"],
+    src = "smoke.rs",
+)
+
+kani_proof_test(
+    name = "smoke_fail_playback",
+    concrete_playback = True,
+    expect_fail = True,
+    expect_output = "Verification failed for - smoke_fails",
+    harnesses = ["smoke_fails"],
+    src = "smoke.rs",
+)
