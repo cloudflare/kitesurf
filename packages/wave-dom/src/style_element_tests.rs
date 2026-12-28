@@ -2,13 +2,21 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use markup5ever::LocalName;
 use style::color::AbsoluteColor;
 use style::Atom;
+use url::Url;
 
+use super::parse::ParseStream;
 use super::stylo_bridge::{reset_restyle_count, restyle_count};
 use super::text_buf::TEXT_CHUNK_BYTES;
-use super::{Damage, Document, NamespaceId, NodeId, ShadowRootMode, RULE_SPLITS, SHEET_PARSES};
+use super::{
+    Damage, Document, InlineStyleCache, NamespaceId, NodeId, ShadowRootMode, Viewport, RULE_SPLITS,
+    SHEET_PARSES,
+};
 
 const PAGE: &str = "<!doctype html><html><head><style id=s>i {}</style></head>\
     <body><p id=a>a</p><p id=b>b</p><div id=host></div></body></html>";
@@ -62,6 +70,23 @@ fn new_style(doc: &mut Document, css: &str) -> NodeId {
     style
 }
 
+/// A page parsed by the streaming parser, which caches its inline `<style>` sheets. The cache
+/// stays reachable from the document, as it is while the parse is open.
+fn streamed_page(html: &str) -> (Document, Rc<RefCell<InlineStyleCache>>) {
+    let url = Url::parse("https://example.test/").expect("static URL must parse");
+    let mut stream = ParseStream::new(url, Viewport::default(), false, false);
+    let cache = stream.style_cache();
+    stream.feed(html.as_bytes());
+    let mut doc = stream.finish();
+    doc.set_inline_style_cache(Rc::clone(&cache));
+    (doc, cache)
+}
+
+const EQUAL_STYLES: &str = "<!doctype html><html><head>\
+    <style id=s1>p { color: rgb(1, 1, 1) }</style>\
+    <style id=s2>p { color: rgb(1, 1, 1) }</style>\
+    </head><body><p id=a>a</p></body></html>";
+
 #[test]
 fn a_thousand_appended_rules_are_parsed_once() {
     let (mut doc, _, text) = page();
@@ -99,6 +124,57 @@ fn a_sheet_of_the_page_is_split_into_its_rules_only_for_its_first_change() {
         let restyled = restyle_count();
         assert!(restyled < 5, "{restyled} elements for one new rule");
     }
+}
+
+#[test]
+fn disabling_one_of_two_equal_styles_keeps_the_other() {
+    let (mut doc, _) = streamed_page(EQUAL_STYLES);
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    let first = by_id(&doc, "s1");
+    assert!(doc.set_stylesheet_disabled(first, true));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+}
+
+#[test]
+fn changing_one_of_two_equal_styles_keeps_the_other() {
+    let (mut doc, _) = streamed_page(EQUAL_STYLES);
+    let first = by_id(&doc, "s1");
+    let text = doc.last_child(first).expect("style text");
+    assert!(doc.set_text(text, "p { color: rgb(2, 2, 2) }"));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+}
+
+#[test]
+fn a_style_added_after_an_in_place_edit_gets_the_original_rules() {
+    let (mut doc, _) = streamed_page(EQUAL_STYLES);
+    let first = by_id(&doc, "s1");
+    let text = doc.last_child(first).expect("style text");
+    assert!(doc.set_text(text, "p { color: rgb(2, 2, 2) }"));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+    let third = new_style(&mut doc, "p { color: rgb(1, 1, 1) }");
+    let paragraph = by_id(&doc, "a");
+    assert!(doc.insert_before(paragraph, third));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
+}
+
+#[test]
+fn two_different_styles_stay_independent() {
+    let html = "<!doctype html><html><head>\
+        <style id=s1>p { color: rgb(1, 1, 1) }</style>\
+        <style id=s2>p { color: rgb(2, 2, 2) }</style>\
+        </head><body><p id=a>a</p></body></html>";
+    let (mut doc, _) = streamed_page(html);
+    assert_eq!(color(&mut doc, "a"), rgb(2, 2, 2));
+    let first = by_id(&doc, "s1");
+    assert!(doc.set_stylesheet_disabled(first, true));
+    assert_eq!(color(&mut doc, "a"), rgb(2, 2, 2));
+    let second = by_id(&doc, "s2");
+    let second_text = doc.last_child(second).expect("style text");
+    assert!(doc.set_text(second_text, "p { color: rgb(4, 4, 4) }"));
+    assert_eq!(color(&mut doc, "a"), rgb(4, 4, 4));
+    assert!(doc.set_stylesheet_disabled(second, true));
+    assert!(doc.set_stylesheet_disabled(first, false));
+    assert_eq!(color(&mut doc, "a"), rgb(1, 1, 1));
 }
 
 #[test]

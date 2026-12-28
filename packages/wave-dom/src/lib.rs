@@ -6721,6 +6721,13 @@ impl Document {
         self.rare_doc.as_ref()?.inline_style_cache.clone()
     }
 
+    /// Forget the cached inline `<style>` sheets, before one of them changes in place.
+    fn clear_inline_style_cache(&self) {
+        if let Some(cache) = self.inline_style_cache() {
+            cache.borrow_mut().sheets.clear();
+        }
+    }
+
     /// Parse an inline `<style>` sheet through the shared cache when the document has one.
     fn cached_inline_stylesheet(
         &self,
@@ -6731,7 +6738,10 @@ impl Document {
         let cache = self.inline_style_cache()?;
         let base_url = base.unwrap_or_else(|| self.base_url());
         let key = InlineStyleCache::key(css, media, base_url);
-        if let Some(sheet) = cache.borrow().get(&key, self.quirks_mode) {
+        if let Some(mut sheet) = cache.borrow().get(&key, self.quirks_mode) {
+            // A hit gets its own sheet, so that disabling or editing one `<style>` leaves the
+            // other alone.
+            sheet.sheet = ServoArc::new(Stylesheet::clone(&sheet.sheet));
             return Some(sheet);
         }
         let sheet =

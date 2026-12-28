@@ -416,6 +416,7 @@ impl Document {
         let guard = self.shared_lock.read();
         let rules = sheet.0.contents.read_with(&guard).rules.clone();
         drop(guard);
+        self.clear_inline_style_cache();
         let mut guard = self.shared_lock.write();
         rules.write_with(&mut guard).0 = change.rules;
         drop(guard);
