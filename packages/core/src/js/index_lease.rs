@@ -177,14 +177,7 @@ fn fill_snapshot_objs(buf: &mut [u64], n: usize) {
 }
 
 // Stores a fresh snapshot, reusing the bucket's existing boxed buffer when its length matches.
-fn store_snapshot_lease(
-    slot: u32,
-    epoch: u32,
-    kind: u8,
-    len: u16,
-    buf_id: u32,
-    pristine: bool,
-) {
+fn store_snapshot_lease(slot: u32, epoch: u32, kind: u8, len: u16, buf_id: u32, pristine: bool) {
     let n = usize::from(len);
     let object_array = kind == IDX_KIND_V8_OBJ_ARRAY;
     let bi = idx_bucket(slot);

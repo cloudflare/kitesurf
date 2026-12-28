@@ -553,7 +553,11 @@ fn leased_key_hash(key: &JsString) -> u64 {
         }
     }
     hash ^= (key.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    if hash == 0 { 1 } else { hash }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
 }
 
 #[inline]
@@ -1187,7 +1191,10 @@ fn prop_lease_record_negative(slot: u32, key_id: u32, obj_ineligible: bool) {
     if epoch == 0 {
         return;
     }
-    NEG_LEASES.with(|cell| cell.borrow_mut().record(slot, key_id, epoch, obj_ineligible));
+    NEG_LEASES.with(|cell| {
+        cell.borrow_mut()
+            .record(slot, key_id, epoch, obj_ineligible)
+    });
     NEG_LEASES_LIVE.with(|c| c.set(true));
 }
 
@@ -1341,8 +1348,16 @@ fn prop_lease_record(slot: u32, key_id: u32, flags: u8, holder_slot: u32, val: L
         0
     };
     let stored = PROP_LEASES.with(|cell| {
-        cell.borrow_mut()
-            .record(slot, key_id, flags, val, epoch, proto_epoch, key_gen, holder_slot)
+        cell.borrow_mut().record(
+            slot,
+            key_id,
+            flags,
+            val,
+            epoch,
+            proto_epoch,
+            key_gen,
+            holder_slot,
+        )
     });
     if stored {
         mark_positive_lease_live();
@@ -1904,11 +1919,8 @@ fn proto_cache_lookup(slot: u32) -> Option<Option<JsObject>> {
     match entry.kind {
         PROTO_KIND_NULL => Some(None),
         PROTO_KIND_WEAK => {
-            let upgraded = WEAK_BOA.with(|t| {
-                t.borrow()
-                    .get_ref(entry.weak)
-                    .and_then(|w| w.upgrade())
-            });
+            let upgraded =
+                WEAK_BOA.with(|t| t.borrow().get_ref(entry.weak).and_then(|w| w.upgrade()));
             if let Some(o) = upgraded {
                 return Some(Some(o));
             }
@@ -2140,7 +2152,6 @@ fn flush_pending_and_bump_epoch_chaperoned(ctx: &mut Context) {
         bump_lease_epoch();
     }
 }
-
 
 fn with_v8_lease_core<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     let _g = set_context_ptr(ctx as *mut Context);
@@ -2878,7 +2889,9 @@ enum PinWrapper {
 #[inline(never)]
 fn pin_wrapper(pin: u64) -> Option<JsValue> {
     let (weak, slot) = PIN_WRAPPER.with(|m| match m.borrow().get(&pin)? {
-        PinWrapper::Slot(slot) => BOA_V8.with(|t| t.borrow().get(*slot)).map(|v| (v, Some(*slot))),
+        PinWrapper::Slot(slot) => BOA_V8
+            .with(|t| t.borrow().get(*slot))
+            .map(|v| (v, Some(*slot))),
         PinWrapper::Weak(w) => Some((w.clone(), None)),
     })?;
     if weak.is_undefined() {
@@ -4991,8 +5004,8 @@ struct V8Intrinsics {
 
 fn v8_has_instance_data(proto: &JsValue) -> Option<JsValue> {
     let sym = Symbol::has_instance();
-    let desc = Reflect::get_own_property_descriptor(proto.unchecked_ref::<Object>(), sym.as_ref())
-        .ok()?;
+    let desc =
+        Reflect::get_own_property_descriptor(proto.unchecked_ref::<Object>(), sym.as_ref()).ok()?;
     if !desc.is_object() || Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false) {
         return None;
     }
@@ -5080,8 +5093,9 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
     // `constructor` is the real Function. Register it too: page code writing through
     // `document.createElement.constructor.prototype` must reach boa's Function, not V8's.
     let function_index = INTRINSIC_CTOR_NAMES.iter().position(|n| *n == "Function");
-    let function_proto =
-        function_index.and_then(|i| ctors[i].as_ref()).and_then(|c| own_data_value(c, "prototype"));
+    let function_proto = function_index
+        .and_then(|i| ctors[i].as_ref())
+        .and_then(|c| own_data_value(c, "prototype"));
     let native_has_instance = function_proto.as_ref().and_then(v8_has_instance_data);
     if let Some(i) = function_index {
         let real = ctors[i]
@@ -6050,15 +6064,11 @@ pub(crate) fn boa_units_to_v8(s: &JsString) -> JsValue {
         {
             ascii_bytes_to_v8(bytes)
         }
-        JsStrVariant::Latin1(bytes)
-            if !bytes.is_empty() && bytes.len() <= V8_LEASE_STRING_MAX =>
-        {
+        JsStrVariant::Latin1(bytes) if !bytes.is_empty() && bytes.len() <= V8_LEASE_STRING_MAX => {
             boa_string_to_v8_buf(s)
         }
         JsStrVariant::Latin1(bytes) => JsValue::from_latin1(bytes),
-        JsStrVariant::Utf16(units)
-            if !units.is_empty() && units.len() <= V8_LEASE_STRING_MAX =>
-        {
+        JsStrVariant::Utf16(units) if !units.is_empty() && units.len() <= V8_LEASE_STRING_MAX => {
             boa_string_to_v8_buf(s)
         }
         JsStrVariant::Utf16(units) => JsValue::from_utf16(units),
@@ -7573,14 +7583,7 @@ fn host_trap_call_fused(
                     match args.len() {
                         1 => __ks_v8_call_s1(fn_slot, tags, this_num, nums[0]),
                         2 => __ks_v8_call_s2(fn_slot, tags, this_num, nums[0], nums[1]),
-                        3 => __ks_v8_call_s3(
-                            fn_slot,
-                            tags,
-                            this_num,
-                            nums[0],
-                            nums[1],
-                            nums[2],
-                        ),
+                        3 => __ks_v8_call_s3(fn_slot, tags, this_num, nums[0], nums[1], nums[2]),
                         _ => unreachable!("scratch arguments require one to three arguments"),
                     }
                 });
@@ -7964,8 +7967,7 @@ fn host_trap_get_named_direct(
     cached_key_id: &Cell<u32>,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    let Some(handle) = read_v8_handle_slots(target)
-        .or_else(|| read_v8_handle_slow(target, ctx))
+    let Some(handle) = read_v8_handle_slots(target).or_else(|| read_v8_handle_slow(target, ctx))
     else {
         return Ok(BoaValue::undefined());
     };
@@ -8046,8 +8048,7 @@ fn host_trap_get_named_direct(
                 if let Some(v) = prop_lease_read_hit(slot, key_id, handle, target, ctx) {
                     return Ok(v);
                 }
-                if let Some(v) =
-                    prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
+                if let Some(v) = prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
                 {
                     return Ok(v);
                 }
@@ -8608,7 +8609,11 @@ fn host_trap_call(
                         });
                         if r.is_nan() && host_slot_miss() {
                             return host_trap_call_fallback(
-                                fn_handle, this_handle, this_arg, args, ctx,
+                                fn_handle,
+                                this_handle,
+                                this_arg,
+                                args,
+                                ctx,
                             );
                         }
                         return host_call_finish(r, ctx);
@@ -8616,20 +8621,30 @@ fn host_trap_call(
                 }
                 if let Some((arg_tags, nums, pins)) = classify_long_scalar_args(args, ctx) {
                     let tags = this_tag | (arg_tags << 4);
-                    let prehydrated =
-                        maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
+                    let prehydrated = maybe_prehydrate_call_args(args, &pins[..args.len()], ctx);
                     let r = with_v8(ctx, || {
                         if args.len() == 4 {
-                            __ks_v8_call_s4(fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3])
+                            __ks_v8_call_s4(
+                                fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
+                            )
                         } else {
-                            __ks_v8_call_s5(fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3], nums[4])
+                            __ks_v8_call_s5(
+                                fn_slot, tags, this_num, nums[0], nums[1], nums[2], nums[3],
+                                nums[4],
+                            )
                         }
                     });
                     if prehydrated {
                         clear_prehydrate();
                     }
                     if r.is_nan() && host_slot_miss() {
-                        return host_trap_call_fallback(fn_handle, this_handle, this_arg, args, ctx);
+                        return host_trap_call_fallback(
+                            fn_handle,
+                            this_handle,
+                            this_arg,
+                            args,
+                            ctx,
+                        );
                     }
                     return host_call_finish(r, ctx);
                 }
@@ -8938,9 +8953,7 @@ fn host_trap_call_method_id(
                         return host_trap_call_method_general(handle, key_js, args, ctx);
                     }
                     with_v8(ctx, || {
-                        __ks_v8_call_method3(
-                            slot, key_id, t0, n0, &v0, t1, n1, &v1, t2, n2, &v2,
-                        )
+                        __ks_v8_call_method3(slot, key_id, t0, n0, &v0, t1, n1, &v1, t2, n2, &v2)
                     })
                 }
             }
@@ -9029,7 +9042,9 @@ fn host_trap_call_method_long(
         if args.len() == 4 {
             __ks_v8_call_method_s4(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3])
         } else {
-            __ks_v8_call_method_s5(slot, key_id, tags, nums[0], nums[1], nums[2], nums[3], nums[4])
+            __ks_v8_call_method_s5(
+                slot, key_id, tags, nums[0], nums[1], nums[2], nums[3], nums[4],
+            )
         }
     });
     if prehydrated {
@@ -9203,8 +9218,8 @@ fn host_trap_construct(
     ctx: &mut Context,
 ) -> JsResult<JsObject> {
     flush_dirty_boa_to_v8_if_any();
-    let handle = read_v8_handle(target, ctx)
-        .ok_or_else(|| trap_construct_error("construct: no handle"))?;
+    let handle =
+        read_v8_handle(target, ctx).ok_or_else(|| trap_construct_error("construct: no handle"))?;
     if args.len() <= 3 && trap_construct_same_target(target, new_target) {
         if let Some(slot) = fast_v8_slot(handle) {
             let mut tags = 0;
@@ -9248,17 +9263,9 @@ fn host_trap_construct(
                 let v = with_v8(ctx, || match args.len() {
                     0 => __ks_v8_construct_s0(slot, pre_slot, pre_weak_f),
                     1 => __ks_v8_construct_s1(slot, tags, nums[0], pre_slot, pre_weak_f),
-                    2 => {
-                        __ks_v8_construct_s2(slot, tags, nums[0], nums[1], pre_slot, pre_weak_f)
-                    }
+                    2 => __ks_v8_construct_s2(slot, tags, nums[0], nums[1], pre_slot, pre_weak_f),
                     _ => __ks_v8_construct_s3(
-                        slot,
-                        tags,
-                        nums[0],
-                        nums[1],
-                        nums[2],
-                        pre_slot,
-                        pre_weak_f,
+                        slot, tags, nums[0], nums[1], nums[2], pre_slot, pre_weak_f,
                     ),
                 });
                 if prehydrated {
@@ -9467,9 +9474,7 @@ fn record_clean_string_set_lease(
     id: Option<u32>,
     extra: u32,
 ) {
-    if extra & (V8_EXTRA_SET_DATA | V8_EXTRA_WRITABLE)
-        != (V8_EXTRA_SET_DATA | V8_EXTRA_WRITABLE)
-    {
+    if extra & (V8_EXTRA_SET_DATA | V8_EXTRA_WRITABLE) != (V8_EXTRA_SET_DATA | V8_EXTRA_WRITABLE) {
         return;
     }
     let mut flags = PROP_FLAG_WRITABLE;
@@ -9730,9 +9735,7 @@ fn host_trap_set_named_pure(
     match outcome {
         0 => Some(false),
         1 => {
-            if state & (BOA_STATE_DIRTY | BOA_STATE_LIVE)
-                != (BOA_STATE_DIRTY | BOA_STATE_LIVE)
-            {
+            if state & (BOA_STATE_DIRTY | BOA_STATE_LIVE) != (BOA_STATE_DIRTY | BOA_STATE_LIVE) {
                 BOA_TO_V8_STATE.with(|c| {
                     c.set(state | BOA_STATE_DIRTY | BOA_STATE_LIVE);
                 });
@@ -9839,9 +9842,8 @@ fn host_trap_set_named_direct(
                     _ => None,
                 };
                 if let Some((tag, num)) = scalar {
-                    let (res, ran) = with_v8_flag(ctx, || {
-                        __ks_v8_set_id_direct(slot, key_id, tag, num)
-                    });
+                    let (res, ran) =
+                        with_v8_flag(ctx, || __ks_v8_set_id_direct(slot, key_id, tag, num));
                     return finish_host_set_id(slot, key_id, res, ran, 0, ctx);
                 }
             }
@@ -11048,15 +11050,13 @@ fn write_new_obj_key(base: usize, key: &JsString) {
     match key.as_str().variant() {
         JsStrVariant::Latin1(bytes) => {
             for (i, chunk) in bytes.chunks(2).enumerate() {
-                let word =
-                    u32::from(chunk[0]) | (chunk.get(1).copied().map_or(0, u32::from) << 16);
+                let word = u32::from(chunk[0]) | (chunk.get(1).copied().map_or(0, u32::from) << 16);
                 BRIDGE_NEW_OBJ[base + 4 + i].store(word, Ordering::Relaxed);
             }
         }
         JsStrVariant::Utf16(units) => {
             for (i, chunk) in units.chunks(2).enumerate() {
-                let word =
-                    u32::from(chunk[0]) | (chunk.get(1).copied().map_or(0, u32::from) << 16);
+                let word = u32::from(chunk[0]) | (chunk.get(1).copied().map_or(0, u32::from) << 16);
                 BRIDGE_NEW_OBJ[base + 4 + i].store(word, Ordering::Relaxed);
             }
         }
@@ -11087,7 +11087,11 @@ fn prepare_new_obj_props(o: &JsObject) -> usize {
         count += 1;
         true
     });
-    if ok { count } else { 0 }
+    if ok {
+        count
+    } else {
+        0
+    }
 }
 
 // Prototype method layouts hold only key ids and slots, validated per sweep epoch.
@@ -11495,9 +11499,7 @@ fn proto_method_pack_validate_and_replay(
             if check.tag == 7 {
                 let pinned = METHOD_FN_PINS
                     .with(|m| m.borrow().get(&check.fn_addr).copied() == Some(check.payload));
-                if !pinned
-                    || !get_boa(check.payload).is_some_and(|p| JsObject::equals(&p, &fobj))
-                {
+                if !pinned || !get_boa(check.payload).is_some_and(|p| JsObject::equals(&p, &fobj)) {
                     return None;
                 }
             } else if check.tag == 6 {
@@ -11582,11 +11584,7 @@ fn emit_proto_method_entry(
         return false;
     }
     let name_matches = NAME_PK
-        .with(|k| {
-            own_data_with(&fobj, k, |v| {
-                v.as_string().is_some_and(|s| s == *key_str)
-            })
-        })
+        .with(|k| own_data_with(&fobj, k, |v| v.as_string().is_some_and(|s| s == *key_str)))
         .unwrap_or(false);
     let (tag, payload) = if name_matches {
         (7u32, pin_method_fn(&fobj))
@@ -11622,10 +11620,7 @@ fn prepare_proto_method_entries(
     let epoch = boa_engine::gc::sweep_epoch();
     let inst_shape = o.ks_shape_id();
     let mut cur = o.prototype();
-    let proto_shape = cur
-        .as_ref()
-        .and_then(|p| p.ks_shape_id())
-        .unwrap_or((0, 0));
+    let proto_shape = cur.as_ref().and_then(|p| p.ks_shape_id()).unwrap_or((0, 0));
     if let Some((inst_shape_addr, inst_shape_ver)) = inst_shape {
         let key = ProtoMethodPackKey {
             inst_shape_addr,
@@ -11725,10 +11720,7 @@ fn prepare_proto_method_entries(
             let PropertyKey::String(key_str) = &key else {
                 continue;
             };
-            if seen[..seen_len]
-                .iter()
-                .any(|k| k.as_ref() == Some(key_str))
-            {
+            if seen[..seen_len].iter().any(|k| k.as_ref() == Some(key_str)) {
                 continue;
             }
             if seen_len >= seen.len() {
@@ -12098,9 +12090,8 @@ fn has_instance_call_cannot_mutate(this: &BoaValue, args: &[BoaValue]) -> bool {
     if this_obj.is::<BoaProxy>() || !this_obj.is_callable() {
         return false;
     }
-    let own_proto = PROTOTYPE_PK.with(|pk| {
-        own_data_with(&this_obj, pk, |v| v.as_object().is_some()).unwrap_or(false)
-    });
+    let own_proto = PROTOTYPE_PK
+        .with(|pk| own_data_with(&this_obj, pk, |v| v.as_object().is_some()).unwrap_or(false));
     if !own_proto {
         return false;
     }
@@ -12873,13 +12864,26 @@ fn bridge_call_many_scalar<const N: usize>(
 }
 
 pub(crate) fn bridge_call_s4(
-    handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64,
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
 ) -> f64 {
     bridge_call_many_scalar::<4>(handle, tags, this_num, [a0, a1, a2, a3])
 }
 
 pub(crate) fn bridge_call_s5(
-    handle: f64, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64,
+    handle: f64,
+    tags: u32,
+    this_num: f64,
+    a0: f64,
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    a4: f64,
 ) -> f64 {
     bridge_call_many_scalar::<5>(handle, tags, this_num, [a0, a1, a2, a3, a4])
 }
@@ -13130,14 +13134,7 @@ pub(crate) fn bridge_method_s0(
             cc_touch_pin(handle);
         }
         maybe_drain_v8_releases();
-        finish_bridge_method_plan(
-            handle,
-            recv_handle as u64,
-            this_tag,
-            this_num,
-            &[],
-            ctx,
-        )
+        finish_bridge_method_plan(handle, recv_handle as u64, this_tag, this_num, &[], ctx)
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -13160,14 +13157,7 @@ pub(crate) fn bridge_method_s1(
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return finish_scalar_arg_miss(handle);
         };
-        finish_bridge_method_plan(
-            handle,
-            recv_handle as u64,
-            tags & 0xf,
-            this_num,
-            &[b0],
-            ctx,
-        )
+        finish_bridge_method_plan(handle, recv_handle as u64, tags & 0xf, this_num, &[b0], ctx)
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -13434,16 +13424,28 @@ extern "C" {
         a2_num: f64,
     ) -> f64;
 
-    fn __ks_v8_call_s4(slot: u32, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64) -> f64;
-    fn __ks_v8_call_s5(slot: u32, tags: u32, this_num: f64, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64) -> f64;
-    fn __ks_v8_construct_s0(slot: u32, pre_slot: u32, pre_weak: f64) -> JsValue;
-    fn __ks_v8_construct_s1(
+    fn __ks_v8_call_s4(
         slot: u32,
         tags: u32,
+        this_num: f64,
         a0: f64,
-        pre_slot: u32,
-        pre_weak: f64,
-    ) -> JsValue;
+        a1: f64,
+        a2: f64,
+        a3: f64,
+    ) -> f64;
+    fn __ks_v8_call_s5(
+        slot: u32,
+        tags: u32,
+        this_num: f64,
+        a0: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        a4: f64,
+    ) -> f64;
+    fn __ks_v8_construct_s0(slot: u32, pre_slot: u32, pre_weak: f64) -> JsValue;
+    fn __ks_v8_construct_s1(slot: u32, tags: u32, a0: f64, pre_slot: u32, pre_weak: f64)
+        -> JsValue;
     fn __ks_v8_construct_s2(
         slot: u32,
         tags: u32,
@@ -13461,8 +13463,25 @@ extern "C" {
         pre_slot: u32,
         pre_weak: f64,
     ) -> JsValue;
-    fn __ks_v8_call_method_s4(slot: u32, key_id: u32, tags: u32, a0: f64, a1: f64, a2: f64, a3: f64) -> f64;
-    fn __ks_v8_call_method_s5(slot: u32, key_id: u32, tags: u32, a0: f64, a1: f64, a2: f64, a3: f64, a4: f64) -> f64;
+    fn __ks_v8_call_method_s4(
+        slot: u32,
+        key_id: u32,
+        tags: u32,
+        a0: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+    ) -> f64;
+    fn __ks_v8_call_method_s5(
+        slot: u32,
+        key_id: u32,
+        tags: u32,
+        a0: f64,
+        a1: f64,
+        a2: f64,
+        a3: f64,
+        a4: f64,
+    ) -> f64;
 
     fn __ks_v8_call_method0(slot: u32, key_id: u32) -> f64;
 
@@ -14568,9 +14587,7 @@ fn shim_get_function_owner(
         FnKeyOwner::V8Super(sup) => shim_get_v8_super(&sup, key, recv, ctx),
         FnKeyOwner::FunctionProto => {
             let js = Reflect::get(target, key).unwrap_or(JsValue::UNDEFINED);
-            if key.is_symbol()
-                && is_v8_has_instance_symbol(key)
-                && v8_has_instance_is_standard(&js)
+            if key.is_symbol() && is_v8_has_instance_symbol(key) && v8_has_instance_is_standard(&js)
             {
                 BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(V8_LEASE_READ, Ordering::Relaxed);
             }
@@ -14765,13 +14782,8 @@ fn shim_get_ctx(
             if key_id > 0 && ordinary {
                 prop_ic_store(key_id, shape_addr, shape_ver, slot, attrs);
             }
-            let r = finish_shim_get_own_data(
-                &v,
-                ordinary,
-                lease_flags_from_attrs(attrs),
-                handle,
-                ctx,
-            );
+            let r =
+                finish_shim_get_own_data(&v, ordinary, lease_flags_from_attrs(attrs), handle, ctx);
             mark_get_lease_property_key(&pk);
             return r;
         }
