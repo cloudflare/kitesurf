@@ -1357,10 +1357,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     }
 
     fn on_pop_layer(&mut self) {
-        if self.open_clip_paths.pop() == Some(true) {
-            self.scene.pop_clip_path();
-        } else {
-            self.scene.pop_layer();
+        match self.open_clip_paths.pop() {
+            Some(true) => self.scene.pop_clip_path(),
+            Some(false) => self.scene.pop_layer(),
+            None => {}
         }
     }
 
@@ -2772,7 +2772,9 @@ impl SceneRasterizer {
         wasm_bindgen(js_name = "putResources")
     )]
     pub fn put_resources(&self, batch: &[u8]) -> u32 {
-        self.store.borrow_mut().put_batch(batch)
+        self.guarded("putResources", 0, || {
+            self.store.borrow_mut().put_batch(batch)
+        })
     }
 
     /// Drop every cached font and image. Batch entries are stored under the hash the page
@@ -2838,7 +2840,9 @@ impl SceneRasterizer {
         let Ok(parsed) = key.parse::<u64>() else {
             return 0;
         };
-        self.store.borrow_mut().put_image_bytes(parsed, bytes)
+        self.guarded("putImageBytes", 0, || {
+            self.store.borrow_mut().put_image_bytes(parsed, bytes)
+        })
     }
 
     /// JSON array of { hash: "<u64 as decimal string>", path }
@@ -2872,7 +2876,9 @@ impl SceneRasterizer {
         wasm_bindgen(js_name = "putFontAsset")
     )]
     pub fn put_font_asset(&self, path: &str, bytes: &[u8]) -> u32 {
-        self.store.borrow_mut().put_font_asset(path, bytes)
+        self.guarded("putFontAsset", 0, || {
+            self.store.borrow_mut().put_font_asset(path, bytes)
+        })
     }
 
     /// Rasterize a framed scene to an encoded image. Empty Vec on
@@ -2955,6 +2961,18 @@ impl SceneRasterizer {
                 *self.last_error.borrow_mut() = format!("{panic_label} panicked");
                 *self.renderer.borrow_mut() = None;
                 None
+            }
+        }
+    }
+
+    /// Run a decode closure under `catch_unwind`, recording a panic in `last_error`.
+    /// Returns `fallback` when it panics so nothing is stored.
+    fn guarded<T>(&self, panic_label: &str, fallback: T, f: impl FnOnce() -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(value) => value,
+            Err(_) => {
+                *self.last_error.borrow_mut() = format!("{panic_label} panicked");
+                fallback
             }
         }
     }
