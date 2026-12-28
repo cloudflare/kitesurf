@@ -29,12 +29,14 @@ use style::values::computed::{BorderSideWidth, BorderStyle as StyloBorderStyle, 
 use wave_dom::{Document, NodeId};
 
 mod columns;
+#[cfg(test)]
+mod large_collapsed;
 pub(crate) use columns::Columns;
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const MAX_SPAN: usize = 1000;
 const MAX_COLUMNS: usize = 1024;
-const MAX_SEGMENTS: usize = 100_000;
+const MAX_SEGMENTS: usize = 1_000_000;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cell {
     pub(crate) box_id: BoxId,
@@ -315,7 +317,9 @@ impl Collapsed {
             col_map[c] = cols;
             cols += 1;
         }
-        if rows == 0 || cols == 0 || (rows + 1) * cols + rows * (cols + 1) > MAX_SEGMENTS {
+        // Colspans and rowspans can make the grid far larger than its number of cells.
+        let max_segments = MAX_SEGMENTS.max(st.cells.len().saturating_mul(4));
+        if rows == 0 || cols == 0 || (rows + 1) * cols + rows * (cols + 1) > max_segments {
             return Self { h: Vec::new(), v: Vec::new(), rows: 0, cols: 0, row_map, col_map };
         }
         let mut h = vec![EMPTY_CANDIDATE; (rows + 1) * cols];
