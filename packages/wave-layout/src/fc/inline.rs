@@ -5218,12 +5218,11 @@ fn emit_line_items(
         let shown = cut.as_ref().map_or(Shown::All, |cut| cut.shown.get(visual_index).copied().unwrap_or(Shown::All));
         match entry.item {
             Visual::Text(item, part_idx) if retain_lines => {
-                let bidi_only = matches!(s.items.get(item), Some(Item::Text(text)) if text.parts(&s.parts_pool).get(part_idx).is_some_and(|part| part.bidi_only));
                 let (x, entry, glyphs) = match shown {
                     Shown::Glyphs(part) => (cursor + part.offset, VisualItem { width: part.width, extra: 0.0, trim_trailing: false, ..entry }, Some(part)),
                     _ => (cursor, entry, None),
                 };
-                if !bidi_only && shown != Shown::Nothing {
+                if shown != Shown::Nothing {
                     emit_text_visual(ctx, s, item, part_idx, entry, x, block, container, style, entry.extra == 0.0 && previous_extra == 0.0, line_ascent, line_descent, line_height, glyphs);
                 }
             }
@@ -5244,15 +5243,13 @@ fn emit_line_items(
             }
             _ => {}
         }
-        let extent = visual_item_extent(s, entry, cursor, style.writing_mode);
-        if let Some((_, x0, x1)) = extent {
+        if let Some((owner, offset, x0, x1)) = visual_item_extent(s, entry, cursor, style.writing_mode) {
             // Relative offsets move a box without making the boxes around it any wider.
-            let offset = relative_offset_x(s, entry);
             record_item_extent(s, plan, entry, x0 - offset, x1 - offset);
-        }
-        if let Some((Some(owner), x0, x1)) = extent {
-            let (x0, x1) = inside_edge_border(s, entry, x0, x1);
-            record_relative_line_extent(s, owner, x0, x1);
+            if let Some(owner) = owner {
+                let (x0, x1) = inside_edge_border(s, entry, x0, x1);
+                record_relative_line_extent(s, owner, x0, x1);
+            }
         }
         previous_extra = entry.extra;
         cursor += entry.width;
@@ -5560,14 +5557,14 @@ fn reorder_inline_edges_for_bidi(items: &[Item], pool: &[Part], edge_pool: &[Edg
     }
 }
 
-fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, mode: WritingMode) -> Option<(Option<NodeId>, f32, f32)> {
+fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, mode: WritingMode) -> Option<(Option<NodeId>, f32, f32, f32)> {
     match entry.item {
         Visual::Text(item, part_idx) => {
             let Some(Item::Text(text)) = s.items.get(item) else { return None };
             let part = text.parts(&s.parts_pool).get(part_idx)?;
             if part.bidi_only { return None; }
             let shift = part.offset_x;
-            Some((part.span_owner, cursor + shift, cursor + shift + entry.width))
+            Some((part.span_owner, shift, cursor + shift, cursor + shift + entry.width))
         }
         Visual::Edge(item) => {
             let Some(Item::Edge(index)) = s.items.get(item).copied() else { return None };
@@ -5579,26 +5576,14 @@ fn visual_item_extent(s: &InlineScratch, entry: VisualItem, cursor: f32, mode: W
                 (cursor + edge.offset_x, cursor + (entry.width - edge.margin).max(0.0) + edge.offset_x)
             };
             let owner = edge.node_id.filter(|node| s.relative_owners.contains_key(node));
-            Some((owner, x0, x1))
+            Some((owner, edge.offset_x, x0, x1))
         }
         Visual::Atomic(item) => {
             let Some(Item::Atomic(index)) = s.items.get(item).copied() else { return None };
             let atom = s.atomics_pool.get(index as usize)?;
             let start = cursor + atom.cursor_margin(mode) + atom.offset_x;
-            Some((atom.span_owner, start, start + atom.inline))
+            Some((atom.span_owner, atom.offset_x, start, start + atom.inline))
         }
-    }
-}
-
-fn relative_offset_x(s: &InlineScratch, entry: VisualItem) -> f32 {
-    let item = match entry.item {
-        Visual::Text(item, _) | Visual::Edge(item) | Visual::Atomic(item) => s.items.get(item),
-    };
-    match (item, entry.item) {
-        (Some(Item::Text(text)), Visual::Text(_, part)) => text.parts(&s.parts_pool).get(part).map_or(0.0, |part| part.offset_x),
-        (Some(Item::Edge(index)), _) => s.edges_pool.get(*index as usize).map_or(0.0, |edge| edge.offset_x),
-        (Some(Item::Atomic(index)), _) => s.atomics_pool.get(*index as usize).map_or(0.0, |atom| atom.offset_x),
-        _ => 0.0,
     }
 }
 
@@ -5835,13 +5820,14 @@ fn emit_text_visual(
     shown: Option<ShownGlyphs>,
 ) {
     let Some(Item::Text(atom)) = s.items.get(item) else { return };
-    let mut part = atom.parts(&s.parts_pool)[part_idx];
+    let part = &atom.parts(&s.parts_pool)[part_idx];
     if part.hidden && part.node_id.is_none() { return; }
+    if part.bidi_only { return; }
     let shift = s.alignment.resolve(part.base);
     let start = usize::try_from(part.run.glyph_start).unwrap_or(0);
     let end = start.saturating_add(part.run.glyph_len as usize);
     let src = s.shaped.glyphs.get(start..end).unwrap_or(&[]);
-    let src = shown.map_or(src, |part| src.get(part.first..part.first + part.count).unwrap_or(src));
+    let src = shown.map_or(src, |glyphs| src.get(glyphs.first..glyphs.first + glyphs.count).unwrap_or(src));
     let needs_mut = part.tab.is_some()
         || (entry.trim_trailing && part.trailing_len > 0)
         || entry.extra > 0.0
@@ -5884,16 +5870,18 @@ fn emit_text_visual(
     let item_block = block + part.offset_y + line_block_baseline + block_shift(style.writing_mode, shift) - block_edge;
     let rect = physical_inline_rect(cursor + part.offset_x, item_block, entry.width, line_height, container, style.writing_mode, style.direction);
     let can_merge = allow_merge && part.offset_x == 0.0 && part.offset_y == 0.0 && shift == 0.0 && !part.soft_hyphen;
-    if let Some(node_id) = part.node_id { mark_seen(s, node_id); }
-    let generated_by = s.generated_text_box(&part).or(part.first_line);
+    let mut run = part.run;
+    let node_id = part.node_id;
+    let generated_by = s.generated_text_box(part).or(part.first_line);
     let source_offset = s.source_offset(part.text_base);
+    if let Some(node_id) = node_id { mark_seen(s, node_id); }
     if source_offset > 0 {
         ctx.fragments.shift_glyph_clusters(glyph_start, glyph_len, source_offset);
-        part.run.source_start = part.run.source_start.saturating_add(source_offset);
-        part.run.source_end = part.run.source_end.saturating_add(source_offset);
+        run.source_start = run.source_start.saturating_add(source_offset);
+        run.source_end = run.source_end.saturating_add(source_offset);
     }
-    if !(can_merge && coalesce_text_run(&mut s.line_items, part, generated_by, glyph_start, glyph_len, rect, entry.width)) {
-        s.line_items.push(LineItem::TextRun { node_id: part.node_id, generated_by, font_id: part.run.font_id, font_size_px: part.run.font_size_px, glyph_start, glyph_len, source_start: part.run.source_start, source_end: part.run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: part.run.is_rtl, is_vertical: part.run.is_vertical });
+    if !(can_merge && coalesce_text_run(&mut s.line_items, &run, node_id, generated_by, glyph_start, glyph_len, rect, entry.width)) {
+        s.line_items.push(LineItem::TextRun { node_id, generated_by, font_id: run.font_id, font_size_px: run.font_size_px, glyph_start, glyph_len, source_start: run.source_start, source_end: run.source_end, x: rect.x, y: rect.y, width: entry.width, is_rtl: run.is_rtl, is_vertical: run.is_vertical });
     }
 }
 /// Leave an empty run where a line ends in a `<br>` or a kept newline. It draws nothing, but both
@@ -5926,13 +5914,13 @@ fn shift_glyphs(glyphs: &mut [ShapedGlyph], shift: f32, mode: WritingMode) {
         if vertical { glyph.y_offset += shift * sign; } else { glyph.y_offset += shift; }
     }
 }
-fn coalesce_text_run(items: &mut [LineItem], part: Part, generated: Option<BoxId>, glyph_start: u32, glyph_len: u32, rect: PhysicalRect, width: f32) -> bool {
-    if part.run.is_rtl { return false; }
-    let Some(LineItem::TextRun { node_id, generated_by, font_id, font_size_px, glyph_start: prev_start, glyph_len: prev_len, source_end, x, y, width: prev_width, is_rtl, is_vertical, .. }) = items.last_mut() else { return false; };
-    if *is_rtl || *is_vertical != part.run.is_vertical { return false; }
-    if *node_id != part.node_id || *generated_by != generated || *font_id != part.run.font_id || font_size_px.to_bits() != part.run.font_size_px.to_bits() { return false; }
-    if prev_start.checked_add(*prev_len) != Some(glyph_start) || *source_end > part.run.source_start { return false; }
-    let aligned = if part.run.is_vertical {
+fn coalesce_text_run(items: &mut [LineItem], run: &ShapedRun, node_id: Option<NodeId>, generated: Option<BoxId>, glyph_start: u32, glyph_len: u32, rect: PhysicalRect, width: f32) -> bool {
+    if run.is_rtl { return false; }
+    let Some(LineItem::TextRun { node_id: prev_node, generated_by, font_id, font_size_px, glyph_start: prev_start, glyph_len: prev_len, source_end, x, y, width: prev_width, is_rtl, is_vertical, .. }) = items.last_mut() else { return false; };
+    if *is_rtl || *is_vertical != run.is_vertical { return false; }
+    if *prev_node != node_id || *generated_by != generated || *font_id != run.font_id || font_size_px.to_bits() != run.font_size_px.to_bits() { return false; }
+    if prev_start.checked_add(*prev_len) != Some(glyph_start) || *source_end > run.source_start { return false; }
+    let aligned = if run.is_vertical {
         x.to_bits() == rect.x.to_bits() && (*y + *prev_width - rect.y).abs() < 1e-3
     } else {
         y.to_bits() == rect.y.to_bits() && (*x + *prev_width - rect.x).abs() < 1e-3
@@ -5940,7 +5928,7 @@ fn coalesce_text_run(items: &mut [LineItem], part: Part, generated: Option<BoxId
     if !aligned { return false; }
     *prev_len = prev_len.saturating_add(glyph_len);
     *prev_width += width;
-    *source_end = part.run.source_end;
+    *source_end = run.source_end;
     true
 }
 
