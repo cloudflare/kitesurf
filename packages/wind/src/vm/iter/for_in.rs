@@ -238,7 +238,7 @@ fn names_of(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> Option<Value> {
     if let Some(list) = vm
         .name_lists
         .find_for_in(shape, proto, epoch)
-        .map(|(list, _, _, _)| list)
+        .map(|(list, _, _)| list)
     {
         return Some(Value::from_object(list));
     }
@@ -475,16 +475,18 @@ pub(crate) fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool
                 || shape == ShapeId::EMPTY));
     if elements.is_none() && plain_kind && shape.is_dynamic() {
         let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-        let Some((list, elems_id, first, proto_empty)) =
-            vm.name_lists.find_for_in(shape, proto, epoch)
-        else {
+        let Some((list, elems_id, first)) = vm.name_lists.find_for_in(shape, proto, epoch) else {
             return false;
         };
-        let clear = (proto_empty && proto.is_none_or(|p| vm.heap.elements_of(p).is_none()))
-            || crate::vm::name_lists::proto_is_empty_for_in(vm, proto)
-            || inherits_no_elements(vm, proto);
-        if !clear {
-            return false;
+        let mut cur = proto;
+        while let Some(p) = cur {
+            let Some((word0, word1, _)) = vm.heap.array_header_words(p) else {
+                return false;
+            };
+            if (word1 as u32) != 0 {
+                return false;
+            }
+            cur = ObjectId::from_raw((word0 >> 32) as u32);
         }
         if first == 0 {
             write_fast_empty(pin, d);
@@ -553,9 +555,9 @@ pub(crate) fn for_in_next_fast(
 ) -> Option<core::num::NonZeroI32> {
     let slot = usize::from(iter_reg);
     let target_val = pin.reg(slot);
-    let done = core::num::NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32);
+    let done = || core::num::NonZeroI32::new(2 + super::super::sign_extend_24(payload) as i32);
     if target_val.is_null() {
-        return done;
+        return done();
     }
     let cursor = usize::try_from(pin.reg(slot + 1).as_i32()?).ok()?;
     let target_id = target_val.as_object()?;
@@ -575,7 +577,7 @@ pub(crate) fn for_in_next_fast(
         if cursor >= items.len() {
             pin.set_reg(slot, Value::NULL);
             pin.set_reg(slot + 2, Value::UNDEFINED);
-            return done;
+            return done();
         }
         return None;
     };

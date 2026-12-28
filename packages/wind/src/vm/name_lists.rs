@@ -154,21 +154,29 @@ impl ConstArrayEntry {
     };
 }
 
+/// Packed inline on `NameLists` as two `u64` words so `for-in` steps and `o[k]` reads avoid
+/// dereferencing `tables` and cut four separate field stores down to two `u64` writes.
 #[derive(Clone, Copy)]
 struct ForInHint {
-    shape: ShapeId,
-    key: StringId,
-    gc_count: u32,
-    offset: u16,
+    shape_key: u64,
+    gc_offset: u64,
 }
 
 impl ForInHint {
     const EMPTY: Self = Self {
-        shape: ShapeId::EMPTY,
-        key: StringId::EMPTY,
-        gc_count: 0,
-        offset: 0,
+        shape_key: 0,
+        gc_offset: u64::MAX,
     };
+
+    #[inline(always)]
+    const fn pack_shape_key(shape: ShapeId, key: StringId) -> u64 {
+        (shape.0 as u64) | ((key.0 as u64) << 32)
+    }
+
+    #[inline(always)]
+    const fn pack_gc_offset(gc_count: u32, offset: u16) -> u64 {
+        (gc_count as u64) | ((offset as u64) << 32)
+    }
 }
 #[derive(Clone, Copy)]
 struct ObjForInEntry {
@@ -322,7 +330,6 @@ struct Tables {
     clean_to_string_protos: Option<u32>,
     clean_to_primitive_protos: Option<u32>,
     clean_date_to_primitive_proto: Option<u32>,
-    hint: ForInHint,
     obj_for_in: [ObjForInEntry; OBJ_FOR_IN_LISTS],
     missing_atoms: [MissingAtomEntry; MISSING_ATOMS],
     dict_hint: ForInDictHint,
@@ -347,7 +354,6 @@ impl Tables {
             clean_to_string_protos: None,
             clean_to_primitive_protos: None,
             clean_date_to_primitive_proto: None,
-            hint: ForInHint::EMPTY,
             obj_for_in: [ObjForInEntry::EMPTY; OBJ_FOR_IN_LISTS],
             missing_atoms: [MissingAtomEntry::EMPTY; MISSING_ATOMS],
             dict_hint: ForInDictHint::EMPTY,
@@ -362,6 +368,7 @@ impl Tables {
 pub(crate) struct NameLists {
     tables: Option<Box<Tables>>,
     json: Option<Box<JsonCaches>>,
+    hint: ForInHint,
 }
 
 impl NameLists {
@@ -369,6 +376,7 @@ impl NameLists {
         Self {
             tables: Some(Box::new(Tables::empty())),
             json: None,
+            hint: ForInHint::EMPTY,
         }
     }
 
@@ -385,6 +393,7 @@ impl NameLists {
         Self {
             tables: None,
             json: None,
+            hint: ForInHint::EMPTY,
         }
     }
 
@@ -452,23 +461,22 @@ impl NameLists {
         };
     }
 
-    /// Looks up a cached `for-in` list and whether `proto` is known empty in one table read.
-    /// Avoids a second table lookup and an out-of-line `proto_is_empty_for_in` call on hits.
+    /// Looks up a cached `for-in` key list for `(shape, proto)` under the current prototype
+    /// epoch. Returns `None` on a miss so `for_in_start_register` rebuilds the list.
     #[inline(always)]
     pub(crate) fn find_for_in(
         &self,
         shape: ShapeId,
         proto: Option<ObjectId>,
         epoch: u32,
-    ) -> Option<(ObjectId, ElementsId, u8, bool)> {
+    ) -> Option<(ObjectId, ElementsId, u8)> {
         let tables = self.tables()?;
         let entry = tables.for_in[Self::for_in_slot(shape, proto)];
         let same = entry.shape == shape && entry.proto == proto && entry.epoch == epoch;
         if !same {
             return None;
         }
-        let empty_proto = proto.is_none_or(|p| tables.empty_enum_proto == Some((p, epoch)));
-        Some((entry.list?, entry.list_elems?, entry.first, empty_proto))
+        Some((entry.list?, entry.list_elems?, entry.first))
     }
 
     pub(crate) fn insert(
@@ -494,23 +502,22 @@ impl NameLists {
     /// Stamped with `gc_count` so a freed and reused `StringId` can never false-match.
     #[inline(always)]
     pub(crate) fn set_hint(&mut self, shape: ShapeId, key: StringId, offset: u16, gc_count: u32) {
-        if let Some(tables) = self.tables.as_deref_mut() {
-            tables.hint = ForInHint {
-                shape,
-                key,
-                gc_count,
-                offset,
-            };
-        }
+        self.hint = ForInHint {
+            shape_key: ForInHint::pack_shape_key(shape, key),
+            gc_offset: ForInHint::pack_gc_offset(gc_count, offset),
+        };
     }
 
     /// Returns the cached slot offset when `shape`, `key`, and `gc_count` all match the last
     /// `for-in` step, letting `o[k]` skip `key_atom` and `proto_cache::place`.
     #[inline(always)]
     pub(crate) fn hint_slot(&self, shape: ShapeId, key: StringId, gc_count: u32) -> Option<u16> {
-        let hint = self.tables()?.hint;
-        let matched = hint.shape == shape && hint.key == key && hint.gc_count == gc_count;
-        matched.then_some(hint.offset)
+        let want = ForInHint::pack_shape_key(shape, key);
+        if self.hint.shape_key != want {
+            return None;
+        }
+        let gc_offset = self.hint.gc_offset;
+        ((gc_offset as u32) == gc_count).then_some((gc_offset >> 32) as u16)
     }
     fn obj_for_in_slot(kind: u8, id: Option<ObjectId>, aux: u32) -> usize {
         let raw = id.map_or(0, ObjectId::raw);
