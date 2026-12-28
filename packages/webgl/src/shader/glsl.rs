@@ -78,6 +78,7 @@ pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawSha
 }
 
 /// Compiles one shader stage with the context's supported shader extensions.
+#[optimize(size)]
 pub fn compile_stage_with_extensions(
     src: &str,
     stage: ShaderStage,
@@ -817,6 +818,7 @@ impl Compiler {
         matches!(base, Ty::Struct { .. }).then(|| self.type_signature(ty, include_precision))
     }
 
+    #[optimize(size)]
     pub(super) fn type_signature(&self, ty: &Ty, include_precision: bool) -> String {
         match ty {
             Ty::Vec(kind, n) => {
@@ -945,6 +947,7 @@ impl Compiler {
 
     /// Compiles every function body not reached from `main`, so unused declarations still get
     /// full semantic validation (statement legality, parameter qualifiers, ordering).
+    #[optimize(size)]
     fn validate_user_functions(&mut self) -> Result<(), String> {
         let main_body = self.find_function("main", 0).map(|f| f.body);
         let functions: Vec<Function> = self

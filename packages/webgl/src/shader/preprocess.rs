@@ -27,6 +27,7 @@ const MAX_IF_DEPTH: usize = 64;
 const MAX_IF_EXPR_DEPTH: usize = 128;
 
 /// The `#version` a source declares, if any. It must come before anything but comments.
+#[optimize(size)]
 pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
     let Some(first) = first_code_line(src) else {
         return Ok(None);
@@ -220,6 +221,7 @@ struct ExpandStats {
 }
 
 impl Preprocessor {
+    #[optimize(size)]
     fn run(mut self, text: &str) -> Result<(String, ExtensionTimeline, bool), String> {
         let lines: Vec<&str> = text.split('\n').collect();
         // A trailing newline produces an empty final entry that must not add another line.
@@ -712,6 +714,7 @@ impl Preprocessor {
         Ok(())
     }
 
+    #[optimize(size)]
     fn expand(
         &self,
         toks: &[StreamTok],
@@ -887,6 +890,7 @@ impl Preprocessor {
     /// Evaluates an `#if` expression over integers; unknown identifiers are 0. The expansion it
     /// spends is charged to the same global byte and expansion budgets as a code line, so a
     /// source full of `#if` bombs cannot reset the budget on every directive.
+    #[optimize(size)]
     fn eval(&mut self, expr: &str, line_no: i64) -> Result<i64, String> {
         let toks = pp_tokens(expr)?;
         let mut resolved = Vec::with_capacity(toks.len());
@@ -961,6 +965,7 @@ impl Preprocessor {
 
 /// Replaces parameters in a macro body, merging `##` neighbours into one token. An empty
 /// argument next to `##` is a placemarker: the paste yields the other token and glues nothing.
+#[optimize(size)]
 fn substitute(
     body: &[MacroTok],
     params: &[String],
@@ -1130,6 +1135,7 @@ fn pp_tokens(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// Splits a line into preprocessor tokens, recording whether ASCII whitespace preceded each.
+#[optimize(size)]
 fn pp_tokens_with_ws(text: &str) -> Result<Vec<MacroTok>, String> {
     validate_charset(text)?;
     let bytes = text.as_bytes();

@@ -7,6 +7,9 @@
 // The renderer is pure safe Rust: every SIMD path goes through the `core::arch` intrinsics'
 // safe wrappers, so no code may reintroduce `unsafe` here.
 #![forbid(unsafe_code)]
+// Compile-time and setup functions are marked `#[optimize(size)]`; per-draw and per-pixel code
+// stays at the crate's opt-level.
+#![feature(optimize_attribute)]
 
 pub mod cmd;
 pub mod draw_state;

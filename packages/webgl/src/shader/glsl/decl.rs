@@ -8,6 +8,7 @@ impl Compiler {
     // -- Top-level collection ---------------------------------------------------------------
 
     /// Records functions, structs, globals, uniforms and stage inputs/outputs.
+    #[optimize(size)]
     pub(super) fn collect(&mut self) -> Result<(), String> {
         while !self.toks.at_end() {
             if self.toks.eat(&Tok::Semi) {
@@ -1011,6 +1012,7 @@ impl Compiler {
         Ok(value)
     }
 
+    #[optimize(size)]
     fn uniform_declaration(
         &mut self,
         type_name: &str,
@@ -1138,6 +1140,7 @@ impl Compiler {
         Ok(())
     }
 
+    #[optimize(size)]
     fn attribute_declaration(
         &mut self,
         type_name: &str,
@@ -1245,6 +1248,7 @@ impl Compiler {
         Ok(())
     }
 
+    #[optimize(size)]
     fn varying_out_declaration(
         &mut self,
         type_name: &str,
@@ -1300,6 +1304,7 @@ impl Compiler {
         }
     }
 
+    #[optimize(size)]
     fn varying_in_declaration(
         &mut self,
         type_name: &str,
@@ -1834,6 +1839,7 @@ impl Compiler {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn store_stage_outputs(&mut self) -> Result<(), String> {
         match self.stage {
             ShaderStage::Vertex => {
@@ -1959,6 +1965,7 @@ impl Compiler {
     }
 
     /// Parses `struct Name { fields }` and defines its type, leaving the cursor after `}`.
+    #[optimize(size)]
     pub(super) fn struct_definition(&mut self) -> Result<(String, Ty), String> {
         self.advance();
         let name = if *self.toks.peek() == Tok::LBrace {
@@ -2037,6 +2044,7 @@ impl Compiler {
     }
 
     /// Declares the inline variables after an unqualified `struct { ... }` definition.
+    #[optimize(size)]
     pub(super) fn declare_struct_variables(
         &mut self,
         ty: &Ty,
@@ -2090,6 +2098,7 @@ impl Compiler {
 
     /// Rejects a `const` initializer that reads mutable variables, uniforms, stage inputs,
     /// function parameters or calls a non-constant function.
+    #[optimize(size)]
     pub(super) fn validate_const_initializer(
         &self,
         start: usize,
@@ -2233,6 +2242,7 @@ impl Compiler {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn qualifiers(&mut self) -> Result<Qualifiers, String> {
         let mut q = Qualifiers::default();
         let mut last_rank = 0u8;
@@ -2495,6 +2505,7 @@ impl Compiler {
             .ok_or_else(|| format!("unknown type '{name}'"))
     }
 
+    #[optimize(size)]
     pub(crate) fn try_type_named(&self, name: &str) -> Result<Option<Ty>, String> {
         if let Some(ty) = self.b.struct_named(name) {
             if let Some(def) = self.b.struct_def(&ty) {

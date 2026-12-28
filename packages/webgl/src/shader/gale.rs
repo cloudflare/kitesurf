@@ -102,6 +102,7 @@ fn splitmix64(x: u64) -> u64 {
 }
 
 /// Deterministic 32-byte digest of the fragment program for Gale cache keys.
+#[optimize(size)]
 pub fn program_digest(program: &CompiledProgram) -> [u8; 32] {
     let mut h = DigestHasher(FNV_OFFSET);
     h.u64(u64::from(COMPILED_SHADER_ABI_VERSION));

@@ -533,6 +533,7 @@ pub(super) fn fold_setup_value(op: Op, known: &RegMap<u32>) -> Option<(u16, u32)
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scratch) {
     if shader.setup_ops.iter().any(|op| op.is_control()) {
         return;
@@ -625,6 +626,7 @@ pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scra
 
 /// CSEs pure `setup_ops` and drops copies whose destination is not part of a register range.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn dedupe_setup_ops(shader: &mut CompiledShader, scratch: &mut Scratch) -> bool {
     if shader.setup_ops.is_empty() || shader.setup_ops.iter().any(|op| op.jump_target().is_some()) {
         return false;
@@ -759,6 +761,7 @@ pub(super) fn tuple_subrange_eq(
 /// Points every read-only constant register tuple at one canonical base, adding contiguous
 /// `const_inits` when the tuple only exists as separate registers, so repeated copies vanish.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn canonicalize_constant_tuples(shader: &mut CompiledShader, scratch: &mut Scratch) {
     if shader.ops.is_empty() {
         return;
@@ -1116,6 +1119,7 @@ pub(super) fn pack_select_arms(
 /// so `vectorize_runs` can coalesce them into one `VecSelect`. The longest packable prefix is
 /// taken, so a later select with an unpackable arm does not block the rest.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn pack_select_tuples(shader: &mut CompiledShader) {
     if shader.ops.len() < 2 || !shader.ops.iter().any(|op| matches!(op, Op::Select { .. })) {
         return;

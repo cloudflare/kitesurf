@@ -216,6 +216,7 @@ fn clip_varying(name: &str, ty: u32, clip_float: u16, components: u8) -> TfVaryi
 
 /// Resolves one user varying name, supporting whole arrays and `arr[i]` elements.
 #[inline(never)]
+#[optimize(size)]
 fn resolve_user_varying(name: &str, linked: &[LinkedVarying]) -> Result<TfVaryingInfo, String> {
     let base = varying_base(name);
     let element = name
@@ -597,6 +598,7 @@ impl GlContext {
     }
 
     /// Drops a deferred-deleted buffer after its last transform feedback reference goes.
+    #[optimize(size)]
     pub(super) fn release_unreferenced_buffer(&mut self, id: u32) {
         if !self.deferred_deleted_buffers.contains(&id) {
             return;
@@ -639,6 +641,7 @@ impl GlContext {
     }
 
     /// `glTransformFeedbackVaryings(program, varyings, bufferMode)`; applied at the next link.
+    #[optimize(size)]
     pub fn transform_feedback_varyings(
         &mut self,
         program: u32,

@@ -466,6 +466,7 @@ impl Builder {
         }
     }
 
+    #[optimize(size)]
     pub fn finish(
         mut self,
         stage: ShaderStage,
@@ -1040,6 +1041,7 @@ impl Builder {
     }
 
     /// Explicit conversion, with signedness of the source and target integer types.
+    #[optimize(size)]
     pub fn convert_typed(
         &mut self,
         v: &Val,
@@ -1107,6 +1109,7 @@ impl Builder {
     }
 
     /// A type constructor with argument and result integer signedness tags.
+    #[optimize(size)]
     pub fn construct_typed(
         &mut self,
         ty: &Ty,
@@ -1249,6 +1252,7 @@ impl Builder {
     /// `v[i]` (a component or array element) or `m[i]` (a column). A constant index costs
     /// nothing; a dynamic one is a single indexed load per element component when the scalars
     /// are a contiguous run, otherwise one compare and select per candidate element.
+    #[optimize(size)]
     pub fn index(&mut self, v: &Val, index: &Val) -> Result<Val, String> {
         let (count, elem) = element_shape(&v.ty)?;
         if let Some(i) = self.const_int(index) {
@@ -1415,6 +1419,7 @@ impl Builder {
         self.load_steps(&base, &place.steps)
     }
 
+    #[optimize(size)]
     fn load_steps(&mut self, base: &Val, steps: &[PlaceStep]) -> Result<Val, String> {
         let mut cur = base.clone();
         for step in steps {
@@ -1438,6 +1443,7 @@ impl Builder {
         self.store_steps(&place.root, &place.steps, &rhs, place.depth)
     }
 
+    #[optimize(size)]
     fn store_steps(
         &mut self,
         base: &Val,
@@ -1479,6 +1485,7 @@ impl Builder {
 
     /// `place op= rhs`. Componentwise forms emit each lane's op right before its store, so the
     /// optimizer can fuse the pair into one masked op.
+    #[optimize(size)]
     pub fn compound_assign(
         &mut self,
         place: &Place,
@@ -1648,6 +1655,7 @@ impl Builder {
         }
     }
 
+    #[optimize(size)]
     pub fn neg(&mut self, v: &Val) -> Result<Val, String> {
         if v.ty.kind() == Kind::Bool {
             return Err(err_negate_bool());
@@ -1723,6 +1731,7 @@ impl Builder {
     }
 
     /// Elementwise arithmetic; integer operands use raw two's-complement lanes.
+    #[optimize(size)]
     pub fn arith_int(
         &mut self,
         op: Arith,
@@ -1765,6 +1774,7 @@ impl Builder {
     }
 
     /// Componentwise comparison with unsigned ordering for integer operands.
+    #[optimize(size)]
     pub fn compare_int(
         &mut self,
         cmp: Cmp,
@@ -1804,6 +1814,7 @@ impl Builder {
         self.logic(a, b, false, |dst, a, b| Op::Or { dst, a, b })
     }
 
+    #[optimize(size)]
     fn logic(
         &mut self,
         a: &Val,
@@ -1840,6 +1851,7 @@ impl Builder {
     }
 
     /// `cond ? t : f` per component; a scalar condition applies to every component.
+    #[optimize(size)]
     pub fn select(&mut self, cond: &Val, t: &Val, f: &Val) -> Result<Val, String> {
         if cond.ty.kind() != Kind::Bool {
             return Err(err_condition_bool(&cond.ty));
@@ -1887,6 +1899,7 @@ impl Builder {
     }
 
     /// A bitwise integer op over raw 32-bit integer lanes.
+    #[optimize(size)]
     pub fn bitwise(&mut self, op: BitOp, a: &Val, b: &Val) -> Result<Val, String> {
         if a.ty.kind() != Kind::Int || b.ty.kind() != Kind::Int {
             return Err(err_bitwise_ints(&a.ty, &b.ty));
@@ -1926,6 +1939,7 @@ impl Builder {
         acc
     }
 
+    #[optimize(size)]
     pub fn dot(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
         let (a, b, ty) = self.unify(a, b)?;
         if let (Ty::Vec(Kind::Float, 3), Some(ab), Some(bb)) = (&ty, a.base(), b.base()) {

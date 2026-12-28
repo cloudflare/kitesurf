@@ -2278,6 +2278,7 @@ impl GlContext {
 
     /// Specializes the fragment stage and recognizes its kernel into boxed heap values.
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn build_specialized_variant(
         source: &RawShader,
         known: &[(u32, f32)],

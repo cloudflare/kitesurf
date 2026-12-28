@@ -68,6 +68,7 @@ const SIMD: u8 = 0xfd;
 
 /// Emits the `shade_batch` module for `program`, or `None` when its fragment bytecode uses an op
 /// the emitter does not cover.
+#[optimize(size)]
 pub fn emit_frag_wasm(program: &CompiledProgram) -> Option<EmittedShaderModule> {
     let fs = &program.fs;
     let refl = &fs.reflection;
@@ -102,6 +103,7 @@ pub fn emit_frag_wasm(program: &CompiledProgram) -> Option<EmittedShaderModule> 
     })
 }
 
+#[optimize(size)]
 fn assemble(uses_sample2d: bool, body: &[u8]) -> Vec<u8> {
     let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let mut types = vec![if uses_sample2d { 2 } else { 1 }];

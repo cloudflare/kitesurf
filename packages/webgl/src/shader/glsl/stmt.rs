@@ -63,6 +63,7 @@ impl Compiler {
     }
 
     /// Lanes for which the flags cleared since `mark` all still hold.
+    #[optimize(size)]
     fn live_mask(&mut self, mark: usize) -> Result<u16, String> {
         let mut flags = self.cleared.get(mark..).unwrap_or(&[]).to_vec();
         flags.sort_unstable();
@@ -101,6 +102,7 @@ impl Compiler {
         }
     }
 
+    #[optimize(size)]
     fn stmt(&mut self) -> Result<(), String> {
         self.b.check()?;
         self.enter_depth()?;
@@ -240,6 +242,7 @@ impl Compiler {
     }
 
     /// `[const] type name [= init] {, name [= init]};`
+    #[optimize(size)]
     pub(crate) fn declaration(&mut self, global: bool) -> Result<(), String> {
         let decl_pos = self.toks.pos;
         let quals = self.qualifiers()?;
@@ -368,6 +371,7 @@ impl Compiler {
 
     /// A condition expression, or an ESSL 3.00 `bool name = init` condition declaration
     /// bound in the current scope.
+    #[optimize(size)]
     fn condition_value(&mut self) -> Result<Val, String> {
         if self.version == Version::Essl300 && self.is_declaration_start()? {
             return self.condition_declaration();
@@ -435,6 +439,7 @@ impl Compiler {
         r
     }
 
+    #[optimize(size)]
     fn for_stmt(&mut self) -> Result<(), String> {
         self.advance();
         self.toks.expect(&Tok::LParen)?;
@@ -971,6 +976,7 @@ impl Compiler {
     }
 
     /// `do body while (cond);` runs as `go = true; while (go) { body; go = cond; }`.
+    #[optimize(size)]
     fn do_stmt(&mut self) -> Result<(), String> {
         self.advance();
         let (looping, continues) = self.loop_flags(self.toks.pos)?;
@@ -1010,6 +1016,7 @@ impl Compiler {
 
     /// `switch (expr) { case C: ... default: ... }` lowered to per-lane flag masks, or to an
     /// `if`/`else` chain when every group ends in a `break` (no fallthrough).
+    #[optimize(size)]
     fn switch_stmt(&mut self) -> Result<(), String> {
         self.require_es3("a switch statement")?;
         self.advance();
@@ -1055,6 +1062,7 @@ impl Compiler {
     }
 
     /// Records every `case` / `default` label.
+    #[optimize(size)]
     fn scan_cases(
         &mut self,
         open: usize,
@@ -1190,6 +1198,7 @@ impl Compiler {
     }
 
     /// Lowers a fallthrough-free `switch` as `if / else if / else`, with `default` last.
+    #[optimize(size)]
     fn clean_switch(
         &mut self,
         labels: &[CaseLabel],
@@ -1268,6 +1277,7 @@ impl Compiler {
     }
 
     /// Emits one gated mask per case group, with fallthrough and `break` handled by flags.
+    #[optimize(size)]
     fn switch_groups(
         &mut self,
         labels: &[CaseLabel],
@@ -1356,6 +1366,7 @@ impl Compiler {
     }
 
     /// Emits the loop test: the condition (true when absent), limited to lanes still looping.
+    #[optimize(size)]
     fn begin_loop(
         &mut self,
         top: u32,

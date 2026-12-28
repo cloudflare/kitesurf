@@ -353,6 +353,7 @@ impl<T> core::ops::DerefMut for One<T> {
 }
 
 impl GlContext {
+    #[optimize(size)]
     pub fn new(config: ContextConfig) -> Result<Self, &'static str> {
         let ContextConfig {
             width,
@@ -1056,6 +1057,7 @@ impl GlContext {
     }
 
     /// Answers `glGetParameter` from the same limits and state enforcement uses.
+    #[optimize(size)]
     pub fn get_parameter(&mut self, pname: u32) -> ParameterValue {
         // A lost context reports nothing; the shim returns null without setting an error.
         if self.context_lost {
@@ -1881,6 +1883,7 @@ impl GlContext {
     }
 
     /// Records that the page enabled a supported extension, matching ASCII case-insensitively.
+    #[optimize(size)]
     pub fn enable_extension(&mut self, name: &str) {
         let exts = &mut self.enabled_extensions;
         for &(candidate, set) in EXTENSION_SETTERS {

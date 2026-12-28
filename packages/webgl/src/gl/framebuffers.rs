@@ -569,6 +569,7 @@ impl GlContext {
 
     /// Syncs pending pixels, stores the attachment change, and rebuilds the target unless it
     /// stayed usable. A same-shape color swap syncs only its own plane.
+    #[optimize(size)]
     fn finish_attachment_change(
         &mut self,
         fbo_id: u32,
@@ -1033,6 +1034,7 @@ impl GlContext {
     }
 
     /// Maximum sample count across one FBO's attached color, depth, and stencil images.
+    #[optimize(size)]
     pub(super) fn fbo_attachment_samples(&self, id: u32) -> u32 {
         let Some(fbo) = self.framebuffers.get(&id) else {
             return 0;
@@ -2051,6 +2053,7 @@ impl GlContext {
 
     /// True when `used - old + new` fits the budget, retrying once after evicting inactive
     /// FBO targets. `protect_fbo` keeps the FBO being rebuilt out of the eviction set.
+    #[optimize(size)]
     pub(super) fn fits_after_eviction(
         &mut self,
         old: usize,
@@ -2214,6 +2217,7 @@ impl GlContext {
     }
 
     /// Completeness status of one FBO by object id.
+    #[optimize(size)]
     pub(super) fn framebuffer_status_for_id(&self, id: u32) -> u32 {
         let Some(fbo) = self.framebuffers.get(&id) else {
             return constants::FRAMEBUFFER_COMPLETE;
@@ -2623,6 +2627,7 @@ impl GlContext {
         id
     }
 
+    #[optimize(size)]
     pub fn delete_renderbuffer(&mut self, id: u32) {
         let affected: Vec<u32> = self
             .framebuffers
@@ -2677,6 +2682,7 @@ impl GlContext {
 
     /// Flushes every other attachment of the FBOs using `rb_id` and discards their pending
     /// writes into `rb_id`, so its re-specified storage never inherits old contents.
+    #[optimize(size)]
     fn prepare_renderbuffer_restorage(&mut self, rb_id: u32) -> Vec<u32> {
         let affected = self.framebuffers_using_renderbuffer(rb_id);
         for &fbo_id in &affected {

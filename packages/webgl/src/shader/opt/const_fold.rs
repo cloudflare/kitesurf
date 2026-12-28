@@ -62,6 +62,7 @@ pub(super) struct ConstFold {
 
 impl ConstFold {
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn prepare(&mut self, const_inits: &[(u16, f32)], writes: &[u32], num_regs: usize) {
         let mut table_len = num_regs;
         let mut immutable_len = num_regs;
@@ -451,6 +452,7 @@ impl ConstFold {
 
     /// The replacement for `op` when it folds to a constant or matches a fast-math identity.
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn rewrite(&mut self, op: Op) -> Option<Op> {
         match op {
             Op::Add { dst, a, b } => self.add(dst, a, b),
@@ -573,6 +575,7 @@ impl ConstFold {
 
     /// Updates the tracked constants from the op that was actually emitted at this point.
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn track(&mut self, op: Op) {
         let mov = match op {
             Op::Mov { dst, src } => Some((dst, src)),
@@ -936,6 +939,7 @@ pub(super) fn clear_overrides(overrides: &mut RegMap<Option<u32>>, touched: &mut
 
 /// One sweep: finds every branch whose condition is a draw constant and applies them together.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fold_constant_branch_sweep(
     shader: &mut CompiledShader,
     scratch: &mut Scratch,

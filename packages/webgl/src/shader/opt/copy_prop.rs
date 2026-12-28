@@ -225,6 +225,7 @@ impl Op {
 /// stay contiguous and never resolve below the op's own destination range, and dead-op elimination
 /// drops any copy whose `dst` becomes unread.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn propagate_copies(ops: &mut [Op], scratch: &mut Scratch) -> bool {
     // Only a `Mov`/`VecMov` can seed the alias table; without one no read is ever rewritten.
     let Scratch {
@@ -318,6 +319,7 @@ impl MustReach {
 /// from the entry to op `i` has executed the op that raises bit `k` in `op_bits`, a list of
 /// `(op index, bit)` pairs sorted by op index. The fallthrough edge is kept even for terminators,
 /// which can only weaken the result.
+#[optimize(size)]
 pub(super) fn must_reach(ops: &[Op], op_bits: &[(u32, u32)], bits: u32) -> MustReach {
     let nodes = ops.len() + 1;
     let words = (bits as usize).div_ceil(64);
@@ -511,6 +513,7 @@ pub(super) fn single_def_copies(shader: &CompiledShader) -> RegMap<u16> {
 /// Rewrites every read of a provably single-definition copy's destination to its source, so a
 /// `Mov` that survives per-block propagation across a merge point disappears.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn propagate_single_defs(shader: &mut CompiledShader) -> bool {
     let mut replace = single_def_copies(shader);
     if replace.is_empty() {

@@ -448,6 +448,7 @@ fn validate_webgl2_tex_image_format(internal_fmt: u32, format: u32, ty: u32) -> 
 }
 
 /// Validates texImage2D/texImage3D internal format, format, and type.
+#[optimize(size)]
 pub(super) fn validate_tex_image_format(
     api: GlApi,
     ext: &EnabledExtensions,

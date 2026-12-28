@@ -9,6 +9,7 @@ use super::*;
 /// Fuses `Mul { dst: t, a, b }` into the single later `Add` that reads `t` in the same block,
 /// provided nothing in between writes `a`, `b` or `t`.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fuse_mul_add(mut ops: Vec<Op>, use_count: &[u32], write_count: &[u32]) -> Vec<Op> {
     let mut has_mul = false;
     let mut has_add = false;
@@ -62,6 +63,7 @@ pub(super) fn fuse_mul_add(mut ops: Vec<Op>, use_count: &[u32], write_count: &[u
 /// written once and read only by the store, the op writing `t` earlier in the same block moves
 /// to the store and writes `d` directly (or becomes its masked form).
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn sink_into_stores(mut ops: Vec<Op>, num_regs: usize) -> Vec<Op> {
     if !ops
         .iter()
@@ -127,6 +129,7 @@ pub(super) fn sink_into_stores(mut ops: Vec<Op>, num_regs: usize) -> Vec<Op> {
 /// position including loop bodies and masked blocks: such an op writes all lanes of a register
 /// nothing else writes, so computing it once up front yields the value every execution would.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn hoist_invariant_ops(
     ops: Vec<Op>,
     write_count: &[u32],
@@ -225,6 +228,7 @@ pub(super) fn is_loop_invariant_op(op: &Op) -> bool {
 
 /// Hoists only definitions that dominate their loop-local uses, including on zero-trip loops.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn hoist_loop_invariants(shader: &mut CompiledShader) {
     let mut loops: Vec<(usize, usize)> = shader
         .ops
@@ -544,6 +548,7 @@ pub(super) fn fuse_exits(ops: Vec<Op>, is_zero: &[bool]) -> Vec<Op> {
 /// `Op::Step`, the GLSL `step(edge, x)` as one op. The clustering pass groups the comparisons
 /// and the `And`s apart, so the pair is matched by dataflow inside one straight-line block.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fuse_steps(ops: Vec<Op>, consts: &RegMap<u32>) -> Vec<Op> {
     // `step` is the `And` with `1.0` that masks a comparison; without one there is no pair.
     if !ops.iter().any(|op| matches!(op, Op::And { .. })) {
@@ -698,6 +703,7 @@ pub(super) fn fuse_pair(first: Op, second: Op, use_count: &[u32]) -> Option<Op> 
 /// `SinCos` to the first occurrence. The source must survive to the second op and the second
 /// destination must not be touched in between, so both results are valid before their uses.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fuse_sincos(mut ops: Vec<Op>) -> Vec<Op> {
     // A fused pair needs one `Sin` and one `Cos` of the same source; without both, none exists.
     if !ops.iter().any(|op| matches!(op, Op::Sin { .. }))

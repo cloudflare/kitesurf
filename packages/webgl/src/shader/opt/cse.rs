@@ -384,6 +384,7 @@ pub(super) fn bump_cse_writes(dst: u16, width: u16, ver: &mut [u32]) {
 /// Replaces a pure expression that recomputes one already available in the same straight-line
 /// block with a `Mov` of the earlier result.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn eliminate_common_subexprs(
     ops: &mut [Op],
     num_regs: usize,

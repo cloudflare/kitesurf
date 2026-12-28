@@ -249,6 +249,7 @@ pub fn lex_into_stripping_directives(
     lex_impl(src, first_line, out, true)
 }
 
+#[optimize(size)]
 fn lex_impl(
     src: &str,
     first_line: u32,

@@ -774,6 +774,7 @@ pub(super) fn sampler_type_class(ty: GlType) -> SamplerTypeClass {
 /// True when no draw-level op writes a register that `ShaderVm::init_draw` fills, so its
 /// constants, uniforms and setup results survive every draw until the next `init_draw`.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn setup_state_stable(shader: &CompiledShader) -> bool {
     let mut pinned = vec![0u64; shader.num_regs.div_ceil(64)];
     let mut mark = |reg: u16| {
@@ -1022,6 +1023,7 @@ pub(super) struct LinkedStages {
 
 /// Consumes each attached shader's raw IR, re-parsing when a later link needs it again.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn take_stage_raws(
     shaders: &mut IdMap<ShaderObject>,
     attached: &[u32],
@@ -1132,6 +1134,7 @@ pub(super) fn build_compiled_program(
 /// Transform feedback reads unwritten outputs as zero; zeroing the source registers that the
 /// final stores read keeps stale register-file values from earlier draws or lanes.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn zero_tf_vertex_outputs(vs: &mut CompiledShader) {
     let num_regs = vs.num_regs;
     if num_regs == 0 {
@@ -1256,6 +1259,7 @@ pub(super) fn filter_active_attributes(vs: &RawShader, attributes: &mut Vec<link
 
 /// Links, optimizes and recognizes kernels for both stages in one outlined frame.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn build_linked_stages(
     vs: Box<RawShader>,
     fs: Box<RawShader>,
@@ -1335,6 +1339,7 @@ pub(super) fn collect_vs_uniform_mask(vs: &CompiledShader, slots: usize) -> Box<
 
 /// Resolves each stage's sampler slot targets from the linked uniform table.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn build_stage_targets(
     compiled: &CompiledProgram,
 ) -> ([TextureTarget; MAX_SAMPLERS], [TextureTarget; MAX_SAMPLERS]) {

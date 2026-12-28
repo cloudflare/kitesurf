@@ -229,6 +229,7 @@ pub(super) fn uniform_scan(
 /// Inserts `Op::UniformSpan` over maximal runs of `>= 3` statically uniform ALU/math ops inside a
 /// loop body. The pass runs after allocation and vectorization, so no later pass moves the ops.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn emit_uniform_spans(shader: &mut CompiledShader, scratch: &mut Scratch) {
     let len = shader.ops.len();
     if len < 4 || shader.num_regs == 0 {

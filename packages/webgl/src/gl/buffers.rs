@@ -48,6 +48,7 @@ impl GlContext {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     pub fn delete_buffer(&mut self, id: u32) {
         self.clip_cache.clear();
         // A deleted name is inert: only the first delete detaches the buffer from objects
@@ -301,6 +302,7 @@ impl GlContext {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     pub fn buffer_data_zeroed(&mut self, target: u32, size: usize) {
         let Some(id) = self.bound_buffer_for_mutation(target) else {
             return;

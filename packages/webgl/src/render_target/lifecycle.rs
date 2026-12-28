@@ -164,6 +164,7 @@ impl RenderTarget {
 
     /// Allocates `formats.len()` color planes with the exact per-attachment storage format.
     /// An empty slice allocates a depth/stencil-only target, as a depth-only FBO needs.
+    #[optimize(size)]
     pub fn with_colors(
         width: u32,
         height: u32,
@@ -214,6 +215,7 @@ impl RenderTarget {
     }
 
     /// Reallocates every existing plane at the new size; contents are reset.
+    #[optimize(size)]
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), &'static str> {
         if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
             return Err("render target dimensions exceed MAX_TARGET_DIM");

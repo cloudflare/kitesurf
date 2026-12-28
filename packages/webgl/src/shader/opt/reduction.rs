@@ -378,6 +378,7 @@ fn constant_run(
 
 /// Packs runs of `2..=4` consecutive constant `Mov`s into one canonical `VecMov`.
 #[inline(never)]
+#[optimize(size)]
 pub fn pack_const_movs(shader: &mut CompiledShader) {
     if shader.ops.len() < 2 {
         return;
@@ -450,6 +451,7 @@ struct Reduce {
 
 /// Parses `max`/`min` over `dot(dir, base + 3 * i)` for `i in 0..count`, in any tree shape whose
 /// leaves appear in candidate order, returning the longest sound replacement.
+#[optimize(size)]
 fn reduce_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Reduce> {
     let w = u32::from(WIDTH);
     let mut defs: Vec<(u16, u64)> = Vec::new();
@@ -651,6 +653,7 @@ fn constant_range(known: &HashMap<u16, u32>, base: u16, len: u16) -> Option<Vec<
 type PackedBlocks = HashMap<Vec<u32>, u16>;
 
 /// Allocates (or reuses) the packed block and returns its base register.
+#[optimize(size)]
 fn pack_seed_block(
     key: &[u32],
     fresh: &mut u16,
@@ -818,6 +821,7 @@ fn stable_constants(shader: &CompiledShader, known: &HashMap<u16, u32>) -> HashM
 
 /// Self-seeds `ArgDot3` from a packed constant block, deleting the `VecMov` seed copy.
 #[inline(never)]
+#[optimize(size)]
 pub fn self_seed_arg_dot3(shader: &mut CompiledShader) {
     if shader.ops.len() < 2 {
         return;

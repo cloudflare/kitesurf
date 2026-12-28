@@ -123,6 +123,7 @@ pub(super) struct Interval {
 
 /// The first and last op that reads or writes each group. A masked write counts as a read,
 /// since it keeps the inactive lanes.
+#[optimize(size)]
 pub(super) fn live_intervals(ops: &[Op], groups: &Groups) -> Vec<Option<Interval>> {
     let mut intervals: Vec<Option<Interval>> = vec![None; groups.len()];
     let mut seen = vec![false; groups.n];
@@ -224,6 +225,7 @@ pub(super) fn first_free_run(busy_until: &[usize], size: usize, start: usize) ->
 /// register file (64 bytes per register) to fit the L1 cache. Contiguous operand ranges and
 /// draw-level values keep dedicated, consecutive registers.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn allocate_registers(shader: &mut CompiledShader) {
     let n = shader.num_regs;
     if n == 0 {
@@ -509,6 +511,7 @@ pub(super) fn drop_identity_moves(ops: Vec<Op>) -> Vec<Op> {
 /// earlier live range never merges; here the producer simply writes the destination instead.
 /// Reads of the destination before the copy keep their old value because only the copy moves.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn coalesce_copy_chains(shader: &mut CompiledShader) -> bool {
     let n = shader.num_regs;
     if shader.ops.len() < 2 {

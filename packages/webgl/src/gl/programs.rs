@@ -136,6 +136,7 @@ impl GlContext {
         }
     }
 
+    #[optimize(size)]
     pub fn create_shader(&mut self, stage_gl: u32) -> u32 {
         if Self::stage_of(stage_gl).is_none() {
             self.set_error(constants::INVALID_ENUM);
@@ -188,6 +189,7 @@ impl GlContext {
         self.adjust_memory(removed, 0);
     }
 
+    #[optimize(size)]
     pub fn shader_source(&mut self, id: u32, src: &str) {
         if src.len() > MAX_SHADER_SOURCE_BYTES {
             self.set_error(constants::INVALID_VALUE);
@@ -329,6 +331,7 @@ impl GlContext {
     }
 
     /// Drops one program that is not current, releasing its bytes and its shader references.
+    #[optimize(size)]
     pub(super) fn reap_program(&mut self, id: u32) {
         let Some(program) = self.programs.remove(&id) else {
             return;
@@ -427,6 +430,7 @@ impl GlContext {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn fail_link(&mut self, prog: u32, message: String) -> bool {
         let message = truncate_info_log(message);
         let old = self
@@ -470,6 +474,7 @@ impl GlContext {
 
     #[inline(never)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[optimize(size)]
     pub fn link_program(&mut self, prog: u32) -> bool {
         let Some(program) = self.programs.get(&prog) else {
             self.set_error(constants::INVALID_VALUE);

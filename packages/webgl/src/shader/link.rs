@@ -398,6 +398,7 @@ pub fn link_raw(
 
 /// Links a vertex and fragment stage, keeping the vertex outputs `transform_feedback_varyings`
 /// captures even when the fragment stage never reads them.
+#[optimize(size)]
 pub fn link_raw_capturing(
     vs: RawShader,
     fs: RawShader,
@@ -490,6 +491,7 @@ fn attribute_locations(ty: GlType) -> u32 {
 
 /// Resolves attribute locations, then rewrites vertex `LoadInput` slots to `location * 4`.
 #[inline(never)]
+#[optimize(size)]
 fn link_attributes(
     vs: &mut RawShader,
     bound: &[(String, u32)],
@@ -635,6 +637,7 @@ fn link_attributes(
 /// Matches fragment inputs to vertex outputs and compacts both into `0..total`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 fn link_varyings(
     vs: &mut RawShader,
     fs: &mut RawShader,
@@ -875,6 +878,7 @@ fn loaded_varying_slots(fs: &RawShader, live: &[bool]) -> u64 {
 /// vertex store becomes a self-`Mov` so jump targets stay put, and dead-op elimination then
 /// removes the vertex math behind it. A varying transform feedback captures is never dropped.
 #[inline(never)]
+#[optimize(size)]
 fn prune_unread_varyings(
     vs: &mut RawShader,
     fs: &mut RawShader,
@@ -978,6 +982,7 @@ fn prune_unread_varyings(
 /// folding or unused vector components are neither written by the vertex shader nor interpolated.
 /// Callers must skip this when transform feedback captures varyings or specialization keeps raw IR.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn compact_live_varying_slots(
     vs: &mut RawShader,
     fs: &mut CompiledShader,
@@ -1130,6 +1135,7 @@ fn same_varying_key(v: &VaryingDesc, f: &VaryingDesc) -> bool {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn merge_uniforms(
     vs: &RawShader,
     fs: &RawShader,

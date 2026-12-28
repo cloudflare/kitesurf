@@ -1320,6 +1320,7 @@ impl Adjacency {
     /// One counting pass and one fill pass, specialized on direction so the per-op branch and
     /// unused operand table fold out of each build.
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn build<const WRITES: bool>(&mut self, ops: &[Op], num_regs: usize) {
         self.off.clear();
         self.off.resize(num_regs + 1, 0);

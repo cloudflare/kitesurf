@@ -221,6 +221,7 @@ impl Compiler {
         r
     }
 
+    #[optimize(size)]
     fn assign_inner(&mut self) -> Result<Val, String> {
         let start = self.toks.pos;
         if let Some(place) = self.place_path(true, false)? {
@@ -346,6 +347,7 @@ impl Compiler {
 
     /// Parses `name(.field | .swizzle | [index])*` if `name` is a mutable variable.
     /// With `target_only`, a path no assignment follows is rejected before building a place.
+    #[optimize(size)]
     fn place_path(
         &mut self,
         target_only: bool,
@@ -628,6 +630,7 @@ impl Compiler {
 
     /// Lowers a ternary as a masked `if`/`else` so each lane runs only its taken arm. Equal
     /// arm types write one fresh destination; mixed types merge after the branch with `select`.
+    #[optimize(size)]
     fn lazy_ternary(&mut self, cond: Val) -> Result<Val, String> {
         let mut branch = self.b.begin_if(cond.lane(0));
         let t = self.expr()?;
@@ -682,6 +685,7 @@ impl Compiler {
         Ok(lhs)
     }
 
+    #[optimize(size)]
     fn logical_and(&mut self) -> Result<Val, String> {
         let mut lhs = self.bit_or()?;
         while self.toks.eat(&Tok::AndAnd) {
@@ -795,6 +799,7 @@ impl Compiler {
     }
 
     /// `==` and `!=` compare whole values: vectors and matrices give one bool.
+    #[optimize(size)]
     fn equality(&mut self) -> Result<Val, String> {
         let mut lhs = self.relational()?;
         loop {
@@ -827,6 +832,7 @@ impl Compiler {
         self.compare_typed(cmp, a, b, &ty)
     }
 
+    #[optimize(size)]
     fn compare_typed(&mut self, cmp: Cmp, a: &Val, b: &Val, ty: &Ty) -> Result<Val, String> {
         match ty {
             Ty::Array { elem, len } => {
@@ -954,6 +960,7 @@ impl Compiler {
         }
     }
 
+    #[optimize(size)]
     fn multiplicative(&mut self) -> Result<Val, String> {
         let mut lhs = self.unary()?;
         loop {
@@ -993,6 +1000,7 @@ impl Compiler {
         r
     }
 
+    #[optimize(size)]
     fn unary_inner(&mut self) -> Result<Val, String> {
         let kind = match self.toks.peek() {
             Tok::Minus => 1,
@@ -1048,6 +1056,7 @@ impl Compiler {
         Ok(path)
     }
 
+    #[optimize(size)]
     fn postfix(&mut self) -> Result<Val, String> {
         let start = self.toks.pos;
         let mut v = match self.place_path(true, true)? {
@@ -1200,6 +1209,7 @@ impl Compiler {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn array_constructor(&mut self, name: &str) -> Result<Val, String> {
         self.require_es3("array constructors")?;
         let base = self.type_named(name)?;
@@ -1272,6 +1282,7 @@ impl Compiler {
     }
 
     /// After `name(`: a constructor, user function or builtin call.
+    #[optimize(size)]
     fn call(&mut self, name: &str, line: u32) -> Result<Val, String> {
         if let Some(ty) = self.try_type_named(name)? {
             let args = self.value_args()?;
@@ -1369,6 +1380,7 @@ impl Compiler {
 
     /// `modf(x, out i)`: returns the fractional part and stores the integral part in `i`.
     #[inline(never)]
+    #[optimize(size)]
     fn modf_call(&mut self) -> Result<Val, String> {
         let x = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -1385,6 +1397,7 @@ impl Compiler {
 
     /// `frexp(x, out e)`: returns the significand in `[0.5, 1)` and stores the exponent in `e`.
     #[inline(never)]
+    #[optimize(size)]
     fn frexp_call(&mut self) -> Result<Val, String> {
         let x = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -1412,6 +1425,7 @@ impl Compiler {
 
     /// `bitfieldExtract(val, offset, bits)`: sign-extends when `val` is a signed integer.
     #[inline(never)]
+    #[optimize(size)]
     fn bitfield_extract_call(&mut self) -> Result<Val, String> {
         let val = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -1431,6 +1445,7 @@ impl Compiler {
 
     /// `bitfieldInsert(base, insert, offset, bits)`: the result follows `base`'s signedness.
     #[inline(never)]
+    #[optimize(size)]
     fn bitfield_insert_call(&mut self) -> Result<Val, String> {
         let base = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -1451,6 +1466,7 @@ impl Compiler {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn texture_call(&mut self, name: &str) -> Result<Val, String> {
         if self.version != Version::Essl300 && is_es3_texture(name) {
             return Err(err_builtin_needs_es3(name));
@@ -1533,6 +1549,7 @@ impl Compiler {
 
     /// Consumes a sampler lvalue path (`u_tex`, `u_tex[1]`, `block.m0`, `block.m[1]`) as its
     /// canonical name, with every index folded to its constant decimal value.
+    #[optimize(size)]
     fn consume_sampler_name(&mut self) -> Result<String, String> {
         let mut name = self.toks.expect_ident()?;
         loop {
@@ -1640,6 +1657,7 @@ impl Compiler {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn user_call(&mut self, name: &str) -> Result<Val, String> {
         let call_pos = self.toks.pos;
         let count = self.argument_count();
@@ -1754,6 +1772,7 @@ impl Compiler {
 
     /// Compiles `f`'s body in place of the call, with parameters bound to the arguments.
     #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn inline(&mut self, f: &Function, args: Vec<Arg>) -> Result<Option<Val>, String> {
         if self.frames.iter().any(|fr| fr.body == f.body) {
             return Err(err_self_recursion(&f.name));

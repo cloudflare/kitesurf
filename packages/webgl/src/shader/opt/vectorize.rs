@@ -865,6 +865,7 @@ pub(super) struct NegPlan {
 /// Folds a scalar `Neg` into every local use that can absorb it: `x + (-s)` becomes `x - s`,
 /// `x - (-s)` becomes `x + s`, `(-s) * c` becomes `s * (-c)` and `c / (-s)` becomes `(-c) / s`.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fuse_neg_uses(shader: &mut CompiledShader) {
     let has_adjacent_use = shader.ops.windows(2).any(|w| match (w[0], w[1]) {
         (
@@ -1322,6 +1323,7 @@ impl SmallRegs {
             .chain(self.spill.iter().copied())
     }
 
+    #[optimize(size)]
     pub(super) fn collect_from(&mut self, op: &Op, writes: bool) {
         macro_rules! one {
             ($r:expr) => {
@@ -1346,6 +1348,7 @@ impl SmallRegs {
 /// Moves compatible scalar ops next to each other inside `lo..hi` so `vectorize_runs` can pack
 /// them. Each candidate is only moved past ops with no dependency, and only when the resulting
 /// run actually coalesces into a form `accept` admits.
+#[optimize(size)]
 pub(super) fn cluster_block(
     ops: &mut [Op],
     lo: usize,
@@ -1450,6 +1453,7 @@ pub(super) fn vectorize_runs_owned(ops: Vec<Op>) -> Vec<Op> {
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn vectorize_runs_filtered_owned(mut ops: Vec<Op>, accept: fn(&Op) -> bool) -> Vec<Op> {
     let len = ops.len();
     let has_jumps = ops.iter().any(|op| op.jump_target().is_some());

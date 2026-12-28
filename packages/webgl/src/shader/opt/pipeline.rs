@@ -168,6 +168,7 @@ pub(super) fn cleanup_dce(
 
 /// Optimizes `raw` in semantics-preserving passes and proves the result is safe for the VM.
 #[inline(never)]
+#[optimize(size)]
 pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     let RawShader {
         stage,
@@ -537,6 +538,7 @@ pub(super) fn scalar_uniform_slot(ir: &RawShader, slot: u32) -> bool {
 /// draw-constant exponent lowers `Pow` to a `Mul`/`Sqrt` chain), then `Mul`/`Div` gates on a
 /// scalar uniform. Reports at most `MAX_BRANCH_UNIFORMS` slots, ascending within each tier.
 #[inline(never)]
+#[optimize(size)]
 pub fn branch_uniform_slots(ir: &RawShader) -> Vec<u32> {
     let n = usize::from(ir.num_regs);
     let mut slot_of = RegMap::new(n);
@@ -654,6 +656,7 @@ pub fn specialize_uniforms(ir: &RawShader, known: &[(u32, f32)]) -> Result<Compi
 /// Rewrites `Div { a, b }` by a draw-invariant register into `Mul { a, inv }`, computing
 /// `1 / b` once in `setup_ops`. A `setup_ops` output the body never overwrites is invariant too.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn reduce_uniform_divs(shader: &mut CompiledShader) {
     // Only a `Div` by a draw-invariant register is rewritten; without one nothing changes.
     if !shader.ops.iter().any(|op| matches!(op, Op::Div { .. })) {

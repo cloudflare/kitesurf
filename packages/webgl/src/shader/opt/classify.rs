@@ -47,6 +47,7 @@ pub(super) fn loaded_builtin_mask(ops: &[Op]) -> u16 {
 /// Recognizes fragment shaders whose output is one constant, uniform, varying, or 2D sample,
 /// so the rasterizer can skip the VM. Clears `reflection.trivial` otherwise.
 #[inline(never)]
+#[optimize(size)]
 pub fn classify_trivial(shader: &mut CompiledShader) {
     shader.reflection.trivial = None;
     if shader.stage != ShaderStage::Fragment || shader.reflection.uses_discard {
@@ -217,6 +218,7 @@ pub fn classify_trivial(shader: &mut CompiledShader) {
 /// Records the varying UV slot pair when every implicit-LOD sample is one `Sample2D` on
 /// those slots, with no control flow, derivatives, or other implicit-LOD sampler ops.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn classify_vrs_uv_slots(shader: &mut CompiledShader) {
     shader.reflection.vrs_uv_slots = None;
     if shader.stage != ShaderStage::Fragment {

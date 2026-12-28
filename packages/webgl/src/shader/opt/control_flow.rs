@@ -197,6 +197,7 @@ pub(super) fn reads_follow_write(
 /// registers than `MAX_IF_TAINT`. A worklist over `RegRefs` visits each op at most once, so the
 /// cost is the closure itself rather than a rescan of the body per round.
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 pub(super) fn taint_closure(
     ops: &[Op],
     refs: &RegRefs,
@@ -1039,6 +1040,7 @@ pub(super) fn reads_blocked(op: &Op, blocked: &[u16], env: &RegMap<u16>) -> bool
 /// Rewrites one arm of an exit tail: pure ALU ops move onto fresh registers so the two arms never
 /// clobber each other, and masked moves are recorded instead of executed. `blocked` holds the
 /// registers the other arm wrote, which this arm must not read through its own environment.
+#[optimize(size)]
 pub(super) fn rewrite_tail_branch(
     branch: &[Op],
     env: &mut RegMap<u16>,
@@ -1126,6 +1128,7 @@ pub(super) fn is_zero_const(r: u16, consts: &RegMap<u32>) -> bool {
 /// whole window sits at one mask depth and both arms are pure ALU over dead temporaries.
 /// Returns `None` when no `MaskPush`/`IfCmp` head or no `EndIfExit` gate exists.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn if_convert_exit_tails(
     ops: &[Op],
     next_reg: &mut usize,

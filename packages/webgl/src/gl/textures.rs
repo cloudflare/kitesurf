@@ -338,6 +338,7 @@ impl GlContext {
         false
     }
 
+    #[optimize(size)]
     pub fn create_texture(&mut self) -> u32 {
         let bytes = size_of::<Texture>() + TEXTURE_ZERO_ENTRY_BYTES;
         if self.object_limit_reached() || !self.reserve_entry(bytes) {
@@ -351,6 +352,7 @@ impl GlContext {
         id
     }
 
+    #[optimize(size)]
     pub fn delete_texture(&mut self, id: u32) {
         // Flush dirty FBO planes into the texture before it disappears.
         let affected: Vec<u32> = self
@@ -911,6 +913,7 @@ impl GlContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn tex_image_2d_impl(
         &mut self,
         target_gl: u32,
@@ -1447,6 +1450,7 @@ impl GlContext {
         }
     }
 
+    #[optimize(size)]
     pub fn tex_storage_2d(
         &mut self,
         target_gl: u32,
@@ -1735,6 +1739,7 @@ impl GlContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn tex_image_3d_impl(
         &mut self,
         target_gl: u32,
@@ -1841,6 +1846,7 @@ impl GlContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[optimize(size)]
     fn tex_sub_image_3d_impl(
         &mut self,
         target_gl: u32,
@@ -2540,6 +2546,8 @@ impl GlContext {
         )
     }
 
+    /// Reads the bound read framebuffer's read buffer as raw RGBA f32.
+    #[optimize(size)]
     pub(super) fn read_attachment_rgba32f(
         &self,
         fbo_id: u32,
@@ -2588,6 +2596,7 @@ impl GlContext {
     }
 
     /// GL internal format of the read framebuffer's selected color attachment.
+    #[optimize(size)]
     pub(super) fn read_fbo_color_gl_internal_format(
         &self,
         read_id: u32,

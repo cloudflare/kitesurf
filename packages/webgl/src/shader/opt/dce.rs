@@ -30,6 +30,7 @@ pub fn live_registers(ops: &[Op], num_regs: usize) -> Vec<bool> {
 
 /// Fills `refs.live` with every register a surviving op reads and `refs.keep` with every op that
 /// survives, reusing the buffers across calls.
+#[optimize(size)]
 pub(super) fn liveness(ops: &[Op], num_regs: usize, refs: &mut RegRefs) {
     let RegRefs {
         writes_any,
@@ -131,6 +132,7 @@ pub(super) fn is_dead_store_barrier(op: &Op) -> bool {
 /// Drops unmasked pure ops whose every destination is unconditionally overwritten later in the
 /// same straight-line block, so no read can observe the dropped value.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn eliminate_dead_stores(
     ops: Vec<Op>,
     num_regs: usize,
@@ -328,6 +330,7 @@ pub(super) fn try_pack_transfer(run: &[Op], num_regs: usize) -> Option<Op> {
 
 /// Coalesces adjacent stage transfers of 4, 3, or 2 ops, refusing any run a jump enters.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn pack_transfer_runs(ops: Vec<Op>, num_regs: usize) -> Vec<Op> {
     let has_run = ops.windows(2).any(|w| {
         matches!(

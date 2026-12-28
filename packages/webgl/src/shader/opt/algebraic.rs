@@ -42,6 +42,7 @@ pub(super) fn temp_dead_after(
 /// True when no path after `from` reads a live lane of `base..base + count` before an
 /// all-lanes write kills it. Unlike `temp_dead_after_mask`, this follows control-flow edges and
 /// loops, so a temp reused in a later block still proves dead.
+#[optimize(size)]
 pub(super) fn temp_dead_after_control(
     ops: &[Op],
     base: u16,
@@ -302,6 +303,7 @@ pub(super) fn is_mix_clamp_pair(first: Op, second: Op) -> bool {
 /// Rewrites adjacent `VecBin::Sub`+`VecFmaddS` and `VecBinS::Max`+`VecBinS::Min` pairs. Returns
 /// `None` when no pair fuses, so a shader without candidates keeps its op vector untouched.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn fuse_mix_clamp(
     ops: &[Op],
     num_regs: usize,

@@ -365,6 +365,7 @@ fn mat2_result(b: &mut Builder, base: u16) -> Result<Val, String> {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn mat3_result(b: &mut Builder, base: u16) -> Result<Val, String> {
     let parts = [
         fresh_scalar(b, base),
@@ -416,6 +417,7 @@ fn inverse4_finish(b: &mut Builder, sm: u16, det: u16) -> Result<Val, String> {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn refract_generic(b: &mut Builder, i: &Val, n: &Val, eta: &Val) -> Result<Val, String> {
     // k = 1 - eta^2 (1 - dot(N, I)^2); k < 0 ? 0 : eta I - (eta dot(N, I) + sqrt(k)) N
     let d = b.dot(n, i)?;
@@ -491,6 +493,7 @@ impl Builder {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn lower_builtin(&mut self, name: &str, args: &[Val], unsigned: bool) -> Result<Val, String> {
         let out = if keeps_int_builtin(name) || args.iter().all(|v| v.ty.kind() != Kind::Int) {
             self.lower_builtin_dispatch(name, args, unsigned)?
@@ -933,6 +936,7 @@ impl Builder {
     }
 
     /// Clamps `x` into `[-1.0, 1.0]` with `Max` then `Min`.
+    #[optimize(size)]
     fn clamp_snorm(&mut self, x: &Val) -> Result<Val, String> {
         let lo = self.const_f32(-1.0);
         let hi = self.const_f32(1.0);
@@ -941,6 +945,7 @@ impl Builder {
     }
 
     /// One clamped, scaled, rounded component converted to integer bits.
+    #[optimize(size)]
     fn pack_component(
         &mut self,
         x: &Val,
@@ -966,6 +971,7 @@ impl Builder {
     }
 
     /// `packUnorm2x16` / `packSnorm2x16`: two clamped, scaled 16-bit components.
+    #[optimize(size)]
     fn pack_2x16(
         &mut self,
         v: &Val,
@@ -989,6 +995,7 @@ impl Builder {
     }
 
     /// `packUnorm4x8` / `packSnorm4x8`: four clamped, scaled 8-bit components.
+    #[optimize(size)]
     fn pack_4x8(
         &mut self,
         v: &Val,
@@ -1022,6 +1029,7 @@ impl Builder {
     }
 
     /// `unpackUnorm2x16` / `unpackSnorm2x16`.
+    #[optimize(size)]
     fn unpack_2x16(&mut self, u: &Val, scale: f32, signed: bool) -> Result<Val, String> {
         let u = u.part(Ty::INT, 0);
         let divisor = self.const_f32(scale);
@@ -1053,6 +1061,7 @@ impl Builder {
     }
 
     /// `unpackUnorm4x8` / `unpackSnorm4x8`.
+    #[optimize(size)]
     fn unpack_4x8(&mut self, u: &Val, scale: f32, signed: bool) -> Result<Val, String> {
         let u = u.part(Ty::INT, 0);
         let divisor = self.const_f32(scale);
@@ -1156,6 +1165,7 @@ impl Builder {
 
     /// `packHalf2x16`: the low half encodes `v.x`, the high half `v.y`, in binary16.
     #[inline(never)]
+    #[optimize(size)]
     fn pack_half2x16(&mut self, v: &Val) -> Result<Val, String> {
         let v = self.coerce(v, &Ty::vec(2))?;
         let x = v.part(Ty::FLOAT, 0);
@@ -1171,6 +1181,7 @@ impl Builder {
 
     /// `unpackHalf2x16`: the low 16 bits decode to `x`, the high 16 bits to `y`.
     #[inline(never)]
+    #[optimize(size)]
     fn unpack_half2x16(&mut self, u: &Val) -> Result<Val, String> {
         let u = u.part(Ty::INT, 0);
         let mask = self.const_u32(0xffff);
@@ -1191,6 +1202,7 @@ impl Builder {
 
     /// Decodes the integer binary16 bit pattern `h` to an `f32` with exact integer bit math.
     #[inline(never)]
+    #[optimize(size)]
     fn half_decode(&mut self, h: &Val) -> Result<Val, String> {
         let sign_mask = self.const_u32(0x8000);
         let sign_shifted = self.bitwise(BitOp::And, h, &sign_mask)?;
@@ -1262,6 +1274,7 @@ impl Builder {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn call_texture_sample(
         &mut self,
         name: &str,
@@ -1767,6 +1780,7 @@ impl Builder {
     }
 
     /// The mip level whose texel dimensions scale a `*Offset` lookup, rounded from `lod`.
+    #[optimize(size)]
     fn offset_mip_level(&mut self, lod: Option<&Val>) -> Result<Val, String> {
         let Some(lod) = lod else {
             return Ok(self.constant(Kind::Int, 0.0));
@@ -1783,6 +1797,7 @@ impl Builder {
     }
 
     /// `max(dims, 1)` of the texture dimensions held in `dims`.
+    #[optimize(size)]
     fn positive_dims(&mut self, dims: &[u16]) -> Result<Val, String> {
         let one = self.constant(Kind::Float, 1.0);
         let mut parts = Vec::with_capacity(dims.len());
@@ -1808,6 +1823,7 @@ impl Builder {
 
     /// `uv + vec2(offset) / dims`: shifts a normalized coordinate by whole texels at the
     /// sampled mip level.
+    #[optimize(size)]
     fn offset_uv(
         &mut self,
         sampler: u8,
@@ -1839,6 +1855,7 @@ impl Builder {
     }
 
     /// `(u, v, layer)` with the texel offset applied to `u` and `v` only.
+    #[optimize(size)]
     fn offset_uvl(
         &mut self,
         sampler: u8,
@@ -1854,6 +1871,7 @@ impl Builder {
     }
 
     /// `uvw + vec3(offset) / textureSize3D`: shifts a normalized volume coordinate.
+    #[optimize(size)]
     fn offset_uvw(
         &mut self,
         sampler: u8,
@@ -1965,6 +1983,7 @@ impl Builder {
     );
 
     /// Clamps a texture LOD bias to the `MAX_TEXTURE_LOD_BIAS` limit (`16.0`).
+    #[optimize(size)]
     fn clamp_lod_bias(&mut self, bias: &Val) -> Result<Val, String> {
         let bias = self.coerce(bias, &Ty::FLOAT)?;
         let hi = self.constant(Kind::Float, 16.0);
@@ -1974,6 +1993,7 @@ impl Builder {
     }
 
     /// `texture(sampler2D, uv, bias)`: implicit derivatives plus a bias, as an explicit LOD.
+    #[optimize(size)]
     pub fn sample_2d_bias(&mut self, sampler: u8, uv: &Val, bias: &Val) -> Result<Val, String> {
         let uv = self.coerce(uv, &Ty::vec(2))?;
         let (w, h) = self.sampler_dims(sampler)?;
@@ -1985,6 +2005,7 @@ impl Builder {
     }
 
     /// `textureGrad(sampler2D, uv, dPdx, dPdy)`: the OpenGL ES 3.0 §8.14.1 LOD from gradients.
+    #[optimize(size)]
     pub fn sample_2d_grad(
         &mut self,
         sampler: u8,
@@ -2009,6 +2030,7 @@ impl Builder {
     }
 
     /// `(du/dx, dv/dx, du/dy, dv/dy)` of a 2D coordinate at the current fragment quad.
+    #[optimize(size)]
     fn uv_gradients(&mut self, u: u16, v: u16) -> (u16, u16, u16, u16) {
         let (u, v) = (self.scalar_at(u), self.scalar_at(v));
         let du_dx = self.unary(&u, |dst, src| Op::DfDx { dst, src }).lane(0);
@@ -2054,6 +2076,7 @@ impl Builder {
         self.arith(Arith::Add, &ab, &cc)
     }
 
+    #[optimize(size)]
     fn grad_lod_3d(&mut self, sampler: u8, ddx: &Val, ddy: &Val) -> Result<Val, String> {
         let ddx = self.coerce(ddx, &Ty::vec(3))?;
         let ddy = self.coerce(ddy, &Ty::vec(3))?;
@@ -2090,6 +2113,7 @@ impl Builder {
     }
 
     /// Component-wise `dFdx`/`dFdy` of a vector, as a same-shaped vector.
+    #[optimize(size)]
     fn vector_gradient(&mut self, v: &Val, dy: bool) -> Result<Val, String> {
         let lanes = v.ty.lanes();
         let mut parts = Vec::with_capacity(lanes);
@@ -2105,6 +2129,7 @@ impl Builder {
         self.join(&v.ty, &parts)
     }
 
+    #[optimize(size)]
     fn grad_lod_cube(
         &mut self,
         sampler: u8,
@@ -2152,6 +2177,7 @@ impl Builder {
         self.sample_cube_lod(sampler, &dir, &lod)
     }
 
+    #[optimize(size)]
     fn sample_2d_array_bias(&mut self, sampler: u8, uvl: &Val, bias: &Val) -> Result<Val, String> {
         let uvl = self.coerce(uvl, &Ty::vec(3))?;
         let uv = self.swizzle(&uvl, "xy")?;
@@ -2204,6 +2230,7 @@ impl Builder {
         Ok(self.unary(&d, |dst, src| Op::Sqrt { dst, src }))
     }
 
+    #[optimize(size)]
     fn normalize(&mut self, v: &Val) -> Result<Val, String> {
         if v.ty == Ty::vec(3) {
             let src = self.contiguous(v).lane(0);
@@ -2238,6 +2265,7 @@ impl Builder {
 
     /// `i - 2 * dot(n, i) * n`, fused into one `Reflect3` for two contiguous vec3s. The unfused
     /// chain keeps `dot3`'s `(n0*i0 + n1*i1) + n2*i2` order, so both forms are bit-identical.
+    #[optimize(size)]
     fn reflect(&mut self, i: &Val, n: &Val) -> Result<Val, String> {
         if i.ty == Ty::vec(3) && n.ty == Ty::vec(3) {
             if let (Some(ib), Some(nb)) = (i.base(), n.base()) {
@@ -2257,6 +2285,7 @@ impl Builder {
         self.arith(Arith::Sub, i, &sn)
     }
 
+    #[optimize(size)]
     fn refract(&mut self, i: &Val, n: &Val, eta: &Val) -> Result<Val, String> {
         let (i_n, n_n, eta_n) = match (&i.ty, &n.ty, &eta.ty) {
             (Ty::Vec(Kind::Float, a), Ty::Vec(Kind::Float, b), Ty::Vec(Kind::Float, c)) => {
@@ -2400,6 +2429,7 @@ impl Builder {
         self.join(&Ty::mat(*cols, *rows), &out)
     }
 
+    #[optimize(size)]
     fn determinant(&mut self, m: &Val) -> Result<Val, String> {
         match &m.ty {
             Ty::Mat { cols: 2, rows: 2 } => {
@@ -2540,6 +2570,7 @@ impl Builder {
 
     /// The adjugate over the determinant, with cofactor columns scaled by the sign pattern.
     #[inline(never)]
+    #[optimize(size)]
     fn inverse4(&mut self, m: &Val) -> Result<Val, String> {
         let coef = alloc_lanes(self, 54);
         for (i, pair) in INV4_COEF.iter().enumerate() {
@@ -2934,6 +2965,7 @@ fn half_push_length(b: &mut Builder, slots: &mut Vec<Val>, src: u8) {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn eval_half_steps(b: &mut Builder, slots: &mut Vec<Val>, steps: &[HalfStep]) {
     for step in steps {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
@@ -3287,6 +3319,7 @@ fn err_inverse_ty(ty: &Ty) -> String {
 }
 
 /// Accepted argument counts per builtin.
+#[optimize(size)]
 fn builtin_arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     Some(match name {
         "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "sinh" | "cosh"
