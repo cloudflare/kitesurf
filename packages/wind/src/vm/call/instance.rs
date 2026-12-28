@@ -61,7 +61,7 @@ fn class_for(vm: &Vm, proto: Option<ObjectId>) -> (SlabClass, u16) {
     match proto.and_then(|proto| record_word(vm, proto)) {
         Some(word) if samples(word) >= SAMPLES => {
             let need = (word >> NEED_SHIFT) & 0xFF;
-            (SlabClass::for_prop_count(need.max(1) as u16), 0)
+            (SlabClass::for_prop_count(need as u16), 0)
         }
         Some(_) => (SlabClass::Class4, FRAME_IS_SAMPLED),
         None => (SlabClass::Class4, 0),
@@ -203,7 +203,7 @@ fn alloc_plain_id(vm: &mut Vm, class: SlabClass) -> ObjectId {
     vm.rooted_alloc_object(class, header)
 }
 
-/// Allocates a 0–2 property literal directly in its learned slab class once settled.
+/// Allocates a 0–6 property literal directly in its learned slab class once settled.
 /// Unsettled or evicted sites fall through to cold sampling without mutating bytecode.
 #[inline(never)]
 pub(crate) fn new_object_learn(vm: &mut Vm, bx: u16, pc_addr: usize) -> Value {
@@ -262,9 +262,53 @@ mod tests {
     }
 
     #[test]
+    fn empty_constructor_with_late_init_promotes_out_of_class0() {
+        let mut empty = Engine::new().expect("engine");
+        empty
+            .eval_script("class Empty {} for (let i = 0; i < 12; i++) new Empty(); 0")
+            .expect("empty warmup");
+        assert_eq!(room(&mut empty, "new Empty()"), 0);
+        assert_eq!(probe_outside_room(&mut empty), 0);
+
+        let mut init2 = Engine::new().expect("engine");
+        init2
+            .eval_script(
+                "class Init2 { constructor() {} init(x) { this.a = x; this.b = x + 1; return this; } }
+                 for (let i = 0; i < 12; i++) new Init2().init(i); 0",
+            )
+            .expect("init2 warmup");
+        let buffers = total(Event::Buffer);
+        let writes = total(Event::WriteMiss);
+        init2
+            .eval_script("for (let i = 0; i < 20; i++) new Init2().init(i); 0")
+            .expect("init2 steady");
+        assert_eq!(total(Event::Buffer) - buffers, 0);
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(total(Event::WriteMiss) - writes, 0);
+        }
+        assert_eq!(room(&mut init2, "new Init2().init(1)"), 2);
+        assert_eq!(probe_outside_room(&mut init2), 0);
+
+        let mut init3 = Engine::new().expect("engine");
+        init3
+            .eval_script(
+                "class Init3 { constructor() {} init(x) { this.a = x; this.b = x; this.c = x; return this; } }
+                 for (let i = 0; i < 12; i++) new Init3().init(i); 0",
+            )
+            .expect("init3 warmup");
+        let buffers = total(Event::Buffer);
+        init3
+            .eval_script("for (let i = 0; i < 20; i++) new Init3().init(i); 0")
+            .expect("init3 steady");
+        assert_eq!(total(Event::Buffer) - buffers, 0);
+        assert_eq!(room(&mut init3, "new Init3().init(1)"), 4);
+        assert_eq!(probe_outside_room(&mut init3), 0);
+    }
+
+    #[test]
     fn instances_get_the_room_that_earlier_ones_needed() {
         for (constructor, extra, expected) in [
-            ("function () {}", "", 2),
+            ("function () {}", "", 0),
             ("function () { this.a = 1; this.b = 2 }", "", 2),
             ("function () { this.a = this.b = this.c = 1 }", "", 4),
             (

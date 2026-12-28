@@ -36,11 +36,11 @@ fn run(engine: &mut Engine, source: &str) -> String {
         .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
-/// Counts what leaves the fast path while `body` runs ten times. The caches fill during an
-/// earlier call, which is not counted.
+/// Counts slow paths over ten runs after warming past both IC fill and `SAMPLES = 8`
+/// cell-size settling so one-time constructor or literal sizing does not count as steady state.
 fn slow_paths(engine: &mut Engine, setup: &str, body: &str) -> SlowPaths {
     run(engine, setup);
-    let spin = format!("function spin(n) {{ for (let i = 0; i < n; i++) {{ {body} }} }} spin(3)");
+    let spin = format!("function spin(n) {{ for (let i = 0; i < n; i++) {{ {body} }} }} spin(10)");
     run(engine, &spin);
     let read = || [Event::ReadMiss, Event::WriteMiss, Event::SlowCall].map(total);
     let before = read();
@@ -319,7 +319,7 @@ fn a_site_that_alternates_between_kinds_keeps_its_cache() {
     let tables = pic_tables(&engine);
     run(&mut engine, "spin(10)");
     assert_eq!(pic_tables(&engine), tables);
-    assert_eq!(run(&mut engine, "sum"), (23 * 8).to_string());
+    assert_eq!(run(&mut engine, "sum"), (30 * 8).to_string());
 }
 
 #[test]

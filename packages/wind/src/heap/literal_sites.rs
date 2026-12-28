@@ -198,10 +198,10 @@ pub(crate) fn observe_site(
     if !is_settled(&updated) {
         return SiteOutcome::Learn;
     }
-    let min_class = if init_class == SlabClass::Class1 {
-        SlabClass::Class1
-    } else {
-        SlabClass::Class0
+    let min_class = match init_class {
+        SlabClass::Class1 => SlabClass::Class1,
+        SlabClass::Class3 => SlabClass::Class3,
+        _ => SlabClass::Class0,
     };
     SiteOutcome::Settled(pick_class(updated.counts, min_class))
 }
@@ -310,6 +310,7 @@ pub(crate) fn drop_dead_literal_chunks(heap: &mut Heap, is_live: impl Fn(ChunkId
 mod tests {
     use super::*;
     use crate::compiler::bytecode::{Opcode, decode_bx, decode_op};
+    use crate::counters::{Event, total};
     use crate::{DefaultHost, Engine};
 
     fn object(engine: &mut Engine, name: &str) -> ObjectId {
@@ -433,6 +434,58 @@ mod tests {
         assert_eq!(heap.inline_cap(grown), 4);
         assert_eq!(heap.outside_room(grown), 0);
         assert_eq!(heap.inline_cap(kept), 2);
+    }
+
+    #[test]
+    fn medium_literals_learn_post_literal_growth_without_shrinking_class3() {
+        let mut engine = Engine::new().expect("engine");
+        let script = "
+            function grow4() { const o = { a: 1, b: 2, c: 3, d: 4 }; o.e = 5; return o; }
+            function keep4() { return { a: 1, b: 2, c: 3, d: 4 }; }
+            function grow5() { const o = { a: 1, b: 2, c: 3, d: 4, e: 5 }; o.f = 6; o.g = 7; return o; }
+            function shrink5() { const o = { a: 1, b: 2, c: 3, d: 4, e: 5 }; delete o.a; delete o.b; delete o.c; return o; }
+            for (let i = 0; i < 12; i++) {
+                globalThis.r_grow4 = grow4();
+                globalThis.r_keep4 = keep4();
+                globalThis.r_grow5 = grow5();
+                globalThis.r_shrink5 = shrink5();
+            }
+        ";
+        engine.eval_script(script).expect("script");
+        let grow4 = object(&mut engine, "r_grow4");
+        let keep4 = object(&mut engine, "r_keep4");
+        let grow5 = object(&mut engine, "r_grow5");
+        let shrink5 = object(&mut engine, "r_shrink5");
+        let heap = &engine.realm().vm.heap;
+        assert_eq!(heap.inline_cap(grow4), 6);
+        assert_eq!(heap.outside_room(grow4), 0);
+        assert_eq!(heap.inline_cap(keep4), 4);
+        assert_eq!(heap.outside_room(keep4), 0);
+        assert_eq!(heap.inline_cap(grow5), 8);
+        assert_eq!(heap.outside_room(grow5), 0);
+        assert_eq!(heap.inline_cap(shrink5), 6);
+        let grow4_fn = {
+            let vm = &mut engine.realm_mut().vm;
+            let atom = vm.atoms.intern("grow4");
+            vm.global_binding(atom).expect("grow4").value
+        };
+        {
+            let vm = &mut engine.realm_mut().vm;
+            vm.collect_garbage(&mut DefaultHost);
+            for _ in 0..12 {
+                vm.call_value(grow4_fn, Value::UNDEFINED, &[], &mut DefaultHost)
+                    .expect("rewarm");
+            }
+        }
+        let before = total(Event::Buffer);
+        {
+            let vm = &mut engine.realm_mut().vm;
+            for _ in 0..20 {
+                vm.call_value(grow4_fn, Value::UNDEFINED, &[], &mut DefaultHost)
+                    .expect("steady");
+            }
+        }
+        assert_eq!(total(Event::Buffer) - before, 0);
     }
 
     #[test]

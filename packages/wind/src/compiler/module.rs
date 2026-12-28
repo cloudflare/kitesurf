@@ -740,7 +740,7 @@ impl<'a> Compiler<'a> {
             let count = if presize { key_count as u16 } else { 0 };
             let flag = if presize {
                 crate::compiler::bytecode::NEW_OBJECT_PRESIZE
-            } else if key_count <= 2 {
+            } else if key_count <= 6 {
                 crate::compiler::bytecode::NEW_OBJECT_LEARN
             } else {
                 0
