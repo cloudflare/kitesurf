@@ -4,12 +4,14 @@
 
 //! Per-parent child subtree bounds for cutting the stacking walk by viewport.
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use wave_layout::child_index::branchless_partition_point;
 use wave_layout::view::{LayoutView, Piece, Rounded, StyleOwner};
 use wave_layout::FragmentId;
 use crate::box_styles::BoxStyles;
 use super::{
     compute_style_facts, PlanStyleCache, StyleCacheEntry, StyleKey, FACT_REACHES_OUT,
+    PLAN_STYLE_CACHE_ENTRIES,
 };
 
 const INDEX_CHILD_THRESHOLD: usize = 4;
@@ -257,24 +259,31 @@ fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {
     }
 }
 
-const PLAN_STYLE_CACHE_MAX_ENTRIES: usize = 16_384;
-
-fn cached(
+/// The style facts of a fragment from the cache, computed again if its style changed.
+pub(super) fn cached(
     cache: &mut PlanStyleCache,
     id: Piece,
     key: StyleKey,
     compute: impl FnOnce() -> u16,
 ) -> u16 {
-    if key != StyleKey::default() {
-        if let Some(slot) = cache.entries.get(&id) {
-            if slot.key == key {
-                return slot.facts;
+    let has_room = cache.entries.len() < PLAN_STYLE_CACHE_ENTRIES;
+    match cache.entries.entry(id) {
+        Entry::Occupied(mut slot) => {
+            let cached = *slot.get();
+            if key != StyleKey::default() && cached.key == key {
+                cached.facts
+            } else {
+                let facts = compute();
+                slot.insert(StyleCacheEntry { key, facts });
+                facts
             }
         }
+        Entry::Vacant(slot) => {
+            let facts = compute();
+            if has_room {
+                slot.insert(StyleCacheEntry { key, facts });
+            }
+            facts
+        }
     }
-    let facts = compute();
-    if cache.entries.len() < PLAN_STYLE_CACHE_MAX_ENTRIES || cache.entries.contains_key(&id) {
-        cache.entries.insert(id, StyleCacheEntry { key, facts });
-    }
-    facts
 }

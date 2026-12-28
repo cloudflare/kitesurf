@@ -1262,16 +1262,7 @@ impl<'a> PlanBuilder<'a> {
         compute: impl FnOnce() -> u16,
     ) -> u16 {
         if let Some(cache) = self.cache.as_deref_mut() {
-            if let Some(slot) = cache.entries.get(&id) {
-                if slot.key == key && key != StyleKey::default() {
-                    return slot.facts;
-                }
-            }
-            let facts = compute();
-            if cache.entries.len() < PLAN_STYLE_CACHE_ENTRIES || cache.entries.contains_key(&id) {
-                cache.entries.insert(id, StyleCacheEntry { key, facts });
-            }
-            return facts;
+            return child_index::cached(cache, id, key, compute);
         }
         if let Some(facts) = state.local_style_facts(key) {
             return facts;
