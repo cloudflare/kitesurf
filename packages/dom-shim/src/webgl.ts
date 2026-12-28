@@ -2091,14 +2091,15 @@ interface WebGlShared {
   recordError(code: number): void;
 }
 
-// Reads a context's private shared state for WebGL 2, without a getter page code could call.
-let glStateOf: (context: WebGlContextBase) => WebGlShared;
+// Reads a context's private shared state for WebGL 2. Contexts are built from the base class, so
+// a private member of the WebGL 2 class would be missing on them.
+let stateOf: (context: WebGlContextBase) => WebGlShared;
 
 // The shared implementation: every WebGL 1 method and the state both interfaces need. The WebGL 2
 // interface is a sibling that adds the methods WebGL 1 only exposes through extensions.
 class WebGlContextBase {
   static {
-    glStateOf = (context) => (context.#shared ??= context.#makeShared());
+    stateOf = (context) => (context.#shared ??= context.#makeShared());
   }
 
   #id: number;
@@ -7097,46 +7098,42 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     super(CTOR, null as never, {}, true);
   }
 
-  get #glState(): WebGlShared {
-    return glStateOf(this);
-  }
-
   // ---- WebGL 2 ----------------------------------------------------------
 
   beginQuery(target: number, query: unknown): void {
     const ownedQuery = webGlObjectArg(query, WebGLQuery, "beginQuery");
-    this.#glState.beginQuery(toInt(target), ownedQuery);
+    stateOf(this).beginQuery(toInt(target), ownedQuery);
   }
 
   beginTransformFeedback(primitiveMode: number): void {
-    this.#glState.cmd.beginTransformFeedback(toInt(primitiveMode));
+    stateOf(this).cmd.beginTransformFeedback(toInt(primitiveMode));
   }
 
   bindBufferBase(target: number, index: number, buffer: unknown): void {
     const value = webGlNullableObjectArg(buffer, WebGLBuffer, "bindBufferBase");
-    if (value !== null && !this.#glState.live.has(value)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (value !== null && !stateOf(this).live.has(value)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
     const t = toInt(target);
     if (
       (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) &&
-      !this.#glState.allowBufferBinding(value, "other")
+      !stateOf(this).allowBufferBinding(value, "other")
     ) {
       return;
     }
-    this.#glState.uniformBuffers.set(t, value);
+    stateOf(this).uniformBuffers.set(t, value);
     if (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) {
-      this.#glState.recordBufferBinding(t, nameOf(value));
+      stateOf(this).recordBufferBinding(t, nameOf(value));
     }
     if (
       value !== null &&
-      this.#glState.live.has(value) &&
+      stateOf(this).live.has(value) &&
       (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER)
     ) {
-      this.#glState.everBound.add(value);
+      stateOf(this).everBound.add(value);
     }
-    this.#glState.cmd.bindBufferBase(target, index, nameOf(value));
+    stateOf(this).cmd.bindBufferBase(target, index, nameOf(value));
   }
 
   bindBufferRange(
@@ -7147,39 +7144,39 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     size: number,
   ): void {
     const value = webGlNullableObjectArg(buffer, WebGLBuffer, "bindBufferRange");
-    if (value !== null && !this.#glState.live.has(value)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (value !== null && !stateOf(this).live.has(value)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
     const t = toInt(target);
     if (
       (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) &&
-      !this.#glState.allowBufferBinding(value, "other")
+      !stateOf(this).allowBufferBinding(value, "other")
     ) {
       return;
     }
-    this.#glState.uniformBuffers.set(t, value);
+    stateOf(this).uniformBuffers.set(t, value);
     if (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) {
-      this.#glState.recordBufferBinding(t, nameOf(value));
+      stateOf(this).recordBufferBinding(t, nameOf(value));
     }
     if (
       value !== null &&
-      this.#glState.live.has(value) &&
+      stateOf(this).live.has(value) &&
       (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER)
     ) {
-      this.#glState.everBound.add(value);
+      stateOf(this).everBound.add(value);
     }
-    this.#glState.cmd.bindBufferRange(target, index, nameOf(value), offset, size);
+    stateOf(this).cmd.bindBufferRange(target, index, nameOf(value), offset, size);
   }
 
   bindSampler(unit: number, sampler: unknown): void {
     const value = webGlNullableObjectArg(sampler, WebGLSampler, "bindSampler");
-    if (value !== null && !this.#glState.live.has(value)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (value !== null && !stateOf(this).live.has(value)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
-    this.#glState.samplers.set(toInt(unit), value);
-    this.#glState.cmd.bindSampler(unit, nameOf(value));
+    stateOf(this).samplers.set(toInt(unit), value);
+    stateOf(this).cmd.bindSampler(unit, nameOf(value));
   }
 
   bindTransformFeedback(target: number, transformFeedback: unknown): void {
@@ -7188,20 +7185,20 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       WebGLTransformFeedback,
       "bindTransformFeedback",
     );
-    if (value !== null && !this.#glState.live.has(value)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (value !== null && !stateOf(this).live.has(value)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
     const t = toInt(target);
-    this.#glState.cmd.bindTransformFeedback(t, nameOf(value));
+    stateOf(this).cmd.bindTransformFeedback(t, nameOf(value));
     if (t === C2.TRANSFORM_FEEDBACK) {
-      this.#glState.transformFeedback = value;
-      if (value !== null) this.#glState.everBound.add(value);
+      stateOf(this).transformFeedback = value;
+      if (value !== null) stateOf(this).everBound.add(value);
     }
   }
 
   bindVertexArray(array: unknown): void {
-    this.#glState.bindVertexArray(array);
+    stateOf(this).bindVertexArray(array);
   }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
@@ -7231,27 +7228,27 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       Math.abs(dx1 - dx0) > 0x7fffffff ||
       Math.abs(dy1 - dy0) > 0x7fffffff
     ) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
-    this.#glState.ensureSize();
-    const cmd = this.#glState.cmd;
+    stateOf(this).ensureSize();
+    const cmd = stateOf(this).cmd;
     cmd.blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
-    this.#glState.markDrawn();
+    stateOf(this).markDrawn();
   }
 
   clearBufferfi(buffer: number, drawbuffer: number, depth: number, stencil: number): void {
-    if (!this.#glState.syncReady()) return;
+    if (!stateOf(this).syncReady()) return;
     try {
       bridge().webglClearBufferfi(
-        this.#glState.id,
+        stateOf(this).id,
         toInt(buffer),
         toInt(drawbuffer),
         Number(depth),
         toInt(stencil),
       );
     } catch {}
-    this.#glState.markDrawn();
+    stateOf(this).markDrawn();
   }
 
   clearBufferfv(
@@ -7260,9 +7257,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values: ArrayLike<number>,
     srcOffset?: number,
   ): void {
-    this.#glState.ensureSize();
-    this.#glState.cmd.clearBufferfv(buffer, drawbuffer, floatView(values, srcOffset));
-    this.#glState.markDrawn();
+    stateOf(this).ensureSize();
+    stateOf(this).cmd.clearBufferfv(buffer, drawbuffer, floatView(values, srcOffset));
+    stateOf(this).markDrawn();
   }
 
   clearBufferiv(
@@ -7271,16 +7268,16 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values: ArrayLike<number>,
     srcOffset?: number,
   ): void {
-    if (!this.#glState.syncReady()) return;
+    if (!stateOf(this).syncReady()) return;
     try {
       bridge().webglClearBufferiv(
-        this.#glState.id,
+        stateOf(this).id,
         toInt(buffer),
         toInt(drawbuffer),
         intView(values, srcOffset),
       );
     } catch {}
-    this.#glState.markDrawn();
+    stateOf(this).markDrawn();
   }
 
   clearBufferuiv(
@@ -7289,21 +7286,21 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values: ArrayLike<number>,
     srcOffset?: number,
   ): void {
-    if (!this.#glState.syncReady()) return;
+    if (!stateOf(this).syncReady()) return;
     try {
       bridge().webglClearBufferuiv(
-        this.#glState.id,
+        stateOf(this).id,
         toInt(buffer),
         toInt(drawbuffer),
         uintView(values, srcOffset),
       );
     } catch {}
-    this.#glState.markDrawn();
+    stateOf(this).markDrawn();
   }
 
   clientWaitSync(sync: unknown, flags: number, timeout: number): number {
     const owned = webGlObjectArg(sync, WebGLSync, "clientWaitSync");
-    return this.#glState.clientWaitSync(owned, toInt(flags), Number(timeout));
+    return stateOf(this).clientWaitSync(owned, toInt(flags), Number(timeout));
   }
 
   compressedTexImage3D(...args: unknown[]): void {
@@ -7311,7 +7308,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       throw new TypeError("Failed to execute 'compressedTexImage3D': 8 arguments required");
     }
     const payload = resolveCompressedPayload(true, args, 7, "compressedTexImage3D");
-    if (this.#glState.lost) return;
+    if (stateOf(this).lost) return;
     const target = toInt(args[0]);
     const level = toInt(args[1]);
     const internalFormat = toInt(args[2]);
@@ -7320,17 +7317,17 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     const depth = toInt(args[5]);
     const border = toInt(args[6]);
     const ext = compressedFormatExtension(internalFormat);
-    if (!ext || !this.#glState.hasExt(ext)) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+    if (!ext || !stateOf(this).hasExt(ext)) {
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return;
     }
     if (payload.kind === "error") {
-      this.#glState.recordError(payload.code);
+      stateOf(this).recordError(payload.code);
       return;
     }
-    this.#glState.ensureSize();
-    this.#glState.noteTextureAllocation(target, width, height, depth);
-    const cmd = this.#glState.cmd;
+    stateOf(this).ensureSize();
+    stateOf(this).noteTextureAllocation(target, width, height, depth);
+    const cmd = stateOf(this).cmd;
     if (payload.kind === "pbo") {
       cmd.compressedTexImage3DPbo(
         target,
@@ -7362,7 +7359,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       throw new TypeError("Failed to execute 'compressedTexSubImage3D': 10 arguments required");
     }
     const payload = resolveCompressedPayload(true, args, 9, "compressedTexSubImage3D");
-    if (this.#glState.lost) return;
+    if (stateOf(this).lost) return;
     const target = toInt(args[0]);
     const level = toInt(args[1]);
     const x = toInt(args[2]);
@@ -7373,16 +7370,16 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     const depth = toInt(args[7]);
     const format = toInt(args[8]);
     const ext = compressedFormatExtension(format);
-    if (!ext || !this.#glState.hasExt(ext)) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+    if (!ext || !stateOf(this).hasExt(ext)) {
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return;
     }
     if (payload.kind === "error") {
-      this.#glState.recordError(payload.code);
+      stateOf(this).recordError(payload.code);
       return;
     }
-    this.#glState.ensureSize();
-    const cmd = this.#glState.cmd;
+    stateOf(this).ensureSize();
+    const cmd = stateOf(this).cmd;
     if (payload.kind === "pbo") {
       cmd.compressedTexSubImage3DPbo(
         target,
@@ -7420,7 +7417,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     writeOffset: number,
     size: number,
   ): void {
-    this.#glState.cmd.copyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
+    stateOf(this).cmd.copyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
   }
 
   // The command buffer has no 3D copy op, so this reads pixels through the handle like the other
@@ -7437,10 +7434,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     width: number,
     height: number,
   ): void {
-    if (!this.#glState.syncReady()) return;
+    if (!stateOf(this).syncReady()) return;
     try {
       bridge().webglCopyTexSubImage3D(
-        this.#glState.id,
+        stateOf(this).id,
         toInt(target),
         toInt(level),
         toInt(xoffset),
@@ -7452,72 +7449,72 @@ export class WebGL2RenderingContext extends WebGlContextBase {
         toInt(height),
       );
     } catch {}
-    this.#glState.markDrawn();
+    stateOf(this).markDrawn();
   }
 
   createQuery(): WebGLQuery | null {
-    return this.#glState.register(new WebGLQuery(CTOR));
+    return stateOf(this).register(new WebGLQuery(CTOR));
   }
 
   createTransformFeedback(): WebGLTransformFeedback | null {
-    const name = this.#glState.create(KIND_TRANSFORM_FEEDBACK, 0);
-    return this.#glState.track(new WebGLTransformFeedback(CTOR, name));
+    const name = stateOf(this).create(KIND_TRANSFORM_FEEDBACK, 0);
+    return stateOf(this).track(new WebGLTransformFeedback(CTOR, name));
   }
 
   createSampler(): WebGLSampler | null {
-    const name = this.#glState.create(KIND_SAMPLER, 0);
+    const name = stateOf(this).create(KIND_SAMPLER, 0);
     const sampler = new WebGLSampler(CTOR, name);
-    this.#glState.samplerState.set(sampler, defaultSamplerState());
-    return this.#glState.register(sampler);
+    stateOf(this).samplerState.set(sampler, defaultSamplerState());
+    return stateOf(this).register(sampler);
   }
 
   createVertexArray(): WebGLVertexArrayObject | null {
-    return this.#glState.createVertexArray();
+    return stateOf(this).createVertexArray();
   }
 
   deleteQuery(query: unknown): void {
-    const owned = this.#glState.deleteTarget(query, WebGLQuery, "deleteQuery");
-    if (owned !== null) this.#glState.deleteQuery(owned);
+    const owned = stateOf(this).deleteTarget(query, WebGLQuery, "deleteQuery");
+    if (owned !== null) stateOf(this).deleteQuery(owned);
   }
 
   deleteSampler(sampler: unknown): void {
-    const owned = this.#glState.deleteTarget(sampler, WebGLSampler, "deleteSampler");
+    const owned = stateOf(this).deleteTarget(sampler, WebGLSampler, "deleteSampler");
     if (owned === null) return;
-    for (const [unit, bound] of this.#glState.samplers) {
-      if (bound === owned) this.#glState.samplers.set(unit, null);
+    for (const [unit, bound] of stateOf(this).samplers) {
+      if (bound === owned) stateOf(this).samplers.set(unit, null);
     }
-    this.#glState.samplerState.delete(owned);
-    this.#glState.destroy(owned, KIND_SAMPLER);
+    stateOf(this).samplerState.delete(owned);
+    stateOf(this).destroy(owned, KIND_SAMPLER);
   }
 
   deleteSync(sync: unknown): void {
-    const owned = this.#glState.deleteTarget(sync, WebGLSync, "deleteSync");
-    if (owned !== null) this.#glState.deleteSync(owned);
+    const owned = stateOf(this).deleteTarget(sync, WebGLSync, "deleteSync");
+    if (owned !== null) stateOf(this).deleteSync(owned);
   }
 
   deleteTransformFeedback(transformFeedback: unknown): void {
-    const owned = this.#glState.deleteTarget(
+    const owned = stateOf(this).deleteTarget(
       transformFeedback,
       WebGLTransformFeedback,
       "deleteTransformFeedback",
     );
     if (owned === null) return;
-    if (!this.#glState.destroyChecked(owned, KIND_TRANSFORM_FEEDBACK)) return;
-    if (owned === this.#glState.transformFeedback) {
-      this.#glState.transformFeedback = null;
+    if (!stateOf(this).destroyChecked(owned, KIND_TRANSFORM_FEEDBACK)) return;
+    if (owned === stateOf(this).transformFeedback) {
+      stateOf(this).transformFeedback = null;
     }
   }
 
   deleteVertexArray(array: unknown): void {
-    this.#glState.deleteVertexArray(array);
+    stateOf(this).deleteVertexArray(array);
   }
 
   drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
-    this.#glState.drawArraysInstanced(mode, first, count, instanceCount);
+    stateOf(this).drawArraysInstanced(mode, first, count, instanceCount);
   }
 
   drawBuffers(buffers: ArrayLike<number>): void {
-    this.#glState.drawBuffers(buffers);
+    stateOf(this).drawBuffers(buffers);
   }
 
   drawElementsInstanced(
@@ -7527,7 +7524,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     offset: number,
     instanceCount: number,
   ): void {
-    this.#glState.drawElementsInstanced(mode, count, type, offset, instanceCount);
+    stateOf(this).drawElementsInstanced(mode, count, type, offset, instanceCount);
   }
 
   drawRangeElements(
@@ -7538,10 +7535,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     type: number,
     offset: number,
   ): void {
-    if (!this.#glState.syncReady()) return;
+    if (!stateOf(this).syncReady()) return;
     try {
       bridge().webglDrawRangeElements(
-        this.#glState.id,
+        stateOf(this).id,
         toInt(mode),
         toInt(start),
         toInt(end),
@@ -7550,19 +7547,19 @@ export class WebGL2RenderingContext extends WebGlContextBase {
         Math.max(0, toInt(offset)),
       );
     } catch {}
-    this.#glState.markDrawn();
+    stateOf(this).markDrawn();
   }
 
   endQuery(target: number): void {
-    this.#glState.endQuery(toInt(target));
+    stateOf(this).endQuery(toInt(target));
   }
 
   endTransformFeedback(): void {
-    this.#glState.cmd.endTransformFeedback();
+    stateOf(this).cmd.endTransformFeedback();
   }
 
   fenceSync(condition: number, flags: number): WebGLSync | null {
-    return this.#glState.fenceSync(toInt(condition), toInt(flags));
+    return stateOf(this).fenceSync(toInt(condition), toInt(flags));
   }
 
   framebufferTextureLayer(
@@ -7573,24 +7570,24 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     layer: number,
   ): void {
     const value = webGlNullableObjectArg(texture, WebGLTexture, "framebufferTextureLayer");
-    if (value !== null && !this.#glState.live.has(value)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (value !== null && !stateOf(this).live.has(value)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
-    this.#glState.recordAttachment(target, attachment, "texture", value);
-    this.#glState.cmd.framebufferTextureLayer(target, attachment, nameOf(value), level, layer);
+    stateOf(this).recordAttachment(target, attachment, "texture", value);
+    stateOf(this).cmd.framebufferTextureLayer(target, attachment, nameOf(value), level, layer);
   }
 
   getActiveUniformBlockName(program: unknown, index: number): string | null {
     const owned = webGlObjectArg(program, WebGLProgram, "getActiveUniformBlockName");
-    if (!this.#glState.syncReady()) return null;
-    if (!this.#glState.live.has(owned)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (!stateOf(this).syncReady()) return null;
+    if (!stateOf(this).live.has(owned)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return null;
     }
     try {
       const name = bridge().webglGetActiveUniformBlockName(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(owned),
         toInt(index),
       );
@@ -7601,11 +7598,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getActiveUniformBlockParameter(program: unknown, index: number, pname: number): unknown {
-    const ownedProgram = this.#glState.linkedProgram(program, "getActiveUniformBlockParameter");
+    const ownedProgram = stateOf(this).linkedProgram(program, "getActiveUniformBlockParameter");
     if (ownedProgram === null) return null;
     try {
       return bridge().webglGetActiveUniformBlockParameter(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(ownedProgram),
         toInt(index) >>> 0,
         toInt(pname) >>> 0,
@@ -7620,7 +7617,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     uniformIndices: ArrayLike<number>,
     pname: number,
   ): Array<number | boolean> | null {
-    const ownedProgram = this.#glState.linkedProgram(program, "getActiveUniforms");
+    const ownedProgram = stateOf(this).linkedProgram(program, "getActiveUniforms");
     if (ownedProgram === null) return null;
     if (
       uniformIndices === null ||
@@ -7637,7 +7634,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     }
     try {
       return bridge().webglGetActiveUniforms(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(ownedProgram),
         indices,
         toInt(pname) >>> 0,
@@ -7654,16 +7651,16 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     dstOffset?: number,
     length?: number,
   ): void {
-    if (!this.#glState.syncReady()) return;
+    if (!stateOf(this).syncReady()) return;
     const targetName = toInt(target);
     const targetKey = targetName >>> 0;
     if (!isBufferTarget(targetKey)) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return;
     }
     const srcOffset = toIndex(srcByteOffset);
     if (srcOffset < 0) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
     const view = ArrayBuffer.isView(dstBuffer) ? dstBuffer : null;
@@ -7690,13 +7687,13 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       );
     }
     if (!Number.isFinite(byteLength) || byteLength < 0) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
     const totalElements = Math.floor(byteLength / per);
     const offsetElements = dstOffset === undefined ? 0 : toIndex(dstOffset);
     if (offsetElements < 0 || offsetElements > totalElements) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
     const requested =
@@ -7704,47 +7701,47 @@ export class WebGL2RenderingContext extends WebGlContextBase {
         ? totalElements - offsetElements
         : toIndex(length);
     if (requested < 0 || offsetElements + requested > totalElements) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
-    let bound = this.#glState.boundBufferFor(targetKey);
+    let bound = stateOf(this).boundBufferFor(targetKey);
     if (bound === null) {
       const binding = bufferBindingPname(targetKey);
       if (binding !== 0) {
         try {
           const id = optionalBridgeInt(
-            bridge().webglGetParameter(this.#glState.id, binding),
+            bridge().webglGetParameter(stateOf(this).id, binding),
           );
           if (id !== null && id > 0) {
-            const object = this.#glState.objectForId(id);
-            if (object instanceof WebGLBuffer && this.#glState.live.has(object)) bound = object;
+            const object = stateOf(this).objectForId(id);
+            if (object instanceof WebGLBuffer && stateOf(this).live.has(object)) bound = object;
           }
         } catch {}
       }
     }
     if (bound === null) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
     const wanted = requested * per;
-    let bufferSize = this.#glState.bufferSizes.get(bound);
+    let bufferSize = stateOf(this).bufferSizes.get(bound);
     if (bufferSize === undefined) {
       try {
         const raw = optionalBridgeInt(
-          bridge().webglGetBufferParameter(this.#glState.id, targetName, C1.BUFFER_SIZE),
+          bridge().webglGetBufferParameter(stateOf(this).id, targetName, C1.BUFFER_SIZE),
         );
         if (raw !== null) bufferSize = raw;
       } catch {}
     }
     if (bufferSize !== undefined && (srcOffset > bufferSize || srcOffset + wanted > bufferSize)) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
     if (wanted === 0) return;
     const start = offsetElements * per;
     let bytes: Uint8Array;
     try {
-      bytes = bridge().webglGetBufferSubData(this.#glState.id, targetName, srcOffset, wanted);
+      bytes = bridge().webglGetBufferSubData(stateOf(this).id, targetName, srcOffset, wanted);
     } catch {
       return;
     }
@@ -7765,11 +7762,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getFragDataLocation(program: unknown, name: string): number {
-    const ownedProgram = this.#glState.linkedProgram(program, "getFragDataLocation");
+    const ownedProgram = stateOf(this).linkedProgram(program, "getFragDataLocation");
     if (ownedProgram === null) return -1;
     try {
       return bridge().webglGetFragDataLocation(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(ownedProgram),
         String(name),
       ) | 0;
@@ -7779,11 +7776,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getIndexedParameter(target: number, index: number): unknown {
-    if (!this.#glState.syncReady()) return null;
+    if (!stateOf(this).syncReady()) return null;
     const t = toInt(target);
     let raw: unknown = null;
     try {
-      raw = bridge().webglGetIndexedParameter?.(this.#glState.id, t, toInt(index)) ?? null;
+      raw = bridge().webglGetIndexedParameter?.(stateOf(this).id, t, toInt(index)) ?? null;
     } catch {
       return null;
     }
@@ -7793,7 +7790,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     ) {
       const id = typeof raw === "number" ? raw | 0 : 0;
       if (id === 0) return null;
-      const object = this.#glState.objectForId(id);
+      const object = stateOf(this).objectForId(id);
       return object instanceof WebGLBuffer ? object : null;
     }
     return typeof raw === "number" ? raw : null;
@@ -7804,55 +7801,55 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     internalFormat: number,
     pname: number,
   ): Int32Array | null {
-    if (!this.#glState.syncReady()) return null;
+    if (!stateOf(this).syncReady()) return null;
     if (toInt(target) !== C1.RENDERBUFFER || toInt(pname) !== C2.SAMPLES) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return null;
     }
     const counts = renderbufferSampleCounts(
       toInt(internalFormat) >>> 0,
-      this.#glState.hasExt("ext_color_buffer_float"),
-      this.#glState.hasExt("ext_color_buffer_half_float"),
+      stateOf(this).hasExt("ext_color_buffer_float"),
+      stateOf(this).hasExt("ext_color_buffer_half_float"),
     );
     if (counts === null) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return null;
     }
     return counts;
   }
 
   getQuery(target: number, pname: number): WebGLQuery | null {
-    return this.#glState.getQuery(toInt(target), toInt(pname));
+    return stateOf(this).getQuery(toInt(target), toInt(pname));
   }
 
   getQueryParameter(query: unknown, pname: number): unknown {
     const owned = webGlObjectArg(query, WebGLQuery, "getQueryParameter");
-    return this.#glState.queryParameter(owned, toInt(pname));
+    return stateOf(this).queryParameter(owned, toInt(pname));
   }
 
   getSamplerParameter(sampler: unknown, pname: number): number | null {
     const owned = webGlObjectArg(sampler, WebGLSampler, "getSamplerParameter");
-    if (!this.#glState.live.has(owned)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (!stateOf(this).live.has(owned)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return null;
     }
     const name = toInt(pname);
-    const hasAniso = this.#glState.hasExt("ext_texture_filter_anisotropic");
+    const hasAniso = stateOf(this).hasExt("ext_texture_filter_anisotropic");
     if (!samplerPnameAllowed(name, hasAniso)) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return null;
     }
-    let state = this.#glState.samplerState.get(owned);
+    let state = stateOf(this).samplerState.get(owned);
     if (!state) {
       state = defaultSamplerState();
-      this.#glState.samplerState.set(owned, state);
+      stateOf(this).samplerState.set(owned, state);
     }
     return state.get(name) ?? null;
   }
 
   getSyncParameter(sync: unknown, pname: number): unknown {
     const owned = webGlObjectArg(sync, WebGLSync, "getSyncParameter");
-    return this.#glState.getSyncParameter(owned, toInt(pname));
+    return stateOf(this).getSyncParameter(owned, toInt(pname));
   }
 
   getTransformFeedbackVarying(program: unknown, index: number): WebGLActiveInfo | null {
@@ -7861,11 +7858,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       WebGLProgram,
       "getTransformFeedbackVarying",
     );
-    if (!this.#glState.syncReady()) return null;
-    if (!this.#glState.requireOwned(ownedProgram)) return null;
+    if (!stateOf(this).syncReady()) return null;
+    if (!stateOf(this).requireOwned(ownedProgram)) return null;
     try {
       const info = bridge().webglGetTransformFeedbackVarying?.(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(ownedProgram),
         toInt(index),
       );
@@ -7877,15 +7874,15 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   getUniformBlockIndex(program: unknown, name: string): number {
     const owned = webGlObjectArg(program, WebGLProgram, "getUniformBlockIndex");
-    if (!this.#glState.syncReady()) return C2.INVALID_INDEX;
-    if (!this.#glState.live.has(owned)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (!stateOf(this).syncReady()) return C2.INVALID_INDEX;
+    if (!stateOf(this).live.has(owned)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return C2.INVALID_INDEX;
     }
     try {
       return (
         bridge().webglGetUniformBlockIndex(
-          this.#glState.id,
+          stateOf(this).id,
           WebGLObject.nameOf(owned),
           String(name),
         ) >>> 0
@@ -7896,7 +7893,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   getUniformIndices(program: unknown, names: ArrayLike<string>): Uint32Array | null {
-    const ownedProgram = this.#glState.linkedProgram(program, "getUniformIndices");
+    const ownedProgram = stateOf(this).linkedProgram(program, "getUniformIndices");
     if (ownedProgram === null) return null;
     if (names === null || typeof names !== "object" || typeof names.length !== "number") {
       throw new TypeError(
@@ -7909,7 +7906,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     for (let i = 0; i < count; i++) joined[i] = String(names[i]);
     try {
       return bridge().webglGetUniformIndices(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(ownedProgram),
         joined.join("\0"),
       );
@@ -7919,8 +7916,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   invalidateFramebuffer(target: number, attachments: ArrayLike<number>): void {
-    this.#glState.ensureSize();
-    this.#glState.cmd.invalidateFramebuffer(
+    stateOf(this).ensureSize();
+    stateOf(this).cmd.invalidateFramebuffer(
       target,
       Array.from(attachments, (value) => toInt(value) >>> 0),
     );
@@ -7937,7 +7934,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     void x;
     void y;
     if (toInt(width) < 0 || toInt(height) < 0) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
     this.invalidateFramebuffer(target, attachments);
@@ -7949,7 +7946,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       throw new TypeError("Failed to execute 'isQuery': argument is not of type 'WebGLQuery'.");
     }
     if (this.isContextLost()) return false;
-    return this.#glState.isQueryLive(query);
+    return stateOf(this).isQueryLive(query);
   }
 
   isSampler(sampler: unknown): boolean {
@@ -7958,7 +7955,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       throw new TypeError("Failed to execute 'isSampler': argument is not of type 'WebGLSampler'.");
     }
     if (this.isContextLost()) return false;
-    return this.#glState.live.has(sampler);
+    return stateOf(this).live.has(sampler);
   }
 
   isSync(sync: unknown): boolean {
@@ -7966,7 +7963,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     if (!(sync instanceof WebGLSync)) {
       throw new TypeError("Failed to execute 'isSync': argument is not of type 'WebGLSync'.");
     }
-    return this.#glState.isSync(sync);
+    return stateOf(this).isSync(sync);
   }
 
   isTransformFeedback(transformFeedback: unknown): boolean {
@@ -7978,20 +7975,20 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     }
     if (this.isContextLost()) return false;
     return (
-      this.#glState.live.has(transformFeedback) && this.#glState.everBound.has(transformFeedback)
+      stateOf(this).live.has(transformFeedback) && stateOf(this).everBound.has(transformFeedback)
     );
   }
 
   isVertexArray(array: unknown): boolean {
-    return this.#glState.isVertexArray(array);
+    return stateOf(this).isVertexArray(array);
   }
 
   pauseTransformFeedback(): void {
-    this.#glState.cmd.pauseTransformFeedback();
+    stateOf(this).cmd.pauseTransformFeedback();
   }
 
   readBuffer(src: number): void {
-    this.#glState.cmd.readBuffer(src);
+    stateOf(this).cmd.readBuffer(src);
   }
 
   renderbufferStorageMultisample(
@@ -8001,7 +7998,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     width: number,
     height: number,
   ): void {
-    this.#glState.cmd.renderbufferStorageMultisample(
+    stateOf(this).cmd.renderbufferStorageMultisample(
       target,
       samples,
       internalFormat,
@@ -8011,32 +8008,32 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   resumeTransformFeedback(): void {
-    this.#glState.cmd.resumeTransformFeedback();
+    stateOf(this).cmd.resumeTransformFeedback();
   }
 
   samplerParameterf(sampler: unknown, pname: number, param: number): void {
     const owned = webGlObjectArg(sampler, WebGLSampler, "samplerParameterf");
-    if (!this.#glState.live.has(owned)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (!stateOf(this).live.has(owned)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
     const name = toInt(pname);
-    const hasAniso = this.#glState.hasExt("ext_texture_filter_anisotropic");
+    const hasAniso = stateOf(this).hasExt("ext_texture_filter_anisotropic");
     const checked = validateSamplerParam(name, param, false, hasAniso);
     if ("code" in checked) {
-      this.#glState.recordError(checked.code);
+      stateOf(this).recordError(checked.code);
       return;
     }
-    if (!this.#glState.syncReady()) return;
-    let state = this.#glState.samplerState.get(owned);
+    if (!stateOf(this).syncReady()) return;
+    let state = stateOf(this).samplerState.get(owned);
     if (!state) {
       state = defaultSamplerState();
-      this.#glState.samplerState.set(owned, state);
+      stateOf(this).samplerState.set(owned, state);
     }
     state.set(name, checked.value);
     try {
       bridge().webglSamplerParameterf(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(owned),
         name,
         checked.value,
@@ -8046,34 +8043,34 @@ export class WebGL2RenderingContext extends WebGlContextBase {
 
   samplerParameteri(sampler: unknown, pname: number, param: number): void {
     const owned = webGlObjectArg(sampler, WebGLSampler, "samplerParameteri");
-    if (!this.#glState.live.has(owned)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (!stateOf(this).live.has(owned)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
     const name = toInt(pname);
-    const hasAniso = this.#glState.hasExt("ext_texture_filter_anisotropic");
+    const hasAniso = stateOf(this).hasExt("ext_texture_filter_anisotropic");
     const checked = validateSamplerParam(name, param, true, hasAniso);
     if ("code" in checked) {
-      this.#glState.recordError(checked.code);
+      stateOf(this).recordError(checked.code);
       return;
     }
-    let state = this.#glState.samplerState.get(owned);
+    let state = stateOf(this).samplerState.get(owned);
     if (!state) {
       state = defaultSamplerState();
-      this.#glState.samplerState.set(owned, state);
+      stateOf(this).samplerState.set(owned, state);
     }
     state.set(name, checked.value);
-    this.#glState.cmd.samplerParameteri(WebGLObject.nameOf(owned), name, toInt(checked.value));
+    stateOf(this).cmd.samplerParameteri(WebGLObject.nameOf(owned), name, toInt(checked.value));
   }
 
   texImage3D(...args: unknown[]): void {
-    const cmd = this.#glState.cmd;
+    const cmd = stateOf(this).cmd;
     if (args.length >= 10 && toInt(args[6]) !== 0) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
     if (args.length >= 9) {
-      this.#glState.noteTextureAllocation(
+      stateOf(this).noteTextureAllocation(
         toInt(args[0]),
         toInt(args[3]),
         toInt(args[4]),
@@ -8081,7 +8078,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       );
     }
     if (args.length === 10 && isTexImageSource(args[9])) {
-      this.#glState.upload(
+      stateOf(this).upload(
         toInt(args[0]),
         toInt(args[1]),
         toInt(args[2]),
@@ -8100,7 +8097,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     if (args.length === 9 && isTexImageSource(args[8])) {
-      this.#glState.upload(
+      stateOf(this).upload(
         toInt(args[0]),
         toInt(args[1]),
         toInt(args[2]),
@@ -8121,10 +8118,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     if (args.length >= 10) {
       const data = args[9];
       const srcOffset = args.length >= 11 ? toIndex(args[10]) : undefined;
-      const pboBound = !!this.#glState.uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
+      const pboBound = !!stateOf(this).uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
       if (data === null || data === undefined) {
         if (pboBound) {
-          this.#glState.recordError(C1.INVALID_OPERATION);
+          stateOf(this).recordError(C1.INVALID_OPERATION);
           return;
         }
         cmd.texImage3D(
@@ -8143,11 +8140,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       const bytes = bytesOf(data, srcOffset);
       if (bytes !== null || isTexImageSource(data)) {
         if (pboBound) {
-          this.#glState.recordError(C1.INVALID_OPERATION);
+          stateOf(this).recordError(C1.INVALID_OPERATION);
           return;
         }
         if (ArrayBuffer.isView(data) && !viewMatchesGlType(data, toInt(args[8]), true)) {
-          this.#glState.recordError(C1.INVALID_OPERATION);
+          stateOf(this).recordError(C1.INVALID_OPERATION);
           return;
         }
         cmd.texImage3D(
@@ -8163,7 +8160,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
         );
         return;
       }
-      this.#glState.texPbo(
+      stateOf(this).texPbo(
         true,
         false,
         toInt(args[0]),
@@ -8205,8 +8202,8 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     width: number,
     height: number,
   ): void {
-    this.#glState.noteTextureAllocation(target, width, height, 1, levels);
-    this.#glState.cmd.texStorage2D(target, levels, internalFormat, width, height);
+    stateOf(this).noteTextureAllocation(target, width, height, 1, levels);
+    stateOf(this).cmd.texStorage2D(target, levels, internalFormat, width, height);
   }
 
   texStorage3D(
@@ -8217,15 +8214,15 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     height: number,
     depth: number,
   ): void {
-    this.#glState.noteTextureAllocation(target, width, height, depth, levels);
-    this.#glState.cmd.texStorage3D(target, levels, internalFormat, width, height, depth);
+    stateOf(this).noteTextureAllocation(target, width, height, depth, levels);
+    stateOf(this).cmd.texStorage3D(target, levels, internalFormat, width, height, depth);
   }
 
   texSubImage3D(...args: unknown[]): void {
-    const cmd = this.#glState.cmd;
+    const cmd = stateOf(this).cmd;
     const source = args[10];
     if (isTexImageSource(source)) {
-      this.#glState.upload(
+      stateOf(this).upload(
         toInt(args[0]),
         toInt(args[1]),
         toInt(args[8]),
@@ -8243,19 +8240,19 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       );
       return;
     }
-    const pboBound = !!this.#glState.uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
+    const pboBound = !!stateOf(this).uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
     if (source === null || source === undefined) {
-      this.#glState.recordError(pboBound ? C1.INVALID_OPERATION : C1.INVALID_VALUE);
+      stateOf(this).recordError(pboBound ? C1.INVALID_OPERATION : C1.INVALID_VALUE);
       return;
     }
     const bytes = bytesOf(source, args.length >= 12 ? toIndex(args[11]) : undefined);
     if (bytes) {
       if (pboBound) {
-        this.#glState.recordError(C1.INVALID_OPERATION);
+        stateOf(this).recordError(C1.INVALID_OPERATION);
         return;
       }
       if (ArrayBuffer.isView(source) && !viewMatchesGlType(source, toInt(args[9]), true)) {
-        this.#glState.recordError(C1.INVALID_OPERATION);
+        stateOf(this).recordError(C1.INVALID_OPERATION);
         return;
       }
       cmd.texSubImage3D(
@@ -8276,7 +8273,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     const image = imageDataOf(source);
     if (image) {
       if (pboBound) {
-        this.#glState.recordError(C1.INVALID_OPERATION);
+        stateOf(this).recordError(C1.INVALID_OPERATION);
         return;
       }
       const data = image.data as ArrayBufferView;
@@ -8295,7 +8292,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       );
       return;
     }
-    this.#glState.texPbo(
+    stateOf(this).texPbo(
       true,
       true,
       toInt(args[0]),
@@ -8319,14 +8316,14 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     bufferMode: number,
   ): void {
     const ownedProgram = webGlObjectArg(program, WebGLProgram, "transformFeedbackVaryings");
-    if (!this.#glState.syncReady()) return;
-    if (!this.#glState.requireOwned(ownedProgram)) return;
+    if (!stateOf(this).syncReady()) return;
+    if (!stateOf(this).requireOwned(ownedProgram)) return;
     const names: string[] = [];
     const count = toInt(varyings.length);
     for (let i = 0; i < count; i++) names.push(String(varyings[i]));
     try {
       bridge().webglTransformFeedbackVaryings?.(
-        this.#glState.id,
+        stateOf(this).id,
         WebGLObject.nameOf(ownedProgram),
         names,
         toInt(bufferMode),
@@ -8337,7 +8334,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   uniform1ui(location: unknown, x: number): void {
     const values = uintScratchViews[1];
     values[0] = toInt(x) >>> 0;
-    uniformUints(this.#glState, location, 1, values);
+    uniformUints(stateOf(this), location, 1, values);
   }
 
   uniform1uiv(
@@ -8346,7 +8343,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    uniformUints(this.#glState, location, 1, data, srcOffset, srcLength);
+    uniformUints(stateOf(this), location, 1, data, srcOffset, srcLength);
   }
 
   uniform2ui(location: unknown, x: number, y: number): void {
@@ -8355,7 +8352,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     const values = uintScratchViews[2];
     values[0] = vx;
     values[1] = vy;
-    uniformUints(this.#glState, location, 2, values);
+    uniformUints(stateOf(this), location, 2, values);
   }
 
   uniform2uiv(
@@ -8364,7 +8361,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    uniformUints(this.#glState, location, 2, data, srcOffset, srcLength);
+    uniformUints(stateOf(this), location, 2, data, srcOffset, srcLength);
   }
 
   uniform3ui(location: unknown, x: number, y: number, z: number): void {
@@ -8375,7 +8372,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values[0] = vx;
     values[1] = vy;
     values[2] = vz;
-    uniformUints(this.#glState, location, 3, values);
+    uniformUints(stateOf(this), location, 3, values);
   }
 
   uniform3uiv(
@@ -8384,7 +8381,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    uniformUints(this.#glState, location, 3, data, srcOffset, srcLength);
+    uniformUints(stateOf(this), location, 3, data, srcOffset, srcLength);
   }
 
   uniform4ui(location: unknown, x: number, y: number, z: number, w: number): void {
@@ -8397,7 +8394,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values[1] = vy;
     values[2] = vz;
     values[3] = vw;
-    uniformUints(this.#glState, location, 4, values);
+    uniformUints(stateOf(this), location, 4, values);
   }
 
   uniform4uiv(
@@ -8406,16 +8403,16 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    uniformUints(this.#glState, location, 4, data, srcOffset, srcLength);
+    uniformUints(stateOf(this), location, 4, data, srcOffset, srcLength);
   }
 
   uniformBlockBinding(program: unknown, blockIndex: number, binding: number): void {
     const owned = webGlObjectArg(program, WebGLProgram, "uniformBlockBinding");
-    if (!this.#glState.live.has(owned)) {
-      this.#glState.recordError(C1.INVALID_OPERATION);
+    if (!stateOf(this).live.has(owned)) {
+      stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
-    this.#glState.cmd.uniformBlockBinding(
+    stateOf(this).cmd.uniformBlockBinding(
       WebGLObject.nameOf(owned),
       toInt(blockIndex),
       toInt(binding),
@@ -8429,7 +8426,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    nonSquareMatrix(this.#glState, location, 2, 3, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(stateOf(this), location, 2, 3, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix2x4fv(
@@ -8439,7 +8436,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    nonSquareMatrix(this.#glState, location, 2, 4, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(stateOf(this), location, 2, 4, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix3x2fv(
@@ -8449,7 +8446,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    nonSquareMatrix(this.#glState, location, 3, 2, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(stateOf(this), location, 3, 2, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix3x4fv(
@@ -8459,7 +8456,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    nonSquareMatrix(this.#glState, location, 3, 4, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(stateOf(this), location, 3, 4, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix4x2fv(
@@ -8469,7 +8466,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    nonSquareMatrix(this.#glState, location, 4, 2, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(stateOf(this), location, 4, 2, transpose, data, srcOffset, srcLength);
   }
 
   uniformMatrix4x3fv(
@@ -8479,35 +8476,35 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
-    nonSquareMatrix(this.#glState, location, 4, 3, transpose, data, srcOffset, srcLength);
+    nonSquareMatrix(stateOf(this), location, 4, 3, transpose, data, srcOffset, srcLength);
   }
 
   vertexAttribDivisor(index: number, divisor: number): void {
-    this.#glState.vertexAttribDivisor(index, divisor);
+    stateOf(this).vertexAttribDivisor(index, divisor);
   }
 
   vertexAttribI4i(index: number, x: number, y: number, z: number, w: number): void {
-    writeVertexAttribI4(this.#glState, index, false, x, y, z, w);
+    writeVertexAttribI4(stateOf(this), index, false, x, y, z, w);
   }
 
   vertexAttribI4iv(index: number, values: ArrayLike<number>): void {
     if (!hasAttribComponents(values, 4)) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
-    writeVertexAttribI4(this.#glState, index, false, values[0], values[1], values[2], values[3]);
+    writeVertexAttribI4(stateOf(this), index, false, values[0], values[1], values[2], values[3]);
   }
 
   vertexAttribI4ui(index: number, x: number, y: number, z: number, w: number): void {
-    writeVertexAttribI4(this.#glState, index, true, x, y, z, w);
+    writeVertexAttribI4(stateOf(this), index, true, x, y, z, w);
   }
 
   vertexAttribI4uiv(index: number, values: ArrayLike<number>): void {
     if (!hasAttribComponents(values, 4)) {
-      this.#glState.recordError(C1.INVALID_VALUE);
+      stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
-    writeVertexAttribI4(this.#glState, index, true, values[0], values[1], values[2], values[3]);
+    writeVertexAttribI4(stateOf(this), index, true, values[0], values[1], values[2], values[3]);
   }
 
   vertexAttribIPointer(
@@ -8519,24 +8516,24 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   ): void {
     const ty = toInt(type);
     if (!isIntegerAttribType(ty)) {
-      this.#glState.recordError(C1.INVALID_ENUM);
+      stateOf(this).recordError(C1.INVALID_ENUM);
       return;
     }
-    const attrib = this.#glState.attrib(index);
+    const attrib = stateOf(this).attrib(index);
     if (attrib) {
       attrib.integer = true;
       attrib.size = toInt(size);
       attrib.type = ty;
       attrib.stride = toInt(stride);
       attrib.offset = Math.max(0, toInt(offset));
-      attrib.buffer = this.#glState.attribBuffer();
+      attrib.buffer = stateOf(this).attribBuffer();
     }
-    this.#glState.cmd.vertexAttribIPointer(index, size, ty, stride, Math.max(0, toInt(offset)));
+    stateOf(this).cmd.vertexAttribIPointer(index, size, ty, stride, Math.max(0, toInt(offset)));
   }
 
   waitSync(sync: unknown, flags: number, timeout: number): void {
     const owned = webGlObjectArg(sync, WebGLSync, "waitSync");
-    this.#glState.waitSync(owned, toInt(flags), Number(timeout));
+    stateOf(this).waitSync(owned, toInt(flags), Number(timeout));
   }
 }
 
