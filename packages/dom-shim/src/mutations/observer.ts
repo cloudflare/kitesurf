@@ -272,6 +272,29 @@ let attrOldValueCount = 0;
 const directChildListByTarget = new Map<number, ObserverRegistration[]>();
 let subtreeChildListRegs: ObserverRegistration[] = [];
 
+function indexRegistration(entry: ObserverRegistration): void {
+  if (entry.targetId < 0) return;
+  const opts = entry.options;
+  if (opts.subtree) subtreeRegCount++;
+  if (opts.attributes) {
+    attrRegCount++;
+    if (opts.attributeOldValue) attrOldValueCount++;
+  }
+  if (opts.characterData) charDataRegCount++;
+  if (!opts.childList) return;
+  childListRegCount++;
+  if (opts.subtree) {
+    subtreeChildListRegs.push(entry);
+    return;
+  }
+  let list = directChildListByTarget.get(entry.targetId);
+  if (!list) {
+    list = [];
+    directChildListByTarget.set(entry.targetId, list);
+  }
+  list.push(entry);
+}
+
 function syncObserverIndexes(): void {
   childListRegCount = 0;
   attrRegCount = 0;
@@ -281,28 +304,7 @@ function syncObserverIndexes(): void {
   directChildListByTarget.clear();
   subtreeChildListRegs = [];
   for (let i = 0; i < mutationObservers.length; i++) {
-    const entry = mutationObservers[i];
-    if (entry.targetId < 0) continue;
-    const opts = entry.options;
-    if (opts.subtree) subtreeRegCount++;
-    if (opts.attributes) {
-      attrRegCount++;
-      if (opts.attributeOldValue) attrOldValueCount++;
-    }
-    if (opts.characterData) charDataRegCount++;
-    if (opts.childList) {
-      childListRegCount++;
-      if (opts.subtree) {
-        subtreeChildListRegs.push(entry);
-      } else {
-        let list = directChildListByTarget.get(entry.targetId);
-        if (!list) {
-          list = [];
-          directChildListByTarget.set(entry.targetId, list);
-        }
-        list.push(entry);
-      }
-    }
+    indexRegistration(mutationObservers[i]);
   }
 }
 
@@ -1115,7 +1117,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
     const registration = { observer: this, targetId, options: normalized };
     mutationObservers.push(registration);
     parsed?.push(registration);
-    syncObserverIndexes();
+    indexRegistration(registration);
   }
   disconnect() {
     clearTransientObservers(this);
