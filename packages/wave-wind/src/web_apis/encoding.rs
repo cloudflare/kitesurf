@@ -259,13 +259,39 @@ pub(super) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// Convert using JS ToString so numbers match `String(x)` (Infinity, -Infinity, NaN, -0).
+fn arg_string_js(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: &[Value],
+    index: usize,
+) -> Result<String, JsError> {
+    let value = arg(args, index);
+    if value.is_number() {
+        let number = value_to_number(vm, host, value)?;
+        if number.is_nan() {
+            return Ok("NaN".to_owned());
+        }
+        if number.is_infinite() {
+            return Ok(if number > 0.0 {
+                "Infinity"
+            } else {
+                "-Infinity"
+            }
+            .to_owned());
+        }
+        return Ok(wind::builtins::number_ops::number_to_string(number, 10));
+    }
+    arg_string(vm, host, args, index)
+}
+
 pub(super) fn btoa_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let input = arg_string(vm, host, args, 0)?;
+    let input = arg_string_js(vm, host, args, 0)?;
     let mut bytes = Vec::with_capacity(input.len());
     for c in input.chars() {
         let code = c as u32;
@@ -289,7 +315,7 @@ pub(super) fn atob_native(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let input = arg_string(vm, host, args, 0)?;
+    let input = arg_string_js(vm, host, args, 0)?;
     let Some(bytes) = base64_decode(&input) else {
         return Err(throw_dom_exception(
             vm,

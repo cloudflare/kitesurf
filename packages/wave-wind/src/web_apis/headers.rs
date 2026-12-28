@@ -15,15 +15,16 @@ use wind::vm::{Vm, get_element, get_property, is_callable, own_enumerable_keys};
 use crate::binding_macros::IntoJs;
 use crate::idl::BindingContext;
 use crate::idl::types::HeadersIdl;
-use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
+use crate::state::{install_data, make_js_array, make_proto, type_error, with_state_mut};
 use crate::wind_interface;
 
 use super::encoding::read_bytes_value;
 use super::fetch::{is_forbidden_request_header, is_forbidden_request_header_name};
 use super::helpers::{
-    arg, arg_string, array_len, get_hidden, get_hidden_string, global_value, install_symbol_method,
-    is_array_value, make_iterator, new_object_with_proto, proto_of_global, set_hidden, str_value,
-    this_obj, to_bool, value_to_number, value_to_string,
+    arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_hidden_string,
+    get_prop_named, global_value, install_symbol_method, iter_self, new_object_with_proto,
+    proto_of_global, registry_get, registry_set, set_hidden, str_value, this_obj, to_bool,
+    value_to_number, value_to_string,
 };
 
 pub(super) fn get_hidden_string_array(
@@ -182,6 +183,34 @@ pub(super) fn headers_entries(
     Ok(pairs)
 }
 
+fn sorted_combined_entries(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Vec<(String, String)>, JsError> {
+    let mut pairs = headers_entries(vm, host, obj)?;
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::with_capacity(pairs.len());
+    let mut i = 0;
+    while i < pairs.len() {
+        let name = pairs[i].0.clone();
+        if name == "set-cookie" {
+            out.push((name, pairs[i].1.clone()));
+            i += 1;
+            continue;
+        }
+        let mut value = pairs[i].1.clone();
+        i += 1;
+        while i < pairs.len() && pairs[i].0 == name {
+            value.push_str(", ");
+            value.push_str(&pairs[i].1);
+            i += 1;
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
 pub(super) fn headers_store(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -190,7 +219,7 @@ pub(super) fn headers_store(
 ) -> Result<(), JsError> {
     let mut flat = Vec::with_capacity(pairs.len() * 2);
     for (k, v) in pairs {
-        flat.push(k.clone());
+        flat.push(k.to_ascii_lowercase());
         flat.push(v.clone());
     }
     set_hidden_string_array(vm, host, obj, "__ks_entries", &flat)
@@ -204,7 +233,101 @@ pub(super) fn new_headers_object(
     let proto = proto_of_global(vm, host, "Headers")?;
     let obj = new_object_with_proto(vm, proto);
     headers_store(vm, host, obj, pairs)?;
+    define_hidden(vm, host, obj, "__ks_response_guard", Value::TRUE);
     Ok(obj)
+}
+
+fn is_http_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+fn normalize_header_name(name: &str) -> Result<String, JsError> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii() && is_http_token_char(c)) {
+        return Err(type_error("Invalid header name"));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn normalize_header_value(value: &str) -> Result<String, JsError> {
+    if value.chars().any(|c| (c as u32) > 0xFF) {
+        return Err(type_error("Header value contains invalid characters"));
+    }
+    let trimmed = value.trim_matches(['\t', '\n', '\r', ' ']);
+    if trimmed.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
+        return Err(type_error("Header value contains invalid characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn iterator_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<Value>, JsError> {
+    let symbol = global_value(vm, "Symbol");
+    if !symbol.is_object() {
+        return Ok(None);
+    }
+    let iterator_key = get_prop_named(vm, host, symbol, "iterator")?;
+    let iter_fn = get_element(vm, host, value, iterator_key)?;
+    if iter_fn.is_undefined() || iter_fn.is_null() {
+        return Ok(None);
+    }
+    if !is_callable(vm, iter_fn) {
+        return Err(type_error("Symbol.iterator is not callable"));
+    }
+    Ok(Some(iter_fn))
+}
+
+fn sequence_values(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Option<Vec<Value>>, JsError> {
+    if !value.is_object() {
+        return Ok(None);
+    }
+    let Some(iter_fn) = iterator_method(vm, host, value)? else {
+        return Ok(None);
+    };
+    let iterator = vm.call_value(iter_fn, value, &[], host)?;
+    if !iterator.is_object() {
+        return Err(type_error("Iterator is not an object"));
+    }
+    let next_fn = get_prop_named(vm, host, iterator, "next")?;
+    if !is_callable(vm, next_fn) {
+        return Err(type_error("Iterator has no callable next method"));
+    }
+    let mut out = Vec::new();
+    loop {
+        let step = vm.call_value(next_fn, iterator, &[], host)?;
+        if !step.is_object() {
+            return Err(type_error("Iterator result is not an object"));
+        }
+        let done = get_prop_named(vm, host, step, "done")?;
+        if to_bool(vm, done) {
+            break;
+        }
+        out.push(get_prop_named(vm, host, step, "value")?);
+    }
+    Ok(Some(out))
 }
 
 pub(super) fn headers_from_init(
@@ -212,63 +335,40 @@ pub(super) fn headers_from_init(
     host: &mut dyn HostHooks<Vm>,
     init: Value,
 ) -> Result<ObjectId, JsError> {
+    if init.is_undefined() {
+        return new_headers_object(vm, host, &[]);
+    }
+    if !init.is_object() {
+        return Err(type_error("Headers init must be an object"));
+    }
     let mut pairs: Vec<(String, String)> = Vec::new();
-    if init.is_object() {
-        if let Some(id) = init.as_object()
-            && get_hidden(vm, host, id, "__ks_entries").is_ok_and(|v| v.is_object())
-        {
-            let existing = get_hidden_string_array(vm, host, id, "__ks_entries")?;
-            let mut i = 0;
-            while i + 1 < existing.len() {
-                pairs.push((existing[i].clone(), existing[i + 1].clone()));
-                i += 2;
+    if let Some(items) = sequence_values(vm, host, init)? {
+        for item in items {
+            let Some(vals) = sequence_values(vm, host, item)? else {
+                return Err(type_error("Headers init pair is not iterable"));
+            };
+            if vals.len() != 2 {
+                return Err(type_error("Headers init pair must have length 2"));
             }
-            return new_headers_object(vm, host, &pairs);
+            let key = value_to_string(vm, host, vals[0])?;
+            let name = normalize_header_name(&key)?;
+            let raw_value = value_to_string(vm, host, vals[1])?;
+            let value = normalize_header_value(&raw_value)?;
+            pairs.push((name, value));
         }
-        if is_array_value(vm, host, init) {
-            let len = array_len(vm, host, init);
-            for i in 0..len {
-                let pair = get_element(vm, host, init, Value::from_i32(i as i32))?;
-                let key_val = get_element(vm, host, pair, Value::from_i32(0))?;
-                let value_val = get_element(vm, host, pair, Value::from_i32(1))?;
-                let key = value_to_string(vm, host, key_val)?
-                    .trim()
-                    .to_ascii_lowercase();
-                let value = value_to_string(vm, host, value_val)?;
-                pairs.push((key, value));
-            }
-        } else if init.is_string() {
-            let text = value_to_string(vm, host, init)?;
-            for line in text.split(['\r', '\n']) {
-                if line.is_empty() {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once(':') {
-                    pairs.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-                }
-            }
-        } else {
-            let keys = own_enumerable_keys(vm, host, init)?;
-            for key in keys {
-                let Some(sid) = key.as_string() else {
-                    continue;
-                };
-                let key_text = vm.heap.strings.to_rust_string_lossy(sid);
-                let atom = vm.intern(&key_text);
-                let value = get_property(vm, host, init, atom)?;
-                let value_text = value_to_string(vm, host, value)?;
-                pairs.push((key_text.trim().to_ascii_lowercase(), value_text));
-            }
-        }
-    } else if !init.is_undefined() && !init.is_null() {
-        let text = value_to_string(vm, host, init)?;
-        for line in text.split(['\r', '\n']) {
-            if line.is_empty() {
+    } else {
+        let keys = own_enumerable_keys(vm, host, init)?;
+        for key in keys {
+            let Some(sid) = key.as_string() else {
                 continue;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                pairs.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
-            }
+            };
+            let key_text = vm.heap.strings.to_rust_string_lossy(sid);
+            let atom = vm.intern(&key_text);
+            let prop_value = get_property(vm, host, init, atom)?;
+            let name = normalize_header_name(&key_text)?;
+            let raw_value = value_to_string(vm, host, prop_value)?;
+            let value = normalize_header_value(&raw_value)?;
+            pairs.push((name, value));
         }
     }
     new_headers_object(vm, host, &pairs)
@@ -281,6 +381,7 @@ pub(super) fn headers_ctor(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = headers_from_init(vm, host, arg(args, 0))?;
+    define_hidden(vm, host, obj, "__ks_response_guard", Value::FALSE);
     Ok(Value::from_object(obj))
 }
 
@@ -302,6 +403,16 @@ fn is_request_guarded(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) 
     get_hidden(vm, host, obj, "__ks_request_guard")
         .map(|value| to_bool(vm, value))
         .unwrap_or(false)
+}
+
+fn is_response_guarded(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> bool {
+    get_hidden(vm, host, obj, "__ks_response_guard")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false)
+}
+
+fn is_forbidden_response_header_name(name: &str) -> bool {
+    matches!(name, "set-cookie" | "set-cookie2")
 }
 
 fn set_header_entry(
@@ -330,10 +441,14 @@ fn set_header_entry(
 #[allow(non_snake_case)]
 impl HeadersIdl for HeadersBinding<'_> {
     fn append(&self, name: String, value: String) -> Result<(), JsError> {
-        let name = name.trim().to_ascii_lowercase();
+        let name = normalize_header_name(&name)?;
+        let value = normalize_header_value(&value)?;
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
             if is_request_guarded(vm, host, obj) && is_forbidden_request_header(&name, &value) {
+                return Ok(());
+            }
+            if is_response_guarded(vm, host, obj) && is_forbidden_response_header_name(&name) {
                 return Ok(());
             }
             let mut pairs = headers_entries(vm, host, obj)?;
@@ -343,10 +458,13 @@ impl HeadersIdl for HeadersBinding<'_> {
     }
 
     fn delete(&self, name: String) -> Result<(), JsError> {
-        let name = name.trim().to_ascii_lowercase();
+        let name = normalize_header_name(&name)?;
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
             if is_request_guarded(vm, host, obj) && is_forbidden_request_header_name(&name) {
+                return Ok(());
+            }
+            if is_response_guarded(vm, host, obj) && is_forbidden_response_header_name(&name) {
                 return Ok(());
             }
             let mut pairs = headers_entries(vm, host, obj)?;
@@ -356,7 +474,7 @@ impl HeadersIdl for HeadersBinding<'_> {
     }
 
     fn get(&self, name: String) -> Result<Option<String>, JsError> {
-        let name = name.trim().to_ascii_lowercase();
+        let name = normalize_header_name(&name)?;
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
             let pairs = headers_entries(vm, host, obj)?;
@@ -386,7 +504,7 @@ impl HeadersIdl for HeadersBinding<'_> {
     }
 
     fn has(&self, name: String) -> Result<bool, JsError> {
-        let name = name.trim().to_ascii_lowercase();
+        let name = normalize_header_name(&name)?;
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
             let pairs = headers_entries(vm, host, obj)?;
@@ -395,10 +513,14 @@ impl HeadersIdl for HeadersBinding<'_> {
     }
 
     fn set(&self, name: String, value: String) -> Result<(), JsError> {
-        let name = name.trim().to_ascii_lowercase();
+        let name = normalize_header_name(&name)?;
+        let value = normalize_header_value(&value)?;
         self.ctx.with(|vm, host| {
             let obj = this_obj(self.this)?;
             if is_request_guarded(vm, host, obj) && is_forbidden_request_header(&name, &value) {
+                return Ok(());
+            }
+            if is_response_guarded(vm, host, obj) && is_forbidden_response_header_name(&name) {
                 return Ok(());
             }
             let pairs = headers_entries(vm, host, obj)?;
@@ -506,13 +628,58 @@ pub(super) fn headers_for_each(
         return Err(type_error("callback is not a function"));
     }
     let this_arg = arg(args, 1);
-    let pairs = headers_entries(vm, host, obj)?;
+    let pairs = sorted_combined_entries(vm, host, obj)?;
     for (k, v) in pairs {
         let key_val = str_value(vm, &k);
         let value_val = str_value(vm, &v);
         vm.call_value(callback, this_arg, &[value_val, key_val, this], host)?;
     }
     Ok(Value::UNDEFINED)
+}
+
+fn headers_iter_next(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let headers_value = get_hidden(vm, host, obj, "__ks_iter_headers")?;
+    let Some(headers_id) = headers_value.as_object() else {
+        return Err(type_error("Illegal invocation"));
+    };
+    let index = get_hidden(vm, host, obj, "__ks_iter_index")?
+        .as_i32()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let kind = get_hidden(vm, host, obj, "__ks_iter_kind")?
+        .as_i32()
+        .unwrap_or(2);
+    let entries = sorted_combined_entries(vm, host, headers_id)?;
+    let result = new_object_with_proto(vm, None);
+    if index >= entries.len() {
+        define_prop(vm, host, result, "value", Value::UNDEFINED);
+        define_prop(vm, host, result, "done", Value::TRUE);
+        return Ok(Value::from_object(result));
+    }
+    let (key, value) = entries[index].clone();
+    let key_val = str_value(vm, &key);
+    let value_val = str_value(vm, &value);
+    let item = match kind {
+        0 => key_val,
+        1 => value_val,
+        _ => make_js_array(vm, host, &[key_val, value_val], None),
+    };
+    define_prop(vm, host, result, "value", item);
+    define_prop(vm, host, result, "done", Value::FALSE);
+    set_hidden(
+        vm,
+        host,
+        obj,
+        "__ks_iter_index",
+        Value::from_i32((index + 1) as i32),
+    )?;
+    Ok(Value::from_object(result))
 }
 
 pub(super) fn headers_iterator(
@@ -522,21 +689,14 @@ pub(super) fn headers_iterator(
     kind: i32,
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let pairs = headers_entries(vm, host, obj)?;
-    let mut items = Vec::with_capacity(pairs.len());
-    for (k, v) in pairs {
-        let key_val = str_value(vm, &k);
-        let value_val = str_value(vm, &v);
-        match kind {
-            0 => items.push(key_val),
-            1 => items.push(value_val),
-            _ => {
-                let pair = make_js_array(vm, host, &[key_val, value_val], None);
-                items.push(pair);
-            }
-        }
-    }
-    make_iterator(vm, host, items)
+    let proto = registry_get(vm, host, "headersIterProto")?
+        .as_object()
+        .ok_or_else(|| type_error("Headers iterator prototype is missing"))?;
+    let iter = new_object_with_proto(vm, Some(proto));
+    define_hidden(vm, host, iter, "__ks_iter_headers", Value::from_object(obj));
+    define_hidden(vm, host, iter, "__ks_iter_index", Value::from_i32(0));
+    define_hidden(vm, host, iter, "__ks_iter_kind", Value::from_i32(kind));
+    Ok(Value::from_object(iter))
 }
 
 pub(super) fn headers_keys(
@@ -587,4 +747,11 @@ pub(super) fn install_headers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     with_state_mut(|s| s.protos.headers = Some(proto));
     install_headers_proto(vm, host, proto);
     install_symbol_method(vm, host, proto, "iterator", headers_entries_iter);
+    let parent = proto_of_global(vm, host, "Iterator").ok().flatten();
+    let iter_proto = make_proto(vm, parent);
+    let next_atom = vm.intern("next");
+    let next_fn = vm.register_native(next_atom, headers_iter_next);
+    install_data(vm, host, iter_proto, "next", next_fn, true, true, true);
+    install_symbol_method(vm, host, iter_proto, "iterator", iter_self);
+    let _ = registry_set(vm, host, "headersIterProto", Value::from_object(iter_proto));
 }

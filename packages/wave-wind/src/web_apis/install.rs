@@ -46,6 +46,7 @@ use super::blob::{install_blob, install_file_reader};
 use super::streams::install_streams;
 use super::navigator_screen::{install_navigator, install_screen};
 use super::audio::install_audio;
+use super::text_tracks::install_text_tracks;
 use super::indexed_db::install_indexed_db;
 use super::viewport_navigation::install_viewport_navigation;
 use super::browser_caps::install_browser_caps;
@@ -226,6 +227,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_browser_caps(vm, host, global);
     install_webrtc_fonts(vm, host, global);
     install_subtle_ws(vm, host, global);
+    install_text_tracks(vm, host, global);
     install_window_frames(vm, host);
     install_iframe_window_methods(vm, host);
 }

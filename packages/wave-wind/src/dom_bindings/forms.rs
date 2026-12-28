@@ -1715,22 +1715,11 @@ pub(super) fn input_files_set(
     Ok(Value::UNDEFINED)
 }
 
-fn text_state_value(node: NodeId) -> Option<String> {
-    with_state(|s| match s.page.doc.form_control_state(node) {
-        Some(
-            FormControlState::TextInput { value, .. } | FormControlState::TextArea { value, .. },
-        ) => Some(value.clone()),
-        _ => None,
-    })
-}
-
 fn input_value_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) -> String {
     let ty = input_type_kind(vm, node);
     match ty {
         "range" => number_to_string_value(range_current_value(vm, host, node)),
-        "hidden" => text_state_value(node)
-            .unwrap_or_else(|| attr_string(vm, node, "value").unwrap_or_default()),
-        "button" | "submit" | "image" | "reset" => {
+        "hidden" | "button" | "submit" | "image" | "reset" => {
             attr_string(vm, node, "value").unwrap_or_default()
         }
         "checkbox" | "radio" => attr_string(vm, node, "value").unwrap_or_else(|| "on".to_owned()),
@@ -1892,11 +1881,27 @@ pub(super) fn input_default_value_set(
 
 pub(super) fn input_checked_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    let ty = input_type_kind(vm, node);
+    if ty != "checkbox" && ty != "radio" {
+        let wrapped = wrap_node(vm, node);
+        if let Some(value) = get_internal(vm, host, wrapped, "__ks_checked") {
+            return Ok(if bool_of(vm, value) {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            });
+        }
+        return Ok(if attr_exists(vm, node, "checked") {
+            Value::TRUE
+        } else {
+            Value::FALSE
+        });
+    }
     let checked = with_state(|s| s.page.input_checked(node));
     Ok(if checked { Value::TRUE } else { Value::FALSE })
 }
@@ -1931,14 +1936,21 @@ fn uncheck_radio_group(vm: &mut Vm, node: NodeId) {
 
 pub(super) fn input_checked_set(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let checked = arg_bool(vm, args, 0);
+    let ty = input_type_kind(vm, node);
+    if ty != "checkbox" && ty != "radio" {
+        let wrapped = wrap_node(vm, node);
+        let flag = if checked { Value::TRUE } else { Value::FALSE };
+        set_internal(vm, host, wrapped, "__ks_checked", flag);
+        return Ok(Value::UNDEFINED);
+    }
     with_state_mut(|s| s.page.set_input_checked(node, checked));
-    if checked && input_type_kind(vm, node) == "radio" {
+    if checked && ty == "radio" {
         uncheck_radio_group(vm, node);
     }
     Ok(Value::UNDEFINED)
@@ -2021,6 +2033,124 @@ pub(super) fn input_form_action_get(
     Ok(str_value(vm, &action))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputValueMode {
+    Value,
+    Default,
+    DefaultOn,
+    Filename,
+}
+
+fn input_value_mode(ty: &str) -> InputValueMode {
+    match ty {
+        "checkbox" | "radio" => InputValueMode::DefaultOn,
+        "file" => InputValueMode::Filename,
+        "hidden" | "submit" | "reset" | "image" | "button" => InputValueMode::Default,
+        _ => InputValueMode::Value,
+    }
+}
+
+fn input_value_dirty(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId, ty: &str) -> bool {
+    if input_value_mode(ty) != InputValueMode::Value {
+        return false;
+    }
+    if ty == "range" {
+        let wrapped = wrap_node(vm, node);
+        return get_internal(vm, host, wrapped, "__ks_range_set").is_some_and(|v| bool_of(vm, v));
+    }
+    with_state(|s| {
+        matches!(
+            s.page.doc.form_control_state(node),
+            Some(FormControlState::TextInput {
+                value_dirty: true,
+                ..
+            })
+        )
+    })
+}
+
+fn reset_text_input_state(
+    node: NodeId,
+    value: String,
+    value_dirty: bool,
+    selection: (usize, usize),
+) {
+    with_state_mut(|s| {
+        let Some(mut fresh) = s.page.doc.default_form_control_state(node) else {
+            return;
+        };
+        if let FormControlState::TextInput {
+            value: live,
+            value_dirty: dirty,
+            selection: live_sel,
+            ..
+        } = &mut fresh
+        {
+            *live = value;
+            *dirty = value_dirty;
+            *live_sel = selection;
+        } else {
+            return;
+        }
+        if let Some(state) = s.page.doc.ensure_form_control_state(node) {
+            *state = fresh;
+        }
+    });
+}
+
+fn apply_input_type_transition(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    old_ty: &str,
+    new_ty: &str,
+    old_value: &str,
+    old_dirty: bool,
+) {
+    let old_mode = input_value_mode(old_ty);
+    let new_mode = input_value_mode(new_ty);
+    match (old_mode, new_mode) {
+        (InputValueMode::Value, InputValueMode::Default | InputValueMode::DefaultOn) => {
+            if old_dirty && !old_value.is_empty() {
+                set_attr_raw(vm, node, "value", old_value);
+            }
+            if old_ty == "range" {
+                let wrapped = wrap_node(vm, node);
+                set_internal(vm, host, wrapped, "__ks_range_set", Value::FALSE);
+            }
+        }
+        (InputValueMode::Default | InputValueMode::DefaultOn, InputValueMode::Value) => {
+            if new_ty == "range" {
+                let wrapped = wrap_node(vm, node);
+                set_internal(vm, host, wrapped, "__ks_range_set", Value::FALSE);
+            } else {
+                let attr_value = attr_string(vm, node, "value").unwrap_or_default();
+                reset_text_input_state(node, attr_value, false, (0, 0));
+            }
+        }
+        (InputValueMode::Value, InputValueMode::Value) => {
+            if new_ty == "range" {
+                if old_dirty {
+                    let n = sanitize_range_number(vm, node, old_value);
+                    with_state_mut(|s| {
+                        s.page.doc.set_range_input_value(node, n);
+                    });
+                    let wrapped = wrap_node(vm, node);
+                    set_internal(vm, host, wrapped, "__ks_range_set", Value::TRUE);
+                } else {
+                    let wrapped = wrap_node(vm, node);
+                    set_internal(vm, host, wrapped, "__ks_range_set", Value::FALSE);
+                }
+            } else if old_ty == "range" && old_dirty {
+                reset_text_input_state(node, old_value.to_owned(), true, (0, 0));
+                let wrapped = wrap_node(vm, node);
+                set_internal(vm, host, wrapped, "__ks_range_set", Value::FALSE);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn input_type_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -2041,6 +2171,7 @@ pub(super) fn input_type_set(
     let old_ty = input_type_kind(vm, node);
     let old_selectable = input_type_supports_selection(old_ty);
     let old_value = input_value_string(vm, host, node);
+    let old_dirty = input_value_dirty(vm, host, node, old_ty);
     let old_sel = with_state(|s| match s.page.doc.form_control_state(node) {
         Some(
             FormControlState::TextInput { selection, .. }
@@ -2051,6 +2182,9 @@ pub(super) fn input_type_set(
     let old_dir = selection_direction_string(vm, host, node);
     set_attr_raw(vm, node, "type", &raw);
     let new_ty = input_type_kind(vm, node);
+    if old_ty != new_ty {
+        apply_input_type_transition(vm, host, node, old_ty, new_ty, &old_value, old_dirty);
+    }
     if new_ty == "hidden" {
         let wrapped = wrap_node(vm, node);
         if let Some(arr) = get_internal(vm, host, wrapped, "__ks_labels").filter(|v| v.is_object())
@@ -2959,11 +3093,19 @@ pub(super) fn input_color_space_set(
 
 pub(super) fn input_indeterminate_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    let wrapped = wrap_node(vm, node);
+    if let Some(value) = get_internal(vm, host, wrapped, "__ks_indeterminate") {
+        return Ok(if bool_of(vm, value) {
+            Value::TRUE
+        } else {
+            Value::FALSE
+        });
+    }
     if input_type_kind(vm, node) != "checkbox" {
         return Ok(Value::FALSE);
     }
@@ -2976,22 +3118,24 @@ pub(super) fn input_indeterminate_get(
 
 pub(super) fn input_indeterminate_set(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    if input_type_kind(vm, node) != "checkbox" {
-        return Ok(Value::UNDEFINED);
-    }
     let flag = arg_bool(vm, args, 0);
-    with_state_mut(|s| {
-        if let Some(FormControlState::Checkbox { indeterminate, .. }) =
-            s.page.doc.ensure_form_control_state(node)
-        {
-            *indeterminate = flag;
-        }
-    });
+    let wrapped = wrap_node(vm, node);
+    let flag_value = if flag { Value::TRUE } else { Value::FALSE };
+    set_internal(vm, host, wrapped, "__ks_indeterminate", flag_value);
+    if input_type_kind(vm, node) == "checkbox" {
+        with_state_mut(|s| {
+            if let Some(FormControlState::Checkbox { indeterminate, .. }) =
+                s.page.doc.ensure_form_control_state(node)
+            {
+                *indeterminate = flag;
+            }
+        });
+    }
     Ok(Value::UNDEFINED)
 }
 

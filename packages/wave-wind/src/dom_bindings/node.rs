@@ -1219,6 +1219,35 @@ pub(super) fn clone_node_with_clonable_shadows(
     cloned
 }
 
+fn copy_form_control_clone_state(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    source: NodeId,
+    cloned: NodeId,
+) {
+    let copied = with_state_mut(|s| {
+        let state = s.page.doc.form_control_state(source).cloned()?;
+        if let Some(dst) = s.page.doc.ensure_form_control_state(cloned) {
+            *dst = state;
+        }
+        Some(())
+    });
+    let _ = copied;
+    let src_val = wrap_node(vm, source);
+    let dst_val = wrap_node(vm, cloned);
+    for key in [
+        "__ks_checked",
+        "__ks_indeterminate",
+        "__ks_range_set",
+        "__ks_sel_dir",
+        "__ks_input_files",
+    ] {
+        if let Some(val) = get_internal(vm, host, src_val, key) {
+            set_internal(vm, host, dst_val, key, val);
+        }
+    }
+}
+
 fn sync_clonable_roots(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1227,6 +1256,7 @@ fn sync_clonable_roots(
     deep: bool,
 ) {
     copy_clonable_shadow_root(vm, host, source, cloned);
+    copy_form_control_clone_state(vm, host, source, cloned);
     if !deep {
         return;
     }
@@ -2481,54 +2511,7 @@ fn create_ns_element(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let ns_uri = arg(args, 0);
-    let ns_uri = if ns_uri.is_nullish() {
-        None
-    } else {
-        Some(str_of(vm, host, ns_uri))
-    };
-    let qualified = str_of(vm, host, arg(args, 1));
-    let (prefix, local) = match qualified.find(':') {
-        Some(pos) => (
-            Some(Prefix::from(&qualified[..pos])),
-            qualified[pos + 1..].to_owned(),
-        ),
-        None => (None, qualified),
-    };
-    let ns_id = super::element_attrs::ns_id_from_uri(ns_uri.as_deref());
-    let is_template = local.as_str().eq_ignore_ascii_case("template");
-    let node = with_state_mut(|s| {
-        let local = LocalName::from(local.as_str());
-        let node = s.page.doc.create_element(local, ns_id, prefix);
-        if ns_id == NamespaceId::Custom
-            && let Some(uri) = &ns_uri
-        {
-            s.page
-                .doc
-                .set_element_custom_namespace(node, Namespace::from(uri.as_str()));
-        }
-        if is_template {
-            let frag = s.page.create_document_fragment();
-            s.page.doc.set_template_contents(node, Some(frag));
-        }
-        node
-    });
-    let val = wrap_node(vm, node);
-    if ns_id != NamespaceId::Html && ns_id != NamespaceId::Svg {
-        let proto = if ns_id == NamespaceId::MathMl {
-            let atom = vm.intern("__ks_mathml_element_proto");
-            vm.global_binding(atom)
-                .and_then(|binding| binding.value.as_object())
-        } else {
-            None
-        };
-        let proto = proto.or_else(|| global_proto(vm, host, "Element"));
-        set_reflector_proto(vm, val, proto);
-    }
-    if get_internal(vm, host, this, "__ks_detached_document").is_some() {
-        set_internal(vm, host, val, "__ks_owner_document", this);
-    }
-    Ok(val)
+    super::document_nodes::doc_create_element_ns(vm, host, this, args)
 }
 
 fn original_hidden(vm: &mut Vm, name: &str) -> Value {

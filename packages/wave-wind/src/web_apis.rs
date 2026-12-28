@@ -44,6 +44,7 @@ mod blob;
 mod streams;
 mod navigator_screen;
 mod audio;
+mod text_tracks;
 mod indexed_db;
 mod viewport_navigation;
 mod browser_caps;

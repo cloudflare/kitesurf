@@ -116,13 +116,9 @@ pub fn apply_webidl_metadata(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                 }
             }
             set_function_length(vm, host, ctor, meta.ctor_length);
+            set_function_name(vm, host, ctor, meta.name);
             for &(name, length) in meta.static_methods {
-                if let Some(func) = own_data_value(vm, host, ctor_id, name)
-                    && func.is_object()
-                    && is_callable(vm, func)
-                {
-                    set_function_length(vm, host, func, length);
-                }
+                ensure_webidl_method(vm, host, ctor_id, name, length);
             }
         }
         if let Some(proto) = prototype {
@@ -142,12 +138,7 @@ pub fn apply_webidl_metadata(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                 }
             }
             for &(name, length) in meta.methods {
-                if let Some(func) = own_data_value(vm, host, proto, name)
-                    && func.is_object()
-                    && is_callable(vm, func)
-                {
-                    set_function_length(vm, host, func, length);
-                }
+                ensure_webidl_method(vm, host, proto, name, length);
             }
             if let Some(symbol) = unscopables_symbol
                 && !meta.unscopables.is_empty()
@@ -210,19 +201,6 @@ fn has_own_property(
         .is_some()
 }
 
-fn own_data_value(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: ObjectId,
-    name: &str,
-) -> Option<Value> {
-    let key = intern_js_str(vm, name);
-    get_own_property_desc(vm, host, Value::from_object(target), key)
-        .ok()
-        .flatten()
-        .and_then(|desc| desc.value)
-}
-
 fn const_to_js(value: WebIdlConst) -> Value {
     match value {
         WebIdlConst::Int(n) => {
@@ -243,6 +221,50 @@ fn const_to_js(value: WebIdlConst) -> Value {
             }
         }
     }
+}
+
+fn ensure_webidl_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    length: u8,
+) {
+    let key = intern_js_str(vm, name);
+    let Some(desc) = get_own_property_desc(vm, host, Value::from_object(target), key)
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let Some(func) = desc.value else {
+        return;
+    };
+    if !func.is_object() || !is_callable(vm, func) {
+        return;
+    }
+    set_function_length(vm, host, func, length);
+    set_function_name(vm, host, func, name);
+    if desc.enumerable != Some(true) && desc.configurable != Some(false) {
+        let next = PropDesc::data(func, desc.writable.unwrap_or(true), true, true);
+        let _ = define_own_property(vm, host, Value::from_object(target), key, &next);
+    }
+}
+
+fn set_function_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, func: Value, name: &str) {
+    if func.as_object().is_none() {
+        return;
+    }
+    let key = intern_js_str(vm, "name");
+    let existing = get_own_property_desc(vm, host, func, key).ok().flatten();
+    if let Some(desc) = existing
+        && desc.configurable == Some(false)
+    {
+        return;
+    }
+    let name_val = intern_js_str(vm, name);
+    let next = PropDesc::data(name_val, false, false, true);
+    let _ = define_own_property(vm, host, func, key, &next);
 }
 
 fn set_function_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, func: Value, length: u8) {

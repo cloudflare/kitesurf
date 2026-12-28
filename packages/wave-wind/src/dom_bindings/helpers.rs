@@ -473,26 +473,46 @@ pub(super) fn attr_reflect_get(vm: &mut Vm, node: NodeId, name: &str) -> Value {
     })
 }
 
-pub(super) fn set_attr_raw(_vm: &mut Vm, node: NodeId, name: &str, value: &str) {
-    let local = LocalName::from(name);
-    let changed = with_state_mut(|s| {
-        let existing = s.page.get_attribute(node, &local);
-        if existing.is_some_and(|(_, v)| v == value) && s.observers.mutation_observers.is_empty() {
-            return None;
-        }
-        let old = existing.map(|(_, v)| v.to_owned());
-        s.page.set_attribute(node, local, value);
-        Some(old)
-    });
-    if let Some(old) = changed {
-        bump_dom_epoch();
-        ext_notify_attribute(node, name, old);
+struct ReactionHost;
+
+impl HostHooks<Vm> for ReactionHost {
+    fn queues_microtasks(&self) -> bool {
+        false
     }
 }
 
-pub(super) fn remove_attr_raw(_vm: &mut Vm, node: NodeId, name: &str) {
+pub(super) fn set_attr_raw(vm: &mut Vm, node: NodeId, name: &str, value: &str) {
     let local = LocalName::from(name);
-    let removed = with_state_mut(|s| {
+    let (old, changed) = with_state_mut(|s| {
+        let old = s
+            .page
+            .get_attribute(node, &local)
+            .map(|(_, v)| v.to_owned());
+        if old.as_deref() == Some(value) && s.observers.mutation_observers.is_empty() {
+            return (old, false);
+        }
+        s.page.set_attribute(node, local, value);
+        (old, true)
+    });
+    if changed {
+        bump_dom_epoch();
+        ext_notify_attribute(node, name, old.clone());
+    }
+    let mut reaction_host = ReactionHost;
+    crate::state::WaveWindState::notify_custom_element_attribute(
+        vm,
+        &mut reaction_host,
+        node,
+        name,
+        old.as_deref(),
+        Some(value),
+        None,
+    );
+}
+
+pub(super) fn remove_attr_raw(vm: &mut Vm, node: NodeId, name: &str) {
+    let local = LocalName::from(name);
+    let (removed, old) = with_state_mut(|s| {
         let old = s
             .page
             .get_attribute(node, &local)
@@ -500,9 +520,19 @@ pub(super) fn remove_attr_raw(_vm: &mut Vm, node: NodeId, name: &str) {
         let removed = s.page.remove_attribute(node, &local);
         (removed, old)
     });
-    if removed.0 {
+    if removed {
         bump_dom_epoch();
-        ext_notify_attribute(node, name, removed.1);
+        ext_notify_attribute(node, name, old.clone());
+        let mut reaction_host = ReactionHost;
+        crate::state::WaveWindState::notify_custom_element_attribute(
+            vm,
+            &mut reaction_host,
+            node,
+            name,
+            old.as_deref(),
+            None,
+            None,
+        );
     }
 }
 

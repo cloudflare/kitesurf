@@ -25,7 +25,7 @@ use super::helpers::{
 };
 use super::encoding::{base64_encode, make_uint8_array, read_bytes_value};
 use super::headers::{body_to_bytes, bytes_to_uint8_array, js_array_to_bytes};
-use super::xhr::xhr_dispatch;
+use super::xhr::{parse_mime_type, serialize_mime_type, xhr_dispatch};
 
 // Blob, File, FileReader
 
@@ -42,18 +42,10 @@ fn blob_url_store() -> std::sync::MutexGuard<'static, Vec<BlobUrlEntry>> {
 }
 
 fn sanitize_blob_type(content_type: &str) -> String {
-    let trimmed = content_type.trim_matches(['\t', '\n', '\x0C', '\r', ' ']);
-    if trimmed.is_empty() || !trimmed.chars().all(|c| (' '..='~').contains(&c)) {
-        return String::new();
+    match parse_mime_type(content_type) {
+        Some(parsed) => serialize_mime_type(&parsed),
+        None => String::new(),
     }
-    let essence = trimmed.split(';').next().unwrap_or("").trim();
-    let valid = essence
-        .split_once('/')
-        .is_some_and(|(kind, subtype)| !kind.is_empty() && !subtype.is_empty());
-    if !valid {
-        return String::new();
-    }
-    trimmed.to_ascii_lowercase()
 }
 
 pub(super) fn blob_url_lookup(url: &str) -> Option<(String, Vec<u8>)> {
@@ -518,6 +510,11 @@ pub(super) fn install_blob(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_blob_proto(vm, host, blob_proto);
     let file_proto = make_proto(vm, Some(blob_proto));
     install_file_proto(vm, host, file_proto);
+    for name in ["Blob", "File"] {
+        if let Some(ctor_id) = global_value(vm, name).as_object() {
+            define_str_prop(vm, host, ctor_id, "name", name);
+        }
+    }
     let _ = vm.eval_source(BLOB_STREAM_HELPERS_JS, host);
     if let Some(url_ctor) = global_value(vm, "URL").as_object() {
         install_method(

@@ -119,6 +119,7 @@ pub(super) fn iframe_content_document(
     {
         set_internal(vm, host, cached, "__ks_character_set", charset_val);
         set_internal(vm, host, cached, "__ks_compat_mode", mode_val);
+        set_iframe_default_view(vm, host, this, cached);
         return Ok(cached);
     }
     let doc_val = wrap_node(vm, doc_node);
@@ -128,7 +129,18 @@ pub(super) fn iframe_content_document(
     set_internal(vm, host, doc_val, "__ks_character_set", charset_val);
     set_internal(vm, host, doc_val, "__ks_compat_mode", mode_val);
     set_internal(vm, host, this, "__ks_iframe_document", doc_val);
+    set_iframe_default_view(vm, host, this, doc_val);
     Ok(doc_val)
+}
+
+fn set_iframe_default_view(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    iframe_el: Value,
+    doc_val: Value,
+) {
+    let window = iframe_content_window(vm, host, iframe_el, &[]).unwrap_or(Value::NULL);
+    set_internal(vm, host, doc_val, "__ks_default_view", window);
 }
 
 fn iframe_owner_doc_node(
@@ -294,12 +306,26 @@ macro_rules! iframe_global_method {
 
 iframe_global_getter!(iframe_win_object, "Object");
 iframe_global_getter!(iframe_win_type_error, "TypeError");
+iframe_global_getter!(iframe_win_error, "Error");
+iframe_global_getter!(iframe_win_syntax_error, "SyntaxError");
+iframe_global_getter!(iframe_win_range_error, "RangeError");
+iframe_global_getter!(iframe_win_reference_error, "ReferenceError");
+iframe_global_getter!(iframe_win_eval_error, "EvalError");
+iframe_global_getter!(iframe_win_uri_error, "URIError");
 iframe_global_getter!(iframe_win_proxy, "Proxy");
 iframe_global_getter!(iframe_win_event_target, "EventTarget");
 iframe_global_getter!(iframe_win_event, "Event");
 iframe_global_getter!(iframe_win_node, "Node");
+iframe_global_getter!(iframe_win_node_list, "NodeList");
+iframe_global_getter!(iframe_win_html_collection, "HTMLCollection");
 iframe_global_getter!(iframe_win_element, "Element");
 iframe_global_getter!(iframe_win_document_ctor, "Document");
+iframe_global_getter!(iframe_win_document_fragment, "DocumentFragment");
+iframe_global_getter!(iframe_win_text, "Text");
+iframe_global_getter!(iframe_win_comment, "Comment");
+iframe_global_getter!(iframe_win_attr, "Attr");
+iframe_global_getter!(iframe_win_character_data, "CharacterData");
+iframe_global_getter!(iframe_win_range, "Range");
 iframe_global_getter!(iframe_win_node_filter, "NodeFilter");
 iframe_global_getter!(iframe_win_window, "window");
 iframe_global_method!(iframe_win_add_event_listener, "addEventListener");
@@ -309,6 +335,8 @@ iframe_global_method!(iframe_win_post_message, "postMessage");
 iframe_global_method!(iframe_win_report_error, "reportError");
 iframe_global_method!(iframe_win_set_timeout, "setTimeout");
 iframe_global_method!(iframe_win_clear_timeout, "clearTimeout");
+iframe_global_method!(iframe_win_get_computed_style, "getComputedStyle");
+iframe_global_method!(iframe_win_eval, "eval");
 
 pub(super) fn new_iframe_location_object(
     vm: &mut Vm,
@@ -646,12 +674,26 @@ wind_interface! {
         prop "location" => (iframe_window_location_get, iframe_window_location_set);
         readonly "Object" => iframe_win_object;
         readonly "TypeError" => iframe_win_type_error;
+        readonly "Error" => iframe_win_error;
+        readonly "SyntaxError" => iframe_win_syntax_error;
+        readonly "RangeError" => iframe_win_range_error;
+        readonly "ReferenceError" => iframe_win_reference_error;
+        readonly "EvalError" => iframe_win_eval_error;
+        readonly "URIError" => iframe_win_uri_error;
         readonly "Proxy" => iframe_win_proxy;
         readonly "EventTarget" => iframe_win_event_target;
         readonly "Event" => iframe_win_event;
         readonly "Node" => iframe_win_node;
+        readonly "NodeList" => iframe_win_node_list;
+        readonly "HTMLCollection" => iframe_win_html_collection;
         readonly "Element" => iframe_win_element;
         readonly "Document" => iframe_win_document_ctor;
+        readonly "DocumentFragment" => iframe_win_document_fragment;
+        readonly "Text" => iframe_win_text;
+        readonly "Comment" => iframe_win_comment;
+        readonly "Attr" => iframe_win_attr;
+        readonly "CharacterData" => iframe_win_character_data;
+        readonly "Range" => iframe_win_range;
         readonly "NodeFilter" => iframe_win_node_filter;
         readonly "window" => iframe_win_window;
         readonly "self" => iframe_win_window;
@@ -663,6 +705,8 @@ wind_interface! {
         readonly "reportError" => iframe_win_report_error;
         readonly "setTimeout" => iframe_win_set_timeout;
         readonly "clearTimeout" => iframe_win_clear_timeout;
+        method "getComputedStyle" => iframe_win_get_computed_style;
+        method "eval" => iframe_win_eval;
     }
 }
 

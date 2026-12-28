@@ -276,6 +276,11 @@ pub(super) fn doc_default_view(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    if let Some(view) = get_internal(vm, host, this, "__ks_default_view")
+        && view.is_object()
+    {
+        return Ok(view);
+    }
     if !is_main_doc_this(vm, this)
         && get_internal(vm, host, this, "__ks_detached_document").is_some()
     {

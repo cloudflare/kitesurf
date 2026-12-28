@@ -4,13 +4,16 @@
 
 //! Computed style helpers plus window.getComputedStyle and window.CSS bindings.
 
+use std::cell::RefCell;
+
 use markup5ever::LocalName;
 use style::context::QuirksMode;
 use style::properties::{PropertyDeclarationId, PropertyId, parse_style_attribute};
 use style::selector_parser::PseudoElement;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use url::Url;
-use wave_dom::NodeId;
+use wave_dom::element::NamespaceId;
+use wave_dom::{Document, NodeId, NodeKind, ParseMode, ParseOptions, Viewport};
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
@@ -83,13 +86,13 @@ fn hidden_by_closed_details(page: &WavePage, node: NodeId) -> bool {
     false
 }
 
-fn pseudo_style_value(page: &mut WavePage, node: NodeId, pseudo: u8, prop: &str) -> Option<String> {
+fn pseudo_style_value_doc(doc: &Document, node: NodeId, pseudo: u8, prop: &str) -> Option<String> {
     let pseudo = if pseudo == PSEUDO_BEFORE {
         PseudoElement::Before
     } else {
         PseudoElement::After
     };
-    if let Some(cv) = page.doc.probe_pseudo_style(node, pseudo) {
+    if let Some(cv) = doc.probe_pseudo_style(node, pseudo) {
         return Some(computed_value_for_cv(&cv, prop));
     }
     match prop {
@@ -197,8 +200,8 @@ fn collapse_four(values: &[String]) -> String {
     }
 }
 
-fn computed_shorthand_value(page: &mut WavePage, node: NodeId, prop: &str) -> Option<String> {
-    let (kind, parts): (u8, &[&str]) = match prop {
+fn shorthand_spec(prop: &str) -> Option<(u8, &'static [&'static str])> {
+    let spec: (u8, &'static [&'static str]) = match prop {
         "margin" => (
             4,
             &["margin-top", "margin-right", "margin-bottom", "margin-left"],
@@ -253,12 +256,10 @@ fn computed_shorthand_value(page: &mut WavePage, node: NodeId, prop: &str) -> Op
         "gap" => (2, &["row-gap", "column-gap"]),
         _ => return None,
     };
-    let values = page.doc.with_computed_style(node, |cv| {
-        parts
-            .iter()
-            .map(|part| computed_value_for_cv(cv, part))
-            .collect::<Vec<_>>()
-    })?;
+    Some(spec)
+}
+
+fn finish_shorthand(kind: u8, values: Vec<String>) -> Option<String> {
     if values.iter().any(|value| value.is_empty()) {
         return None;
     }
@@ -273,10 +274,378 @@ fn computed_shorthand_value(page: &mut WavePage, node: NodeId, prop: &str) -> Op
     }
 }
 
+fn computed_shorthand_value_doc(doc: &Document, node: NodeId, prop: &str) -> Option<String> {
+    let (kind, parts) = shorthand_spec(prop)?;
+    let values = doc.with_computed_style(node, |cv| {
+        parts
+            .iter()
+            .map(|part| computed_value_for_cv(cv, part))
+            .collect::<Vec<_>>()
+    })?;
+    finish_shorthand(kind, values)
+}
+
+type AttrSnapshot = (LocalName, NamespaceId, Option<String>, String);
+
+struct DetachedNodeKey {
+    path: Vec<u32>,
+    local: Option<LocalName>,
+    ns: Option<NamespaceId>,
+    id: Option<String>,
+}
+
+struct DetachedStyleCache {
+    root: NodeId,
+    source: String,
+    doc: Document,
+}
+
+const DETACHED_CACHE_LIMIT: usize = 4;
+
+thread_local! {
+    static DETACHED_STYLE_CACHE: RefCell<Vec<DetachedStyleCache>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn detached_doc_root(page: &WavePage, node: NodeId) -> Option<NodeId> {
+    let root = page.get_root_node(node);
+    if root == page.doc.root() || page.is_fragment(root) {
+        return None;
+    }
+    let kind = page.doc.links(root).map(|links| links.kind);
+    (kind == Some(NodeKind::Document)).then_some(root)
+}
+
+fn write_doctype_source(info: &wave_dom::DocTypeData, out: &mut String) {
+    out.push_str("<!DOCTYPE ");
+    out.push_str(&info.name);
+    if !info.public_id.is_empty() {
+        out.push_str(" PUBLIC \"");
+        out.push_str(&info.public_id);
+        out.push('"');
+        if !info.system_id.is_empty() {
+            out.push_str(" \"");
+            out.push_str(&info.system_id);
+            out.push('"');
+        }
+    } else if !info.system_id.is_empty() {
+        out.push_str(" SYSTEM \"");
+        out.push_str(&info.system_id);
+        out.push('"');
+    }
+    out.push('>');
+}
+
+fn detached_source_html(page: &WavePage, root: NodeId) -> String {
+    let mut source = String::new();
+    for child in page.doc.children(root) {
+        if let Some(info) = page.doc.doctype_info(child) {
+            write_doctype_source(info, &mut source);
+            break;
+        }
+    }
+    source.push_str(&page.doc.inner_html(root));
+    source
+}
+
+fn detached_node_key(page: &WavePage, root: NodeId, node: NodeId) -> Option<DetachedNodeKey> {
+    let mut path = Vec::new();
+    let mut current = node;
+    while current != root {
+        let parent = page.parent_node(current)?;
+        let children = page.doc.children(parent);
+        let index = children.iter().position(|&child| child == current)?;
+        path.push(u32::try_from(index).ok()?);
+        current = parent;
+    }
+    path.reverse();
+    Some(DetachedNodeKey {
+        path,
+        local: page.local_name(node).cloned(),
+        ns: page.namespace(node),
+        id: page
+            .get_attribute(node, &LocalName::from("id"))
+            .map(|(_, value)| value.to_owned()),
+    })
+}
+
+fn matches_detached_node(doc: &Document, node: NodeId, key: &DetachedNodeKey) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    key.local
+        .as_ref()
+        .is_none_or(|local| &el.local_name == local)
+        && key.ns.is_none_or(|ns| el.ns == ns)
+}
+
+fn map_detached_node(doc: &Document, root: NodeId, key: &DetachedNodeKey) -> Option<NodeId> {
+    let mut current = root;
+    for &index in &key.path {
+        let children = doc.children(current);
+        current = *children.get(index as usize)?;
+    }
+    if matches_detached_node(doc, current, key) {
+        return Some(current);
+    }
+    let id = key.id.as_deref()?;
+    doc.get_element_by_id(id)
+        .filter(|&candidate| matches_detached_node(doc, candidate, key))
+}
+
+fn attrs_snapshot(doc: &Document, node: NodeId) -> Vec<AttrSnapshot> {
+    let Some(el) = doc.element(node) else {
+        return Vec::new();
+    };
+    let pool = doc.attr_pool();
+    let strings = doc.strings();
+    let attrs = el.attrs(pool);
+    let mut out = Vec::with_capacity(attrs.len());
+    for (relative, entry) in attrs.iter().enumerate() {
+        let slot = el.attr_start + relative as u32;
+        let prefix = pool
+            .prefix(slot)
+            .map(|prefix| {
+                let text: &str = prefix.as_ref();
+                text.to_owned()
+            })
+            .filter(|prefix| !prefix.is_empty());
+        let value = strings.get(entry.value).to_owned();
+        out.push((entry.local.clone(), entry.ns, prefix, value));
+    }
+    out
+}
+
+fn same_attr_key(left: &AttrSnapshot, right: &AttrSnapshot) -> bool {
+    left.0 == right.0 && left.1 == right.1
+}
+
+fn sync_element_attrs(src: &Document, src_node: NodeId, dst: &mut Document, dst_node: NodeId) {
+    let src_attrs = attrs_snapshot(src, src_node);
+    let dst_attrs = attrs_snapshot(dst, dst_node);
+    for attr in &src_attrs {
+        let present = dst_attrs
+            .iter()
+            .any(|existing| same_attr_key(existing, attr) && existing == attr);
+        if present {
+            continue;
+        }
+        let prefix = attr.2.as_deref().map(markup5ever::Prefix::from);
+        dst.set_attr(dst_node, attr.0.clone(), attr.1, prefix, &attr.3);
+    }
+    for attr in &dst_attrs {
+        if src_attrs.iter().any(|wanted| same_attr_key(wanted, attr)) {
+            continue;
+        }
+        dst.remove_attr(dst_node, &attr.0, attr.1);
+    }
+}
+
+fn sync_node_payload(
+    src: &Document,
+    src_node: NodeId,
+    dst: &mut Document,
+    dst_node: NodeId,
+    kind: NodeKind,
+) -> bool {
+    match kind {
+        NodeKind::Element => {
+            let matches = match (src.element(src_node), dst.element(dst_node)) {
+                (Some(src_el), Some(dst_el)) => {
+                    src_el.local_name == dst_el.local_name && src_el.ns == dst_el.ns
+                }
+                _ => false,
+            };
+            if !matches {
+                return false;
+            }
+            sync_element_attrs(src, src_node, dst, dst_node);
+            true
+        }
+        NodeKind::Text | NodeKind::Comment => {
+            let text = src.text(src_node).unwrap_or("");
+            let differs = dst.text(dst_node) != Some(text);
+            if differs && !dst.set_text(dst_node, text) {
+                return false;
+            }
+            true
+        }
+        NodeKind::DocumentType => src.doctype_info(src_node) == dst.doctype_info(dst_node),
+        NodeKind::ProcessingInstruction => match (src.pi_info(src_node), dst.pi_info(dst_node)) {
+            (Some(src_pi), Some(dst_pi)) => src_pi == dst_pi,
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+fn sync_detached_tree(
+    src: &Document,
+    src_node: NodeId,
+    dst: &mut Document,
+    dst_node: NodeId,
+) -> bool {
+    let Some(src_links) = src.links(src_node) else {
+        return false;
+    };
+    let Some(dst_links) = dst.links(dst_node) else {
+        return false;
+    };
+    let kind = src_links.kind;
+    if dst_links.kind != kind {
+        return false;
+    }
+    if !sync_node_payload(src, src_node, dst, dst_node, kind) {
+        return false;
+    }
+    let src_children = src.children(src_node);
+    let dst_children = dst.children(dst_node);
+    if src_children.len() != dst_children.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < src_children.len() {
+        if !sync_detached_tree(src, src_children[index], dst, dst_children[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn build_detached_doc(source: &str, base_url: Url, viewport: Viewport) -> Document {
+    let opts = ParseOptions {
+        mode: ParseMode::Html,
+        scripting_enabled: false,
+    };
+    let mut doc = Document::parse_with_options(source, base_url, viewport, opts);
+    doc.resolve_styles();
+    doc
+}
+
+fn with_detached_doc<R>(
+    src_doc: &Document,
+    root: NodeId,
+    source: &str,
+    base_url: Url,
+    viewport: Viewport,
+    f: impl FnOnce(&Document) -> R,
+) -> R {
+    DETACHED_STYLE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let existing = cache.iter().position(|entry| entry.root == root);
+        let index = match existing {
+            Some(index) if cache[index].source.as_str() == source => index,
+            Some(index) => {
+                let dst_root = cache[index].doc.root();
+                let synced = sync_detached_tree(src_doc, root, &mut cache[index].doc, dst_root);
+                if synced {
+                    cache[index].doc.resolve_styles();
+                    cache[index].source.clear();
+                    cache[index].source.push_str(source);
+                } else {
+                    cache[index] = DetachedStyleCache {
+                        root,
+                        source: source.to_owned(),
+                        doc: build_detached_doc(source, base_url, viewport),
+                    };
+                }
+                index
+            }
+            None => {
+                if cache.len() >= DETACHED_CACHE_LIMIT {
+                    cache.remove(0);
+                }
+                cache.push(DetachedStyleCache {
+                    root,
+                    source: source.to_owned(),
+                    doc: build_detached_doc(source, base_url, viewport),
+                });
+                cache.len() - 1
+            }
+        };
+        f(&cache[index].doc)
+    })
+}
+
+fn detached_value_in_doc(
+    doc: &Document,
+    root: NodeId,
+    key: &DetachedNodeKey,
+    pseudo: u8,
+    prop: &str,
+    hidden_display: bool,
+) -> Option<String> {
+    let node = map_detached_node(doc, root, key)?;
+    if pseudo != 0
+        && let Some(value) = pseudo_style_value_doc(doc, node, pseudo, prop)
+    {
+        return Some(value);
+    }
+    if hidden_display {
+        return Some("none".to_owned());
+    }
+    if let Some(value) = doc.with_computed_style(node, |cv| computed_value_for_cv(cv, prop))
+        && !value.is_empty()
+    {
+        return Some(value);
+    }
+    if pseudo != 0 {
+        return Some(String::new());
+    }
+    if let Some(value) = computed_shorthand_value_doc(doc, node, prop)
+        && !value.is_empty()
+    {
+        return Some(value);
+    }
+    None
+}
+
+fn detached_style_value(
+    page: &mut WavePage,
+    root: NodeId,
+    node: NodeId,
+    pseudo: u8,
+    prop: &str,
+    hidden_display: bool,
+) -> Option<String> {
+    let source = detached_source_html(page, root);
+    let key = detached_node_key(page, root, node)?;
+    let base_url = page.doc.base_url().clone();
+    let viewport = page.doc.viewport();
+    let src_doc: &Document = &page.doc;
+    with_detached_doc(src_doc, root, &source, base_url, viewport, |doc| {
+        detached_value_in_doc(doc, root, &key, pseudo, prop, hidden_display)
+    })
+}
+
+fn detached_value_for_node(
+    page: &mut WavePage,
+    root: NodeId,
+    node: NodeId,
+    pseudo: u8,
+    prop: &str,
+) -> String {
+    let hidden_display = prop == "display" && hidden_by_closed_details(page, node);
+    if let Some(value) = detached_style_value(page, root, node, pseudo, prop, hidden_display) {
+        return value;
+    }
+    if pseudo != 0 {
+        return String::new();
+    }
+    if hidden_display {
+        return "none".to_owned();
+    }
+    inline_get_value(page, node, prop)
+}
+
 fn computed_value_for_node(page: &mut WavePage, node: NodeId, pseudo: u8, prop: &str) -> String {
+    if let Some(root) = detached_doc_root(page, node) {
+        return detached_value_for_node(page, root, node, pseudo, prop);
+    }
     page.doc.resolve_styles();
     if pseudo != 0
-        && let Some(value) = pseudo_style_value(page, node, pseudo, prop)
+        && let Some(value) = pseudo_style_value_doc(&page.doc, node, pseudo, prop)
     {
         return value;
     }
@@ -293,7 +662,7 @@ fn computed_value_for_node(page: &mut WavePage, node: NodeId, pseudo: u8, prop: 
     if pseudo != 0 {
         return String::new();
     }
-    if let Some(value) = computed_shorthand_value(page, node, prop)
+    if let Some(value) = computed_shorthand_value_doc(&page.doc, node, prop)
         && !value.is_empty()
     {
         return value;

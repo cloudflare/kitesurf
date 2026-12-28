@@ -318,8 +318,8 @@ wind_interface! {
 
 wind_interface! {
     fn install_canvas_attr_overrides(vm, host, proto) {
-        prop "width" => (canvas_width_attr_get, canvas_width_set);
-        prop "height" => (canvas_height_attr_get, canvas_height_set);
+        prop "width" => (canvas_width_attr_get, canvas_width_attr_set);
+        prop "height" => (canvas_height_attr_get, canvas_height_attr_set);
     }
 }
 

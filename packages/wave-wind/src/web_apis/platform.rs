@@ -21,14 +21,14 @@ use crate::state::{
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
-use super::dom_exception::throw_dom_exception;
+use super::dom_exception::{make_dom_exception, throw_dom_exception};
 use super::encoding::structured_clone_inner;
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_hidden_node,
     get_prop_named, get_prop_str, global_object_id, global_value, illegal_constructor,
-    json_stringify, new_object_with_proto, opt_string, proto_of_global, promise_resolve,
-    set_hidden, set_prop_named, str_value, this_obj, to_bool, unwrap_node_arg, value_to_number,
-    value_to_string,
+    json_stringify, new_object_with_proto, opt_string, proto_of_global, promise_reject,
+    promise_resolve, set_hidden, set_prop_named, str_value, this_obj, to_bool, unwrap_node_arg,
+    value_to_number, value_to_string,
 };
 
 // ---------------------------------------------------------------------------
@@ -1435,6 +1435,150 @@ std::thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const FORBIDDEN_CUSTOM_ELEMENT_NAMES: &[&str] = &[
+    "annotation-xml",
+    "color-profile",
+    "font-face",
+    "font-face-src",
+    "font-face-uri",
+    "font-face-format",
+    "font-face-name",
+    "missing-glyph",
+];
+
+/// Matches `valid-custom-element-names.html`: DOM's relaxed element local-name production,
+/// ASCII lowercase first letter, no ASCII uppercase, a hyphen, and no reserved names.
+fn is_valid_custom_element_name(name: &str) -> bool {
+    if FORBIDDEN_CUSTOM_ELEMENT_NAMES.contains(&name) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let mut has_hyphen = false;
+    for ch in chars {
+        if ch.is_ascii_uppercase() {
+            return false;
+        }
+        if matches!(ch, '\0' | '\t' | '\n' | '\x0C' | '\r' | ' ' | '/' | '>') {
+            return false;
+        }
+        has_hyphen |= ch == '-';
+    }
+    has_hyphen
+}
+
+fn optional_str_value(vm: &mut Vm, text: Option<&str>) -> Value {
+    match text {
+        Some(text) => str_value(vm, text),
+        None => Value::NULL,
+    }
+}
+
+fn observed_attribute(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, ctor: Value, name: &str) -> bool {
+    let Ok(observed) = get_prop_named(vm, host, ctor, "observedAttributes") else {
+        return false;
+    };
+    if observed.is_nullish() || !observed.is_object() {
+        return false;
+    }
+    let length = get_prop_named(vm, host, observed, "length")
+        .ok()
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1024.0) as u32;
+    for index in 0..length {
+        let Ok(item) = get_prop_named(vm, host, observed, &index.to_string()) else {
+            continue;
+        };
+        if item.is_string() && with_js_str(vm, item, |s| s == name) {
+            return true;
+        }
+    }
+    false
+}
+
+impl crate::state::WaveWindState {
+    /// Runs a custom element `attributeChangedCallback` when `name` is an observed attribute.
+    pub(crate) fn notify_custom_element_attribute(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        node: wave_dom::NodeId,
+        name: &str,
+        old_value: Option<&str>,
+        new_value: Option<&str>,
+        namespace: Option<&str>,
+    ) {
+        let found = with_state(|s| {
+            if s.custom_elements.is_empty() {
+                return None;
+            }
+            let tag: &str = s.page.local_name(node)?.as_ref();
+            let ctor = *s.custom_elements.get(tag)?;
+            let el_id = s.reflectors.get(node)?;
+            Some((ctor, el_id))
+        });
+        let Some((ctor, el_id)) = found else {
+            return;
+        };
+        let Ok(prototype) = get_prop_named(vm, host, ctor, "prototype") else {
+            return;
+        };
+        let Some(proto_id) = prototype.as_object() else {
+            return;
+        };
+        if vm.heap.header(el_id).proto != Some(proto_id) {
+            return;
+        }
+        if !observed_attribute(vm, host, ctor, name) {
+            return;
+        }
+        let element = Value::from_object(el_id);
+        let Ok(callback) = get_prop_named(vm, host, element, "attributeChangedCallback") else {
+            return;
+        };
+        if !is_callable(vm, callback) {
+            return;
+        }
+        let args = [
+            str_value(vm, name),
+            optional_str_value(vm, old_value),
+            optional_str_value(vm, new_value),
+            optional_str_value(vm, namespace),
+        ];
+        let _ = vm.call_value(callback, element, &args, host);
+    }
+}
+
+fn notify_upgrade_attributes(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: wave_dom::NodeId) {
+    let attributes: Vec<(String, String)> = with_state(|s| {
+        s.page
+            .attribute_names(node)
+            .into_iter()
+            .filter_map(|name| {
+                let local = markup5ever::LocalName::from(name.as_str());
+                let (_, value) = s.page.get_attribute(node, &local)?;
+                Some((name, value.to_owned()))
+            })
+            .collect()
+    });
+    for (name, value) in attributes {
+        crate::state::WaveWindState::notify_custom_element_attribute(
+            vm,
+            host,
+            node,
+            &name,
+            None,
+            Some(&value),
+            None,
+        );
+    }
+}
+
 pub(crate) fn html_element_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1506,6 +1650,7 @@ fn upgrade_element_with_ctor(
             stack.pop();
         }
     });
+    notify_upgrade_attributes(vm, host, node);
     if invoke_connected
         && with_state(|s| s.page.is_connected(node))
         && let Ok(callback) = get_prop_named(vm, host, element, "connectedCallback")
@@ -1610,6 +1755,14 @@ pub(super) fn custom_elements_define(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let name = arg_string(vm, host, args, 0)?;
+    if !is_valid_custom_element_name(&name) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "The provided name is not a valid custom element name.",
+        ));
+    }
     let ctor = arg(args, 1);
     if !is_callable(vm, ctor) {
         return Err(type_error("parameter 2 is not of type 'Function'"));
@@ -1666,6 +1819,15 @@ pub(super) fn custom_elements_when_defined(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let name = arg_string(vm, host, args, 0)?;
+    if !is_valid_custom_element_name(&name) {
+        let error = make_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "The provided name is not a valid custom element name.",
+        )?;
+        return promise_reject(vm, host, error);
+    }
     if let Some(ctor) = with_state(|s| s.custom_elements.get(&name).copied()) {
         return promise_resolve(vm, host, ctor);
     }

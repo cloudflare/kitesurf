@@ -83,24 +83,6 @@ fn is_xml_mime(essence: &str) -> bool {
     matches!(essence, "text/xml" | "application/xml") || essence.ends_with("+xml")
 }
 
-fn charset_from_content_type(content_type: &str) -> Option<String> {
-    for part in content_type.split(';').skip(1) {
-        let Some((name, value)) = part.split_once('=') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("charset") {
-            let label = value
-                .trim()
-                .trim_matches(|c| c == '"' || c == '\'')
-                .to_ascii_lowercase();
-            if !label.is_empty() {
-                return Some(label);
-            }
-        }
-    }
-    None
-}
-
 fn is_http_ws(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | ' ')
 }
@@ -130,7 +112,7 @@ fn is_http_quoted_string_char(c: char) -> bool {
     c == '\t' || (('\u{20}'..='\u{7e}').contains(&c)) || (('\u{80}'..='\u{ff}').contains(&c))
 }
 
-struct ParsedMime {
+pub(super) struct ParsedMime {
     essence: String,
     parameters: Vec<(String, String)>,
 }
@@ -159,7 +141,7 @@ fn read_quoted_mime_param(value: &[char], position: &mut usize) -> String {
     quoted
 }
 
-fn parse_mime_type(input: &str) -> Option<ParsedMime> {
+pub(super) fn parse_mime_type(input: &str) -> Option<ParsedMime> {
     let chars: Vec<char> = input.chars().collect();
     let mut start = 0;
     let mut end = chars.len();
@@ -258,7 +240,7 @@ fn serialize_parameter_value(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn serialize_mime_type(parsed: &ParsedMime) -> String {
+pub(super) fn serialize_mime_type(parsed: &ParsedMime) -> String {
     let mut out = parsed.essence.clone();
     for (name, value) in &parsed.parameters {
         out.push(';');
@@ -269,13 +251,34 @@ fn serialize_mime_type(parsed: &ParsedMime) -> String {
     out
 }
 
-fn final_mime_type(override_mime: Option<&str>, header: &str) -> String {
-    let raw = override_mime.unwrap_or(header);
-    match parse_mime_type(raw) {
-        Some(parsed) => serialize_mime_type(&parsed),
-        None => override_mime
-            .map(|_| "application/octet-stream".to_owned())
-            .unwrap_or_else(|| "text/xml".to_owned()),
+fn mime_charset(parsed: &ParsedMime) -> Option<String> {
+    parsed
+        .parameters
+        .iter()
+        .find(|(name, _)| name == "charset")
+        .map(|(_, value)| value.clone())
+}
+
+fn resolve_response_mime(
+    override_set: bool,
+    override_mime: &str,
+    header_type: &str,
+) -> (String, Option<String>) {
+    let parsed_header = parse_mime_type(header_type);
+    let header_charset = parsed_header.as_ref().and_then(mime_charset);
+    if !override_set {
+        let essence = match parsed_header {
+            Some(parsed) => serialize_mime_type(&parsed),
+            None => "text/xml".to_owned(),
+        };
+        return (essence, header_charset);
+    }
+    match parse_mime_type(override_mime) {
+        Some(parsed) => {
+            let charset = mime_charset(&parsed).or(header_charset);
+            (serialize_mime_type(&parsed), charset)
+        }
+        None => ("application/octet-stream".to_owned(), header_charset),
     }
 }
 
@@ -334,8 +337,8 @@ fn decode_text(bytes: &[u8], label: Option<&str>) -> String {
     text.into_owned()
 }
 
-fn decode_document_text(bytes: &[u8], content_type: &str, is_html: bool) -> String {
-    let label = charset_from_content_type(content_type).or_else(|| {
+fn decode_document_text(bytes: &[u8], charset: Option<&str>, is_html: bool) -> String {
+    let label = charset.map(str::to_owned).or_else(|| {
         if is_html {
             sniff_html_encoding(bytes)
         } else {
@@ -405,7 +408,8 @@ fn xhr_compute_response_xml(
     } else {
         let body = get_hidden(vm, host, obj, "__ks_body_bytes")?;
         let bytes = js_array_to_bytes(vm, host, body)?;
-        let text = decode_document_text(&bytes, &content_type, is_html);
+        let charset = get_hidden_string(vm, host, obj, "__ks_charset")?;
+        let text = decode_document_text(&bytes, charset.as_deref(), is_html);
         let mime = if is_html {
             "text/html"
         } else {
@@ -435,26 +439,20 @@ fn xhr_apply_fields(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    let content_type = if !override_set || override_mime.trim().is_empty() {
-        header_type.clone()
-    } else {
-        override_mime.clone()
-    };
-    let blob_type = final_mime_type(
-        if override_set {
-            Some(override_mime.as_str())
-        } else {
-            None
-        },
-        &header_type,
-    );
+    let (content_type, final_charset) =
+        resolve_response_mime(override_set, &override_mime, &header_type);
     let content_type_val = str_value(vm, &content_type);
     set_hidden(vm, host, obj, "__ks_content_type", content_type_val)?;
+    let charset_value = match final_charset.as_deref() {
+        Some(charset) => str_value(vm, charset),
+        None => Value::NULL,
+    };
+    set_hidden(vm, host, obj, "__ks_charset", charset_value)?;
     let body_bytes = bytes_to_uint8_array(vm, host, reply.body);
     set_hidden(vm, host, obj, "__ks_body_bytes", body_bytes)?;
     reset_xml_cache(vm, host, obj);
     let response_type = xhr_response_type(vm, host, obj);
-    let label = charset_from_content_type(&content_type);
+    let label = final_charset;
     let text = match response_type.as_str() {
         "" | "text" => decode_text(reply.body, label.as_deref()),
         "json" => {
@@ -474,7 +472,7 @@ fn xhr_apply_fields(
             set_hidden(vm, host, obj, "__ks_response", buffer)?;
         }
         "blob" => {
-            let blob = new_blob_object(vm, host, reply.body, &blob_type)?;
+            let blob = new_blob_object(vm, host, reply.body, &content_type)?;
             set_hidden(vm, host, obj, "__ks_response", Value::from_object(blob))?;
         }
         "document" => {
@@ -578,6 +576,7 @@ pub(crate) fn xhr_deliver_async(
         set_hidden(vm, host, obj, "__ks_response_text", empty)?;
         set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
         set_hidden(vm, host, obj, "__ks_content_type", empty)?;
+        set_hidden(vm, host, obj, "__ks_charset", Value::NULL)?;
         let empty_bytes = make_js_array(vm, host, &[], None);
         set_hidden(vm, host, obj, "__ks_body_bytes", empty_bytes)?;
         reset_xml_cache(vm, host, obj);
@@ -681,6 +680,7 @@ fn xhr_timeout_callback(
     set_hidden(vm, host, obj, "__ks_response_text", empty)?;
     set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
     set_hidden(vm, host, obj, "__ks_content_type", empty)?;
+    set_hidden(vm, host, obj, "__ks_charset", Value::NULL)?;
     let empty_bytes = make_js_array(vm, host, &[], None);
     set_hidden(vm, host, obj, "__ks_body_bytes", empty_bytes)?;
     reset_xml_cache(vm, host, obj);
@@ -747,6 +747,7 @@ pub(super) fn xhr_ctor(
     define_hidden_str(vm, host, obj, "__ks_response_type", "");
     define_hidden_str(vm, host, obj, "__ks_response_text", "");
     define_hidden_str(vm, host, obj, "__ks_content_type", "");
+    define_hidden(vm, host, obj, "__ks_charset", Value::NULL);
     define_hidden_str(vm, host, obj, "__ks_mime", "");
     define_hidden(vm, host, obj, "__ks_mime_set", Value::FALSE);
     define_hidden(vm, host, obj, "__ks_response", Value::NULL);
@@ -778,6 +779,12 @@ pub(super) fn xhr_ctor(
     define_hidden(vm, host, obj, "__ks_req_headers", __req_headers);
     let __resp_headers = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, obj, "__ks_resp_headers", __resp_headers);
+    let upload_proto = registry_get(vm, host, "xhrUploadProto")
+        .ok()
+        .and_then(|value| value.as_object())
+        .or_else(|| with_state(|s| s.protos.event_target));
+    let upload = new_object_with_proto(vm, upload_proto);
+    define_hidden(vm, host, obj, "__ks_upload", Value::from_object(upload));
     Ok(Value::from_object(obj))
 }
 
@@ -822,8 +829,7 @@ pub(super) fn xhr_open(
     set_hidden(vm, host, obj, "__ks_response_text", empty)?;
     set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
     set_hidden(vm, host, obj, "__ks_content_type", empty)?;
-    set_hidden(vm, host, obj, "__ks_mime", empty)?;
-    set_hidden(vm, host, obj, "__ks_mime_set", Value::FALSE)?;
+    set_hidden(vm, host, obj, "__ks_charset", Value::NULL)?;
     let empty_body = make_js_array(vm, host, &[], None);
     set_hidden(vm, host, obj, "__ks_body_bytes", empty_body)?;
     reset_xml_cache(vm, host, obj);
@@ -1185,11 +1191,24 @@ pub(super) fn xhr_response_xml_getter(
     xhr_compute_response_xml(vm, host, obj)
 }
 
+fn xhr_upload_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    get_hidden(vm, host, obj, "__ks_upload")
+}
+
 pub(super) fn install_xhr(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let parent = with_state(|s| s.protos.event_target);
     let proto = make_proto(vm, parent);
     with_state_mut(|s| s.protos.xhr = Some(proto));
+    let upload_proto = make_proto(vm, parent);
+    let _ = registry_set(vm, host, "xhrUploadProto", Value::from_object(upload_proto));
     let ctor = install_ctor(vm, host, "XMLHttpRequest", proto, xhr_ctor);
+    install_accessor(vm, host, proto, "upload", Some(xhr_upload_getter), None);
     install_method(vm, host, proto, "open", xhr_open);
     install_method(vm, host, proto, "setRequestHeader", xhr_set_request_header);
     install_method(vm, host, proto, "send", xhr_send);

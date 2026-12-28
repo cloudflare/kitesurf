@@ -488,6 +488,51 @@ pub(super) fn canvas_height_attr_get(
     Ok(unsigned_long_attr_get(vm, node, "height", 150))
 }
 
+fn canvas_dimension_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    attr: &str,
+    default: i32,
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let u = arg_webidl_u32(vm, host, args, 0);
+    let n = if u > i32::MAX as u32 {
+        default
+    } else {
+        u as i32
+    };
+    set_attr_raw(vm, node, attr, &n.to_string());
+    let width = attr_string(vm, node, "width")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(300);
+    let height = attr_string(vm, node, "height")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(150);
+    super::canvas_media::canvas2d::reset_canvas_size(node, width, height);
+    crate::webgl::resize_canvas(node, width, height);
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn canvas_width_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    canvas_dimension_attr_set(vm, host, this, args, "width", 300)
+}
+
+pub(super) fn canvas_height_attr_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    canvas_dimension_attr_set(vm, host, this, args, "height", 150)
+}
+
 macro_rules! document_body_attr_pair {
     ($get:ident, $set:ident, $attr:literal) => {
         pub(super) fn $get(

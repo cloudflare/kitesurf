@@ -23,59 +23,50 @@ use super::helpers::{
 };
 use super::install::DomProtos;
 
-pub(super) fn is_name_start_char(c: char) -> bool {
-    c.is_ascii_alphabetic() || c == '_' || c == ':' || !c.is_ascii()
+fn is_excluded_name_char(c: char) -> bool {
+    matches!(c, '\0' | '\t' | '\n' | '\x0C' | '\r' | ' ' | '/' | '>')
 }
 
-pub(super) fn validate_qualified_name(
+fn is_restricted_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || !c.is_ascii()
+}
+
+/// DOM's relaxed element local-name production (whatwg/dom#1079).
+fn is_valid_element_local_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_ascii_alphabetic() {
+        return !chars.any(is_excluded_name_char);
+    }
+    if first == ':' || first == '_' || !first.is_ascii() {
+        return chars.all(is_restricted_name_char);
+    }
+    false
+}
+
+fn is_valid_namespace_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && !prefix.chars().any(|c| is_excluded_name_char(c) || c == ':')
+}
+
+fn reject_reserved_namespace(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     qualified: &str,
+    prefix: Option<&str>,
     namespace: Option<&str>,
-) -> Result<(Option<String>, String), JsError> {
+) -> Result<(), JsError> {
     const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
     const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
-    if qualified.chars().any(|c| c == '>' || c.is_whitespace()) {
+    if prefix.is_some() && namespace.is_none() {
         return Err(throw_dom_exception(
             vm,
             host,
-            "InvalidCharacterError",
-            "The qualified name provided is not a valid XML name.",
+            "NamespaceError",
+            "A namespace prefix requires a namespace.",
         ));
     }
-    let (prefix, local) = match qualified.find(':') {
-        Some(0) => {
-            return Err(throw_dom_exception(
-                vm,
-                host,
-                "InvalidCharacterError",
-                "The qualified name provided has an empty prefix.",
-            ));
-        }
-        Some(idx) => {
-            let prefix = &qualified[..idx];
-            let local = &qualified[idx + 1..];
-            if prefix.is_empty() || local.is_empty() {
-                return Err(throw_dom_exception(
-                    vm,
-                    host,
-                    "InvalidCharacterError",
-                    "The qualified name provided has an empty prefix or local name.",
-                ));
-            }
-            (Some(prefix.to_owned()), local.to_owned())
-        }
-        None => (None, qualified.to_owned()),
-    };
-    if !local.chars().next().is_some_and(is_name_start_char) {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "InvalidCharacterError",
-            "The qualified name provided has an invalid name-start character.",
-        ));
-    }
-    let prefix = prefix.as_deref();
     if prefix == Some("xml") && namespace != Some(XML_NS) {
         return Err(throw_dom_exception(
             vm,
@@ -84,7 +75,8 @@ pub(super) fn validate_qualified_name(
             "The prefix 'xml' can only be bound to the XML namespace.",
         ));
     }
-    if prefix == Some("xmlns") && namespace != Some(XMLNS_NS) {
+    let uses_xmlns = qualified == "xmlns" || prefix == Some("xmlns");
+    if uses_xmlns && namespace != Some(XMLNS_NS) {
         return Err(throw_dom_exception(
             vm,
             host,
@@ -92,7 +84,7 @@ pub(super) fn validate_qualified_name(
             "The prefix 'xmlns' can only be bound to the XMLNS namespace.",
         ));
     }
-    if namespace == Some(XMLNS_NS) && prefix != Some("xmlns") && qualified != "xmlns" {
+    if namespace == Some(XMLNS_NS) && qualified != "xmlns" && prefix != Some("xmlns") {
         return Err(throw_dom_exception(
             vm,
             host,
@@ -100,23 +92,59 @@ pub(super) fn validate_qualified_name(
             "The XMLNS namespace can only be used with the xmlns prefix.",
         ));
     }
-    if qualified == "xmlns" && namespace != Some(XMLNS_NS) {
+    Ok(())
+}
+
+pub(super) fn validate_qualified_name(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    qualified: &str,
+    namespace: Option<&str>,
+) -> Result<(Option<String>, String), JsError> {
+    if qualified.is_empty() {
         return Err(throw_dom_exception(
             vm,
             host,
-            "NamespaceError",
-            "The 'xmlns' name requires the XMLNS namespace.",
+            "InvalidCharacterError",
+            "The qualified name provided is empty.",
         ));
     }
-    if namespace.is_none() && prefix.is_some() {
-        return Err(throw_dom_exception(
-            vm,
-            host,
-            "NamespaceError",
-            "A namespace prefix requires a namespace.",
-        ));
-    }
-    Ok((prefix.map(str::to_owned), local))
+    let (prefix, local) = match qualified.find(':') {
+        Some(idx) => {
+            if idx == 0 || idx + 1 == qualified.len() {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidCharacterError",
+                    "The qualified name provided has an empty prefix or local name.",
+                ));
+            }
+            let prefix = &qualified[..idx];
+            let local = &qualified[idx + 1..];
+            if !is_valid_namespace_prefix(prefix) || !is_valid_element_local_name(local) {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidCharacterError",
+                    "The qualified name provided is not valid.",
+                ));
+            }
+            (Some(prefix), local)
+        }
+        None => {
+            if !is_valid_element_local_name(qualified) {
+                return Err(throw_dom_exception(
+                    vm,
+                    host,
+                    "InvalidCharacterError",
+                    "The qualified name provided is not valid.",
+                ));
+            }
+            (None, qualified)
+        }
+    };
+    reject_reserved_namespace(vm, host, qualified, prefix, namespace)?;
+    Ok((prefix.map(str::to_owned), local.to_owned()))
 }
 
 pub(super) fn validate_doctype_qualified_name(

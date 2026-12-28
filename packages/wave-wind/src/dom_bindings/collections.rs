@@ -13,7 +13,7 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{MagicNativeFnPtr, NativeFnPtr, Vm};
 use crate::state::{
     WaveWindState, install_accessor, install_ctor, install_data, install_method, make_js_array,
-    with_state,
+    type_error, with_state,
 };
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
@@ -25,9 +25,9 @@ use super::dom_rect::{
 };
 use super::helpers::{
     arg, arg_str, arg_webidl_u32, attr_exists, attr_string, bool_of, ctor_illegal,
-    element_children_of, f64_of, f64_to_u32, get_internal, get_prop, global_proto, global_value,
-    is_html_element, local_name_string, make_plain_object, opt_str, set_internal, str_of,
-    str_value, this_node, wrap_node,
+    element_children_of, f64_of, f64_to_u32, get_internal, get_prop, get_prop_str, global_proto,
+    global_value, is_html_element, local_name_string, make_plain_object, opt_str, set_internal,
+    set_prop, str_of, str_value, this_node, throw_dom_exception, wrap_node,
 };
 use super::iframe::iframe_content_window;
 use super::install::DomProtos;
@@ -1040,6 +1040,255 @@ pub(super) fn element_attributes_collection(
     Ok(value)
 }
 
+struct AttrParts {
+    name: String,
+    local_name: String,
+    namespace_uri: Option<String>,
+    value: String,
+}
+
+fn named_node_map_node(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<NodeId, JsError> {
+    let target = collection_target_from_this(vm, host, this);
+    let kind = get_col_string(vm, host, target, "__ks_col_kind").unwrap_or_default();
+    if kind != "attributes" {
+        return Err(type_error("Illegal invocation"));
+    }
+    let raw = get_internal(vm, host, target, "__ks_col_root")
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0) as u32;
+    NodeId::from_raw(raw).ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn null_or_str(vm: &mut Vm, text: Option<&str>) -> Value {
+    match text {
+        Some(text) => str_value(vm, text),
+        None => Value::NULL,
+    }
+}
+
+fn optional_str(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<String> {
+    if value.is_nullish() {
+        return None;
+    }
+    let text = str_of(vm, host, value);
+    (!text.is_empty()).then_some(text)
+}
+
+fn attr_parts(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    attr: Value,
+) -> Result<AttrParts, JsError> {
+    let is_attr = attr.is_object()
+        && get_prop(vm, host, attr, "nodeType")
+            .ok()
+            .and_then(|value| value.as_i32())
+            == Some(2);
+    if !is_attr {
+        return Err(type_error("The provided value is not of type 'Attr'."));
+    }
+    let name = get_prop_str(vm, host, attr, "name");
+    let mut local_name = get_prop_str(vm, host, attr, "localName");
+    if local_name.is_empty() {
+        local_name = name.rsplit(':').next().unwrap_or(&name).to_owned();
+    }
+    let raw_ns = get_prop(vm, host, attr, "namespaceURI").unwrap_or(Value::NULL);
+    let namespace_uri = optional_str(vm, host, raw_ns);
+    let value = get_prop(vm, host, attr, "value")
+        .ok()
+        .map(|value| str_of(vm, host, value))
+        .unwrap_or_default();
+    Ok(AttrParts {
+        name,
+        local_name,
+        namespace_uri,
+        value,
+    })
+}
+
+fn attr_in_use(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, attr: Value, node: NodeId) -> bool {
+    let Ok(owner) = get_prop(vm, host, attr, "ownerElement") else {
+        return false;
+    };
+    if owner.is_nullish() {
+        return false;
+    }
+    WaveWindState::unwrap_node(vm, owner) != Some(node)
+}
+
+fn named_node_map_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    attr: Value,
+) -> Result<Value, JsError> {
+    let node = named_node_map_node(vm, host, this)?;
+    let parts = attr_parts(vm, host, attr)?;
+    if attr_in_use(vm, host, attr, node) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InUseAttributeError",
+            "The attribute is already in use.",
+        ));
+    }
+    let element = wrap_node(vm, node);
+    let ns_value = null_or_str(vm, parts.namespace_uri.as_deref());
+    let local_value = str_value(vm, &parts.local_name);
+    let previous = super::element_attrs::element_get_attribute_node_ns(
+        vm,
+        host,
+        element,
+        &[ns_value, local_value],
+    )?;
+    let old_value = if previous.is_null() {
+        None
+    } else {
+        Some(get_prop_str(vm, host, previous, "value"))
+    };
+    let name_value = str_value(vm, &parts.name);
+    let value_value = str_value(vm, &parts.value);
+    match parts.namespace_uri.as_deref() {
+        Some(uri) => {
+            let uri_value = str_value(vm, uri);
+            super::element_attrs::element_set_attribute_ns(
+                vm,
+                host,
+                element,
+                &[uri_value, name_value, value_value],
+            )?;
+        }
+        None => {
+            super::element_attrs::element_set_attribute(
+                vm,
+                host,
+                element,
+                &[name_value, value_value],
+            )?;
+        }
+    }
+    let _ = set_prop(vm, host, attr, "ownerElement", element);
+    let mut callback_name = parts.local_name.clone();
+    if parts.namespace_uri.is_none() && is_html_element(vm, node) {
+        callback_name.make_ascii_lowercase();
+    }
+    WaveWindState::notify_custom_element_attribute(
+        vm,
+        host,
+        node,
+        &callback_name,
+        old_value.as_deref(),
+        Some(parts.value.as_str()),
+        parts.namespace_uri.as_deref(),
+    );
+    if previous.is_null() {
+        return Ok(Value::NULL);
+    }
+    let _ = set_prop(vm, host, previous, "ownerElement", Value::NULL);
+    Ok(previous)
+}
+
+pub(super) fn named_node_map_get_named_item_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = named_node_map_node(vm, host, this)?;
+    let element = wrap_node(vm, node);
+    super::element_attrs::element_get_attribute_node_ns(vm, host, element, args)
+}
+
+pub(super) fn named_node_map_set_named_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    named_node_map_set(vm, host, this, arg(args, 0))
+}
+
+pub(super) fn named_node_map_set_named_item_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    named_node_map_set(vm, host, this, arg(args, 0))
+}
+
+fn named_node_map_remove(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    namespace_scoped: bool,
+) -> Result<Value, JsError> {
+    let node = named_node_map_node(vm, host, this)?;
+    let element = wrap_node(vm, node);
+    let attr = if namespace_scoped {
+        super::element_attrs::element_get_attribute_node_ns(vm, host, element, args)?
+    } else {
+        super::element_attrs::element_get_attribute_node(vm, host, element, args)?
+    };
+    if attr.is_null() {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The attribute was not found.",
+        ));
+    }
+    let mut local_name = get_prop_str(vm, host, attr, "localName");
+    if local_name.is_empty() {
+        local_name = get_prop_str(vm, host, attr, "name");
+    }
+    let old_value = get_prop_str(vm, host, attr, "value");
+    let raw_ns = get_prop(vm, host, attr, "namespaceURI").unwrap_or(Value::NULL);
+    let namespace_uri = optional_str(vm, host, raw_ns);
+    if namespace_scoped {
+        super::element_attrs::element_remove_attribute_ns(vm, host, element, args)?;
+    } else {
+        super::element_attrs::element_remove_attribute(vm, host, element, args)?;
+    }
+    let _ = set_prop(vm, host, attr, "ownerElement", Value::NULL);
+    if !namespace_scoped && is_html_element(vm, node) {
+        local_name.make_ascii_lowercase();
+    }
+    WaveWindState::notify_custom_element_attribute(
+        vm,
+        host,
+        node,
+        &local_name,
+        Some(old_value.as_str()),
+        None,
+        namespace_uri.as_deref(),
+    );
+    Ok(attr)
+}
+
+pub(super) fn named_node_map_remove_named_item(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    named_node_map_remove(vm, host, this, args, false)
+}
+
+pub(super) fn named_node_map_remove_named_item_ns(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    named_node_map_remove(vm, host, this, args, true)
+}
+
 fn collection_nodes_for(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1764,13 +2013,28 @@ pub(super) fn install_collections_proto(
         install_method(vm, host, proto, "namedItem", list_named_item);
         install_accessor(vm, host, proto, "length", Some(collection_length_get), None);
     }
-    install_method(
-        vm,
-        host,
-        protos.named_node_map,
-        "getNamedItem",
-        list_named_item,
-    );
+    for (name, func) in [
+        ("getNamedItem", list_named_item as NativeFnPtr),
+        (
+            "getNamedItemNS",
+            named_node_map_get_named_item_ns as NativeFnPtr,
+        ),
+        ("setNamedItem", named_node_map_set_named_item as NativeFnPtr),
+        (
+            "setNamedItemNS",
+            named_node_map_set_named_item_ns as NativeFnPtr,
+        ),
+        (
+            "removeNamedItem",
+            named_node_map_remove_named_item as NativeFnPtr,
+        ),
+        (
+            "removeNamedItemNS",
+            named_node_map_remove_named_item_ns as NativeFnPtr,
+        ),
+    ] {
+        install_method(vm, host, protos.named_node_map, name, func);
+    }
     for (name, func) in [
         ("item", list_item as NativeFnPtr),
         ("namedItem", list_named_item as NativeFnPtr),

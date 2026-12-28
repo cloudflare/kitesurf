@@ -222,8 +222,17 @@ pub(super) fn element_set_attribute(
     };
     bump_dom_epoch();
     if let Some(record_name) = record_name {
-        ext_notify_attribute(node, &record_name, old);
+        ext_notify_attribute(node, &record_name, old.clone());
     }
+    crate::state::WaveWindState::notify_custom_element_attribute(
+        vm,
+        host,
+        node,
+        &attr_name,
+        old.as_deref(),
+        Some(&text),
+        None,
+    );
     sync_shadowed_handler_attr(vm, host, node, &attr_name, &text);
     if sync_named {
         sync_named_after_attr(vm, host, node);
@@ -286,8 +295,18 @@ pub(super) fn element_remove_attribute(
     if removed {
         bump_dom_epoch();
         if let Some(record_name) = record_name {
-            ext_notify_attribute(node, &record_name, old);
+            ext_notify_attribute(node, &record_name, old.clone());
         }
+        let attr_name: &str = local.as_ref();
+        crate::state::WaveWindState::notify_custom_element_attribute(
+            vm,
+            host,
+            node,
+            attr_name,
+            old.as_deref(),
+            None,
+            None,
+        );
         if sync_named {
             sync_named_after_attr(vm, host, node);
         }

@@ -23,7 +23,7 @@ use super::document::{doc_live_collection, doc_root_for_this, is_main_doc_this};
 use super::document_fragments::{
     ShadowMeta, apply_declarative_shadow_roots, mark_subtree_scripts_started, write_shadow_meta,
 };
-use super::document_impl::set_owner_document_recursive;
+use super::document_impl::{set_owner_document_recursive, validate_qualified_name};
 use super::element_ops::selector_error;
 use super::helpers::{
     arg, arg_bool, arg_f64, arg_str, arg_u32, bool_of, get_internal, get_prop, global_proto,
@@ -104,29 +104,43 @@ pub(super) fn doc_create_element_ns(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let ns_uri = opt_str(vm, host, args, 0);
+    let ns_uri = opt_str(vm, host, args, 0).filter(|uri| !uri.is_empty());
     let qualified = arg_str(vm, host, args, 1);
+    let (prefix, local) = validate_qualified_name(vm, host, &qualified, ns_uri.as_deref())?;
     let detached = !is_main_doc_this(vm, this)
         && get_internal(vm, host, this, "__ks_detached_document").is_some();
-    let custom_ns = match ns_uri.as_deref() {
-        Some(uri)
-            if !uri.is_empty()
-                && uri != "http://www.w3.org/1999/xhtml"
-                && uri != "http://www.w3.org/2000/svg"
-                && uri != "http://www.w3.org/1998/Math/MathML" =>
-        {
-            Some(uri.to_owned())
-        }
-        _ => None,
+    let ns_id = match ns_uri.as_deref() {
+        Some("http://www.w3.org/1999/xhtml") => NamespaceId::Html,
+        Some("http://www.w3.org/2000/svg") => NamespaceId::Svg,
+        Some("http://www.w3.org/1998/Math/MathML") => NamespaceId::MathMl,
+        Some("http://www.w3.org/1999/xlink") => NamespaceId::XLink,
+        Some("http://www.w3.org/XML/1998/namespace") => NamespaceId::Xml,
+        Some("http://www.w3.org/2000/xmlns/") => NamespaceId::Xmlns,
+        Some(_) => NamespaceId::Custom,
+        None => NamespaceId::None,
     };
+    let prefix_atom = prefix.as_deref().map(markup5ever::Prefix::from);
+    let custom_ns = if ns_id == NamespaceId::Custom {
+        ns_uri.clone()
+    } else {
+        None
+    };
+    let is_template = local.eq_ignore_ascii_case("template");
     let node = with_state_mut(|s| {
-        let node = s.page.create_element_ns(ns_uri.as_deref(), &qualified);
-        if let Some(uri) = &custom_ns {
+        s.page.dom_ops += 1;
+        if ns_id.is_html() && !s.page.has_any_iframe && local.eq_ignore_ascii_case("iframe") {
+            s.page.has_any_iframe = true;
+        }
+        let node = s
+            .page
+            .doc
+            .create_element(LocalName::from(local.as_str()), ns_id, prefix_atom);
+        if let Some(uri) = custom_ns.as_deref() {
             s.page
                 .doc
-                .set_element_custom_namespace(node, markup5ever::Namespace::from(uri.as_str()));
+                .set_element_custom_namespace(node, markup5ever::Namespace::from(uri));
         }
-        if qualified.eq_ignore_ascii_case("template") {
+        if is_template {
             let frag = s.page.create_document_fragment();
             s.page.doc.set_template_contents(node, Some(frag));
         }
