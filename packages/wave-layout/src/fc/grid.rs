@@ -49,6 +49,8 @@ mod lent_names;
 mod subgrid_items;
 mod ratio_items;
 #[cfg(test)]
+mod span_order;
+#[cfg(test)]
 mod subgrid_gaps;
 pub(crate) mod shared_baselines;
 use super::keyword_limits::has_block_limits;
@@ -3980,50 +3982,36 @@ pub(crate) fn size_tracks(
                 has_flex,
             ));
         }
-        // One distribution step across every item of the span, in spec order.
-        for (range, required_min, _, has_flex) in spans.iter().cloned() {
-            if has_flex {
-                grow_flex_base(&mut tracks[range], required_min);
-            } else {
-                grow_base(&mut tracks[range], required_min, |t| {
-                    !matches!(t.min, Sizing::Fixed(_))
-                });
-            }
+        // The four steps of the spec, each across every item of the span.
+        let of_kind = |flex: bool| spans.iter().filter(move |item| item.3 == flex);
+        let minimums = |flex| of_kind(flex).map(|item| (item.0.clone(), item.1));
+        let maximums = |flex| of_kind(flex).map(|item| (item.0.clone(), item.2));
+        grow_together(&mut tracks, minimums(true), grow_flex_base);
+        grow_together(&mut tracks, minimums(false), |own, required| {
+            grow_base(own, required, |t| !matches!(t.min, Sizing::Fixed(_)))
+        });
+        if intrinsic_max {
+            grow_together(&mut tracks, maximums(true), grow_flex_limit);
         }
-        for (range, _, required_max, has_flex) in spans.iter().cloned() {
-            if has_flex {
-                if intrinsic_max {
-                    grow_flex_limit(&mut tracks[range], required_max);
-                }
-            } else {
-                grow_base(&mut tracks[range], required_max, |t| {
-                    matches!(t.min, Sizing::MaxContent)
-                });
-            }
-        }
-        for (range, required_min, _, has_flex) in spans.iter().cloned() {
-            if !has_flex {
-                grow_limit(&mut tracks[range], required_min, intrinsic_max, |t| {
-                    matches!(
-                        t.max,
-                        Sizing::MinContent
-                            | Sizing::MaxContent
-                            | Sizing::Auto
-                            | Sizing::FitContent(_)
-                    )
-                });
-            }
-        }
-        for (range, _, required_max, has_flex) in spans {
-            if !has_flex {
-                grow_limit(&mut tracks[range], required_max, intrinsic_max, |t| {
-                    matches!(
-                        t.max,
-                        Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
-                    )
-                });
-            }
-        }
+        grow_together(&mut tracks, maximums(false), |own, required| {
+            grow_base(own, required, |t| matches!(t.min, Sizing::MaxContent))
+        });
+        grow_together(&mut tracks, minimums(false), |own, required| {
+            grow_limit(own, required, intrinsic_max, |t| {
+                matches!(
+                    t.max,
+                    Sizing::MinContent | Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
+                )
+            })
+        });
+        grow_together(&mut tracks, maximums(false), |own, required| {
+            grow_limit(own, required, intrinsic_max, |t| {
+                matches!(
+                    t.max,
+                    Sizing::MaxContent | Sizing::Auto | Sizing::FitContent(_)
+                )
+            })
+        });
     }
     for t in &mut tracks {
         if let Sizing::Fixed(max) = t.max {
@@ -4202,6 +4190,39 @@ fn waterfill(
         extra -= distributed;
     }
     extra
+}
+/// Grow the tracks of every item from the same starting sizes and keep the largest result of each
+/// track, so that the order of the items does not matter.
+/// <https://drafts.csswg.org/css-grid-2/#planned-increase>
+fn grow_together(
+    tracks: &mut [Track],
+    items: impl Iterator<Item = (Range<usize>, f32)>,
+    grow: impl Fn(&mut [Track], f32),
+) {
+    let mut items = items.peekable();
+    let Some((range, required)) = items.next() else {
+        return;
+    };
+    if items.peek().is_none() {
+        grow(&mut tracks[range], required);
+        return;
+    }
+    let before = tracks.to_vec();
+    let mut own = Vec::new();
+    for (range, required) in std::iter::once((range, required)).chain(items) {
+        own.clear();
+        own.extend_from_slice(&before[range.clone()]);
+        grow(&mut own, required);
+        for (track, grown) in tracks[range].iter_mut().zip(&own) {
+            track.base = track.base.max(grown.base);
+            if track.open_limit && !grown.open_limit {
+                track.limit = grown.limit;
+                track.open_limit = false;
+            } else if track.open_limit == grown.open_limit {
+                track.limit = track.limit.max(grown.limit);
+            }
+        }
+    }
 }
 fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool) {
     let extra = required - base_total(ts);
