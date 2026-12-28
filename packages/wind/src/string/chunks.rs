@@ -191,10 +191,14 @@ pub(super) fn copy_up_to_16_raw(dst: &mut [u8], src: &[u8]) {
 }
 
 #[inline(always)]
-pub(super) fn push_tiny_bytes(out: &mut [u8], len: &mut usize, src: &[u8]) -> bool {
+pub(super) fn push_tiny_bytes<const N: usize>(
+    out: &mut [u8; N],
+    len: &mut usize,
+    src: &[u8],
+) -> bool {
     let start = *len;
     let end = start + src.len();
-    if end > out.len() {
+    if end > N {
         return false;
     }
     if src.len() <= 16 {
@@ -206,9 +210,9 @@ pub(super) fn push_tiny_bytes(out: &mut [u8], len: &mut usize, src: &[u8]) -> bo
     true
 }
 
-pub(super) fn push_tiny_string(
+pub(super) fn push_tiny_string<const N: usize>(
     strings: &StringArena,
-    out: &mut [u8],
+    out: &mut [u8; N],
     len: &mut usize,
     id: StringId,
 ) -> bool {
@@ -216,7 +220,7 @@ pub(super) fn push_tiny_string(
         if id.0 == 0 {
             return true;
         }
-        if *len >= out.len() {
+        if *len >= N {
             return false;
         }
         out[*len] = (id.0 - 1) as u8;
@@ -239,9 +243,9 @@ pub(super) fn push_tiny_string(
 
 #[cold]
 #[inline(never)]
-fn push_tiny_compound(
+fn push_tiny_compound<const N: usize>(
     strings: &StringArena,
-    out: &mut [u8],
+    out: &mut [u8; N],
     len: &mut usize,
     id: StringId,
 ) -> bool {
@@ -264,7 +268,7 @@ fn push_tiny_compound(
             len: rope_len,
             ..
         } => {
-            if *len + *rope_len as usize > out.len() {
+            if *len + *rope_len as usize > N {
                 return false;
             }
             let (Some(Text::Latin1(a)), Some(Text::Latin1(b))) =
@@ -278,9 +282,11 @@ fn push_tiny_compound(
     }
 }
 
-pub(super) fn push_tiny_part(
+// Specializing on `N` gives each caller a single-caller inline loop with constant bounds;
+// a shared slice helper turns into an out-of-line call per template part (~12% slower).
+pub(super) fn push_tiny_part<const N: usize>(
     strings: &StringArena,
-    out: &mut [u8],
+    out: &mut [u8; N],
     len: &mut usize,
     part: Value,
 ) -> bool {
@@ -299,7 +305,7 @@ pub(super) fn push_tiny_part(
 
 #[cold]
 #[inline(never)]
-fn push_tiny_other(out: &mut [u8], len: &mut usize, part: Value) -> bool {
+fn push_tiny_other<const N: usize>(out: &mut [u8; N], len: &mut usize, part: Value) -> bool {
     let text: &[u8] = match part.as_bool() {
         Some(true) => b"true",
         Some(false) => b"false",
@@ -410,11 +416,15 @@ pub(super) fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_>
     }
 }
 
-pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool {
+pub(super) fn push_tiny_i32<const N: usize>(
+    out: &mut [u8; N],
+    len: &mut usize,
+    value: i32,
+) -> bool {
     let start = *len;
     match value {
         0..=9 => {
-            if start >= out.len() {
+            if start >= N {
                 return false;
             }
             out[start] = b'0' + value as u8;
@@ -422,7 +432,7 @@ pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool
             true
         }
         10..=99 => {
-            if start + 2 > out.len() {
+            if start + 2 > N {
                 return false;
             }
             let index = value as usize * 2;
@@ -435,7 +445,7 @@ pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool
             let high = (value / 100) as usize;
             let low = (value % 100) as usize * 2;
             if high < 10 {
-                if start + 3 > out.len() {
+                if start + 3 > N {
                     return false;
                 }
                 out[start] = b'0' + high as u8;
@@ -444,7 +454,7 @@ pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool
                 *len = start + 3;
                 return true;
             }
-            if start + 4 > out.len() {
+            if start + 4 > N {
                 return false;
             }
             let hi = high * 2;
@@ -461,7 +471,7 @@ pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool
 
 #[cold]
 #[inline(never)]
-fn push_tiny_i32_slow(out: &mut [u8], len: &mut usize, value: i32) -> bool {
+fn push_tiny_i32_slow<const N: usize>(out: &mut [u8; N], len: &mut usize, value: i32) -> bool {
     let mut rest = value.unsigned_abs();
     let digits = match rest {
         0..=9 => 1,
@@ -476,7 +486,7 @@ fn push_tiny_i32_slow(out: &mut [u8], len: &mut usize, value: i32) -> bool {
         _ => 10,
     };
     let end = *len + usize::from(value < 0) + digits;
-    if end > out.len() {
+    if end > N {
         return false;
     }
     if value < 0 {
