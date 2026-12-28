@@ -7,9 +7,11 @@
 use std::sync::OnceLock;
 
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
-use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
+use icu_segmenter::LineSegmenterBorrowed;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::line_dictionary::{dictionary_epoch, line_segmenter};
 
 /// White-space processing mode corresponding to CSS `white-space`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -999,8 +1001,13 @@ fn is_soft_hyphen_boundary(text: &str, offset: usize) -> bool {
 // The LSTM model costs about 30k instructions per Thai character. The dictionary model is
 // ICU4X's faster complex-script segmenter, matches browser Thai breaking, and adds about
 // 0.7 MB of baked data over the LSTM tables it replaces.
+//
+// Dictionaries load at run time, so segmenters are cached per dictionary generation. At most
+// four registrations happen in a module's life, so the few small segmenters of an older
+// generation are leaked rather than freed.
 fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
-    static SEGMENTERS: OnceLock<Vec<LineSegmenterBorrowed<'static>>> = OnceLock::new();
+    static SEGMENTERS: [OnceLock<Vec<LineSegmenterBorrowed<'static>>>; 5] =
+        [const { OnceLock::new() }; 5];
     let strictness = match cfg.line_break {
         LineBreakStrictnessMode::Auto | LineBreakStrictnessMode::Normal => {
             LineBreakStrictness::Normal
@@ -1036,7 +1043,8 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
         LineBreakWordOption::KeepAll => 2,
         _ => 0,
     };
-    let segmenters = SEGMENTERS.get_or_init(|| {
+    let generation = dictionary_epoch() as usize % SEGMENTERS.len();
+    let segmenters = SEGMENTERS[generation].get_or_init(|| {
         let mut built = Vec::with_capacity(12);
         for strictness in [
             LineBreakStrictness::Loose,
@@ -1052,7 +1060,7 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
                 let mut options = LineBreakOptions::default();
                 options.strictness = Some(strictness);
                 options.word_option = Some(word_option);
-                built.push(LineSegmenter::new_dictionary(options));
+                built.push(line_segmenter(options));
             }
         }
         built
@@ -1061,11 +1069,13 @@ fn line_segmenter_for(cfg: LineBreakConfig) -> LineSegmenterBorrowed<'static> {
 }
 
 fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'static> {
-    static JA_NORMAL: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
-    static JA_LOOSE: OnceLock<LineSegmenterBorrowed<'static>> = OnceLock::new();
+    static JA_NORMAL: [OnceLock<LineSegmenterBorrowed<'static>>; 5] =
+        [const { OnceLock::new() }; 5];
+    static JA_LOOSE: [OnceLock<LineSegmenterBorrowed<'static>>; 5] = [const { OnceLock::new() }; 5];
+    let generation = dictionary_epoch() as usize % JA_NORMAL.len();
     let cell = match strictness {
-        LineBreakStrictness::Loose => &JA_LOOSE,
-        _ => &JA_NORMAL,
+        LineBreakStrictness::Loose => &JA_LOOSE[generation],
+        _ => &JA_NORMAL[generation],
     };
     *cell.get_or_init(|| {
         let mut options = LineBreakOptions::default();
@@ -1073,7 +1083,7 @@ fn ja_zh_segmenter(strictness: LineBreakStrictness) -> LineSegmenterBorrowed<'st
         options.word_option = Some(LineBreakWordOption::Normal);
         let locale = icu_locale_core::langid!("ja");
         options.content_locale = Some(&locale);
-        LineSegmenter::new_dictionary(options)
+        line_segmenter(options)
     })
 }
 

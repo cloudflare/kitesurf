@@ -14,6 +14,7 @@ import {
   register_cjk_font,
   register_cjk_region_font,
   register_script_font,
+  register_line_dictionary,
   setFontShapingLazy,
   pendingLazyFontPaths,
   upgradeFontFace,
@@ -36,6 +37,7 @@ import {
   EMOJI_BMP_SCAN,
   EMOJI_FONT_PATH,
   EMOJI_SHAPING_PATH,
+  lineBreakDictionaryPath,
   MATH_EXCLUSIVE,
   MATH_FONT_PATH,
   MONO_FONT_PATH,
@@ -284,10 +286,27 @@ function scriptFontActive(scriptFont: ScriptFont): boolean {
   return scriptFont.tag !== "Latn" || activeUaFontProfile().latinFallback;
 }
 
+// Fetches and registers a script's line-break dictionary, warning and resolving on failure so a
+// missing dictionary never blocks the script font or layout.
+function registerLineDictionary(tag: string): Promise<void> {
+  const path = lineBreakDictionaryPath(tag);
+  if (!path) return Promise.resolve();
+  return (async () => {
+    try {
+      const bytes = await fetchBytes(path);
+      await uaFacesRegistered();
+      register_line_dictionary(bytes, tag);
+    } catch (e) {
+      console.warn(`[kitesurf-fonts] ${tag} line dictionary failed:`, String(e));
+    }
+  })();
+}
+
 function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
   const existing = scriptPending.get(scriptFont.tag);
   if (existing) return existing;
   const registrationPromise = (async () => {
+    const dictionary = registerLineDictionary(scriptFont.tag);
     try {
       const byteLength = await loadShapingFace(
         scriptFont.path,
@@ -297,6 +316,7 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
           return bytes.byteLength;
         },
         forceFullFor({ script: scriptFont.tag }),
+        dictionary,
       );
       console.log(`[kitesurf-fonts] registered ${scriptFont.tag} (${byteLength} bytes)`);
     } catch (e) {
@@ -408,10 +428,12 @@ async function loadShapingFace<T>(
   shapingPath: string,
   register: (bytes: Uint8Array) => T,
   forceFull = false,
+  beforeRegister?: Promise<unknown>,
 ): Promise<T> {
   if (upgradePending) await upgradePending.catch(() => {});
   const ready = await fetchShapingOrFull(path, shapingPath, forceFull);
   await uaFacesRegistered();
+  if (beforeRegister) await beforeRegister;
   return registerAfterSettle(ready, path, register, forceFull);
 }
 
@@ -986,6 +1008,7 @@ const deferStash: {
   emoji: Uint8Array | null;
   cjk: Uint8Array | null;
   cjkRegions: Map<CjkRegionFont["region"], Uint8Array>;
+  dictionaries: Map<string, Uint8Array>;
   scripts: Map<string, Uint8Array>;
 } = {
   core: [],
@@ -996,6 +1019,7 @@ const deferStash: {
   emoji: null,
   cjk: null,
   cjkRegions: new Map(),
+  dictionaries: new Map(),
   scripts: new Map(),
 };
 
@@ -1078,6 +1102,11 @@ function tryRegisterDeferred(): boolean {
   for (const [region, bytes] of deferStash.cjkRegions) {
     group(`cjk:${region}`, () => {
       if (register_cjk_region_font(bytes, region)) deferStash.cjkRegions.delete(region);
+    });
+  }
+  for (const [tag, bytes] of deferStash.dictionaries) {
+    group(`dictionary:${tag}`, () => {
+      if (register_line_dictionary(bytes, tag)) deferStash.dictionaries.delete(tag);
     });
   }
   for (const [tag, bytes] of deferStash.scripts) {
@@ -1176,6 +1205,15 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
     );
   }
   for (const scriptFont of wants.scripts) {
+    const dictionaryPath = lineBreakDictionaryPath(scriptFont.tag);
+    if (dictionaryPath) {
+      kick(
+        fetchBytes(dictionaryPath),
+        (bytes) => deferStash.dictionaries.set(scriptFont.tag, bytes),
+        "extra",
+        `dictionary:${scriptFont.tag}`,
+      );
+    }
     kick(
       fetchFaceBytes(scriptFont.path),
       (bytes) => deferStash.scripts.set(scriptFont.tag, bytes),

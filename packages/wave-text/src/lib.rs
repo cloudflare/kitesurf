@@ -12,6 +12,7 @@ pub mod eviction;
 pub mod first_letter;
 pub mod font_choice;
 pub mod fonts;
+pub mod line_dictionary;
 mod set_assoc_cache;
 pub mod shape;
 

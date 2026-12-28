@@ -1508,6 +1508,26 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
     true
 }
 
+/// Register a fetched line-break dictionary for a script. Idempotent per script.
+/// Empty bytes or unknown tags return false.
+#[wasm_bindgen]
+pub fn register_line_dictionary(bytes: Vec<u8>, script_tag: String) -> bool {
+    let _ks_span = tracing::info_span!(
+        "wasm.font_register",
+        kind = "line_dictionary",
+        script = %script_tag,
+        bytes = bytes.len(),
+    )
+    .entered();
+    if bytes.is_empty()
+        || !wave_text::line_dictionary::register_line_dictionary(&script_tag, bytes)
+    {
+        return false;
+    }
+    with_wave_font_registry_mut(|reg| reg.bump_generation());
+    true
+}
+
 fn wave_face_axis_info(bytes: &[u8], face_index: u32) -> (bool, f32, u32) {
     use skrifa::{FontRef, MetadataProvider, Tag};
     let Ok(font) = FontRef::from_index(bytes, face_index) else {

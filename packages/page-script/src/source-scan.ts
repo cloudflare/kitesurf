@@ -770,6 +770,19 @@ export function shapingFontPath(path: string): string {
   return path.replace(/\.ttf$/, ".shaping.otf");
 }
 
+// Scripts that need a dictionary for word segmentation (Thai, Lao, Khmer, Burmese).
+const LINE_BREAK_DICTIONARY_FILES: Record<string, string> = {
+  Thai: "Thai.linebreak.bin",
+  Laoo: "Laoo.linebreak.bin",
+  Khmr: "Khmr.linebreak.bin",
+  Mymr: "Mymr.linebreak.bin",
+};
+
+export function lineBreakDictionaryPath(tag: string): string | undefined {
+  const file = LINE_BREAK_DICTIONARY_FILES[tag];
+  return file ? `/fonts/${file}` : undefined;
+}
+
 export interface StartupFontProfile {
   faces: readonly string[];
   serifOnDemand: boolean;
@@ -821,6 +834,8 @@ export function plannedStartupFontPaths(
   }
   for (const tag of scan.scripts) {
     if (tag === "Latn" && !profile.latinFallback) continue;
+    const dictionaryPath = lineBreakDictionaryPath(tag);
+    if (dictionaryPath) wanted.add(dictionaryPath);
     const file = SCRIPT_FONT_FILES[tag];
     if (!file) continue;
     wanted.add(

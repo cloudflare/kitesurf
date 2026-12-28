@@ -169,6 +169,8 @@ export declare function register_cjk_region_font(bytes: Uint8Array, region: stri
 
 export declare function register_script_font(bytes: Uint8Array, script_tag: string): boolean;
 
+export declare function register_line_dictionary(bytes: Uint8Array, script_tag: string): boolean;
+
 export declare function setPixelFreeSession(enabled: boolean): void;
 
 export declare function setFontShapingLazy(enabled: boolean): void;

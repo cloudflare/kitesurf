@@ -1268,6 +1268,11 @@ impl FontRegistry {
     pub fn generation(&self) -> u32 {
         self.generation
     }
+
+    /// Mark the registry as changed without altering any family, so documents restyle.
+    pub fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
     pub fn total_font_bytes(&self) -> usize {
         self.total_font_bytes
     }
