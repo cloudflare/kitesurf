@@ -86,9 +86,13 @@ pub(super) fn sync_active_frame(vm: &mut Vm) {
 }
 
 /// The static active-frame cells a driver replaces while it runs.
+/// Its only content is the body, code, upvalues, and length the loop reads.
+#[cfg(not(any(test, debug_assertions)))]
 pub(super) type ActiveFrame = (usize, usize, usize, u32);
 
 /// Captures the static active-frame cells before a driver runs.
+/// The driver restores them when its nested callback loop exits.
+#[cfg(not(any(test, debug_assertions)))]
 pub(super) fn capture_active_frame() -> ActiveFrame {
     (
         crate::vm::slot::active_body(),
@@ -99,9 +103,40 @@ pub(super) fn capture_active_frame() -> ActiveFrame {
 }
 
 /// Restores the static active-frame cells a driver captured.
+/// Runs on every driver exit path, including unwinds.
+#[cfg(not(any(test, debug_assertions)))]
 pub(super) fn restore_active_frame(active: ActiveFrame) {
     let (body, code, upvals, upvals_len) = active;
     crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
+}
+
+/// The static active-frame cells and checked-build snapshot a driver replaces.
+/// Checked builds restore both so nested runs keep their own pointer state.
+#[cfg(any(test, debug_assertions))]
+pub(super) type ActiveFrame = ((usize, usize, usize, u32), crate::vm::raw_check::SavedState);
+
+/// Captures the static active-frame cells before a driver runs.
+/// Also snapshots the checked-build state paired with the cells.
+#[cfg(any(test, debug_assertions))]
+pub(super) fn capture_active_frame() -> ActiveFrame {
+    (
+        (
+            crate::vm::slot::active_body(),
+            crate::vm::slot::active_code(),
+            crate::vm::slot::active_upvals(),
+            crate::vm::slot::active_upvals_len(),
+        ),
+        crate::vm::raw_check::capture(),
+    )
+}
+
+/// Restores the static active-frame cells a driver captured.
+/// Also restores the checked-build state paired with the cells.
+#[cfg(any(test, debug_assertions))]
+pub(super) fn restore_active_frame(active: ActiveFrame) {
+    let ((body, code, upvals, upvals_len), checked) = active;
+    crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
+    crate::vm::raw_check::restore(checked);
 }
 
 /// Runs `body` under the loop guard: the unwind guard covers every frame the body pushes, and

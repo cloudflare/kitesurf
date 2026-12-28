@@ -357,6 +357,8 @@ pub(crate) fn resume_parked_fast(vm: &mut Vm, ipc: *const u32) -> Option<NonNull
     vm.parked_gen.state_and_reg = u32::from(PARKED_RUNNING);
     let frame = vm.parked_gen.frame;
     vm.frames.push(frame);
+    #[cfg(any(test, debug_assertions))]
+    crate::vm::raw_check::sync_active_top(vm);
     NonNull::new(core::ptr::with_exposed_provenance_mut(vm.parked_gen.gen_pc))
 }
 
@@ -390,6 +392,8 @@ pub(crate) fn yield_parked_running(
     vm.regs_limit = gen_reg_base as usize - 1;
     vm.parked_gen.state_and_reg = u32::from(PARKED_READY) | (u32::from(decode_bx(word)) << 16);
     vm.parked_gen.gen_pc = ipc.wrapping_add(2).expose_provenance();
+    #[cfg(any(test, debug_assertions))]
+    crate::vm::raw_check::sync_active_top(vm);
     NonNull::new(core::ptr::with_exposed_provenance_mut(
         vm.parked_gen.caller_pc,
     ))
@@ -501,6 +505,8 @@ pub(crate) fn park_first_yield(
         generator: Some(generator),
         frame: parked_frame,
     };
+    #[cfg(any(test, debug_assertions))]
+    crate::vm::raw_check::sync_active_top(vm);
     NonNull::new(core::ptr::with_exposed_provenance_mut(caller_pc))
 }
 

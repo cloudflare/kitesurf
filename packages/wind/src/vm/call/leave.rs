@@ -105,6 +105,8 @@ impl PackedResume {
         let regs = vm.regs.as_mut_ptr().wrapping_add(caller_base);
         let code = core::ptr::with_exposed_provenance::<u32>(super::super::slot::active_code());
         let pc = code.wrapping_add(resume_pc as usize);
+        #[cfg(any(test, debug_assertions))]
+        super::super::raw_check::check_same_frame(vm, caller_base, resume_pc);
         Self::some(Resume {
             pin: super::super::dispatch_cold::Pin { regs },
             pc,

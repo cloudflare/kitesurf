@@ -55,6 +55,8 @@ impl Resume {
         let code = pin.body(vm).code.as_ptr();
         let (upvals, upvals_len) = (ptrs.upvals(), (pc_upvals >> 32) as u32);
         slot::set_active_rest(code.expose_provenance(), upvals, upvals_len);
+        #[cfg(any(test, debug_assertions))]
+        super::raw_check::set_active(vm, frame);
         let pc = code.wrapping_add(pc_upvals as u32 as usize);
         Self { pin, pc }
     }
@@ -63,6 +65,8 @@ impl Resume {
     #[inline(always)]
     pub(super) fn at_code(vm: &mut Vm, frame: &CallFrame, code: usize) -> Self {
         slot::set_active_frame(frame.body(), code, frame.upvals(), frame.upvals_len());
+        #[cfg(any(test, debug_assertions))]
+        super::raw_check::set_active_code(vm, frame, code);
         let regs = vm.regs.as_mut_ptr().wrapping_add(frame.reg_base() as usize);
         let pin = Pin { regs };
         let pc = core::ptr::with_exposed_provenance(code);
@@ -104,14 +108,18 @@ impl Pin {
     }
     #[inline(always)]
     pub(super) fn reg(self, index: usize) -> Value {
-        // SAFETY: frame registers extend to reg_base + max_regs when pushed,
-        // and verify_chunk bounds every operand below max_regs.
+        #[cfg(any(test, debug_assertions))]
+        super::raw_check::check_reg(self.regs, index);
+        // SAFETY: `Pin` is refreshed whenever `vm.regs` grows and `drop_unused_registers` keeps
+        // live frame ranges; `verify_chunk` bounds every register operand below the frame's end.
         unsafe { *self.regs.add(index) }
     }
     #[inline(always)]
     pub(super) fn set_reg(self, index: usize, value: Value) {
-        // SAFETY: frame registers extend to reg_base + max_regs when pushed,
-        // and verify_chunk bounds every operand below max_regs.
+        #[cfg(any(test, debug_assertions))]
+        super::raw_check::check_reg(self.regs, index);
+        // SAFETY: `Pin` is refreshed whenever `vm.regs` grows and `drop_unused_registers` keeps
+        // live frame ranges; `verify_chunk` bounds every register operand below the frame's end.
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
@@ -146,19 +154,12 @@ pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
     unsafe { &*active_chunk_body(vm).ics.as_ptr().add(usize::from(index)) }
 }
 #[inline(always)]
+#[cfg_attr(not(any(test, debug_assertions)), allow(unused_variables))]
 pub(in crate::vm) fn active_chunk_body(vm: &Vm) -> &ChunkBody {
-    debug_assert!(vm.frames.last().is_some_and(|frame| {
-        let addr = super::slot::active_body();
-        addr != 0
-            && frame.body() == addr
-            && vm
-                .chunks
-                .get(frame.chunk())
-                .and_then(|c| c.as_resident())
-                .is_some_and(|body| core::ptr::from_ref(body).addr() == addr)
-    }));
-    // SAFETY: `vm` must be the running one, which the debug_assert above checks; its top
-    // frame pins the boxed `ChunkBody` against eviction, sweep, and clone while borrowed.
+    #[cfg(any(test, debug_assertions))]
+    super::raw_check::check_active_body(vm, super::slot::active_body());
+    // SAFETY: frame switches set `ACTIVE_BODY` from the top frame's resident chunk, and the live
+    // frame pins that boxed `ChunkBody` against eviction, sweep, and `Vm::clone` while borrowed.
     unsafe { &*core::ptr::with_exposed_provenance(super::slot::active_body()) }
 }
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
@@ -764,8 +765,10 @@ pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value>
     }
     let upvals: *const crate::value::UpvalId =
         core::ptr::with_exposed_provenance(super::slot::active_upvals());
-    // SAFETY: `active_upvals` points into the active frame's closure upvalue
-    // vector, refreshed on every frame switch, and the index check bounds it.
+    #[cfg(any(test, debug_assertions))]
+    super::raw_check::check_active_upval(vm, upvals, index);
+    // SAFETY: the live frame roots its closure, pinning its pointer-stable upvalue list against
+    // sweep and trim; frame switches refresh `ACTIVE_UPVALS` and the check above bounds `index`.
     let raw = unsafe { (*upvals.add(index)).raw() };
     let cell = *vm.heap.upvalues.get_raw(raw)?;
     if let Some(value) = cell.closed_value() {
@@ -792,8 +795,10 @@ pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Valu
     }
     let upvals: *const crate::value::UpvalId =
         core::ptr::with_exposed_provenance(super::slot::active_upvals());
-    // SAFETY: `active_upvals` points into the active frame's closure upvalue
-    // vector, refreshed on every frame switch, and the index check bounds it.
+    #[cfg(any(test, debug_assertions))]
+    super::raw_check::check_active_upval(vm, upvals, index);
+    // SAFETY: the live frame roots its closure, pinning its pointer-stable upvalue list against
+    // sweep and trim; frame switches refresh `ACTIVE_UPVALS` and the check above bounds `index`.
     let raw = unsafe { (*upvals.add(index)).raw() };
     let Some(mut cell) = vm.heap.upvalues.get_raw_mut_storing(raw, value) else {
         return false;
