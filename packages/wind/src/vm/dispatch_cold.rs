@@ -108,6 +108,10 @@ impl Pin {
         (pc.addr().wrapping_sub(start) / size_of::<u32>()) as u32
     }
     #[inline(always)]
+    #[allow(
+        unsafe_code,
+        reason = "reads verifier-bounded register slot through active frame pointer"
+    )]
     pub(super) fn reg(self, index: usize) -> Value {
         #[cfg(any(test, debug_assertions))]
         super::raw_check::check_reg(self.regs, index);
@@ -116,6 +120,10 @@ impl Pin {
         unsafe { *self.regs.add(index) }
     }
     #[inline(always)]
+    #[allow(
+        unsafe_code,
+        reason = "writes verifier-bounded register slot through active frame pointer"
+    )]
     pub(super) fn set_reg(self, index: usize, value: Value) {
         #[cfg(any(test, debug_assertions))]
         super::raw_check::check_reg(self.regs, index);
@@ -128,6 +136,10 @@ impl Pin {
         active_chunk_body(vm)
     }
     #[inline(always)]
+    #[allow(
+        unsafe_code,
+        reason = "reads verifier-bounded constant slot from active chunk"
+    )]
     pub(super) fn const_at(self, vm: &Vm, index: usize) -> Value {
         // SAFETY: verify_chunk bounds every const index, and the consts slice
         // stays resident with the body.
@@ -149,6 +161,10 @@ impl Pin {
     }
 }
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "indexes verifier-bounded warmed inline cache slot"
+)]
 pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
     // SAFETY: `active_chunk_body(vm)` pins the running frame's resident `ChunkBody`, while
     // `verify_chunk` and `warm_ics` ensure `index < body.ics.len()` before execution.
@@ -156,6 +172,10 @@ pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
 }
 #[inline(always)]
 #[cfg_attr(not(any(test, debug_assertions)), allow(unused_variables))]
+#[allow(
+    unsafe_code,
+    reason = "reconstructs pinned active ChunkBody reference from exposed address"
+)]
 pub(in crate::vm) fn active_chunk_body(vm: &Vm) -> &ChunkBody {
     #[cfg(any(test, debug_assertions))]
     super::raw_check::check_active_body(vm, super::slot::active_body());
@@ -181,6 +201,10 @@ pub(super) fn fast_get_elem(vm: &Vm, obj: Value, key: Value) -> Option<Value> {
     fast_get_elem_index(vm, obj, index)
 }
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads live object header and inline dense elements through cells pointer"
+)]
 pub(super) fn fast_get_elem_index(vm: &Vm, obj: Value, index: u32) -> Option<Value> {
     let cells = cells(vm);
     let id = obj.as_object()?;
@@ -225,6 +249,10 @@ pub(super) fn fast_set_elem(vm: &mut Vm, target: Value, key: Value, value: Value
     fast_set_elem_index(vm, target, index, value)
 }
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads live object header and inline dense elements through cells pointer"
+)]
 pub(super) fn fast_set_elem_index(vm: &mut Vm, target: Value, index: u32, value: Value) -> bool {
     let cells = cells(vm);
     let Some(id) = target.as_object() else {
@@ -766,6 +794,10 @@ pub(super) fn ext_strict_not_eq(left: Value, right: Value) -> Option<bool> {
     strict_eq_fast(left, right).map(|equal| !equal)
 }
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads verifier-bounded upvalue id from active upvalues pointer"
+)]
 pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value> {
     if index >= super::slot::active_upvals_len() as usize {
         return None;
@@ -796,6 +828,10 @@ pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Op {
     }
 }
 #[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "reads verifier-bounded upvalue id from active upvalues pointer"
+)]
 pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Value) -> bool {
     if index >= super::slot::active_upvals_len() as usize {
         return false;

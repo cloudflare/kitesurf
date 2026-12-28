@@ -813,6 +813,10 @@ impl<'a> Parser<'a> {
             && self.at_contextual("async")
     }
     #[inline(always)]
+    #[allow(
+        unsafe_code,
+        reason = "unchecked UTF-8 slice on lexer-validated byte span"
+    )]
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         let start = span.start as usize;
         let end = span.end as usize;
