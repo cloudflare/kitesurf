@@ -49,7 +49,25 @@ pub(crate) fn add_property(
     flags: PropertyFlags,
     value: Value,
 ) -> Result<(), JsError> {
-    let shape = vm.heap.shape_of(id);
+    let header = vm.heap.header(id);
+    if let Some(next) = vm.heap.shapes.find_transition(header.shape, atom, flags) {
+        return enter_shape_known(vm, id, header, next, value);
+    }
+    add_property_slow(vm, id, header.shape, atom, flags, value)
+}
+
+/// Creates a new transition or spills `id` to a dictionary when no transition exists yet.
+/// Keeping room checks and dictionary conversion cold avoids spills on steady-state adds.
+#[cold]
+#[inline(never)]
+fn add_property_slow(
+    vm: &mut Vm,
+    id: ObjectId,
+    shape: ShapeId,
+    atom: Atom,
+    flags: PropertyFlags,
+    value: Value,
+) -> Result<(), JsError> {
     if vm.heap.shapes.at_capacity_for_room() {
         vm.heap.ensure_shapes_room();
     }

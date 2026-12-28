@@ -329,6 +329,7 @@ impl ShapeTable {
         }
     }
 
+    #[inline]
     pub(crate) fn find_transition(
         &self,
         parent: ShapeId,
@@ -355,7 +356,7 @@ impl ShapeTable {
                     existing_atom == atom && existing_flags == flags.0
                 })
                 .map(|&(_, _, next)| next),
-            Transitions::Table(table) => table.get(&(atom, flags.0)).copied(),
+            Transitions::Table(table) => dict::find_transition_table(table, atom, flags.0),
         }
     }
 
@@ -591,38 +592,19 @@ impl ShapeTable {
         self.transition_bounded(parent, atom, flags)
     }
 
-    /// Like `transition` for a key the program invents: returns `DICT` past the branch limit.
+    /// Reuses an existing transition or creates a bounded one, returning `DICT` past the limits.
+    /// Existing transitions were already admitted, so symbol and branch checks stay on misses.
+    #[inline]
     pub(crate) fn transition_bounded(
         &mut self,
         parent: ShapeId,
         atom: Atom,
         flags: PropertyFlags,
     ) -> ShapeId {
-        if !self.symbol_allowed_in_shape(atom) {
-            return ShapeId::DICT;
-        }
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        let total = self.hot.len();
-        let Some(shape) = self.hot.get(parent.0 as usize) else {
-            return ShapeId::DICT;
-        };
-        let offset = shape.prop_count;
-        let Some(cold) = self.cold.get_mut(parent.0 as usize) else {
-            return ShapeId::DICT;
-        };
-        if matches!(
-            parent,
-            ShapeId::DICT | ShapeId::HOST_OBJ | ShapeId::HOST_FN | ShapeId::PROXY
-        ) || offset >= MAX_SHAPE_PROPS
-            || cold.computed_branches >= MAX_COMPUTED_BRANCHES
-            || total >= MAX_TOTAL_SHAPES
-        {
-            return ShapeId::DICT;
-        }
-        cold.computed_branches += 1;
-        self.add_transition(parent, offset, atom, flags)
+        self.transition_bounded_slow(parent, atom, flags)
     }
 
     /// Returns the shape with all names of `shape` except `atom`, where the later ones have moved

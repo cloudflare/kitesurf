@@ -901,3 +901,55 @@ fn shaped_accessor_pairs_cover_reads_writes_redefines_order_integrity_and_gc() {
         assert_eq!(total(Event::NestedRun) - nested_before, 1);
     }
 }
+
+#[test]
+fn set_elsewhere_overflow_pic_and_proto_assign_invalidate_caches() {
+    let mut engine = Engine::new().expect("engine");
+    let out = run(
+        &mut engine,
+        r#""use strict";
+        function fillNull(o, v) { o.a = v; o.b = v + 1; return o; }
+        let sum = 0;
+        for (let i = 0; i < 8; i++) {
+            const o = fillNull(Object.create(null), i);
+            sum += o.a + o.b;
+        }
+        const sealed = Object.preventExtensions(Object.create(null));
+        let threw = false;
+        try { fillNull(sealed, 1); } catch (e) { threw = e instanceof TypeError; }
+        let setLog = 0;
+        const protoWithSetter = { set a(v) { setLog += v; } };
+        const child = Object.create(protoWithSetter);
+        fillNull(child, 5);
+
+        function setZ(o, v) { o.z = v; }
+        let picSum = 0;
+        for (let i = 0; i < 8; i++) {
+            const o = Object.create(null);
+            if (i & 1) o.x = 1; else o.y = 2;
+            setZ(o, i);
+            picSum += o.z;
+        }
+        const frozenX = Object.create(null);
+        frozenX.x = 1;
+        Object.preventExtensions(frozenX);
+        let picThrew = false;
+        try { setZ(frozenX, 99); } catch (e) { picThrew = e instanceof TypeError; }
+
+        const warm = { k: 0 };
+        Object.assign(warm, { p: 1, q: 2 });
+        const baseProto = { k: 0 };
+        const inst = Object.create(baseProto);
+        function readP(o) { return o.p; }
+        let before = 0;
+        for (let i = 0; i < 6; i++) before += readP(inst) === undefined ? 1 : 0;
+        Object.assign(baseProto, { p: 42, q: 99 });
+        const after = readP(inst);
+
+        [
+            sum, threw, "a" in sealed, setLog, child.b, Object.hasOwn(child, "a"),
+            picSum, picThrew, "z" in frozenX, before, after,
+        ].join(":");"#,
+    );
+    assert_eq!(out, "64:true:false:5:6:false:28:true:false:6:42");
+}

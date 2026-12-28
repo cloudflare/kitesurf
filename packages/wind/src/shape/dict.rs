@@ -8,7 +8,7 @@
 use super::PropertyFlags;
 use crate::atom::Atom;
 use crate::small_map::{CompactIndex, TOMBSTONE_SLOT, TOMB_U32};
-use crate::value::{ShapeId, Value};
+use crate::value::{ShapeId, SymbolId, Value};
 
 /// One insertion-ordered dictionary property entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,12 +74,54 @@ impl super::ShapeTable {
 
     /// Returns whether `atom` may create or reuse a shape without exceeding `MAX_SHAPE_SYMBOLS`.
     /// Non-collectable keys and local symbols already rooted in `self.symbols` are always allowed.
-    #[inline(always)]
+    #[inline]
     pub(super) fn symbol_allowed_in_shape(&self, atom: Atom) -> bool {
         let Some(id) = super::collectable_symbol(atom) else {
             return true;
         };
-        self.symbols.len() < super::MAX_SHAPE_SYMBOLS || self.symbols.contains(&id)
+        self.symbols.len() < super::MAX_SHAPE_SYMBOLS || self.symbol_is_rooted(id)
+    }
+
+    /// Checks `self.symbols` out of line once the symbol cap is reached.
+    /// Keeps `HashSet::contains` out of every shape-transition fast path.
+    #[cold]
+    #[inline(never)]
+    fn symbol_is_rooted(&self, id: SymbolId) -> bool {
+        self.symbols.contains(&id)
+    }
+
+    /// Creates a bounded transition after `find_transition` missed on `parent`.
+    /// Enforces symbol, property-count, branch, and total-shape caps before adding a shape.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn transition_bounded_slow(
+        &mut self,
+        parent: ShapeId,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        if !self.symbol_allowed_in_shape(atom) {
+            return ShapeId::DICT;
+        }
+        let total = self.hot.len();
+        let Some(shape) = self.hot.get(parent.0 as usize) else {
+            return ShapeId::DICT;
+        };
+        let offset = shape.prop_count;
+        let Some(cold) = self.cold.get_mut(parent.0 as usize) else {
+            return ShapeId::DICT;
+        };
+        if matches!(
+            parent,
+            ShapeId::DICT | ShapeId::HOST_OBJ | ShapeId::HOST_FN | ShapeId::PROXY
+        ) || offset >= super::MAX_SHAPE_PROPS
+            || cold.computed_branches >= super::MAX_COMPUTED_BRANCHES
+            || total >= super::MAX_TOTAL_SHAPES
+        {
+            return ShapeId::DICT;
+        }
+        cold.computed_branches += 1;
+        self.add_transition(parent, offset, atom, flags)
     }
 
     #[cfg(test)]
@@ -132,6 +174,18 @@ impl super::ShapeTable {
         self.pending_computed.fill((ShapeId::EMPTY, Atom::INVALID));
         self.pending_next = 0;
     }
+}
+
+/// Looks up a hash-table transition out of line so `find_transition` stays small enough to
+/// inline on the common single- and small-transition paths.
+#[cold]
+#[inline(never)]
+pub(super) fn find_transition_table(
+    table: &hashbrown::HashMap<(Atom, u8), ShapeId, rustc_hash::FxBuildHasher>,
+    atom: Atom,
+    flags: u8,
+) -> Option<ShapeId> {
+    table.get(&(atom, flags)).copied()
 }
 
 impl DictObject {
@@ -200,7 +254,13 @@ impl DictObject {
         if matches!(self.index, CompactIndex::Empty) {
             return self.entries.iter().position(|entry| entry.atom == atom);
         }
-        self.find_slot(atom).map(|(_, position)| position)
+        self.index
+            .find(atom.0, |position| {
+                self.entries
+                    .get(position)
+                    .is_some_and(|entry| entry.atom == atom)
+            })
+            .map(|(_, position)| position)
     }
 
     fn find_slot(&self, atom: Atom) -> Option<(usize, usize)> {
