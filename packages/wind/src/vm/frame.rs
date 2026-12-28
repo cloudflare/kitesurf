@@ -161,7 +161,7 @@ impl FramePtrs {
 
 /// Running JS frame packed into five `u64` words on wasm32 so pushes emit five `i64.store`s
 /// and in-loop returns read callee and caller metadata with minimal explicit bounds checks.
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
     base_ret_flags: u64,
