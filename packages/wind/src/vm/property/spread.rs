@@ -139,7 +139,7 @@ fn copy_plain_overflow(
 }
 
 /// Copies a plain object's default data properties into an empty plain object, minus excluded keys.
-pub(super) fn copy_plain_excluding(
+pub(crate) fn copy_plain_excluding(
     vm: &mut Vm,
     dest: ObjectId,
     source: ObjectId,
