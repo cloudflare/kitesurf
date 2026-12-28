@@ -63,7 +63,7 @@ import { getBlobMimeType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
-const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+const MAX_IMAGE_DATA_PIXELS = 16384 * 16384;
 
 // BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
 // ever-new names would grow the registry forever; past this many buckets the constructor

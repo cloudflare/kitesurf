@@ -164,7 +164,7 @@ function bumpPaintNeutral(nodeId?: number): void {
   } catch {}
 }
 
-const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+const MAX_IMAGE_DATA_PIXELS = 16384 * 16384;
 
 // The renderer clamps a canvas surface to 4096 per axis, so a pattern copy
 // larger than that would be truncated. Those sources keep sampling live.

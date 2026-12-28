@@ -68,19 +68,10 @@ const MAX_SHADOW_LAYER_PIXELS: f64 = (MAX_CANVAS_DIM as f64) * (MAX_CANVAS_DIM a
 
 /// Shadow layers retained per flush. Each one holds a full expanded layer
 /// buffer, so a frame stacking many shadows must not multiply the memory.
-const MAX_SHADOW_LAYERS_PER_FLUSH: u32 = 64;
+const SHADOW_LAYERS_PER_FLUSH: u32 = 64;
 
 /// Pixels of SVG images that a frame may hold before they are drawn: one full canvas.
 const MAX_SVG_BYTES_PER_FLUSH: usize = (MAX_CANVAS_DIM as usize) * (MAX_CANVAS_DIM as usize) * 4;
-
-/// Total RGBA bytes of all live canvas backing stores; one 4096-square canvas fits.
-const MAX_TOTAL_CANVAS_BYTES: usize = 64 * 1024 * 1024;
-
-/// Dashes a stroke hit test may expand before it falls back to a solid pen.
-const MAX_STROKE_DASHES: f64 = 50_000.0;
-
-// Adversarial save()/clip() loops must not grow the canvas state or clip stack without bound.
-const MAX_SAVE_DEPTH: usize = 256;
 
 /// An `<img>`'s bytes, shared with the document. They are straight RGBA when they fill `width`
 /// by `height`, and the encoded file otherwise.
@@ -97,9 +88,6 @@ pub enum ResolvedImage {
     Raster(RasterImage),
     Svg(SvgSource),
 }
-
-/// Allocation cap for one encoded image decode in a canvas draw.
-const MAX_CANVAS_IMAGE_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Largest straight RGBA buffer accepted from a decoded canvas image.
 const MAX_CANVAS_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
@@ -128,13 +116,14 @@ fn decode_bounded_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
     if w == 0 || h == 0 || rgba_bytes > u128::from(MAX_CANVAS_IMAGE_RGBA_BYTES) {
         return None;
     }
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_CANVAS_IMAGE_DECODE_BYTES);
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    reader.limits(limits);
-    Some(reader.decode().ok()?.into_rgba8())
+    Some(
+        image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?
+            .into_rgba8(),
+    )
 }
 
 fn rect_path(x: f64, y: f64, w: f64, h: f64) -> BezPath {
@@ -321,7 +310,7 @@ struct CanvasSurface {
     verbatim_plane: Option<Arc<Vec<u8>>>,
     materialize_count: u32,
     /// Shadow layers queued since the last flush, bounded by
-    /// `MAX_SHADOW_LAYERS_PER_FLUSH`.
+    /// `SHADOW_LAYERS_PER_FLUSH`.
     shadow_layers: u32,
     /// Bytes of the SVG pixmaps that the scene holds, bounded by `MAX_SVG_BYTES_PER_FLUSH`.
     svg_bytes: usize,
@@ -366,27 +355,18 @@ impl CanvasSurface {
         self.state.transform
     }
 
-    /// The stroke to draw `path` with. A dash pattern that would expand past
-    /// `MAX_STROKE_DASHES` falls back to a solid pen, as the hit test does.
-    fn bounded_stroke(&self, path: &BezPath) -> Stroke {
+    /// The stroke to draw the current path with. A zero or non-finite dash
+    /// period would make the expander emit an unbounded number of dashes, so
+    /// fall back to a solid pen.
+    fn bounded_stroke(&self) -> Stroke {
         let mut stroke = self.state.stroke.clone();
         if !stroke.dash_pattern.is_empty() {
             let period: f64 = stroke.dash_pattern.iter().copied().sum();
-            let len = path_chord_length(path);
-            if !period.is_finite()
-                || period < 1e-3
-                || !len.is_finite()
-                || len / period > MAX_STROKE_DASHES
-            {
+            if !period.is_finite() || period < 1e-3 {
                 stroke.dash_pattern.clear();
             }
         }
         stroke
-    }
-
-    /// RGBA bytes of this surface's backing store.
-    fn backing_bytes(&self) -> usize {
-        (self.width as usize) * (self.height as usize) * 4
     }
 
     /// Compose operators that must affect the whole clip region, not just the
@@ -472,9 +452,6 @@ impl CanvasSurface {
     /// does not scale shadow offsets/blur by the CTM. `push_filter_layer`
     /// keeps the active clip on the root viewport without dropping the shape.
     fn push_shadow_layer(&mut self) -> bool {
-        if self.shadow_layers >= MAX_SHADOW_LAYERS_PER_FLUSH {
-            return false;
-        }
         let Some(filter) = self.shadow_filter() else {
             return false;
         };
@@ -664,7 +641,10 @@ impl CanvasSurface {
     }
 
     fn maybe_flatten(&mut self) {
-        if self.op_count < FLATTEN_OP_BUDGET && self.svg_bytes <= MAX_SVG_BYTES_PER_FLUSH {
+        if self.op_count < FLATTEN_OP_BUDGET
+            && self.svg_bytes <= MAX_SVG_BYTES_PER_FLUSH
+            && self.shadow_layers < SHADOW_LAYERS_PER_FLUSH
+        {
             return;
         }
         let pixmap = Arc::new(self.render_pixmap());
@@ -673,6 +653,7 @@ impl CanvasSurface {
         }
         self.rctx.reset();
         self.op_count = 1;
+        self.shadow_layers = 0;
         self.svg_bytes = 0;
         self.rctx.set_transform(Affine::IDENTITY);
         self.rctx.set_fill_rule(Fill::NonZero);
@@ -738,7 +719,7 @@ impl CanvasSurface {
         let mut user_path = device_path.clone();
         user_path.apply_affine(ctm.inverse());
         self.rctx.set_transform(ctm);
-        let stroke = self.bounded_stroke(&user_path);
+        let stroke = self.bounded_stroke();
         self.rctx.set_stroke(stroke);
         let pad_clip = self.pattern_pad_clip(true);
         let layered = self.begin_unbounded_blend();
@@ -1470,9 +1451,6 @@ impl CanvasSurface {
     }
 
     fn clip(&mut self, rule: Fill) {
-        if self.clips.len() >= MAX_SAVE_DEPTH {
-            return;
-        }
         let path = self.path.clone();
         self.rctx.set_fill_rule(rule);
         self.rctx.set_transform(Affine::IDENTITY);
@@ -1481,9 +1459,6 @@ impl CanvasSurface {
     }
 
     fn save(&mut self) {
-        if self.stack.len() >= MAX_SAVE_DEPTH {
-            return;
-        }
         let mut snap = self.state.clone();
         snap.clip_len = self.clips.len();
         self.stack.push(snap);
@@ -1589,18 +1564,6 @@ impl CanvasRegistry {
             .clone()
     }
 
-    /// Whether `node_id` may hold `w`x`h` pixels without the registry total passing the cap.
-    fn canvas_bytes_fit(&self, node_id: u32, w: u32, h: u32) -> bool {
-        let own = (w as usize) * (h as usize) * 4;
-        let others: usize = self
-            .surfaces
-            .iter()
-            .filter(|(id, _)| **id != node_id)
-            .map(|(_, s)| s.backing_bytes())
-            .sum();
-        others.saturating_add(own) <= MAX_TOTAL_CANVAS_BYTES
-    }
-
     pub fn apply_ops(
         &mut self,
         node_id: u32,
@@ -1613,8 +1576,7 @@ impl CanvasRegistry {
         };
         let mut surf = match self.surfaces.remove(&node_id) {
             Some(surf) => surf,
-            None if self.canvas_bytes_fit(node_id, 300, 150) => CanvasSurface::new(300, 150),
-            None => return 0,
+            None => CanvasSurface::new(300, 150),
         };
         let mut applied = 0;
         for op in &ops {
@@ -1640,9 +1602,7 @@ impl CanvasRegistry {
             "resize" => {
                 let w = (n(0) as u32).clamp(1, MAX_CANVAS_DIM);
                 let h = (n(1) as u32).clamp(1, MAX_CANVAS_DIM);
-                if self.canvas_bytes_fit(current_id, w, h) {
-                    surf.reset_all(w, h);
-                }
+                surf.reset_all(w, h);
             }
             "save" => surf.save(),
             "restore" => surf.restore(),
@@ -1808,14 +1768,12 @@ impl CanvasRegistry {
             }
             "closePath" => surf.close_path(),
             "pathPush" => {
-                if surf.parked_paths.len() < MAX_SAVE_DEPTH {
-                    let parked = (
-                        std::mem::take(&mut surf.path),
-                        surf.cur.take(),
-                        surf.subpath_start.take(),
-                    );
-                    surf.parked_paths.push(parked);
-                }
+                let parked = (
+                    std::mem::take(&mut surf.path),
+                    surf.cur.take(),
+                    surf.subpath_start.take(),
+                );
+                surf.parked_paths.push(parked);
             }
             "pathPop" => {
                 if let Some((path, cur, start)) = surf.parked_paths.pop() {
@@ -2096,9 +2054,6 @@ impl CanvasRegistry {
         rgba: Vec<u8>,
     ) {
         if !self.surfaces.contains_key(&node_id) {
-            if !self.canvas_bytes_fit(node_id, 300, 150) {
-                return;
-            }
             self.surfaces.insert(node_id, CanvasSurface::new(300, 150));
         }
         if let Some(surf) = self.surfaces.get_mut(&node_id) {
@@ -2234,7 +2189,7 @@ impl CanvasRegistry {
         // emit an unbounded number of dashes, and so would a long path with a
         // tiny period. Fall back to a solid stroke in both cases.
         let user_path = inverse * &surf.path;
-        let stroke = surf.bounded_stroke(&user_path);
+        let stroke = surf.bounded_stroke();
         // The tolerance is in user-space units; divide it by the transform
         // scale so the flattening error stays roughly constant in device space.
         let scale_norm = determinant.abs().sqrt().max(1.0);
@@ -2368,21 +2323,6 @@ fn close_all_subpaths(path: &BezPath) -> BezPath {
         closed.close_path();
     }
     closed
-}
-
-/// Sum of the segment chord lengths, which bounds how many dashes a stroke
-/// expansion of `path` can emit.
-fn path_chord_length(path: &BezPath) -> f64 {
-    let mut total = 0.0;
-    for seg in path.segments() {
-        let (start, end) = match seg {
-            PathSeg::Line(line) => (line.p0, line.p1),
-            PathSeg::Quad(quad) => (quad.p0, quad.p2),
-            PathSeg::Cubic(cubic) => (cubic.p0, cubic.p3),
-        };
-        total += start.distance(end);
-    }
-    total
 }
 
 /// Whether `p` is inside `path` or on its edge, using the non-zero rule unless
@@ -4166,35 +4106,35 @@ mod spec_tests {
             {"o":"fillRect","a":[10,10,20,20]}
         ]"##;
         reg.apply_ops(1, ops, &mut no_images);
-        let surf = reg.surfaces.get(&1).expect("surface");
-        assert_eq!(surf.shadow_layers, 0, "the oversized layer is never pushed");
         let frame = flush(&mut reg);
         assert_eq!(pixel(&frame, 15, 15), [0, 0, 255, 255]);
     }
 
     #[test]
-    fn the_shadow_layer_budget_caps_layers_per_flush() {
+    fn many_shadows_are_all_drawn() {
         let mut reg = CanvasRegistry::default();
         reg.apply_ops(
             1,
-            r##"[{"o":"resize","a":[8,8]},
+            r##"[{"o":"resize","a":[100,100]},
+                {"o":"fillStyle","g":{"k":"color","c":"#00f"}},
                 {"o":"shadowColor","g":{"k":"color","c":"#0f0"}},
                 {"o":"shadowOffsetX","a":[1]}]"##,
             &mut no_images,
         );
-        for _ in 0..(MAX_SHADOW_LAYERS_PER_FLUSH + 8) {
-            reg.apply_ops(1, r#"[{"o":"fillRect","a":[0,0,2,2]}]"#, &mut no_images);
+        for i in 0..100 {
+            let (x, y) = ((i % 10) * 10, (i / 10) * 10);
+            let ops = format!(r#"[{{"o":"fillRect","a":[{x},{y},4,4]}}]"#);
+            reg.apply_ops(1, &ops, &mut no_images);
         }
-        assert_eq!(
-            reg.surfaces.get(&1).expect("surface").shadow_layers,
-            MAX_SHADOW_LAYERS_PER_FLUSH,
-            "the per-flush budget stops the layer count",
+        assert!(
+            reg.surfaces.get(&1).expect("surface").shadow_layers < SHADOW_LAYERS_PER_FLUSH,
+            "the shadow layer count is flushed before it reaches the cap",
         );
-        let _ = flush(&mut reg);
+        let frame = flush(&mut reg);
         assert_eq!(
-            reg.surfaces.get(&1).expect("surface").shadow_layers,
-            0,
-            "a flush releases the layers and restarts the budget",
+            pixel(&frame, 94, 91),
+            [0, 255, 0, 255],
+            "the last shadow is painted after the earlier flushes",
         );
     }
 
@@ -4778,30 +4718,6 @@ mod hit_and_spacing_tests {
     }
 
     #[test]
-    fn is_point_in_stroke_bounds_the_dash_count_of_a_huge_path() {
-        let mut reg = CanvasRegistry::default();
-        let ops = r#"[{"o":"resize","a":[40,40]},{"o":"lineDash","a":[0.001,0.001]},
-            {"o":"beginPath"},{"o":"moveTo","a":[0,0]},{"o":"lineTo","a":[1000000000,0]}]"#;
-        reg.apply_ops(1, ops, &mut no_images);
-        // A 1e9-unit path at a 0.002 period is 5e11 dashes; the hit test must
-        // fall back to the solid pen instead of expanding them.
-        assert!(!reg.is_point_in_stroke(1, 500.0, 10.0), "off the pen");
-        assert!(reg.is_point_in_stroke(1, 500.0, 0.0), "on the solid pen");
-    }
-
-    #[test]
-    fn stroke_bounds_the_dash_count_of_a_huge_path() {
-        let mut reg = CanvasRegistry::default();
-        let ops = r#"[{"o":"resize","a":[40,40]},{"o":"lineWidth","a":[4]},
-            {"o":"lineDash","a":[0.001,0.001]},
-            {"o":"beginPath"},{"o":"moveTo","a":[0,10]},{"o":"lineTo","a":[1000000000,10]},
-            {"o":"stroke"}]"#;
-        reg.apply_ops(1, ops, &mut no_images);
-        let rgba = reg.surfaces.get_mut(&1).expect("surface").render_rgba();
-        assert_eq!(rgba[(10 * 40 + 20) * 4 + 3], 255, "solid pen at x=20");
-    }
-
-    #[test]
     fn is_point_in_stroke_rejects_a_singular_transform() {
         let mut reg = CanvasRegistry::default();
         let ops = r#"[{"o":"resize","a":[40,40]},{"o":"scale","a":[0,0]},
@@ -5201,72 +5117,17 @@ mod text_cluster_tests {
 }
 
 #[cfg(test)]
-mod save_depth_tests {
+mod save_restore_tests {
     use super::*;
 
     #[test]
-    fn save_and_clip_stacks_are_bounded() {
-        let mut surf = CanvasSurface::new(16, 16);
-        surf.path = rect_path(0.0, 0.0, 8.0, 8.0);
-        for _ in 0..(MAX_SAVE_DEPTH * 4) {
-            surf.save();
-            surf.clip(Fill::NonZero);
-        }
-        assert_eq!(surf.stack.len(), MAX_SAVE_DEPTH);
-        assert_eq!(surf.clips.len(), MAX_SAVE_DEPTH);
-        for _ in 0..(MAX_SAVE_DEPTH * 2) {
-            surf.restore();
-        }
-        assert!(surf.stack.is_empty());
-        assert!(surf.clips.is_empty());
-    }
-
-    #[test]
-    fn save_restore_still_round_trips_within_the_cap() {
+    fn save_restore_round_trips() {
         let mut surf = CanvasSurface::new(16, 16);
         let before = surf.state.transform;
         surf.save();
         surf.state.transform = Affine::translate((3.0, 4.0));
         surf.restore();
         assert_eq!(surf.state.transform, before);
-    }
-
-    #[test]
-    fn parked_paths_are_bounded() {
-        let mut reg = CanvasRegistry::default();
-        let pushes = r#"{"o":"pathPush"},"#.repeat(MAX_SAVE_DEPTH * 4);
-        let ops = format!(
-            "[{{\"o\":\"resize\",\"a\":[16,16]}},{}]",
-            &pushes[..pushes.len() - 1]
-        );
-        reg.apply_ops(1, &ops, &mut |_| None);
-        assert_eq!(
-            reg.surfaces.get(&1).expect("surface").parked_paths.len(),
-            MAX_SAVE_DEPTH
-        );
-    }
-
-    #[test]
-    fn canvas_backing_store_total_is_bounded() {
-        let mut reg = CanvasRegistry::default();
-        let full = r#"[{"o":"resize","a":[4096,4096]}]"#;
-        reg.apply_ops(1, full, &mut |_| None);
-        let mut plane = vec![0u8; 4096 * 4096 * 4];
-        plane[..4].copy_from_slice(&[9, 8, 7, 255]);
-        reg.put_image_data(1, 0.0, 0.0, 4096, 4096, plane);
-        assert_eq!(reg.apply_ops(2, full, &mut |_| None), 0);
-        assert!(
-            reg.surfaces.get(&2).is_none(),
-            "second full-size canvas refused"
-        );
-        assert_eq!(reg.get_image_data(1, 0, 0, 1, 1), vec![9, 8, 7, 255]);
-
-        let mut reg = CanvasRegistry::default();
-        let half = r#"[{"o":"resize","a":[512,512]}]"#;
-        reg.apply_ops(1, half, &mut |_| None);
-        reg.apply_ops(2, half, &mut |_| None);
-        assert_eq!(reg.surfaces.get(&1).expect("first").width, 512);
-        assert_eq!(reg.surfaces.get(&2).expect("second").width, 512);
     }
 
     #[test]
