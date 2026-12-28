@@ -83,6 +83,11 @@ impl CompiledPattern {
         self.fast_ascii
     }
 
+    #[inline(always)]
+    pub(super) fn fast_ascii_ref(&self) -> Option<&FastAsciiClass> {
+        self.fast_ascii.as_ref()
+    }
+
     fn exec_view_with_scratch(
         &self,
         text: TextView<'_>,
@@ -157,12 +162,7 @@ impl CompiledPattern {
             let Some(matched) = matched else {
                 return Ok(None);
             };
-            super::legacy::record_captures(
-                vm,
-                input,
-                (matched.range.start, matched.range.end),
-                super::legacy::CaptureSpans::U32(&matched.captures),
-            );
+            super::legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
             return Ok(Some(matched.range));
         }
         let mut guard = ScratchGuard::take();
@@ -175,12 +175,7 @@ impl CompiledPattern {
         let Some(range) = range else {
             return Ok(None);
         };
-        super::legacy::record_captures(
-            vm,
-            input,
-            (range.start as u32, range.end as u32),
-            super::legacy::CaptureSpans::Usize(guard.get_mut().captures()),
-        );
+        super::legacy::record_scratch(vm, input, &range, guard.get_mut().captures());
         Ok(Some(range.start as u32..range.end as u32))
     }
 
@@ -260,12 +255,7 @@ impl CompiledPattern {
         if self.own.is_some() || (!ranges_only && !self.simple) {
             let found = self.exec_all_fuel(vm, input)?;
             if let Some(last) = found.last() {
-                super::legacy::record_captures(
-                    vm,
-                    input,
-                    (last.range.start, last.range.end),
-                    super::legacy::CaptureSpans::U32(&last.captures),
-                );
+                super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
             }
             return Ok(if found.is_empty() {
                 GlobalMatches::Empty
@@ -317,22 +307,17 @@ impl CompiledPattern {
             GlobalMatches::Empty => {}
             GlobalMatches::Ranges(ranges) => {
                 if let Some(last) = ranges.last() {
-                    super::legacy::record_captures(
+                    super::legacy::record_scratch(
                         vm,
                         input,
-                        (last.start, last.end),
-                        super::legacy::CaptureSpans::Usize(scratch.captures()),
+                        &(last.start as usize..last.end as usize),
+                        scratch.captures(),
                     );
                 }
             }
             GlobalMatches::Full(found) => {
                 if let Some(last) = found.last() {
-                    super::legacy::record_captures(
-                        vm,
-                        input,
-                        (last.range.start, last.range.end),
-                        super::legacy::CaptureSpans::U32(&last.captures),
-                    );
+                    super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
                 }
             }
         }
@@ -869,6 +854,40 @@ pub(super) const ASCII_HANDLE_MISS: u64 = u64::MAX - 2;
 pub(super) const ASCII_EXHAUSTED: u64 = u64::MAX - 3;
 pub(super) const ASCII_HAS_CAPTURES: u64 = 1u64 << 63;
 
+#[cold]
+#[inline(never)]
+fn reset_scratch(scratch: &mut regress::MatchScratch) {
+    *scratch = regress::MatchScratch::default();
+}
+
+/// Runs capture-free fast ASCII classes out of line so non-fast patterns in
+/// `exec_ascii_cached` keep zero stack stores and no scratch-reset frame.
+#[inline(never)]
+fn exec_fast_ascii_cached(
+    fast: &FastAsciiClass,
+    bytes: &[u8],
+    start: u32,
+    fuel: &mut u64,
+    rem: &mut u64,
+    scratch: &mut regress::MatchScratch,
+) -> u64 {
+    let from = start as usize;
+    let scanned = bytes.len().saturating_sub(from);
+    let (fuel_val, rem_val) = (*fuel, *rem);
+    if fuel_val != u64::MAX
+        && !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, scanned.max(1) as u64)
+    {
+        return ASCII_EXHAUSTED;
+    }
+    if !scratch.captures().is_empty() {
+        reset_scratch(scratch);
+    }
+    let Some(range) = fast.find_first(bytes, from) else {
+        return ASCII_NO_MATCH;
+    };
+    (range.start as u64) | ((range.end as u64) << 32)
+}
+
 /// Runs a cached simple ASCII match and charges regex fuel inline when bounded.
 /// Returns a packed range or an `ASCII_*` sentinel, leaving fuel untouched on exhaustion.
 #[inline(never)]
@@ -909,26 +928,12 @@ pub(super) fn exec_ascii_cached(
             *last_slot = slot as u32;
             entry.used = *tick;
         }
-        let (fuel_val, rem_val) = (*fuel, *rem);
-        if let Some(fast) = entry.compiled.fast_ascii()
+        if let Some(fast) = entry.compiled.fast_ascii_ref()
             && fast.supports_capture_free()
         {
-            let bytes = text.as_bytes();
-            let from = start as usize;
-            let scanned = bytes.len().saturating_sub(from);
-            if fuel_val != u64::MAX
-                && !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, scanned.max(1) as u64)
-            {
-                return ASCII_EXHAUSTED;
-            }
-            if !scratch.captures().is_empty() {
-                *scratch = regress::MatchScratch::default();
-            }
-            let Some(range) = fast.find_first(bytes, from) else {
-                return ASCII_NO_MATCH;
-            };
-            return (range.start as u64) | ((range.end as u64) << 32);
+            return exec_fast_ascii_cached(fast, text.as_bytes(), start, fuel, rem, scratch);
         }
+        let (fuel_val, rem_val) = (*fuel, *rem);
         let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
         let (found, used, exhausted) = entry
             .compiled

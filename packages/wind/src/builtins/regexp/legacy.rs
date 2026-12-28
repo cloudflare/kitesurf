@@ -231,41 +231,14 @@ pub(super) fn record_match_only(vm: &mut Vm, input: Sid, start: u32, end: u32) {
     pending.end = end;
 }
 
-/// The capture spans recorded into the legacy static slots.
-#[derive(Clone, Copy)]
-pub(super) enum CaptureSpans<'a> {
-    U32(&'a [Option<Range<u32>>]),
-    Usize(&'a [Option<Range<usize>>]),
-    Direct {
-        count: usize,
-        last_paren: Option<(u32, u32)>,
-        caps: &'a [Option<(u32, u32)>],
-    },
-}
-
-#[optimize(size)]
-pub(super) fn record_captures(vm: &mut Vm, input: Sid, whole: (u32, u32), spans: CaptureSpans<'_>) {
-    let (count, last_paren) = match spans {
-        CaptureSpans::U32(captures) => (
-            captures.len(),
-            captures
-                .last()
-                .and_then(|capture| capture.as_ref().map(|r| (r.start, r.end))),
-        ),
-        CaptureSpans::Usize(captures) => (
-            captures.len(),
-            captures
-                .last()
-                .and_then(|capture| capture.as_ref().map(|r| (r.start as u32, r.end as u32))),
-        ),
-        CaptureSpans::Direct {
-            count, last_paren, ..
-        } => (count, last_paren),
-    };
-    if count == 0 {
-        record_match_only(vm, input, whole.0, whole.1);
-        return;
-    }
+fn write_slots(
+    vm: &mut Vm,
+    input: Sid,
+    whole: (u32, u32),
+    last_paren: Option<(u32, u32)>,
+    count: usize,
+    mut capture: impl FnMut(usize) -> Option<(u32, u32)>,
+) {
     let Some(elements) = state_elements(vm) else {
         return;
     };
@@ -294,21 +267,81 @@ pub(super) fn record_captures(vm: &mut Vm, input: Sid, whole: (u32, u32), spans:
     slots[SPAN_PAREN] = V::from_i32(start as i32);
     slots[SPAN_PAREN + 1] = V::from_i32(end as i32);
     for index in 0..groups {
-        let capture = match spans {
-            CaptureSpans::U32(captures) => captures
-                .get(index)
-                .and_then(|capture| capture.as_ref())
-                .map(|r| (r.start, r.end)),
-            CaptureSpans::Usize(captures) => captures
-                .get(index)
-                .and_then(|capture| capture.as_ref())
-                .map(|r| (r.start as u32, r.end as u32)),
-            CaptureSpans::Direct { caps, .. } => caps.get(index).copied().flatten(),
-        };
-        let (start, end) = capture.unwrap_or((0, 0));
+        let (start, end) = capture(index).unwrap_or((0, 0));
         let slot = SPAN_CAPTURES + 2 * index;
         slots[slot] = V::from_i32(start as i32);
         slots[slot + 1] = V::from_i32(end as i32);
+    }
+}
+
+pub(super) fn record_plain(
+    vm: &mut Vm,
+    input: Sid,
+    range: Range<u32>,
+    captures: &[Option<Range<u32>>],
+) {
+    if captures.is_empty() {
+        record_match_only(vm, input, range.start, range.end);
+        return;
+    }
+    let pair = |r: &Range<u32>| (r.start, r.end);
+    let last = captures.last().and_then(|c| c.as_ref().map(pair));
+    write_slots(vm, input, pair(&range), last, captures.len(), |i| {
+        captures[i].as_ref().map(pair)
+    });
+}
+
+pub(super) fn record_scratch(
+    vm: &mut Vm,
+    input: Sid,
+    range: &Range<usize>,
+    captures: &[Option<Range<usize>>],
+) {
+    if captures.is_empty() {
+        record_match_only(vm, input, range.start as u32, range.end as u32);
+        return;
+    }
+    let pair = |r: &Range<usize>| (r.start as u32, r.end as u32);
+    let last = captures.last().and_then(|c| c.as_ref().map(pair));
+    write_slots(vm, input, pair(range), last, captures.len(), |i| {
+        captures[i].as_ref().map(pair)
+    });
+}
+
+/// Records legacy statics from pre-copied stack spans after a direct replace loop.
+/// Kept single-caller so it inlines into `replace_cached` without enum dispatch.
+pub(super) fn record_direct_captures(
+    vm: &mut Vm,
+    input: Sid,
+    whole: (u32, u32),
+    last_paren: Option<(u32, u32)>,
+    count: usize,
+    caps: &[Option<(u32, u32)>],
+) {
+    if count == 0 {
+        record_match_only(vm, input, whole.0, whole.1);
+        return;
+    }
+    write_slots(vm, input, whole, last_paren, count, |i| {
+        caps.get(i).copied().flatten()
+    });
+}
+
+pub(super) fn record_scratch_id(
+    vm: &mut Vm,
+    rx_id: Oid,
+    input: Sid,
+    range: &Range<usize>,
+    captures: &[Option<Range<usize>>],
+) {
+    if vm.heap.proto_of(rx_id) == vm.intrinsics.regexp_proto {
+        record_scratch(vm, input, range, captures);
+    }
+}
+
+pub(super) fn record_match_id(vm: &mut Vm, rx_id: Oid, input: Sid, matched: &RegExpMatch) {
+    if vm.heap.proto_of(rx_id) == vm.intrinsics.regexp_proto {
+        record_plain(vm, input, matched.range.clone(), &matched.captures);
     }
 }
 
