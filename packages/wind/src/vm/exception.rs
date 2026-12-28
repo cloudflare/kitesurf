@@ -44,6 +44,40 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
         ErrorKind::EvalError => vm.intrinsics.eval_error_proto,
         ErrorKind::AggregateError | ErrorKind::InternalError => vm.intrinsics.error_proto,
     };
+    let needs_name = matches!(
+        error.kind,
+        ErrorKind::AggregateError | ErrorKind::InternalError
+    );
+    let direct_msg = if !needs_name && !error.message.is_empty() {
+        let sid = vm.heap.strings.intern_str(&error.message);
+        vm.root_temp(Value::from_string(sid));
+        Some(sid)
+    } else {
+        None
+    };
+    if let Some(id) = proto
+        .and_then(|proto_id| crate::builtins::error::stack::alloc_error(vm, proto_id, direct_msg))
+    {
+        if needs_name {
+            let label = ERROR_LABELS[error.kind as usize];
+            let name_atom = vm.atoms.intern("name");
+            let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));
+            vm.root_temp(name);
+            let _ = crate::builtins::object::define_data(vm, id, name_atom, name, HIDDEN);
+        }
+        if needs_name && !error.message.is_empty() {
+            let atom = vm.atoms.intern("message");
+            let text = error.message.clone();
+            let message = Value::from_string(vm.heap.strings.intern_str(&text));
+            vm.root_temp(message);
+            let _ = crate::builtins::object::define_data(vm, id, atom, message, HIDDEN);
+            if let Some(text) = message.as_string() {
+                crate::builtins::error::stack::set_message(vm, id, text);
+            }
+        }
+        vm.exit_roots(base);
+        return Value::from_object(id);
+    }
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = ShapeId::EMPTY;
     header.proto = proto;
@@ -52,10 +86,7 @@ fn make_error_value(vm: &mut Vm, error: &JsError) -> Value {
     vm.root_temp(value);
     crate::builtins::error::stack::capture(vm, id);
     // The prototype of the other kinds has their name.
-    if matches!(
-        error.kind,
-        ErrorKind::AggregateError | ErrorKind::InternalError
-    ) {
+    if needs_name {
         let label = ERROR_LABELS[error.kind as usize];
         let name_atom = vm.atoms.intern("name");
         let name = Value::from_string(vm.heap.strings.intern_latin1(label.as_bytes()));

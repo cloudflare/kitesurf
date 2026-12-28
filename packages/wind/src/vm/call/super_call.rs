@@ -31,6 +31,7 @@ mod builtin;
 mod bound;
 pub(super) use bound::construct_bound_slow;
 pub(in crate::vm::call) use builtin::alloc_class0_payload;
+pub(in crate::vm::call) use builtin::construct_direct_error;
 pub(crate) use builtin::construct_native_with_shim;
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.

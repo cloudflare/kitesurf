@@ -89,7 +89,6 @@ pub(super) struct AccessorEntry {
     pub(super) trivial_data: u64,
     pub(super) target: Option<FastTarget>,
 }
-
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::size_of::<AccessorEntry>() <= 64);
 
@@ -603,6 +602,8 @@ pub(crate) fn record_accessor(
         }
         let flags = ACCESSOR_OWN | if is_setter { ACCESSOR_SETTER } else { 0 };
         (id, vm.heap.shapes.own_accessor_epoch(), flags)
+    } else if header.shape.is_dynamic() && vm.heap.shapes.lookup(header.shape, atom).is_some() {
+        return None;
     } else {
         let start = header.proto?;
         let (key, payload) = probe_entry(vm, start, atom, false)?;
@@ -891,9 +892,10 @@ pub(super) fn own_property(vm: &Vm, id: ObjectId, header: ObjHeader, atom: Atom)
 /// shapes it has met before.
 fn own_property_again(vm: &mut Vm, id: ObjectId, header: ObjHeader, atom: Atom) -> Own {
     let own = match place(vm, header.shape, atom) {
-        Some(slot) if !slot.flags.is_accessor() => {
-            let value = read_own_slot(vm, id, header, slot.offset);
-            Some((slot.flags, value, Value::UNDEFINED))
+        Some(slot) => {
+            let raw = read_own_slot(vm, id, header, slot.offset);
+            let (get, set) = crate::vm::property::read_shaped_accessor(vm, slot.flags, raw);
+            Some((slot.flags, get, set))
         }
         None if header.shape.is_dynamic() => None,
         _ => own_private(vm, id, atom),
@@ -948,8 +950,6 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
     if computes_properties(header) || creates_on_first_use(vm, header, atom) {
         return None;
     }
-    // An object with an accessor of its own is a dictionary. Its entry is all there is to know, and
-    // the general search takes longer than most getters. A function can hide its `prototype`.
     if header.shape == ShapeId::DICT && atom != vm.atom_prototype {
         let dict = vm.heap.dicts.get_raw(header.aux);
         if let Some(entry) = dict.and_then(|dict| dict.get(atom)) {
@@ -959,7 +959,7 @@ pub(crate) fn accessor(vm: &mut Vm, id: ObjectId, atom: Atom, any_shape: bool) -
                 setter: entry.setter,
             });
         }
-    } else if any_shape || header.shape == ShapeId::DICT {
+    } else if any_shape || header.shape == ShapeId::DICT || header.shape.is_dynamic() {
         match own_property_again(vm, id, header, atom) {
             Own::Found(Found::Accessor(accessor)) => return Some(accessor),
             Own::Found(Found::Data(_)) | Own::Other => return None,
