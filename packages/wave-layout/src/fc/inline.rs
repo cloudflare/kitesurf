@@ -2919,13 +2919,13 @@ fn find_language<'a>(
     } else {
         flat_parent(doc, node)?
     };
-    if let Some(answer) = cache.get(start) {
-        return answer;
-    }
-    let mut walked = [None; 8];
+    let mut walked = [None; 4];
     let mut count = 0usize;
     let mut node = start;
     let answer = loop {
+        if let Some(known) = cache.get(node) {
+            break known;
+        }
         if let Some(slot) = walked.get_mut(count) {
             *slot = Some(node);
             count += 1;
@@ -2939,7 +2939,8 @@ fn find_language<'a>(
             None => break None,
         }
     };
-    for visited in walked.iter().take(count).flatten() {
+    // The nearest nodes go in last: the next text is most likely to share one of them.
+    for visited in walked.iter().take(count).rev().flatten() {
         cache.put(*visited, answer);
     }
     answer
