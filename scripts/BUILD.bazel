@@ -167,6 +167,13 @@ js_binary(
 )
 
 js_binary(
+    name = "realm_image",
+    entry_point = "realm-image.mjs",
+    node_options = ["--experimental-wasm-exnref"],
+    visibility = ["//visibility:public"],
+)
+
+js_binary(
     name = "e2e_fixtures",
     data = [
         "//packages/engine:package_json",

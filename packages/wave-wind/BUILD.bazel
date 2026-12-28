@@ -1,6 +1,7 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library")
+load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
+load("//bazel:paths.bzl", "bin_relative", "exec_path")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
 exports_files(
@@ -80,7 +81,7 @@ rust_shared_library(
     # Stock prebuilt std is panic=abort: no Wasm EH tags or unwind landing pads.
     platform = "//bazel/rust:wasm32_scene_host",
     rustc_flags = [
-        "-Copt-level=s",
+        "-Copt-level=3",
         "-Ctarget-feature=+simd128,+relaxed-simd,+bulk-memory,+nontrapping-fptoint,+sign-ext",
         "-Clink-arg=--export-table",
         "-Clink-arg=--growable-table",
@@ -94,9 +95,9 @@ rust_shared_library(
 # 203 KB `__wasm_bindgen_unstable` section. Strip both before wasm-opt so it can drop unreachable
 # code, and drop metadata sections the runtime never reads.
 genrule(
-    name = "wave_wind_wasm",
+    name = "wave_wind_wasm_opt",
     srcs = [":wave_wind_wasm_raw"],
-    outs = ["wave_wind.wasm"],
+    outs = ["wave_wind.opt.wasm"],
     cmd = """
         $(execpath @python_3_11//:python3) - $(location :wave_wind_wasm_raw) $@.stripped <<'PY'
 import sys
@@ -187,6 +188,25 @@ PY
         "@python_3_11//:python3",
         "@python_3_11//:files",
     ],
+)
+
+js_run_binary(
+    name = "wave_wind_wasm",
+    srcs = [":wave_wind_wasm_opt"],
+    outs = ["wave_wind.wasm"],
+    args = [
+        "--in",
+        exec_path(":wave_wind_wasm_opt"),
+        "--out",
+        bin_relative("packages/wave-wind/wave_wind.wasm"),
+        "--export",
+        "ww_prepare_realm",
+    ],
+    exec_properties = RUST,
+    mnemonic = "WasmRealmImage",
+    progress_message = "Snapshotting prepared realm image into wave_wind",
+    tags = ["manual"],
+    tool = "//scripts:realm_image",
     visibility = ["//visibility:public"],
 )
 

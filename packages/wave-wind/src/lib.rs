@@ -576,7 +576,16 @@ pub struct PageMetrics {
 impl WaveWindEngine {
     /// Creates a fresh Wind realm with all Rust DOM Traits + Web APIs installed directly on Wind.
     pub fn new(width: f32, height: f32) -> Result<Self, JsError> {
-        let mut realm = Realm::new()?;
+        Self::from_realm(Realm::new()?, width, height)
+    }
+
+    /// Creates an unprimed realm for build-time memory snapshotting so runtime `ww_init`
+    /// still triggers V8 Liftoff->TurboFan tier-up of `Vm::run_u32`.
+    fn new_for_snapshot(width: f32, height: f32) -> Result<Self, JsError> {
+        Self::from_realm(Realm::new_unshared()?, width, height)
+    }
+
+    fn from_realm(mut realm: Realm, width: f32, height: f32) -> Result<Self, JsError> {
         let state = Rc::new(RefCell::new(WaveWindState::new(
             &mut realm.vm,
             width,
@@ -1293,6 +1302,7 @@ impl WaveWindEngine {
 
 thread_local! {
     static WASM_ENGINE: RefCell<Option<WaveWindEngine>> = const { RefCell::new(None) };
+    static WASM_PREPARED_ENGINE: RefCell<Option<WaveWindEngine>> = const { RefCell::new(None) };
     static WASM_LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WASM_PARSE_STREAM: RefCell<Option<PendingParse>> = const { RefCell::new(None) };
     static LAST_RECORDED_SCENE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1460,6 +1470,27 @@ pub extern "C" fn ww_alloc_peak_bytes() -> usize {
     }
 }
 
+/// Builds and caches a clean prepared engine for build-time Wasm memory snapshotting.
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_prepare_realm() -> i32 {
+    WASM_PREPARED_ENGINE.with(|cell| {
+        if cell.borrow().is_some() {
+            return 1;
+        }
+        match WaveWindEngine::new_for_snapshot(1280.0, 720.0) {
+            Ok(mut engine) => {
+                let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+                let _guard = StateGuard::enter(&engine.state);
+                let _ = engine.realm.vm.collect_garbage(&mut host);
+                drop(_guard);
+                *cell.borrow_mut() = Some(engine);
+                1
+            }
+            Err(_) => 0,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
     // Drop the previous engine before constructing the new one so peak memory never holds
@@ -1467,6 +1498,20 @@ pub extern "C" fn ww_init(width: f32, height: f32) -> i32 {
     WASM_ENGINE.with(|cell| *cell.borrow_mut() = None);
     WASM_PARSE_STREAM.with(|slot| *slot.borrow_mut() = None);
     WASM_LAST_RESULT.with(|r| *r.borrow_mut() = Vec::new());
+    if let Some(mut engine) = WASM_PREPARED_ENGINE.with(|cell| cell.borrow_mut().take()) {
+        // Kick V8 Liftoff->TurboFan tier-up of `run_u32` now that bootstrap JS was skipped.
+        engine.realm.vm.prime_interpreter();
+        let mut s = engine.state.borrow_mut();
+        let mut vp = s.page.doc.viewport();
+        if vp.width != width || vp.height != height {
+            vp.width = width;
+            vp.height = height;
+            s.page.doc.set_viewport(vp);
+        }
+        drop(s);
+        WASM_ENGINE.with(|cell| *cell.borrow_mut() = Some(engine));
+        return 0;
+    }
     match WaveWindEngine::new(width, height) {
         Ok(engine) => {
             WASM_ENGINE.with(|cell| *cell.borrow_mut() = Some(engine));
@@ -2195,5 +2240,25 @@ setTimeout(function(){ window.__shortFired = true; }, 10);
             )
             .expect("nomodule check");
         assert_eq!(result, "u,true,u,true,u,u");
+    }
+
+    #[test]
+    fn prepared_realm_fast_path_updates_viewport_and_falls_back_on_reinit() {
+        assert_eq!(ww_prepare_realm(), 1);
+        assert_eq!(ww_prepare_realm(), 1);
+        assert_eq!(ww_init(800.0, 600.0), 0);
+        WASM_ENGINE.with(|cell| {
+            let guard = cell.borrow();
+            let eng = guard.as_ref().expect("engine initialized");
+            let vp = eng.state.borrow().page.doc.viewport();
+            assert_eq!((vp.width, vp.height), (800.0, 600.0));
+        });
+        assert_eq!(ww_init(640.0, 480.0), 0);
+        WASM_ENGINE.with(|cell| {
+            let guard = cell.borrow();
+            let eng = guard.as_ref().expect("engine re-initialized");
+            let vp = eng.state.borrow().page.doc.viewport();
+            assert_eq!((vp.width, vp.height), (640.0, 480.0));
+        });
     }
 }
