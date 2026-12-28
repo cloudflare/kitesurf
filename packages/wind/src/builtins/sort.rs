@@ -211,6 +211,40 @@ pub(crate) fn sort_f64_numeric(data: &mut [f64], descending: bool) {
     });
 }
 
+/// Sorts boxed `i32` values in place without allocating scratch storage for `PackedValues`.
+/// Every `is_i32` slot with the same value shares identical bits, so unstable sort is exact.
+#[inline(never)]
+pub(crate) fn sort_values_i32_numeric(data: &mut [Value], descending: bool) {
+    debug_assert!(data.iter().all(|value| value.is_i32()));
+    data.sort_unstable_by_key(|left| left.as_i32_unchecked());
+    if descending {
+        data.reverse();
+    }
+}
+
+/// Stably sorts boxed finite numbers in place so `-0`/`+0` order and exact tags stay intact.
+/// Caller rejects holes, non-numbers, `NaN`, and infinities so they keep V8 PowerSort order.
+#[inline(never)]
+pub(crate) fn sort_values_f64_numeric(data: &mut [Value], descending: bool) {
+    debug_assert!(data.iter().all(|value| {
+        value.is_i32() || (value.is_f64() && value.as_f64_unchecked().is_finite())
+    }));
+    data.sort_by(|&left, &right| {
+        let (a, b) = if descending {
+            (right.as_number_unchecked(), left.as_number_unchecked())
+        } else {
+            (left.as_number_unchecked(), right.as_number_unchecked())
+        };
+        if a < b {
+            Ordering::Less
+        } else if a > b {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
