@@ -2,15 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-/// Runs a helper and follows the registers if it moved them. That is rare, and comparing two
-/// addresses takes half as many loads as finding the registers through the frame every time.
+/// Runs a helper and re-derives `pin.regs` from `vm.regs` using its byte offset, so an in-place
+/// reallocation during the helper still leaves `pin.regs` with fresh provenance.
 macro_rules! with_registers {
     ($vm:expr, $pin:expr, $result:expr) => {{
-        let before = $vm.regs.as_ptr();
+        let offset = $pin.regs.addr().wrapping_sub($vm.regs.as_ptr().addr());
         let result = $result;
-        if $vm.regs.as_ptr() != before {
-            $pin.regs = Pin::registers($vm);
-        }
+        $pin.regs = $vm.regs.as_mut_ptr().wrapping_byte_add(offset);
         result
     }};
 }
@@ -45,14 +43,11 @@ macro_rules! apply_ran {
 
 macro_rules! finish_call_hint {
     ($vm:expr, $host:expr, $pin:expr, $callee:expr, $a:expr, $argc:expr, $next:expr, $shortcut:expr) => {{
-        let before = $vm.regs.as_ptr();
-        let window =
-            (($pin.regs as usize).wrapping_sub(before as usize) >> 3) as u32 + u32::from($a);
+        let offset = $pin.regs.addr().wrapping_sub($vm.regs.as_ptr().addr());
+        let window = (offset >> 3) as u32 + u32::from($a);
         let win_sc = u64::from(window) | (u64::from($shortcut) << 32);
         let packed = call_known_hint($vm, $host, $callee, pack_call_one($a, $argc, $next), win_sc);
-        if $vm.regs.as_ptr() != before {
-            $pin.regs = Pin::registers($vm);
-        }
+        $pin.regs = $vm.regs.as_mut_ptr().wrapping_byte_add(offset);
         if packed.is_value() {
             $pin.set_reg(usize::from($a), packed.value());
         } else {

@@ -87,6 +87,7 @@ impl Resume {
 impl Pin {
     /// Finds the registers of the running function again. Its frame knows where they start, so
     /// the loop does not have to.
+    #[cfg(test)]
     #[cold]
     #[inline(never)]
     pub(super) fn registers(vm: &mut Vm) -> *mut Value {
@@ -955,13 +956,6 @@ pub(super) enum BackwardOutcome {
     Yield,
     Return,
 }
-/// Collects, and returns whether the registers have moved. An embedder first writes back what it
-/// has cached, which can call a setter of the page, and its frames need registers as well.
-fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
-    let before = vm.regs.as_ptr();
-    let _ = vm.collect_due(host);
-    vm.regs.as_ptr() != before
-}
 #[cold]
 #[inline(never)]
 pub(super) fn backward_slow(
@@ -984,15 +978,17 @@ pub(super) fn backward_slow(
             };
         }
     }
-    let moved = if live >= gc_threshold {
-        let moved = collect_moves_registers(vm, host);
+    // Always re-enter through `Resume::top` after `collect_due`, because `before_gc` can grow
+    // `vm.regs` in place and `drop_unused_registers` borrows `vm.regs` mutably.
+    let collected = if live >= gc_threshold {
+        let _ = vm.collect_due(host);
         back_edges.note_live(vm.heap.live_bytes());
-        moved
+        true
     } else {
         false
     };
     let yields = count >= back_edges.threshold;
-    if (yields || moved)
+    if (yields || collected)
         && let Some(frame) = vm.frames.last_mut()
     {
         frame.set_pc(target);
@@ -1002,7 +998,7 @@ pub(super) fn backward_slow(
         vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
         return BackwardOutcome::Yield;
     }
-    if moved {
+    if collected {
         return BackwardOutcome::Caught;
     }
     BackwardOutcome::Continue
