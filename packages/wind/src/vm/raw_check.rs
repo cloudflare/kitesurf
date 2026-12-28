@@ -22,6 +22,8 @@ pub(in crate::vm) struct SavedState {
     regs_len: usize,
     frame_base: usize,
     frame_end: usize,
+    code_ptr: usize,
+    code_len: usize,
 }
 
 impl SavedState {
@@ -31,6 +33,8 @@ impl SavedState {
         regs_len: 0,
         frame_base: 0,
         frame_end: 0,
+        code_ptr: 0,
+        code_len: 0,
     };
 }
 
@@ -38,13 +42,14 @@ thread_local! {
     static STATE: Cell<SavedState> = const { Cell::new(SavedState::EMPTY) };
     static PIN_REGS: Cell<usize> = const { Cell::new(0) };
     static PIN_LEN: Cell<usize> = const { Cell::new(0) };
+    static CODE_PTR: Cell<usize> = const { Cell::new(0) };
+    static CODE_LEN: Cell<usize> = const { Cell::new(0) };
 }
 
-#[inline(always)]
 fn store(state: SavedState) {
     STATE.with(|cell| cell.set(state));
-    let (pin_regs, pin_len) = if state.vm_addr == 0 || state.regs_ptr == 0 {
-        (0, 0)
+    let (pin_regs, pin_len, code_ptr, code_len) = if state.vm_addr == 0 || state.regs_ptr == 0 {
+        (0, 0, 0, 0)
     } else {
         let end = state.frame_end.min(state.regs_len);
         (
@@ -52,22 +57,26 @@ fn store(state: SavedState) {
                 .regs_ptr
                 .wrapping_add(state.frame_base.wrapping_mul(size_of::<Value>())),
             end.saturating_sub(state.frame_base),
+            state.code_ptr,
+            state.code_len,
         )
     };
     PIN_REGS.with(|cell| cell.set(pin_regs));
     PIN_LEN.with(|cell| cell.set(pin_len));
+    CODE_PTR.with(|cell| cell.set(code_ptr));
+    CODE_LEN.with(|cell| cell.set(code_len));
 }
 
 /// Captures the active checked-build state before a nested run or callback driver.
 /// Paired with `restore` so cross-realm reentrancy and unwinds leave no stale state.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn capture() -> SavedState {
     STATE.with(Cell::get)
 }
 
 /// Restores a captured frame snapshot after a nested run or callback driver exits.
 /// Preserves register-buffer moves or truncations that happened on the same VM.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn restore(mut saved: SavedState) {
     let current = STATE.with(Cell::get);
     if saved.vm_addr != 0 && saved.vm_addr == current.vm_addr {
@@ -77,48 +86,61 @@ pub(in crate::vm) fn restore(mut saved: SavedState) {
     store(saved);
 }
 
-/// Records the active VM, its register buffer, and the running frame's bounds.
-/// Keeps the precomputed `PIN_REGS` and `PIN_LEN` cells in sync for fast checks.
-#[inline(always)]
-pub(in crate::vm) fn set_active(vm: &Vm, frame: &CallFrame) {
+/// Stores the active VM, frame, and resident code bounds in the checked state.
+/// Keeps the precomputed register and code cells in sync for fast checks.
+fn set_active_with_code(vm: &Vm, frame: &CallFrame, code_ptr: usize, code_len: usize) {
     store(SavedState {
         vm_addr: core::ptr::from_ref(vm).addr(),
         regs_ptr: vm.regs.as_ptr().addr(),
         regs_len: vm.regs.len(),
         frame_base: frame.reg_base() as usize,
         frame_end: frame.reg_end() as usize,
+        code_ptr,
+        code_len,
     });
+}
+
+/// Records the active VM, its register buffer, and the running frame's bounds.
+/// Keeps the precomputed `PIN_REGS` and `PIN_LEN` cells in sync for fast checks.
+#[inline(never)]
+pub(in crate::vm) fn set_active(vm: &Vm, frame: &CallFrame) {
+    let (code_ptr, code_len) = vm
+        .chunks
+        .get(frame.chunk())
+        .and_then(|c| c.as_resident())
+        .map_or((0, 0), |body| (body.code.as_ptr().addr(), body.code.len()));
+    set_active_with_code(vm, frame, code_ptr, code_len);
 }
 
 /// Validates a `Resume::at_code` frame against its resident chunk and updates state.
 /// Catches stale cached chunk or code pointers before the frame executes a word.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn set_active_code(vm: &Vm, frame: &CallFrame, code: usize) {
+    let code_len = vm
+        .chunks
+        .get(frame.chunk())
+        .and_then(|c| c.as_resident())
+        .filter(|body| {
+            core::ptr::from_ref(*body).addr() == frame.body() && body.code.as_ptr().addr() == code
+        })
+        .map(|body| body.code.len());
     let valid = vm.frames.last().is_some_and(|top| {
         top.chunk() == frame.chunk()
             && top.reg_base() == frame.reg_base()
             && top.reg_end() == frame.reg_end()
             && top.body() == frame.body()
-            && vm
-                .chunks
-                .get(frame.chunk())
-                .and_then(|c| c.as_resident())
-                .is_some_and(|body| {
-                    core::ptr::from_ref(body).addr() == frame.body()
-                        && body.code.as_ptr().addr() == code
-                })
-    });
+    }) && code_len.is_some();
     assert!(
         valid,
         "stale or mismatched chunk/code in Resume::at_code: body={:#x}, code={code:#x}",
         frame.body(),
     );
-    set_active(vm, frame);
+    set_active_with_code(vm, frame, code, code_len.unwrap_or(0));
 }
 
 /// Refreshes checked state from the live top frame after a parked-generator switch.
 /// Uses live VM tables rather than cached pins so stale parked pointers are caught.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn sync_active_top(vm: &Vm) {
     let frame = vm
         .frames
@@ -129,31 +151,30 @@ pub(in crate::vm) fn sync_active_top(vm: &Vm) {
 
 /// Verifies `PackedResume::same_frame` targets the active frame and refreshes state.
 /// Ensures `caller_base` and `resume_pc` stay inside the resident frame and code.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn check_same_frame(vm: &Vm, caller_base: usize, resume_pc: u32) {
     let frame = vm
         .frames
         .last()
         .expect("active top frame for PackedResume::same_frame");
+    let body = vm.chunks.get(frame.chunk()).and_then(|c| c.as_resident());
+    let (code_ptr, code_len) =
+        body.map_or((0, 0), |body| (body.code.as_ptr().addr(), body.code.len()));
     let valid = frame.reg_base() as usize == caller_base
-        && vm
-            .chunks
-            .get(frame.chunk())
-            .and_then(|c| c.as_resident())
-            .is_some_and(|body| {
-                body.code.as_ptr().addr() == super::slot::active_code()
-                    && (resume_pc as usize) < body.code.len()
-            });
+        && body.is_some_and(|body| {
+            body.code.as_ptr().addr() == super::slot::active_code()
+                && (resume_pc as usize) < body.code.len()
+        });
     assert!(
         valid,
         "stale or out-of-bounds PackedResume::same_frame: base={caller_base}, pc={resume_pc}",
     );
-    set_active(vm, frame);
+    set_active_with_code(vm, frame, code_ptr, code_len);
 }
 
 /// Updates the tracked register buffer after `vm.regs` grows or truncates.
 /// Ignores mutations on inactive VMs so cross-realm GC never clobbers the caller.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn note_regs_change(vm: &Vm) {
     let mut state = STATE.with(Cell::get);
     if state.vm_addr == core::ptr::from_ref(vm).addr() {
@@ -165,7 +186,7 @@ pub(in crate::vm) fn note_regs_change(vm: &Vm) {
 
 /// Updates the tracked frame end after `claim_registers` extends the top frame.
 /// Keeps the active VM's register bounds aligned with `frame.reg_end()`.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn note_frame_reg_end(vm: &Vm) {
     let mut state = STATE.with(Cell::get);
     if state.vm_addr == core::ptr::from_ref(vm).addr() {
@@ -178,7 +199,7 @@ pub(in crate::vm) fn note_frame_reg_end(vm: &Vm) {
 
 /// Verifies `regs` still points to the active frame's base and `index` is in range.
 /// Catches stale pointers after `vm.regs` grows or truncates and out-of-frame indices.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn check_reg(regs: *mut Value, index: usize) {
     let expected = PIN_REGS.with(Cell::get);
     let len = PIN_LEN.with(Cell::get);
@@ -192,7 +213,7 @@ pub(in crate::vm) fn check_reg(regs: *mut Value, index: usize) {
 
 /// Verifies `ACTIVE_BODY` still points to the top frame's live resident `ChunkBody`.
 /// Catches evicted, moved, zero, or cross-VM chunk body pointers before dereference.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn check_active_body(vm: &Vm, addr: usize) {
     let valid = vm.frames.last().is_some_and(|frame| {
         addr != 0
@@ -211,7 +232,7 @@ pub(in crate::vm) fn check_active_body(vm: &Vm, addr: usize) {
 
 /// Verifies `upvals` still points to the top frame's closure's live upvalue slice.
 /// Catches freed, trimmed, cross-frame, or out-of-bounds captured-variable accesses.
-#[inline(always)]
+#[inline(never)]
 pub(in crate::vm) fn check_active_upval(vm: &Vm, upvals: *const UpvalId, index: usize) {
     let addr = upvals.addr();
     let len = super::slot::active_upvals_len();
@@ -241,6 +262,29 @@ pub(in crate::vm) fn check_active_upval(vm: &Vm, upvals: *const UpvalId, index: 
     assert!(
         valid,
         "stale or out-of-bounds upvalue pointer: upvals={addr:#x}, index={index}, len={len}",
+    );
+}
+
+/// Verifies `ipc` lies in the active chunk's resident code slice and `offset` stays in range.
+/// Catches stale, misaligned, cross-chunk, or out-of-bounds instruction-word reads.
+#[inline(never)]
+pub(in crate::vm) fn check_code_word(ipc: *const u32, offset: u32) {
+    let start = CODE_PTR.with(Cell::get);
+    let len = CODE_LEN.with(Cell::get);
+    let active = super::slot::active_code();
+    let addr = ipc.addr();
+    let delta = addr.wrapping_sub(start);
+    let valid = start != 0
+        && active == start
+        && addr >= start
+        && delta.is_multiple_of(size_of::<u32>())
+        && (delta / size_of::<u32>())
+            .checked_add(offset as usize)
+            .is_some_and(|index| index < len);
+    assert!(
+        valid,
+        "stale or out-of-bounds code word: ipc={addr:#x}, offset={offset}, \
+         start={start:#x}, active={active:#x}, len={len}",
     );
 }
 

@@ -28,8 +28,10 @@ pub(super) fn second_word(ipc: *const u32) -> u32 {
 /// behind a `Switch`.
 #[inline(always)]
 pub(super) fn word_after(ipc: *const u32, offset: u32) -> u32 {
-    // SAFETY: verify_chunk bounds both words of every instruction that has two and the jumps
-    // of every `Switch`, and the active frame pins the code of its chunk.
+    #[cfg(any(test, debug_assertions))]
+    super::raw_check::check_code_word(ipc, offset);
+    // SAFETY: live frames pin their resident chunk's `code` slice against eviction and sweep;
+    // `verify_chunk` and terminal `Return` bound every multi-word, `Switch`, and next read.
     unsafe { *ipc.add(offset as usize) }
 }
 
