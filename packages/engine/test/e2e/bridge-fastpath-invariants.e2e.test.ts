@@ -945,6 +945,30 @@ test("Boa reads and writes V8 typed arrays and arrays by index", async ({ page }
   expect(out.v8I32Two).toBe(-2147483648);
 });
 
+test("a Boa getter sees every V8 change to an array it already read", async ({ page }) => {
+  await setContent(
+    page,
+    `<script>
+      globalThis.v8Source = ["a"];
+      globalThis.readAfterChanges = (box) => {
+        const seen = [];
+        for (let i = 0; i < 8; i++) seen.push(box.size);
+        v8Source[0] = "abcd";
+        seen.push(box.size);
+        v8Source = ["abcdefg"];
+        box.source = v8Source;
+        seen.push(box.size);
+        return seen;
+      };
+    </script>`,
+  );
+  const out = await page.evaluate(`readAfterChanges({
+    source: v8Source,
+    get size() { return this.source[0].length; },
+  })`);
+  expect(out).toEqual([1, 1, 1, 1, 1, 1, 1, 1, 4, 7]);
+});
+
 function expectedSum(level: number): number {
   let sum = 0;
   for (let i = 0; i < 150000; i++) {
