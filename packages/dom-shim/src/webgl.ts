@@ -14,7 +14,7 @@ import { canvas2dCache } from "./registries.js";
 import { ksInternals } from "./internals.js";
 import { KsEvent } from "./events/event.js";
 import { WEBGL1_CONSTANTS, WEBGL2_CONSTANTS, installWebGlConstants } from "./webgl-constants.js";
-import { WEBGL_BOA_COPY_KIND, WEBGL_CMD_OP, WebGlCmdBuf } from "./webgl-cmd.js";
+import { WEBGL_BOA_COPY_KIND, WEBGL_CMD_OP, WebGlCmdBuf, elementCount } from "./webgl-cmd.js";
 import { viewMatchesGlType } from "./webgl-format-check.js";
 import {
   flushCanvasSource,
@@ -183,7 +183,7 @@ export interface WebGlDomBridge {
   webglGetContextAttributes(nodeId: number): Record<string, unknown> | null;
   webglIsContextLost(nodeId: number): boolean;
   webglForceContextLoss(nodeId: number): void;
-  webglRestoreContext(nodeId: number): void;
+  webglRestoreContext(nodeId: number): boolean;
   webglGetTexParameter(nodeId: number, target: number, pname: number): number;
   webglGetBufferParameter(
     nodeId: number,
@@ -1524,6 +1524,7 @@ function copyTypedBytes(
 }
 
 function copyFloats(list: ArrayLike<number>, offset: number, length: number): Float32Array {
+  length = elementCount(length);
   if (length <= 0) return EMPTY_FLOAT32;
   if (length <= UNIFORM_SCRATCH_SIZE && !floatScratchBusy) {
     const out = floatScratchViews[length];
@@ -1541,6 +1542,7 @@ function copyFloats(list: ArrayLike<number>, offset: number, length: number): Fl
 }
 
 function copyInts(list: ArrayLike<number>, offset: number, length: number): Int32Array {
+  length = elementCount(length);
   if (length <= 0) return EMPTY_INT32;
   if (length <= UNIFORM_SCRATCH_SIZE && !intScratchBusy) {
     const out = intScratchViews[length];
@@ -1558,6 +1560,7 @@ function copyInts(list: ArrayLike<number>, offset: number, length: number): Int3
 }
 
 function copyUints(list: ArrayLike<number>, offset: number, length: number): Uint32Array {
+  length = elementCount(length);
   if (length <= 0) return EMPTY_UINT32;
   if (length <= UNIFORM_SCRATCH_SIZE && !uintScratchBusy) {
     const out = uintScratchViews[length];
@@ -2234,7 +2237,7 @@ class WebGlContextBase {
       } catch {
         return;
       }
-      // -1: Rust no longer holds the context; -3: it caught a panic and dropped it.
+      // -1: Rust no longer holds the context; -3: it dropped it after a panic or a bad command.
       if (rc === -1 || rc === -3) this.#loseContext();
     });
     this.#pushNow = () => {
@@ -4118,6 +4121,8 @@ class WebGlContextBase {
   #finishRestore(): void {
     this.#restoreQueued = false;
     if (!this.#lost || !this.#restoreAllowed) return;
+    // A crash or an eviction dropped the context, so there is nothing to restore: it stays lost.
+    if (!this.#restoreBridge()) return;
     this.#lost = false;
     this.#restoreAllowed = false;
     this.#lostErrorPending = false;
@@ -4126,10 +4131,15 @@ class WebGlContextBase {
     this.#derivativeHint = C1.DONT_CARE;
     this.#invalidateStateShadows();
     this.#invalidateRestoredResources();
-    try {
-      bridge().webglRestoreContext(this.#id);
-    } catch {}
     this.#dispatch("webglcontextrestored", false);
+  }
+
+  #restoreBridge(): boolean {
+    try {
+      return bridge().webglRestoreContext(this.#id);
+    } catch {
+      return false;
+    }
   }
 
   // Objects and extensions from before the loss do not survive the restore.
@@ -4193,7 +4203,7 @@ class WebGlContextBase {
   activeTexture(texture: number): void {
     const unit = texture >>> 0;
     if (unit === this.#activeTexture) return;
-    this.#b().activeTexture(texture);
+    this.#b().activeTexture(unit);
     if (unit >= C1.TEXTURE0 && unit < C1.TEXTURE0 + MAX_SAMPLERS) {
       this.#activeTexture = unit;
     }
@@ -4296,7 +4306,7 @@ class WebGlContextBase {
       this.#readFramebuffer = value;
     }
     if (value !== null) this.#everBound.add(value);
-    this.#b().bindFramebuffer(target, nameOf(value));
+    this.#b().bindFramebuffer(t, nameOf(value));
   }
 
   bindRenderbuffer(target: number, renderbuffer: unknown): void {
@@ -4305,11 +4315,12 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    if (toInt(target) === C1.RENDERBUFFER) {
+    const t = toInt(target);
+    if (t === C1.RENDERBUFFER) {
       this.#renderbuffer = value;
       if (value !== null) this.#everBound.add(value);
     }
-    this.#b().bindRenderbuffer(target, nameOf(value));
+    this.#b().bindRenderbuffer(t, nameOf(value));
   }
 
   bindTexture(target: number, texture: unknown): void {
@@ -4336,12 +4347,12 @@ class WebGlContextBase {
     }
     const valid = id === 0 || value !== null;
     if (unit >= 0) {
-      const key = unit * 4 + slot;
-      if (valid && this.#boundTextures.get(key) === id) return;
-      this.#b().bindTexture(target, id);
-      if (valid) this.#boundTextures.set(key, id);
+      const boundKey = unit * 4 + slot;
+      if (valid && this.#boundTextures.get(boundKey) === id) return;
+      this.#b().bindTexture(key, id);
+      if (valid) this.#boundTextures.set(boundKey, id);
     } else {
-      this.#b().bindTexture(target, id);
+      this.#b().bindTexture(key, id);
     }
     if (valid && value !== null) {
       this.#everBound.add(value);
@@ -4350,8 +4361,9 @@ class WebGlContextBase {
   }
 
   blendColor(red: number, green: number, blue: number, alpha: number): void {
-    this.#blendColorValue = [Number(red), Number(green), Number(blue), Number(alpha)];
-    this.#b().blendColor(red, green, blue, alpha);
+    const color = [Number(red), Number(green), Number(blue), Number(alpha)];
+    this.#blendColorValue = color;
+    this.#b().blendColor(color[0], color[1], color[2], color[3]);
   }
 
   #blendEquationAllowed(value: number): boolean {
@@ -4369,7 +4381,7 @@ class WebGlContextBase {
     }
     const valid = isBlendEquation(value);
     if (valid && value === this.#blendEqRgb && value === this.#blendEqAlpha) return;
-    this.#b().blendEquation(mode);
+    this.#b().blendEquation(value);
     if (valid) {
       this.#blendEqRgb = value;
       this.#blendEqAlpha = value;
@@ -4388,7 +4400,7 @@ class WebGlContextBase {
     }
     const valid = isBlendEquation(rgb) && isBlendEquation(alpha);
     if (valid && rgb === this.#blendEqRgb && alpha === this.#blendEqAlpha) return;
-    this.#b().blendEquationSeparate(modeRgb, modeAlpha);
+    this.#b().blendEquationSeparate(rgb, alpha);
     if (valid) {
       this.#blendEqRgb = rgb;
       this.#blendEqAlpha = alpha;
@@ -4408,7 +4420,7 @@ class WebGlContextBase {
     ) {
       return;
     }
-    this.#b().blendFunc(sfactor, dfactor);
+    this.#b().blendFunc(src, dst);
     if (valid) {
       this.#blendSrcRgb = src;
       this.#blendDstRgb = dst;
@@ -4438,7 +4450,7 @@ class WebGlContextBase {
     ) {
       return;
     }
-    this.#b().blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+    this.#b().blendFuncSeparate(sr, dr, sa, da);
     if (valid) {
       this.#blendSrcRgb = sr;
       this.#blendDstRgb = dr;
@@ -4454,6 +4466,7 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
+    const targetValue = toInt(target);
     const usageValue = (usage ?? 0) >>> 0;
     if (!this.#validBufferUsage(usageValue)) {
       this.#setError(C1.INVALID_ENUM);
@@ -4474,15 +4487,15 @@ class WebGlContextBase {
         return;
       }
       const size = Math.trunc(data);
-      cmd.bufferDataZeroed(target, size);
-      this.#recordBufferUsage(target, usageValue, size);
+      cmd.bufferDataZeroed(targetValue, size);
+      this.#recordBufferUsage(targetValue, usageValue, size);
       return;
     }
     if (typeof data === "string" || typeof data === "boolean" || Array.isArray(data)) {
       const converted = Number(data);
       if (!Number.isFinite(converted)) {
-        cmd.bufferDataZeroed(target, 0);
-        this.#recordBufferUsage(target, usageValue, 0);
+        cmd.bufferDataZeroed(targetValue, 0);
+        this.#recordBufferUsage(targetValue, usageValue, 0);
         return;
       }
       const size = Math.trunc(converted);
@@ -4490,21 +4503,21 @@ class WebGlContextBase {
         this.#setError(C1.INVALID_VALUE);
         return;
       }
-      cmd.bufferDataZeroed(target, size);
-      this.#recordBufferUsage(target, usageValue, size);
+      cmd.bufferDataZeroed(targetValue, size);
+      this.#recordBufferUsage(targetValue, usageValue, size);
       return;
     }
     const direct =
       isBoaArgument(data) &&
       cmd.tryBufferData(
         copyBoaPayload,
-        target,
+        targetValue,
         data,
         boaElemOffset(srcOffset),
         boaElemCount(srcLength),
       );
     if (direct) {
-      this.#recordBufferUsage(target, usageValue);
+      this.#recordBufferUsage(targetValue, usageValue);
       return;
     }
     const bytes =
@@ -4520,12 +4533,12 @@ class WebGlContextBase {
           )
         : bytesOf(data, srcOffset, srcLength);
     if (!bytes) {
-      cmd.bufferDataZeroed(target, 0);
-      this.#recordBufferUsage(target, usageValue, 0);
+      cmd.bufferDataZeroed(targetValue, 0);
+      this.#recordBufferUsage(targetValue, usageValue, 0);
       return;
     }
-    cmd.bufferData(target, bytes);
-    this.#recordBufferUsage(target, usageValue, bytes.length);
+    cmd.bufferData(targetValue, bytes);
+    this.#recordBufferUsage(targetValue, usageValue, bytes.length);
   }
 
   bufferSubData(
@@ -4535,6 +4548,7 @@ class WebGlContextBase {
     srcOffset?: number,
     srcLength?: number,
   ): void {
+    const targetValue = toInt(target);
     const at = toIndex(offset);
     if (at < 0) {
       this.#setError(C1.INVALID_VALUE);
@@ -4549,7 +4563,7 @@ class WebGlContextBase {
       isBoaArgument(data) &&
       cmd.tryBufferSubData(
         copyBoaPayload,
-        target,
+        targetValue,
         at,
         data,
         boaElemOffset(srcOffset),
@@ -4574,7 +4588,7 @@ class WebGlContextBase {
           )
         : bytesOf(data, srcOffset, srcLength);
     if (!bytes) return;
-    cmd.bufferSubData(target, at, bytes);
+    cmd.bufferSubData(targetValue, at, bytes);
   }
 
   checkFramebufferStatus(target: number): number {
@@ -4588,21 +4602,22 @@ class WebGlContextBase {
 
   clear(mask: number): void {
     this.#ensureSize();
-    this.#b().clear(mask);
+    this.#b().clear(toInt(mask));
     this.#markDrawn();
   }
 
   clearColor(red: number, green: number, blue: number, alpha: number): void {
-    this.#clearColorValue = [Number(red), Number(green), Number(blue), Number(alpha)];
-    this.#b().clearColor(red, green, blue, alpha);
+    const color = [Number(red), Number(green), Number(blue), Number(alpha)];
+    this.#clearColorValue = color;
+    this.#b().clearColor(color[0], color[1], color[2], color[3]);
   }
 
   clearDepth(depth: number): void {
-    this.#b().clearDepth(depth);
+    this.#b().clearDepth(Number(depth));
   }
 
   clearStencil(stencil: number): void {
-    this.#b().clearStencil(stencil);
+    this.#b().clearStencil(toInt(stencil));
   }
 
   colorMask(red: unknown, green: unknown, blue: unknown, alpha: unknown): void {
@@ -4747,7 +4762,16 @@ class WebGlContextBase {
     height: number,
   ): void {
     this.#ensureSize();
-    this.#b().copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+    this.#b().copyTexSubImage2D(
+      toInt(target),
+      toInt(level),
+      toInt(xoffset),
+      toInt(yoffset),
+      toInt(x),
+      toInt(y),
+      toInt(width),
+      toInt(height),
+    );
     this.#markDrawn();
   }
 
@@ -4788,7 +4812,7 @@ class WebGlContextBase {
     const value = mode >>> 0;
     const valid = value === C1.FRONT || value === C1.BACK || value === C1.FRONT_AND_BACK;
     if (valid && value === this.#cullFace) return;
-    this.#b().cullFace(mode);
+    this.#b().cullFace(value);
     if (valid) this.#cullFace = value;
   }
 
@@ -4866,7 +4890,7 @@ class WebGlContextBase {
     const value = func >>> 0;
     const valid = value >= C1.NEVER && value <= C1.ALWAYS;
     if (valid && value === this.#depthFunc) return;
-    this.#b().depthFunc(func);
+    this.#b().depthFunc(value);
     if (valid) this.#depthFunc = value;
   }
 
@@ -4878,8 +4902,9 @@ class WebGlContextBase {
   }
 
   depthRange(zNear: number, zFar: number): void {
-    this.#depthRangeValue = [Number(zNear), Number(zFar)];
-    this.#b().depthRange(zNear, zFar);
+    const range = [Number(zNear), Number(zFar)];
+    this.#depthRangeValue = range;
+    this.#b().depthRange(range[0], range[1]);
   }
 
   detachShader(program: unknown, shader: unknown): void {
@@ -4903,11 +4928,12 @@ class WebGlContextBase {
   }
 
   disable(cap: number): void {
-    const bit = capBit(cap >>> 0);
+    const value = cap >>> 0;
+    const bit = capBit(value);
     if (bit !== 0 && (this.#capsKnown & bit) !== 0 && (this.#capsEnabled & bit) === 0) {
       return;
     }
-    this.#b().disable(cap);
+    this.#b().disable(value);
     if (bit !== 0) {
       this.#capsEnabled &= ~bit;
       this.#capsKnown |= bit;
@@ -4915,34 +4941,39 @@ class WebGlContextBase {
   }
 
   disableVertexAttribArray(index: number): void {
-    const attrib = this.#attrib(index);
+    const at = toInt(index);
+    const attrib = this.#attrib(at);
     if (attrib) attrib.enabled = false;
-    this.#b().disableVertexAttribArray(index);
+    this.#b().disableVertexAttribArray(at);
   }
 
   drawArrays(mode: number, first: number, count: number): void {
     this.#ensureSize();
-    this.#b().drawArrays(mode, first, count);
+    this.#b().drawArrays(toInt(mode), toInt(first), toInt(count));
     this.#markDrawn();
   }
 
   drawElements(mode: number, count: number, type: number, offset: number): void {
+    const modeValue = toInt(mode);
+    const countValue = toInt(count);
+    const typeValue = toInt(type);
     const at = Number(offset);
     if (!Number.isFinite(at) || at < 0) {
       this.#setError(C1.INVALID_VALUE);
       return;
     }
     this.#ensureSize();
-    this.#b().drawElements(mode, count, type, at);
+    this.#b().drawElements(modeValue, countValue, typeValue, at);
     this.#markDrawn();
   }
 
   enable(cap: number): void {
-    const bit = capBit(cap >>> 0);
+    const value = cap >>> 0;
+    const bit = capBit(value);
     if (bit !== 0 && (this.#capsKnown & bit) !== 0 && (this.#capsEnabled & bit) !== 0) {
       return;
     }
-    this.#b().enable(cap);
+    this.#b().enable(value);
     if (bit !== 0) {
       this.#capsEnabled |= bit;
       this.#capsKnown |= bit;
@@ -4950,9 +4981,10 @@ class WebGlContextBase {
   }
 
   enableVertexAttribArray(index: number): void {
-    const attrib = this.#attrib(index);
+    const at = toInt(index);
+    const attrib = this.#attrib(at);
     if (attrib) attrib.enabled = true;
-    this.#b().enableVertexAttribArray(index);
+    this.#b().enableVertexAttribArray(at);
   }
 
   finish(): void {
@@ -4978,6 +5010,9 @@ class WebGlContextBase {
     renderbufferTarget: number,
     renderbuffer: unknown,
   ): void {
+    const t = toInt(target);
+    const att = toInt(attachment);
+    const rt = toInt(renderbufferTarget);
     const value = webGlNullableObjectArg(
       renderbuffer,
       WebGLRenderbuffer,
@@ -4987,14 +5022,14 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    if (!this.#colorAttachmentAllowed(attachment)) {
+    if (!this.#colorAttachmentAllowed(att)) {
       this.#setError(C1.INVALID_ENUM);
       return;
     }
-    if (toInt(renderbufferTarget) === C1.RENDERBUFFER) {
-      this.#recordAttachment(target, attachment, "renderbuffer", value);
+    if (rt === C1.RENDERBUFFER) {
+      this.#recordAttachment(t, att, "renderbuffer", value);
     }
-    this.#b().framebufferRenderbuffer(target, attachment, renderbufferTarget, nameOf(value));
+    this.#b().framebufferRenderbuffer(t, att, rt, nameOf(value));
   }
 
   framebufferTexture2D(
@@ -5004,29 +5039,33 @@ class WebGlContextBase {
     texture: unknown,
     level: number,
   ): void {
+    const t = toInt(target);
+    const att = toInt(attachment);
+    const texTarget = toInt(textarget);
+    const lvl = toInt(level);
     const value = webGlNullableObjectArg(texture, WebGLTexture, "framebufferTexture2D");
     if (value !== null && !this.#live.has(value)) {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    if (!this.#colorAttachmentAllowed(attachment)) {
+    if (!this.#colorAttachmentAllowed(att)) {
       this.#setError(C1.INVALID_ENUM);
       return;
     }
-    this.#recordAttachment(target, attachment, "texture", value);
-    this.#b().framebufferTexture2D(target, attachment, textarget, nameOf(value), level);
+    this.#recordAttachment(t, att, "texture", value);
+    this.#b().framebufferTexture2D(t, att, texTarget, nameOf(value), lvl);
   }
 
   frontFace(mode: number): void {
     const value = mode >>> 0;
     const valid = value === C1.CW || value === C1.CCW;
     if (valid && value === this.#frontFace) return;
-    this.#b().frontFace(mode);
+    this.#b().frontFace(value);
     if (valid) this.#frontFace = value;
   }
 
   generateMipmap(target: number): void {
-    this.#b().generateMipmap(target);
+    this.#b().generateMipmap(toInt(target));
   }
 
   getActiveAttrib(program: unknown, index: number): WebGLActiveInfo | null {
@@ -5803,7 +5842,7 @@ class WebGlContextBase {
   }
 
   lineWidth(width: number): void {
-    this.#b().lineWidth(width);
+    this.#b().lineWidth(Number(width));
   }
 
   linkProgram(program: unknown): void {
@@ -5835,17 +5874,17 @@ class WebGlContextBase {
       }
       if (value === this.#unpackColorspaceConversion) return;
       this.#unpackColorspaceConversion = value;
-      this.#b().pixelStorei(pname, value);
+      this.#b().pixelStorei(name, value);
       return;
     }
     const valid = validPixelStore(name, value);
     if (valid && this.#pixelStore.get(name) === value) return;
-    this.#b().pixelStorei(pname, param);
+    this.#b().pixelStorei(name, value);
     if (valid) this.#pixelStore.set(name, value);
   }
 
   polygonOffset(factor: number, units: number): void {
-    this.#b().polygonOffset(factor, units);
+    this.#b().polygonOffset(Number(factor), Number(units));
   }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
@@ -5983,7 +6022,12 @@ class WebGlContextBase {
   }
 
   renderbufferStorage(target: number, internalFormat: number, width: number, height: number): void {
-    this.#b().renderbufferStorage(target, internalFormat, width, height);
+    this.#b().renderbufferStorage(
+      toInt(target),
+      toInt(internalFormat),
+      toInt(width),
+      toInt(height),
+    );
   }
 
   sampleCoverage(value: number, invert: unknown): void {
@@ -5997,7 +6041,7 @@ class WebGlContextBase {
     const sw = width | 0;
     const sh = height | 0;
     if (sw < 0 || sh < 0) {
-      this.#b().scissor(x, y, width, height);
+      this.#b().scissor(sx, sy, sw, sh);
       return;
     }
     if (
@@ -6008,7 +6052,7 @@ class WebGlContextBase {
     ) {
       return;
     }
-    this.#b().scissor(x, y, width, height);
+    this.#b().scissor(sx, sy, sw, sh);
     this.#scissorX = sx;
     this.#scissorY = sy;
     this.#scissorW = sw;
@@ -6027,27 +6071,27 @@ class WebGlContextBase {
   }
 
   stencilFunc(func: number, ref: number, mask: number): void {
-    this.#b().stencilFunc(func, ref, mask);
+    this.#b().stencilFunc(toInt(func), toInt(ref), toInt(mask));
   }
 
   stencilFuncSeparate(face: number, func: number, ref: number, mask: number): void {
-    this.#b().stencilFuncSeparate(face, func, ref, mask);
+    this.#b().stencilFuncSeparate(toInt(face), toInt(func), toInt(ref), toInt(mask));
   }
 
   stencilMask(mask: number): void {
-    this.#b().stencilMask(mask);
+    this.#b().stencilMask(toInt(mask));
   }
 
   stencilMaskSeparate(face: number, mask: number): void {
-    this.#b().stencilMaskSeparate(face, mask);
+    this.#b().stencilMaskSeparate(toInt(face), toInt(mask));
   }
 
   stencilOp(fail: number, zfail: number, zpass: number): void {
-    this.#b().stencilOp(fail, zfail, zpass);
+    this.#b().stencilOp(toInt(fail), toInt(zfail), toInt(zpass));
   }
 
   stencilOpSeparate(face: number, fail: number, zfail: number, zpass: number): void {
-    this.#b().stencilOpSeparate(face, fail, zfail, zpass);
+    this.#b().stencilOpSeparate(toInt(face), toInt(fail), toInt(zfail), toInt(zpass));
   }
 
   texImage2D(...args: unknown[]): void {
@@ -6298,7 +6342,9 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_ENUM);
       return;
     }
-    this.#b().texParameteri(target, pname, param);
+    const name = toInt(pname);
+    const value = toInt(param);
+    this.#b().texParameteri(targetName, name, value);
   }
 
   // Writes a uniform payload straight into the command buffer from its bytes, so scalar
@@ -6789,16 +6835,17 @@ class WebGlContextBase {
   }
 
   vertexAttrib4f(index: number, x: number, y: number, z: number, w: number): void {
+    const at = toInt(index);
     const nx = Number(x);
     const ny = Number(y);
     const nz = Number(z);
     const nw = Number(w);
-    const attrib = this.#attrib(index);
+    const attrib = this.#attrib(at);
     if (attrib) {
       attrib.genericKind = "f32";
       attrib.value = new Float32Array([nx, ny, nz, nw]);
     }
-    this.#b().vertexAttrib4f(index, nx, ny, nz, nw);
+    this.#b().vertexAttrib4f(at, nx, ny, nz, nw);
   }
 
   vertexAttrib4fv(index: number, values: ArrayLike<number>): void {
@@ -6817,23 +6864,24 @@ class WebGlContextBase {
     stride: number,
     offset: number,
   ): void {
+    const at = toInt(index);
+    const sizeValue = toInt(size);
     const ty = toInt(type);
+    const strideValue = toInt(stride);
+    const offsetValue = toInt(offset);
     const compSize = attribTypeBytes(ty, this.#webgl2);
     if (compSize === 0) {
       this.#setError(C1.INVALID_ENUM);
       return;
     }
-    const sizeValue = toInt(size);
     if (sizeValue < 1 || sizeValue > 4) {
       this.#setError(C1.INVALID_VALUE);
       return;
     }
-    const strideValue = toInt(stride);
     if (strideValue < 0 || strideValue > 255) {
       this.#setError(C1.INVALID_VALUE);
       return;
     }
-    const offsetValue = toInt(offset);
     if (offsetValue < 0) {
       this.#setError(C1.INVALID_VALUE);
       return;
@@ -6842,7 +6890,7 @@ class WebGlContextBase {
       this.#setError(C1.INVALID_OPERATION);
       return;
     }
-    const attrib = this.#attrib(index);
+    const attrib = this.#attrib(at);
     if (attrib) {
       attrib.size = sizeValue;
       attrib.type = ty;
@@ -6851,14 +6899,7 @@ class WebGlContextBase {
       attrib.offset = offsetValue;
       attrib.buffer = this.#arrayBuffer;
     }
-    this.#b().vertexAttribPointer(
-      index,
-      sizeValue,
-      ty,
-      !!normalized,
-      strideValue,
-      offsetValue,
-    );
+    this.#b().vertexAttribPointer(at, sizeValue, ty, !!normalized, strideValue, offsetValue);
   }
 
   viewport(x: number, y: number, width: number, height: number): void {
@@ -6868,7 +6909,7 @@ class WebGlContextBase {
     const vw = width | 0;
     const vh = height | 0;
     if (vw < 0 || vh < 0) {
-      this.#b().viewport(x, y, width, height);
+      this.#b().viewport(vx, vy, vw, vh);
       return;
     }
     if (
@@ -6879,7 +6920,7 @@ class WebGlContextBase {
     ) {
       return;
     }
-    this.#b().viewport(x, y, width, height);
+    this.#b().viewport(vx, vy, vw, vh);
     this.#viewportX = vx;
     this.#viewportY = vy;
     this.#viewportW = vw;
@@ -6931,8 +6972,12 @@ class WebGlContextBase {
   }
 
   #drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
+    const modeValue = toInt(mode);
+    const firstValue = toInt(first);
+    const countValue = toInt(count);
+    const instances = toInt(instanceCount);
     this.#ensureSize();
-    this.#b().drawArraysInstanced(mode, first, count, instanceCount);
+    this.#b().drawArraysInstanced(modeValue, firstValue, countValue, instances);
     this.#markDrawn();
   }
 
@@ -6943,20 +6988,26 @@ class WebGlContextBase {
     offset: number,
     instanceCount: number,
   ): void {
+    const modeValue = toInt(mode);
+    const countValue = toInt(count);
+    const typeValue = toInt(type);
     const at = Number(offset);
+    const instances = toInt(instanceCount);
     if (!Number.isFinite(at) || at < 0) {
       this.#setError(C1.INVALID_VALUE);
       return;
     }
     this.#ensureSize();
-    this.#b().drawElementsInstanced(mode, count, type, at, instanceCount);
+    this.#b().drawElementsInstanced(modeValue, countValue, typeValue, at, instances);
     this.#markDrawn();
   }
 
   #vertexAttribDivisor(index: number, divisor: number): void {
-    const attrib = this.#attrib(index);
-    if (attrib) attrib.divisor = toInt(divisor);
-    this.#b().vertexAttribDivisor(index, divisor);
+    const at = toInt(index);
+    const div = toInt(divisor);
+    const attrib = this.#attrib(at);
+    if (attrib) attrib.divisor = div;
+    this.#b().vertexAttribDivisor(at, div);
   }
 
   #drawBuffers(buffers: ArrayLike<number>): void {
@@ -7114,6 +7165,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     const t = toInt(target);
+    const idx = toInt(index);
     if (
       (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) &&
       !stateOf(this).allowBufferBinding(value, "other")
@@ -7131,7 +7183,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     ) {
       stateOf(this).everBound.add(value);
     }
-    stateOf(this).cmd.bindBufferBase(target, index, nameOf(value));
+    stateOf(this).cmd.bindBufferBase(t, idx, nameOf(value));
   }
 
   bindBufferRange(
@@ -7147,6 +7199,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     const t = toInt(target);
+    const idx = toInt(index);
+    const off = toInt(offset);
+    const sz = toInt(size);
     if (
       (t === C2.UNIFORM_BUFFER || t === C2.TRANSFORM_FEEDBACK_BUFFER) &&
       !stateOf(this).allowBufferBinding(value, "other")
@@ -7164,7 +7219,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     ) {
       stateOf(this).everBound.add(value);
     }
-    stateOf(this).cmd.bindBufferRange(target, index, nameOf(value), offset, size);
+    stateOf(this).cmd.bindBufferRange(t, idx, nameOf(value), off, sz);
   }
 
   bindSampler(unit: number, sampler: unknown): void {
@@ -7173,8 +7228,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
-    stateOf(this).samplers.set(toInt(unit), value);
-    stateOf(this).cmd.bindSampler(unit, nameOf(value));
+    const u = toInt(unit);
+    stateOf(this).samplers.set(u, value);
+    stateOf(this).cmd.bindSampler(u, nameOf(value));
   }
 
   bindTransformFeedback(target: number, transformFeedback: unknown): void {
@@ -7229,9 +7285,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       stateOf(this).recordError(C1.INVALID_VALUE);
       return;
     }
+    const maskValue = toInt(mask);
+    const filterValue = toInt(filter);
     stateOf(this).ensureSize();
     const cmd = stateOf(this).cmd;
-    cmd.blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+    cmd.blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, maskValue, filterValue);
     stateOf(this).markDrawn();
   }
 
@@ -7255,8 +7313,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values: ArrayLike<number>,
     srcOffset?: number,
   ): void {
+    const buf = toInt(buffer);
+    const db = toInt(drawbuffer);
+    const view = floatView(values, srcOffset);
     stateOf(this).ensureSize();
-    stateOf(this).cmd.clearBufferfv(buffer, drawbuffer, floatView(values, srcOffset));
+    stateOf(this).cmd.clearBufferfv(buf, db, view);
     stateOf(this).markDrawn();
   }
 
@@ -7415,7 +7476,12 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     writeOffset: number,
     size: number,
   ): void {
-    stateOf(this).cmd.copyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
+    const rt = toInt(readTarget);
+    const wt = toInt(writeTarget);
+    const ro = toInt(readOffset);
+    const wo = toInt(writeOffset);
+    const sz = toInt(size);
+    stateOf(this).cmd.copyBufferSubData(rt, wt, ro, wo, sz);
   }
 
   // The command buffer has no 3D copy op, so this reads pixels through the handle like the other
@@ -7567,13 +7633,17 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     level: number,
     layer: number,
   ): void {
+    const t = toInt(target);
+    const att = toInt(attachment);
+    const lvl = toInt(level);
+    const lay = toInt(layer);
     const value = webGlNullableObjectArg(texture, WebGLTexture, "framebufferTextureLayer");
     if (value !== null && !stateOf(this).live.has(value)) {
       stateOf(this).recordError(C1.INVALID_OPERATION);
       return;
     }
-    stateOf(this).recordAttachment(target, attachment, "texture", value);
-    stateOf(this).cmd.framebufferTextureLayer(target, attachment, nameOf(value), level, layer);
+    stateOf(this).recordAttachment(t, att, "texture", value);
+    stateOf(this).cmd.framebufferTextureLayer(t, att, nameOf(value), lvl, lay);
   }
 
   getActiveUniformBlockName(program: unknown, index: number): string | null {
@@ -7914,11 +7984,10 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   invalidateFramebuffer(target: number, attachments: ArrayLike<number>): void {
+    const targetValue = toInt(target);
+    const list = Array.from(attachments, (value) => toInt(value) >>> 0);
     stateOf(this).ensureSize();
-    stateOf(this).cmd.invalidateFramebuffer(
-      target,
-      Array.from(attachments, (value) => toInt(value) >>> 0),
-    );
+    stateOf(this).cmd.invalidateFramebuffer(targetValue, list);
   }
 
   invalidateSubFramebuffer(
@@ -7986,7 +8055,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   readBuffer(src: number): void {
-    stateOf(this).cmd.readBuffer(src);
+    stateOf(this).cmd.readBuffer(toInt(src));
   }
 
   renderbufferStorageMultisample(
@@ -7997,11 +8066,11 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     height: number,
   ): void {
     stateOf(this).cmd.renderbufferStorageMultisample(
-      target,
-      samples,
-      internalFormat,
-      width,
-      height,
+      toInt(target),
+      toInt(samples),
+      toInt(internalFormat),
+      toInt(width),
+      toInt(height),
     );
   }
 
@@ -8200,8 +8269,13 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     width: number,
     height: number,
   ): void {
-    stateOf(this).noteTextureAllocation(target, width, height, 1, levels);
-    stateOf(this).cmd.texStorage2D(target, levels, internalFormat, width, height);
+    const t = toInt(target);
+    const l = toInt(levels);
+    const fmt = toInt(internalFormat);
+    const w = toInt(width);
+    const h = toInt(height);
+    stateOf(this).noteTextureAllocation(t, w, h, 1, l);
+    stateOf(this).cmd.texStorage2D(t, l, fmt, w, h);
   }
 
   texStorage3D(
@@ -8212,8 +8286,14 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     height: number,
     depth: number,
   ): void {
-    stateOf(this).noteTextureAllocation(target, width, height, depth, levels);
-    stateOf(this).cmd.texStorage3D(target, levels, internalFormat, width, height, depth);
+    const t = toInt(target);
+    const l = toInt(levels);
+    const fmt = toInt(internalFormat);
+    const w = toInt(width);
+    const h = toInt(height);
+    const d = toInt(depth);
+    stateOf(this).noteTextureAllocation(t, w, h, d, l);
+    stateOf(this).cmd.texStorage3D(t, l, fmt, w, h, d);
   }
 
   texSubImage3D(...args: unknown[]): void {
@@ -8512,21 +8592,25 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     stride: number,
     offset: number,
   ): void {
+    const at = toInt(index);
+    const sizeValue = toInt(size);
     const ty = toInt(type);
+    const strideValue = toInt(stride);
+    const offsetValue = Math.max(0, toInt(offset));
     if (!isIntegerAttribType(ty)) {
       stateOf(this).recordError(C1.INVALID_ENUM);
       return;
     }
-    const attrib = stateOf(this).attrib(index);
+    const attrib = stateOf(this).attrib(at);
     if (attrib) {
       attrib.integer = true;
-      attrib.size = toInt(size);
+      attrib.size = sizeValue;
       attrib.type = ty;
-      attrib.stride = toInt(stride);
-      attrib.offset = Math.max(0, toInt(offset));
+      attrib.stride = strideValue;
+      attrib.offset = offsetValue;
       attrib.buffer = stateOf(this).attribBuffer();
     }
-    stateOf(this).cmd.vertexAttribIPointer(index, size, ty, stride, Math.max(0, toInt(offset)));
+    stateOf(this).cmd.vertexAttribIPointer(at, sizeValue, ty, strideValue, offsetValue);
   }
 
   waitSync(sync: unknown, flags: number, timeout: number): void {

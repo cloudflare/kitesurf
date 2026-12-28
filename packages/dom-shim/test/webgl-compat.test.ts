@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const bridge = vi.hoisted(() => ({
+  canRestore: true,
   unwrap: undefined as ((value: unknown) => Uint8Array | undefined) | undefined,
   write: undefined as
     | ((value: unknown, byteOffset: number, data: Uint8Array) => boolean)
@@ -230,6 +231,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
           bridge.endFrames += 1;
         },
         webglRelease: () => {},
+        webglRestoreContext: () => bridge.canRestore,
         webglEnableExtension: (nodeId: number, name: string) => {
           bridge.enableExtensionCalls.push([nodeId, name]);
         },
@@ -538,6 +540,7 @@ import {
   WEBGL_CMD_RETAIN_LIMIT,
   WEBGL_CMD_SHRINK_THRESHOLD,
   WebGlCmdBuf,
+  elementCount,
 } from "../src/webgl-cmd.js";
 import {
   makeWebGLContext,
@@ -1584,6 +1587,47 @@ it("reports a lost context when webglPresent says Rust dropped it", async () => 
   expect(events).toEqual(["webglcontextlost"]);
 });
 
+it("stays lost when Rust has no context left to restore", () => {
+  vi.useFakeTimers();
+  bridge.canRestore = false;
+  try {
+    const events: string[] = [];
+    const canvas = {
+      _id: 9,
+      width: 4,
+      height: 4,
+      dispatchEvent(event: Event): boolean {
+        events.push(event.type);
+        event.preventDefault();
+        return true;
+      },
+    };
+    const ctx = makeWebGLContext(canvas, "webgl", {});
+    if (!ctx) throw new Error("context creation failed");
+    ctx.forceContextLoss();
+    vi.advanceTimersByTime(0);
+    ctx.restoreContext();
+    vi.advanceTimersByTime(0);
+    expect(ctx.isContextLost()).toBe(true);
+    expect(events).toEqual(["webglcontextlost"]);
+  } finally {
+    bridge.canRestore = true;
+    vi.useRealTimers();
+  }
+});
+
+it("copies no more elements than a uniform can hold from a page-supplied length", () => {
+  const longest = 144 * 1024;
+  expect(elementCount(longest)).toBe(longest);
+  expect(elementCount(2 ** 28)).toBeLessThan(longest + 144);
+  expect(elementCount(Infinity)).toBeLessThan(longest + 144);
+  for (const size of [2, 3, 4, 6, 8, 9, 12, 16]) {
+    expect(elementCount(size * 1_000_000) % size).toBe(0);
+    expect(elementCount(size * 1_000_000 + 1) % size).toBe(1);
+  }
+  for (const length of [-1, 0, NaN, 0.5]) expect(elementCount(length)).toBe(0);
+});
+
 it("evicts a deleted buffer and texture from live tracking", () => {
   const ctx = context();
   const buffer = ctx.createBuffer();
@@ -2054,6 +2098,94 @@ it("shrinks an oversized upload buffer immediately on flush", () => {
 
   expect(lengths).toEqual([37 + payload.length]);
   expect(cmd.capacity).toBe(WEBGL_CMD_INITIAL_BYTES);
+});
+
+function encodedBytes(encode: (cmd: WebGlCmdBuf) => void): number[] {
+  const out: number[] = [];
+  const cmd = new WebGlCmdBuf((bytes) => out.push(...bytes));
+  encode(cmd);
+  cmd.flush();
+  return out;
+}
+
+it("leaves no partial uniform command when a page array throws", () => {
+  const values = [1, 2, 3, 4];
+  Object.defineProperty(values, 2, {
+    get: () => {
+      throw new Error("page getter");
+    },
+  });
+  const expected = encodedBytes((cmd) => cmd.enable(7));
+
+  const floats = encodedBytes((cmd) => {
+    expect(() => cmd.uniformFloatsFrom(WEBGL_CMD_OP.UNIFORM4FV, 5, -1, values, 0, 4)).toThrow(
+      "page getter",
+    );
+    cmd.enable(7);
+  });
+  const ints = encodedBytes((cmd) => {
+    expect(() => cmd.uniformIntsFrom(WEBGL_CMD_OP.UNIFORM4IV, 5, values, 0, 4)).toThrow(
+      "page getter",
+    );
+    cmd.enable(7);
+  });
+
+  expect(floats).toEqual(expected);
+  expect(ints).toEqual(expected);
+});
+
+it("keeps commands whole when a page array encodes another command while it is read", () => {
+  const nested = (cmd: WebGlCmdBuf, run: () => void): number[] => {
+    const values = [1, 2, 3, 4];
+    Object.defineProperty(values, 1, {
+      get: () => {
+        run();
+        cmd.flush();
+        return 2;
+      },
+    });
+    return values;
+  };
+  const { UNIFORM4FV, UNIFORM4IV } = WEBGL_CMD_OP;
+
+  const floats = encodedBytes((cmd) => {
+    const inner = () => cmd.uniformFloatsFrom(UNIFORM4FV, 6, -1, [9, 9, 9, 9], 0, 4);
+    cmd.uniformFloatsFrom(UNIFORM4FV, 5, -1, nested(cmd, inner), 0, 4);
+  });
+  const ints = encodedBytes((cmd) => {
+    const inner = () => cmd.uniformIntsFrom(UNIFORM4IV, 6, [9, 9, 9, 9], 0, 4);
+    cmd.uniformIntsFrom(UNIFORM4IV, 5, nested(cmd, inner), 0, 4);
+  });
+
+  expect(floats).toEqual(
+    encodedBytes((cmd) => {
+      cmd.uniform4fv(6, [9, 9, 9, 9]);
+      cmd.uniform4fv(5, [1, 2, 3, 4]);
+    }),
+  );
+  expect(ints).toEqual(
+    encodedBytes((cmd) => {
+      cmd.uniform4iv(6, [9, 9, 9, 9]);
+      cmd.uniform4iv(5, [1, 2, 3, 4]);
+    }),
+  );
+});
+
+it("declares as many uniform values as it writes when the length is not whole", () => {
+  const { UNIFORM4FV, UNIFORM4IV } = WEBGL_CMD_OP;
+  const values = [1, 2, 3, 4];
+
+  const fractional = encodedBytes((cmd) => {
+    cmd.uniformFloatsFrom(UNIFORM4FV, 5, -1, values, 0, 1.5);
+    cmd.uniformIntsFrom(UNIFORM4IV, 5, values, 0, 1.5);
+  });
+
+  expect(fractional).toEqual(
+    encodedBytes((cmd) => {
+      cmd.uniform4fv(5, [1]);
+      cmd.uniform4iv(5, [1]);
+    }),
+  );
 });
 
 it("uploads a Boa texture directly without proxy traps and flushes queued commands first", () => {
@@ -6988,4 +7120,52 @@ it("evicts the oldest deferred delete once deaths exceed the deferred storage bu
     smallGl.deleteTexture(texture);
   }
   expect(bridge.deleteCalls).toEqual([]);
+});
+
+it("converts WebGL arguments before writing any command bytes", () => {
+  // forceContextLoss and __ksRelease destroy the context for every later call.
+  const destroyers = new Set(["forceContextLoss", "__ksRelease"]);
+  const failures: string[] = [];
+  for (const gl of [webgl1Context(), context()]) {
+    const names = new Set<string>();
+    for (
+      let proto: object | null = Object.getPrototypeOf(gl);
+      proto !== null;
+      proto = Object.getPrototypeOf(proto)
+    ) {
+      for (const name of Object.getOwnPropertyNames(proto)) {
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (desc && typeof desc.value === "function") names.add(name);
+      }
+    }
+    let sentDuringValueOf = false;
+    const hostile = (): object => ({
+      valueOf(): number {
+        const before = bridge.execs.length;
+        gl.getError();
+        if (bridge.execs.length > before) sentDuringValueOf = true;
+        return 0;
+      },
+    });
+    for (const name of names) {
+      if (destroyers.has(name)) continue;
+      const fn = Reflect.get(gl, name);
+      if (typeof fn !== "function") continue;
+      for (let hostileAt = -1; hostileAt < 10; hostileAt++) {
+        gl.getError();
+        bridge.execs.length = 0;
+        sentDuringValueOf = false;
+        const args: unknown[] = [];
+        for (let i = 0; i < 10; i++) {
+          args.push(hostileAt === -1 || hostileAt === i ? hostile() : 0);
+        }
+        try {
+          Reflect.apply(fn, gl, args);
+        } catch {}
+        if (sentDuringValueOf && !failures.includes(name)) failures.push(name);
+      }
+    }
+    gl.getError();
+  }
+  expect(failures).toEqual([]);
 });

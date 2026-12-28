@@ -129,6 +129,24 @@ const BOA_PAYLOAD_SLACK = 64;
 /** Uniform payloads up to this many elements write element by element; larger ones copy bytes. */
 const UNIFORM_DIRECT_MAX_ELEMENTS = 64;
 
+const EMPTY_FLOATS = new Float32Array(0);
+const EMPTY_INTS = new Int32Array(0);
+
+/** More elements than any uniform holds. A multiple of every vector and matrix size. */
+const MAX_LIST_ELEMENTS = 144 * 1024;
+
+/**
+ * Whole elements to copy for a page-supplied length, which can be fractional or far larger than
+ * its data. Elements past the longest uniform are ignored anyway, so they are not copied; the
+ * remainder is kept, because a length that does not divide by the vector size is an error.
+ */
+export function elementCount(length: number): number {
+  if (!(length > 0)) return 0;
+  const whole = Math.min(Math.floor(length), Number.MAX_SAFE_INTEGER);
+  if (whole <= MAX_LIST_ELEMENTS) return whole;
+  return MAX_LIST_ELEMENTS + (whole % 144);
+}
+
 /** The element type a Boa copy accepts, as `DomHandle.webglCopyBoaBuffer` numbers them. */
 export const WEBGL_BOA_COPY_KIND = {
   BYTES: 0,
@@ -368,19 +386,19 @@ export class WebGlCmdBuf {
     return copied < 0 ? -1 : copied;
   }
 
-  #floatList(values: Float32Array): void {
-    this.#u32(values.length);
-    this.#raw(viewBytes(values));
+  #floatList(bytes: Uint8Array, count: number): void {
+    this.#u32(count);
+    this.#raw(bytes);
   }
 
-  #intList(values: Int32Array): void {
-    this.#u32(values.length);
-    this.#raw(viewBytes(values));
+  #intList(bytes: Uint8Array, count: number): void {
+    this.#u32(count);
+    this.#raw(bytes);
   }
 
-  #uintList(values: Uint32Array): void {
-    this.#u32(values.length);
-    this.#raw(viewBytes(values));
+  #uintList(bytes: Uint8Array, count: number): void {
+    this.#u32(count);
+    this.#raw(bytes);
   }
 
   enable(cap: number): void {
@@ -717,93 +735,115 @@ export class WebGlCmdBuf {
 
   uniform1fv(location: number, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(9 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM1FV, true);
     this.#i32(location);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   uniform2fv(location: number, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(9 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM2FV, true);
     this.#i32(location);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   uniform3fv(location: number, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(9 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM3FV, true);
     this.#i32(location);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   uniform4fv(location: number, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(9 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM4FV, true);
     this.#i32(location);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   uniform1iv(location: number, values: ArrayLike<number>): void {
     const ints = intsOf(values, this.#ints);
-    this.#beginCommand(9 + ints.byteLength);
+    const count = ints.length;
+    const bytes = viewBytes(ints);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM1IV, true);
     this.#i32(location);
-    this.#intList(ints);
+    this.#intList(bytes, count);
   }
 
   uniform2iv(location: number, values: ArrayLike<number>): void {
     const ints = intsOf(values, this.#ints);
-    this.#beginCommand(9 + ints.byteLength);
+    const count = ints.length;
+    const bytes = viewBytes(ints);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM2IV, true);
     this.#i32(location);
-    this.#intList(ints);
+    this.#intList(bytes, count);
   }
 
   uniform3iv(location: number, values: ArrayLike<number>): void {
     const ints = intsOf(values, this.#ints);
-    this.#beginCommand(9 + ints.byteLength);
+    const count = ints.length;
+    const bytes = viewBytes(ints);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM3IV, true);
     this.#i32(location);
-    this.#intList(ints);
+    this.#intList(bytes, count);
   }
 
   uniform4iv(location: number, values: ArrayLike<number>): void {
     const ints = intsOf(values, this.#ints);
-    this.#beginCommand(9 + ints.byteLength);
+    const count = ints.length;
+    const bytes = viewBytes(ints);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM4IV, true);
     this.#i32(location);
-    this.#intList(ints);
+    this.#intList(bytes, count);
   }
 
   uniformMatrix2fv(location: number, transpose: boolean, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(10 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(10 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM_MATRIX2FV, true);
     this.#i32(location);
     this.#u8(transpose ? 1 : 0);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   uniformMatrix3fv(location: number, transpose: boolean, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(10 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(10 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM_MATRIX3FV, true);
     this.#i32(location);
     this.#u8(transpose ? 1 : 0);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   uniformMatrix4fv(location: number, transpose: boolean, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(10 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(10 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, true);
     this.#i32(location);
     this.#u8(transpose ? 1 : 0);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   /**
@@ -874,31 +914,54 @@ export class WebGlCmdBuf {
     offset: number,
     length: number,
   ): void {
-    const count = length > 0 ? length : 0;
+    const count = elementCount(length);
+    let floats: Float32Array;
+    let start = 0;
+    if (ArrayBuffer.isView(values) && values instanceof Float32Array) {
+      floats = values;
+      start = offset;
+    } else {
+      floats = this.#copyPageFloats(values, offset, count);
+    }
+    let block: Uint8Array | null = null;
+    if (count > UNIFORM_DIRECT_MAX_ELEMENTS) {
+      block = new Uint8Array(floats.buffer, floats.byteOffset + start * 4, count * 4);
+    }
     const headerBytes = transpose < 0 ? 9 : 10;
     this.#beginCommand(headerBytes + count * 4);
     this.#op(op, true);
     this.#i32(location);
     if (transpose >= 0) this.#u8(transpose);
     this.#u32(count);
-    if (count === 0) return;
-    if (values instanceof Float32Array) {
-      if (count > UNIFORM_DIRECT_MAX_ELEMENTS) {
-        const bytes = new Uint8Array(values.buffer, values.byteOffset + offset * 4, count * 4);
-        this.#bytes.set(bytes, this.#len);
-        this.#len += count * 4;
-        return;
-      }
-      for (let i = 0; i < count; i++) {
-        this.#view.setFloat32(this.#len, values[offset + i], true);
-        this.#len += 4;
-      }
+    if (block) {
+      this.#bytes.set(block, this.#len);
+      this.#len += count * 4;
       return;
     }
     for (let i = 0; i < count; i++) {
-      this.#view.setFloat32(this.#len, Number(values[offset + i]) || 0, true);
+      this.#view.setFloat32(this.#len, floats[start + i], true);
       this.#len += 4;
     }
+  }
+
+  // Reading a page array can run page code that throws or encodes other commands, so it happens
+  // before the command starts. The scratch is detached meanwhile: a nested call gets its own.
+  #copyPageFloats(values: ArrayLike<number>, offset: number, count: number): Float32Array {
+    let scratch = this.#floats;
+    this.#floats = EMPTY_FLOATS;
+    if (scratch.length < count) scratch = new Float32Array(count);
+    for (let i = 0; i < count; i++) scratch[i] = Number(values[offset + i]) || 0;
+    this.#floats = scratch;
+    return scratch;
+  }
+
+  #copyPageInts(values: ArrayLike<number>, offset: number, count: number): Int32Array {
+    let scratch = this.#ints;
+    this.#ints = EMPTY_INTS;
+    if (scratch.length < count) scratch = new Int32Array(count);
+    for (let i = 0; i < count; i++) scratch[i] = Number(values[offset + i]) | 0;
+    this.#ints = scratch;
+    return scratch;
   }
 
   /** A `uniform*iv` command encoded straight from an array-like source. */
@@ -909,27 +972,30 @@ export class WebGlCmdBuf {
     offset: number,
     length: number,
   ): void {
-    const count = length > 0 ? length : 0;
+    const count = elementCount(length);
+    let ints: Int32Array;
+    let start = 0;
+    if (ArrayBuffer.isView(values) && values instanceof Int32Array) {
+      ints = values;
+      start = offset;
+    } else {
+      ints = this.#copyPageInts(values, offset, count);
+    }
+    let block: Uint8Array | null = null;
+    if (count > UNIFORM_DIRECT_MAX_ELEMENTS) {
+      block = new Uint8Array(ints.buffer, ints.byteOffset + start * 4, count * 4);
+    }
     this.#beginCommand(9 + count * 4);
     this.#op(op, true);
     this.#i32(location);
     this.#u32(count);
-    if (count === 0) return;
-    if (values instanceof Int32Array) {
-      if (count > UNIFORM_DIRECT_MAX_ELEMENTS) {
-        const bytes = new Uint8Array(values.buffer, values.byteOffset + offset * 4, count * 4);
-        this.#bytes.set(bytes, this.#len);
-        this.#len += count * 4;
-        return;
-      }
-      for (let i = 0; i < count; i++) {
-        this.#view.setInt32(this.#len, values[offset + i], true);
-        this.#len += 4;
-      }
+    if (block) {
+      this.#bytes.set(block, this.#len);
+      this.#len += count * 4;
       return;
     }
     for (let i = 0; i < count; i++) {
-      this.#view.setInt32(this.#len, Number(values[offset + i]) | 0, true);
+      this.#view.setInt32(this.#len, ints[start + i], true);
       this.#len += 4;
     }
   }
@@ -1080,9 +1146,11 @@ export class WebGlCmdBuf {
 
   drawBuffers(buffers: ArrayLike<number>): void {
     const uints = uintsOf(buffers, this.#uints);
-    this.#beginCommand(5 + uints.byteLength);
+    const count = uints.length;
+    const bytes = viewBytes(uints);
+    this.#beginCommand(5 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.DRAW_BUFFERS, true);
-    this.#uintList(uints);
+    this.#uintList(bytes, count);
   }
 
   readBuffer(src: number): void {
@@ -1185,11 +1253,13 @@ export class WebGlCmdBuf {
 
   clearBufferfv(buffer: number, drawbuffer: number, values: ArrayLike<number>): void {
     const floats = floatsOf(values, this.#floats);
-    this.#beginCommand(13 + floats.byteLength);
+    const count = floats.length;
+    const bytes = viewBytes(floats);
+    this.#beginCommand(13 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.CLEAR_BUFFERFV, true);
     this.#u32(buffer);
     this.#u32(drawbuffer);
-    this.#floatList(floats);
+    this.#floatList(bytes, count);
   }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
@@ -1521,10 +1591,12 @@ export class WebGlCmdBuf {
 
   invalidateFramebuffer(target: number, attachments: ArrayLike<number>): void {
     const uints = uintsOf(attachments, this.#uints);
-    this.#beginCommand(9 + uints.byteLength);
+    const count = uints.length;
+    const bytes = viewBytes(uints);
+    this.#beginCommand(9 + bytes.byteLength);
     this.#op(WEBGL_CMD_OP.INVALIDATE_FRAMEBUFFER, true);
     this.#u32(target);
-    this.#uintList(uints);
+    this.#uintList(bytes, count);
   }
 
   bindTransformFeedback(target: number, id: number): void {
