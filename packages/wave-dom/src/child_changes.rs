@@ -164,27 +164,6 @@ impl Document {
         self.damage
     }
 
-    /// The elements whose child lists just became empty, or `None` when there were too many.
-    pub fn emptied_lists(&self) -> Option<Vec<NodeId>> {
-        let mut out = Vec::new();
-        if let Some(emptied) = self.emptied() {
-            out.push(emptied.parent);
-        }
-        let Some(rare) = self.rare_doc.as_deref() else {
-            return Some(out);
-        };
-        let changes = &rare.child_changes;
-        if changes.emptied_overflow {
-            return None;
-        }
-        for &parent in &changes.emptied {
-            if !out.contains(&parent) {
-                out.push(parent);
-            }
-        }
-        Some(out)
-    }
-
     /// Whether the changed child lists of this pass can make or drop a box.
     pub fn child_changes_make_boxes(&self) -> bool {
         let Some(rare) = self.rare_doc.as_deref() else {

@@ -1479,13 +1479,6 @@ impl BoxStyle {
         Arc::make_mut(rare)
     }
 
-    #[inline]
-    pub fn grid_mut(&mut self) -> &mut GridRareStyle {
-        self.rare_mut()
-            .grid
-            .get_or_insert_with(|| Box::new(GridRareStyle::default()))
-    }
-
     pub fn set_rare(&mut self, fill: impl FnOnce(&mut RareBoxStyle)) {
         let mut rare = self.rare.as_deref().cloned().unwrap_or_default();
         fill(&mut rare);
