@@ -2238,24 +2238,15 @@ impl DomHandle {
                 return 0;
             }
         }
-        // Copies in only the bytes the read can write, not the whole view the page passed.
-        let limit = (dst.length() as usize).min(WEBGL_MAX_MEMORY_BYTES);
-        let needed = with_context(self, node_id, |ctx| {
-            ctx.read_pixels_required_bytes(w, h, format, ty)
-        });
-        let Some(needed) = needed.flatten() else {
-            return 0;
-        };
-        let mut bytes = dst.subarray(0, limit.min(needed) as u32).to_vec();
-        let written = with_context(self, node_id, |ctx| {
-            ctx.read_pixels_into(x, y, w, h, format, ty, &mut bytes)
+        // Writes straight into the page's view, so a large read needs no second copy of it.
+        let len = dst.length() as usize;
+        with_context(self, node_id, |ctx| {
+            ctx.read_pixels_rows(x, y, w, h, format, ty, len, &mut |at, row| {
+                dst.subarray(at as u32, (at + row.len()) as u32)
+                    .copy_from(row);
+            })
         })
-        .unwrap_or(0);
-        if written > 0 {
-            let copied = written.min(bytes.len());
-            dst.subarray(0, copied as u32).copy_from(&bytes[..copied]);
-        }
-        written as u32
+        .unwrap_or(0) as u32
     }
 
     #[wasm_bindgen(js_name = "webglReadPixelsToPbo")]

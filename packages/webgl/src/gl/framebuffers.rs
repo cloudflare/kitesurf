@@ -4810,29 +4810,6 @@ impl GlContext {
         }
     }
 
-    /// Destination bytes a `read_pixels_into` call needs, or 0 when that call will report an
-    /// error. `None`, with `OUT_OF_MEMORY` set, when a copy of them does not fit the budget.
-    pub fn read_pixels_required_bytes(
-        &mut self,
-        width: i32,
-        height: i32,
-        format: u32,
-        ty: u32,
-    ) -> Option<usize> {
-        let Some(texel) = Self::read_pixel_texel_bytes(format, ty) else {
-            return Some(0);
-        };
-        let Ok(layout) = self.pack_layout(width, height, texel) else {
-            return Some(0);
-        };
-        let required = Self::pack_layout_required_bytes(&layout, texel);
-        if !self.fits_after_eviction(0, required, Some(self.bound_read_fbo)) {
-            self.set_error(constants::OUT_OF_MEMORY);
-            return None;
-        }
-        Some(required)
-    }
-
     /// `glReadPixels` into a client slice, preserving skipped and padding bytes.
     #[allow(clippy::too_many_arguments)]
     pub fn read_pixels_into(
@@ -4844,6 +4821,26 @@ impl GlContext {
         format: u32,
         ty: u32,
         out: &mut [u8],
+    ) -> usize {
+        let len = out.len();
+        self.read_pixels_rows(x, y, width, height, format, ty, len, &mut |at, row| {
+            out[at..at + row.len()].copy_from_slice(row);
+        })
+    }
+
+    /// `glReadPixels` into client memory of `out_len` bytes that only `write` can reach. It gets
+    /// each run of bytes with its offset, so skipped and padding bytes need no copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_pixels_rows(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        out_len: usize,
+        write: &mut dyn FnMut(usize, &[u8]),
     ) -> usize {
         if self.context_lost {
             return 0;
@@ -4874,20 +4871,13 @@ impl GlContext {
             }
         };
         let required = Self::pack_layout_required_bytes(&layout, texel);
-        if out.len() < required {
+        if out_len < required {
             self.set_error(constants::INVALID_OPERATION);
             return 0;
         }
         let (plane_w, plane_h) = self.read_framebuffer_dims(self.bound_read_fbo);
         Self::scatter_packed_read_rows(
-            &bytes,
-            &mut out[..required],
-            &layout,
-            texel,
-            x,
-            y,
-            plane_w,
-            plane_h,
+            &bytes, required, &layout, texel, x, y, plane_w, plane_h, write,
         );
         required
     }
@@ -4955,15 +4945,17 @@ impl GlContext {
         }
         let (plane_w, plane_h) = self.read_framebuffer_dims(self.bound_read_fbo);
         if let Some(buffer) = self.buffers.get_mut(&id) {
+            let out = &mut buffer.data[offset..end];
             Self::scatter_packed_read_rows(
                 &bytes,
-                &mut buffer.data[offset..end],
+                required,
                 &layout,
                 texel,
                 x,
                 y,
                 plane_w,
                 plane_h,
+                &mut |at, row| out[at..at + row.len()].copy_from_slice(row),
             );
         }
         self.bump_buffer_version(id);
@@ -5160,18 +5152,19 @@ impl GlContext {
         Ok(out)
     }
 
-    /// Copies only in-bounds packed pixels from a readback, leaving skipped, padding, and
-    /// out-of-framebuffer bytes untouched.
+    /// Writes only in-bounds packed pixels from a readback, leaving skipped, padding, and
+    /// out-of-framebuffer bytes untouched. Every run ends at or before `out_len`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scatter_packed_read_rows(
         bytes: &[u8],
-        out: &mut [u8],
+        out_len: usize,
         layout: &PackLayout,
         texel: usize,
         x: i32,
         y: i32,
         plane_w: u32,
         plane_h: u32,
+        write: &mut dyn FnMut(usize, &[u8]),
     ) {
         let texel = texel.max(1);
         let width = layout.row_len / texel;
@@ -5187,8 +5180,7 @@ impl GlContext {
             && py >= 0
             && py + layout.h as i64 <= ph
         {
-            let count = bytes.len().min(out.len());
-            out[..count].copy_from_slice(&bytes[..count]);
+            write(0, &bytes[..bytes.len().min(out_len)]);
             return;
         }
         if col_end <= col_start {
@@ -5203,11 +5195,11 @@ impl GlContext {
             }
             let at =
                 (layout.skip_rows + row) * layout.stride + layout.skip_pixels * texel + col_offset;
-            let Some(src) = bytes.get(at..at + copy_bytes) else {
+            if at + copy_bytes > out_len {
                 continue;
-            };
-            if let Some(dst) = out.get_mut(at..at + copy_bytes) {
-                dst.copy_from_slice(src);
+            }
+            if let Some(src) = bytes.get(at..at + copy_bytes) {
+                write(at, src);
             }
         }
     }

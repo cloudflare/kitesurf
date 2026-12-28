@@ -286,12 +286,26 @@ fn macro_replacements_share_one_budget_per_source() {
 }
 
 #[test]
-fn a_readback_copy_past_the_budget_is_out_of_memory() {
+fn a_readback_succeeds_when_the_context_has_no_memory_left() {
     let mut ctx = context(GlApi::WebGl1);
     let (format, ty) = (constants::RGBA, constants::UNSIGNED_BYTE);
-    ctx.set_memory_limit(ctx.memory_used_bytes() + 64);
-    assert_eq!(ctx.read_pixels_required_bytes(4, 4, format, ty), Some(64));
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
-    assert_eq!(ctx.read_pixels_required_bytes(4, 5, format, ty), None);
-    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+    ctx.set_memory_limit(ctx.memory_used_bytes());
+    let mut runs = Vec::new();
+    let mut read = |ctx: &mut GlContext, x, len| {
+        runs.clear();
+        let mut write = |at, row: &[u8]| runs.push((at, row.len()));
+        let written = ctx.read_pixels_rows(x, 0, 4, 2, format, ty, len, &mut write);
+        (written, runs.clone(), ctx.get_error())
+    };
+    assert_eq!(
+        read(&mut ctx, 0, 32),
+        (32, vec![(0, 32)], constants::NO_ERROR)
+    );
+    // Two columns lie outside the framebuffer, so their bytes are never written.
+    let clipped = vec![(8, 8), (24, 8)];
+    assert_eq!(read(&mut ctx, -2, 32), (32, clipped, constants::NO_ERROR));
+    assert_eq!(
+        read(&mut ctx, 0, 31),
+        (0, vec![], constants::INVALID_OPERATION)
+    );
 }
