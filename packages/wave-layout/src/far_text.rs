@@ -43,7 +43,11 @@ impl LayoutEngine {
 
     pub(crate) fn drop_far_lines(&mut self) {
         let far = self.far_text();
-        if far.is_empty() && !self.fragments.has_dead_lines() {
+        // The scan lets a page keep some dead lines, and a few long ones can fill the budget.
+        if far.is_empty()
+            && self.fragments.text_bytes() <= self.text_left
+            && !self.fragments.has_dead_lines()
+        {
             self.fragments.shrink_text();
             self.text_left = self.fragments.text_bytes();
             return;
