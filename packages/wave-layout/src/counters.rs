@@ -10,9 +10,6 @@ use wave_dom::NodeId;
 
 pub(crate) use author::{AuthorCounterStyles, ResolvedStyle};
 
-/// Longest generated string that one counter expression may make.
-pub(crate) const MAX_GENERATED_CHARS: usize = 4096;
-
 mod author;
 #[cfg(test)]
 mod shadow_tests;
@@ -305,21 +302,16 @@ impl CounterResolver {
             .iter()
             .filter(|counter| &*counter.name == name)
         {
-            if seen && !push_capped(&mut out, sep) {
-                return out;
+            if seen {
+                out.push_str(sep);
             }
-            let full = push_capped(&mut out, &format(counter.value));
+            out.push_str(&format(counter.value));
             seen = true;
-            if !full {
-                return out;
-            }
         }
         if seen {
             out
         } else {
-            let mut out = String::new();
-            push_capped(&mut out, &format(0));
-            out
+            format(0)
         }
     }
 
@@ -402,24 +394,6 @@ impl CounterResolver {
 }
 
 /// Format `value` using a built-in CSS counter style.
-/// Append `text` up to the generated string limit, keeping UTF-8 boundaries.
-fn push_capped(out: &mut String, text: &str) -> bool {
-    let room = MAX_GENERATED_CHARS.saturating_sub(out.len());
-    if room == 0 {
-        return false;
-    }
-    if text.len() <= room {
-        out.push_str(text);
-        return out.len() < MAX_GENERATED_CHARS;
-    }
-    let mut end = room;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    out.push_str(&text[..end]);
-    false
-}
-
 pub fn format_counter_value(value: i32, style: CounterStyleKind) -> String {
     match style {
         CounterStyleKind::Decimal => value.to_string(),
@@ -627,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_counter_text_is_capped() {
+    fn generated_counter_text_joins_every_value() {
         let mut resolver = super::CounterResolver::new();
         for value in 0..1000 {
             resolver.counters.push(super::ActiveCounter {
@@ -639,8 +613,11 @@ mod tests {
             });
         }
         let out = resolver.format_counters("c", "é|", |value| value.to_string());
-        assert!(out.len() <= super::MAX_GENERATED_CHARS);
-        assert!(out.is_char_boundary(out.len()));
+        let expected = (0..1000)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join("é|");
+        assert_eq!(out, expected);
         let short = super::CounterResolver::new();
         assert_eq!(
             short.format_counters("c", "|", |value| value.to_string()),

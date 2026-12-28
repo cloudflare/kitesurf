@@ -6,7 +6,6 @@
 //! page keep their layouts.
 
 use super::*;
-use crate::fc::anchor::MAX_ANCHORS_PER_NAME;
 
 const CSS: &str = ".a{anchor-name:--a} .row{height:2px} .cb{position:relative}\
     i{position:absolute;left:anchor(--a right,1px);top:anchor(--a bottom,2px)}";
@@ -81,22 +80,17 @@ fn an_anchor_in_text_out_of_sight_still_places_its_box() {
     }
 }
 
-/// Only so many anchors with the same name are found, and the first ones on the page are left out.
-/// So one that comes at the end can take the anchor away from a box at the start.
+/// Every anchor with a name is found, however many there are, so one at the end leaves a box at
+/// the start where it was.
 #[test]
-fn the_last_of_too_many_anchors_changes_the_first_box() {
-    let rows = "<p class='row a'></p>".repeat(MAX_ANCHORS_PER_NAME - 1);
+fn the_last_of_many_anchors_keeps_the_first_box_where_it_was() {
+    let rows = "<p class='row a'></p>".repeat(4096);
     let first = "<div class='cb'><p class='a'>first</p><i>tip</i></div>";
     let mut page = Page::new(CSS, &format!("{first}<div id='list'>{rows}</div>"));
     let tip = page.only("i");
     let placed = page.engine.bounding_client_rect(tip).expect("tip");
-    let row = append_row(&mut page, "row a");
+    append_row(&mut page, "row a");
     page.layout();
-    page.assert_fresh("one anchor too many");
-    let left_out = page.engine.bounding_client_rect(tip).expect("tip");
-    assert_ne!(placed.x, left_out.x);
-    page.doc.remove_node(row);
-    page.layout();
-    page.assert_fresh("as many as there can be");
+    page.assert_fresh("one anchor more than 4096");
     assert_eq!(page.engine.bounding_client_rect(tip), Some(placed));
 }

@@ -5,8 +5,6 @@
 //! Anchor lookup for out-of-flow boxes: `anchor()`, `anchor-size()`, `position-area` and
 //! `anchor-center`.
 
-use std::collections::VecDeque;
-
 use rustc_hash::FxHashMap;
 use style::Atom;
 use wave_dom::{Document, NodeId};
@@ -20,8 +18,6 @@ use crate::style_extract::{
     AnchorSizeKind, AreaTrack, BoxStyle, LengthPctAuto,
 };
 use crate::{BoxId, DenseBits, FragmentId};
-
-pub(crate) const MAX_ANCHORS_PER_NAME: usize = 4096;
 
 /// One box that names an anchor.
 #[derive(Clone, Copy)]
@@ -37,19 +33,12 @@ struct AnchorEntry {
 /// Anchor names of one box tree, in tree order. Built once per layout.
 #[derive(Default)]
 pub(crate) struct AnchorMap {
-    by_name: FxHashMap<Atom, FxHashMap<Option<NodeId>, VecDeque<AnchorEntry>>>,
+    by_name: FxHashMap<Atom, FxHashMap<Option<NodeId>, Vec<AnchorEntry>>>,
     times: Vec<(u32, u32)>, // Preorder entry and exit stamps, by box index.
     around: DenseBits,      // The anchors, and all boxes with one in them.
-    is_cut: bool,           // A name has more anchors than are in here.
 }
 
 impl AnchorMap {
-    /// Whether anchors were left out. Which ones those are depends on the whole page, so the layout
-    /// of any part of it can change with something elsewhere.
-    pub(crate) fn is_cut(&self) -> bool {
-        self.is_cut
-    }
-
     pub(super) fn is_around_anchor(&self, id: BoxId) -> bool {
         self.around.contains(id.index())
     }
@@ -131,20 +120,12 @@ impl AnchorMap {
 }
 
 fn push_anchor(map: &mut AnchorMap, tree_scope: Option<NodeId>, name: &Atom, entry: AnchorEntry) {
-    let list = map
-        .by_name
+    map.by_name
         .entry(name.clone())
         .or_default()
         .entry(tree_scope)
-        .or_default();
-    let full = list.len() == MAX_ANCHORS_PER_NAME;
-    if full {
-        list.pop_front();
-    }
-    list.push_back(entry);
-    if full {
-        map.is_cut = true;
-    }
+        .or_default()
+        .push(entry);
 }
 
 fn scope_of(scopes: &[(BoxId, bool, &[Atom])], name: &Atom) -> Option<BoxId> {

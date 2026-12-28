@@ -38,10 +38,8 @@ use crate::style_extract::{
 };
 use crate::{BoxId, FragmentId};
 
-pub(crate) const MAX_TRACKS: usize = 1024;
-/// Most line names one axis keeps after `repeat()` expansion.
-const MAX_AXIS_LINE_NAMES: usize = 2048;
-const MAX_SUBGRID_GAPS: usize = 64;
+/// Author line numbers and spans are clamped so dense track storage stays bounded.
+const MAX_GRID_LINE: usize = 10_000;
 const EPSILON: f32 = 1.0e-4;
 static AUTO_TRACK: TrackSize = TrackSize::Auto;
 const MAX_PROBE_DEPTH: u8 = 64;
@@ -916,7 +914,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .filter_map(|(t, kept)| kept.then_some(t))
             .collect();
         collapse_auto_fit_names(&mut col_names, &keep);
-        size.cols = max_end.max(co + col_defs.len()).clamp(1, MAX_TRACKS);
+        size.cols = max_end.max(co + col_defs.len()).max(1);
         col_keep = Some(keep);
     }
     if let Some(keep) = collapsed_auto_fit(
@@ -933,7 +931,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             .filter_map(|(t, kept)| kept.then_some(t))
             .collect();
         collapse_auto_fit_names(&mut row_names, &keep);
-        size.rows = max_end.max(ro + row_defs.len()).clamp(1, MAX_TRACKS);
+        size.rows = max_end.max(ro + row_defs.len()).max(1);
         row_keep = Some(keep);
     }
     let mut extra = collect_subgrid_items(
@@ -1545,7 +1543,6 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 }
                 let shift = start as i32;
                 list.iter()
-                    .take(MAX_SUBGRID_GAPS)
                     .map(|&(o, n, d)| (o - shift, n, d))
                     .collect::<Vec<_>>()
             };
@@ -2670,7 +2667,7 @@ pub(crate) fn resolve_axis(
     };
     Placement {
         start,
-        span: span.clamp(1, MAX_TRACKS),
+        span: span.clamp(1, MAX_GRID_LINE),
     }
 }
 
@@ -2849,12 +2846,6 @@ pub(crate) fn auto_repeat_iterations(style: &BoxStyle, axis: Axis, expanded_len:
     }
 }
 
-fn truncate_line_names(group: &mut Vec<String>, names: &mut usize) {
-    let take = MAX_AXIS_LINE_NAMES.saturating_sub(*names).min(group.len());
-    group.truncate(take);
-    *names += take;
-}
-
 fn expand_line_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<String>> {
     if !raw.auto_repeat {
         return raw.before.clone();
@@ -2864,35 +2855,24 @@ fn expand_line_names(raw: &GridLineNameList, auto_count: usize) -> Vec<Vec<Strin
         out.push(Vec::new());
     }
     let rlen = raw.repeated.len().saturating_sub(1);
-    let mut names: usize = out.iter().map(Vec::len).sum();
     for _ in 0..auto_count {
-        if names >= MAX_AXIS_LINE_NAMES {
-            break;
-        }
         if let Some(first) = raw.repeated.first() {
             if let Some(last) = out.last_mut() {
-                let take = MAX_AXIS_LINE_NAMES.saturating_sub(names).min(first.len());
-                last.extend(first.iter().take(take).cloned());
-                names += take;
+                last.extend(first.iter().cloned());
             }
         }
         for j in 0..rlen {
-            let mut group = raw.repeated.get(j + 1).cloned().unwrap_or_default();
-            truncate_line_names(&mut group, &mut names);
+            let group = raw.repeated.get(j + 1).cloned().unwrap_or_default();
             out.push(group);
         }
     }
     if let Some(first) = raw.after.first() {
         if let Some(last) = out.last_mut() {
-            let take = MAX_AXIS_LINE_NAMES.saturating_sub(names).min(first.len());
-            last.extend(first.iter().take(take).cloned());
-            names += take;
+            last.extend(first.iter().cloned());
         }
     }
     for boundary in raw.after.iter().skip(1) {
-        let mut group = boundary.clone();
-        truncate_line_names(&mut group, &mut names);
-        out.push(group);
+        out.push(boundary.clone());
     }
     out
 }
@@ -3079,9 +3059,7 @@ fn auto_repeat_count(
     } else {
         raw.floor() as usize
     };
-    count
-        .max(1)
-        .min((MAX_TRACKS / repeated.len().max(1)).max(1))
+    count.clamp(1, (MAX_GRID_LINE / repeated.len().max(1)).max(1))
 }
 pub(crate) fn track_pct(t: &TrackSize) -> bool {
     match t {
@@ -3122,19 +3100,9 @@ pub(crate) fn expanded_tracks(
             );
             let mut out = before.to_vec();
             for _ in 0..count {
-                for track in repeated {
-                    if out.len() >= MAX_TRACKS {
-                        break;
-                    }
-                    out.push(track.clone());
-                }
+                out.extend(repeated.iter().cloned());
             }
-            for track in after {
-                if out.len() >= MAX_TRACKS {
-                    break;
-                }
-                out.push(track.clone());
-            }
+            out.extend(after.iter().cloned());
             out
         }
         GridTrackList::Subgrid => Vec::new(),
@@ -3149,11 +3117,11 @@ pub(crate) fn track_count(
     gap: f32,
 ) -> usize {
     match list {
-        GridTrackList::Tracks(v) => v.len().min(MAX_TRACKS),
-        GridTrackList::AutoRepeat { .. } => expanded_tracks(list, basis, max_basis, min_basis, gap)
-            .len()
-            .min(MAX_TRACKS),
-        GridTrackList::Subgrid => parent.map_or(0, |v| v.track_sizes.len().min(MAX_TRACKS)),
+        GridTrackList::Tracks(v) => v.len(),
+        GridTrackList::AutoRepeat { .. } => {
+            expanded_tracks(list, basis, max_basis, min_basis, gap).len()
+        }
+        GridTrackList::Subgrid => parent.map_or(0, |v| v.track_sizes.len()),
     }
 }
 fn subgrid<'a>(
@@ -3217,10 +3185,10 @@ pub(crate) fn offsets(items: &[Item]) -> (usize, usize) {
     (
         usize::try_from(least(Axis::Rows).saturating_neg())
             .unwrap_or(0)
-            .min(MAX_TRACKS - 1),
+            .min(MAX_GRID_LINE - 1),
         usize::try_from(least(Axis::Columns).saturating_neg())
             .unwrap_or(0)
-            .min(MAX_TRACKS - 1),
+            .min(MAX_GRID_LINE - 1),
     )
 }
 
@@ -3232,8 +3200,8 @@ pub(crate) fn place(
     ro: usize,
     co: usize,
 ) -> GridSize {
-    let cols = (nc + co).clamp(1, MAX_TRACKS);
-    let rows = (nr + ro).clamp(1, MAX_TRACKS);
+    let cols = (nc + co).max(1);
+    let rows = (nr + ro).max(1);
     let words_per_row = cols.div_ceil(64);
     let mut occ = Occupancy {
         bits: vec![0; rows * words_per_row],
@@ -3308,7 +3276,7 @@ pub(crate) fn place(
         i.x = c;
         occ.mark(r, c, i.row.span, i.col.span);
         if !dense {
-            (cr, cc) = advance(r, c, i.row.span, i.col.span, column_flow, 0, 0);
+            (cr, cc) = advance(r, c, i.row.span, i.col.span, column_flow);
         }
     }
     let extent = |axis: Axis, base: usize| {
@@ -3325,7 +3293,6 @@ pub(crate) fn place(
             .max()
             .unwrap_or(0)
             .max(base)
-            .min(MAX_TRACKS)
     };
     GridSize {
         rows: extent(Axis::Rows, base_rows),
@@ -3441,7 +3408,7 @@ fn place_line_locked_items(
                 column_flow,
                 start,
                 origin: (0, 0),
-                minor: MAX_TRACKS,
+                minor: usize::MAX,
             };
             match find_slot(occ, search) {
                 Some(slot) => {
@@ -3536,13 +3503,8 @@ fn set_bits(bits: &mut [u64], base: usize, start: usize, end: usize) {
 
 impl Occupancy {
     fn fits(&self, r: usize, c: usize, rs: usize, cs: usize) -> bool {
-        let re = r.saturating_add(rs);
-        let ce = c.saturating_add(cs);
-        if re > MAX_TRACKS || ce > MAX_TRACKS {
-            return false;
-        }
-        let re = re.min(self.rows);
-        let ce = ce.min(self.cols);
+        let re = r.saturating_add(rs).min(self.rows);
+        let ce = c.saturating_add(cs).min(self.cols);
         if r >= re || c >= ce {
             return true;
         }
@@ -3552,10 +3514,7 @@ impl Occupancy {
         })
     }
     fn mark(&mut self, r: usize, c: usize, rs: usize, cs: usize) {
-        let (re, ce) = (
-            r.saturating_add(rs).min(MAX_TRACKS),
-            c.saturating_add(cs).min(MAX_TRACKS),
-        );
+        let (re, ce) = (r.saturating_add(rs), c.saturating_add(cs));
         if r >= re || c >= ce {
             return;
         }
@@ -3597,10 +3556,7 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
         origin,
         minor,
     } = input;
-    let (lr, lc) = (
-        MAX_TRACKS.saturating_sub(rs.min(MAX_TRACKS)),
-        MAX_TRACKS.saturating_sub(cs.min(MAX_TRACKS)),
-    );
+    let (lr, lc) = (usize::MAX.saturating_sub(rs), usize::MAX.saturating_sub(cs));
     if let Some(r) = fr {
         let r = r.min(lr);
         for c in start.1.min(lc)..=lc {
@@ -3645,39 +3601,19 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
 
 /// Where an item goes when no free slot is left. It keeps the line it was given.
 fn fallback_slot(input: SlotSearch) -> (usize, usize) {
-    let lr = MAX_TRACKS.saturating_sub(input.row_span.min(MAX_TRACKS));
-    let lc = MAX_TRACKS.saturating_sub(input.column_span.min(MAX_TRACKS));
     let row = input.fixed_row.unwrap_or(input.start.0);
     let column = input.fixed_column.unwrap_or(input.start.1);
-    (row.min(lr), column.min(lc))
+    (row, column)
 }
 fn normalize(v: isize, offset: usize, span: usize) -> usize {
     (v.saturating_add(offset as isize).max(0) as usize)
-        .min(MAX_TRACKS.saturating_sub(span.min(MAX_TRACKS)))
+        .min(MAX_GRID_LINE.saturating_sub(span.min(MAX_GRID_LINE)))
 }
-fn advance(
-    r: usize,
-    c: usize,
-    rs: usize,
-    cs: usize,
-    col_flow: bool,
-    ro: usize,
-    co: usize,
-) -> (usize, usize) {
+fn advance(r: usize, c: usize, rs: usize, cs: usize, col_flow: bool) -> (usize, usize) {
     if col_flow {
-        let y = r.saturating_add(rs);
-        if y >= MAX_TRACKS {
-            (ro, c.saturating_add(1).min(MAX_TRACKS - 1))
-        } else {
-            (y, c)
-        }
+        (r.saturating_add(rs), c)
     } else {
-        let x = c.saturating_add(cs);
-        if x >= MAX_TRACKS {
-            (r.saturating_add(1).min(MAX_TRACKS - 1), co)
-        } else {
-            (r, x)
-        }
+        (r, c.saturating_add(cs))
     }
 }
 
@@ -3717,7 +3653,6 @@ pub(crate) fn tracks(
             return parent
                 .track_sizes
                 .iter()
-                .take(MAX_TRACKS)
                 .enumerate()
                 .map(|(start, v)| Track {
                     start,
@@ -3728,7 +3663,7 @@ pub(crate) fn tracks(
     }
     let expanded = expanded_tracks(list, basis, max_basis, min_basis, gap);
     let defs = expanded.as_slice();
-    (0..count.min(MAX_TRACKS))
+    (0..count)
         .map(|i| {
             let def = i
                 .checked_sub(offset)
@@ -3758,7 +3693,7 @@ pub(crate) fn tracks_from_defs(
     offset: usize,
     basis: Option<f32>,
 ) -> Vec<Track> {
-    (0..count.min(MAX_TRACKS))
+    (0..count)
         .map(|i| Track::new(def_at(defs, auto, offset, i), basis, i))
         .collect()
 }
@@ -6445,9 +6380,6 @@ fn slice_gutter(sizes: &[f32], positions: &[f32], start: usize, span: usize, gap
     }
 }
 fn push_gap_entry(list: &mut Vec<(i32, usize, f32)>, start: i32, count: usize, delta: f32) {
-    if list.len() >= MAX_SUBGRID_GAPS {
-        list.remove(0);
-    }
     list.push((start, count, delta));
 }
 fn gap_extra_at(list: &[(i32, usize, f32)], line: usize) -> f32 {
@@ -8733,7 +8665,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_repeat_line_names_are_capped() {
+    fn auto_repeat_line_names_keep_every_repeated_name() {
         let raw = GridLineNameList {
             auto_repeat: true,
             repeated: vec![(0..10).map(|i| format!("n{i}")).collect()],
@@ -8741,11 +8673,11 @@ mod tests {
         };
         let names = expand_line_names(&raw, 1024);
         let total: usize = names.iter().map(Vec::len).sum();
-        assert_eq!(total, MAX_AXIS_LINE_NAMES);
+        assert_eq!(total, 10 * 1024);
     }
 
     #[test]
-    fn auto_repeat_caps_each_line_name_group() {
+    fn auto_repeat_keeps_each_line_name_group() {
         let thousand = |prefix: &str| {
             (0..1000)
                 .map(|i| format!("{prefix}{i}"))
@@ -8760,6 +8692,37 @@ mod tests {
         let names = expand_line_names(&raw, 1);
         assert_eq!(names.len(), 4, "one group per line is kept");
         let total: usize = names.iter().map(Vec::len).sum();
-        assert_eq!(total, MAX_AXIS_LINE_NAMES);
+        assert_eq!(total, 3001);
+    }
+
+    #[test]
+    fn auto_placed_rows_are_not_capped() {
+        let mut t = BoxTree::new();
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(10.0),
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                rare.grid
+                    .get_or_insert_with(Default::default)
+                    .template_columns = GridTrackList::Tracks(vec![TrackSize::Px(10.0)].into());
+            }),
+        );
+        let mut last = root;
+        for _ in 0..3000 {
+            last = child(
+                &mut t,
+                root,
+                BoxStyle {
+                    height: LengthPctAuto::Px(10.0),
+                    ..BoxStyle::default()
+                },
+            );
+        }
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        close(find(&f, r, root).border_rect.height, 30000.0);
+        close(find(&f, r, last).border_rect.y, 29990.0);
     }
 }

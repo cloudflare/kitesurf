@@ -70,7 +70,6 @@ use crate::context::KeyHasher;
 use crate::geometry::{Direction, WritingMode};
 
 const MAX_REPEAT_TRACKS: usize = 10_000;
-const MAX_EXPANDED_TRACKS: usize = 1024;
 
 macro_rules! simple_enums {
     ($( $(#[$meta:meta])* $name:ident default $default:ident { $($variant:ident),* $(,)? } );* $(;)?) => {
@@ -796,9 +795,6 @@ impl From<Vec<FontFamilyEntry>> for FontFamilies {
         Self::new(families, FontVariantCapsMode::Normal, Vec::new())
     }
 }
-
-/// The most image pieces one `content` value can keep.
-pub const MAX_CONTENT_IMAGES: usize = 64;
 
 /// One evaluated piece of a CSS `content` property.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3055,7 +3051,6 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
     };
     let end = items.alt_start.min(items.items.len());
     let mut pieces = Vec::new();
-    let mut images = 0usize;
     for item in &items.items[..end] {
         let piece = match item {
             ContentItem::String(value) => ContentPiece::String(value.to_string()),
@@ -3066,10 +3061,6 @@ fn content_pieces(value: &Content) -> Box<[ContentPiece]> {
                 let Some(url) = url.url() else {
                     continue;
                 };
-                if images >= MAX_CONTENT_IMAGES {
-                    continue;
-                }
-                images += 1;
                 ContentPiece::Image(url.as_str().to_string())
             }
             ContentItem::Counter(name, style) => ContentPiece::Counter {
@@ -3548,9 +3539,6 @@ fn intern_calc_size(data: CalcSizeData) -> Option<u32> {
                 return Some(index);
             }
         }
-        if tables.sizes.len() >= MAX_INTERNED_CALCS {
-            return None;
-        }
         tables.sizes.push(data);
         let index = (tables.sizes.len() - 1) as u32;
         bucket.push(index);
@@ -3829,8 +3817,6 @@ map_fn!(max_size_value(value: &MaxSize) -> LengthPctAuto; MaxSize::LengthPercent
 map_fn!(margin_value(value: &Margin) -> LengthPctAuto; Margin::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Margin::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Px(0.0), margin_value), Margin::Auto | Margin::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 map_fn!(inset_value(value: &Inset) -> LengthPctAuto; Inset::LengthPercentage(lp) => LengthPctAuto::from_lp(lp), Inset::AnchorFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::AnchorSizeFunction(f) => f.fallback.as_ref().map_or(LengthPctAuto::Auto, inset_value), Inset::Auto | Inset::AnchorContainingCalcFunction(_) => LengthPctAuto::Auto);
 
-const MAX_ANCHOR_NAMES: usize = 64;
-
 fn anchor_fn_name(value: &TreeScoped<DashedIdent>) -> Option<Atom> {
     (!value.value.0.is_empty()).then(|| value.value.0.clone())
 }
@@ -4033,13 +4019,7 @@ fn anchor_rare(
         return None;
     }
     let name = cv.get_anchor_name();
-    let names: Box<[Atom]> = name
-        .value
-        .0
-        .iter()
-        .take(MAX_ANCHOR_NAMES)
-        .map(|ident| ident.0.clone())
-        .collect();
+    let names: Box<[Atom]> = name.value.0.iter().map(|ident| ident.0.clone()).collect();
     let default_anchor = match &cv.get_position_anchor().value {
         PositionAnchorKeyword::Ident(ident) => Some(ident.0.clone()),
         PositionAnchorKeyword::Normal
@@ -4089,7 +4069,7 @@ fn anchor_scope_names(cv: &ComputedValues) -> (Box<[Atom]>, bool) {
         }
         if name == "all" {
             scope_all = true;
-        } else if names.len() < MAX_ANCHOR_NAMES {
+        } else {
             names.push(Atom::from(unescape_css_ident(name).as_str()));
         }
     }
@@ -4301,9 +4281,6 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
     let mut before = Vec::new();
     let mut auto: Option<(bool, Vec<TrackSize>, Vec<TrackSize>)> = None;
     for value in list.values.iter() {
-        if expanded_track_count(&before, &auto) >= MAX_EXPANDED_TRACKS {
-            break;
-        }
         match value {
             TrackListValue::TrackSize(size) => push_track(&mut before, &mut auto, track_size(size)),
             TrackListValue::TrackRepeat(repeat) => match repeat.count {
@@ -4312,12 +4289,9 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
                 }
                 RepeatCount::AutoFill | RepeatCount::AutoFit => {
                     let fit = matches!(repeat.count, RepeatCount::AutoFit);
-                    expand_auto_repeat(&repeat.track_sizes, fit, &before, &mut auto);
+                    expand_auto_repeat(&repeat.track_sizes, fit, &mut auto);
                 }
             },
-        }
-        if expanded_track_count(&before, &auto) >= MAX_EXPANDED_TRACKS {
-            break;
         }
     }
     if let Some((auto_fit, repeated, after)) = auto {
@@ -4331,13 +4305,6 @@ fn flatten_track_list(list: &StyloTrackList) -> GridTrackList {
     GridTrackList::Tracks(before.into())
 }
 
-fn expanded_track_count(
-    before: &[TrackSize],
-    auto: &Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
-) -> usize {
-    before.len() + auto.as_ref().map_or(0, |a| a.1.len() + a.2.len())
-}
-
 fn expand_repeat_count(
     track_sizes: &[StyloTrackSize<LengthPercentage>],
     count: i32,
@@ -4345,11 +4312,8 @@ fn expand_repeat_count(
     auto: &mut Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
 ) {
     let count = count.clamp(0, MAX_REPEAT_TRACKS as i32) as usize;
-    'outer: for _ in 0..count {
+    for _ in 0..count {
         for size in track_sizes {
-            if expanded_track_count(before, auto) >= MAX_EXPANDED_TRACKS {
-                break 'outer;
-            }
             push_track(before, auto, track_size(size));
         }
     }
@@ -4358,15 +4322,10 @@ fn expand_repeat_count(
 fn expand_auto_repeat(
     track_sizes: &[StyloTrackSize<LengthPercentage>],
     fit: bool,
-    before: &[TrackSize],
     auto: &mut Option<(bool, Vec<TrackSize>, Vec<TrackSize>)>,
 ) {
     if auto.is_none() {
-        let repeated = track_sizes
-            .iter()
-            .take(MAX_EXPANDED_TRACKS)
-            .map(track_size)
-            .collect();
+        let repeated = track_sizes.iter().map(track_size).collect();
         *auto = Some((fit, repeated, Vec::new()));
         return;
     }
@@ -4374,9 +4333,6 @@ fn expand_auto_repeat(
         return;
     };
     for size in track_sizes {
-        if before.len() + after.len() >= MAX_EXPANDED_TRACKS {
-            break;
-        }
         after.push(track_size(size));
     }
 }
@@ -4439,11 +4395,8 @@ fn append_name_groups(
     groups: &OwnedSlice<OwnedSlice<CustomIdent>>,
     count: usize,
 ) {
-    'outer: for _ in 0..count {
+    for _ in 0..count {
         for names in groups.iter() {
-            if target.len() >= MAX_EXPANDED_TRACKS {
-                break 'outer;
-            }
             target.push(names_to_strings(names));
         }
     }
@@ -5127,7 +5080,7 @@ mod tests {
                     assert!(matches!(style.width, LengthPctAuto::Calc { .. }));
                 }
             }
-            for px in 0..MAX_INTERNED_CALCS {
+            for px in 0..=MAX_INTERNED_CALCS {
                 let data = CalcSizeData {
                     basis: CalcSizeBasis::Auto,
                     size_coeff: 1.0,
@@ -5137,7 +5090,7 @@ mod tests {
                 assert!(intern_calc_size(data).is_some());
             }
             assert_eq!(store_a.tables.borrow().calcs.len(), MAX_INTERNED_CALCS);
-            assert_eq!(store_a.tables.borrow().sizes.len(), MAX_INTERNED_CALCS);
+            assert_eq!(store_a.tables.borrow().sizes.len(), MAX_INTERNED_CALCS + 1);
             let mut extra = Document::new();
             let div = extra.create_element(LocalName::from("div"), NamespaceId::Html, None);
             extra.set_attr(

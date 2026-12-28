@@ -36,9 +36,6 @@ pub(crate) use columns::Columns;
 type Ctx<'a> = LayoutCtx<'a>;
 type E4 = [f32; 4];
 const MAX_SPAN: usize = 1000;
-const MAX_COLUMNS: usize = 1024;
-/// Most collapsed-border grid segments one table may track (4 bytes each).
-const MAX_SEGMENTS: usize = 1_000_000;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cell {
     pub(crate) box_id: BoxId,
@@ -67,16 +64,11 @@ struct OccGrid {
     cols: usize,
     rows: usize,
 }
-/// Cap on the occupancy grid, in cells (4 MB of bools).
-const MAX_OCC_CELLS: usize = 4_000_000;
 impl OccGrid {
     fn ensure_rows(&mut self, rows: usize, cols: usize) -> bool {
         let new_cols = self.cols.max(cols);
         let new_rows = self.rows.max(rows);
-        if !new_rows
-            .checked_mul(new_cols)
-            .is_some_and(|n| n <= MAX_OCC_CELLS)
-        {
+        if new_rows.checked_mul(new_cols).is_none() {
             return false;
         }
         if new_cols == self.cols {
@@ -331,11 +323,10 @@ impl Collapsed {
             cols += 1;
         }
         // Colspans and rowspans can make the grid far larger than its number of cells.
-        let max_segments = MAX_SEGMENTS.max(st.cells.len().saturating_mul(4));
         let segments = (rows + 1)
             .checked_mul(cols)
             .and_then(|n| n.checked_add(rows.checked_mul(cols + 1)?));
-        if rows == 0 || cols == 0 || !segments.is_some_and(|n| n <= max_segments) {
+        if rows == 0 || cols == 0 || segments.is_none() {
             return Self { h: Vec::new(), v: Vec::new(), rows: 0, cols: 0, row_map, col_map };
         }
         let mut h = vec![EMPTY_CANDIDATE; (rows + 1) * cols];
@@ -1978,13 +1969,13 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     });
     table_frag
 }
-/// How many columns a `<col>` or a `<colgroup>` without any stands for, from column `at` on.
-fn column_span(boxes: &BoxTree, doc: Option<&Document>, id: BoxId, at: usize) -> usize {
+/// How many columns a `<col>` or a `<colgroup>` without any stands for.
+fn column_span(boxes: &BoxTree, doc: Option<&Document>, id: BoxId) -> usize {
     let node = boxes.get(id).and_then(|node| node.node_id);
     let span = doc
         .zip(node)
         .map_or(1, |(doc, node)| parse_table_span(doc, node, "span"));
-    usize::from(span).min(MAX_COLUMNS.saturating_sub(at)).max(1)
+    usize::from(span).max(1)
 }
 /// Take out the columns in which no cell starts, unless a `<col>` gives them a width. They have no
 /// width and no border spacing.
@@ -2037,7 +2028,7 @@ pub(crate) fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: 
         match node.kind {
             BoxKind::TableCaption => if boxes.style_by_id(node.style_id).caption_side() == CaptionSide::Bottom { st.bottom_caps.push(child) } else { st.top_caps.push(child) },
             BoxKind::TableColumn => {
-                for _ in 0..column_span(boxes, doc, child, col_cursor) {
+                for _ in 0..column_span(boxes, doc, child) {
                     ensure_col_id(&mut st.col_ids, col_cursor, Some(child));
                     st.col_specs.push((col_cursor, child));
                     col_cursor += 1;
@@ -2049,7 +2040,7 @@ pub(crate) fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: 
                 for col_child in boxes.children(child) {
                     if boxes.get(col_child).map(|n| n.kind) != Some(BoxKind::TableColumn) { continue; }
                     had_col = true;
-                    for _ in 0..column_span(boxes, doc, col_child, col_cursor) {
+                    for _ in 0..column_span(boxes, doc, col_child) {
                         ensure_col_id(&mut st.col_ids, col_cursor, Some(col_child));
                         st.col_specs.push((col_cursor, col_child));
                         st.col_specs.push((col_cursor, child));
@@ -2059,7 +2050,7 @@ pub(crate) fn collect_structure(boxes: &BoxTree, doc: Option<&Document>, table: 
                 if had_col {
                     st.col_groups.push((group_start, col_cursor, child));
                 } else {
-                    for _ in 0..column_span(boxes, doc, child, col_cursor) {
+                    for _ in 0..column_span(boxes, doc, child) {
                         st.col_specs.push((col_cursor, child));
                         col_cursor += 1;
                     }
@@ -2177,10 +2168,9 @@ fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize
     let meta = boxes.meta_of(node);
     let cs = usize::from(meta.col_span.max(1)).clamp(1, MAX_SPAN);
     let rs = usize::from(meta.row_span.max(1)).min(row_limit.saturating_sub(row).max(1));
-    let limit = MAX_COLUMNS.saturating_sub(cs);
     let mut col = 0;
-    while col <= limit && (col..col + cs).any(|c| occ.is_occupied(row, c)) { col += 1; }
-    let col_end = (col + cs).min(MAX_COLUMNS);
+    while (col..col + cs).any(|c| occ.is_occupied(row, c)) { col += 1; }
+    let col_end = col + cs;
     if !occ.ensure_rows(row + rs, col_end) { return; }
     for r in row..row + rs { occ.mark(r, col, col_end); }
     st.cols = st.cols.max(col_end);
@@ -3011,9 +3001,9 @@ pub(crate) fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell:
 mod tests {
     use super::*; use crate::box_tree::BoxNode;
     #[test]
-    fn occ_grid_refuses_oversized_allocation() {
+    fn occ_grid_refuses_overflowing_allocation() {
         let mut occ = OccGrid::default();
-        assert!(!occ.ensure_rows(150_000, 1000));
+        assert!(!occ.ensure_rows(usize::MAX, 2));
         assert!(occ.cells.is_empty());
         assert!(occ.ensure_rows(1_000, 1_000));
         assert_eq!(occ.cells.len(), 1_000_000);
@@ -4187,13 +4177,13 @@ mod tests {
         rect_is(abs_rect(&frags, root, after), (10.0, 220.0, 100.0, 0.0));
     }
     #[test]
-    fn collapsed_grid_refuses_too_many_segments() {
+    fn collapsed_grid_builds_every_segment() {
         let mut tree = BoxTree::new();
         let style = BoxStyle::default().with_rare_field(|rare| {
             rare.border_collapse = BorderCollapse::Collapse;
         });
         let table = add(&mut tree, None, BoxKind::Table, style);
-        let rows = MAX_SEGMENTS / (2 * 1000) + 1;
+        let rows = 501;
         for _ in 0..rows {
             let r = row(&mut tree, table, BoxStyle::default());
             cell(&mut tree, r, px(1.0, 1.0), 1000, 1);
@@ -4202,7 +4192,7 @@ mod tests {
         let st = collect_structure(&tree, None, table, true);
         assert_eq!(st.cols, 1000);
         assert_eq!(st.rows.len(), rows);
-        assert_eq!(Collapsed::build(&tree, None, table, &st).rows, 0);
+        assert_eq!(Collapsed::build(&tree, None, table, &st).rows, rows);
     }
     #[test]
     fn copy_cell_subtree_skips_boxes_beyond_the_depth_cap() {

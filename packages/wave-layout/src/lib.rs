@@ -1283,19 +1283,13 @@ impl LayoutEngine {
         self.cache_hits = 0;
         self.cache_misses = 0;
         let uses_anchors = self.boxes.uses_anchors();
-        let mut anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
-        let lacks_anchors = anchors.as_ref().is_some_and(AnchorMap::is_cut);
-        if lacks_anchors {
-            reuse_allowed = false;
-            self.cache.clear();
-        }
+        let anchors = uses_anchors.then(|| AnchorMap::build(Some(doc), &self.boxes));
         let Some(root_box) = self.boxes.root() else {
             self.has_laid_out = true;
             self.last_viewport = viewport_key;
             self.last_quirks = quirks;
             return &self.fragments;
         };
-        let anchors = anchors.take();
         let root_style = self.boxes.style(root_box);
         let mode = root_style.map_or(WritingMode::HorizontalTb, |s| s.writing_mode);
         let dir = root_style.map_or(Direction::Ltr, |s| s.direction);
@@ -1335,9 +1329,6 @@ impl LayoutEngine {
             (frag, ctx.copied, ctx.cache_hits, ctx.cache_misses)
         };
         self.follow_copies(&prev_fragments, copied);
-        if lacks_anchors {
-            self.cache.clear();
-        }
         self.fragments
             .keep_wide_spans(&prev_fragments, |node| doc.links(node).is_some());
         // Reuse copies out of the old tree, so nothing reads it from here on. Rounding allocates,

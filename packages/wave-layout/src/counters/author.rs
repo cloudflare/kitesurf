@@ -23,8 +23,8 @@ use super::{
     ROMAN_TABLE,
 };
 
-/// The spec lets a style defer to its fallback past 60 characters. This higher cap keeps
-/// a huge value in a symbolic, additive or padded style from allocating without bound.
+/// Plain bound on the characters one repeated symbol, additive sum or pad may allocate, so a
+/// counter value or pad length cannot size an allocation without bound.
 const MAX_GENERATED_CHARS: u64 = 120;
 
 /// A name and the tree to look it up from, which is a shadow root or the document. A style that
@@ -287,7 +287,7 @@ impl ResolvedStyle {
         };
         Self {
             algorithm,
-            symbols: symbols.0.iter().map(capped_symbol).collect(),
+            symbols: symbols.0.iter().map(symbol_text).collect(),
             suffix: " ".to_owned(),
             ..Self::initial()
         }
@@ -376,24 +376,24 @@ impl ResolvedStyle {
         };
         let descriptors = rule.descriptors();
         if let Some(symbols) = &descriptors.symbols {
-            self.symbols = symbols.0.iter().map(capped_symbol).collect();
+            self.symbols = symbols.0.iter().map(symbol_text).collect();
         }
         if let Some(tuples) = &descriptors.additive_symbols {
             let weight = |integer: &Integer| integer.resolve().map_or(0, |n| i64::from(n).max(0));
             let tuples = tuples.0.iter();
             self.additive = tuples
-                .map(|tuple| (weight(&tuple.weight), capped_symbol(&tuple.symbol)))
+                .map(|tuple| (weight(&tuple.weight), symbol_text(&tuple.symbol)))
                 .collect();
         }
         if let Some(Negative(before, after)) = &descriptors.negative {
-            let after = after.as_ref().map(capped_symbol);
-            self.negative = (capped_symbol(before), after.unwrap_or_default());
+            let after = after.as_ref().map(symbol_text);
+            self.negative = (symbol_text(before), after.unwrap_or_default());
         }
         if let Some(prefix) = &descriptors.prefix {
-            self.prefix = capped_symbol(prefix);
+            self.prefix = symbol_text(prefix);
         }
         if let Some(suffix) = &descriptors.suffix {
-            self.suffix = capped_symbol(suffix);
+            self.suffix = symbol_text(suffix);
         }
         if let Some(ranges) = &descriptors.range {
             let ranges = ranges.0.iter();
@@ -538,8 +538,8 @@ impl ResolvedStyle {
     }
 }
 
-/// Repeat each symbol its number of times, or give `None` past the length cap. The cap is
-/// checked before each symbol is repeated, so an oversized count allocates nothing.
+/// Repeat each symbol its number of times, or give `None` past the plain allocation bound.
+/// The bound is checked before each symbol is repeated, so an oversized count allocates nothing.
 fn concat<'a>(parts: impl Iterator<Item = (&'a str, u64)>) -> Option<String> {
     let mut out = String::new();
     let mut total = 0u64;
@@ -565,23 +565,6 @@ fn symbol_text(symbol: &Symbol) -> String {
         Symbol::String(text) => text.to_string(),
         Symbol::Ident(ident) => ident.0.to_string(),
     }
-}
-
-/// The symbol's text, capped so a long author symbol cannot allocate without bound.
-fn capped_symbol(symbol: &Symbol) -> String {
-    cap_generated(symbol_text(symbol))
-}
-
-/// Truncate generated text at the character cap, on a character boundary.
-fn cap_generated(text: String) -> String {
-    if text.chars().count() <= MAX_GENERATED_CHARS as usize {
-        return text;
-    }
-    let end = text
-        .char_indices()
-        .nth(MAX_GENERATED_CHARS as usize)
-        .map_or(text.len(), |(index, _)| index);
-    text[..end].to_owned()
 }
 
 fn bound(bound: &CounterBound, infinite: i64) -> i64 {
@@ -772,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_symbols_and_affixes_are_capped() {
+    fn long_symbols_and_affixes_are_kept() {
         let long = "x".repeat(500);
         let doc = document(&format!(
             "@counter-style long {{ system: cyclic; symbols: \"{long}\"; prefix: \"{long}\"; \
@@ -783,10 +766,6 @@ mod tests {
             .find(&named("long"), doc.root())
             .expect("author style");
         let out = styles.format_marker(&style, 1);
-        assert!(
-            out.chars().count() <= 3 * 120,
-            "marker length {} exceeds the generated text cap",
-            out.chars().count()
-        );
+        assert_eq!(out, format!("{long}{long}{long}"));
     }
 }

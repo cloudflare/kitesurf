@@ -11,8 +11,6 @@ use crate::FragmentId;
 
 use super::slice::{content_edge, continue_box, BlockAxis};
 
-/// Spanning boxes taken out of their parents in one multi-column box.
-const MAX_LIFTED: usize = 1024;
 /// Depth limit for recursive lifting; a deeper fragment is left uncut.
 const MAX_SPANNER_DEPTH: usize = 512;
 
@@ -37,7 +35,6 @@ pub(super) enum Piece {
 pub(super) struct Lifter<'a> {
     boxes: &'a BoxTree,
     axis: BlockAxis,
-    lifted: usize,
     depth: usize,
 }
 
@@ -46,7 +43,6 @@ impl<'a> Lifter<'a> {
         Self {
             boxes,
             axis,
-            lifted: 0,
             depth: 0,
         }
     }
@@ -67,7 +63,6 @@ impl<'a> Lifter<'a> {
             return 0.0;
         }
         if let Some(spanner) = self.spanner(tree, id, flow, edge) {
-            self.lifted += 1;
             out.push(Piece::Spanner(spanner));
             return 0.0;
         }
@@ -92,7 +87,7 @@ impl<'a> Lifter<'a> {
         let style = self
             .boxes
             .style_by_id(self.boxes.get(fragment.box_id)?.style_id);
-        if !style.spans_columns() || self.lifted == MAX_LIFTED {
+        if !style.spans_columns() {
             return None;
         }
         let rect = fragment.border_rect;

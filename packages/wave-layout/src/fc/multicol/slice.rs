@@ -13,7 +13,7 @@ use crate::style_extract::{BoxSizing, BoxStyle, BreakValue, DisplayMode, Overflo
 use crate::sort::stable_by;
 use crate::FragmentId;
 
-use super::{starts_column, EPS, MAX_COLUMNS};
+use super::{starts_column, EPS};
 
 /// Depth limit for recursive slicing; deeper boxes are left unsplit.
 const MAX_SLICE_DEPTH: usize = 512;
@@ -347,7 +347,7 @@ impl Breaks {
         let columns = if self.clones.is_empty() {
             count
         } else {
-            MAX_COLUMNS
+            usize::MAX
         };
         for _ in 0..columns {
             let bottom = start - self.lead(start) + height;
@@ -361,7 +361,11 @@ impl Breaks {
                 let more = next + self.trail(next) - bottom;
                 least = Some(least.map_or(more, |least| least.min(more)));
             }
-            start = self.after_margin(cut.min(self.end));
+            let after = self.after_margin(cut.min(self.end));
+            if after <= start {
+                break;
+            }
+            start = after;
         }
         least
     }
@@ -940,8 +944,8 @@ pub(super) fn columns_needed_strict(breaks: &Breaks, height: f32) -> usize {
     if breaks.end <= EPS {
         return 0;
     }
-    let Some((_, count)) = fill_strict(breaks, 0.0, height, MAX_COLUMNS) else {
-        return MAX_COLUMNS + 1;
+    let Some((_, count)) = fill_strict(breaks, 0.0, height, usize::MAX) else {
+        return usize::MAX;
     };
     let ends_forced = breaks.forced.iter().any(|&f| (f - breaks.end).abs() <= EPS);
     count + usize::from(ends_forced)

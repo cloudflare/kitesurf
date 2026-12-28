@@ -31,7 +31,6 @@ use wave_dom::{Damage, Document, NaturalSize, NodeId, NodeKind, Viewport, BOX_PS
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::restyle::RestyleEffect;
-use wave_layout::style_extract::{BoxStyle, FontFamilyEntry, MAX_CONTENT_IMAGES};
 use wave_layout::view::{LayoutView, Rounded};
 use wave_layout::LayoutEngine;
 use wave_paint::{DisplayListBuilder, Rgba8};
@@ -3865,7 +3864,6 @@ fn collect_content_urls(styles: &ComputedValues, urls: &mut Vec<String>) {
         return;
     };
     let end = items.alt_start.min(items.items.len());
-    let mut images = 0usize;
     for item in &items.items[..end] {
         let style::values::computed::ContentItem::Image(image) = item else {
             continue;
@@ -3876,10 +3874,6 @@ fn collect_content_urls(styles: &ComputedValues, urls: &mut Vec<String>) {
         let Some(parsed) = url.url() else {
             continue;
         };
-        if images >= MAX_CONTENT_IMAGES {
-            break;
-        }
-        images += 1;
         urls.push(parsed.as_str().to_string());
     }
 }

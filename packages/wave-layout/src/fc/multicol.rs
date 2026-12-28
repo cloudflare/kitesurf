@@ -22,7 +22,6 @@ use slice::{
 };
 use spanner::{Lifter, Piece, Spanner};
 
-const MAX_COLUMNS: usize = 1024;
 const MAX_BALANCE_STEPS: u32 = 32;
 const EPS: f32 = 1e-4;
 
@@ -48,11 +47,13 @@ pub(crate) fn column_spec(
     } else {
         style.column_gap().resolve_or_zero(Some(available)).max(0.0)
     };
-    let requested = usize::from(style.column_count()).clamp(1, MAX_COLUMNS);
+    let requested = usize::from(style.column_count()).max(1);
     let auto_count = style.column_count() == 0;
     let fit = |width: f32| -> usize {
         let w = width.max(1.0);
-        (((available + gap) / (w + gap)).floor().max(1.0) as usize).clamp(1, MAX_COLUMNS)
+        // `even_height` counts columns in a u16, which bounds the count a page may ask for.
+        let n = ((available + gap) / (w + gap)).floor().max(1.0);
+        (n as usize).min(usize::from(u16::MAX))
     };
     let (count, width) = match (auto_count, style.column_width()) {
         (true, None) => return None,
@@ -411,7 +412,7 @@ fn place_segment_columns(
     let mut column = 0usize;
     let mut stopped = false;
     let mut ends_in_margin = false;
-    while !remaining.is_empty() && column < MAX_COLUMNS && !stopped {
+    while !remaining.is_empty() && !stopped {
         let row_end = places.last().map_or(0.0, |place| {
             place.offset + if rows.outer { row_height } else { 0.0 }
         });
