@@ -7,7 +7,7 @@ use crate::builtins::regexp;
 use crate::builtins::{date_math, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
-use crate::string::{BUFFER_PARENT, JsStringData, SHORT_ASCII};
+use crate::string::{BUFFER_PARENT, JsStringData};
 use crate::value::{ObjectId, StringId, Value};
 use crate::vm::exception;
 use crate::vm::packed::Packed;
@@ -66,22 +66,11 @@ pub(super) fn string_case(vm: &mut Vm, this: Value, to_upper: bool) -> Value {
     if (m0 | m1) == 0 {
         return this;
     }
-    let bytes = short_ascii_words(w0 ^ (m0 >> 2), w1 ^ (m1 >> 2), len);
-    let out = vm.heap.strings.alloc_short_ascii(bytes, len);
+    let out = vm
+        .heap
+        .strings
+        .alloc_short_words(w0 ^ (m0 >> 2), w1 ^ (m1 >> 2), len);
     Value::from_string(out)
-}
-
-#[inline(never)]
-fn short_ascii_words(w0: u64, w1: u64, len: u8) -> [u8; SHORT_ASCII] {
-    let mut bytes = [0u8; SHORT_ASCII];
-    let r0 = w0.to_le_bytes();
-    let r1 = w1.to_le_bytes();
-    let words = [
-        r0[0], r0[1], r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r1[0], r1[1], r1[2], r1[3],
-    ];
-    let n = usize::from(len).min(SHORT_ASCII);
-    bytes[..n].copy_from_slice(&words[..n]);
-    bytes
 }
 /// Flat text is read in place. Everything else, such as a rope that has to be joined first,
 /// takes the way that knows all kinds of strings.

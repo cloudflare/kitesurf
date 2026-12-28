@@ -598,3 +598,38 @@ fn shared_eval_slots_reuse_freed_indices() {
         assert_eq!(source.as_str(), text);
     }
 }
+
+#[test]
+fn alloc_short_words_handles_static_short_and_reused_slots() {
+    let mut arena = StringArena::new();
+    assert_eq!(arena.alloc_short_words(0, 0, 0), StringId::EMPTY);
+    let a = StringId(1 + u32::from(b'a'));
+    let b = StringId(1 + u32::from(b'b'));
+    assert_eq!(arena.alloc_short_words(u64::from(b'a'), 0, 1), a);
+    assert_eq!(arena.iter_dynamic().count(), 0);
+    for text in ["ab", "12345678", "123456789", "hello world", "0123456789ab"] {
+        let mut buf = [0u8; SHORT_ASCII];
+        buf[..text.len()].copy_from_slice(text.as_bytes());
+        let w0 = u64::from_le_bytes(buf[..8].try_into().expect("w0"));
+        let w1 = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], 0, 0, 0, 0]);
+        let id = arena.alloc_short_words(w0, w1, text.len() as u8);
+        assert_eq!(arena.ascii_text(id), Some(text));
+        assert!(matches!(
+            arena.get(id),
+            Some(JsStringData::AsciiShort { .. })
+        ));
+    }
+    let mut reuse = StringArena::new();
+    let rope = reuse.rope(a, b);
+    let rope_raw = StringArena::raw(rope).expect("dynamic");
+    assert!(reuse.compound.contains(rope_raw));
+    reuse.dynamic.begin_collection(true, |_, _| {});
+    assert_eq!(reuse.sweep(true, drop), 1);
+    assert!(reuse.compound.contains(rope_raw));
+    let w0 = u64::from_le_bytes(*b"hello wo");
+    let w1 = u64::from_le_bytes(*b"rld\0\0\0\0\0");
+    let reused = reuse.alloc_short_words(w0, w1, 11);
+    assert_eq!(reused, rope);
+    assert_eq!(reuse.ascii_text(reused), Some("hello world"));
+    assert!(!reuse.compound.contains(rope_raw));
+}
