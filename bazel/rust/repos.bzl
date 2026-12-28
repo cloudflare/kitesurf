@@ -78,6 +78,21 @@ def _toml_array(text, table, key):
         fail("no %s in [%s]" % (key, table))
     return items
 
+def _share_hashbrown_growth(rctx, path):
+    """Growing a map is rare, but hashbrown inlines that code into every map type."""
+    source = rctx.read(path)
+    always = "    #[expect(clippy::inline_always)]\n    #[inline(always)]\n"
+    optional = "    #[cfg_attr(not(feature = \"inline-more\"), inline)]\n"
+    for attribute, signature in [
+        (optional, "    unsafe fn rehash_in_place("),
+        (always, "    unsafe fn reserve_rehash_inner<A>("),
+        (always, "    unsafe fn resize_inner<A>("),
+    ]:
+        if source.count(attribute + signature) != 1:
+            fail("%s: expected one %s" % (path, signature.strip()))
+        source = source.replace(attribute + signature, "    #[inline(never)]\n" + signature)
+    rctx.file(path, source)
+
 def _wasm_std_repo_impl(rctx):
     rctx.download_and_extract(
         url = rctx.attr.rust_src_url,
@@ -86,6 +101,7 @@ def _wasm_std_repo_impl(rctx):
         strip_prefix = "rust-src-nightly/rust-src/lib/rustlib/src/rust",
     )
     vendor_crates(rctx, registry_packages(rctx.read("src/library/Cargo.lock")), "src/vendor")
+    _share_hashbrown_growth(rctx, "src/vendor/hashbrown-0.17.0/src/raw.rs")
     config = rctx.read(rctx.attr.cargo_config)
     rctx.file("flags.bzl", "\n".join([
         "BUILD_STD = %s" % json.encode(_toml_array(config, "unstable", "build-std")),
