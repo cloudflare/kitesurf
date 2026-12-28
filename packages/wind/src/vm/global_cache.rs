@@ -272,9 +272,10 @@ impl Vm {
     }
 
     /// Reports whether global accesses are currently resolved by name instead of quickened slots.
-    /// Cold host-call paths use this to detect a one-time `resolve_globals_by_name` rewrite.
+    /// Used by tests verifying top-level enforcement and idempotent switching.
+    #[cfg(test)]
     #[inline(always)]
-    pub(super) fn globals_by_name(&self) -> bool {
+    pub(crate) fn globals_by_name(&self) -> bool {
         self.global_cache.by_name
     }
 
@@ -343,12 +344,17 @@ impl Vm {
         self.declare_global(atom, value, defined);
     }
 
-    /// For an embedder that exchanges `globals` for those of another realm. The same code then
-    /// runs with both tables, so it has to name its globals from now on.
+    /// Switches global lookups to name resolution for embedders that swap realm tables.
+    /// Panics if called for the first time while JS frames are active or suspended.
     pub fn resolve_globals_by_name(&mut self) {
-        if core::mem::replace(&mut self.global_cache.by_name, true) {
+        if self.global_cache.by_name {
             return;
         }
+        assert!(
+            self.frames.is_empty() && self.suspended_exec_depth == 0,
+            "resolve_globals_by_name requires no active or suspended JS frames",
+        );
+        self.global_cache.by_name = true;
         self.global_cache.free.clear();
         self.global_cache.vacated.clear();
         for body in self.chunks.verified_mut() {
@@ -777,16 +783,46 @@ mod tests {
     }
 
     #[test]
-    fn host_resolve_globals_by_name_resumes_cleanly() {
+    fn host_resolve_globals_by_name_requires_idle_vm_and_is_idempotent() {
         let mut realm = Realm::new().expect("realm");
         let callable = realm.vm.alloc_host_object(HostHandle::new(1), true);
         let atom = realm.vm.intern("flip");
         realm.vm.declare_global(atom, callable, true);
         let mut host = ResolveHost;
+
+        let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm.vm.eval_source(
+                "var x = 1; ({ valueOf() { return flip(); } }) + 0",
+                &mut host,
+            )
+        }));
+        assert!(nested.is_err());
+        assert!(!realm.vm.globals_by_name());
+        assert!(realm.vm.frames.is_empty());
+
+        let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm.vm.eval_source("flip()", &mut host)
+        }));
+        assert!(direct.is_err());
+        assert!(!realm.vm.globals_by_name());
+        assert!(realm.vm.frames.is_empty());
+
+        let suspended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            realm
+                .vm
+                .with_suspended_exec_state(|vm| vm.resolve_globals_by_name())
+        }));
+        assert!(suspended.is_err());
+        assert_eq!(realm.vm.suspended_exec_depth, 0);
+        assert!(!realm.vm.globals_by_name());
+
+        realm.vm.resolve_globals_by_name();
+        assert!(realm.vm.globals_by_name());
+
         let source = "var x = 1, y = 2; \
             function f(go) { \
                 x = x + 1; \
-                let r = go ? flip() : 0; \
+                let r = go ? ({ valueOf() { return flip(); } }) + 0 : 0; \
                 y = y + x; \
                 return r + x + y; \
             } \
@@ -797,6 +833,5 @@ mod tests {
         let id = text.as_string().expect("string value");
         let result = realm.vm.heap.strings.to_rust_string_lossy(id);
         assert_eq!(result, "6,110,15");
-        assert!(realm.vm.globals_by_name());
     }
 }

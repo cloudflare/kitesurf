@@ -5,10 +5,11 @@
 //! Miri stress scenarios exercising Wind's raw-pointer aliasing and lifetime transitions.
 //! Uses a minimal bootstrap realm so GC, eviction, and slab checks run fast under Miri.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use crate::error::JsError;
-use crate::host::HostHooks;
+use crate::host::{HostHandle, HostHooks};
 use crate::value::Value;
 use crate::{DefaultHost, Vm};
 
@@ -171,4 +172,72 @@ fn upvals_alias() {
         assert_eq!(eval_i32(&mut vm, source), expected, "{label}");
         eprintln!("upvals_alias: {label} {:?}", start.elapsed());
     }
+}
+
+struct ResolveHost;
+
+impl HostHooks<Vm> for ResolveHost {
+    fn host_call(
+        &mut self,
+        vm: &mut Vm,
+        _h: HostHandle,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        vm.resolve_globals_by_name();
+        Ok(Value::from_i32(100))
+    }
+}
+
+#[test]
+fn resolve_globals_nested() {
+    let mut vm = mini_vm();
+    let callable = vm.alloc_host_object(HostHandle::new(1), true);
+    let atom = vm.intern("flip");
+    vm.declare_global(atom, callable, true);
+    let mut host = ResolveHost;
+
+    let nested = catch_unwind(AssertUnwindSafe(|| {
+        vm.eval_source(
+            "var x = 1; ({ valueOf() { return flip(); } }) + 0",
+            &mut host,
+        )
+    }));
+    assert!(nested.is_err());
+    assert!(!vm.globals_by_name());
+    assert!(vm.frames.is_empty());
+    assert_eq!(eval_i32(&mut vm, "20 + 22"), 42);
+
+    let suspended = catch_unwind(AssertUnwindSafe(|| {
+        vm.with_suspended_exec_state(|vm| vm.resolve_globals_by_name())
+    }));
+    assert!(suspended.is_err());
+    assert!(!vm.globals_by_name());
+    assert_eq!(vm.suspended_exec_depth, 0);
+
+    vm.resolve_globals_by_name();
+    assert!(vm.globals_by_name());
+
+    let got = vm
+        .eval_source(
+            "var x = 1; var r = ({ valueOf() { return flip(); } }) + 0; r + x",
+            &mut host,
+        )
+        .expect("eval");
+    assert_eq!(got.as_i32(), Some(101));
+
+    let got = vm
+        .eval_source(
+            "var gx = 1, gy = 2;
+            function outer(go) {
+                gx = gx + 1;
+                let r = go ? ({ valueOf() { return flip(); } }) + 0 : 0;
+                gy = gy + gx;
+                return r + gx + gy;
+            }
+            outer(false) + outer(true) + outer(false)",
+            &mut host,
+        )
+        .expect("eval");
+    assert_eq!(got.as_i32(), Some(131));
 }
