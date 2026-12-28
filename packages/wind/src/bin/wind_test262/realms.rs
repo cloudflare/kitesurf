@@ -9,7 +9,6 @@ use std::path::{Component, Path, PathBuf};
 
 use wind::builtins::install_bootstrap_realm;
 use wind::builtins::proxy::proxy_get_prototype_of;
-use wind::compiler::compile_script;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::{FLAG_CALLABLE, FLAG_CTOR, FLAG_ERROR, FLAG_EXTENSIBLE, ObjHeader, ObjectKind};
 use wind::host::{HostHandle, HostHooks, PropDesc};
@@ -659,9 +658,9 @@ pub(crate) fn eval_script_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, sourc
     let chunk = if vm.lazy_compilation_enabled() {
         vm.compile_script_deferred(source, None)?
     } else {
-        let first = vm.chunks.mark();
+        let first = vm.chunks().mark();
         let program = parse_script_with_proposals(source, &mut vm.atoms, false, vm.proposals)?;
-        let chunk = compile_script(&program, &mut vm.heap, &mut vm.atoms, &mut vm.chunks, false)?;
+        let chunk = vm.compile_script(&program, false)?;
         vm.attach_source(first, source);
         chunk
     };
