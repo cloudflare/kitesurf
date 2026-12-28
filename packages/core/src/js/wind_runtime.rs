@@ -275,7 +275,11 @@ impl WindRuntime {
         let (mut blocks, mut resident, mut exchanged) = (0u64, 0u64, 0u64);
         let (mut swapped_bytes, mut expanded) = (0u64, 0u64);
         let (mut ic_bytes, mut map_bytes, mut other_bytes) = (0u64, 0u64, 0u64);
+        let (mut source_texts, mut source_bytes) = (0u64, 0u64);
         for vm in self.realm_vms() {
+            let (texts, bytes) = vm.source_stats();
+            source_texts += texts as u64;
+            source_bytes += bytes as u64;
             for index in 1..=vm.chunks.len() {
                 let Some(raw) = NonZeroU32::new(index as u32) else {
                     break;
@@ -313,7 +317,7 @@ impl WindRuntime {
         let flushes = self.code_store.flushes.get();
         let out = format_args!(
             concat!(
-                "{{\"blocks\":{},\"blocksRun\":{},\"sourceTexts\":0,\"sourceBytes\":0,",
+                "{{\"blocks\":{},\"blocksRun\":{},\"sourceTexts\":{},\"sourceBytes\":{},",
                 "\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,",
                 "\"storeFailures\":{},\"swappedBlocks\":{},\"swappedBytes\":{},",
                 "\"bytecodeReads\":{},\"flushes\":{},\"flushableBlocks\":{},\"forcedRounds\":0,",
@@ -323,6 +327,8 @@ impl WindRuntime {
             ),
             blocks,
             resident,
+            source_texts,
+            source_bytes,
             fails,
             exchanged,
             swapped_bytes,
@@ -691,6 +697,8 @@ mod tests {
         assert!(stats.contains("\"blocks\":") && !stats.contains("\"blocks\":0,"));
         assert!(stats.contains("\"swappedBlocks\":1,"));
         assert!(stats.contains("\"flushes\":1,"));
+        assert!(!stats.contains("\"sourceTexts\":0,"));
+        assert!(!stats.contains("\"sourceBytes\":0,"));
         assert_eq!(log.borrow().flushes, 1);
         assert_eq!(log.borrow().entries.len(), 1);
         rt.restore_page_chunk(chunk).expect("restore");

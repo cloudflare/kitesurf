@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use js_sys::{Array, Function, Object, Promise};
 use wasm_bindgen::{JsCast, JsValue};
+use wind::compiler::bytecode::CodeStats;
 use wind::error::ErrorKind;
 use wind::host::CodeStore as SwapStore;
 use wind::value::{ChunkId, Value};
@@ -852,20 +853,19 @@ pub(crate) fn code_stats() -> String {
         let reads = store.reads.get();
         let failures = store.failures.get();
         let flushes = store.flushes.get();
-        let (
+        let CodeStats {
             blocks,
             blocks_run,
+            source_texts,
             source_bytes,
             packed_bytes,
             expanded_bytes,
             ic_bytes,
             source_map_bytes,
             other_bytes,
-        ) = read_realm(&runtime.page, (0, 0, 0, 0, 0, 0, 0, 0), |vm| {
-            vm.chunks.code_stats()
-        });
+        } = read_realm(&runtime.page, CodeStats::default(), Vm::code_stats);
         format!(
-            "{{\"blocks\":{blocks},\"blocksRun\":{blocks_run},\"sourceTexts\":{blocks},\"sourceBytes\":{source_bytes},\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,\"storeFailures\":{failures},\"swappedBlocks\":0,\"swappedBytes\":0,\"bytecodeReads\":{reads},\"flushes\":{flushes},\"flushableBlocks\":0,\"forcedRounds\":0,\"packedBytes\":{packed_bytes},\"expandedBytes\":{expanded_bytes},\"icBytes\":{ic_bytes},\"sourceMapBytes\":{source_map_bytes},\"otherBytes\":{other_bytes},\"bodiesSwapped\":0,\"bodyFaults\":{failures},\"bodyRecords\":0,\"bodyRecordBytes\":0,\"bodySkips\":0}}"
+            "{{\"blocks\":{blocks},\"blocksRun\":{blocks_run},\"sourceTexts\":{source_texts},\"sourceBytes\":{source_bytes},\"sourceSwappedTexts\":0,\"sourceSwappedBytes\":0,\"sourceReads\":0,\"storeFailures\":{failures},\"swappedBlocks\":0,\"swappedBytes\":0,\"bytecodeReads\":{reads},\"flushes\":{flushes},\"flushableBlocks\":0,\"forcedRounds\":0,\"packedBytes\":{packed_bytes},\"expandedBytes\":{expanded_bytes},\"icBytes\":{ic_bytes},\"sourceMapBytes\":{source_map_bytes},\"otherBytes\":{other_bytes},\"bodiesSwapped\":0,\"bodyFaults\":{failures},\"bodyRecords\":0,\"bodyRecordBytes\":0,\"bodySkips\":0}}"
         )
     })
 }
