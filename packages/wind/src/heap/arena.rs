@@ -49,18 +49,6 @@ pub struct ArenaMut<'a, T: BufferBytes> {
     before: usize,
 }
 
-impl<'a, T: BufferBytes> ArenaMut<'a, T> {
-    #[inline(always)]
-    pub(super) fn new(slot: &'a mut T, bytes: &'a mut usize) -> Self {
-        let before = slot.buffer_bytes();
-        Self {
-            slot,
-            bytes,
-            before,
-        }
-    }
-}
-
 impl<T: BufferBytes> Deref for ArenaMut<'_, T> {
     type Target = T;
 

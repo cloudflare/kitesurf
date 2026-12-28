@@ -336,7 +336,9 @@ fn detach_array_buffer_mid_lazy_sweep_skips_dead_unswept_dataview() {
 fn array_buffer_pace_excludes_buffers_from_room_and_tracks_freed_buffers() {
     let mut engine = Engine::new().expect("engine");
     let setup = "var keptBuf = new ArrayBuffer(8 * 1024 * 1024);
-        var deadBuf = new ArrayBuffer(8 * 1024 * 1024); 0";
+        var deadBuf = new ArrayBuffer(8 * 1024 * 1024);
+        new Uint8Array(keptBuf)[keptBuf.byteLength - 1] = 1;
+        new Uint8Array(deadBuf)[deadBuf.byteLength - 1] = 1; 0";
     engine.eval_script(setup).expect("setup");
     {
         let vm = &mut engine.realm_mut().vm;
@@ -367,7 +369,10 @@ fn array_buffer_pace_excludes_buffers_from_room_and_tracks_freed_buffers() {
         assert!(vm.heap.miscounted().is_empty());
     }
     engine
-        .eval_script("var extraBuf = new ArrayBuffer(2 * 1024 * 1024); 0")
+        .eval_script(
+            "var extraBuf = new ArrayBuffer(2 * 1024 * 1024); \
+             new Uint8Array(extraBuf)[extraBuf.byteLength - 1] = 1; 0",
+        )
         .expect("extra buffer");
     let vm = &mut engine.realm_mut().vm;
     assert_eq!(vm.heap.buffer_bytes(), 10 * 1024 * 1024);

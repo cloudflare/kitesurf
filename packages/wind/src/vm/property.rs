@@ -543,8 +543,12 @@ pub(crate) fn typed_array_get_with_host(
         }
         read_element_bytes(view.kind, &bytes[..size])?
     } else {
-        let data = vm.heap.array_buffers.get_raw(header.payload as u32)?;
-        crate::builtins::typed_array_ops::get_elem(data, &view, index).ok()??
+        crate::builtins::typed_array::bytes::read_typed_element_local(
+            vm,
+            header.payload as u32,
+            &view,
+            index,
+        )?
     };
     match element {
         TypedElement::Number(number) => Some(Value::from_number(number)),
@@ -663,10 +667,13 @@ pub(crate) fn typed_array_set_numeric(
         }
         return Ok(true);
     }
-    let Some(mut data) = vm.heap.array_buffers.get_raw_mut(header.payload as u32) else {
-        return Ok(true);
-    };
-    crate::builtins::typed_array_ops::set_elem(&mut data, &view, index as u32, element)?;
+    crate::builtins::typed_array::bytes::write_typed_element_local(
+        vm,
+        header.payload as u32,
+        &view,
+        index as u32,
+        element,
+    )?;
     Ok(true)
 }
 fn get_index(
