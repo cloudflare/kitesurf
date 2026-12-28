@@ -690,6 +690,8 @@ pub fn proxy_get_prototype_of(
     host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
 ) -> R<Option<ObjectId>> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let (data, trap) = match hop(vm, host, id, Atom::GET_PROTOTYPE_OF)? {
@@ -723,6 +725,8 @@ pub fn proxy_set_prototype_of(
     id: ObjectId,
     proto: Option<ObjectId>,
 ) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let (data, trap) = match hop(vm, host, id, Atom::SET_PROTOTYPE_OF)? {
@@ -748,6 +752,8 @@ pub fn proxy_set_prototype_of(
 }
 /// Implements the `Proxy` `[[IsExtensible]]` internal method and its trap.
 pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let (data, trap) = match hop(vm, host, id, Atom::IS_EXTENSIBLE)? {
@@ -778,6 +784,8 @@ pub fn proxy_prevent_extensions(
     host: &mut dyn HostHooks<Vm>,
     id: ObjectId,
 ) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let (data, trap) = match hop(vm, host, id, Atom::PREVENT_EXTENSIONS)? {
@@ -803,6 +811,8 @@ pub fn proxy_get_own_property_descriptor(
     id: ObjectId,
     atom: Atom,
 ) -> R<Option<PropDesc>> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_atom(atom);
@@ -906,6 +916,8 @@ pub fn proxy_define_own_property(
     atom: Atom,
     desc: &PropDesc,
 ) -> R<bool> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         vm.root_atom(atom);
@@ -996,6 +1008,8 @@ fn key_position(vm: &Vm, keys: &[Value], target: Value) -> Option<usize> {
 /// Implements the `Proxy` `[[OwnPropertyKeys]]` internal method and its trap.
 #[optimize(size)]
 pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Vec<Value>> {
+    let guard = enter_proxy_guard(vm)?;
+    let vm = &mut *guard.vm;
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
         let (data, trap) = match hop(vm, host, id, Atom::OWN_KEYS)? {
