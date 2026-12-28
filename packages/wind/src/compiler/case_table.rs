@@ -10,6 +10,7 @@ use crate::compiler::emit::{Fixup, FixupKind, FuncCtx};
 use crate::error::Span;
 use crate::string::StringArena;
 use crate::value::{StringId, Value};
+pub(crate) use crate::compiler::bytecode::strict_key;
 
 /// A lookup costs about as much as two tests of a chain. Up to three cases, the average chain is
 /// no longer than that; from four on, the default alone takes twice as long as a lookup.
@@ -22,16 +23,6 @@ const MAX_TABLE_CASES: usize = 1 << 15;
 /// A text that grows piece by piece would be put together and hashed again for every `switch`.
 /// Its length alone tells it from nearly every case, so a longer one is compared with each.
 const LONG_TEXT: u32 = 256;
-
-/// Returns the form that all numbers equal to this one share. NaN is not even equal to itself
-/// and has none. Strings keep their id, although the same text can have another one.
-pub(crate) fn strict_key(value: Value) -> Option<Value> {
-    if !value.is_f64() {
-        return Some(value);
-    }
-    let number = value.as_f64_unchecked();
-    (!number.is_nan()).then(|| Value::from_number(number + 0.0))
-}
 
 /// The number of the slot where the search for a value starts, before it is cut to the size of
 /// the table. The interpreter loop looks at that slot itself.

@@ -61,6 +61,8 @@ pub(crate) use entry::Entry;
 mod operands;
 pub use operands::CompareTest;
 pub(crate) use operands::{ElemIndex, JUMP_WHEN_TRUE, WrapOperand};
+mod strict_key;
+pub(crate) use strict_key::strict_key;
 
 /// Metadata for a bytecode chunk evicted to `CodeStore`.
 #[derive(Clone, Debug)]
