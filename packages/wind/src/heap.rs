@@ -15,6 +15,7 @@ mod elements;
 mod entry_arrays;
 pub(crate) mod external;
 pub(crate) mod header;
+pub(crate) mod literal_sites;
 mod ordered;
 mod outside;
 mod own_elements;
@@ -208,6 +209,9 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
+    pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
+    pub(crate) literal_settled: Option<Box<literal_sites::SettledTable>>,
+    pub(crate) literal_settled_epoch: u32,
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
 }
 
@@ -294,6 +298,9 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
+            literal_sites: None,
+            literal_settled: None,
+            literal_settled_epoch: 0,
             unswept: None,
         }
     }
