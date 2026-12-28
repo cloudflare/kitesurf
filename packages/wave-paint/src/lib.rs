@@ -267,11 +267,6 @@ pub trait PaintResourceProvider {
         None
     }
 
-    /// Paint-work units for one tile of a background image, when known.
-    fn background_image_work(&self, _node: NodeId, _url: &str) -> Option<u64> {
-        None
-    }
-
     /// Return `(image_hash, natural_width, natural_height)` for a `content: url()` box.
     fn content_image(&self, _box_id: wave_layout::BoxId) -> Option<(u64, f32, f32)> {
         None
@@ -520,91 +515,28 @@ impl PaintSink for NullSink {
     fn end_part(&mut self) {}
 }
 
-/// Default cap on simultaneously active effect layers.
-pub(crate) const DEFAULT_MAX_LAYERS: u32 = 128;
 /// Retained glyph scratch capacity above this glyph count is released after a paint.
 const PAINT_SCRATCH_KEEP: usize = 1024;
-
-/// Paint work still affordable in one pass: contour points, repeated SVG tiles and effect layers.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Budget {
-    /// Work units left, or `None` when the pass is unmetered.
-    pub work: Option<u64>,
-    /// Effect layers still allowed.
-    pub layers: usize,
-}
-
-impl Budget {
-    /// A budget that only caps effect layers.
-    pub(crate) fn with_layers(layers: usize) -> Self {
-        Self { work: None, layers }
-    }
-
-    /// Spend `n` units, or fail without spending when they do not fit.
-    pub(crate) fn charge(&mut self, n: u64) -> bool {
-        let Some(left) = self.work.as_mut() else {
-            return true;
-        };
-        if *left < n {
-            return false;
-        }
-        *left -= n;
-        true
-    }
-
-    /// Drop up to `n` units.
-    pub(crate) fn drain(&mut self, n: u64) {
-        if let Some(left) = self.work.as_mut() {
-            *left = left.saturating_sub(n);
-        }
-    }
-
-    /// Work one of `count` items may cost, or `u64::MAX` when the pass is unmetered.
-    pub(crate) fn per_item(&self, count: u64) -> u64 {
-        match self.work {
-            Some(left) => left / count.max(1),
-            None => u64::MAX,
-        }
-    }
-
-    /// Take one effect layer, or fail when the cap is reached.
-    pub(crate) fn take_layer(&mut self) -> bool {
-        let Some(left) = self.layers.checked_sub(1) else {
-            return false;
-        };
-        self.layers = left;
-        true
-    }
-
-    /// Give back one effect layer taken by `take_layer`.
-    pub(crate) fn give_layer(&mut self) {
-        self.layers = self.layers.saturating_add(1);
-    }
-}
 
 /// Top-level paint coordinator over a laid-out `LayoutView`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayListBuilder {
-    pub max_layers: u32,
     omit_background: bool,
     glyph_scratch: Vec<PaintGlyph>,
     line_scratch: backgrounds_text::LineScratch,
     frames: Vec<ActiveFrame>,
     plan: stacking::StackingPlan,
-    work_budget: Option<u64>,
 }
 
 impl DisplayListBuilder {
-    /// Create a display list builder with the default layer cap.
+    /// Create a display list builder with the default settings.
     pub fn new() -> Self {
         Self {
-            max_layers: DEFAULT_MAX_LAYERS,
             omit_background: false,
             glyph_scratch: Vec::new(),
             line_scratch: backgrounds_text::LineScratch::default(),
             frames: Vec::new(),
             plan: stacking::StackingPlan::default(),
-            work_budget: Some(backgrounds_text::PAINT_WORK_BUDGET),
         }
     }
 
@@ -719,34 +651,26 @@ impl DisplayListBuilder {
                     _ => None,
                 })
         });
-        let mut budget = Budget {
-            work: self
-                .work_budget
-                .map(|_| backgrounds_text::PAINT_WORK_BUDGET),
-            layers: self.max_layers as usize,
-        };
         let paint_canvas =
             |sink: &mut S,
-             canvas: &mut Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)>,
-             budget: &mut Budget| {
+             canvas: &mut Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)>| {
                 let Some((node, layers)) = canvas.take() else {
                     return;
                 };
                 if !layers.is_empty() {
-                    backgrounds_text::paint_backgrounds_bounded(
+                    backgrounds_text::paint_backgrounds(
                         sink,
                         Some(node),
                         viewport_clip,
                         [borders_shadows::CornerRadius::ZERO; 4],
                         viewport_clip,
                         &layers,
-                        budget,
                     );
                 }
             };
         let mut canvas_painted = false;
         if canvas_entry.is_none() {
-            paint_canvas(sink, &mut canvas, &mut budget);
+            paint_canvas(sink, &mut canvas);
             canvas_painted = true;
         }
         self.glyph_scratch.clear();
@@ -764,7 +688,6 @@ impl DisplayListBuilder {
                     styles,
                     view,
                     sink,
-                    &mut budget,
                     &mut *frames,
                     &mut suppressed_depth,
                 );
@@ -773,7 +696,7 @@ impl DisplayListBuilder {
             if !canvas_painted && canvas_entry == Some(index) {
                 canvas_painted = true;
                 if suppressed_depth == 0 {
-                    paint_canvas(sink, &mut canvas, &mut budget);
+                    paint_canvas(sink, &mut canvas);
                 }
             }
             if suppressed_depth > 0 {
@@ -829,7 +752,6 @@ impl DisplayListBuilder {
                 propagated_node,
                 resources,
                 selection.as_ref(),
-                &mut budget,
                 &mut self.glyph_scratch,
                 &mut self.line_scratch,
             );
@@ -843,14 +765,13 @@ impl DisplayListBuilder {
                 styles,
                 view,
                 sink,
-                &mut budget,
                 &mut *frames,
                 &mut suppressed_depth,
             );
             marker_index += 1;
         }
         if !canvas_painted {
-            paint_canvas(sink, &mut canvas, &mut budget);
+            paint_canvas(sink, &mut canvas);
         }
         debug_assert!(frames.is_empty());
         self.trim_scratch();
@@ -906,7 +827,6 @@ fn apply_scope_marker<S: PaintSink>(
     styles: BoxStyles<'_>,
     view: LayoutView,
     sink: &mut S,
-    budget: &mut Budget,
     frames: &mut Vec<ActiveFrame>,
     suppressed_depth: &mut u32,
 ) {
@@ -922,16 +842,7 @@ fn apply_scope_marker<S: PaintSink>(
                 *suppressed_depth += 1;
                 return;
             }
-            match begin_effect_scope(
-                styles,
-                view,
-                piece,
-                abs_origin,
-                node_id,
-                border_rect,
-                sink,
-                budget,
-            ) {
+            match begin_effect_scope(styles, view, piece, abs_origin, node_id, border_rect, sink) {
                 Some(guard) => frames.push(ActiveFrame::EffectApplied(guard)),
                 None => {
                     frames.push(ActiveFrame::EffectSuppressed);
@@ -941,7 +852,7 @@ fn apply_scope_marker<S: PaintSink>(
         }
         stacking::ScopeMarkerKind::EndEffectScope { .. } => match frames.pop() {
             Some(ActiveFrame::EffectApplied(guard)) => {
-                effects_replaced::pop_effects(sink, guard, budget);
+                effects_replaced::pop_effects(sink, guard);
             }
             Some(ActiveFrame::EffectSuppressed) => {
                 *suppressed_depth = suppressed_depth.saturating_sub(1);
@@ -971,7 +882,6 @@ fn begin_effect_scope<S: PaintSink>(
     node_override: Option<NodeId>,
     border_rect_override: Option<PhysicalRect>,
     sink: &mut S,
-    budget: &mut Budget,
 ) -> Option<effects_replaced::ActiveEffectGuard> {
     if !view.contains(piece) {
         return Some(effects_replaced::ActiveEffectGuard::default());
@@ -1006,7 +916,7 @@ fn begin_effect_scope<S: PaintSink>(
         if spec.opacity <= 0.0 || singular {
             None
         } else {
-            Some(effects_replaced::push_effects(sink, &spec, budget))
+            Some(effects_replaced::push_effects(sink, &spec))
         }
     };
     let pushed = match node_override {
@@ -1329,7 +1239,6 @@ fn paint_fragment_entry<S: PaintSink>(
     propagated_node: Option<NodeId>,
     resources: Option<&dyn PaintResourceProvider>,
     selection: Option<&selected_text::SelectedTexts>,
-    budget: &mut Budget,
     glyph_scratch: &mut Vec<PaintGlyph>,
     line_scratch: &mut backgrounds_text::LineScratch,
 ) {
@@ -1364,7 +1273,6 @@ fn paint_fragment_entry<S: PaintSink>(
                 view,
                 fragment,
                 &ctx,
-                budget,
                 glyph_scratch,
                 line_scratch,
             );
@@ -1481,16 +1389,15 @@ fn paint_fragment_entry<S: PaintSink>(
         } else {
             borders_shadows::OutsetShadowClip::ToBorderShape
         };
-        borders_shadows::paint_box_shadows_with_budget(
+        borders_shadows::paint_box_shadows(
             sink,
             bounds,
             circular_radii,
             corner_shapes,
             &shadows,
-            false,
+            Some(false),
             None,
             outset_shadow_clip,
-            budget,
         );
     }
     if let Some(cv) = style.filter(|cv| !suppress_empty_table && style_extract::has_background(cv))
@@ -1536,14 +1443,13 @@ fn paint_fragment_entry<S: PaintSink>(
                     border_widths,
                     padding_widths,
                 ) {
-                    backgrounds_text::paint_backgrounds_bounded(
+                    backgrounds_text::paint_backgrounds(
                         sink,
                         node,
                         bounds,
                         radii,
                         viewport_clip,
                         std::slice::from_ref(&layer),
-                        budget,
                     );
                 }
             } else {
@@ -1566,14 +1472,13 @@ fn paint_fragment_entry<S: PaintSink>(
                         Vec::new()
                     };
                     if part_cells.is_empty() {
-                        backgrounds_text::paint_backgrounds_bounded(
+                        backgrounds_text::paint_backgrounds(
                             sink,
                             node,
                             bounds,
                             radii,
                             viewport_clip,
                             &layers,
-                            budget,
                         );
                     } else {
                         paint_backgrounds_clipped_to_cells(
@@ -1585,7 +1490,6 @@ fn paint_fragment_entry<S: PaintSink>(
                             &layers,
                             part_cells.into_iter(),
                             paint_origin,
-                            budget,
                         );
                     }
                 }
@@ -1611,7 +1515,6 @@ fn paint_fragment_entry<S: PaintSink>(
                     paint_origin,
                     viewport_clip,
                     resources,
-                    budget,
                 );
             }
         }
@@ -1626,16 +1529,15 @@ fn paint_fragment_entry<S: PaintSink>(
         });
         let padding_circular = borders_shadows::shadow_radii(padding_radii);
         let radii_xy = Some(elliptical_radii_xy(padding_radii));
-        borders_shadows::paint_box_shadows_with_budget(
+        borders_shadows::paint_box_shadows(
             sink,
             padding_abs,
             padding_circular,
             corner_shapes,
             &shadows,
-            true,
+            Some(true),
             radii_xy,
             borders_shadows::OutsetShadowClip::ToBorderShape,
-            budget,
         );
     }
     let grid_piece = grid_child_id.unwrap_or(fragment);
@@ -1717,10 +1619,10 @@ fn paint_fragment_entry<S: PaintSink>(
                     );
                     area.extend(hole.reverse_subpaths().elements().iter().copied());
                     sink.push_clip(ClipShape::Path(area));
-                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, budget);
+                    borders_shadows::paint_borders(sink, bounds, &spec);
                     sink.pop_clip();
                 } else {
-                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, budget);
+                    borders_shadows::paint_borders(sink, bounds, &spec);
                 }
                 if node.is_some() {
                     sink.end_part();
@@ -1756,15 +1658,7 @@ fn paint_fragment_entry<S: PaintSink>(
             .or_else(|| content_image_layer(box_id, bounds, resources))
     });
     if let Some(layer) = extra_layer {
-        backgrounds_text::paint_backgrounds_bounded(
-            sink,
-            None,
-            bounds,
-            radii,
-            viewport_clip,
-            &[layer],
-            budget,
-        );
+        backgrounds_text::paint_backgrounds(sink, None, bounds, radii, viewport_clip, &[layer]);
     }
     let text = view.field_text(fragment);
     if let Some((node, text)) = node.zip(text) {
@@ -1950,7 +1844,6 @@ fn content_image_layer(
         repeat_x: false,
         repeat_y: false,
         clip: Some(ClipShape::Rect(rect)),
-        work: None,
     })
 }
 
@@ -1984,7 +1877,6 @@ fn paint_backgrounds_clipped_to_cells<S: PaintSink>(
     layers: &[backgrounds_text::BackgroundLayer],
     cells: impl Iterator<Item = PhysicalRect>,
     origin: PhysicalPoint,
-    budget: &mut Budget,
 ) {
     for cell in cells {
         let clip = PhysicalRect {
@@ -1998,15 +1890,7 @@ fn paint_backgrounds_clipped_to_cells<S: PaintSink>(
             continue;
         }
         sink.push_clip(ClipShape::Rect(clip));
-        backgrounds_text::paint_backgrounds_bounded(
-            sink,
-            node,
-            bounds,
-            radii,
-            viewport_clip,
-            layers,
-            budget,
-        );
+        backgrounds_text::paint_backgrounds(sink, node, bounds, radii, viewport_clip, layers);
         sink.pop_clip();
     }
 }
@@ -2021,7 +1905,6 @@ fn paint_table_column_backgrounds<S: PaintSink>(
     grid_origin: PhysicalPoint,
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
-    budget: &mut Budget,
 ) {
     let Some(table_cv) = doc.primary_styles(table_node) else {
         return;
@@ -2062,7 +1945,6 @@ fn paint_table_column_backgrounds<S: PaintSink>(
                         grid_end,
                         viewport_clip,
                         resources,
-                        budget,
                     );
                 }
             }
@@ -2089,7 +1971,6 @@ fn paint_table_column_backgrounds<S: PaintSink>(
                 grid_end,
                 viewport_clip,
                 resources,
-                budget,
             );
         }
     }
@@ -2108,7 +1989,6 @@ fn paint_table_column_box<S: PaintSink>(
     end: usize,
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
-    budget: &mut Budget,
 ) {
     let Some(cv) = doc.primary_styles(node) else {
         return;
@@ -2152,7 +2032,6 @@ fn paint_table_column_box<S: PaintSink>(
             .copied()
             .filter(|cell| cell.x < right - 0.05 && cell.x + cell.width > left + 0.05),
         grid_origin,
-        budget,
     );
 }
 
@@ -2833,7 +2712,6 @@ mod tests {
         sink.pop_clip();
         sink.pop_transform();
         builder.release_scratch();
-        assert_eq!(builder.max_layers, 128);
     }
 
     #[test]
@@ -3845,74 +3723,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_effects_respect_max_layers_zero_and_cap_128() {
-        let (doc, layout) = layout_html(
-            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
-             <span style='filter:grayscale(1)'>x</span></body></html>",
-        );
-        let mut builder = DisplayListBuilder::new();
-        builder.max_layers = 0;
-        let mut zero = RecordingSink::default();
-        builder.paint_document(
-            &doc,
-            layout.fragments(),
-            layout.scroll(),
-            viewport(),
-            &mut zero,
-        );
-        assert!(
-            zero.layer_filters.is_empty(),
-            "zero budget must push no filter layer: {:?}",
-            zero.events
-        );
-        assert!(
-            !zero.events.iter().any(|event| event.starts_with("layer:")),
-            "zero budget must push no layer: {:?}",
-            zero.events
-        );
-
-        let mut html =
-            String::from("<!doctype html><html><head><style>body{margin:0}</style></head><body>");
-        for _ in 0..200 {
-            html.push_str("<div style='opacity:0.5'>");
-        }
-        html.push_str("<span style='filter:blur(1px)'>x</span>");
-        for _ in 0..200 {
-            html.push_str("</div>");
-        }
-        html.push_str("</body></html>");
-        let (doc, layout) = layout_html(&html);
-        let mut builder = DisplayListBuilder::new();
-        let mut sink = RecordingSink::default();
-        builder.paint_document(
-            &doc,
-            layout.fragments(),
-            layout.scroll(),
-            viewport(),
-            &mut sink,
-        );
-        let mut depth = 0usize;
-        let mut max_depth = 0usize;
-        for event in &sink.events {
-            if event.starts_with("layer:") {
-                depth += 1;
-                max_depth = max_depth.max(depth);
-            } else if event == "/layer" {
-                depth = depth.saturating_sub(1);
-            }
-        }
-        assert!(
-            max_depth <= 128,
-            "active layer depth {max_depth} exceeded max_layers"
-        );
-        assert!(
-            sink.layer_filters.is_empty(),
-            "inline filter must not bypass layer budget: {:?}",
-            sink.layer_filters
-        );
-    }
-
-    #[test]
     fn inline_span_clip_path_clips_its_own_background_and_text() {
         let sink = paint_html(
             "<!doctype html><html><head><style>body{margin:0}\n             #clip{clip-path:inset(0px);background:rgb(255,0,0);color:rgb(0,0,255)}\n             </style></head><body><div style='width:200px'>hello <span id='clip'>world</span></div></body></html>",
@@ -3939,44 +3749,6 @@ mod tests {
             glyph_clips > 0,
             "span text must be clipped: {:?}",
             sink.events
-        );
-    }
-
-    #[test]
-    fn inline_background_tiles_charge_the_paint_work_budget() {
-        struct TileProvider(u64);
-        impl PaintResourceProvider for TileProvider {
-            fn background_image(&self, _node: NodeId, _url: &str) -> Option<(u64, f32, f32)> {
-                Some((11, 50.0, 50.0))
-            }
-            fn background_image_work(&self, _node: NodeId, _url: &str) -> Option<u64> {
-                Some(self.0)
-            }
-        }
-        let text = "a".repeat(400);
-        let html = format!(
-            "<!doctype html><html><head><style>body{{margin:0;font-size:16px}}\n             span{{background-image:url(a.svg);background-repeat:repeat;background-size:50px 50px}}\n             </style></head><body><div style='width:200px'><span>{text}</span></div></body></html>"
-        );
-        let tiles = |work: u64| -> usize {
-            let (doc, layout) = layout_html(&html);
-            let provider = TileProvider(work);
-            let mut sink = RecordingSink::default();
-            DisplayListBuilder::new().paint_document_with_resources(
-                &doc,
-                layout.fragments(),
-                layout.scroll(),
-                viewport(),
-                &mut sink,
-                Some(&provider),
-            );
-            sink.images.len()
-        };
-        let cheap = tiles(1);
-        assert!(cheap > 0, "an affordable tile cost must paint tiles");
-        assert_eq!(
-            tiles(1_000_000),
-            0,
-            "inline background tiles must stop at the paint work budget"
         );
     }
 

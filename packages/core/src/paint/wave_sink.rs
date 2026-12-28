@@ -162,15 +162,6 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         background_image_entry(self.doc, url)
     }
 
-    fn background_image_work(&self, _node: NodeId, url: &str) -> Option<u64> {
-        match self.doc.image_cache.get(url)? {
-            CoreImageData::Svg {
-                tree, background, ..
-            } => Some(svg_tree_work(tree) + u64::from(background.is_some())),
-            CoreImageData::Raster { .. } => None,
-        }
-    }
-
     fn synthetic_oblique(
         &self,
         cv: &::style::properties::ComputedValues,
@@ -2168,31 +2159,6 @@ fn to_peniko_space(space: GradientSpace) -> ColorSpaceTag {
         GradientSpace::Rec2020 => ColorSpaceTag::Rec2020,
         GradientSpace::XyzD50 => ColorSpaceTag::XyzD50,
         GradientSpace::XyzD65 => ColorSpaceTag::XyzD65,
-    }
-}
-
-fn svg_tree_work(tree: &usvg::Tree) -> u64 {
-    let mut work = 1u64;
-    count_svg_group(tree.root(), &mut work);
-    work
-}
-
-fn count_svg_group(group: &usvg::Group, work: &mut u64) {
-    for node in group.children() {
-        *work = work.saturating_add(1);
-        match node {
-            usvg::Node::Group(child) => count_svg_group(child, work),
-            // Flattening merges a span into one path, so charge its glyph outlines instead.
-            usvg::Node::Text(text) => {
-                let glyphs: usize = text
-                    .layouted()
-                    .iter()
-                    .map(|span| span.positioned_glyphs.len())
-                    .sum();
-                *work = work.saturating_add(glyphs as u64);
-            }
-            _ => {}
-        }
     }
 }
 

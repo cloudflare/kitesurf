@@ -151,7 +151,6 @@ fn expanded_filter_clip(rect: PhysicalRect, filters: &[FilterOp]) -> ClipShape {
 pub(crate) fn push_effects<S: PaintSink>(
     sink: &mut S,
     spec: &EffectLayerSpec,
-    budget: &mut crate::Budget,
 ) -> ActiveEffectGuard {
     let mut guard = ActiveEffectGuard::default();
     if let Some(matrix) = spec.transform {
@@ -168,7 +167,7 @@ pub(crate) fn push_effects<S: PaintSink>(
     // The outermost layer blends with the page, so a filter layer carries the blend mode. It also
     // carries the opacity, unless the filtered backdrop has to be drawn inside it first.
     let filter_alpha = if has_backdrop { 1.0 } else { alpha };
-    if has_filters && budget.take_layer() {
+    if has_filters {
         let layer_clip = spec
             .filter_bounds
             .map(|rect| expanded_filter_clip(rect, &spec.filters));
@@ -195,7 +194,7 @@ pub(crate) fn push_effects<S: PaintSink>(
             || spec.clip_path.is_some()
             || has_backdrop
     };
-    if needs_layer && budget.take_layer() {
+    if needs_layer {
         let blend_mode = if guard.pushed_filter {
             BlendModeKind::Normal
         } else {
@@ -212,19 +211,13 @@ pub(crate) fn push_effects<S: PaintSink>(
     guard
 }
 
-/// Pop effects pushed by [`push_effects`] in reverse order and restore budget.
-pub(crate) fn pop_effects<S: PaintSink>(
-    sink: &mut S,
-    guard: ActiveEffectGuard,
-    budget: &mut crate::Budget,
-) {
+/// Pop effects pushed by [`push_effects`] in reverse order.
+pub(crate) fn pop_effects<S: PaintSink>(sink: &mut S, guard: ActiveEffectGuard) {
     if guard.pushed_layer {
         sink.pop_layer();
-        budget.give_layer();
     }
     if guard.pushed_filter {
         sink.pop_layer();
-        budget.give_layer();
     }
     if guard.pushed_clip {
         sink.pop_clip();
@@ -489,7 +482,7 @@ const LUMINANCE_TO_ALPHA: [f32; 20] = [
 
 /// Paint a resolved CSS mask over the element content already in `sink`.
 pub fn paint_mask_layers<S: MaskPaintSink>(sink: &mut S, mask: &MaskSpec) {
-    let count = mask.layers.len().min(crate::DEFAULT_MAX_LAYERS as usize);
+    let count = mask.layers.len();
     if count == 0 {
         return;
     }
@@ -586,10 +579,8 @@ fn extract_mask_layers(
         origin: &svg.mask_origin.0,
     };
     let current = cv.get_inherited_text().color;
-    let max_layers = crate::DEFAULT_MAX_LAYERS as usize;
-    let count = lists.images.len().min(max_layers);
-    let mut layers = Vec::with_capacity(count);
-    for (index, image) in lists.images.iter().take(count).enumerate() {
+    let mut layers = Vec::with_capacity(lists.images.len());
+    for (index, image) in lists.images.iter().enumerate() {
         let natural = mask_image_natural(image, node, provider);
         let geometry = layer_geometry(
             &lists,
@@ -706,7 +697,6 @@ fn mask_url_layer(
         repeat_x: geometry.repeat[0],
         repeat_y: geometry.repeat[1],
         clip: Some(geometry.clip.clone()),
-        work: provider.background_image_work(node, url),
     })
 }
 
@@ -737,11 +727,6 @@ mod tests {
     use style::values::computed::{Length, LengthPercentage, Percentage};
     use wave_dom::NodeId;
     use wave_layout::geometry::PhysicalRect;
-
-    /// An effect-layer budget with `count` layers and no work meter.
-    fn layers(count: usize) -> crate::Budget {
-        crate::Budget::with_layers(count)
-    }
 
     #[derive(Default)]
     struct RecordingSink {
@@ -906,9 +891,7 @@ mod tests {
             filter_bounds: Some(border_rect),
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(2);
-        let guard = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget.layers, 0);
+        let guard = push_effects(&mut sink, &spec);
         assert_eq!(
             sink.ops,
             [
@@ -927,8 +910,7 @@ mod tests {
             Some(Some(ClipShape::Rect(rect))) if (rect.width - 112.0).abs() < 1e-3
         ));
         sink.ops.clear();
-        pop_effects(&mut sink, guard, &mut budget);
-        assert_eq!(budget.layers, 2);
+        pop_effects(&mut sink, guard);
         assert_eq!(sink.ops, ["/layer", "/layer", "/clip", "/transform"]);
     }
 
@@ -941,41 +923,9 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(4);
-        push_effects(&mut sink, &spec, &mut budget);
+        push_effects(&mut sink, &spec);
         assert_eq!(sink.ops, ["filter", "layer"]);
         assert_eq!(sink.layer, Some((BlendModeKind::Multiply, 0.5)));
-    }
-
-    #[test]
-    fn push_effects_caps_layers_and_applies_opacity_with_filters() {
-        let spec = EffectLayerSpec {
-            opacity: 0.25,
-            filters: vec![FilterOp::GaussianBlur(1.0)],
-            ..EffectLayerSpec::default()
-        };
-        let mut sink = RecordingSink::default();
-        let mut budget = layers(1);
-        let outer = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget.layers, 0);
-        assert_eq!(sink.layer, Some((BlendModeKind::Normal, 0.25)));
-        let inner = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget.layers, 0);
-        assert_eq!(sink.ops, ["filter", "layer"]);
-        pop_effects(&mut sink, inner, &mut budget);
-        assert_eq!(budget.layers, 0);
-        pop_effects(&mut sink, outer, &mut budget);
-        assert_eq!(budget.layers, 1);
-        assert_eq!(sink.ops, ["filter", "layer", "/layer"]);
-
-        let identity_filter_spec = EffectLayerSpec {
-            filters: vec![FilterOp::ColorMatrix(identity_color_matrix())],
-            ..EffectLayerSpec::default()
-        };
-        sink.ops.clear();
-        let guard = push_effects(&mut sink, &identity_filter_spec, &mut budget);
-        assert!(sink.ops.is_empty());
-        pop_effects(&mut sink, guard, &mut budget);
     }
 
     #[test]
@@ -986,14 +936,11 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(1);
-        let guard = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget.layers, 0);
+        let guard = push_effects(&mut sink, &spec);
         assert_eq!(sink.ops, ["layer"]);
         assert_eq!(sink.layer, Some((BlendModeKind::Normal, 1.0)));
         assert_eq!(sink.layer_clips, vec![None]);
-        pop_effects(&mut sink, guard, &mut budget);
-        assert_eq!(budget.layers, 1);
+        pop_effects(&mut sink, guard);
         assert_eq!(sink.ops, ["layer", "/layer"]);
     }
 
@@ -1006,10 +953,9 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(1);
-        let guard = push_effects(&mut sink, &spec, &mut budget);
+        let guard = push_effects(&mut sink, &spec);
         assert_eq!(sink.layer_clips, vec![None]);
-        pop_effects(&mut sink, guard, &mut budget);
+        pop_effects(&mut sink, guard);
     }
 
     #[test]
@@ -1022,8 +968,7 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(1);
-        let guard = push_effects(&mut sink, &spec, &mut budget);
+        let guard = push_effects(&mut sink, &spec);
         let Some(Some(ClipShape::Rect(clip))) = sink.layer_clips.first() else {
             panic!("expected filter layer clip, got {:?}", sink.layer_clips);
         };
@@ -1031,7 +976,7 @@ mod tests {
         assert!((clip.y - 14.0).abs() < 1e-3);
         assert!((clip.width - 42.0).abs() < 1e-3);
         assert!((clip.height - 52.0).abs() < 1e-3);
-        pop_effects(&mut sink, guard, &mut budget);
+        pop_effects(&mut sink, guard);
     }
 
     #[test]
@@ -1044,14 +989,13 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(1);
-        let guard = push_effects(&mut sink, &spec, &mut budget);
+        let guard = push_effects(&mut sink, &spec);
         let Some(Some(ClipShape::Rect(clip))) = sink.layer_clips.first() else {
             panic!("expected filter layer clip, got {:?}", sink.layer_clips);
         };
         assert!(clip.x <= 4.0 + 1e-3);
         assert!(clip.x + clip.width >= 170.0 - 1e-3);
-        pop_effects(&mut sink, guard, &mut budget);
+        pop_effects(&mut sink, guard);
     }
 
     #[test]
@@ -1062,10 +1006,9 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = layers(1);
-        let guard = push_effects(&mut sink, &spec, &mut budget);
+        let guard = push_effects(&mut sink, &spec);
         assert_eq!(sink.layer_clips, vec![None]);
-        pop_effects(&mut sink, guard, &mut budget);
+        pop_effects(&mut sink, guard);
     }
 
     #[test]
@@ -1279,31 +1222,6 @@ mod tests {
                 "/clip"
             ]
         );
-    }
-
-    #[test]
-    fn paint_mask_layers_caps_layer_count() {
-        let clip = ClipShape::Rect(rect(0.0, 0.0, 10.0, 10.0));
-        let layer = MaskLayerSpec {
-            clip: clip.clone(),
-            clip_rect: rect(0.0, 0.0, 10.0, 10.0),
-            mode: MaskModeKind::Alpha,
-            composite: MaskCompositeKind::Add,
-            source: None,
-        };
-        let mask = MaskSpec {
-            clip,
-            border_rect: rect(0.0, 0.0, 10.0, 10.0),
-            layers: vec![layer; crate::DEFAULT_MAX_LAYERS as usize + 32],
-        };
-        let mut sink = RecordingSink::default();
-        paint_mask_layers(&mut sink, &mask);
-        let capped = crate::DEFAULT_MAX_LAYERS as usize;
-        assert_eq!(
-            sink.ops.iter().filter(|op| **op == "mask-add").count(),
-            capped
-        );
-        assert_eq!(sink.ops.len(), capped * 2 + 2);
     }
 
     #[test]

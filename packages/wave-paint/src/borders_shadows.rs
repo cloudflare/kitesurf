@@ -23,7 +23,6 @@ const CIRCLE_KAPPA: f64 = 0.552_284_75;
 const CORNER_TOLERANCE: f64 = 0.1;
 const CORNER_SEGMENTS: usize = 8;
 const CORNER_MAX_DEPTH: u32 = 12;
-const MAX_CONTOUR_POINTS: usize = 4096;
 const DOUBLE_BANDS: [(f64, f64); 2] = [(0.0, 1.0 / 3.0), (2.0 / 3.0, 1.0)];
 
 /// Elliptical corner radius with independent horizontal and vertical axes.
@@ -159,7 +158,6 @@ fn build_rounded_border_clip(
     bounds: PhysicalRect,
     widths: [f32; 4],
     spec: &BorderSpec,
-    budget: &mut crate::Budget,
 ) -> Option<ClipShape> {
     if spec.radii.iter().all(|r| r.is_zero()) {
         return None;
@@ -173,23 +171,17 @@ fn build_rounded_border_clip(
     );
     let inner_empty = inner_rect.width <= 0.0 || inner_rect.height <= 0.0;
     if has_corner_shape(spec.corner_shapes) {
-        let outer = build_shaped_contour_with_budget(
+        let outer = build_shaped_contour(
             bounds,
             spec.radii,
             spec.corner_shapes,
             PhysicalEdges::default(),
-            budget,
         );
         if inner_empty {
             return Some(ClipShape::Path(outer));
         }
-        let inner = build_shaped_contour_with_budget(
-            bounds,
-            spec.radii,
-            spec.corner_shapes,
-            edge_insets(widths),
-            budget,
-        );
+        let inner =
+            build_shaped_contour(bounds, spec.radii, spec.corner_shapes, edge_insets(widths));
         let mut ring = outer;
         ring.extend(inner.reverse_subpaths().elements().iter().copied());
         return Some(ClipShape::Path(ring));
@@ -347,30 +339,6 @@ fn build_shaped_contour_into(
     insets: PhysicalEdges,
     path: &mut BezPath,
 ) {
-    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
-    build_shaped_contour_into_metered(rect, radii, shapes, insets, path, &mut budget);
-}
-
-fn build_shaped_contour_with_budget(
-    rect: PhysicalRect,
-    radii: [CornerRadius; 4],
-    shapes: [CornerShape; 4],
-    insets: PhysicalEdges,
-    budget: &mut crate::Budget,
-) -> BezPath {
-    let mut path = BezPath::new();
-    build_shaped_contour_into_metered(rect, radii, shapes, insets, &mut path, budget);
-    path
-}
-
-fn build_shaped_contour_into_metered(
-    rect: PhysicalRect,
-    radii: [CornerRadius; 4],
-    shapes: [CornerShape; 4],
-    insets: PhysicalEdges,
-    path: &mut BezPath,
-    budget: &mut crate::Budget,
-) {
     path.truncate(0);
     if !rect.width.is_finite()
         || !rect.height.is_finite()
@@ -429,25 +397,12 @@ fn build_shaped_contour_into_metered(
             coverage: coverage(radius),
         }
     });
-    let max_points = match budget.work {
-        Some(left) => left.min(MAX_CONTOUR_POINTS as u64) as usize,
-        None => MAX_CONTOUR_POINTS,
-    };
-    if max_points == 0 {
-        return;
-    }
     let target = [x0, y0, x1, y1];
-    let mut points_left = max_points;
-    let mut generated = 0usize;
     let mut runs: Vec<Vec<Point>> = Vec::with_capacity(4);
     for corner in &corners {
         let mut points = Vec::new();
-        corner.push_points(&mut points, &mut points_left);
-        generated += points.len();
+        corner.push_points(&mut points);
         runs.push(clip_corner_to_rect(target, &points));
-    }
-    if let Some(left) = budget.work.as_mut() {
-        *left = left.saturating_sub(generated as u64);
     }
     let along = [
         Vec2::new(1.0, 0.0),
@@ -468,24 +423,19 @@ fn build_shaped_contour_into_metered(
     let mut points = runs.into_iter().flatten();
     if let Some(first) = points.next() {
         path.move_to(first);
-        let mut emitted = 1usize;
         for point in points {
-            if emitted >= MAX_CONTOUR_POINTS {
-                break;
-            }
             path.line_to(point);
-            emitted += 1;
         }
         path.close_path();
     }
 }
 
 impl ContourCorner {
-    fn push_points(&self, points: &mut Vec<Point>, points_left: &mut usize) {
+    fn push_points(&self, points: &mut Vec<Point>) {
         let start_radius = self.towards_end.hypot();
         let end_radius = self.towards_start.hypot();
         if start_radius == 0.0 || end_radius == 0.0 || self.k == f64::INFINITY {
-            push_capped_point(points, self.sharp, points_left);
+            push_point(points, self.sharp);
             return;
         }
         let v3 = self.towards_start / end_radius;
@@ -501,7 +451,7 @@ impl ContourCorner {
             .clamp(0.0, 1.0);
         let inset_diff = (end_inset - start_inset).clamp(-start_radius, end_radius);
         if k <= 0.0 && (inset_diff == -start_radius || inset_diff == end_radius) {
-            push_capped_point(points, self.sharp, points_left);
+            push_point(points, self.sharp);
             return;
         }
         let (mut start_control_x, mut end_control_x) = (control_x, control_x);
@@ -567,11 +517,11 @@ impl ContourCorner {
                 segment_line_intersection((miter_start, adjusted_start), (miter_end, adjusted_end))
             })
             .flatten();
-        push_capped_point(points, miter_start, points_left);
+        push_point(points, miter_start);
         if let Some(point) = self_intersection {
-            push_capped_point(points, point, points_left);
+            push_point(points, point);
         } else if k == f64::NEG_INFINITY {
-            push_capped_point(points, adjusted_center, points_left);
+            push_point(points, adjusted_center);
         } else if k > 0.0 || k <= -1.0 {
             let exponent = 2.0 / 2f64.powf(k.abs());
             let center = if k < 0.0 {
@@ -583,7 +533,7 @@ impl ContourCorner {
                 let (sin, cos) = theta.sin_cos();
                 map(center, sin.abs().powf(exponent), cos.abs().powf(exponent))
             };
-            flatten_contour_curve(&at, 0.0, std::f64::consts::FRAC_PI_2, points, points_left);
+            flatten_contour_curve(&at, 0.0, std::f64::consts::FRAC_PI_2, points);
         } else if k < 0.0 {
             let center = line_intersection(
                 (adjusted_start, adjusted_start + start_tangent),
@@ -594,9 +544,9 @@ impl ContourCorner {
                 let (sin, cos) = theta.sin_cos();
                 map(center, 1.0 - cos.abs(), 1.0 - sin.abs())
             };
-            flatten_contour_curve(&at, 0.0, std::f64::consts::FRAC_PI_2, points, points_left);
+            flatten_contour_curve(&at, 0.0, std::f64::consts::FRAC_PI_2, points);
         }
-        push_capped_point(points, miter_end, points_left);
+        push_point(points, miter_end);
     }
 }
 
@@ -618,13 +568,8 @@ fn normalized_half_corner(k: f64) -> f64 {
     }
 }
 
-fn push_capped_point(points: &mut Vec<Point>, point: Point, points_left: &mut usize) -> bool {
-    if *points_left == 0 {
-        return false;
-    }
+fn push_point(points: &mut Vec<Point>, point: Point) {
     points.push(point);
-    *points_left -= 1;
-    true
 }
 
 fn flatten_contour_curve(
@@ -632,7 +577,6 @@ fn flatten_contour_curve(
     from: f64,
     to: f64,
     points: &mut Vec<Point>,
-    points_left: &mut usize,
 ) {
     fn subdivide(
         curve: &dyn Fn(f64) -> Point,
@@ -640,29 +584,22 @@ fn flatten_contour_curve(
         (t1, p1): (f64, Point),
         depth: u32,
         points: &mut Vec<Point>,
-        points_left: &mut usize,
     ) {
         let tm = (t0 + t1) / 2.0;
         let pm = curve(tm);
-        if depth < CORNER_MAX_DEPTH
-            && pm.distance(p0.midpoint(p1)) > CORNER_TOLERANCE
-            && *points_left > 0
-        {
-            subdivide(curve, (t0, p0), (tm, pm), depth + 1, points, points_left);
-            subdivide(curve, (tm, pm), (t1, p1), depth + 1, points, points_left);
+        if depth < CORNER_MAX_DEPTH && pm.distance(p0.midpoint(p1)) > CORNER_TOLERANCE {
+            subdivide(curve, (t0, p0), (tm, pm), depth + 1, points);
+            subdivide(curve, (tm, pm), (t1, p1), depth + 1, points);
         } else {
-            push_capped_point(points, p1, points_left);
+            push_point(points, p1);
         }
     }
-    if *points_left == 0 {
-        return;
-    }
     let mut previous = (from, curve(from));
-    push_capped_point(points, previous.1, points_left);
+    push_point(points, previous.1);
     for i in 1..=CORNER_SEGMENTS {
         let t = from + (to - from) * i as f64 / CORNER_SEGMENTS as f64;
         let next = (t, curve(t));
-        subdivide(curve, previous, next, 0, points, points_left);
+        subdivide(curve, previous, next, 0, points);
         previous = next;
     }
 }
@@ -891,11 +828,7 @@ fn paint_dashed_side<S: PaintSink>(
     if !step.is_finite() || step <= 0.0 || !limit.is_finite() {
         return;
     }
-    const MAX_BORDER_DASHES: usize = 4096;
-    for _ in 0..MAX_BORDER_DASHES {
-        if position >= limit {
-            break;
-        }
+    while position < limit {
         let end = (position + dash).min(limit);
         let segment = if horizontal {
             rect(position, band, end - position, width)
@@ -1046,17 +979,15 @@ fn paint_solid_ring<S: PaintSink>(
     spec: &BorderSpec,
     widths: [f32; 4],
     color: Rgba8,
-    budget: &mut crate::Budget,
 ) {
     let shaped = has_corner_shape(spec.corner_shapes);
-    let contour = |insets: [f32; 4], budget: &mut crate::Budget| {
+    let contour = |insets: [f32; 4]| {
         if shaped {
-            return build_shaped_contour_with_budget(
+            return build_shaped_contour(
                 bounds,
                 spec.radii,
                 spec.corner_shapes,
                 edge_insets(insets),
-                budget,
             );
         }
         let [top, right, bottom, left] = insets;
@@ -1072,8 +1003,8 @@ fn paint_solid_ring<S: PaintSink>(
         let radii = inner_border_radii(spec.radii, insets);
         build_contour_path_elliptical(inner, radii, CornerShape::Round)
     };
-    let mut ring = contour([0.0; 4], budget);
-    let hole = contour(widths, budget);
+    let mut ring = contour([0.0; 4]);
+    let hole = contour(widths);
     if !hole.elements().is_empty() {
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
     }
@@ -1082,17 +1013,6 @@ fn paint_solid_ring<S: PaintSink>(
 
 /// Paint borders, as one shape when every visible side is solid and has the same color.
 pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &BorderSpec) {
-    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
-    paint_borders_with_budget(sink, bounds, spec, &mut budget);
-}
-
-/// Paint borders while charging generated contour points to `budget`.
-pub(crate) fn paint_borders_with_budget<S: PaintSink>(
-    sink: &mut S,
-    bounds: PhysicalRect,
-    spec: &BorderSpec,
-    budget: &mut crate::Budget,
-) {
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return;
     }
@@ -1116,7 +1036,7 @@ pub(crate) fn paint_borders_with_budget<S: PaintSink>(
         return paint_square_solid(sink, bounds, widths, color);
     }
     if one_solid_color {
-        return paint_solid_ring(sink, bounds, spec, widths, color, budget);
+        return paint_solid_ring(sink, bounds, spec, widths, color);
     }
     if has_corner_shape(spec.corner_shapes)
         && spec
@@ -1124,9 +1044,9 @@ pub(crate) fn paint_borders_with_budget<S: PaintSink>(
             .iter()
             .all(|&style| style == BorderStyleKind::Solid)
     {
-        return paint_shaped_solid_borders(sink, bounds, spec, widths, budget);
+        return paint_shaped_solid_borders(sink, bounds, spec, widths);
     }
-    let clip = build_rounded_border_clip(bounds, widths, spec, budget);
+    let clip = build_rounded_border_clip(bounds, widths, spec);
     if let Some(clip) = clip.clone() {
         sink.push_clip(clip);
     }
@@ -1176,22 +1096,14 @@ fn paint_shaped_solid_borders<S: PaintSink>(
     bounds: PhysicalRect,
     spec: &BorderSpec,
     widths: [f32; 4],
-    budget: &mut crate::Budget,
 ) {
-    let outer = build_shaped_contour_with_budget(
+    let outer = build_shaped_contour(
         bounds,
         spec.radii,
         spec.corner_shapes,
         PhysicalEdges::default(),
-        budget,
     );
-    let hole = build_shaped_contour_with_budget(
-        bounds,
-        spec.radii,
-        spec.corner_shapes,
-        edge_insets(widths),
-        budget,
-    );
+    let hole = build_shaped_contour(bounds, spec.radii, spec.corner_shapes, edge_insets(widths));
     let mut ring = outer;
     if !hole.elements().is_empty() {
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
@@ -1385,14 +1297,15 @@ fn dashed_contour_path(
     if !step.is_finite() || step <= 0.0 || !total.is_finite() || total <= 0.0 {
         return path;
     }
-    const MAX_OUTLINE_DASHES: usize = 4096;
-    for index in 0..MAX_OUTLINE_DASHES {
-        let start = index as f64 * f64::from(step);
-        if start >= total {
-            break;
-        }
+    let mut start = 0.0f64;
+    while start < total {
         let end = (start + f64::from(dash)).min(total);
         append_dash(&mut path, &points, &cumulative, start, end);
+        let next = start + f64::from(step);
+        if next <= start {
+            break;
+        }
+        start = next;
     }
     path
 }
@@ -1476,7 +1389,6 @@ fn paint_contour_shadow<S: PaintSink>(
     radii: [f32; 4],
     shapes: [CornerShape; 4],
     shadow: &BoxShadowParams,
-    budget: &mut crate::Budget,
 ) {
     let radii_c = radii.map(CornerRadius::circular);
     let offset = offset_rect(bounds, shadow.offset_x, shadow.offset_y);
@@ -1488,7 +1400,7 @@ fn paint_contour_shadow<S: PaintSink>(
         }
         let mut ring = build_contour_path_elliptical_shapes(bounds, radii_c, shapes);
         let insets = uniform_edges(spread);
-        let hole = build_shaped_contour_with_budget(offset, radii_c, shapes, insets, budget);
+        let hole = build_shaped_contour(offset, radii_c, shapes, insets);
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
         return sink.fill_path(&ring, shadow.color);
     }
@@ -1497,7 +1409,7 @@ fn paint_contour_shadow<S: PaintSink>(
         return;
     }
     let insets = uniform_edges(-spread);
-    let mut path = build_shaped_contour_with_budget(bounds, radii_c, shapes, insets, budget);
+    let mut path = build_shaped_contour(bounds, radii_c, shapes, insets);
     path.apply_affine(kurbo::Affine::translate((
         f64::from(shadow.offset_x),
         f64::from(shadow.offset_y),
@@ -1580,55 +1492,8 @@ fn paint_round_outset_shadow<S: PaintSink>(
 }
 
 /// Paint box shadows bottommost first, preserving CSS list ordering.
-pub fn paint_box_shadows<S: PaintSink>(
-    sink: &mut S,
-    bounds: PhysicalRect,
-    radii: [f32; 4],
-    shapes: [CornerShape; 4],
-    shadows: &[BoxShadowParams],
-    outset_clip: OutsetShadowClip,
-) {
-    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
-    paint_box_shadows_filtered(
-        sink,
-        bounds,
-        radii,
-        shapes,
-        shadows,
-        None,
-        None,
-        outset_clip,
-        &mut budget,
-    );
-}
-
-/// Paint the box shadows of one kind while charging generated contour points to the budget.
-pub(crate) fn paint_box_shadows_with_budget<S: PaintSink>(
-    sink: &mut S,
-    bounds: PhysicalRect,
-    radii: [f32; 4],
-    shapes: [CornerShape; 4],
-    shadows: &[BoxShadowParams],
-    inset: bool,
-    radii_xy: Option<[f32; 8]>,
-    outset_clip: OutsetShadowClip,
-    budget: &mut crate::Budget,
-) {
-    paint_box_shadows_filtered(
-        sink,
-        bounds,
-        radii,
-        shapes,
-        shadows,
-        Some(inset),
-        radii_xy,
-        outset_clip,
-        budget,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
-fn paint_box_shadows_filtered<S: PaintSink>(
+pub fn paint_box_shadows<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     radii: [f32; 4],
@@ -1637,20 +1502,10 @@ fn paint_box_shadows_filtered<S: PaintSink>(
     inset: Option<bool>,
     radii_xy: Option<[f32; 8]>,
     outset_clip: OutsetShadowClip,
-    budget: &mut crate::Budget,
 ) {
     let all_round = shapes.iter().all(|shape| *shape == CornerShape::Round);
-    let count = shadows
-        .iter()
-        .filter(|shadow| inset.is_none_or(|kind| shadow.inset == kind))
-        .count();
-    let mut skip = count.saturating_sub(crate::DEFAULT_MAX_LAYERS as usize);
     for shadow in shadows.iter().rev() {
         if inset.is_some_and(|kind| shadow.inset != kind) {
-            continue;
-        }
-        if skip > 0 {
-            skip -= 1;
             continue;
         }
         if shadow.color.is_transparent() {
@@ -1672,7 +1527,7 @@ fn paint_box_shadows_filtered<S: PaintSink>(
             continue;
         }
         if shadow.blur_radius <= 0.0 && !all_round {
-            paint_contour_shadow(sink, bounds, radii, shapes, shadow, budget);
+            paint_contour_shadow(sink, bounds, radii, shapes, shadow);
             continue;
         }
         let mut params = *shadow;
@@ -3252,7 +3107,7 @@ mod tests {
     }
     fn shadows(shape: CornerShape, list: &[BoxShadowParams]) -> RecordingSink {
         let mut sink = RecordingSink::default();
-        paint_box_shadows(&mut sink, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [shape; 4], list, super::OutsetShadowClip::ToBorderShape);
+        paint_box_shadows(&mut sink, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [shape; 4], list, None, None, super::OutsetShadowClip::ToBorderShape);
         sink
     }
     #[test]
@@ -3429,10 +3284,10 @@ mod tests {
     fn outset_shadow_clip_can_be_skipped_for_opaque_backgrounds() {
         let plain = shadow(Rgba8::new(0, 0, 0, 255), 0.0, 10.0, false);
         let mut clipped = RecordingSink::default();
-        paint_box_shadows(&mut clipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [CornerShape::Round; 4], &[plain], super::OutsetShadowClip::ToBorderShape);
+        paint_box_shadows(&mut clipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [CornerShape::Round; 4], &[plain], None, None, super::OutsetShadowClip::ToBorderShape);
         assert_eq!(clipped.paths.len(), 1); assert_eq!(clipped.clips.len(), 1);
         let mut unclipped = RecordingSink::default();
-        paint_box_shadows(&mut unclipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [CornerShape::Round; 4], &[plain], super::OutsetShadowClip::Unclipped);
+        paint_box_shadows(&mut unclipped, rect(0.0, 0.0, 100.0, 50.0), [10.0; 4], [CornerShape::Round; 4], &[plain], None, None, super::OutsetShadowClip::Unclipped);
         assert_eq!(unclipped.paths.len(), 1); assert!(unclipped.clips.is_empty());
     }
     #[test]
@@ -3529,26 +3384,5 @@ mod tests {
             (black, (0.0, 80.0, 40.0, 20.0)),
             (maroon, (40.0, 80.0, 60.0, 20.0)),
         ]);
-    }
-    #[test]
-    fn shaped_contour_caps_points_and_charges_budget() {
-        let bounds = rect(0.0, 0.0, 1.0e9, 1.0e9);
-        let radii = [CornerRadius::new(5.0e8, 5.0e8); 4];
-        let shapes = [CornerShape::Superellipse(2.0); 4];
-        let path = super::build_shaped_contour(bounds, radii, shapes, PhysicalEdges::default());
-        assert!(path.elements().len() <= super::MAX_CONTOUR_POINTS + 2, "got {}", path.elements().len());
-        let mut budget = crate::Budget { work: Some(16u64), layers: 0 };
-        let mut capped = BezPath::new();
-        super::build_shaped_contour_into_metered(bounds, radii, shapes, PhysicalEdges::default(), &mut capped, &mut budget);
-        assert_eq!(budget.work, Some(0));
-        assert!(capped.elements().len() <= 18, "got {}", capped.elements().len());
-    }
-    #[test]
-    fn box_shadow_paint_caps_layer_count() {
-        let cap = crate::DEFAULT_MAX_LAYERS as usize;
-        let plain = shadow(Rgba8::new(255, 0, 0, 255), 0.0, 0.0, false);
-        let list = vec![plain; cap + 32];
-        let sink = shadows(CornerShape::Round, &list);
-        assert_eq!(sink.paths.len(), cap);
     }
 }

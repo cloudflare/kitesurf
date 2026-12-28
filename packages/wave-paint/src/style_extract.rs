@@ -51,9 +51,6 @@ use crate::{
     PaintResourceProvider, Rgba8,
 };
 
-/// Maximum gradient stops retained per gradient.
-pub const MAX_GRADIENT_STOPS: usize = 256;
-
 pub(crate) fn gradient_space(space: style::color::ColorSpace) -> GradientSpace {
     use style::color::ColorSpace as Css;
     match space {
@@ -451,10 +448,8 @@ pub fn extract_box_shadows(
         radii_xy[index * 2] = radius.rx.max(0.0);
         radii_xy[index * 2 + 1] = radius.ry.max(0.0);
     }
-    let max = crate::DEFAULT_MAX_LAYERS as usize;
     shadows
         .iter()
-        .take(max)
         .map(|shadow: &BoxShadow| BoxShadowParams {
             rect: border_rect,
             radii: circular,
@@ -695,17 +690,10 @@ fn extract_backdrop_filters(cv: &ComputedValues, doc: &Document) -> Vec<FilterOp
 
 fn lower_filter_list(filters: &[Filter], cv: &ComputedValues, doc: &Document) -> Vec<FilterOp> {
     let current = current_color(cv);
-    let max = crate::DEFAULT_MAX_LAYERS as usize;
-    let mut ops = Vec::with_capacity(filters.len().min(max));
+    let mut ops = Vec::with_capacity(filters.len());
     for filter in filters {
-        if ops.len() >= max {
-            break;
-        }
         match filter {
-            Filter::Url(url) => {
-                push_reference_filter(url, doc, &mut ops);
-                ops.truncate(max);
-            }
+            Filter::Url(url) => push_reference_filter(url, doc, &mut ops),
             _ => ops.extend(convert_filters(filter, &current)),
         }
     }
@@ -912,11 +900,8 @@ fn split_simple_cycles(points: Vec<Point>) -> Vec<Vec<Point>> {
     cycles
 }
 
-const MAX_CLIP_PATH_POINTS: usize = 2048;
 /// Coordinates beyond this make kurbo's 0.25px flattening subdivide without bound.
 const MAX_CLIP_PATH_COORD: f64 = 1e6;
-/// Cycles above this make the O(C^2) containment pass too slow.
-const MAX_CLIP_PATH_CYCLES: usize = 512;
 /// Normalized even-odd paths one thread keeps for the shapes that repeat across a paint.
 const EVENODD_CACHE_ENTRIES: usize = 16;
 /// Inputs above this element count are normalized without being cached.
@@ -990,8 +975,6 @@ fn normalize_evenodd(path: &mut BezPath) -> bool {
 fn normalize_evenodd_uncached(path: &mut BezPath) -> bool {
     let mut subpaths: Vec<Vec<Point>> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
-    let mut total_points = 0usize;
-    let mut overflow = false;
     let in_range = |p: Point| p.x.abs() <= MAX_CLIP_PATH_COORD && p.y.abs() <= MAX_CLIP_PATH_COORD;
     let bounded = path.elements().iter().all(|element| match *element {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => in_range(p),
@@ -1004,50 +987,32 @@ fn normalize_evenodd_uncached(path: &mut BezPath) -> bool {
     if !bounded {
         return false;
     }
-    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| {
-        if overflow {
-            return;
+    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| match el {
+        PathEl::MoveTo(point) => {
+            if current.len() >= 3 {
+                subpaths.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            current.push(point);
         }
-        match el {
-            PathEl::MoveTo(point) => {
-                if current.len() >= 3 {
-                    subpaths.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-                if total_points >= MAX_CLIP_PATH_POINTS {
-                    overflow = true;
-                    return;
-                }
+        PathEl::LineTo(point) => {
+            let duplicate = current.last().is_some_and(|last| {
+                (last.x - point.x).abs() < 1e-9 && (last.y - point.y).abs() < 1e-9
+            });
+            if !duplicate {
                 current.push(point);
-                total_points += 1;
             }
-            PathEl::LineTo(point) => {
-                let duplicate = current.last().is_some_and(|last| {
-                    (last.x - point.x).abs() < 1e-9 && (last.y - point.y).abs() < 1e-9
-                });
-                if !duplicate {
-                    if total_points >= MAX_CLIP_PATH_POINTS {
-                        overflow = true;
-                        return;
-                    }
-                    current.push(point);
-                    total_points += 1;
-                }
-            }
-            PathEl::ClosePath => {
-                if current.len() >= 3 {
-                    subpaths.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-            }
-            _ => {}
         }
+        PathEl::ClosePath => {
+            if current.len() >= 3 {
+                subpaths.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        _ => {}
     });
-    if overflow {
-        return false;
-    }
     if current.len() >= 3 {
         subpaths.push(current);
     }
@@ -1057,9 +1022,6 @@ fn normalize_evenodd_uncached(path: &mut BezPath) -> bool {
     }
     if cycles.is_empty() {
         return true;
-    }
-    if cycles.len() > MAX_CLIP_PATH_CYCLES {
-        return false;
     }
     let areas: Vec<f64> = cycles.iter().map(|cycle| signed_area(cycle)).collect();
     let boxes: Vec<[f64; 4]> = cycles.iter().map(|cycle| cycle_bounds(cycle)).collect();
@@ -1704,9 +1666,6 @@ fn normalize_stops(raw: Vec<(Option<f32>, Rgba8)>) -> Vec<GradientStop> {
         return Vec::new();
     }
     let mut raw = raw;
-    if raw.len() > MAX_GRADIENT_STOPS {
-        raw.truncate(MAX_GRADIENT_STOPS);
-    }
     let len = raw.len();
     if raw[0].0.is_none() {
         raw[0].0 = Some(0.0);
@@ -2027,113 +1986,6 @@ fn add_edges(a: PhysicalEdges, b: PhysicalEdges) -> PhysicalEdges {
     }
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_data_url(payload: &str) -> Option<String> {
-    let bytes = payload.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = hex_value(*bytes.get(index + 1)?)?;
-            let low = hex_value(*bytes.get(index + 2)?)?;
-            out.push((high << 4) | low);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn skip_markup_special(xml: &str, start: usize) -> Option<usize> {
-    let rest = &xml[start..];
-    if rest.starts_with("<!--") {
-        return rest[4..].find("-->").map(|offset| start + 4 + offset + 3);
-    }
-    if rest.starts_with("<![CDATA[") {
-        return rest[9..].find("]]>").map(|offset| start + 9 + offset + 3);
-    }
-    None
-}
-
-fn svg_markup_work(xml: &str) -> u64 {
-    let bytes = xml.as_bytes();
-    let mut work = 1u64;
-    let mut index = 0usize;
-    let mut in_text = false;
-    while index < bytes.len() {
-        if bytes[index] != b'<' {
-            if in_text {
-                let ch = xml[index..].chars().next().unwrap_or('\0');
-                if !ch.is_whitespace() {
-                    work += 1;
-                }
-                index += ch.len_utf8();
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if let Some(next) = skip_markup_special(xml, index) {
-            index = next;
-            continue;
-        }
-        let Some(end) = xml[index..].find('>').map(|offset| index + offset) else {
-            break;
-        };
-        let tag = &xml[index + 1..end];
-        index = end + 1;
-        if tag.starts_with('!') || tag.starts_with('?') {
-            continue;
-        }
-        if let Some(name) = tag.strip_prefix('/') {
-            if name.trim_start().starts_with("text") {
-                in_text = false;
-            }
-            continue;
-        }
-        let name = tag
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .unwrap_or("");
-        if name.is_empty() {
-            continue;
-        }
-        work += 1;
-        if name.eq_ignore_ascii_case("text") {
-            work += 1;
-            in_text = true;
-        }
-    }
-    work
-}
-
-/// Estimate the per-tile paint work of a data-URL SVG when the provider has no count.
-fn data_svg_work(url: &str) -> Option<u64> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    let mime = meta.split(';').next().unwrap_or("");
-    if !mime.eq_ignore_ascii_case("image/svg+xml") {
-        return None;
-    }
-    if meta
-        .split(';')
-        .any(|part| part.eq_ignore_ascii_case("base64"))
-    {
-        return None;
-    }
-    Some(svg_markup_work(&decode_data_url(payload)?))
-}
-
 /// The per-layer lists of one property group, shared by backgrounds and masks.
 pub(crate) struct LayerLists<'a> {
     pub(crate) images: &'a [Image],
@@ -2447,9 +2299,6 @@ fn image_layer(
             let url_str = url.url().map(|u| u.as_str()).unwrap_or("");
             let (hash, natural_width, natural_height) =
                 provider.and_then(|p| node.and_then(|n| p.background_image(n, url_str)))?;
-            let work = provider
-                .and_then(|p| node.and_then(|n| p.background_image_work(n, url_str)))
-                .or_else(|| data_svg_work(url_str));
             let g = geometry(IntrinsicSize::from_provider(natural_width, natural_height));
             if g.tile_size[0] <= 0.0 || g.tile_size[1] <= 0.0 {
                 return None;
@@ -2467,7 +2316,6 @@ fn image_layer(
                 repeat_x: g.repeat[0],
                 repeat_y: g.repeat[1],
                 clip: Some(g.clip),
-                work,
             })
         }
         Image::Gradient(gradient) => {
@@ -2693,8 +2541,7 @@ fn extract_background_layers_inner(
     let shapes = border_corner_shapes(cv);
     let current = current_color(cv);
     let mut layers: Vec<BackgroundLayer> = solid_layer.into_iter().collect();
-    let cap = crate::DEFAULT_MAX_LAYERS as usize;
-    for index in (0..lists.images.len().min(cap)).rev() {
+    for index in (0..lists.images.len()).rev() {
         let image = &lists.images[index];
         if matches!(image, Image::None) {
             continue;
@@ -2767,10 +2614,8 @@ pub fn extract_text_shadows(cv: &ComputedValues) -> Vec<TextShadowSpec> {
         return Vec::new();
     }
     let current = current_color(cv);
-    let max = crate::DEFAULT_MAX_LAYERS as usize;
     shadows
         .iter()
-        .take(max)
         .map(|shadow| TextShadowSpec {
             dx: shadow.horizontal.px(),
             dy: shadow.vertical.px(),
@@ -3240,7 +3085,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_stops_preserves_out_of_range_offsets_and_caps_count() {
+    fn normalize_stops_preserves_out_of_range_offsets_and_keeps_all() {
         let red = Rgba8::new(255, 0, 0, 255);
         let blue = Rgba8::new(0, 0, 255, 255);
         let stops = normalize_stops(vec![(Some(0.0), red), (Some(2.0), blue)]);
@@ -3253,7 +3098,7 @@ mod tests {
         let many: Vec<(Option<f32>, Rgba8)> = (0..300)
             .map(|index| (Some(index as f32 / 300.0), red))
             .collect();
-        assert_eq!(normalize_stops(many).len(), MAX_GRADIENT_STOPS);
+        assert_eq!(normalize_stops(many).len(), 300);
     }
 
     #[test]
@@ -3598,58 +3443,9 @@ mod tests {
     }
 
     #[test]
-    fn effect_and_shadow_lists_cap_at_default_max_layers() {
-        let cap = crate::DEFAULT_MAX_LAYERS as usize;
-        let filter_css = format!("filter: {};", vec!["blur(1px)"; cap + 32].join(" "));
-        let (doc, node) = style_of(&filter_css);
-        let filters = doc
-            .with_computed_style(node, |cv| extract_filters(cv, &doc))
-            .expect("computed style");
-        assert_eq!(filters.len(), cap);
-
-        let box_css = format!("box-shadow: {};", vec!["0 0 red"; cap + 32].join(", "));
-        let (doc, node) = style_of(&box_css);
-        let shadows = doc
-            .with_computed_style(node, |cv| {
-                extract_box_shadows(cv, PhysicalRect::default(), [CornerRadius::ZERO; 4])
-            })
-            .expect("computed style");
-        assert_eq!(shadows.len(), cap);
-
-        let text_css = format!("text-shadow: {};", vec!["0 0 red"; cap + 32].join(", "));
-        let (doc, node) = style_of(&text_css);
-        let text = doc
-            .with_computed_style(node, |cv| extract_text_shadows(cv))
-            .expect("computed style");
-        assert_eq!(text.len(), cap);
-
-        let mask_css = format!(
-            "mask-image: {};",
-            vec!["linear-gradient(red, blue)"; cap + 32].join(", ")
-        );
-        let (doc, node) = style_of(&mask_css);
-        let mask = doc
-            .with_computed_style(node, |cv| {
-                crate::effects_replaced::extract_mask_spec(
-                    cv,
-                    None,
-                    PhysicalRect::default(),
-                    PhysicalRect::default(),
-                    PhysicalRect::default(),
-                    [CornerRadius::ZERO; 4],
-                    PhysicalEdges::default(),
-                    PhysicalEdges::default(),
-                    None,
-                )
-            })
-            .expect("computed style");
-        assert_eq!(mask.expect("mask").layers.len(), cap);
-    }
-
-    #[test]
-    fn background_image_layers_cap_at_default_max_layers() {
-        let cap = crate::DEFAULT_MAX_LAYERS as usize;
-        let gradients: Vec<String> = (0..cap + 32)
+    fn background_image_layers_keep_every_entry() {
+        let cap = 160;
+        let gradients: Vec<String> = (0..cap)
             .map(|index| format!("linear-gradient({index}deg, red, blue)"))
             .collect();
         let css = format!("background-image: {};", gradients.join(", "));
@@ -3702,7 +3498,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_evenodd_caps_flattened_points() {
+    fn normalize_evenodd_keeps_many_points_and_rejects_far_coordinates() {
         let mut simple = BezPath::new();
         simple.move_to(Point::new(0.0, 0.0));
         simple.line_to(Point::new(10.0, 0.0));
@@ -3714,13 +3510,13 @@ mod tests {
 
         let mut large = BezPath::new();
         large.move_to(Point::new(0.0, 0.0));
-        for index in 1..=MAX_CLIP_PATH_POINTS + 512 {
+        for index in 1..=2560 {
             let x = (index % 97) as f64;
             let y = (index % 53) as f64;
             large.line_to(Point::new(x, y));
         }
         large.close_path();
-        assert!(!normalize_evenodd(&mut large));
+        assert!(normalize_evenodd(&mut large));
 
         let mut far = BezPath::new();
         far.move_to(Point::new(0.0, 0.0));

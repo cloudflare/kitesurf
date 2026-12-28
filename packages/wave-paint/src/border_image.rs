@@ -19,8 +19,6 @@ use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 use crate::backgrounds_text::{linear_gradient_endpoints, BackgroundLayer};
 use crate::{rect, ClipShape, GradientSpace, GradientStop, PaintResourceProvider, PaintSink, Rgba8};
 
-const MAX_BORDER_IMAGE_TILES: usize = 1024;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RepeatMode {
     Stretch,
@@ -289,10 +287,19 @@ fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Tiles {
     if non_positive(natural) {
         return Tiles::single(start, length);
     }
+    let ratio = length / natural;
+    if !ratio.is_finite() {
+        return Tiles {
+            start,
+            step: 0.0,
+            size: 0.0,
+            count: 0,
+        };
+    }
     match mode {
         RepeatMode::Stretch => Tiles::single(start, length),
         RepeatMode::Repeat => {
-            let count = ((length / natural).ceil() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
+            let count = (ratio.ceil() as usize).max(1);
             Tiles {
                 start,
                 step: natural,
@@ -301,7 +308,7 @@ fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Tiles {
             }
         }
         RepeatMode::Round => {
-            let count = ((length / natural).round() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
+            let count = (ratio.round() as usize).max(1);
             let size = length / count as f32;
             Tiles {
                 start,
@@ -311,7 +318,7 @@ fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Tiles {
             }
         }
         RepeatMode::Space => {
-            let count = ((length / natural).floor() as usize).clamp(1, MAX_BORDER_IMAGE_TILES);
+            let count = (ratio.floor() as usize).max(1);
             if count == 1 {
                 let offset = ((length - natural) * 0.5).max(0.0);
                 Tiles::single(start + offset, natural.min(length))
@@ -342,8 +349,12 @@ fn paint_piece<S: PaintSink>(
     let natural = [src.width * scale[0], src.height * scale[1]];
     let cols = tile_axis(modes[0], dst.x, dst.width, natural[0]);
     let rows = tile_axis(modes[1], dst.y, dst.height, natural[1]);
-    let tile_count = cols.count.saturating_mul(rows.count);
-    if cols.count == 0 || rows.count == 0 || tile_count > MAX_BORDER_IMAGE_TILES {
+    if cols.count == 0 || rows.count == 0 {
+        return;
+    }
+    if (cols.count > 1 && !(cols.step.is_finite() && cols.step > 0.0))
+        || (rows.count > 1 && !(rows.step.is_finite() && rows.step > 0.0))
+    {
         return;
     }
     let clipped = modes != [RepeatMode::Stretch, RepeatMode::Stretch];

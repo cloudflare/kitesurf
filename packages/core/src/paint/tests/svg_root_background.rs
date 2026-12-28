@@ -5,9 +5,6 @@
 //! The root of an SVG image has no CSS box in the page. Its background belongs to the canvas of
 //! the image, so every use of the image paints it over the whole image area, behind the content.
 
-use wave_paint::PaintResourceProvider;
-
-use crate::paint::wave_sink::WaveResourceProvider;
 use crate::DomHandle;
 
 const WIDTH: u32 = 64;
@@ -259,22 +256,4 @@ fn nothing_else_paints_a_background() {
         let pixels = pixels(&img(&svg));
         assert_eq!(count(&pixels, WHITE), pixels.len(), "{svg}");
     }
-}
-
-/// The work that one tile of `svg` is charged against the budget for repeated backgrounds, which
-/// is what keeps a page from repeating a costly image without limit.
-fn tile_work(svg: &str) -> u64 {
-    let dom = dom(&styled(svg, "background:IMAGE"));
-    let doc = dom.doc_for_test().borrow();
-    let url = doc.image_cache.keys().next().expect("the image loaded");
-    let provider = WaveResourceProvider { doc: &doc };
-    let work = provider.background_image_work(doc.dom.root(), url);
-    work.expect("SVG tiles are metered")
-}
-
-#[test]
-fn the_background_of_a_tile_is_charged_as_one_fill() {
-    let plain = tile_work(&svg("", RED_SQUARE));
-    let filled = tile_work(&svg("style='background:blue'", RED_SQUARE));
-    assert_eq!(filled, plain + 1);
 }

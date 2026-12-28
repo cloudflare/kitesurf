@@ -7,7 +7,6 @@
 //! `feComponentTransfer` table filters on the default input.
 
 use data_url::DataUrl;
-use roxmltree::ParsingOptions;
 use style::values::computed::url::ComputedUrl;
 use wave_dom::{Document, NamespaceId, NodeId};
 
@@ -16,10 +15,6 @@ use crate::FilterOp;
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const DESCRIPTIVE_ELEMENTS: [&str; 3] = ["desc", "metadata", "title"];
 const SUBREGION_ATTRS: [&str; 4] = ["x", "y", "width", "height"];
-// Data URLs are decoded and parsed again on every paint of the element,
-// so cap the input before decoding it and the node count while parsing.
-const MAX_DATA_URL_BYTES: usize = 32 * 1024;
-const MAX_DATA_URL_NODES: u32 = 1024;
 
 /// Append the ops of the SVG filter `url` names, from the document or an SVG data URL.
 /// A missing or unsupported filter appends nothing, matching an ignored `url()`.
@@ -43,19 +38,12 @@ fn push_document_filter(doc: &Document, reference: &str, ops: &mut Vec<FilterOp>
 
 fn push_data_url_filter(url: &str, id: Option<&str>, ops: &mut Vec<FilterOp>) -> Option<()> {
     let id = id?;
-    if url.len() > MAX_DATA_URL_BYTES {
-        return None;
-    }
     let data = DataUrl::process(url).ok()?;
     if !data.mime_type().matches("image", "svg+xml") {
         return None;
     }
     let text = String::from_utf8(data.decode_to_vec().ok()?.0).ok()?;
-    let options = ParsingOptions {
-        nodes_limit: MAX_DATA_URL_NODES,
-        ..ParsingOptions::default()
-    };
-    let svg = roxmltree::Document::parse_with_options(&text, options).ok()?;
+    let svg = roxmltree::Document::parse(&text).ok()?;
     let filter = svg
         .descendants()
         .find(|node| node.has_tag_name((SVG_NS, "filter")) && node.attr("id") == Some(id))?;
@@ -308,7 +296,7 @@ impl<'a> SvgNode<'a> for roxmltree::Node<'a, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_data_url_filter, MAX_DATA_URL_BYTES};
+    use super::push_data_url_filter;
     use crate::FilterOp;
     use crate::FilterOp::GaussianBlur;
 
@@ -376,7 +364,5 @@ mod tests {
         let foreign = format!("data:image/svg+xml,<svg xmlns='urn:x'>{blur}</svg>");
         assert_eq!(lower(&foreign, "f"), None);
         assert_eq!(lower(&svg_url(blur).replace("svg+xml", "png"), "f"), None);
-        let padded = svg_url(&format!("{blur}{}", " ".repeat(MAX_DATA_URL_BYTES)));
-        assert_eq!(lower(&padded, "f"), None);
     }
 }
