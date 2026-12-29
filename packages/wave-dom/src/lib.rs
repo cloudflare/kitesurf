@@ -6106,6 +6106,7 @@ impl Document {
         else {
             return self.set_shadow_sheet_disabled(node, disabled);
         };
+        let is_local = self.is_local_sheet(&self.author_stylesheets[index]);
         let entry = &mut self.author_stylesheets[index];
         if entry.disabled == disabled {
             return true;
@@ -6117,9 +6118,7 @@ impl Document {
             | style::stylesheets::OriginSet::ORIGIN_USER_AGENT;
         self.stylist.force_stylesheet_origins_dirty(origins);
         self.full_restyle_needed = true;
-        self.damage
-            .insert(Damage::STYLE | Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-        self.bump_style_epoch();
+        self.restyle_for_rules(is_local);
         true
     }
 
