@@ -989,7 +989,7 @@ fn url_func_kind(raw: &str) -> Option<UrlFunc> {
     if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
         return Some(UrlFunc::ImageSet);
     }
-    if crate::ascii::eq_ci(name, "image") || crate::ascii::eq_ci(name, "cross-fade") {
+    if crate::ascii::eq_ci_any(name, &["image", "cross-fade", "-webkit-cross-fade"]) {
         return Some(UrlFunc::Image);
     }
     None

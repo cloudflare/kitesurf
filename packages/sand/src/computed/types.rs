@@ -787,6 +787,7 @@ field_hash!(struct ImageSetItem;
 field_hash!(BgImage;
     BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
     BgImage::ImageSet(items) => [items],
+    BgImage::CrossFade(images, progress) => [images, progress],
     BgImage::LinearGradient { dir, stops, repeating, interp, legacy } =>
         [dir, stops, repeating, interp, legacy],
     BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>

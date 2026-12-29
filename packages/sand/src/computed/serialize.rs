@@ -1050,6 +1050,14 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
                 .collect::<Vec<_>>();
             format!("image-set({})", parts.join(", "))
         }
+        BgImage::CrossFade(images, progress) => {
+            let parts = images
+                .iter()
+                .map(|image| fmt_bg_image(image, current, pool))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("-webkit-cross-fade({parts}, {})", fmt_num(*progress))
+        }
         BgImage::Url(url) => {
             let mut out = String::from("url(");
             serialize_string(url, &mut out);

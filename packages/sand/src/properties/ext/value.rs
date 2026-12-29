@@ -324,6 +324,14 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             }
             out.push(')');
         }
+        BgImage::CrossFade(images, progress) => {
+            out.push_str("-webkit-cross-fade(");
+            for (index, image) in images.iter().enumerate() {
+                out.push_str(if index > 0 { ", " } else { "" });
+                write_image(image, pool, current, out);
+            }
+            out.push_str(&format!(", {})", fmt_num(*progress)));
+        }
         BgImage::Url(url) => {
             out.push_str("url(");
             serialize_string(url, out);

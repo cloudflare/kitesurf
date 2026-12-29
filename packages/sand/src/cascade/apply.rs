@@ -1347,6 +1347,10 @@ fn scale_image(image: &mut BgImage, zoom: f32) {
                 .for_each(|item| scale_image(&mut item.image, zoom));
             return;
         }
+        BgImage::CrossFade(images, _) => {
+            images.iter_mut().for_each(|image| scale_image(image, zoom));
+            return;
+        }
         _ => return,
     };
     for stop in stops {

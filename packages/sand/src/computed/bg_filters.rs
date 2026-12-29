@@ -183,6 +183,7 @@ pub enum BgImage {
     Url(String),
     Raw(String),
     ImageSet(Vec<ImageSetItem>),
+    CrossFade(Vec<BgImage>, f32),
     LinearGradient {
         dir: LineDir,
         stops: Vec<GradientStop>,
@@ -493,6 +494,17 @@ fn bg_layer(layer: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) ->
             return None;
         }
         return parse_image_set(args, env, true, pool);
+    }
+    if crate::ascii::eq_ci(name, "-webkit-cross-fade") {
+        let parts = split_tokens(args, Sep::Comma, env.2, false)?;
+        let [first, second, progress] = parts.as_slice() else {
+            return None;
+        };
+        let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
+        let image = |part: &str| bg_layer(part, &deeper, false, pool);
+        let images = vec![image(first)?, image(second)?];
+        let progress = number_or_percentage(progress, env)?.clamp(0.0, 1.0);
+        return Some(BgImage::CrossFade(images, progress));
     }
     if crate::ascii::eq_ci(name, "image") {
         return parse_image_fn(args, env, pool);

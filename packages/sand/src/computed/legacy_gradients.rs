@@ -459,6 +459,10 @@ mod tests {
                 "-webkit-gradient(linear, 0 0, 0 100, from(rgb(255, 0, 0)), to(rgb(0, 0, 255)))",
             ),
             (
+                "-webkit-cross-fade(linear-gradient(red, blue), url(b.png), 50%)",
+                "-webkit-cross-fade(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), url(\"b.png\"), 0.5)",
+            ),
+            (
                 "image-set(linear-gradient(red, blue) 1x)",
                 "image-set(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1dppx)",
             ),
@@ -485,6 +489,8 @@ mod tests {
             "-webkit-radial-gradient(circle 10px, red, blue)",
             "-webkit-gradient(linear, 0% 0%, 100% 0%, foo(red))",
             "image-set(none 1x)",
+            "cross-fade(url(a.png), url(b.png), 50%)",
+            "-webkit-cross-fade(url(a.png), url(b.png))",
         ] {
             assert_eq!(images(bad), None, "{bad}");
         }
