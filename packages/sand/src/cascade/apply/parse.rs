@@ -30,9 +30,9 @@ use crate::properties::{
     CONTAINER_TYPE_SIZE,
 };
 use crate::values::calc::{
-    eval_angle, eval_number, parse_calc_size_keyword, parse_length_no_pct,
-    parse_length_or_pct_tree_with, strip_prefix_ci, AnchorFunctions, CalcLength, CalcNode,
-    CalcSizeBasis,
+    calc_length_to_length_pct, eval_angle, eval_number, parse_calc_size_keyword,
+    parse_length_no_pct, parse_length_or_pct_tree_with, strip_prefix_ci, AnchorFunctions,
+    CalcLength, CalcNode, CalcSizeBasis,
 };
 use crate::values::color::{parse_specified_color, Color, SpecifiedColor};
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
@@ -1429,26 +1429,16 @@ pub(super) fn parse_length_pct(
     let is_math = trimmed.contains('(');
     let negative_ok = allows_negative_length(prop);
     let anchors = anchor_functions(prop);
-    Some(
-        match parse_length_or_pct_tree_with(trimmed, ctx, limits, anchors)? {
-            CalcLength::Px(px) => LengthPct::Px(clamp_length_value(px, negative_ok, is_math)?),
-            CalcLength::Pct(pct) => LengthPct::Pct(clamp_length_value(pct, negative_ok, is_math)?),
-            CalcLength::Calc { px, pct } => {
-                if !px.is_finite() || !pct.is_finite() {
-                    return None;
-                }
-                LengthPct::Calc { px, pct }
-            }
-            CalcLength::Expr(node) => {
-                let node = if negative_ok {
-                    node
-                } else {
-                    node.non_negative()
-                };
-                LengthPct::Expr(pool.intern_calc_expr(node))
-            }
-        },
-    )
+    let value = calc_length_to_length_pct(
+        parse_length_or_pct_tree_with(trimmed, ctx, limits, anchors)?,
+        pool,
+        !negative_ok,
+    )?;
+    Some(match value {
+        LengthPct::Px(px) => LengthPct::Px(clamp_length_value(px, negative_ok, is_math)?),
+        LengthPct::Pct(pct) => LengthPct::Pct(clamp_length_value(pct, negative_ok, is_math)?),
+        other => other,
+    })
 }
 
 pub(crate) fn is_sizing_prop(prop: PropertyId) -> bool {

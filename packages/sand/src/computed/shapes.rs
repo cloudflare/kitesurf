@@ -15,8 +15,9 @@ use crate::limits::StyleLimits;
 use crate::properties::ext::value::serialize_string;
 use crate::syntax::TokenKind;
 use crate::values::calc::{
-    eval_angle_at_depth, parse_css_number, parse_length_or_pct_at_depth, parse_length_or_pct_tree,
-    strip_suffix_ci, CalcLength, CalcNode, EvalContext, ResolvedLengthPct,
+    calc_length_to_length_pct, eval_angle_at_depth, parse_css_number, parse_length_or_pct_at_depth,
+    parse_length_or_pct_tree, strip_suffix_ci, CalcLength, CalcNode, EvalContext,
+    ResolvedLengthPct,
 };
 
 #[derive(Clone, Copy)]
@@ -618,19 +619,12 @@ fn clip_length(token: &str, env: &Env, pool: &mut StylePool, nonneg: bool) -> Op
         return Some(LengthPct::Px(0.0));
     }
     let reject_neg = !nonneg || !s.contains('(');
-    match parse_length_or_pct_tree(s, env.0, env.1)? {
-        CalcLength::Px(px) if px.is_finite() => {
-            Some(LengthPct::Px(clamp_nonneg(px, nonneg, reject_neg)?))
-        }
-        CalcLength::Pct(pct) if pct.is_finite() => {
-            Some(LengthPct::Pct(clamp_nonneg(pct, nonneg, reject_neg)?))
-        }
-        CalcLength::Calc { px, pct } if px.is_finite() && pct.is_finite() => {
-            Some(LengthPct::Calc { px, pct })
-        }
-        CalcLength::Expr(node) => Some(LengthPct::Expr(pool.intern_calc_expr(node))),
-        _ => None,
-    }
+    let value = calc_length_to_length_pct(parse_length_or_pct_tree(s, env.0, env.1)?, pool, false)?;
+    Some(match value {
+        LengthPct::Px(px) => LengthPct::Px(clamp_nonneg(px, nonneg, reject_neg)?),
+        LengthPct::Pct(pct) => LengthPct::Pct(clamp_nonneg(pct, nonneg, reject_neg)?),
+        other => other,
+    })
 }
 fn rect_shorthand(values: &[LengthPct]) -> Option<[LengthPct; 4]> {
     match values {

@@ -575,6 +575,31 @@ impl CalcLength {
     }
 }
 
+/// Convert a parsed calc length to a stored length-percentage, interning trees.
+pub(crate) fn calc_length_to_length_pct(
+    value: CalcLength,
+    pool: &mut crate::computed::StylePool,
+    non_negative: bool,
+) -> Option<crate::computed::LengthPct> {
+    use crate::computed::LengthPct;
+    Some(match value {
+        CalcLength::Px(px) if px.is_finite() => LengthPct::Px(px),
+        CalcLength::Pct(pct) if pct.is_finite() => LengthPct::Pct(pct),
+        CalcLength::Calc { px, pct } if px.is_finite() && pct.is_finite() => {
+            LengthPct::Calc { px, pct }
+        }
+        CalcLength::Expr(node) => {
+            let node = if non_negative {
+                node.non_negative()
+            } else {
+                node
+            };
+            LengthPct::Expr(pool.intern_calc_expr(node))
+        }
+        _ => return None,
+    })
+}
+
 /// Parse a length or percentage, delegating math functions to eval_calc.
 pub fn parse_length_or_pct(
     input: &str,

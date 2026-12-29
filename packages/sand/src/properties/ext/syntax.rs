@@ -16,7 +16,8 @@ use crate::properties::parse_css_wide;
 use crate::syntax::tokenizer::{tokenize_into, unescape_css, with_tokens};
 use crate::syntax::{Span, Token, TokenKind};
 use crate::values::calc::{
-    eval_angle, eval_number, eval_time, parse_length_or_pct_tree, CalcLength, CalcNode, EvalContext,
+    calc_length_to_length_pct, eval_angle, eval_number, eval_time, parse_length_or_pct_tree,
+    CalcLength, CalcNode, EvalContext,
 };
 
 use super::value::{ExtValue, Sep};
@@ -702,33 +703,25 @@ fn parse_length_pct<'a>(
         ],
     )?;
     let is_math = component.kind() == ComponentKind::Function;
-    let value = match parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)? {
-        CalcLength::Px(px) => LengthPct::Px(bounded_f32(
+    let value = calc_length_to_length_pct(
+        parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)?,
+        pool,
+        min == 0.0,
+    )?;
+    let value = match value {
+        LengthPct::Px(px) => LengthPct::Px(bounded_f32(
             f64::from(px),
             f64::from(min),
             f64::INFINITY,
             is_math,
         )?),
-        CalcLength::Pct(pct) => LengthPct::Pct(bounded_f32(
+        LengthPct::Pct(pct) => LengthPct::Pct(bounded_f32(
             f64::from(pct),
             f64::from(min),
             f64::INFINITY,
             is_math,
         )?),
-        CalcLength::Calc { px, pct } => {
-            if !px.is_finite() || !pct.is_finite() {
-                return None;
-            }
-            LengthPct::Calc { px, pct }
-        }
-        CalcLength::Expr(node) => {
-            let node = if min == 0.0 {
-                node.non_negative()
-            } else {
-                node
-            };
-            LengthPct::Expr(pool.intern_calc_expr(node))
-        }
+        other => other,
     };
     Some(Some(ExtValue::LengthPct(value)))
 }
