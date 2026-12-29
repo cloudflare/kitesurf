@@ -9,8 +9,8 @@ use super::syntax::{
     FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::{
-    space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, INTEGER_ANY, LENGTH_ANY, LENGTH_PCT, NONE,
-    NONE_ALL, NORMAL, NUMBER_NON_NEGATIVE, STR,
+    space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, LENGTH_ANY, LENGTH_PCT, NONE, NONE_ALL, NORMAL,
+    NUMBER_NON_NEGATIVE, STR,
 };
 use crate::computed::{StylePool, WritingMode};
 
@@ -44,9 +44,12 @@ static TEXT_UNDERLINE_POSITION: FlagSpec = FlagSpec::new(
     FlagOutput::SpaceList,
 )
 .groups(&[0b0011, 0b1100]);
-// Stylo NumberOrAuto<Integer>: integer first, then the auto keyword.
-static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[AUTO, INTEGER_ANY]);
-static OVERFLOW_SIDE: Syntax = Syntax::OneOf(&[STR, Syntax::Keywords(&["clip", "ellipsis"])]);
+// Stylo NumberOrAuto<Integer>: positive integer first, then auto.
+static HYPHENATE_LIMIT_INTEGER: Syntax = Syntax::Integer {
+    min: 1,
+    max: i32::MAX,
+};
+static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[AUTO, HYPHENATE_LIMIT_INTEGER]);
 // Stylo ToCss for GenericHyphenateLimitChars: drop pre and post when they
 // are auto, and drop post when it equals pre.
 fn hyphenate_limit_chars(value: ExtValue) -> Option<ExtValue> {
@@ -107,8 +110,8 @@ static RUBY_POSITION: Syntax = Syntax::Map(
 // The percentage pref is off in the servo build, so endpoints are lengths only.
 static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[AUTO, Syntax::PairDedup(&LENGTH_ANY)]);
 
-// Stylo TextOverflow ToCss: one side is logical and prints as one keyword.
-static TEXT_OVERFLOW: Syntax = Syntax::Pair(&OVERFLOW_SIDE);
+// TextOverflow takes one side: clip, ellipsis or a string.
+static TEXT_OVERFLOW: Syntax = Syntax::OneOf(&[STR, Syntax::Keywords(&["clip", "ellipsis"])]);
 
 // Stylo TextTransform bitflags; none and math-auto are the single keywords.
 static TEXT_TRANSFORM: FlagSpec = FlagSpec::new(
@@ -312,10 +315,7 @@ pub static ROWS: &[ExtRow] = rows! {
     TextDecorationInset => "0px", TEXT_DECORATION_INSET;
     TextDecorationSkipInk => "auto", Syntax::Keywords(&["auto", "none", "all"]);
     TextEmphasisColor => "currentcolor", COLOR;
-    TextEmphasisPosition => "auto", Syntax::OneOf(&[
-        AUTO,
-        Syntax::FlagSet(&TEXT_EMPHASIS_POSITION),
-    ]);
+    TextEmphasisPosition => "over", Syntax::FlagSet(&TEXT_EMPHASIS_POSITION);
     TextGroupAlign => "none", Syntax::Keywords(&["none", "start", "end", "left", "right", "center"]);
     TextJustify => "auto", Syntax::OneOf(&[
         Syntax::Alias(&[("distribute", "inter-character")]),
@@ -402,6 +402,9 @@ mod tests {
                 "5 2 calc(3.1)",
                 Some("5 2 3"),
             ),
+            (PropertyId::HyphenateLimitChars, "-1", None),
+            (PropertyId::HyphenateLimitChars, "0", None),
+            (PropertyId::HyphenateLimitChars, "5 0", None),
             (PropertyId::HyphenateLimitChars, "1.2", None),
             (PropertyId::HyphenateLimitChars, "normal", None),
             (PropertyId::HyphenateLimitChars, "1 2 3 4", None),
@@ -528,7 +531,7 @@ mod tests {
             ),
             (PropertyId::TextEmphasisColor, "1px", None),
             (PropertyId::TextEmphasisColor, "none", None),
-            (PropertyId::TextEmphasisPosition, "auto", Some("auto")),
+            (PropertyId::TextEmphasisPosition, "auto", None),
             (PropertyId::TextEmphasisPosition, "over", Some("over")),
             (
                 PropertyId::TextEmphasisPosition,
@@ -597,16 +600,8 @@ mod tests {
                 "\"marker string\"",
                 Some("\"marker string\""),
             ),
-            (
-                PropertyId::TextOverflow,
-                "clip ellipsis",
-                Some("clip ellipsis"),
-            ),
-            (
-                PropertyId::TextOverflow,
-                "ellipsis clip",
-                Some("ellipsis clip"),
-            ),
+            (PropertyId::TextOverflow, "clip ellipsis", None),
+            (PropertyId::TextOverflow, "ellipsis clip", None),
             (PropertyId::TextOverflow, "auto", None),
             (PropertyId::TextOverflow, "none", None),
             (PropertyId::TextRendering, "auto", Some("auto")),

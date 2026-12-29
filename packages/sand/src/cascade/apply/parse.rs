@@ -232,7 +232,14 @@ fn is_quoted_css_string(s: &str) -> bool {
 }
 
 fn is_css_wide_word(tok: &str) -> bool {
-    const WORDS: &[&str] = &["initial", "inherit", "unset", "revert", "revert-layer"];
+    const WORDS: &[&str] = &[
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "revert-rule",
+    ];
     crate::ascii::eq_ci_any(tok, WORDS)
 }
 
@@ -550,15 +557,14 @@ pub(super) fn parse_float(v: &str, direction: Direction) -> Option<FloatSide> {
 }
 
 #[inline(never)]
-pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
+pub(super) fn parse_clear(v: &str) -> Option<ClearSide> {
     let trimmed = v.trim_ascii();
     if let Some(start) = inline_side(trimmed) {
-        let side = if inline_left(start, direction) {
-            ClearSide::Left
+        return Some(if start {
+            ClearSide::InlineStart
         } else {
-            ClearSide::Right
-        };
-        return Some(side);
+            ClearSide::InlineEnd
+        });
     }
     parse_clear_physical(trimmed)
 }
@@ -919,13 +925,15 @@ const ALIGN_COMPILE_KEYWORDS: &[(&str, AlignValue)] = &[
     ("space-between", AlignValue::SpaceBetween),
     ("space-around", AlignValue::SpaceAround),
     ("space-evenly", AlignValue::SpaceEvenly),
+    ("flow-start", AlignValue::FlexStart),
+    ("flow-end", AlignValue::FlexEnd),
 ];
-const ALIGN_CONTENT_MASK: u32 = 0xe4fd;
-const JUSTIFY_CONTENT_MASK: u32 = 0xfcf9;
-const ALIGN_ITEMS_MASK: u32 = 0x7fd;
-const ALIGN_SELF_MASK: u32 = 0x7ff;
-const JUSTIFY_ITEMS_MASK: u32 = 0x1ffd;
-const JUSTIFY_SELF_MASK: u32 = 0x1fff;
+const ALIGN_CONTENT_MASK: u32 = 0x1e4fd;
+const JUSTIFY_CONTENT_MASK: u32 = 0x1fcf9;
+const ALIGN_ITEMS_MASK: u32 = 0x187fd;
+const ALIGN_SELF_MASK: u32 = 0x187ff;
+const JUSTIFY_ITEMS_MASK: u32 = 0x19ffd;
+const JUSTIFY_SELF_MASK: u32 = 0x19fff;
 
 pub(crate) fn parse_align_compile(prop: PropertyId, v: &str) -> Option<AlignValue> {
     use PropertyId::*;
@@ -970,6 +978,10 @@ fn parse_align_baseline(trimmed: &str) -> Option<AlignValue> {
     None
 }
 
+const ALIGN_KEYWORD_ALIASES: &[(&str, AlignValue)] = &[
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+];
 fn parse_content_position(word: &str, inline: bool) -> Option<AlignValue> {
     const CONTENT: &[AlignValue] = &[
         AlignValue::Start,
@@ -979,13 +991,16 @@ fn parse_content_position(word: &str, inline: bool) -> Option<AlignValue> {
         AlignValue::Center,
     ];
     const INLINE: &[AlignValue] = &[AlignValue::Left, AlignValue::Right];
-    find_ci(CONTENT, AlignValue::as_str, word).or_else(|| {
-        if inline {
-            find_ci(INLINE, AlignValue::as_str, word)
-        } else {
-            None
-        }
-    })
+    if let Some(found) = find_ci(CONTENT, AlignValue::as_str, word) {
+        return Some(found);
+    }
+    if let Some(found) = find_str(ALIGN_KEYWORD_ALIASES, word) {
+        return Some(found);
+    }
+    if inline {
+        return find_ci(INLINE, AlignValue::as_str, word);
+    }
+    None
 }
 
 fn parse_self_position(word: &str, inline: bool) -> Option<AlignValue> {
@@ -1316,13 +1331,14 @@ fn lighter_weight(parent: f32) -> f32 {
 }
 
 pub fn generic_family(name: &str) -> Option<GenericFamily> {
-    const GENERICS: [GenericFamily; 6] = [
+    const GENERICS: [GenericFamily; 7] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
         GenericFamily::Monospace,
         GenericFamily::Cursive,
         GenericFamily::Fantasy,
         GenericFamily::SystemUi,
+        GenericFamily::Math,
     ];
     find_ci(&GENERICS, GenericFamily::as_str, name)
 }
@@ -1353,11 +1369,8 @@ fn is_valid_family_ident(tok: &str) -> bool {
     b.iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80)
 }
-
 fn is_forbidden_family_keyword(tok: &str) -> bool {
-    is_css_wide_word(tok)
-        || crate::ascii::eq_ci(tok, "revert-rule")
-        || crate::ascii::eq_ci(tok, "default")
+    is_css_wide_word(tok) || crate::ascii::eq_ci(tok, "default")
 }
 
 fn push_family(families: &mut Vec<String>, name: String) {
@@ -1370,8 +1383,9 @@ fn push_family(families: &mut Vec<String>, name: String) {
 /// Canonical CSS text of one named family: bare identifiers, or else a quoted string.
 fn canonical_family_name(name: &str) -> String {
     let reserved = is_forbidden_family_keyword(name)
+        || name.starts_with("--")
         || name.split(' ').all(|word| generic_family(word).is_some());
-    if !reserved && name.split(' ').all(is_valid_family_ident) {
+    if !reserved && is_valid_family_ident(name) {
         return name.to_owned();
     }
     let mut out = String::with_capacity(name.len() + 2);
@@ -1442,7 +1456,7 @@ pub(super) fn parse_font_family(v: &str) -> Option<(Vec<String>, GenericFamily, 
                 continue;
             }
         }
-        if words.iter().all(|w| generic_family(w).is_some()) {
+        if words.is_empty() || (words.len() > 1 && generic_family(&words[0]).is_some()) {
             return None;
         }
         push_family(&mut families, canonical_family_name(&words.join(" ")));
@@ -1601,7 +1615,7 @@ pub(super) fn parse_length_pct_auto(
     let trimmed = v.trim_ascii();
     let sizing = is_sizing_prop(prop);
     let mut keyword = None;
-    if crate::ascii::eq_ci(trimmed, "auto")
+    if (crate::ascii::eq_ci(trimmed, "auto") && !allows_none_length_auto(prop))
         || (crate::ascii::eq_ci(trimmed, "none") && allows_none_length_auto(prop))
     {
         keyword = Some(LengthPctAuto::Auto);
@@ -1969,22 +1983,36 @@ mod tests {
     #[test]
     fn font_family_names_serialize_as_identifiers_or_strings() {
         for (input, expected) in [
-            ("a  b", "a b"),
-            ("inherit x", "inherit x"),
+            ("a  b", "\"a b\""),
+            ("inherit x", "\"inherit x\""),
             ("\"a  b\"", "\"a  b\""),
             ("\"serif serif\"", "\"serif serif\""),
             ("a\\,b", "\"a,b\""),
             ("\\31 a", "\"1a\""),
-            ("\"Foo Bar\"", "Foo Bar"),
+            ("\"Foo Bar\"", "\"Foo Bar\""),
             ("\"Arial\"", "Arial"),
             ("\"serif\"", "\"serif\""),
+            ("math", "math"),
+            ("\"math\"", "\"math\""),
+            ("--foo", "\"--foo\""),
         ] {
             let (names, _, _) = parse_font_family(input).expect(input);
             assert_eq!(names, [expected], "{input}");
         }
-        for input in ["inherit", "1a", "a 1b", "a\\,b 1"] {
+        for input in [
+            "inherit",
+            "1a",
+            "a 1b",
+            "a\\,b 1",
+            "serif foo",
+            "math normal",
+            "default",
+        ] {
             assert!(parse_font_family(input).is_none(), "{input}");
         }
+        assert!(!is_valid_counter_ident("revert-rule"));
+        assert!(is_valid_counter_ident("revert"));
+        assert!(is_valid_counter_ident("counter"));
     }
 
     #[test]
@@ -2251,6 +2279,23 @@ mod tests {
         assert_eq!(parse_justify_items("safe normal"), None);
         assert_eq!(parse_justify_items("unsafe stretch"), None);
         assert_eq!(parse_justify_items("safe center"), Some(AlignValue::Center));
+        assert_eq!(
+            parse_justify_items("safe flow-start"),
+            Some(AlignValue::FlexStart)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignContent, "flow-end"),
+            Some(AlignValue::FlexEnd)
+        );
+        assert_eq!(
+            parse_align_compile(PropertyId::AlignContent, "flow-start"),
+            Some(AlignValue::FlexStart)
+        );
+        assert_eq!(
+            parse_align_compile(PropertyId::AlignContent, "flex-start"),
+            Some(AlignValue::FlexStart)
+        );
+        assert_eq!(AlignValue::FlexStart.as_str(), "flow-start");
         assert_eq!(parse_text_align("-moz-center"), None);
         assert_eq!(
             parse_text_align("-webkit-center"),

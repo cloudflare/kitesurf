@@ -6,7 +6,7 @@
 //! Grammars and computed text follow Stylo's servo build: longhands.toml plus
 //! values/specified, values/computed and values/generics.
 
-use super::syntax::{comma_repeat, pair_dedup, rows, FlagOutput, FlagSpec, Syntax};
+use super::syntax::{comma_repeat, pair_dedup, rows, Syntax};
 use super::{
     space_list, ExtRow, ExtValue, Sep, AUTO, IMAGE, LENGTH_NON_NEGATIVE, LENGTH_PCT_NON_NEGATIVE,
     NUMBER_NON_NEGATIVE, PERCENT_NON_NEGATIVE,
@@ -168,23 +168,7 @@ static BORDER_IMAGE_REPEAT_KEYWORD: Syntax =
 pub(super) static BORDER_IMAGE_REPEAT: Syntax = Syntax::PairDedup(&BORDER_IMAGE_REPEAT_KEYWORD);
 
 static BOX_DECORATION_BREAK: Syntax = Syntax::Keywords(&["slice", "clone"]);
-/// Canonical object-fit keywords for each matched flag bit mask.
-static OBJECT_FIT_WORDS: &[(u32, &[&str])] = &[
-    (0b00001, &["fill"]),
-    (0b00010, &["none"]),
-    (0b00100, &["contain"]),
-    (0b01000, &["cover"]),
-    (0b11000, &["cover", "scale-down"]),
-];
-static OBJECT_FIT_SPEC: FlagSpec = FlagSpec::new(
-    &["fill", "none", "contain", "cover", "scale-down"],
-    FlagOutput::Table {
-        rows: OBJECT_FIT_WORDS,
-        default: &["scale-down"],
-    },
-)
-.groups(&[0b01111, 0b10011]);
-static OBJECT_FIT: Syntax = Syntax::FlagSet(&OBJECT_FIT_SPEC);
+static OBJECT_FIT: Syntax = Syntax::Keywords(&["fill", "none", "contain", "cover", "scale-down"]);
 
 pub static ROWS: &[ExtRow] = rows! {
     BackgroundAttachment => "scroll", BACKGROUND_ATTACHMENT;
@@ -677,16 +661,9 @@ mod tests {
             // css-images/parsing/object-fit-computed.html
             (PropertyId::ObjectFit, "contain", Some("contain")),
             (PropertyId::ObjectFit, "fill", Some("fill")),
-            (
-                PropertyId::ObjectFit,
-                "cover scale-down",
-                Some("cover scale-down"),
-            ),
-            (
-                PropertyId::ObjectFit,
-                "contain scale-down",
-                Some("scale-down"),
-            ),
+            (PropertyId::ObjectFit, "scale-down", Some("scale-down")),
+            (PropertyId::ObjectFit, "cover scale-down", None),
+            (PropertyId::ObjectFit, "contain scale-down", None),
             (PropertyId::ObjectFit, "auto", None),
             (PropertyId::ObjectFit, "fill scale-down", None),
             (PropertyId::ObjectFit, "contain cover", None),

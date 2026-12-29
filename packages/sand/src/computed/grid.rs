@@ -533,12 +533,13 @@ impl<'a> Value<'a> {
 }
 
 fn is_custom_ident(name: &str, excluded: &[&str]) -> bool {
-    const WIDE: [&str; 6] = [
+    const WIDE: [&str; 7] = [
         "initial",
         "inherit",
         "unset",
         "revert",
         "revert-layer",
+        "revert-rule",
         "default",
     ];
     !WIDE.iter().chain(excluded).any(|word| eq_ci(name, word))
@@ -1279,6 +1280,7 @@ mod tests {
         assert_eq!(parse_grid_line("span calc(-2)"), Some(GridLine::Span(1)));
         assert_eq!(parse_grid_line("span min(-1, 6)"), Some(GridLine::Span(1)));
         assert_eq!(parse_grid_line("4 4"), None);
+        assert_eq!(parse_grid_line("revert-rule"), None);
         assert_eq!(parse_grid_line("span first last"), None);
         assert_eq!(
             parse_grid_auto_flow("row dense"),
