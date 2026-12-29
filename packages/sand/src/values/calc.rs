@@ -1962,6 +1962,8 @@ fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
 }
 
 fn minmax(args: &[Quantity], want_min: bool) -> Option<Quantity> {
+    #[cfg(test)]
+    crate::test_support::bump_work(args.len());
     let mut best = Some(args.first()?.clone());
     let mut flat: Option<Vec<CalcNode>> = None;
     for arg in args.get(1..)? {
@@ -2153,10 +2155,16 @@ fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
             }
             [Quantity::Len { px, pct, .. }] => {
                 let node = linear_node(*px, *pct)?;
+                #[cfg(test)]
+                crate::test_support::bump_work(1);
                 let negated = neg_node(node.clone())?;
                 Some(Quantity::Expr(Box::new(CalcNode::Max(vec![node, negated]))))
             }
-            [Quantity::Expr(node)] => Some(Quantity::Expr(Box::new(CalcNode::Abs(node.clone())))),
+            [Quantity::Expr(node)] => {
+                #[cfg(test)]
+                crate::test_support::bump_work(1);
+                Some(Quantity::Expr(Box::new(CalcNode::Abs(node.clone()))))
+            }
             _ => None,
         },
         FuncKind::Sign => {
@@ -2534,6 +2542,8 @@ impl Parser<'_> {
             }
             Tok::Kw("size") => {
                 self.bump()?;
+                #[cfg(test)]
+                crate::test_support::bump_work(1);
                 self.size_basis.clone()
             }
             _ => None,
@@ -2823,6 +2833,8 @@ impl Parser<'_> {
         if basis_height >= limit {
             return None;
         }
+        #[cfg(test)]
+        crate::test_support::bump_work(1);
         let size_basis = match &basis {
             ParsedBasis::Foldable(q) => Some(q.clone()),
             ParsedBasis::Stored(_, size) => size.clone(),

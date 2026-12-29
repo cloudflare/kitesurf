@@ -10,10 +10,15 @@ use crate::dom::{DomView, ElementState, NamespaceId, NodeId, TestDom};
 
 thread_local! {
     static WORK: Cell<usize> = const { Cell::new(0) };
+    static WORK_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 pub(crate) fn bump_work(units: usize) {
-    WORK.with(|cell| cell.set(cell.get().saturating_add(units)));
+    let next = WORK.with(|cell| cell.get().saturating_add(units));
+    WORK.with(|cell| cell.set(next));
+    if WORK_LIMIT.with(Cell::get).is_some_and(|limit| next > limit) {
+        panic!("work limit exceeded at {next}");
+    }
 }
 
 pub(crate) fn reset_work() {
@@ -22,6 +27,18 @@ pub(crate) fn reset_work() {
 
 pub(crate) fn work() -> usize {
     WORK.with(|cell| cell.get())
+}
+
+pub(crate) fn with_work_limit<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    let previous = WORK_LIMIT.with(|cell| cell.replace(Some(limit)));
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WORK_LIMIT.with(|cell| cell.set(self.0));
+        }
+    }
+    let _reset = Reset(previous);
+    run()
 }
 
 pub(crate) struct CountingDom<'a> {

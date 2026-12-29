@@ -19,6 +19,8 @@ use crate::selectors::{
 };
 use crate::syntax::{parse_declaration_list, parse_stylesheet};
 use crate::values::{eval_calc, substitute_vars, EvalContext, ResolvedLengthPct, VarError};
+mod growth;
+pub use growth::fuzz_growth;
 
 const FUZZ_LIMITS: StyleLimits = StyleLimits {
     max_nesting_depth: 24,
@@ -722,6 +724,42 @@ mod tests {
         }
         for data in &cases {
             run_all(data);
+        }
+    }
+
+    fn parse_env_u64(name: &str, default: u64) -> u64 {
+        let text = std::env::var(name).unwrap_or_else(|_| default.to_string());
+        let text = text.trim();
+        let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+        let parsed = hex.map_or_else(|| text.parse::<u64>(), |h| u64::from_str_radix(h, 16));
+        parsed.unwrap_or_else(|_| panic!("invalid {name}: {text}"))
+    }
+
+    fn derive_seed(base: u64, index: u64) -> u64 {
+        base ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn run_sustained_iteration(seed: u64) {
+        fuzz_css_parser(&stream(derive_seed(seed, 1), 256));
+        fuzz_selector_match(&stream(derive_seed(seed, 2), 256));
+        fuzz_calc_and_var(&stream(derive_seed(seed, 3), 512));
+        fuzz_dynamic_restyle(&stream(derive_seed(seed, 4), 256));
+        structured_css_fuzz(derive_seed(seed, 5));
+        fuzz_growth(&stream(derive_seed(seed, 6), 64));
+    }
+
+    #[test]
+    #[ignore]
+    fn sustained() {
+        let base = parse_env_u64("SAND_FUZZ_SEED", 1);
+        let iters = parse_env_u64("SAND_FUZZ_ITERS", 2000);
+        for iter in 0..iters {
+            let seed = base.wrapping_add(iter.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            if let Err(payload) = std::panic::catch_unwind(|| run_sustained_iteration(seed)) {
+                eprintln!("sustained iteration {iter} seed {seed:#x} failed");
+                eprintln!("repeat with SAND_FUZZ_SEED={seed:#x} SAND_FUZZ_ITERS=1");
+                std::panic::resume_unwind(payload);
+            }
         }
     }
 

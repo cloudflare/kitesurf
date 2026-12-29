@@ -601,6 +601,8 @@ fn match_compound<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> MatchResult {
+    #[cfg(test)]
+    crate::test_support::bump_work(1);
     for op in ops {
         let hit = match_op(dom, node, op, ctx, cache);
         if hit != MatchResult::Matched {
@@ -912,6 +914,8 @@ fn matches_any<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> MatchResult {
+    #[cfg(test)]
+    crate::test_support::bump_work(1);
     let key = list.as_ptr() as usize;
     let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
     let use_memo = cache.backtrack_depth >= MEMO_DEPTH;

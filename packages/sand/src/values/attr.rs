@@ -173,6 +173,8 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
     }
     let mut valid = stack.iter().all(|&(_, slot)| slot.is_none());
     for &(start, end, comma) in heads.iter().take(cut) {
+        #[cfg(test)]
+        crate::test_support::bump_work(1);
         let Some(head) = text.get(start..comma.unwrap_or(end)) else {
             return false;
         };
@@ -229,6 +231,8 @@ pub(crate) fn push_value(
     limit: &OutputLimit,
     out: &mut String,
 ) -> Result<bool, VarError> {
+    #[cfg(test)]
+    crate::test_support::bump_work(1);
     match ty {
         AttrType::String => {
             limit.push_quoted(out, value)?;

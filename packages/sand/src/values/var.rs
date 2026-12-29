@@ -558,6 +558,8 @@ where
 
     #[inline(never)]
     fn expand(&mut self, src: &'s str, out: &mut String) -> Result<(), VarError> {
+        #[cfg(test)]
+        crate::test_support::bump_work(1);
         self.expand_until(src, 0, src.len(), false, out).map(|_| ())
     }
 
@@ -652,6 +654,8 @@ where
         start: usize,
         out: &mut String,
     ) -> Result<usize, VarError> {
+        #[cfg(test)]
+        crate::test_support::bump_work(1);
         let bytes = src.as_bytes();
         let mut trimmed = start;
         while bytes.get(trimmed).is_some_and(u8::is_ascii_whitespace) {
@@ -702,6 +706,8 @@ where
         src: &'s str,
         out: &mut String,
     ) -> Result<usize, VarError> {
+        #[cfg(test)]
+        crate::test_support::bump_work(1);
         let decoded = unescape_css(name);
         let Some(value) = (self.custom)(&decoded) else {
             return match fallback {
@@ -789,6 +795,8 @@ where
         src: &'s str,
         out: &mut String,
     ) -> Result<usize, VarError> {
+        #[cfg(test)]
+        crate::test_support::bump_work(1);
         use crate::values::attr::AttrType;
         let Some(raw) = (self.attr)(head.name) else {
             if matches!(head.ty, AttrType::String) && fallback.is_none() {
