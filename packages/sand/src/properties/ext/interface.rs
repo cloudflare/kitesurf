@@ -233,7 +233,12 @@ static DYNAMIC_RANGE_LIMIT: Syntax = Syntax::OneOf(&[
     DYNAMIC_RANGE_LIMIT_KEYWORDS,
     Syntax::Custom(parse_range_limit_mix),
 ]);
-static OVERLAY: Syntax = Syntax::Keywords(&["none", "auto"]);
+// Chrome only computes `auto` for an element in the top layer; Sand has no
+// top layer, so an author value always computes to `none`.
+static OVERLAY: Syntax = Syntax::MapTable(&[
+    ("none", ExtValue::Keyword("none")),
+    ("auto", ExtValue::Keyword("none")),
+]);
 
 /// `dynamic-range-limit-mix()` weights: standard and constrained shares.
 fn parse_mix_weights(
@@ -734,7 +739,8 @@ mod tests {
             (PropertyId::MathShift, "compact", Some("compact")),
             (PropertyId::MathShift, "auto", None),
             (PropertyId::Overlay, "none", Some("none")),
-            (PropertyId::Overlay, "auto", Some("auto")),
+            (PropertyId::Overlay, "auto", Some("none")),
+            (PropertyId::Overlay, "AUTO", Some("none")),
             (PropertyId::Overlay, "top-layer", None),
             (PropertyId::PageMarginSafety, "clamp", Some("clamp")),
             (PropertyId::PageMarginSafety, "add", Some("add")),
