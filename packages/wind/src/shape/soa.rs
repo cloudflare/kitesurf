@@ -4,6 +4,8 @@
 
 //! Hot and cold halves of one shape node, split so lookups and walks touch only hot fields.
 
+use alloc::boxed::Box;
+
 use super::{PropSlot, PropertyFlags, ShapeLookup, Transitions};
 use super::{SHAPE_ALL_CONFIGURABLE, SHAPE_ALL_PLAIN_DATA};
 use crate::atom::Atom;
@@ -40,6 +42,9 @@ impl ShapeHot {
                 flags: PropertyFlags::NONE,
             },
             prop_count: 0,
+            flags: SHAPE_ALL_CONFIGURABLE
+                | SHAPE_ALL_PLAIN_DATA
+                | super::flags::SHAPE_ALL_WRITABLE_DATA,
         }
     }
 

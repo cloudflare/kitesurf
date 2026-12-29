@@ -4,24 +4,142 @@
 
 //! Interned property-key and identifier atoms.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use hashbrown::HashTable;
 
 use crate::builtins::number_ops::DIGIT_PAIRS;
 use crate::error::{ErrorKind, JsError};
 use crate::hash::{hash_bytes, seed};
+use crate::value::{StringId, SymbolId};
 
 /// Compact interned identifier or property key.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Atom(pub u32);
 
+/// Names the engine looks up while a page runs. A VM interns them first and in this order,
+/// so each one has a fixed atom and needs no lookup by text.
+const KNOWN_NAMES: [&str; 53] = [
+    "prototype",
+    "length",
+    "name",
+    "constructor",
+    "callee",
+    "next",
+    "done",
+    "value",
+    "return",
     "\0ks_fields",
+    "then",
+    "__ks_async_func_proto",
+    "enumerable",
+    "configurable",
+    "writable",
+    "get",
+    "set",
+    "toString",
+    "valueOf",
+    "toJSON",
+    "\0ks_eval_vars",
+    "\0ksArrayIterProto",
+    "\0ksArrayIterTarget",
+    "\0ksArrayIterIndex",
+    "\0ksArrayIterKind",
+    "__ks_string_iter_proto",
+    "\0ksStringTarget",
+    "\0ksStringIndex",
+    "apply",
+    "construct",
+    "has",
+    "deleteProperty",
+    "getPrototypeOf",
+    "setPrototypeOf",
+    "isExtensible",
+    "preventExtensions",
+    "getOwnPropertyDescriptor",
+    "defineProperty",
+    "ownKeys",
+    "message",
+    "stack",
+    "stackTraceLimit",
+    "cause",
+    "add",
+    "this",
+    "arguments",
+    "new.target",
+    "eval",
+    "push",
+    "anonymous",
+    "keys",
+    "values",
+    "entries",
+];
+/// Marks a symbol that no script can reach, whose text is the atom in the lower bits.
+/// Built-ins keep their state in properties with such names.
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+
 impl Atom {
+    /// How many atoms, counted from zero, a VM must never reclaim. After the names come the
+    /// strings that always exist, so that turning one into a key is only an addition.
+    pub(crate) const KNOWN_COUNT: u32 = Self::FIRST_TEXT + StringId::FIRST_DYNAMIC;
+    const FIRST_TEXT: u32 = KNOWN_NAMES.len() as u32;
+    pub(crate) const PROTOTYPE: Self = Self(0);
     pub const LENGTH: Self = Self(1);
+    pub(crate) const NAME: Self = Self(2);
+    pub(crate) const CONSTRUCTOR: Self = Self(3);
+    pub(crate) const CALLEE: Self = Self(4);
+    pub(crate) const NEXT: Self = Self(5);
+    pub(crate) const DONE: Self = Self(6);
+    pub(crate) const VALUE: Self = Self(7);
+    pub(crate) const RETURN: Self = Self(8);
     /// Hidden property of a class prototype: the function that sets the fields of an instance.
     pub(crate) const FIELD_INIT: Self = Self(9);
+    pub(crate) const THEN: Self = Self(10);
+    pub(crate) const ASYNC_FUNCTION_PROTO: Self = Self(11);
+    pub(crate) const ENUMERABLE: Self = Self(12);
+    pub(crate) const CONFIGURABLE: Self = Self(13);
+    pub(crate) const WRITABLE: Self = Self(14);
+    pub(crate) const GET: Self = Self(15);
+    pub(crate) const SET: Self = Self(16);
+    pub(crate) const TO_STRING: Self = Self(17);
+    pub(crate) const VALUE_OF: Self = Self(18);
+    pub(crate) const TO_JSON: Self = Self(19);
+    pub(crate) const EVAL_VARS: Self = Self(20);
+    pub(crate) const ARRAY_ITER_PROTO: Self = Self(21).hidden();
+    pub(crate) const ARRAY_ITER_TARGET: Self = Self(22).hidden();
+    pub(crate) const ARRAY_ITER_INDEX: Self = Self(23).hidden();
+    pub(crate) const ARRAY_ITER_KIND: Self = Self(24).hidden();
+    pub(crate) const STRING_ITER_PROTO: Self = Self(25);
     pub(crate) const STRING_ITER_TARGET: Self = Self(26).hidden();
     pub(crate) const STRING_ITER_INDEX: Self = Self(27).hidden();
+    pub(crate) const APPLY: Self = Self(28);
+    pub(crate) const CONSTRUCT: Self = Self(29);
+    pub(crate) const HAS: Self = Self(30);
+    pub(crate) const DELETE_PROPERTY: Self = Self(31);
+    pub(crate) const GET_PROTOTYPE_OF: Self = Self(32);
+    pub(crate) const SET_PROTOTYPE_OF: Self = Self(33);
+    pub(crate) const IS_EXTENSIBLE: Self = Self(34);
+    pub(crate) const PREVENT_EXTENSIONS: Self = Self(35);
+    pub(crate) const GET_OWN_PROPERTY_DESCRIPTOR: Self = Self(36);
+    pub(crate) const DEFINE_PROPERTY: Self = Self(37);
+    pub(crate) const OWN_KEYS: Self = Self(38);
+    pub(crate) const MESSAGE: Self = Self(39);
+    pub(crate) const STACK: Self = Self(40);
+    pub(crate) const STACK_TRACE_LIMIT: Self = Self(41);
+    pub(crate) const CAUSE: Self = Self(42);
+    pub(crate) const ADD: Self = Self(43);
+    pub(crate) const THIS: Self = Self(44);
+    pub(crate) const ARGUMENTS: Self = Self(45);
+    pub(crate) const NEW_TARGET: Self = Self(46);
+    pub(crate) const EVAL: Self = Self(47);
+    pub(crate) const PUSH: Self = Self(48);
+    pub(crate) const ANONYMOUS: Self = Self(49);
+    pub(crate) const KEYS: Self = Self(50);
+    pub(crate) const VALUES: Self = Self(51);
+    pub(crate) const ENTRIES: Self = Self(52);
+
     /// Sentinel for an absent atom.
     pub const INVALID: Self = Self(u32::MAX);
     /// Bit marking a symbol-keyed atom; bit 31 clear means a string atom.
@@ -61,6 +179,30 @@ impl Atom {
     #[inline]
     pub const fn is_string(self) -> bool {
         !self.is_symbol() && !self.is_invalid()
+    }
+
+    const fn hidden(self) -> Self {
+        Self::from_symbol(SymbolId(self.0 | PRIVATE_SYMBOL_BIT))
+    }
+
+    /// Returns the atom of the empty string or of one ASCII character.
+    #[inline]
+    pub(crate) const fn of_static(id: StringId) -> Option<Self> {
+        if id.is_static() {
+            Some(Self(Self::FIRST_TEXT + id.0))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the string that has the text of this atom and always exists.
+    #[inline]
+    pub(crate) const fn static_text(self) -> Option<StringId> {
+        if self.0 >= Self::FIRST_TEXT && self.0 < Self::KNOWN_COUNT {
+            Some(StringId(self.0 - Self::FIRST_TEXT))
+        } else {
+            None
+        }
     }
 
     /// Builds a symbol-keyed atom from a symbol handle.
@@ -133,6 +275,24 @@ fn atom_limit_error(message: &'static str) -> JsError {
 }
 
 #[inline]
+pub(crate) fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    // Comparing slices is a call to `memcmp`, which reads one byte at a time in Wasm. Most names
+    // have four to eight bytes, and two words that may overlap cover those.
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0..4 => a.iter().eq(b),
+        4..=8 => {
+            a.first_chunk::<4>() == b.first_chunk::<4>()
+                && a.last_chunk::<4>() == b.last_chunk::<4>()
+        }
+        _ => {
+            let (words, others) = (a.as_chunks::<8>().0, b.as_chunks::<8>().0);
+            words.iter().zip(others).all(|(word, other)| word == other)
+                && a.last_chunk::<8>() == b.last_chunk::<8>()
+        }
+    }
 }
 
 #[inline]
@@ -191,6 +351,11 @@ pub struct AtomTable {
     live_count: usize,
     reclaims: u64,
     text_after_reclaim: usize,
+    /// For each atom, the function that used it last while parsing. It stays here between two
+    /// parses, because clearing it for every short function would cost more than it saves.
+    last_users: Vec<u32>,
+    users: u32,
+    has_known_names: bool,
     seed: u64,
     #[cfg(test)]
     max_atom_id: u32,
@@ -231,13 +396,26 @@ impl AtomTable {
         }
     }
 
+    /// Creates the table of a VM, where the known names have their fixed atoms.
     #[cfg(test)]
+    pub(crate) fn with_known_names() -> Self {
         Self::with_known_names_with_seed(seed())
     }
 
     /// Creates a VM atom table keyed by an explicit 64-bit seed (0 during build-time preinit).
     pub(crate) fn with_known_names_with_seed(seed: u64) -> Self {
         let mut table = Self::with_seed(seed);
+        for name in KNOWN_NAMES {
+            table.intern(name);
+        }
+        table.intern("");
+        for byte in 0..0x80_u8 {
+            table.intern(char::from(byte).encode_utf8(&mut [0; 4]));
+        }
+        table.has_known_names = true;
+        table
+    }
+
     #[cfg(test)]
     pub(crate) fn seed_for_test(&self) -> u64 {
         self.seed
@@ -282,6 +460,18 @@ impl AtomTable {
             return self.max_buf_offset;
         }
         MAX_BUF_OFFSET
+    }
+
+    #[inline(always)]
+    fn static_atom(&self, bytes: &[u8]) -> Option<Atom> {
+        if !self.has_known_names || bytes.len() > 1 {
+            return None;
+        }
+        match bytes {
+            [] => Some(Atom(Atom::FIRST_TEXT)),
+            [byte] if *byte < 0x80 => Some(Atom(Atom::FIRST_TEXT + 1 + u32::from(*byte))),
+            _ => None,
+        }
     }
 
     /// Reserves room for roughly `additional` more atoms before parsing.
@@ -331,10 +521,41 @@ impl AtomTable {
 
     /// Interns a UTF-8 string and returns its stable `Atom`.
     pub fn intern(&mut self, s: &str) -> Atom {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        if let Some(atom) = self.static_atom(s.as_bytes()) {
+            return atom;
+        }
+        self.intern_slow(s)
+    }
+
+    #[inline(never)]
+    fn intern_slow(&mut self, s: &str) -> Atom {
+        let bytes = s.as_bytes();
         let hash = hash_bytes(self.seed, bytes);
+        match self.find_hashed(hash, bytes) {
+            Some(atom) => atom,
+            None => self.add(hash, s),
+        }
+    }
+
+    /// Returns `known` in O(1) when the table was initialized with `KNOWN_NAMES`,
+    /// falling back to `intern` for standalone tables created with `AtomTable::new`.
+    #[inline(always)]
+    pub(crate) fn known_or_intern(&mut self, known: Atom, name: &str) -> Atom {
+        if self.has_known_names {
+            known
+        } else {
+            self.intern(name)
+        }
+    }
+
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u32(&mut self, n: u32) -> Atom {
+        if n < 10 && self.has_known_names {
+            return Atom(Atom::FIRST_TEXT + 1 + u32::from(b'0') + n);
+        }
         let mut buf = [0u8; 10];
         self.intern(format_u32(n, &mut buf))
     }
@@ -342,20 +563,80 @@ impl AtomTable {
     /// Interns the decimal text of `n` without allocating a `String`.
     #[inline]
     pub(crate) fn intern_u64(&mut self, n: u64) -> Atom {
+        if n < 10 && self.has_known_names {
+            return Atom(Atom::FIRST_TEXT + 1 + u32::from(b'0') + n as u32);
+        }
         let mut buf = [0u8; 20];
         self.intern(format_u64(n, &mut buf))
     }
 
+    /// Returns the array index of `atom` when it is a canonical decimal index (`0..u32::MAX`).
+    /// Outlines dynamic text checks so callers like `plain_object::assign` do not spill `&str`.
+    #[inline(always)]
+    pub(crate) fn index_of(&self, atom: Atom) -> Option<u32> {
+        if atom.is_symbol() {
+            return None;
+        }
+        if self.has_known_names && atom.0 < Atom::KNOWN_COUNT {
+            let diff = atom.0.wrapping_sub(Atom::FIRST_TEXT + 1 + u32::from(b'0'));
+            return (diff < 10).then_some(diff);
+        }
+        self.index_of_slow(atom)
+    }
+
+    #[inline(never)]
+    fn index_of_slow(&self, atom: Atom) -> Option<u32> {
+        let text = self.resolve(atom)?;
+        if !text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        crate::builtins::object::parse_index_string(text)
+    }
+
+    /// Interns UTF-8 text and tells whether it is new. No object can have a property of a name
+    /// that is new, so nobody has to search for it.
+    pub(crate) fn enter(&mut self, name: &[u8]) -> (Atom, bool) {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        if let Some(atom) = self.static_atom(name) {
+            return (atom, false);
+        }
         let hash = hash_bytes(self.seed, name);
+        match self.find_hashed(hash, name) {
+            Some(atom) => (atom, false),
+            None => (self.add(hash, &String::from_utf8_lossy(name)), true),
+        }
+    }
+
+    #[inline]
+    fn find_hashed(&self, hash: u64, name: &[u8]) -> Option<Atom> {
+        let found = self.table.find(hash, |&id| {
+            bytes_equal(entry_bytes(&self.buf, &self.offsets, id), name)
+        })?;
+        Some(Atom(*found))
+    }
+
     #[cold]
+    #[optimize(size)]
     fn insert_entry(&mut self, hash: u64, s: &str) -> Result<Atom, JsError> {
         let bytes = s.as_bytes();
+        let Some(new_end) = self.buf.len().checked_add(bytes.len()) else {
             return Err(atom_limit_error("atom buffer offset overflow"));
         };
         if new_end > self.buf_offset_limit() {
             return Err(atom_limit_error("atom buffer offset overflow"));
         }
+        let offset = self.buf.len() as u32;
+        let byte_len = bytes.len() as u32;
+        let raw_id = match self.free.last().copied() {
+            Some(id) => id,
+            None => u32::try_from(self.offsets.len())
+                .map_err(|_| atom_limit_error("atom id overflow"))?,
+        };
+        let Some(atom) = Atom::from_string_id(raw_id).filter(|a| a.0 <= self.atom_id_limit())
+        else {
             return Err(atom_limit_error("atom table id space exhausted"));
+        };
         let (
             seed,
             Self {
@@ -395,10 +676,82 @@ impl AtomTable {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn add_span(&mut self, hash: u64, source: &str, start: usize, end: usize) -> Atom {
+        match source.get(start..end) {
+            Some(s) => self.add(hash, s),
+            None => Atom::INVALID,
+        }
+    }
+
+    pub(crate) const USER_DECL_BIT: u32 = 1 << 31;
+
+    pub(crate) fn new_user(&mut self) -> u32 {
+        self.users = (self.users + 1) & !Self::USER_DECL_BIT;
+        if self.users == 0 {
+            self.last_users.fill(0);
+            self.users = 1;
+        }
+        self.users
+    }
+
+    #[inline(always)]
+    pub(crate) fn ascii_byte_atom(&self, b: u8) -> Option<Atom> {
+        (self.has_known_names && b < 0x80).then(|| Atom(Atom::FIRST_TEXT + 1 + u32::from(b)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_user_eq(&self, atom: Atom, user: u32) -> bool {
+        self.last_users.get(atom.0 as usize).copied() == Some(user)
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_users_mut(&mut self) -> &mut [u32] {
+        &mut self.last_users
+    }
+
+    // Probes by raw bytes first so existing identifiers avoid UTF-8 boundary
+    // checks; misses still validate `&source[start..end]` before insertion.
+    #[inline(never)]
+    pub(crate) fn intern_multi_span(&mut self, source: &str, start: usize, end: usize) -> Atom {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        let Some(bytes) = source.as_bytes().get(start..end) else {
+            return Atom::INVALID;
+        };
+        let hash = hash_bytes(self.seed, bytes);
+        match self.find_hashed(hash, bytes) {
+            Some(atom) => atom,
+            None => self.add_span(hash, source, start, end),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_last_user(&mut self, atom: Atom, user: u32) -> u32 {
         if atom.is_invalid() {
             return 0;
         }
+        let index = atom.0 as usize;
+        if index >= self.last_users.len() {
+            self.last_users.resize(self.offsets.len().max(index + 1), 0);
+        }
+        core::mem::replace(&mut self.last_users[index], user)
+    }
+
+    /// Returns the atom of a name that is already known. A page can ask for any number of
+    /// names that no object has, and none of them needs to be stored for the answer.
+    pub(crate) fn find(&self, name: &str) -> Option<Atom> {
+        self.find_bytes(name.as_bytes())
+    }
+
+    pub(crate) fn find_bytes(&self, name: &[u8]) -> Option<Atom> {
+        if let Some(atom) = self.static_atom(name) {
+            return Some(atom);
+        }
         self.find_hashed(hash_bytes(self.seed, name), name)
+    }
+
     /// Resolves an `Atom` back to its UTF-8 text.
     #[inline]
     pub fn resolve(&self, atom: Atom) -> Option<&str> {
@@ -459,10 +812,15 @@ impl AtomTable {
             free,
             live_count,
             reclaims,
+            has_known_names,
             text_after_reclaim,
+            ..
         } = self;
         let mut freed = 0usize;
         for id in 0..offsets.len() {
+            if *has_known_names && id < Atom::KNOWN_COUNT as usize {
+                continue;
+            }
             let (offset, len) = offsets[id];
             if offset == FREE_OFFSET || (id < live.len() && live[id]) {
                 continue;
@@ -480,6 +838,15 @@ impl AtomTable {
         if freed > 0 {
             *reclaims += 1;
         }
+        if buf.len() > 128 * 1024 {
+            let live_bytes: usize = offsets
+                .iter()
+                .filter(|(offset, _)| *offset != FREE_OFFSET)
+                .map(|(_, len)| *len as usize)
+                .sum();
+            if buf.len().saturating_sub(live_bytes) > 64 * 1024 {
+                compact_buf_in_place(buf, offsets, *live_count);
+            }
         }
         *text_after_reclaim = buf.len();
         freed
@@ -489,8 +856,162 @@ impl AtomTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::{format, vec};
+    use alloc::string::ToString;
+    use crate::counters::{Event, total};
 
+    #[test]
+    fn names_that_differ_in_one_byte_are_different() {
+        for len in 0..=20 {
+            let name = vec![b'a'; len];
+            assert!(bytes_equal(&name, &name.clone()));
+            assert!(!bytes_equal(&name, &[&name[..], b"a"].concat()));
+            for index in 0..len {
+                let mut other = name.clone();
+                other[index] = b'b';
+                assert!(!bytes_equal(&name, &other), "{len} {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn known_names_have_their_fixed_atoms() {
+        let known = [
+            (Atom::PROTOTYPE, "prototype"),
+            (Atom::LENGTH, "length"),
+            (Atom::NAME, "name"),
+            (Atom::CONSTRUCTOR, "constructor"),
+            (Atom::CALLEE, "callee"),
+            (Atom::NEXT, "next"),
+            (Atom::DONE, "done"),
+            (Atom::VALUE, "value"),
+            (Atom::RETURN, "return"),
             (Atom::FIELD_INIT, "\0ks_fields"),
+            (Atom::THEN, "then"),
+            (Atom::ASYNC_FUNCTION_PROTO, "__ks_async_func_proto"),
+            (Atom::ENUMERABLE, "enumerable"),
+            (Atom::CONFIGURABLE, "configurable"),
+            (Atom::WRITABLE, "writable"),
+            (Atom::GET, "get"),
+            (Atom::SET, "set"),
+            (Atom::TO_STRING, "toString"),
+            (Atom::VALUE_OF, "valueOf"),
+            (Atom::TO_JSON, "toJSON"),
+            (Atom::EVAL_VARS, "\0ks_eval_vars"),
+            (Atom::ARRAY_ITER_PROTO, "\0ksArrayIterProto"),
+            (Atom::ARRAY_ITER_TARGET, "\0ksArrayIterTarget"),
+            (Atom::ARRAY_ITER_INDEX, "\0ksArrayIterIndex"),
+            (Atom::ARRAY_ITER_KIND, "\0ksArrayIterKind"),
+            (Atom::STRING_ITER_PROTO, "__ks_string_iter_proto"),
+            (Atom::STRING_ITER_TARGET, "\0ksStringTarget"),
+            (Atom::STRING_ITER_INDEX, "\0ksStringIndex"),
+            (Atom::APPLY, "apply"),
+            (Atom::CONSTRUCT, "construct"),
+            (Atom::HAS, "has"),
+            (Atom::DELETE_PROPERTY, "deleteProperty"),
+            (Atom::GET_PROTOTYPE_OF, "getPrototypeOf"),
+            (Atom::SET_PROTOTYPE_OF, "setPrototypeOf"),
+            (Atom::IS_EXTENSIBLE, "isExtensible"),
+            (Atom::PREVENT_EXTENSIONS, "preventExtensions"),
+            (
+                Atom::GET_OWN_PROPERTY_DESCRIPTOR,
+                "getOwnPropertyDescriptor",
+            ),
+            (Atom::DEFINE_PROPERTY, "defineProperty"),
+            (Atom::OWN_KEYS, "ownKeys"),
+            (Atom::MESSAGE, "message"),
+            (Atom::STACK, "stack"),
+            (Atom::STACK_TRACE_LIMIT, "stackTraceLimit"),
+            (Atom::CAUSE, "cause"),
+            (Atom::ADD, "add"),
+            (Atom::THIS, "this"),
+            (Atom::ARGUMENTS, "arguments"),
+            (Atom::NEW_TARGET, "new.target"),
+            (Atom::EVAL, "eval"),
+            (Atom::PUSH, "push"),
+            (Atom::ANONYMOUS, "anonymous"),
+            (Atom::KEYS, "keys"),
+            (Atom::VALUES, "values"),
+            (Atom::ENTRIES, "entries"),
+        ];
+        let mut table = AtomTable::with_known_names();
+        assert_eq!(known.len(), KNOWN_NAMES.len());
+        for (atom, name) in known {
+            let text = table.intern(name);
+            assert!(text == atom || text.hidden() == atom, "{name}");
+        }
+    }
+
+    #[test]
+    fn strings_that_always_exist_have_their_fixed_atoms() {
+        let mut table = AtomTable::with_known_names();
+        assert_eq!(table.len(), Atom::KNOWN_COUNT as usize);
+        let strings = crate::string::StringArena::new();
+        for id in 0..StringId::FIRST_DYNAMIC {
+            let id = StringId(id);
+            let atom = table.intern(&strings.to_rust_string_lossy(id));
+            assert_eq!(Atom::of_static(id), Some(atom));
+            assert_eq!(atom.static_text(), Some(id));
+        }
+        assert_eq!(table.len(), Atom::KNOWN_COUNT as usize);
+        assert_eq!(Atom::of_static(StringId(StringId::FIRST_DYNAMIC)), None);
+        assert_eq!(table.intern("longer").static_text(), None);
+        assert_eq!(Atom::OWN_KEYS.static_text(), None);
+    }
+
+    #[test]
+    fn static_ascii_fast_path_matches_intern_enter_find_and_survives_reclaim() {
+        let mut table = AtomTable::with_known_names();
+        let mut cases = vec![(String::new(), StringId::EMPTY)];
+        for byte in 0..0x80_u8 {
+            cases.push((char::from(byte).to_string(), StringId(u32::from(byte) + 1)));
+        }
+        for (s, id) in &cases {
+            let expected = Atom::of_static(*id).unwrap();
+            assert_eq!(table.intern(s), expected);
+            assert_eq!(table.enter(s.as_bytes()), (expected, false));
+            assert_eq!(table.find(s), Some(expected));
+            assert_eq!(table.find_bytes(s.as_bytes()), Some(expected));
+            assert_eq!(table.resolve(expected), Some(s.as_str()));
+        }
+        assert_eq!(table.find_bytes(&[0x80]), None);
+        assert_eq!(table.find("é"), None);
+        let (atom, is_new) = table.enter("é".as_bytes());
+        assert!(is_new);
+        assert_eq!(table.find("é"), Some(atom));
+        let dead = table.intern("temporary_name");
+        let live = vec![false; table.len()];
+        assert_eq!(table.reclaim(&live), 2);
+        assert_eq!(table.resolve(dead), None);
+        assert_eq!(table.find("é"), None);
+        let empty = Atom::of_static(StringId::EMPTY).unwrap();
+        let a = Atom::of_static(StringId(u32::from(b'a') + 1)).unwrap();
+        let del = Atom::of_static(StringId(128)).unwrap();
+        assert_eq!(table.resolve(empty), Some(""));
+        assert_eq!(table.resolve(a), Some("a"));
+        assert_eq!(table.resolve(del), Some("\x7f"));
+        let a_again = table.intern("a");
+        assert_eq!(table.resolve(a_again), Some("a"));
+        assert_eq!(table.find("\x7f"), Some(del));
+        assert_eq!(table.resolve(Atom::PROTOTYPE), Some("prototype"));
+        assert_eq!(table.live_len(), Atom::KNOWN_COUNT as usize);
+        let empty_table = AtomTable::new();
+        assert_eq!(empty_table.find("a"), None);
+        assert_eq!(empty_table.find(""), None);
+    }
+
+    #[test]
+    fn finding_a_name_does_not_store_it() {
+        let mut table = AtomTable::with_known_names();
+        let known = table.len();
+        assert_eq!(table.find("value"), Some(Atom::VALUE));
+        assert_eq!(table.find("other"), None);
+        assert_eq!(table.len(), known);
+        let other = table.intern("other");
+        assert_eq!(table.find("other"), Some(other));
+        assert_eq!(AtomTable::new().find(""), None);
+    }
+
     #[test]
     fn intern_resolve_and_dedup_roundtrip() {
         let mut table = AtomTable::new();
@@ -521,6 +1042,51 @@ mod tests {
         assert_eq!(table.intern("λ取值"), unicode);
         assert_eq!(table.intern(""), empty);
         assert_eq!(table.len(), 3);
+    }
+
+    #[test]
+    fn a_key_is_interned_once_while_its_string_stays_the_same() {
+        use crate::vm::ops::string_to_atom;
+        let mut engine = crate::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let id = vm.heap.strings.intern_str("the first text");
+        let first = string_to_atom(vm, id);
+        let before = total(Event::Intern);
+        assert_eq!(string_to_atom(vm, id), first);
+        assert_eq!(total(Event::Intern), before);
+        vm.heap.strings.free_dynamic(id);
+        assert_eq!(vm.heap.strings.intern_str("the second text"), id);
+        let second = string_to_atom(vm, id);
+        assert_ne!(second, first);
+        assert_eq!(vm.atoms.resolve(second), Some("the second text"));
+        assert!(vm.reclaim_atoms(0) >= 2);
+        assert_eq!(vm.atoms.resolve(second), None);
+        vm.atoms.intern("the third text");
+        vm.atoms.intern("the fourth text");
+        let third = string_to_atom(vm, id);
+        assert_eq!(vm.atoms.resolve(third), Some("the second text"));
+    }
+
+    #[test]
+    fn a_loop_over_keys_and_arrays_interns_nothing() {
+        // A collection makes the engine search the prototypes of an array for indices again,
+        // and that needs the name of an index. With zeal there is one in every round.
+        if cfg!(feature = "gc_zeal") {
+            return;
+        }
+        let mut engine = crate::Engine::new().expect("engine");
+        let mut interned = |source: &str| {
+            let before = total(Event::Intern);
+            engine.eval_script(source).expect(source);
+            total(Event::Intern) - before
+        };
+        interned(
+            "var list = [], table = { alpha: 1 }, other = {}, key = ['al', 'pha'].join(''); \
+             function spin(n) { for (let i = 0; i < n; i++) { \
+                 list.push(i); list.pop(); table[key]; other[key]; new Array() } } spin(3)",
+        );
+        let (few, many) = (interned("spin(9)"), interned("spin(900)"));
+        assert!(many < few + 20, "{few} {many}");
     }
 
     #[test]
