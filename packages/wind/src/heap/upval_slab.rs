@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Pointer-stable slab storage for closure upvalue lists of 1 to 5 captures, plus exact boxed
-//! slices for larger lists, so `GetUpval` reads one uniform slice without per-closure `Vec`s.
+//! Pointer-stable slab storage for closure upvalue lists of 1 to 5 captures and 6 to 511
+//! captures, plus exact boxed slices above that, so `GetUpval` reads one uniform slice.
 
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -11,6 +11,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::value::UpvalId;
+
+mod large;
+pub(crate) use large::MAX_SLAB_LARGE;
 
 const KIND_MASK: u32 = 7;
 const KIND_LARGE: u32 = 6;
@@ -45,7 +48,7 @@ impl UpvalListId {
     }
 
     /// Returns `Some(1..=5)` for slab-backed lists and `None` for empty or large lists.
-    /// Lets bound-call fast paths check capture counts with zero heap loads or `large_box` calls.
+    /// Lets bound-call fast paths check capture counts with zero heap loads or slice calls.
     #[inline(always)]
     pub(crate) const fn small_len(self) -> Option<usize> {
         let kind = self.0.get() & KIND_MASK;
@@ -96,14 +99,19 @@ impl UpvalSlot {
         self.0.store(id.raw(), Ordering::Relaxed);
     }
 
+    #[inline(always)]
+    pub(crate) fn set_raw(&self, raw: u32) {
+        self.0.store(raw, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) fn get(&self) -> UpvalId {
         self.try_get().expect("upval slot nonzero")
     }
 }
 
-/// Owns every live closure's upvalue slice in 256-byte chunks (1..=5) or exact boxes (6+).
-/// `UpvalSlot` (`AtomicU32`) lets sibling writes/frees use shared borrows, keeping `ACTIVE_UPVALS`.
+/// Owns every live closure's upvalue slice in small chunks (1..=5), large slab chunks (6..=511),
+/// or exact boxes (512+); `UpvalSlot` lets sibling writes/frees keep `ACTIVE_UPVALS`.
 #[derive(Debug)]
 pub(crate) struct UpvalSlab {
     chunks: Vec<Option<Box<[UpvalSlot; CHUNK_LEN]>>>,
@@ -116,6 +124,13 @@ pub(crate) struct UpvalSlab {
     live_bytes: usize,
     large: Vec<Option<Box<[UpvalSlot]>>>,
     large_free: Vec<u32>,
+    large_chunks: Vec<Option<Box<[UpvalSlot; large::LARGE_CHUNK_LEN]>>>,
+    large_chunk_live: Vec<u16>,
+    large_chunk_cls: Vec<u8>,
+    large_free_chunks: Vec<u32>,
+    large_free_head: [u32; large::LARGE_CLASSES],
+    large_bump_chunk: [u32; large::LARGE_CLASSES],
+    large_bump_off: [u16; large::LARGE_CLASSES],
 }
 
 impl Default for UpvalSlab {
@@ -131,6 +146,13 @@ impl Default for UpvalSlab {
             live_bytes: 0,
             large: Vec::new(),
             large_free: Vec::new(),
+            large_chunks: Vec::new(),
+            large_chunk_live: Vec::new(),
+            large_chunk_cls: Vec::new(),
+            large_free_chunks: Vec::new(),
+            large_free_head: [EMPTY_HEAD; large::LARGE_CLASSES],
+            large_bump_chunk: [0; large::LARGE_CLASSES],
+            large_bump_off: [large::LARGE_CHUNK_LEN as u16; large::LARGE_CLASSES],
         }
     }
 }
@@ -174,6 +196,17 @@ impl Clone for UpvalSlab {
                 .map(|slot| slot.as_deref().map(clone_large))
                 .collect(),
             large_free: self.large_free.clone(),
+            large_chunks: self
+                .large_chunks
+                .iter()
+                .map(|slot| slot.as_deref().map(large::clone_large_chunk))
+                .collect(),
+            large_chunk_live: self.large_chunk_live.clone(),
+            large_chunk_cls: self.large_chunk_cls.clone(),
+            large_free_chunks: self.large_free_chunks.clone(),
+            large_free_head: self.large_free_head,
+            large_bump_chunk: self.large_bump_chunk,
+            large_bump_off: self.large_bump_off,
         }
     }
 }
@@ -277,6 +310,17 @@ impl UpvalSlab {
             return UpvalListId::EMPTY;
         }
         if k > 5 {
+            if k <= MAX_SLAB_LARGE {
+                let id = self.alloc_large_slot(k);
+                if let Some(dst) = self.slice_large_slab(id) {
+                    for (slot, &upval) in dst.iter().zip(upvals) {
+                        slot.set(upval);
+                    }
+                    return id;
+                }
+                self.free(id);
+                return UpvalListId::EMPTY;
+            }
             return self.alloc_large(upvals);
         }
         if let Some((dst, id)) = self.reserve_small_slot(k) {
@@ -332,16 +376,17 @@ impl UpvalSlab {
         if let Some(slot) = self.large_free.pop()
             && let Some(entry) = self.large.get_mut(slot as usize)
         {
+            assert!(slot <= large::LARGE_INDEX_MASK);
             *entry = Some(boxed);
-            return UpvalListId::pack(KIND_LARGE, slot);
+            return UpvalListId::pack(KIND_LARGE, large::LARGE_OVERFLOW_BIT | slot);
         }
         let slot = self.large.len();
         assert!(
-            slot <= super::budget::MAX_UPVAL_LIST_INDEX,
-            "UpvalListId large index exhausted 29-bit handle space"
+            slot <= large::LARGE_INDEX_MASK as usize,
+            "UpvalListId overflow index exhausted 28-bit handle space"
         );
         self.large.push(Some(boxed));
-        UpvalListId::pack(KIND_LARGE, slot as u32)
+        UpvalListId::pack(KIND_LARGE, large::LARGE_OVERFLOW_BIT | slot as u32)
     }
 
     #[cold]
@@ -380,17 +425,28 @@ impl UpvalSlab {
                 .and_then(|chunk| chunk.get(off..off + len))
                 .unwrap_or(&[]);
         }
-        self.large_box(raw).map_or(&[], |boxed| boxed)
+        if len != KIND_LARGE as usize {
+            return &[];
+        }
+        let slot = raw >> 3;
+        if slot & large::LARGE_OVERFLOW_BIT == 0 {
+            let idx = slot as usize;
+            let off = idx & large::LARGE_CHUNK_MASK;
+            if let Some(chunk) = self.large_chunk(idx >> large::LARGE_CHUNK_SHIFT) {
+                let len = chunk[off].raw() as usize;
+                return chunk.get(off + 1..off + 1 + len).unwrap_or(&[]);
+            }
+            return &[];
+        }
+        self.large_box(slot & large::LARGE_INDEX_MASK)
+            .map_or(&[], |boxed| boxed)
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::borrowed_box)]
-    fn large_box(&self, raw: u32) -> Option<&Box<[UpvalSlot]>> {
-        if raw & KIND_MASK != KIND_LARGE {
-            return None;
-        }
-        self.large.get((raw >> 3) as usize)?.as_ref()
+    fn large_box(&self, idx: u32) -> Option<&Box<[UpvalSlot]>> {
+        self.large.get(idx as usize)?.as_ref()
     }
 
     #[inline(always)]
@@ -412,18 +468,8 @@ impl UpvalSlab {
             self.chunk_live[c] -= 1;
             self.live_bytes -= k * size_of::<UpvalId>();
         } else {
-            self.free_large(raw >> 3);
+            self.free_large_entry(raw >> 3);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn free_large(&mut self, slot: u32) {
-        let Some(boxed) = self.large.get_mut(slot as usize).and_then(Option::take) else {
-            return;
-        };
-        self.live_bytes = self.live_bytes.saturating_sub(size_of_val(&*boxed));
-        self.large_free.push(slot);
     }
 
     #[inline(always)]
@@ -493,6 +539,7 @@ impl UpvalSlab {
                 }
             }
         }
+        self.trim_large_chunks(at_once);
         while self.large.last().is_some_and(Option::is_none) {
             self.large.pop();
         }
@@ -523,6 +570,7 @@ impl UpvalSlab {
                 .flatten()
                 .map(|boxed| size_of_val(&**boxed))
                 .sum::<usize>()
+            + self.large_slab_capacity_bytes()
     }
 }
 
