@@ -165,7 +165,7 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<(&'a str, Option
 
 /// Zero-alloc ASCII byte scan for a `var(`, `env(` or `attr(` call window. Inputs
 /// without one pass through unchanged, so the tokenizer and Expander are skipped.
-fn contains_call(s: &str) -> bool {
+pub(crate) fn contains_call(s: &str) -> bool {
     // Escaped names need the paren too, so most values stop at this one search.
     if crate::cascade::find_byte(s.as_bytes(), b'(', 0).is_none() {
         return false;
@@ -425,7 +425,7 @@ pub(crate) enum CallKind {
     Attr,
 }
 
-fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
+pub(crate) fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
     if open >= 3 && is_func_at(bytes, open - 3, b"var(") {
         Some((CallKind::Var, 3))
     } else if open >= 3 && is_func_at(bytes, open - 3, b"env(") {
@@ -926,16 +926,7 @@ where
         out: &mut String,
     ) -> Result<usize, VarError> {
         let reference = call_reference(reference);
-        let mut words = reference.split_ascii_whitespace();
-        let name = words.next().unwrap_or_default();
-        validate_env_name(name)?;
-        let mut indexed = false;
-        for index in words {
-            if !index.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(VarError::Malformed);
-            }
-            indexed = true;
-        }
+        let (name, indexed) = validate_env_reference(reference)?;
         if self.depth >= usize::from(self.limits.max_var_depth) {
             return Err(VarError::LimitExceeded);
         }
@@ -1175,15 +1166,27 @@ fn env_value(name: &str) -> Option<&'static str> {
 }
 
 fn validate_env_name(name: &str) -> Result<(), VarError> {
-    let bad = name.is_empty()
-        || name
-            .bytes()
-            .any(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_');
-    if bad {
-        Err(VarError::Malformed)
-    } else {
+    let bytes = name.as_bytes();
+    if crate::syntax::fast_scan::is_valid_decl_name(bytes, 0, bytes.len()) {
         Ok(())
+    } else {
+        Err(VarError::Malformed)
     }
+}
+
+/// Validate an env() head: an ident name and zero or more non-negative integers.
+pub(crate) fn validate_env_reference(reference: &str) -> Result<(&str, bool), VarError> {
+    let mut words = reference.split_ascii_whitespace();
+    let name = words.next().unwrap_or_default();
+    validate_env_name(name)?;
+    let mut indexed = false;
+    for index in words {
+        if !index.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(VarError::Malformed);
+        }
+        indexed = true;
+    }
+    Ok((name, indexed))
 }
 
 /// Split a call body at the top-level comma already located by `scan_call`.
@@ -1196,7 +1199,7 @@ fn split_at_comma(inner: &str, comma: Option<usize>) -> Result<(&str, Option<&st
     Ok((call_reference(name), Some(fallback.trim_ascii())))
 }
 
-fn validate_name(name: &str) -> Result<(), VarError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), VarError> {
     let valid = name.len() > 2
         && name.starts_with("--")
         && is_valid_decl_name(name.as_bytes(), 0, name.len());

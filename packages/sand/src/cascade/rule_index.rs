@@ -174,8 +174,8 @@ pub struct CustomNameSink<'a> {
     names: &'a mut Vec<TextSpan>,
     arena: &'a mut String,
     base: u32,
-    /// Whether the declarations may call attr(); without calls there is no grammar to check.
-    pub(crate) may_call_attr: bool,
+    /// Whether the declarations may call var(), env() or attr().
+    pub(crate) may_call: bool,
 }
 
 impl<'a> CustomNameSink<'a> {
@@ -184,12 +184,12 @@ impl<'a> CustomNameSink<'a> {
             names,
             arena,
             base,
-            may_call_attr: true,
+            may_call: true,
         }
     }
 
-    fn has_valid_attr_calls(&self, value: &str) -> bool {
-        !self.may_call_attr || crate::values::attr::validate_calls(value)
+    fn has_valid_calls(&self, value: &str) -> bool {
+        !self.may_call || crate::values::attr::validate_calls(value)
     }
 
     /// Stores declaration value text; `None` when the arena is full.
@@ -312,6 +312,7 @@ impl RuleMeta {
     const IS_TRIVIAL_SINGLE: u8 = 1 << 1;
     const READS_ATTR: u8 = 1 << 2;
     const USES_SCOPE: u8 = 1 << 3;
+    const MAY_CALL: u8 = 1 << 4;
 
     /// Lazily compiled declaration span as `(sheet, start, end)`.
     pub(crate) fn raw_decl(&self) -> Option<(u16, u32, u32)> {
@@ -348,6 +349,14 @@ impl RuleMeta {
 
     pub(crate) fn mark_reads_attr(&mut self) {
         self.flags |= Self::READS_ATTR;
+    }
+
+    pub(crate) fn may_call(&self) -> bool {
+        self.flags & Self::MAY_CALL != 0
+    }
+
+    pub(crate) fn mark_may_call(&mut self) {
+        self.flags |= Self::MAY_CALL;
     }
 }
 
@@ -1419,6 +1428,7 @@ fn build_rule_index_dyn<'a, S: Copy + Into<AuthorSheet<'a>>>(
         namespaces: NamespaceMap::default(),
         raw_decl_dedup: Vec::new(),
         raw_reads_attr: false,
+        raw_may_call: false,
         pending_properties: Vec::new(),
     };
     builder.add_sheet(ua_css, None, Origin::UserAgent);
@@ -1453,9 +1463,9 @@ fn push_decl(
 ) {
     #[cfg(test)]
     crate::test_support::bump_work(1);
-    // A grammar error in attr() drops the declaration here, so an earlier one wins.
+    // A grammar error in a substitution call drops the declaration here, so an earlier one wins.
     let compiled = compile_value(property, value, limits);
-    if matches!(compiled, CompiledValue::Raw) && !sink.has_valid_attr_calls(value) {
+    if matches!(compiled, CompiledValue::Raw) && !sink.has_valid_calls(value) {
         return;
     }
     let value = if compiled_needs_raw_value(property, compiled) {
@@ -1487,7 +1497,7 @@ fn push_alias_decl(
 ) {
     #[cfg(test)]
     crate::test_support::bump_work(1);
-    if !sink.has_valid_attr_calls(value) {
+    if !sink.has_valid_calls(value) {
         return;
     }
     let Some(span) = sink.store(value) else {
@@ -1513,7 +1523,7 @@ fn push_pending_decls(
     important: bool,
     sink: &mut CustomNameSink<'_>,
 ) {
-    if !sink.has_valid_attr_calls(value) {
+    if !sink.has_valid_calls(value) {
         return;
     }
     let Some(span) = sink.store(value) else {
@@ -1961,6 +1971,8 @@ struct Builder<'a> {
     raw_decl_dedup: Vec<(u64, u32, u32)>,
     /// Whether the block last passed to `push_raw_decl` calls attr().
     raw_reads_attr: bool,
+    /// Whether the block last passed to `push_raw_decl` calls var(), env() or attr().
+    raw_may_call: bool,
     /// Parsed `@property` rules with their layer node, registered once at the end.
     pending_properties: Vec<(u16, PropertyRegistration)>,
 }
@@ -2163,7 +2175,7 @@ impl Builder<'_> {
                     // A property name never calls sibling-index() or sibling-count().
                     let funcs = scan_decl_funcs(value);
                     sibling_func |= funcs.sibling || funcs.random;
-                    custom.may_call_attr = funcs.attr;
+                    custom.may_call = funcs.subst;
                     expand_raw_decl_into(
                         name,
                         value,
@@ -2179,7 +2191,7 @@ impl Builder<'_> {
             }
             DeclBlock::Text(text) => {
                 let funcs = scan_decl_funcs(text);
-                custom.may_call_attr = funcs.attr;
+                custom.may_call = funcs.subst;
                 parse_decl_block(
                     text,
                     limits,
@@ -2786,6 +2798,7 @@ impl Builder<'_> {
             if cached_hash == hash && existing == Some(decl_text) {
                 // First insert already scanned this text and recorded its attr() names.
                 self.raw_reads_attr = crate::values::attr::contains_call(decl_text);
+                self.raw_may_call = crate::values::var::contains_call(decl_text);
                 return Some((0, start, end));
             }
         }
@@ -2800,6 +2813,7 @@ impl Builder<'_> {
         let funcs = scan_decl_funcs(decl_text);
         self.index.has_sibling_func |= funcs.sibling || funcs.random;
         self.raw_reads_attr = funcs.attr;
+        self.raw_may_call = funcs.subst;
         if funcs.attr {
             crate::values::attr::append_names(decl_text, &mut self.index.decl_attr_names);
         }
@@ -3114,7 +3128,7 @@ impl Builder<'_> {
         self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
-        let reads_attr = self.note_decl_attrs(range, raw);
+        let (reads_attr, may_call) = self.note_decl_attrs(range, raw);
         for selector in list.drain(..) {
             #[cfg(test)]
             crate::test_support::bump_work(1);
@@ -3132,6 +3146,9 @@ impl Builder<'_> {
             if reads_attr {
                 meta.mark_reads_attr();
             }
+            if may_call {
+                meta.mark_may_call();
+            }
             let idx = self.index.rules.len() as u32;
             self.index
                 .rule_filters
@@ -3145,18 +3162,20 @@ impl Builder<'_> {
         self.selector_scratch = list;
     }
 
-    /// Records the attr() names a rule's declarations read; true when they call attr().
-    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> bool {
+    /// Records attr() names and call flags for a rule's declarations.
+    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> (bool, bool) {
         if raw.is_some() {
-            return self.raw_reads_attr;
+            return (self.raw_reads_attr, self.raw_may_call);
         }
         let lo = range.0 as usize;
         let hi = lo.saturating_add(range.1 as usize);
         let mut calls = false;
+        let mut may_call = false;
         for decl in self.index.decls.get(lo..hi).unwrap_or(&[]) {
             if !matches!(decl.compiled, CompiledValue::Raw) {
                 continue;
             }
+            may_call = true;
             if let Some(value) = decl.value.get(&self.index.decl_arena) {
                 if crate::values::attr::contains_call(value) {
                     calls = true;
@@ -3164,7 +3183,7 @@ impl Builder<'_> {
                 }
             }
         }
-        calls
+        (calls, may_call)
     }
 
     #[inline(never)]
@@ -3826,7 +3845,7 @@ fn scan_non_inherited_inherit(
             let mut names = Vec::new();
             let mut arena = String::new();
             let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
-            custom.may_call_attr = meta.reads_attr();
+            custom.may_call = meta.may_call();
             let mut out = Vec::new();
             parse_decl_block(text, limits, tokens, scratch, &mut out, &mut custom);
             #[cfg(test)]
