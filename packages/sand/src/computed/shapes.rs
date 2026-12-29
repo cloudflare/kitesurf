@@ -1160,7 +1160,13 @@ fn parse_position_used(
             }
         }
     };
+    if has_offset(x) != has_offset(y) {
+        return None;
+    }
     Some((pos_computed(x, pool), pos_computed(y, pool), idx))
+}
+fn has_offset(comp: PosComp) -> bool {
+    matches!(comp, PosComp::Side(_, Some(_)))
 }
 fn parse_position_tokens(
     tokens: &[&str],
@@ -1188,7 +1194,7 @@ fn parse_at_position(
         return Some(None);
     }
     let first = *tokens.first()?;
-    if !crate::ascii::eq_ci(first, "at") || tokens.len() == 4 {
+    if !crate::ascii::eq_ci(first, "at") {
         return None;
     }
     Some(Some(parse_position_tokens(tokens.get(1..)?, env, pool)?))
@@ -2140,6 +2146,56 @@ mod tests {
         let mut out = String::new();
         assert!(write_basic_shape(&pool, &spec, &mut out));
         assert_eq!(out, "circle(4% at 100% 0%)");
+    }
+
+    #[test]
+    fn shape_positions_reject_lone_side_offsets() {
+        let mut pool = StylePool::new();
+        let (ctx, limits) = (EvalContext::default(), StyleLimits::default());
+        for input in [
+            "shape(from left 10px top, line to left top)",
+            "shape(from left top 10px, line to left top)",
+        ] {
+            assert!(
+                parse_clip_path(input, &ctx, &limits, &mut pool).is_none(),
+                "{input}"
+            );
+        }
+        for input in [
+            "circle(at left 10px top)",
+            "circle(at center top 10px)",
+            "circle(at left 10px center)",
+        ] {
+            assert!(
+                parse_basic_shape(input, &ctx, &limits, &mut pool).is_none(),
+                "{input}"
+            );
+        }
+        assert!(
+            parse_offset_path_value("ray(45deg at left 10px top)", &ctx, &limits, &mut pool)
+                .is_none()
+        );
+        let spec = parse_clip_path(
+            "shape(from left 10px top 20px, line to left top)",
+            &ctx,
+            &limits,
+            &mut pool,
+        )
+        .unwrap();
+        assert_eq!(
+            write_clip_path(&pool, Some(&spec)),
+            "shape(from 10px 20px, line to 0% 0%)"
+        );
+        let spec =
+            parse_basic_shape("circle(at left 10px top 20px)", &ctx, &limits, &mut pool).unwrap();
+        let mut out = String::new();
+        assert!(write_basic_shape(&pool, &spec, &mut out));
+        assert_eq!(out, "circle(at 10px 20px)");
+        assert_eq!(
+            parse_position("left 10px", &ctx, &limits, &mut pool),
+            Some((LengthPct::Pct(0.0), LengthPct::Px(10.0)))
+        );
+        assert_eq!(parse_position("top 10px", &ctx, &limits, &mut pool), None);
     }
 
     #[test]
