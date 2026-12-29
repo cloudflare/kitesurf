@@ -77,13 +77,26 @@ macro_rules! enum_parsers {
     };
 }
 
+/// `sideways-right` is a legacy alias that computes to `sideways`.
+pub(crate) fn parse_text_orientation(v: &str) -> Option<TextOrientation> {
+    let trimmed = v.trim_ascii();
+    if crate::ascii::eq_ci(trimmed, "sideways-right") {
+        return Some(TextOrientation::Sideways);
+    }
+    let table: &[TextOrientation] = &[
+        TextOrientation::Mixed,
+        TextOrientation::Upright,
+        TextOrientation::Sideways,
+    ];
+    find_ci(table, TextOrientation::as_str, trimmed)
+}
+
 enum_parsers!(
     (parse_display_keyword, DisplayMode, [None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer]);
     (parse_position, PositionKind, [Static, Relative, Absolute, Fixed, Sticky]);
     (parse_float_physical, FloatSide, [None, Left, Right]);
     (parse_clear_physical, ClearSide, [None, Left, Right, Both]);
     (parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
-    (parse_text_orientation, TextOrientation, [Mixed, Upright, Sideways]);
     (parse_direction, Direction, [Ltr, Rtl]);
     (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces, PreserveSpaces]);
     (parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
@@ -1320,6 +1333,8 @@ pub(super) fn parse_font_size(
         parent_px / 1.2
     } else if crate::ascii::eq_ci(trimmed, "larger") {
         parent_px * 1.2
+    } else if crate::ascii::eq_ci(trimmed, "math") {
+        parent_px
     } else {
         let local = EvalContext {
             font_size: parent_px,
@@ -2144,6 +2159,30 @@ mod tests {
             let style = styles.pool.get(styles.style_for(b.as_usize()));
             assert_eq!(style.display, DisplayMode::Flex, "{name} / {query}");
         }
+    }
+
+    #[test]
+    fn text_orientation_aliases_sideways_right() {
+        assert_eq!(
+            parse_text_orientation("sideways-right"),
+            Some(TextOrientation::Sideways)
+        );
+        assert_eq!(
+            parse_text_orientation("SIDEWAYS-RIGHT"),
+            Some(TextOrientation::Sideways)
+        );
+        assert_eq!(
+            parse_text_orientation("sideways"),
+            Some(TextOrientation::Sideways)
+        );
+        assert_eq!(
+            parse_text_orientation("upright"),
+            Some(TextOrientation::Upright)
+        );
+        assert_eq!(parse_text_orientation("sideways-left"), None);
+        assert_eq!(parse_font_size("math", 20.0, &ctx(), &limits()), Some(20.0));
+        assert_eq!(parse_font_size("math", 16.0, &ctx(), &limits()), Some(16.0));
+        assert_eq!(parse_font_size("math 10px", 16.0, &ctx(), &limits()), None);
     }
 
     #[test]

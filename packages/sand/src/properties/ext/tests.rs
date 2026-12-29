@@ -539,7 +539,8 @@ fn webkit_legacy_properties_match_chrome() {
         (WebkitLocale, "auto", Some("auto")),
         (WebkitLocale, "en", None),
         (WebkitMaskBoxImageSlice, "10 fill", Some("10 fill")),
-        (WebkitMaskBoxImageSlice, "10.5", Some("10.5")),
+        (WebkitMaskBoxImageSlice, "10.5", Some("11")),
+        (WebkitMaskBoxImageSlice, "calc(1 + 1)", Some("2")),
         (WebkitMaskBoxImageWidth, "auto", Some("auto")),
         (WebkitMaskBoxImageOutset, "10%", None),
         (
@@ -592,6 +593,26 @@ fn webkit_legacy_properties_match_chrome() {
             (WebkitTextStrokeColor, "red"),
         ]
     );
+    let legacy = expand_shorthand(
+        WebkitBorderImage,
+        "url(a.png) 30 30 stretch",
+        &StyleLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy
+            .iter()
+            .map(|d| (d.property, d.value.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (BorderImageSource, "url(a.png)"),
+            (BorderImageSlice, "30 fill"),
+            (BorderImageWidth, "1"),
+            (BorderImageOutset, "0"),
+            (BorderImageRepeat, "stretch"),
+        ]
+    );
+    assert!(expand_shorthand(WebkitBorderImage, "url(a.png) /", &StyleLimits::default()).is_none());
     let image = expand_shorthand(
         WebkitMaskBoxImage,
         "url(x.png) 10 / 20 / 5 round",

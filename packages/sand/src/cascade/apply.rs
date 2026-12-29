@@ -38,7 +38,7 @@ use crate::computed::{
     TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
     WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
     COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK,
-    FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK,
+    FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC, FLAG_RESOLVED, FLAG_WEBKIT_BOX, FLAG_WS_COLLAPSE_MASK,
     FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword, set_font_size_keyword,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
@@ -699,6 +699,7 @@ impl<'s> ApplyState<'s> {
 
     #[inline(never)]
     fn finish(&mut self, pool: &mut StylePool) -> StyleId {
+        self.box_style.flags |= FLAG_RESOLVED;
         self.box_style.white_space = white_space_mode(
             WhiteSpaceCollapseValue::from_flags(self.box_style.flags),
             TextWrapModeValue::from_flags(self.box_style.flags),
@@ -723,7 +724,7 @@ impl<'s> ApplyState<'s> {
         }
         self.adjust_webkit_box(pool);
         if self.box_style.paint.0 != 0 || touched {
-            let (border_none, outline_none, outline_width) = {
+            let (border_none, outline_width) = {
                 let paint = self.paint_ref(pool);
                 let border_none = [
                     matches!(
@@ -743,8 +744,7 @@ impl<'s> ApplyState<'s> {
                         BorderStyle::None | BorderStyle::Hidden
                     ),
                 ];
-                let outline_none = paint.outline_style.is_none_or_hidden();
-                (border_none, outline_none, paint.outline_width)
+                (border_none, paint.outline_width)
             };
             let specified_w = self.specified_border_w;
             let widths = self.box_style.border_width.iter_mut();
@@ -757,23 +757,17 @@ impl<'s> ApplyState<'s> {
                     snap_border_width(specified)
                 };
             }
-            // Inherited projections carry outline_width = 0.0, so untouched elements skip
-            // cloning and interning PaintStyle here.
-            let outline_needs_zero = self.cold.paint.is_some() || outline_width != 0.0;
-            if outline_needs_zero {
-                let new_outline = if outline_none {
-                    0.0
-                } else {
-                    snap_border_width(self.specified_outline_w)
-                };
-                if (outline_width - new_outline).abs() > f32::EPSILON {
-                    self.paint_mut(pool).outline_width = new_outline;
-                }
+            let new_outline = snap_border_width(self.specified_outline_w);
+            if (outline_width - new_outline).abs() > f32::EPSILON {
+                self.paint_mut(pool).outline_width = new_outline;
             }
-        } else if pool.paint(self.box_style.paint).outline_width != 0.0 {
-            // Initial paint still carries outline_width = 3.0, so zero it as the
-            // full sync above would; border_width is already [0.0; 4].
-            self.paint_mut(pool).outline_width = 0.0;
+        } else {
+            // The initial paint already carries the medium outline width, so
+            // untouched elements skip cloning and interning PaintStyle here.
+            let new_outline = snap_border_width(self.specified_outline_w);
+            if pool.paint(self.box_style.paint).outline_width != new_outline {
+                self.paint_mut(pool).outline_width = new_outline;
+            }
         }
         if self.bg_is_current {
             let color = self.paint_ref(pool).color;
@@ -5627,6 +5621,11 @@ mod tests {
                 "-webkit-perspective",
                 Some("56px"),
             ),
+            (
+                "-webkit-perspective: calc(1 + 1)",
+                "-webkit-perspective",
+                Some("2px"),
+            ),
             ("perspective: 1000", "perspective", Some("none")),
             (
                 "-webkit-transform: perspective(1000)",
@@ -5699,6 +5698,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn origin_component_longhands_have_no_computed_value() {
+        let (styles, id, _) = style(
+            "div { -webkit-transform-origin-x: 10px; -webkit-transform-origin-y: 20px; \
+             -webkit-transform-origin-z: 30px; -webkit-perspective-origin-x: 10px; \
+             -webkit-perspective-origin-y: 20px; }",
+        );
+        for prop in [
+            "-webkit-transform-origin-x",
+            "-webkit-transform-origin-y",
+            "-webkit-transform-origin-z",
+            "-webkit-perspective-origin-x",
+            "-webkit-perspective-origin-y",
+        ] {
+            assert_eq!(styles.pool.serialize_property(id, prop), None, "{prop}");
+        }
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "transform-origin")
+                .as_deref(),
+            Some("10px 20px 30px")
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "perspective-origin")
+                .as_deref(),
+            Some("10px 20px")
+        );
+    }
+
+    #[test]
+    fn webkit_border_image_reads_the_border_image_longhands() {
+        let value = |css: &str| {
+            let (styles, id, _) = style(&format!("div {{ {css} }}"));
+            styles.pool.serialize_property(id, "-webkit-border-image")
+        };
+        assert_eq!(value("-webkit-border-image: 30").as_deref(), Some("none"));
+        assert_eq!(
+            value("-webkit-border-image: url(a.png) 30").as_deref(),
+            Some("url(\"a.png\") 30 fill / 1 / 0 stretch")
+        );
+        assert_eq!(
+            value("-webkit-border-image: url(a.png) 1.5 fill / 10px / 5px round").as_deref(),
+            Some("url(\"a.png\") 2 fill / 10px / 5px round")
+        );
+        assert_eq!(
+            value("border-image: url(a.png)").as_deref(),
+            Some("url(\"a.png\") 100% / 1 / 0 stretch")
+        );
+    }
+
     fn custom_prop<'a>(styles: &'a DocumentStyles, id: StyleId, name: &str) -> Option<&'a str> {
         let atom = styles.pool.lookup_atom(name)?;
         let custom = styles.pool.get(id).custom_props;
@@ -5721,14 +5773,27 @@ mod tests {
             let boxed = *styles.pool.get(styles.style_for(child.as_usize()));
             styles.pool.paint(boxed.paint).outline_width
         };
-        // Copies of already-equal values leave the outline unset.
-        assert_eq!(child_outline("color: inherit"), 0.0);
-        assert_eq!(child_outline("outline-style: initial"), 0.0);
-        assert_eq!(child_outline("outline-width: inherit"), 0.0);
-        // Copies that change the style still use the specified width.
+        // An element without its own outline-width uses the medium initial width.
+        assert_eq!(child_outline("color: inherit"), 3.0);
+        assert_eq!(child_outline("outline-style: initial"), 3.0);
+        assert_eq!(child_outline("outline-width: inherit"), 2.0);
         assert_eq!(child_outline("outline-style: inherit"), 3.0);
         let both = "outline-style: inherit; outline-width: inherit";
         assert_eq!(child_outline(both), 2.0);
+    }
+
+    #[test]
+    fn outline_width_ignores_the_outline_style() {
+        let width = |css: &str| {
+            let (styles, _, b) = style(css);
+            styles.pool.paint(b.paint).outline_width
+        };
+        assert_eq!(width("div { outline: red; }"), 3.0);
+        assert_eq!(width("div { outline-width: 5px; }"), 5.0);
+        assert_eq!(
+            width("div { outline-width: 1.6px; outline-style: none; }"),
+            1.0
+        );
     }
 
     #[test]

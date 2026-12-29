@@ -6508,8 +6508,8 @@ mod tests {
 
     #[test]
     fn no_element_resolves_to_the_initial_style() {
-        // Root checks compare the parent with StyleId::INITIAL; finish zeroes
-        // outline_width on the initial paint, so no element interns to it.
+        // Root checks compare the parent with StyleId::INITIAL; finish marks
+        // every resolved box so no element interns to it.
         let mut dom = TestDom::new();
         let root = dom.root();
         let html = element(&mut dom, root, "html", &[]);

@@ -1084,6 +1084,8 @@ pub const COLOR_SCHEME_NONE: u8 = 1 << 4;
 pub const COLOR_SCHEME_ONLY: u8 = 1 << 5;
 /// Set while the element or an ancestor has a zoom other than 1.
 pub const FLAG_ZOOMED: u32 = 1 << 27;
+/// Set on every resolved box so no element interns to `StyleId::INITIAL`.
+pub const FLAG_RESOLVED: u32 = 1 << 30;
 /// Set while display is an authored -webkit-box or -webkit-inline-box.
 pub const FLAG_WEBKIT_BOX: u32 = 1 << 6;
 /// Set when the font-family list is exactly one generic entry.
@@ -1417,7 +1419,6 @@ impl PaintStyle {
         Self {
             color: self.color,
             visibility: self.visibility,
-            outline_width: 0.0,
             ..Self::default()
         }
     }

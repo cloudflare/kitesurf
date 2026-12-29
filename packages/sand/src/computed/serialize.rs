@@ -57,6 +57,17 @@ impl StylePool {
             None => prop,
         };
         if let Some((_, physical)) = prop_id {
+            // The legacy origin component longhands have no computed value.
+            if matches!(
+                physical,
+                PropertyId::TransformOriginXAxis
+                    | PropertyId::TransformOriginYAxis
+                    | PropertyId::TransformOriginZAxis
+                    | PropertyId::PerspectiveOriginXAxis
+                    | PropertyId::PerspectiveOriginYAxis
+            ) {
+                return None;
+            }
             if matches!(
                 physical,
                 PropertyId::WebkitBorderHorizontalSpacing | PropertyId::WebkitBorderVerticalSpacing
@@ -263,6 +274,7 @@ impl StylePool {
             "transform" => write_transform(&effects.transforms),
             "word-break" => style.word_break.as_str().to_owned(),
             "outline-color" => fmt_color_or_current(paint.outline_color, paint, self),
+            "-webkit-border-image" => fmt_webkit_border_image(self, id)?,
             "outline-offset" => {
                 if paint.outline_offset == OUTLINE_OFFSET_INSET {
                     "inset".to_owned()
@@ -274,6 +286,22 @@ impl StylePool {
         };
         Some(value)
     }
+}
+
+/// Computed text of `-webkit-border-image`: `none` without a source, else
+/// the source, slice, width, outset and repeat longhands.
+fn fmt_webkit_border_image(pool: &StylePool, id: StyleId) -> Option<String> {
+    let source = pool.serialize_standard(id, "border-image-source")?;
+    if source == "none" {
+        return Some("none".to_owned());
+    }
+    Some(format!(
+        "{source} {} / {} / {} {}",
+        pool.serialize_standard(id, "border-image-slice")?,
+        pool.serialize_standard(id, "border-image-width")?,
+        pool.serialize_standard(id, "border-image-outset")?,
+        pool.serialize_standard(id, "border-image-repeat")?,
+    ))
 }
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];

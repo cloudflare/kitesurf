@@ -13,8 +13,9 @@ use super::{
     NUMBER_NON_NEGATIVE, NUMBER_UNBOUNDED, PERCENT_UNBOUNDED, STR, URL,
 };
 use crate::computed::shapes::parse_d_path;
-use crate::computed::types::clamp_length_px;
+use crate::computed::types::{clamp_length_px, LengthPct};
 use crate::computed::StylePool;
+use crate::values::calc::CalcNode;
 
 const FILL_RULE: Syntax = Syntax::Keywords(&["nonzero", "evenodd"]);
 const COLOR_INTERPOLATION: Syntax = Syntax::Keywords(&["auto", "srgb", "linearrgb"]);
@@ -22,22 +23,62 @@ const URL_OR_NONE: Syntax = Syntax::OneOf(&[NONE, URL]);
 static D_GRAMMAR: Syntax = Syntax::OneOf(&[NONE, Syntax::Func("path", &STR)]);
 static D_PATH: Syntax = Syntax::Custom(parse_d);
 
-/// Maps a bare `<number>` to its pixel length for SVG length-or-number grammars.
-fn number_to_px(value: ExtValue) -> Option<ExtValue> {
-    Some(match value {
-        ExtValue::Number(number) => ExtValue::Px(clamp_length_px(number)),
-        other => other,
-    })
+/// A `<length-percentage>` or `<number>`; a number math function stays a calc.
+fn parse_length_pct_or_number(
+    min: f32,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let mark = input.save();
+    let kind = input.peek()?.kind();
+    if kind != ComponentKind::Number {
+        let lp = if min == 0.0 {
+            &LENGTH_PCT_NON_NEGATIVE
+        } else {
+            &LENGTH_PCT
+        };
+        if let Some(value) = parse_part(lp, input, pool, ctx) {
+            return Some(value);
+        }
+        input.restore(mark);
+    }
+    let numbers = if min == 0.0 {
+        &NUMBER_NON_NEGATIVE
+    } else {
+        &NUMBER_UNBOUNDED
+    };
+    let ExtValue::Number(px) = parse_part(numbers, input, pool, ctx)? else {
+        return None;
+    };
+    if kind != ComponentKind::Function {
+        return Some(ExtValue::Px(clamp_length_px(px)));
+    }
+    let node = CalcNode::Sum(vec![CalcNode::Linear { px, pct: 0.0 }]);
+    Some(ExtValue::LengthPct(LengthPct::Expr(
+        pool.intern_calc_expr(node),
+    )))
 }
 
-static LENGTH_PCT_OR_NUMBER: Syntax = Syntax::Map(
-    &Syntax::OneOf(&[LENGTH_PCT, NUMBER_UNBOUNDED]),
-    number_to_px,
-);
-static LENGTH_PCT_NON_NEG_OR_NUMBER: Syntax = Syntax::Map(
-    &Syntax::OneOf(&[LENGTH_PCT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]),
-    number_to_px,
-);
+fn length_pct_or_number(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    parse_length_pct_or_number(f32::NEG_INFINITY, input, pool, ctx)
+}
+
+fn length_pct_non_neg_or_number(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    parse_length_pct_or_number(0.0, input, pool, ctx)
+}
+
+pub(crate) static LENGTH_PCT_OR_NUMBER: Syntax = Syntax::Custom(length_pct_or_number);
+pub(crate) static LENGTH_PCT_NON_NEG_OR_NUMBER: Syntax =
+    Syntax::Custom(length_pct_non_neg_or_number);
 
 /// `none` or `path(<string>)`, with the path data compiled to commands.
 fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
@@ -136,34 +177,42 @@ static PAINT_ORDER: Syntax = Syntax::FlagSet(&PAINT_ORDER_SPEC);
 
 /// `alignment-baseline` keywords.
 pub(crate) const ALIGNMENT_BASELINES: &[&str] = &[
+    "auto",
     "baseline",
-    "text-bottom",
+    "text-after-edge",
+    "text-before-edge",
     "alphabetic",
     "ideographic",
     "middle",
     "central",
     "hanging",
     "mathematical",
-    "text-top",
 ];
 
 pub static ROWS: &[ExtRow] = rows! {
-    AlignmentBaseline => "baseline", Syntax::Keywords(ALIGNMENT_BASELINES);
+    AlignmentBaseline => "auto", Syntax::Keywords(ALIGNMENT_BASELINES);
     BaselineSource => "auto", Syntax::Keywords(&["auto", "first", "last"]);
     BufferedRendering => "auto", Syntax::Keywords(&["auto", "dynamic", "static"]);
     ClipRule => "nonzero", FILL_RULE;
     ColorInterpolation => "srgb", COLOR_INTERPOLATION;
     ColorInterpolationFilters => "linearrgb", COLOR_INTERPOLATION;
     ColorRendering => "auto", Syntax::Keywords(&["auto", "optimizespeed", "optimizequality"]);
-    Cx => "0px", LENGTH_PCT;
+    Cx => "0px", LENGTH_PCT_OR_NUMBER;
     D => "none", D_PATH;
-    Cy => "0px", LENGTH_PCT;
-    DominantBaseline => "auto", Syntax::OneOf(&[
-        Syntax::Keywords(&["auto", "middle", "text-bottom", "text-top"]),
-        Syntax::Alias(&[
-            ("text-after-edge", "text-bottom"),
-            ("text-before-edge", "text-top"),
-        ]),
+    Cy => "0px", LENGTH_PCT_OR_NUMBER;
+    DominantBaseline => "auto", Syntax::Keywords(&[
+        "auto",
+        "middle",
+        "text-after-edge",
+        "text-before-edge",
+        "alphabetic",
+        "hanging",
+        "central",
+        "ideographic",
+        "mathematical",
+        "use-script",
+        "no-change",
+        "reset-size",
     ]);
     Fill => "rgb(0, 0, 0)", PAINT;
     FillOpacity => "1", SVG_OPACITY;
@@ -175,9 +224,9 @@ pub static ROWS: &[ExtRow] = rows! {
     MarkerMid => "none", URL_OR_NONE;
     MarkerStart => "none", URL_OR_NONE;
     PaintOrder => "normal", PAINT_ORDER;
-    R => "0px", LENGTH_PCT_NON_NEGATIVE;
-    Rx => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEGATIVE]);
-    Ry => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEGATIVE]);
+    R => "0px", LENGTH_PCT_NON_NEG_OR_NUMBER;
+    Rx => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEG_OR_NUMBER]);
+    Ry => "auto", Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEG_OR_NUMBER]);
     ShapeRendering => "auto", Syntax::Keywords(&[
         "auto", "optimizespeed", "crispedges", "geometricprecision",
     ]);
@@ -193,8 +242,8 @@ pub static ROWS: &[ExtRow] = rows! {
     StrokeWidth => "1px", LENGTH_PCT_NON_NEG_OR_NUMBER;
     TextAnchor => "start", Syntax::Keywords(&["start", "middle", "end"]);
     VectorEffect => "none", Syntax::Keywords(&["none", "non-scaling-stroke"]);
-    X => "0px", LENGTH_PCT;
-    Y => "0px", LENGTH_PCT;
+    X => "0px", LENGTH_PCT_OR_NUMBER;
+    Y => "0px", LENGTH_PCT_OR_NUMBER;
 };
 #[cfg(test)]
 mod tests {
@@ -206,10 +255,21 @@ mod tests {
         // Expected texts come from Stylo's ToCss.
         let cases: &[(&str, &str, Option<&str>)] = &[
             ("alignment-baseline", "baseline", Some("baseline")),
-            ("alignment-baseline", "text-bottom", Some("text-bottom")),
+            ("alignment-baseline", "text-bottom", None),
             ("alignment-baseline", "middle", Some("middle")),
-            ("alignment-baseline", "text-top", Some("text-top")),
-            ("alignment-baseline", "auto", None),
+            ("alignment-baseline", "text-top", None),
+            ("alignment-baseline", "auto", Some("auto")),
+            (
+                "alignment-baseline",
+                "text-after-edge",
+                Some("text-after-edge"),
+            ),
+            (
+                "alignment-baseline",
+                "text-before-edge",
+                Some("text-before-edge"),
+            ),
+            ("alignment-baseline", "text-bottom", None),
             ("alignment-baseline", "alphabetic", Some("alphabetic")),
             ("alignment-baseline", "central", Some("central")),
             ("alignment-baseline", "hanging", Some("hanging")),
@@ -242,20 +302,35 @@ mod tests {
             ("cx", "50%", Some("50%")),
             ("cx", "0", Some("0px")),
             ("cx", "-5px", Some("-5px")),
-            ("cx", "5", None),
+            ("cx", "5", Some("5px")),
+            ("cx", "calc(1 + 1)", Some("calc(2px)")),
+            ("cx", "calc(1 + 1%)", None),
             ("cx", "auto", None),
             ("cy", "10px", Some("10px")),
             ("cy", "calc(10px + 50%)", Some("calc(50% + 10px)")),
             ("cy", "0", Some("0px")),
             ("cy", "-2%", Some("-2%")),
-            ("cy", "2", None),
+            ("cy", "2", Some("2px")),
             ("cy", "none", None),
-            ("dominant-baseline", "text-bottom", Some("text-bottom")),
+            ("dominant-baseline", "auto", Some("auto")),
             ("dominant-baseline", "middle", Some("middle")),
-            ("dominant-baseline", "text-top", Some("text-top")),
-            ("dominant-baseline", "text-after-edge", Some("text-bottom")),
-            ("dominant-baseline", "alphabetic", None),
-            ("dominant-baseline", "hanging", None),
+            ("dominant-baseline", "text-bottom", None),
+            ("dominant-baseline", "text-top", None),
+            (
+                "dominant-baseline",
+                "text-after-edge",
+                Some("text-after-edge"),
+            ),
+            (
+                "dominant-baseline",
+                "text-before-edge",
+                Some("text-before-edge"),
+            ),
+            ("dominant-baseline", "alphabetic", Some("alphabetic")),
+            ("dominant-baseline", "hanging", Some("hanging")),
+            ("dominant-baseline", "central", Some("central")),
+            ("dominant-baseline", "use-script", Some("use-script")),
+            ("dominant-baseline", "reset-size", Some("reset-size")),
             ("fill", "none", Some("none")),
             ("fill", "red", Some("rgb(255, 0, 0)")),
             ("fill", "context-fill", Some("context-fill")),
@@ -328,12 +403,13 @@ mod tests {
             ("r", "50%", Some("50%")),
             ("r", "0", Some("0px")),
             ("r", "-5px", None),
-            ("r", "5", None),
+            ("r", "-1", None),
+            ("r", "5", Some("5px")),
             ("rx", "auto", Some("auto")),
             ("rx", "10px", Some("10px")),
             ("rx", "25%", Some("25%")),
             ("rx", "-5px", None),
-            ("rx", "5", None),
+            ("rx", "5", Some("5px")),
             ("ry", "auto", Some("auto")),
             ("ry", "10px", Some("10px")),
             ("ry", "calc(10px + 5%)", Some("calc(5% + 10px)")),
@@ -376,6 +452,8 @@ mod tests {
             ("stroke-dasharray", "1px 2px", Some("1px, 2px")),
             ("stroke-dasharray", "1px, 2px, 3px", Some("1px, 2px, 3px")),
             ("stroke-dasharray", "10% 20%", Some("10%, 20%")),
+            ("stroke-dasharray", "calc(1 + 1)", Some("calc(2px)")),
+            ("stroke-dasharray", "calc(1 + 1%), 2", None),
             ("stroke-dasharray", "-1px", None),
             ("stroke-dasharray", "-1", None),
             ("stroke-dasharray", "1px,", None),
@@ -414,6 +492,7 @@ mod tests {
             ("stroke-width", "4px", Some("4px")),
             ("stroke-width", "4", Some("4px")),
             ("stroke-width", "1", Some("1px")),
+            ("stroke-width", "calc(1 + 1)", Some("calc(2px)")),
             ("stroke-width", "50%", Some("50%")),
             ("stroke-width", "-1px", None),
             ("stroke-width", "-1", None),
@@ -437,12 +516,12 @@ mod tests {
             ("x", "50%", Some("50%")),
             ("x", "0", Some("0px")),
             ("x", "-5px", Some("-5px")),
-            ("x", "5", None),
+            ("x", "5", Some("5px")),
             ("x", "auto", None),
             ("y", "10px", Some("10px")),
             ("y", "calc(10px + 5%)", Some("calc(5% + 10px)")),
             ("y", "-2%", Some("-2%")),
-            ("y", "2", None),
+            ("y", "2", Some("2px")),
             ("y", "none", None),
             ("buffered-rendering", "auto", Some("auto")),
             ("buffered-rendering", "static", Some("static")),

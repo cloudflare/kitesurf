@@ -291,6 +291,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         Font => Spec::Fn(expand_font),
         Flex => Spec::Fn(expand_flex),
         FlexFlow => Spec::Fn(expand_flex_flow),
+        WebkitBorderImage => Spec::Fn(expand_webkit_border_image),
         WebkitColumnBreakAfter => Spec::Fn(expand_webkit_column_break_after),
         WebkitColumnBreakBefore => Spec::Fn(expand_webkit_column_break_before),
         WebkitColumnBreakInside => Spec::Fn(expand_webkit_column_break_inside),
@@ -1796,9 +1797,13 @@ fn expand_webkit_perspective(
         return None;
     }
     let token = tokens[0];
-    let rewritten = crate::values::calc::parse_css_number(token)
+    let number = crate::values::calc::parse_css_number(token)
         .filter(|number| *number >= 0.0 && number.is_finite())
-        .map(|_| format!("{token}px"));
+        .or_else(|| {
+            crate::values::calc::eval_number_constant(token, limits).filter(|number| *number >= 0.0)
+        })
+        .filter(|number| (*number as f32).is_finite());
+    let rewritten = number.map(|number| crate::computed::serialize::fmt_px(number as f32));
     let value = rewritten.as_deref().unwrap_or(token);
     if !longhand_accepts(Perspective, value, limits) {
         return None;
@@ -1861,6 +1866,21 @@ fn expand_border_image(
         BorderImageWidth,
     ];
     expand_nine_piece(tokens, limits, out, &ids, "100%", "1", false)
+}
+/// Legacy `-webkit-border-image`: border-image with a default `fill` slice.
+fn expand_webkit_border_image(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ids = [
+        BorderImageOutset,
+        BorderImageRepeat,
+        BorderImageSlice,
+        BorderImageSource,
+        BorderImageWidth,
+    ];
+    expand_nine_piece(tokens, limits, out, &ids, "100%", "1", true)
 }
 fn expand_mask_box_image(
     tokens: &[&str],
@@ -3267,9 +3287,59 @@ fn is_font_stretch(tok: &str) -> bool {
         ],
     )
 }
+/// System font keywords; each expands to the platform default font.
+fn is_system_font(word: &str) -> bool {
+    crate::ascii::eq_ci_any(
+        word,
+        &[
+            "caption",
+            "icon",
+            "menu",
+            "message-box",
+            "small-caption",
+            "status-bar",
+        ],
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn expand_system_font(out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    push_decls(
+        out,
+        &[
+            (FontStyle, "normal"),
+            (FontVariantCaps, "normal"),
+            (FontVariantLigatures, "normal"),
+            (FontVariantNumeric, "normal"),
+            (FontVariantEastAsian, "normal"),
+            (FontVariantAlternates, "normal"),
+            (FontSizeAdjust, "none"),
+            (FontLanguageOverride, "normal"),
+            (FontKerning, "auto"),
+            (FontOpticalSizing, "auto"),
+            (FontFeatureSettings, "normal"),
+            (FontVariationSettings, "normal"),
+            (FontVariantPosition, "normal"),
+            (FontVariantEmoji, "normal"),
+            (FontWeight, "normal"),
+            (FontWidth, "normal"),
+            (FontSize, "16px"),
+            (LineHeight, "normal"),
+            (FontFamily, "Arial"),
+        ],
+    );
+    Some(())
+}
+
 #[cold]
 #[inline(never)]
 fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    if let [only] = tokens {
+        if is_system_font(only) {
+            return expand_system_font(out);
+        }
+    }
     let (mut style, mut weight, mut caps, mut width, mut normals, mut i) =
         (None, None, false, None, 0u8, 0);
     loop {
@@ -4553,6 +4623,24 @@ mod tests {
                 "normal", "Arial",
             ]
         );
+        assert_eq!(
+            values(Font, "icon"),
+            [
+                "normal", "normal", "normal", "normal", "normal", "normal", "none", "normal",
+                "auto", "auto", "normal", "normal", "normal", "normal", "normal", "normal", "16px",
+                "normal", "Arial",
+            ]
+        );
+        for keyword in [
+            "caption",
+            "menu",
+            "message-box",
+            "small-caption",
+            "status-bar",
+        ] {
+            assert_eq!(values(Font, keyword), values(Font, "icon"), "{keyword}");
+        }
+        assert!(expanded(Font, "icon bold").is_empty());
         assert_eq!(values(Font, "inherit"), ["inherit"; 19]);
         assert_eq!(values(Font, "revert-layer"), ["revert-layer"; 19]);
         assert!(expanded(Font, "italic italic 12px Arial").is_empty());
