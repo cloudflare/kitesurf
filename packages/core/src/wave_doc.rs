@@ -182,12 +182,58 @@ impl PendingFontFace {
     }
 }
 
+/// Distinct node ids: a bitset over arena slots for generation 1, which every first allocation
+/// has, and a small hash set for the other generations a reused slot carries.
+#[derive(Default)]
+struct NodeBits {
+    slots: Vec<u64>,
+    reused: FxHashSet<NodeId>,
+}
+
+impl NodeBits {
+    fn insert(&mut self, id: NodeId) -> bool {
+        if id.generation() != 1 {
+            return self.reused.insert(id);
+        }
+        let slot = id.index() as usize;
+        if self.slots.len() <= slot / 64 {
+            self.slots.resize(slot / 64 + 1, 0);
+        }
+        let mask = 1u64 << (slot % 64);
+        let word = &mut self.slots[slot / 64];
+        let is_new = *word & mask == 0;
+        *word |= mask;
+        is_new
+    }
+
+    fn contains(&self, id: NodeId) -> bool {
+        if id.generation() != 1 {
+            return self.reused.contains(&id);
+        }
+        let slot = id.index() as usize;
+        self.slots
+            .get(slot / 64)
+            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+    }
+
+    fn extend(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        for node in nodes {
+            self.insert(node);
+        }
+    }
+
+    /// Drop every id and its storage, so an idle document holds nothing for it.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Distinct nodes in the order they were added. Damage piles up until a frame reads it, and a
 /// theme switch adds every element, so a membership test must not search the list.
 #[derive(Default)]
 pub struct NodeLog {
     order: Vec<NodeId>,
-    seen: FxHashSet<NodeId>,
+    seen: NodeBits,
 }
 
 impl NodeLog {
@@ -200,7 +246,7 @@ impl NodeLog {
     }
 
     fn has(&self, node: NodeId) -> bool {
-        self.seen.contains(&node)
+        self.seen.contains(node)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1170,7 +1216,7 @@ impl WaveDoc {
         }
         // Only the changed element itself is dirty. Those that match, follow or inherit from it
         // get new styles as well, and the oldest style of each is the one on screen.
-        let mut compared = FxHashSet::with_capacity_and_hasher(restyled.len(), Default::default());
+        let mut compared = NodeBits::default();
         for (id, old_all) in &restyled {
             let id = *id;
             if !compared.insert(id) {
@@ -1339,7 +1385,7 @@ impl WaveDoc {
         let layout_from_style_only = marked.clone().next().is_some()
             && !has_untracked_mutation
             && !effects_need_layout
-            && marked.all(|id| explained.contains(id))
+            && marked.all(|id| explained.contains(*id))
             && !damage.contains(Damage::COUNTERS)
             && !damage.contains(Damage::SLOTS)
             && !layout_style_changed
@@ -5072,5 +5118,56 @@ mod tests {
             panic!("a PNG header is a raster");
         };
         assert_eq!((*width, *height), (9000, 9000));
+    }
+
+    fn node(index: u32, generation: u8) -> NodeId {
+        NodeId::from_parts(index, generation).expect("a small index")
+    }
+
+    #[test]
+    fn node_log_keeps_order_and_drops_duplicates() {
+        let mut log = NodeLog::default();
+        log.extend(vec![
+            node(3, 1),
+            node(1, 1),
+            node(3, 1),
+            node(2, 1),
+            node(1, 1),
+        ]);
+        assert_eq!(&*log, &[node(3, 1), node(1, 1), node(2, 1)]);
+        assert!(log.has(node(2, 1)));
+        assert!(!log.has(node(4, 1)));
+        assert!(!log.has(node(3, 2)));
+    }
+
+    #[test]
+    fn node_log_clear_forgets_every_node_and_its_storage() {
+        let mut log = NodeLog::default();
+        log.extend(vec![node(1, 1), node(70, 1), node(1, 2)]);
+        log.clear();
+        assert!(log.is_empty());
+        assert!(!log.has(node(1, 1)));
+        assert!(!log.has(node(1, 2)));
+        assert!(log.seen.slots.is_empty());
+        assert!(log.seen.reused.is_empty());
+        log.extend(vec![node(1, 1)]);
+        assert_eq!(&*log, &[node(1, 1)]);
+    }
+
+    #[test]
+    fn a_reused_slot_with_a_new_generation_is_a_new_node() {
+        let mut log = NodeLog::default();
+        log.extend(vec![
+            node(5, 1),
+            node(5, 2),
+            node(5, 2),
+            node(5, 1),
+            node(5, 3),
+        ]);
+        assert_eq!(&*log, &[node(5, 1), node(5, 2), node(5, 3)]);
+        assert!(log.has(node(5, 1)));
+        assert!(log.has(node(5, 2)));
+        assert!(log.has(node(5, 3)));
+        assert!(!log.has(node(5, 4)));
     }
 }
