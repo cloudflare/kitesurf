@@ -435,7 +435,7 @@ fn import_subtree_translates_attribute_names_between_documents() {
     let node = dest.resolve_node_id(copied[0]).expect("copied node");
     let doc = dest.doc_for_test().borrow();
     assert_eq!(
-        doc.attr(node, &html5ever::local_name!("data-x")),
+        doc.attr(node, &html5ever::LocalName::from("data-x")),
         Some("one")
     );
     assert_eq!(doc.attr(node, &html5ever::local_name!("class")), None);
