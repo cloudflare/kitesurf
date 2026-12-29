@@ -140,8 +140,10 @@ fn check_samples(samples: &[(usize, usize)]) -> Result<(), String> {
 }
 
 fn measure(css: &str, dom: &TestDom) -> Result<usize, String> {
-    let mut config = SandConfig::default();
-    config.limits = GROWTH_LIMITS;
+    let config = SandConfig {
+        limits: GROWTH_LIMITS,
+        ..SandConfig::default()
+    };
     let media = DefaultMediaEnv::default();
     let result = catch_unwind(AssertUnwindSafe(|| {
         with_work_limit(WORK_LIMIT, || {
