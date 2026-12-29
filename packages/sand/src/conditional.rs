@@ -490,7 +490,10 @@ fn eval_media_condition(
         return MediaCond::Invalid;
     };
     let inner = inner.trim_ascii();
-    if inner.starts_with('(') || take_word(inner, "not").is_some() {
+    if inner.starts_with('(')
+        || take_word(inner, "not").is_some()
+        || combination_parts(inner).is_some()
+    {
         return eval_media_condition(inner, media, limits, depth + 1, true);
     }
     if let Some(colon) = inner.find(':') {
@@ -1168,6 +1171,17 @@ mod tests {
         assert!(eval("(scripting: enabled)"));
         assert!(!eval("(update: bogus)"));
         assert!(!eval("(prefers-contrast)"));
+    }
+
+    #[test]
+    fn boolean_and_general_enclosed_media_conditions() {
+        let limits = crate::limits::StyleLimits::default();
+        let media = crate::dom::DefaultMediaEnv::default();
+        let eval = |query: &str| eval_media_query_list(query, &media, &limits);
+        assert!(eval("(orientation)"));
+        assert!(eval("(prefers-color-scheme)"));
+        assert!(!eval("(prefers-reduced-motion)"));
+        assert!(eval("(foo(1) or (min-width: 1px))"));
     }
 
     #[test]
