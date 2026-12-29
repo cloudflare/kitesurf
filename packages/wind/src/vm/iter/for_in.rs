@@ -495,10 +495,12 @@ fn for_in_start_fast(vm: &mut Vm, pin: Pin, dst: u8, src: u8) -> bool {
     if vm.global_object == Some(id) {
         return false;
     }
-    let plain_kind = matches!(kind, ObjectKind::Ordinary | ObjectKind::NativeFn)
-        || (kind == ObjectKind::Closure
-            && ((word3 as u16) & crate::builtins::object::CLOSURE_META_FLAG != 0
-                || shape == ShapeId::EMPTY));
+    let plain_kind = matches!(
+        kind,
+        ObjectKind::Ordinary | ObjectKind::DomNode | ObjectKind::NativeFn
+    ) || (kind == ObjectKind::Closure
+        && ((word3 as u16) & crate::builtins::object::CLOSURE_META_FLAG != 0
+            || shape == ShapeId::EMPTY));
     if elements.is_none() && plain_kind && shape.is_dynamic() {
         let epoch = vm.heap.shapes.global_proto_epoch_u32();
         let Some((list, elems_id, first)) = vm.name_lists.find_for_in(shape, proto, epoch) else {

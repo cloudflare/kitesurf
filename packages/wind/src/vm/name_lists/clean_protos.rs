@@ -109,7 +109,7 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     }
     let header = vm.heap.header(proto_id);
     let ok_kind = if is_obj {
-        header.kind == ObjectKind::Ordinary && header.proto.is_none()
+        header.kind.is_ordinary_like() && header.proto.is_none()
     } else if is_fn {
         header.kind == ObjectKind::NativeFn && header.proto == vm.intrinsics.object_proto
     } else {
@@ -349,7 +349,7 @@ fn check_no_desc_fields(vm: &Vm, start: ObjectId, fields: &[Atom; 6]) -> bool {
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        if header.kind != ObjectKind::Ordinary
+        if !header.kind.is_ordinary_like()
             || header.shape == ShapeId::PROXY
             || vm.global_object == Some(id)
         {

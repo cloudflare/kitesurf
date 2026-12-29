@@ -60,7 +60,10 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
         return Value::EMPTY;
     };
-    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if (kind != ObjectKind::Ordinary as u8 && kind != ObjectKind::DomNode as u8)
+        || word1 as u32 != 0
+    {
         return Value::EMPTY;
     }
     let shape = ShapeId(word0 as u32);
@@ -202,7 +205,10 @@ fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
         return None;
     }
     let (word0, word1, word3) = vm.heap.array_header_words(id)?;
-    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if (kind != ObjectKind::Ordinary as u8 && kind != ObjectKind::DomNode as u8)
+        || word1 as u32 != 0
+    {
         return None;
     }
     let shape = ShapeId(word0 as u32);
@@ -554,7 +560,7 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         .elements
         .and_then(|raw| vm.heap.elements.get(raw))
         .is_some_and(|elements| !elements.is_empty());
-    if header.kind != ObjectKind::Ordinary || has_elements {
+    if !header.kind.is_ordinary_like() || has_elements {
         return Ok(None);
     }
     if header.shape == ShapeId::EMPTY {
@@ -777,9 +783,9 @@ pub(crate) fn assign_empty_plain(vm: &mut Vm, dest: ObjectId, source: ObjectId) 
     }
     let src = vm.heap.header(source);
     let dst = vm.heap.header(dest);
-    if src.kind != ObjectKind::Ordinary
+    if !src.kind.is_ordinary_like()
         || src.elements.is_some()
-        || dst.kind != ObjectKind::Ordinary
+        || !dst.kind.is_ordinary_like()
         || dst.flags != FLAG_EXTENSIBLE
         || dst.elements.is_some()
         || dst.shape != ShapeId::EMPTY

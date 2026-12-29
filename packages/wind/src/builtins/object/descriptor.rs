@@ -207,7 +207,7 @@ fn read_plain_desc(vm: &mut Vm, id: ObjectId, detailed: bool) -> Option<R<Desc>>
         return None;
     }
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
+    if !header.kind.is_ordinary_like()
         || header.elements.is_some()
         || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
     {
@@ -325,7 +325,7 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
         return None;
     }
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
+    if !header.kind.is_ordinary_like()
         || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
         || crate::vm::property_cold::atom_index(vm, atom).is_some()
         || (header.shape != ShapeId::EMPTY && vm.heap.shapes.lookup(header.shape, atom).is_some())

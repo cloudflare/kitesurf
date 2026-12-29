@@ -241,7 +241,9 @@ pub(crate) fn fast_pic_set(
     if word3 & u64::from(FLAG_EXTENSIBLE) == 0 {
         return false;
     }
-    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
+    let object_kind = ((word3 >> 16) & 0xFF) as u8;
+    if object_kind != ObjectKind::Ordinary as u8
+        && object_kind != ObjectKind::DomNode as u8
         && !allows_fast_transition_raw(vm, word3, atom)
     {
         return false;
@@ -304,7 +306,8 @@ fn fast_transition_set(
     if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
         return false;
     }
-    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8 {
+    let object_kind = ((word3 >> 16) & 0xFF) as u8;
+    if object_kind != ObjectKind::Ordinary as u8 && object_kind != ObjectKind::DomNode as u8 {
         let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
         debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
         if !allows_fast_transition_raw(vm, word3, atom) {
@@ -440,8 +443,7 @@ fn set_elsewhere(
 fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defines: bool) -> bool {
     let header = vm.heap.header(id);
     let checked = FLAG_EXTENSIBLE | FLAG_IS_PROTO;
-    let plain =
-        header.kind == ObjectKind::Ordinary || (header.kind == ObjectKind::Array && !defines);
+    let plain = header.kind.is_ordinary_like() || (header.kind == ObjectKind::Array && !defines);
     if header.shape != cache.shape || header.flags & checked != FLAG_EXTENSIBLE || !plain {
         return false;
     }
@@ -463,7 +465,7 @@ fn add_outside(vm: &mut Vm, cache: InlineCache, id: ObjectId, value: Value, defi
 /// path on a changed value so the epoch bumps, and the global object must sync its binding.
 fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT || is_global(vm, id) {
+    if !header.kind.is_ordinary_like() || header.shape != ShapeId::DICT || is_global(vm, id) {
         return false;
     }
     if header.elements.is_some() && super::property_cold::atom_index(vm, atom).is_some() {
@@ -504,8 +506,7 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
 /// An assignment to the global object also has to reach the binding of that name.
 fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_IS_PROTO != 0 || is_global(vm, id)
-    {
+    if !header.kind.is_ordinary_like() || header.flags & FLAG_IS_PROTO != 0 || is_global(vm, id) {
         return false;
     }
     match place(vm, header.shape, atom) {

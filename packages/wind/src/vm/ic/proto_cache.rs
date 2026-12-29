@@ -543,14 +543,16 @@ pub(crate) fn accessor_target_at(
     pair_base: u32,
     is_setter: bool,
 ) -> Option<crate::vm::call::Target> {
-    if header.kind != ObjectKind::Ordinary
+    if !header.kind.is_ordinary_like()
         && (computes_properties(header) || creates_on_first_use(vm, header, atom))
     {
         return None;
     }
     let getters = vm.proto_cache.getters.as_deref()?;
     if header.shape == ShapeId::DICT {
-        return (header.kind == ObjectKind::Ordinary)
+        return header
+            .kind
+            .is_ordinary_like()
             .then(|| probe_own_accessor(vm, getters, id, atom, is_setter))
             .flatten();
     }
@@ -592,7 +594,7 @@ pub(crate) fn record_accessor(
         return None;
     }
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
+    if !header.kind.is_ordinary_like()
         && (computes_properties(header) || creates_on_first_use(vm, header, atom))
     {
         return None;
@@ -601,7 +603,7 @@ pub(crate) fn record_accessor(
         return None;
     }
     let (holder, epoch, flags) = if header.shape == ShapeId::DICT {
-        if header.kind != ObjectKind::Ordinary || atom == vm.atom_prototype {
+        if !header.kind.is_ordinary_like() || atom == vm.atom_prototype {
             return None;
         }
         let dict = vm.heap.dicts.get_raw(header.aux)?;

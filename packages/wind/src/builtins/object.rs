@@ -497,7 +497,7 @@ pub(super) fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKin
     };
     let header = vm.heap.header(id);
     if let KeyKind::Atom(atom) = key
-        && header.kind == ObjectKind::Ordinary
+        && header.kind.is_ordinary_like()
         && !is_proxy_header(header)
         && vm.global_object != Some(id)
         && (header.elements.is_none() || crate::vm::property_cold::atom_index(vm, atom).is_none())

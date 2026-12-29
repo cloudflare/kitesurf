@@ -370,7 +370,8 @@ fn eval_trivial(
             shape,
             offset,
         } => {
-            if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+            let kind = (word3 >> 16) & 0xFF;
+            if kind != ObjectKind::Ordinary as u64 && kind != ObjectKind::DomNode as u64 {
                 return Value::EMPTY;
             }
             let id_shape = ShapeId(word0 as u32);
@@ -465,7 +466,8 @@ fn eval_proto(
         };
         let mut found = None;
         if word0 as u32 == ShapeId::DICT.0 {
-            if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 {
+            let kind = (word3 >> 16) & 0xFF;
+            if kind != ObjectKind::Ordinary as u64 && kind != ObjectKind::DomNode as u64 {
                 return Value::EMPTY;
             }
             let set = proto_cache::getter_set(id.raw(), atom);

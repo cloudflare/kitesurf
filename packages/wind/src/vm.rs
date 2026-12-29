@@ -767,6 +767,40 @@ impl Vm {
         Value::from_object(id)
     }
 
+    /// Allocates a 32-byte `Class0` wrapper with opaque embedder `payload`.
+    /// The payload is never traced and is preserved across property transitions.
+    pub fn alloc_dom_node(&mut self, payload: u64, proto: Option<ObjectId>) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::DomNode);
+        header.payload = payload;
+        header.proto = proto;
+        self.rooted_alloc_object(SlabClass::Class0, header)
+    }
+
+    /// Returns the opaque embedder payload of `id` when it is a `DomNode`.
+    /// Non-DOM objects return `None` without exposing kind-specific payloads.
+    pub fn dom_node_payload(&self, id: ObjectId) -> Option<u64> {
+        let header = self.heap.header(id);
+        (header.kind == ObjectKind::DomNode).then_some(header.payload)
+    }
+
+    /// Returns the embedder aux word of `id` when it is a `DomNode`.
+    /// Non-DOM objects return `None` so callers cannot misread other aux fields.
+    pub fn dom_node_aux(&self, id: ObjectId) -> Option<u32> {
+        let header = self.heap.header(id);
+        (header.kind == ObjectKind::DomNode).then_some(header.aux_u32)
+    }
+
+    /// Writes the embedder aux word of `id` when it is a `DomNode`.
+    /// Ignores other kinds and needs no write barrier since `aux_u32` is non-GC.
+    pub fn set_dom_node_aux(&mut self, id: ObjectId, aux: u32) {
+        let mut header = self.heap.header(id);
+        if header.kind != ObjectKind::DomNode {
+            return;
+        }
+        header.aux_u32 = aux;
+        self.heap.set_header(id, &header);
+    }
+
     /// Allocates an object cell after snapshotting VM roots for `gc_zeal`.
     #[inline]
     pub(crate) fn rooted_alloc_object(&mut self, class: SlabClass, header: ObjHeader) -> ObjectId {
@@ -1311,3 +1345,5 @@ mod safety_tests;
 mod exotic_dict_tests;
 #[cfg(test)]
 mod security_budget_tests;
+#[cfg(test)]
+mod dom_node_tests;

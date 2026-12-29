@@ -31,6 +31,7 @@ pub(crate) use filtered::{FilteredEdges, revisit_generators};
 
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
+const PLAIN_DOM: u64 = (ObjectKind::DomNode as u64) << 16;
 const PLAIN_ARRAY_MASK: u64 =
     (0xFF << 16) | (0xFF << 24) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ARRAY: u64 = (ObjectKind::Array as u64) << 16;
@@ -792,7 +793,9 @@ fn scan_marked_object<const FULL: bool>(
         work.wake_slow(Value::from_object(id));
         *has_waiting = work.has_waiting();
     }
-    if (word1 as u32) == 0 && (word3 & PLAIN_MASK) == PLAIN_ORDINARY {
+    if (word1 as u32) == 0
+        && ((word3 & PLAIN_MASK) == PLAIN_ORDINARY || (word3 & PLAIN_MASK) == PLAIN_DOM)
+    {
         let aux = (word1 >> 32) as u32;
         if aux == 0 || (word0 as u32) != ShapeId::DICT.0 {
             *visited += 1;
