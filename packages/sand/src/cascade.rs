@@ -725,6 +725,7 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
         container_height: media.viewport_height(),
         sibling_index: 1,
         sibling_count: 1,
+        element_id: 0,
         dark_mode: media.prefers_dark_color_scheme(),
         root_font_size: fonts.root_font_size(),
         ch_ratio: fonts.ch_ratio(),
@@ -1382,6 +1383,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     fn env_with_container(&self, node: NodeId, known_siblings: Option<(u32, u32)>) -> ResolveEnv {
         let mut env = self.env;
+        env.element_id = node.0;
         if let Some((index, count)) = known_siblings {
             env.sibling_index = index;
             env.sibling_count = count;
@@ -3812,11 +3814,14 @@ struct DeclFuncs {
     /// sibling-index() or sibling-count().
     sibling: bool,
     attr: bool,
+    /// random().
+    random: bool,
 }
 
 /// Whether a declaration text calls sibling-index() or sibling-count().
 fn contains_sibling_func(text: &str) -> bool {
-    scan_decl_funcs(text).sibling
+    let funcs = scan_decl_funcs(text);
+    funcs.sibling || funcs.random
 }
 
 /// Finds the functions of `DeclFuncs` in one pass over the `(` bytes of `text`.
@@ -3824,6 +3829,7 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
     const INDEX: &[u8] = b"sibling-index(";
     const COUNT: &[u8] = b"sibling-count(";
     const ATTR: &[u8] = b"attr(";
+    const RANDOM: &[u8] = b"random(";
     let bytes = text.as_bytes();
     let mut found = DeclFuncs::default();
     let mut from = ATTR.len() - 1;
@@ -3834,6 +3840,10 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
         match bytes[paren - 1] | 0x20 {
             b'r' => {
                 found.attr |= bytes[paren + 1 - ATTR.len()..=paren].eq_ignore_ascii_case(ATTR);
+            }
+            b'm' if paren + 1 >= RANDOM.len() => {
+                let window = &bytes[paren + 1 - RANDOM.len()..=paren];
+                found.random |= window.eq_ignore_ascii_case(RANDOM);
             }
             b'x' | b't' if paren + 1 >= INDEX.len() => {
                 let window = &bytes[paren + 1 - INDEX.len()..=paren];
@@ -3861,6 +3871,7 @@ fn find_escaped_funcs(bytes: &[u8], found: &mut DeclFuncs) {
         };
         let name = crate::syntax::tokenizer::unescape_css(raw);
         found.attr |= name.eq_ignore_ascii_case("attr");
+        found.random |= name.eq_ignore_ascii_case("random");
         found.sibling |= name.eq_ignore_ascii_case("sibling-index")
             || name.eq_ignore_ascii_case("sibling-count");
     }
@@ -6866,6 +6877,27 @@ mod tests {
             assert_eq!(computed(&styles, node).width, LengthPctAuto::Px(px));
             assert_eq!(computed(&styles, node).height, LengthPctAuto::Px(30.0));
         }
+    }
+
+    #[test]
+    fn random_styles_are_stable_and_differ_per_element() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let first = element(&mut dom, parent, "span", &[]);
+        let second = element(&mut dom, parent, "span", &[]);
+        let css = "span { width: random(1px, 100px); }";
+        let styles = resolve(&dom, "", &[css]);
+        let a = computed(&styles, first).width;
+        let b = computed(&styles, second).width;
+        assert_ne!(a, b);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let mut restyled = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        restyle_subtree(&dom, first, &mut restyled, &media, &fonts, &index, &config);
+        assert_eq!(computed(&restyled, first).width, a);
     }
 
     #[test]

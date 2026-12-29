@@ -472,15 +472,21 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
             out.push(')');
         }
         CalcNode::Call { kind, operands } => {
-            let (head, sep) = match kind {
-                CalcCall::Mul => ("calc(", " * "),
-                CalcCall::Sign => ("sign(", ", "),
-                CalcCall::Mod => ("mod(", ", "),
-                CalcCall::Rem => ("rem(", ", "),
-                CalcCall::Hypot => ("hypot(", ", "),
+            let (head, sep, skip) = match kind {
+                CalcCall::Mul => ("calc(", " * ", 0),
+                CalcCall::Sign => ("sign(", ", ", 0),
+                CalcCall::Mod => ("mod(", ", ", 0),
+                CalcCall::Rem => ("rem(", ", ", 0),
+                CalcCall::Hypot => ("hypot(", ", ", 0),
+                CalcCall::Random => ("random(fixed ", ", ", 1),
             };
             out.push_str(head);
-            for (i, item) in operands.iter().enumerate() {
+            if skip == 1 {
+                if let Some(CalcNode::Linear { px, .. }) = operands.first() {
+                    push_num(out, *px);
+                }
+            }
+            for (i, item) in operands.iter().skip(skip).enumerate() {
                 if i > 0 {
                     out.push_str(sep);
                 }

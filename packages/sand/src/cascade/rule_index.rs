@@ -2156,7 +2156,7 @@ impl Builder<'_> {
                     let value = raw.value_span.slice(src);
                     // A property name never calls sibling-index() or sibling-count().
                     let funcs = scan_decl_funcs(value);
-                    sibling_func |= funcs.sibling;
+                    sibling_func |= funcs.sibling || funcs.random;
                     custom.may_call_attr = funcs.attr;
                     expand_raw_decl_into(
                         name,
@@ -2183,7 +2183,7 @@ impl Builder<'_> {
                     &mut custom,
                 );
                 let len = (out.len() as u32).saturating_sub(start);
-                self.index.has_sibling_func |= len > 0 && funcs.sibling;
+                self.index.has_sibling_func |= len > 0 && (funcs.sibling || funcs.random);
                 len
             }
         };
@@ -2792,7 +2792,7 @@ impl Builder<'_> {
             *entry = (hash, start, end);
         }
         let funcs = scan_decl_funcs(decl_text);
-        self.index.has_sibling_func |= funcs.sibling;
+        self.index.has_sibling_func |= funcs.sibling || funcs.random;
         self.raw_reads_attr = funcs.attr;
         if funcs.attr {
             crate::values::attr::append_names(decl_text, &mut self.index.decl_attr_names);

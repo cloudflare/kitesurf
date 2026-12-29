@@ -138,6 +138,8 @@ pub struct EvalContext {
     pub line_height: f32,
     pub sibling_index: u32,
     pub sibling_count: u32,
+    pub element_id: u32,
+    pub random_property: u32,
     pub ch_ratio: f32,
     pub ex_ratio: f32,
     pub ic_ratio: f32,
@@ -162,6 +164,8 @@ impl Default for EvalContext {
             line_height: 19.2,
             sibling_index: 1,
             sibling_count: 1,
+            element_id: 0,
+            random_property: 0,
             ch_ratio: 0.5,
             ex_ratio: 0.5,
             ic_ratio: 1.0,
@@ -346,6 +350,7 @@ pub enum CalcCall {
     Rem,
     Hypot,
     Mul,
+    Random,
 }
 
 /// A basis-dependent length expression for min()/max()/clamp() over px and percentages.
@@ -631,6 +636,13 @@ fn resolve_call(kind: CalcCall, operands: &[CalcNode], basis_px: f32, size_px: f
             sum.sqrt() as f32
         }
         CalcCall::Mul => at(0) * at(1),
+        CalcCall::Random => {
+            let base = f64::from(at(0));
+            let min = f64::from(at(1));
+            let max = f64::from(at(2));
+            let step = (operands.len() > 3).then(|| f64::from(at(3)));
+            random_value(base, min, max, step) as f32
+        }
     }
 }
 
@@ -1174,6 +1186,7 @@ enum FuncKind {
     Abs,
     Sign,
     Progress,
+    Random,
     CalcSize,
     Sin,
     Cos,
@@ -1244,6 +1257,8 @@ ci_lookup!(
         DOWN = "down" => Tok::Kw("down"),
         TO_ZERO = "to-zero" => Tok::Kw("to-zero"),
         AUTO = "auto" => Tok::Kw("auto"),
+        FIXED = "fixed" => Tok::Kw("fixed"),
+        ELEMENT_SCOPED = "element-scoped" => Tok::Kw("element-scoped"),
         ANY = "any" => Tok::Kw("any"),
         SIZE = "size" => Tok::Kw("size"),
         CONTENT = "content" => Tok::Kw("content"),
@@ -1307,6 +1322,7 @@ ci_lookup!(
         ABS = "abs" => FuncKind::Abs,
         SIGN = "sign" => FuncKind::Sign,
         PROGRESS = "progress" => FuncKind::Progress,
+        RANDOM = "random" => FuncKind::Random,
         ANCHOR = "anchor" => FuncKind::Anchor,
     ];
     |name| match ci_eq_any(
@@ -1632,6 +1648,7 @@ pub(crate) fn needs_element_context(text: &str) -> bool {
     text.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
         crate::ascii::eq_ci(word, "sibling")
             || crate::ascii::eq_ci(word, "anchor")
+            || crate::ascii::eq_ci(word, "random")
             || matches!(parse_unit(word), Some(unit) if !is_fixed_unit(unit))
     })
 }
@@ -2347,6 +2364,139 @@ fn eval_sign(args: Vec<Quantity>) -> Option<Quantity> {
     }
 }
 
+enum RandomKey {
+    Default,
+    Named(Box<str>),
+    Fixed(f64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RandomKind {
+    Num,
+    Angle,
+    Time,
+    Len,
+}
+
+fn hash_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn random_base(ctx: &EvalContext, key: &RandomKey) -> f64 {
+    match key {
+        RandomKey::Fixed(value) => {
+            let value = value.clamp(0.0, 1.0);
+            if value == 1.0 {
+                f64::from(f32::from_bits(1.0f32.to_bits() - 1))
+            } else {
+                value
+            }
+        }
+        RandomKey::Default | RandomKey::Named(_) => {
+            let seed = (u64::from(ctx.element_id) << 32) | u64::from(ctx.random_property);
+            let hash = match key {
+                RandomKey::Named(name) => {
+                    let mut h = seed;
+                    for &byte in name.as_bytes() {
+                        h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3);
+                    }
+                    hash_u64(h)
+                }
+                _ => hash_u64(seed),
+            };
+            (hash >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+}
+
+fn random_value(base: f64, min: f64, max: f64, step: Option<f64>) -> f64 {
+    if !(max > min) {
+        return min;
+    }
+    let mut value = min + base * (max - min);
+    if let Some(step) = step {
+        if step > 0.0 {
+            value = min + ((value - min) / step).round() * step;
+        }
+    }
+    value
+}
+
+fn random_kind(q: &Quantity) -> Option<RandomKind> {
+    match q {
+        Quantity::Scalar(Dim::Num, _) => Some(RandomKind::Num),
+        Quantity::Scalar(Dim::Angle, _) => Some(RandomKind::Angle),
+        Quantity::Scalar(Dim::Time, _) => Some(RandomKind::Time),
+        Quantity::Len { .. } => Some(RandomKind::Len),
+        Quantity::Expr(node) if !node.is_number_expr() => Some(RandomKind::Len),
+        _ => None,
+    }
+}
+
+fn eval_random(ctx: &EvalContext, key: RandomKey, args: Vec<Quantity>) -> Option<Quantity> {
+    if args.len() < 2 || args.len() > 3 {
+        return None;
+    }
+    let kind = random_kind(args.first()?)?;
+    if !args.iter().all(|q| random_kind(q) == Some(kind)) {
+        return None;
+    }
+    let base = random_base(ctx, &key);
+    if kind == RandomKind::Len {
+        let all_px = args
+            .iter()
+            .all(|q| matches!(q, Quantity::Len { pct: 0.0, .. }));
+        let all_pct = args
+            .iter()
+            .all(|q| matches!(q, Quantity::Len { px: 0.0, .. }));
+        if all_px || all_pct {
+            let mut prov = Provenance(0);
+            let mut values = [0.0; 3];
+            for (i, q) in args.iter().enumerate() {
+                let Quantity::Len { px, pct, prov: p } = q else {
+                    return None;
+                };
+                values[i] = if all_px { *px } else { *pct };
+                prov = prov.union(*p);
+            }
+            let step = (args.len() == 3).then_some(values[2]);
+            let result = random_value(base, values[0], values[1], step);
+            return if all_px {
+                len_with(result, 0.0, prov)
+            } else {
+                len_with(0.0, result, prov)
+            };
+        }
+        let mut operands = Vec::with_capacity(args.len() + 1);
+        operands.push(linear_node(base, 0.0)?);
+        for q in args {
+            operands.push(to_node(q)?);
+        }
+        return Some(Quantity::Expr(Box::new(CalcNode::Call {
+            kind: CalcCall::Random,
+            operands,
+        })));
+    }
+    let mut values = [0.0; 3];
+    for (i, q) in args.iter().enumerate() {
+        let Quantity::Scalar(_, v) = q else {
+            return None;
+        };
+        values[i] = *v;
+    }
+    let step = (args.len() == 3).then_some(values[2]);
+    let result = random_value(base, values[0], values[1], step);
+    let dim = match kind {
+        RandomKind::Num => Dim::Num,
+        RandomKind::Angle => Dim::Angle,
+        _ => Dim::Time,
+    };
+    scalar(dim, result)
+}
+
 fn progress_quantity(args: &[Quantity]) -> Option<Quantity> {
     let [a, b, c] = args else {
         return None;
@@ -2898,8 +3048,53 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
+    fn call_random(&mut self, depth: usize) -> Option<Quantity> {
+        let key = match self.peek()? {
+            Tok::Kw("fixed") | Tok::Kw("auto") | Tok::Kw("element-scoped") | Tok::Dashed(..) => {
+                let key = self.parse_random_key()?;
+                self.eat(b',')?;
+                key
+            }
+            _ => RandomKey::Default,
+        };
+        let mut args = Vec::new();
+        self.parse_args(depth, &mut args)?;
+        eval_random(self.ctx, key, args)
+    }
+
+    fn parse_random_key(&mut self) -> Option<RandomKey> {
+        match self.peek()? {
+            Tok::Kw("fixed") => {
+                self.bump()?;
+                let Tok::Num(value, None) = self.peek()? else {
+                    return None;
+                };
+                if !(0.0..=1.0).contains(&value) {
+                    return None;
+                }
+                self.bump()?;
+                Some(RandomKey::Fixed(value))
+            }
+            Tok::Kw("auto") | Tok::Kw("element-scoped") => {
+                self.bump()?;
+                Some(RandomKey::Default)
+            }
+            Tok::Dashed(start, end) => {
+                self.bump()?;
+                let name = self.input.get(start as usize..end as usize)?;
+                if matches!(self.peek(), Some(Tok::Kw("element-scoped"))) {
+                    self.bump()?;
+                }
+                Some(RandomKey::Named(name.into()))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
     fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
         match kind {
+            FuncKind::Random => self.call_random(depth),
             FuncKind::Anchor if self.anchors.anchor => self.call_anchor(depth),
             FuncKind::AnchorSize if self.anchors.anchor_size => self.call_anchor_size(depth),
             FuncKind::Anchor | FuncKind::AnchorSize => None,
@@ -3208,6 +3403,39 @@ mod tests {
         assert_eq!(sample("rem(50%, 10px)", 784.0), 2.0);
         assert_eq!(sample("calc(1px * sign(50% - 10px))", 784.0), 1.0);
         assert_eq!(parse_length_or_pct("sign(50% - 10px)", &c, &l), None);
+    }
+
+    #[test]
+    fn random_matches_bounds_steps_and_element_seeds() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        for (input, expected) in [
+            ("random(fixed 0.5, 10px, 20px)", px(15.0)),
+            ("random(fixed 0, 1px, 2px)", px(1.0)),
+            ("random(fixed 1, 1px, 2px)", px(2.0)),
+            ("random(fixed 0.5, 1px, 10px, 4px)", px(5.0)),
+            ("random(fixed 0.5, 1px, 10px, 5px)", px(6.0)),
+            ("random()", None),
+            ("random(1)", None),
+            ("random(1px, 10)", None),
+            ("random(1, 10, 2px)", None),
+            ("random(element-shared, 1px, 2px)", None),
+        ] {
+            assert_eq!(eval_calc(input, &c, &l), expected, "{input}");
+        }
+        let first = EvalContext {
+            element_id: 1,
+            random_property: 1,
+            ..c
+        };
+        let second = EvalContext {
+            element_id: 2,
+            random_property: 1,
+            ..c
+        };
+        let one = eval_calc("random(1px, 100px)", &first, &l);
+        assert_eq!(eval_calc("random(1px, 100px)", &first, &l), one);
+        assert_ne!(eval_calc("random(1px, 100px)", &second, &l), one);
+        assert!(matches!(one, Some(ResolvedLengthPct::Px(v)) if (1.0..=100.0).contains(&v)));
     }
 
     #[test]

@@ -118,6 +118,7 @@ pub struct ResolveEnv {
     pub container_height: f32,
     pub sibling_index: u32,
     pub sibling_count: u32,
+    pub element_id: u32,
     pub dark_mode: bool,
     pub root_font_size: f32,
     pub ch_ratio: f32,
@@ -582,12 +583,11 @@ impl<'s> ApplyState<'s> {
         font_size: f32,
         env: ResolveEnv,
         limits: &'a StyleLimits,
+        prop: PropertyId,
     ) -> ValueCtx<'a> {
-        ValueCtx {
-            eval: self.eval_ctx(font_size, env),
-            env,
-            limits,
-        }
+        let mut eval = self.eval_ctx(font_size, env);
+        eval.random_property = prop as u32;
+        ValueCtx { eval, env, limits }
     }
 
     fn eval_ctx(&self, font_size: f32, env: ResolveEnv) -> EvalContext {
@@ -602,6 +602,8 @@ impl<'s> ApplyState<'s> {
             writing_mode: self.box_style.writing_mode,
             sibling_index: env.sibling_index,
             sibling_count: env.sibling_count,
+            element_id: env.element_id,
+            random_property: 0,
             line_height: self
                 .box_style
                 .line_height_px(self.effective_zoom)
@@ -1746,7 +1748,7 @@ fn decide_main_raw<'a>(
         }
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
-    let ctx = state.value_ctx(state.box_style.font_size, env, limits);
+    let ctx = state.value_ctx(state.box_style.font_size, env, limits, physical);
     if apply_one(state, physical, trimmed, alias, &ctx, pool) {
         return true;
     }
@@ -1798,13 +1800,14 @@ fn decide_early_entry<'a>(
         drop(resolved);
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
-    let eval = if physical == PropertyId::LineHeight {
+    let mut eval = if physical == PropertyId::LineHeight {
         state.eval_ctx_parent_line(state.box_style.font_size, env, pool)
     } else if physical == PropertyId::FontSize {
         state.eval_ctx(state.parent_font_size(pool) * state.specified_zoom, env)
     } else {
         state.eval_ctx(state.parent_font_size(pool), env)
     };
+    eval.random_property = physical as u32;
     let ctx = ValueCtx { eval, env, limits };
     if apply_early_resolved(state, physical, trimmed, alias, &ctx, pool) {
         return true;
