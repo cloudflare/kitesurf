@@ -4738,8 +4738,14 @@ fn svg_hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
     let mut hash = 0;
     let listed = dom.for_each_attr_name(node, |name| {
         if is_presentational_hint_attr(name) {
-            let value = dom.attr_value(node, name).unwrap_or("");
-            mix_attr_hash(&mut hash, fnv_pair(name, value));
+            let value = dom.attr_value(node, name).unwrap_or("").as_bytes();
+            // Path data is long; its ends and length tell most paths apart.
+            let head = value.first_chunk::<16>().map_or(value, |head| head);
+            let tail = value.last_chunk::<16>().map_or(&[][..], |tail| tail);
+            let mut pair = fnv_str_lower(name) ^ value.len() as u64;
+            fold_bytes(&mut pair, head);
+            fold_bytes(&mut pair, tail);
+            mix_attr_hash(&mut hash, pair);
         }
     });
     if listed {
