@@ -7,7 +7,7 @@
 
 use core::cell::Cell;
 
-use crate::value::Value;
+use crate::value::{StringId, Value};
 
 /// Calendar and clock fields for one local millisecond timestamp.
 /// Pure function of `local_ms`, so one thread-local entry is sound across realms and zones.
@@ -105,31 +105,72 @@ pub(crate) fn parts(local_ms: i64) -> DateParts {
 }
 
 const INVALID_UTC_BITS: u64 = u64::MAX;
+const EMPTY_PARSED_STR: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
 struct DateCacheSlot {
     utc_bits: u64,
-    fields: [i32; 8],
+    year: i32,
+    millis: u16,
+    small: [u8; 8],
 }
 
 impl DateCacheSlot {
     const EMPTY: Self = Self {
         utc_bits: INVALID_UTC_BITS,
-        fields: [0; 8],
+        year: 0,
+        millis: 0,
+        small: [0; 8],
     };
+
+    #[inline(always)]
+    fn from_fields(utc_bits: u64, fields: [i32; 8]) -> Self {
+        Self {
+            utc_bits,
+            year: fields[0],
+            millis: fields[7] as u16,
+            small: [
+                0,
+                fields[1] as u8,
+                fields[2] as u8,
+                fields[3] as u8,
+                fields[4] as u8,
+                fields[5] as u8,
+                fields[6] as u8,
+                0,
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn field(&self, idx: usize) -> i32 {
+        if idx == 0 {
+            self.year
+        } else if idx == 7 {
+            i32::from(self.millis)
+        } else {
+            i32::from(self.small[idx])
+        }
+    }
 }
 
-/// Two-slot per-VM calendar cache keyed by finite UTC timestamp bits for direct leaf getters.
+/// Compact 64-byte per-VM date cache holding two calendar slots and one parsed-string entry.
 /// Cleared on interpreter entry so host timezone changes across calls are always observed.
 #[derive(Clone, Copy)]
 pub(crate) struct DatePartsCache {
     slots: [DateCacheSlot; 2],
+    parsed_str: u32,
+    parsed_gc: u32,
+    parsed_time_bits: u64,
 }
 
 impl DatePartsCache {
     pub(crate) const fn empty() -> Self {
         Self {
             slots: [DateCacheSlot::EMPTY; 2],
+            parsed_str: EMPTY_PARSED_STR,
+            parsed_gc: 0,
+            parsed_time_bits: 0,
         }
     }
 
@@ -137,29 +178,31 @@ impl DatePartsCache {
     pub(crate) fn invalidate(&mut self) {
         self.slots[0].utc_bits = INVALID_UTC_BITS;
         self.slots[1].utc_bits = INVALID_UTC_BITS;
+        self.parsed_str = EMPTY_PARSED_STR;
     }
 
     #[inline(always)]
     pub(crate) fn get_field(&self, utc_bits: u64, field: u32) -> Value {
         let idx = (field & 7) as usize;
         if self.slots[0].utc_bits == utc_bits {
-            return Value::from_i32(self.slots[0].fields[idx]);
+            return Value::from_i32(self.slots[0].field(idx));
         }
         if self.slots[1].utc_bits == utc_bits {
-            return Value::from_i32(self.slots[1].fields[idx]);
+            return Value::from_i32(self.slots[1].field(idx));
         }
         Value::EMPTY
     }
 
     #[inline(always)]
     pub(crate) fn store(&mut self, utc_bits: u64, fields: [i32; 8]) {
+        let slot = DateCacheSlot::from_fields(utc_bits, fields);
         if self.slots[0].utc_bits == utc_bits || self.slots[0].utc_bits == INVALID_UTC_BITS {
-            self.slots[0] = DateCacheSlot { utc_bits, fields };
+            self.slots[0] = slot;
         } else if self.slots[1].utc_bits == utc_bits || self.slots[1].utc_bits == INVALID_UTC_BITS {
-            self.slots[1] = DateCacheSlot { utc_bits, fields };
+            self.slots[1] = slot;
         } else {
             self.slots[1] = self.slots[0];
-            self.slots[0] = DateCacheSlot { utc_bits, fields };
+            self.slots[0] = slot;
         }
     }
 
@@ -171,6 +214,24 @@ impl DatePartsCache {
             self.slots[1].utc_bits = INVALID_UTC_BITS;
         }
     }
+
+    #[inline(always)]
+    pub(crate) fn get_parsed(&self, id: StringId, gc_count: u32) -> Option<u64> {
+        if self.parsed_str == id.0 && self.parsed_gc == gc_count {
+            Some(self.parsed_time_bits)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn store_parsed(&mut self, id: StringId, gc_count: u32, time_bits: u64) {
+        if id.0 != EMPTY_PARSED_STR {
+            self.parsed_str = id.0;
+            self.parsed_gc = gc_count;
+            self.parsed_time_bits = time_bits;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -178,9 +239,11 @@ mod tests {
     use super::{DateParts, DatePartsCache, parts};
     use crate::counters::{Event, total};
     use crate::host::HostHooks;
-    use crate::value::Value;
+    use crate::value::{StringId, Value};
     use crate::vm::Vm;
     use crate::{Engine, ErrorKind, Realm, eval_fresh};
+    #[cfg(feature = "local-date-parse")]
+    use alloc::format;
     use core::cell::Cell;
 
     fn fields(parts: DateParts) -> (i32, u8, u8, u8, u8, u8, u8, u16) {
@@ -414,6 +477,94 @@ mod tests {
             )
             .expect("prototype overrides"),
             "4242,99"
+        );
+    }
+
+    #[test]
+    fn date_parts_cache_parsed_string_gc_and_invalidate() {
+        assert!(core::mem::size_of::<DatePartsCache>() <= 64);
+        let mut cache = DatePartsCache::empty();
+        assert!(cache.get_parsed(StringId::EMPTY, 0).is_none());
+        assert!(cache.get_parsed(StringId(42), 0).is_none());
+
+        cache.store_parsed(StringId::EMPTY, 1, f64::NAN.to_bits());
+        assert_eq!(
+            cache.get_parsed(StringId::EMPTY, 1),
+            Some(f64::NAN.to_bits())
+        );
+        assert!(cache.get_parsed(StringId::EMPTY, 2).is_none());
+        assert!(cache.get_parsed(StringId(42), 1).is_none());
+
+        let bits = 978_307_200_000.0f64.to_bits();
+        cache.store_parsed(StringId(42), 5, bits);
+        assert_eq!(cache.get_parsed(StringId(42), 5), Some(bits));
+        assert!(cache.get_parsed(StringId(42), 6).is_none());
+        assert!(cache.get_parsed(StringId::EMPTY, 1).is_none());
+        cache.invalidate();
+        assert!(cache.get_parsed(StringId(42), 5).is_none());
+    }
+
+    #[cfg(feature = "local-date-parse")]
+    #[test]
+    fn date_parse_and_construct_cache_respect_gc_tz_and_subclasses() {
+        let mut realm = Realm::new().expect("realm");
+        let mut host = DstHost {
+            extra_offset_ms: Cell::new(0),
+            tz_calls: Cell::new(0),
+        };
+        let eval_str = |realm: &mut Realm, host: &mut DstHost, source: &str| {
+            let value = realm.eval_value(source, host).expect(source);
+            let id = value.as_string().expect("string");
+            realm.vm.heap.strings.to_rust_string_lossy(id)
+        };
+
+        let first = eval_str(
+            &mut realm,
+            &mut host,
+            "[new Date(\"January 1 2001 00:00:00 +0000\").getTime(), new Date(\"January 1 2001 00:00:00 +0000\").getTime(), Date.parse(\"January 1 2001 00:00:00 +0000\"), Date.parse(\"January 1 2001 00:00:00 +0000\")].join(',')",
+        );
+        assert_eq!(first, "978307200000,978307200000,978307200000,978307200000");
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(host.tz_calls.get(), 2);
+        }
+
+        let second = eval_str(
+            &mut realm,
+            &mut host,
+            "var localStr = \"1/1/2007 1:11:11\"; String(new Date(localStr).getTime())",
+        );
+        let t0: i64 = second.parse().expect("t0");
+        host.extra_offset_ms.set(3_600_000);
+        let third = eval_str(
+            &mut realm,
+            &mut host,
+            "new Date(localStr).getTime() + ',' + Date.parse(localStr)",
+        );
+        assert_eq!(third, format!("{},{}", t0 - 3_600_000, t0 - 3_600_000));
+
+        realm.vm.collect_garbage(&mut host);
+        let fourth = eval_str(
+            &mut realm,
+            &mut host,
+            "String(new Date(localStr).getTime())",
+        );
+        assert_eq!(fourth, format!("{}", t0 - 3_600_000));
+
+        assert_eq!(
+            eval_fresh(
+                "[Number.isNaN(new Date(\"\").getTime()), Number.isNaN(new Date(\"\").getTime()), Number.isNaN(Date.parse(\"bad\")), Number.isNaN(new Date(\"bad\").getTime())].join(',')"
+            )
+            .expect("invalid strings"),
+            "true,true,true,true"
+        );
+        assert_eq!(
+            eval_fresh(
+                "class SubDate extends Date {}
+                 const s = Reflect.construct(Date, [\"January 1 2001 00:00:00 +0000\"], SubDate);
+                 [s instanceof SubDate, s.getTime()].join(',')"
+            )
+            .expect("subclass"),
+            "true,978307200000"
         );
     }
 }

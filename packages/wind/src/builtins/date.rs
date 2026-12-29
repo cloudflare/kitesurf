@@ -208,22 +208,32 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
 /// Parses a heap string directly when it is flat ASCII, avoiding a `String` copy.
 /// Non-ASCII and composite strings fall back to lossy UTF-8 conversion.
 fn parse_string_id(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: StringId) -> R<f64> {
-    #[cfg(feature = "local-date-parse")]
-    {
-        if let Some(text) = vm.heap.strings.fast_ascii_str(id) {
-            return Ok(parse_with_host(host, text));
+    if let Some(bits) = vm.date_cache.get_parsed(id, vm.heap.gc_count() as u32) {
+        return Ok(f64::from_bits(bits));
+    }
+    let parsed = {
+        #[cfg(feature = "local-date-parse")]
+        {
+            if let Some(text) = vm.heap.strings.fast_ascii_str(id) {
+                parse_with_host(host, text)
+            } else {
+                let text = vm.heap.strings.try_to_rust_string_lossy(id)?;
+                parse_with_host(host, &text)
+            }
         }
-        let text = vm.heap.strings.try_to_rust_string_lossy(id)?;
-        Ok(parse_with_host(host, &text))
-    }
-    #[cfg(not(feature = "local-date-parse"))]
-    {
-        let call_args = [Value::from_string(id)];
-        let result = host
-            .host_call_builtin(vm, "Date", "parse", Value::UNDEFINED, &call_args)
-            .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Date.parse requires a host")))?;
-        Ok(result.as_f64().unwrap_or(f64::NAN))
-    }
+        #[cfg(not(feature = "local-date-parse"))]
+        {
+            let call_args = [Value::from_string(id)];
+            let result = host
+                .host_call_builtin(vm, "Date", "parse", Value::UNDEFINED, &call_args)
+                .unwrap_or_else(|| Err(err(ErrorKind::TypeError, "Date.parse requires a host")))?;
+            result.as_f64().unwrap_or(f64::NAN)
+        }
+    };
+    let clipped = dm::time_clip(parsed);
+    vm.date_cache
+        .store_parsed(id, vm.heap.gc_count() as u32, clipped.to_bits());
+    Ok(clipped)
 }
 
 #[derive(Clone, Copy)]
