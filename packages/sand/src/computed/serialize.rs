@@ -2074,16 +2074,18 @@ mod tests {
             get("grid-row-start: span 2 foo", "grid-row-start").as_deref(),
             Some("span 2 foo")
         );
-        let columns = "grid-template-columns";
-        assert_eq!(get("[a] 1px [b]", columns).as_deref(), Some("[a] 1px [b]"));
         let repeated = "1px [a] repeat(1, [b] 2px [c]) [d] 3px";
-        assert_eq!(get(repeated, columns).as_deref(), Some(repeated));
-        let areas = "grid-template-areas";
-        assert_eq!(get("\"first ...\"", areas).as_deref(), Some("\"first .\""));
-        assert_eq!(get("\"a\" \".\"", areas).as_deref(), Some("\"a\" \".\""));
-        let flow = "grid-auto-flow";
-        assert_eq!(get("row dense", flow).as_deref(), Some("dense"));
-        assert_eq!(get("dense row", flow).as_deref(), Some("dense"));
+        for (property, input, expected) in [
+            ("grid-template-columns", "[a] 1px [b]", "[a] 1px [b]"),
+            ("grid-template-columns", repeated, repeated),
+            ("grid-template-areas", "\"first ...\"", "\"first .\""),
+            ("grid-template-areas", "\"a\" \".\"", "\"a\" \".\""),
+            ("grid-auto-flow", "row dense", "dense"),
+            ("grid-auto-flow", "dense row", "dense"),
+        ] {
+            let got = get(&format!("{property}: {input}"), property);
+            assert_eq!(got.as_deref(), Some(expected), "{property}: {input}");
+        }
     }
 
     #[test]
