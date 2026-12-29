@@ -82,8 +82,9 @@ impl Document {
         self.rare_doc_mut().has_new_shadow_rules = true;
     }
 
+    #[inline]
     fn is_slot(&self, node: NodeId) -> bool {
-        self.is_html_tag(node, &local_name!("slot"))
+        self.html_tag(node) == Some(&local_name!("slot"))
     }
 
     fn holds_slot(&self, root: NodeId) -> bool {
@@ -191,3 +192,22 @@ impl Document {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tag_tests {
+    use crate::{Document, NamespaceId};
+    use markup5ever::LocalName;
+
+    #[test]
+    fn slot_tag_list_matches_only_html_slots() {
+        let mut doc = Document::new();
+        for (ns, tag, want) in [
+            (NamespaceId::Html, "slot", true),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Svg, "slot", false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            assert_eq!(doc.is_slot(node), want, "{tag} {ns:?}");
+        }
+    }
+}

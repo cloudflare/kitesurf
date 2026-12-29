@@ -2558,6 +2558,11 @@ impl Document {
         }
     }
 
+    /// Whether a control's descendants take their state from `node` itself.
+    fn owns_descendant_state(&self, node: NodeId) -> bool {
+        matches!(self.html_tag(node), Some(tag) if matches!(&**tag, "select" | "textarea"))
+    }
+
     pub(crate) fn mark_style_change_at(&mut self, node: NodeId) {
         if self.links(node).is_none() {
             return;
@@ -2592,10 +2597,9 @@ impl Document {
             if is_auto_dir {
                 self.mark_style_subtree_dirty(id);
             }
-            let descendant_state_owner = is_auto_dir
-                || self.is_html_tag(id, &local_name!("select"))
-                || self.is_html_tag(id, &local_name!("textarea"));
-            if descendant_state_owner && self.tree_has_sibling_selector(tree) {
+            if self.tree_has_sibling_selector(tree)
+                && (is_auto_dir || self.owns_descendant_state(id))
+            {
                 self.mark_sibling_subtrees_dirty(id);
             }
             ancestor = self.next_ancestor_for_dirty(id);
@@ -2927,17 +2931,23 @@ impl Document {
     /// Borrow an element's data by `NodeId` in O(1) via shift+mask arena indexing.
     #[inline]
     pub fn element(&self, node: NodeId) -> Option<&ElementData> {
-        let links = self.links(node)?;
-        if links.kind != NodeKind::Element || links.payload_idx() == NO_PAYLOAD {
-            return None;
-        }
-        self.elements.get(links.payload_idx())
+        self.elements.get(self.element_payload_idx(node)?)
     }
 
     /// Return the tag name of `el` from this document's name table.
     #[inline]
     pub fn tag_name(&self, el: &ElementData) -> &LocalName {
         self.attr_pool.names.name(el.name)
+    }
+
+    /// The tag of `node` when it is an HTML element, so callers look it up once.
+    #[inline]
+    pub fn html_tag(&self, node: NodeId) -> Option<&LocalName> {
+        let el = self.element(node)?;
+        if !el.ns().is_html() {
+            return None;
+        }
+        Some(self.tag_name(el))
     }
 
     /// Mutably borrow an element's data by `NodeId`.
@@ -2953,6 +2963,7 @@ impl Document {
         self.element_styles.get(self.element_payload_idx(node)?)
     }
 
+    #[inline]
     fn element_payload_idx(&self, node: NodeId) -> Option<u32> {
         let links = self.links(node)?;
         if links.kind != NodeKind::Element || links.payload_idx() == NO_PAYLOAD {
@@ -3078,10 +3089,12 @@ impl Document {
         if ns != NamespaceId::None {
             return references.is_some_and(|references| !references.is_empty());
         }
-        (*local == local_name!("value") && self.is_html_tag(node, &local_name!("li")))
-            || ((*local == local_name!("start") || *local == local_name!("reversed"))
-                && self.is_html_tag(node, &local_name!("ol")))
-            || references.is_some_and(|references| references.may_name(local))
+        let tag_listed = match &**local {
+            "value" => self.html_tag(node) == Some(&local_name!("li")),
+            "start" | "reversed" => self.html_tag(node) == Some(&local_name!("ol")),
+            _ => false,
+        };
+        tag_listed || references.is_some_and(|references| references.may_name(local))
     }
 
     /// Whether layout reads the attribute itself. No computed style changes along with it, so the
@@ -3115,7 +3128,7 @@ impl Document {
             "select" => matches!(local, "size" | "multiple"),
             "optgroup" => local == "label",
             "input" => {
-                local == "type" || (matches!(local, "alt" | "value") && self.is_button_input(node))
+                local == "type" || (matches!(local, "alt" | "value") && self.is_button_input(el))
             }
             "object" => matches!(local, "data" | "type"),
             "canvas" => matches!(local, "width" | "height"),
@@ -3144,8 +3157,14 @@ impl Document {
         if ns != NamespaceId::None || !(is_placeholder || *local == local_name!("value")) {
             return false;
         }
-        (self.is_html_tag(node, &local_name!("input")) && !self.is_button_input(node))
-            || (is_placeholder && self.is_html_tag(node, &local_name!("textarea")))
+        let Some(el) = self.element(node).filter(|el| el.ns().is_html()) else {
+            return false;
+        };
+        match &**self.tag_name(el) {
+            "input" => !self.is_button_input(el),
+            "textarea" => is_placeholder,
+            _ => false,
+        }
     }
 
     /// Whether no style can depend on such an attribute. A restyle would look at all siblings of
@@ -3168,8 +3187,9 @@ impl Document {
     }
 
     /// Whether an `<input>` is as wide as the label that its attributes give it.
-    fn is_button_input(&self, node: NodeId) -> bool {
-        self.attr(node, &local_name!("type")).is_some_and(|kind| {
+    fn is_button_input(&self, el: &ElementData) -> bool {
+        let kind = el.attr(&self.attr_pool, &self.strings, &local_name!("type"));
+        kind.is_some_and(|kind| {
             ["button", "image", "reset", "submit"]
                 .iter()
                 .any(|name| kind.eq_ignore_ascii_case(name))
@@ -3225,14 +3245,17 @@ impl Document {
     }
 
     fn image_without_picture(&self, node: NodeId) -> bool {
-        if !self.is_html_tag(node, &local_name!("img")) {
+        let Some(el) = self.element(node).filter(|el| el.ns().is_html()) else {
+            return false;
+        };
+        if *self.tag_name(el) != local_name!("img") {
             return false;
         }
         let src = self.attr(node, &local_name!("src"));
         let srcset = self.attr(node, &local_name!("srcset"));
         let src_empty = src.is_some_and(str::is_empty);
         let no_source = src.is_none() && srcset.is_none();
-        match self.element(node).and_then(|el| el.replaced()) {
+        match el.replaced() {
             Some(ReplacedData::Image(state)) => {
                 if state.failed {
                     return true;
@@ -3727,27 +3750,28 @@ impl Document {
         let old_name =
             fragment_key.and_then(|_| self.attr_value_id(idx, local, ns, custom_ns, exact_custom));
         let had_attr = self
-            .element(node)
+            .elements
+            .get(idx)
             .is_some_and(|el| el.has_attr(&self.attr_pool, local));
+        let tag = self.html_tag(node);
+        let is_html = tag.is_some();
         // A link that gets the value it has keeps its sheet: its load handler may set rel again.
         let is_link_attr = ns == NamespaceId::None
             && matches!(&**local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, &local_name!("link"));
+            && tag == Some(&local_name!("link"));
         let changes_sheet = is_link_attr && self.attr(node, local) != new_value;
         let is_contenteditable =
             ns == NamespaceId::None && local == &local_name!("contenteditable");
         let is_dir = ns == NamespaceId::None && local == &local_name!("dir");
-        let is_html = self.is_html_element(node);
         let is_disabled_container = ns == NamespaceId::None
             && local == &local_name!("disabled")
-            && (self.is_html_tag(node, &local_name!("fieldset"))
-                || self.is_html_tag(node, &local_name!("optgroup")));
+            && (tag == Some(&local_name!("fieldset")) || tag == Some(&local_name!("optgroup")));
         let is_base_href = ns == NamespaceId::None
             && local == &local_name!("href")
-            && self.is_html_tag(node, &local_name!("base"));
+            && tag == Some(&local_name!("base"));
         let is_option_selected = ns == NamespaceId::None
             && local == &local_name!("selected")
-            && self.is_html_tag(node, &local_name!("option"));
+            && tag == Some(&local_name!("option"));
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
         let updates_style_sheet = ns == NamespaceId::None
@@ -4654,14 +4678,14 @@ impl Document {
         let is_style = ns == NamespaceId::None && local == markup5ever::local_name!("style");
         let fragment_key = self.fragment_key(node, &local, ns);
         let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
-        let is_html = self.is_html_element(node);
+        let tag = self.html_tag(node);
+        let is_html = tag.is_some();
         let is_disabled_container = ns == NamespaceId::None
             && local == local_name!("disabled")
-            && (self.is_html_tag(node, &local_name!("fieldset"))
-                || self.is_html_tag(node, &local_name!("optgroup")));
+            && (tag == Some(&local_name!("fieldset")) || tag == Some(&local_name!("optgroup")));
         let is_base_href = ns == NamespaceId::None
             && local == local_name!("href")
-            && self.is_html_tag(node, &local_name!("base"));
+            && tag == Some(&local_name!("base"));
         let affects_slots = is_slot_attr(&local, ns);
         let slot = {
             let Some(el) = self.elements.get_mut(idx) else {
@@ -4914,12 +4938,12 @@ impl Document {
 
     #[inline]
     fn is_html_element(&self, node: NodeId) -> bool {
-        self.element(node).is_some_and(|el| el.ns().is_html())
+        self.html_tag(node).is_some()
     }
 
+    #[inline]
     pub fn is_html_tag(&self, node: NodeId, tag: &LocalName) -> bool {
-        self.element(node)
-            .is_some_and(|el| el.ns().is_html() && *self.tag_name(el) == *tag)
+        self.html_tag(node) == Some(tag)
     }
 
     fn handle_attr_descendant_state_refresh(
@@ -5809,7 +5833,7 @@ impl Document {
     }
 
     fn live_dir_auto_input_value(&self, node: NodeId) -> Option<&str> {
-        if !self.is_html_tag(node, &local_name!("input")) {
+        if self.html_tag(node) != Some(&local_name!("input")) {
             return None;
         }
         if stylo_bridge::dir_state(self, node) != Some(stylo_bridge::DirState::Auto) {
@@ -13822,5 +13846,142 @@ a:link { color: rgb(2, 3, 4); }
         assert!(doc.set_text(clone, "a much longer replacement"));
         assert_eq!(doc.text(clone), Some("a much longer replacement"));
         assert_eq!(doc.text(text), Some("héllo wö"));
+    }
+
+    #[test]
+    fn listed_tag_predicates_need_html_elements_with_the_listed_tag() {
+        let mut doc = Document::new();
+        for (ns, tag, want) in [
+            (NamespaceId::Html, "select", true),
+            (NamespaceId::Html, "textarea", true),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Svg, "select", false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            assert_eq!(doc.owns_descendant_state(node), want, "{tag} {ns:?}");
+        }
+        for (ns, tag, attr, want) in [
+            (NamespaceId::Html, "li", "value", true),
+            (NamespaceId::Html, "ol", "start", true),
+            (NamespaceId::Html, "ol", "reversed", true),
+            (NamespaceId::Html, "div", "value", false),
+            (NamespaceId::Svg, "li", "value", false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            let local = LocalName::from(attr);
+            let got = doc.attr_affects_generated_content(node, &local, NamespaceId::None);
+            assert_eq!(got, want, "{tag} {attr} {ns:?}");
+        }
+        for (ns, tag, attr, want) in [
+            (NamespaceId::Html, "input", "value", true),
+            (NamespaceId::Html, "input", "placeholder", true),
+            (NamespaceId::Html, "textarea", "placeholder", true),
+            (NamespaceId::Html, "textarea", "value", false),
+            (NamespaceId::Html, "div", "value", false),
+            (NamespaceId::Svg, "input", "value", false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            let local = LocalName::from(attr);
+            let got = doc.attr_is_shown_text(node, &local, NamespaceId::None);
+            assert_eq!(got, want, "{tag} {attr} {ns:?}");
+        }
+        for (ns, tag, want) in [
+            (NamespaceId::Html, "img", true),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Svg, "img", false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            let got = doc.image_without_picture(node);
+            assert_eq!(got, want, "{tag} {ns:?}");
+        }
+    }
+
+    #[test]
+    fn attribute_tag_lists_match_only_listed_html_elements() {
+        for (ns, tag, want) in [
+            (NamespaceId::Html, "fieldset", 1u32),
+            (NamespaceId::Html, "optgroup", 1),
+            (NamespaceId::Html, "div", 0),
+            (NamespaceId::Svg, "fieldset", 0),
+        ] {
+            let mut doc = Document::new();
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            doc.set_attr(node, local_name!("disabled"), NamespaceId::None, None, "");
+            let rare = doc.rare_doc.as_deref();
+            let count = rare.map_or(0, |rare| rare.disabled_container_attr_count);
+            assert_eq!(count, want, "set_attr {tag} {ns:?}");
+            let mut doc = Document::new();
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            doc.push_fresh_attr(node, local_name!("disabled"), NamespaceId::None, None, "");
+            let name = local_name!("contenteditable");
+            doc.push_fresh_attr(node, name, NamespaceId::None, None, "");
+            let rare = doc.rare_doc.as_deref();
+            let disabled = rare.map_or(0, |rare| rare.disabled_container_attr_count);
+            assert_eq!(disabled, want, "push_fresh_attr {tag} {ns:?}");
+            let editable = rare.map_or(0, |rare| rare.contenteditable_attr_count);
+            assert_eq!(editable, u32::from(ns.is_html()), "ce {tag} {ns:?}");
+        }
+    }
+
+    #[test]
+    fn base_link_and_option_tag_lists_need_their_html_tags() {
+        let url = Url::parse("https://start.test/page").expect("URL");
+        let mut doc = Document::parse_html(
+            "<!doctype html><html><head id=h></head><body id=b></body></html>",
+            url,
+            Viewport::default(),
+        );
+        let head = doc.get_element_by_id("h").expect("head");
+        for (ns, tag, moves) in [
+            (NamespaceId::Svg, "base", false),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Html, "base", true),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            doc.append_child(head, node);
+            let href = local_name!("href");
+            doc.set_attr(node, href, NamespaceId::None, None, "https://moved.test/");
+            let moved = doc.base_url().as_str() == "https://moved.test/";
+            assert_eq!(moved, moves, "base {tag} {ns:?}");
+        }
+        for (ns, tag, dropped) in [
+            (NamespaceId::Svg, "link", false),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Html, "link", true),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            doc.append_child(head, node);
+            let rare = doc.rare_doc.as_deref_mut().expect("rare document data");
+            rare.linked_stylesheet_urls
+                .insert(node, "sheet.css".to_owned());
+            doc.set_attr(
+                node,
+                local_name!("href"),
+                NamespaceId::None,
+                None,
+                "new.css",
+            );
+            let kept = doc
+                .rare_doc
+                .as_deref()
+                .is_some_and(|rare| rare.linked_stylesheet_urls.contains_key(&node));
+            assert_eq!(!kept, dropped, "link {tag} {ns:?}");
+        }
+        let body = doc.get_element_by_id("b").expect("body");
+        let select = doc.create_element(LocalName::from("select"), NamespaceId::Html, None);
+        doc.append_child(body, select);
+        for (ns, tag, chosen) in [
+            (NamespaceId::Svg, "option", false),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Html, "option", true),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            doc.append_child(select, node);
+            let selected_attr = local_name!("selected");
+            doc.set_attr(node, selected_attr, NamespaceId::None, None, "");
+            let el = doc.element(select).expect("select");
+            let selected = el.rare().and_then(|rare| rare.selected_option);
+            assert_eq!(selected, chosen.then_some(node), "option {tag} {ns:?}");
+        }
     }
 }

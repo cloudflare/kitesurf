@@ -603,17 +603,22 @@ impl<'a> WaveNode<'a> {
 
     fn or_selector_flags(&self, flags: ElementSelectorFlags) {
         let doc = self.doc();
-        if let Some(el) = doc.element(self.node_id()) {
-            el.or_selector_flags(flags);
-        } else if let Some(payload) = doc.shadow_payload_idx(self.node_id()) {
-            if let Some(data) = doc.shadows.get(payload) {
-                data.selector_flags.set(data.selector_flags.get() | flags);
+        let Some(links) = doc.links(self.node_id()) else {
+            return;
+        };
+        match links.kind {
+            NodeKind::Element => {
+                if let Some(el) = doc.elements.get(links.payload_idx()) {
+                    el.or_selector_flags(flags);
+                }
             }
-        } else if doc
-            .links(self.node_id())
-            .is_some_and(|links| links.kind == NodeKind::Document)
-        {
-            doc.or_document_selector_flags(flags);
+            NodeKind::ShadowRoot => {
+                if let Some(data) = doc.shadows.get(links.payload_idx()) {
+                    data.selector_flags.set(data.selector_flags.get() | flags);
+                }
+            }
+            NodeKind::Document => doc.or_document_selector_flags(flags),
+            _ => {}
         }
     }
 
@@ -698,7 +703,7 @@ impl<'a> WaveNode<'a> {
             return true;
         }
         if *doc.tag_name(el) == local_name!("input") {
-            return is_telephone_input(doc, self.id);
+            return is_telephone_input(doc, el);
         }
         if *doc.tag_name(el) == local_name!("td") || *doc.tag_name(el) == local_name!("th") {
             return crate::presentational_hints::table_cellpadding_for(doc, self.id).is_some();
@@ -879,9 +884,7 @@ fn should_skip_auto_descendant(doc: &Document, node: NodeId) -> bool {
 
 fn init_auto_frame(doc: &Document, node: NodeId) -> AutoFrame {
     if doc.has_shadow_roots() {
-        let is_slot = doc
-            .element(node)
-            .is_some_and(|el| el.ns().is_html() && &**doc.tag_name(el) == "slot");
+        let is_slot = doc.html_tag(node) == Some(&local_name!("slot"));
         if is_slot
             && doc
                 .slot_assignments
@@ -1043,9 +1046,18 @@ pub(crate) fn dir_state(doc: &Document, node: NodeId) -> Option<DirState> {
     }
 }
 
-fn is_telephone_input(doc: &Document, node: NodeId) -> bool {
-    doc.is_html_tag(node, &local_name!("input"))
-        && crate::input_type_matches(doc.attr(node, &local_name!("type")), "tel")
+fn is_telephone_input(doc: &Document, el: &ElementData) -> bool {
+    el.ns().is_html()
+        && &**doc.tag_name(el) == "input"
+        && crate::input_type_matches(
+            el.attr(&doc.attr_pool, &doc.strings, &local_name!("type")),
+            "tel",
+        )
+}
+
+/// Controls whose parts have no stored style that could tell what changed.
+fn has_control_parts(doc: &Document, node: NodeId) -> bool {
+    matches!(doc.html_tag(node), Some(tag) if matches!(&**tag, "select" | "input"))
 }
 
 pub(crate) fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
@@ -1057,7 +1069,7 @@ pub(crate) fn own_dir(doc: &Document, id: NodeId) -> Option<&'static str> {
         Some(DirState::Ltr) => return Some("ltr"),
         Some(DirState::Rtl) => return Some("rtl"),
         Some(DirState::Auto) => true,
-        None if is_telephone_input(doc, id) => return Some("ltr"),
+        None if is_telephone_input(doc, el) => return Some("ltr"),
         None => &**doc.tag_name(el) == "bdi",
     };
     auto.then(|| auto_direction(doc, id).unwrap_or("ltr"))
@@ -1703,9 +1715,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
         namespace_atom(el.ns()) == ns
     }
     #[inline(always)] fn is_html_slot_element(&self) -> bool {
-        let doc = self.doc();
-        doc.element(self.id)
-            .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("slot"))
+        self.doc().html_tag(self.id) == Some(&local_name!("slot"))
     }
     #[inline] fn is_same_type(&self, other: &Self) -> bool {
         let doc = self.doc();
@@ -2637,9 +2647,7 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         };
         let paint_changed = bits != 0 || !had_style || fixed_bg_changed || first_line_changed;
         // The parts of these controls have no stored style that could tell what changed.
-        let has_parts = [local_name!("select"), local_name!("input")]
-            .iter()
-            .any(|tag| element.doc().is_html_tag(node_id, tag));
+        let has_parts = has_control_parts(element.doc(), node_id);
         let visible_change = replaced_styles_differ(&old_styles, &data.styles, has_parts);
         data.clear_restyle_flags_and_damage();
         drop(data);
@@ -7091,5 +7099,33 @@ mod tests {
             restyled < 5,
             "{restyled} elements restyled for one changed rule"
         );
+    }
+
+    #[test]
+    fn listed_tags_match_only_listed_html_elements() {
+        let mut doc = Document::new();
+        for (ns, tag, want) in [
+            (NamespaceId::Html, "select", true),
+            (NamespaceId::Html, "input", true),
+            (NamespaceId::Html, "div", false),
+            (NamespaceId::Svg, "select", false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            assert_eq!(super::has_control_parts(&doc, node), want, "{tag} {ns:?}");
+        }
+        for (ns, tag, kind, want) in [
+            (NamespaceId::Html, "input", Some("tel"), true),
+            (NamespaceId::Html, "input", Some("text"), false),
+            (NamespaceId::Html, "div", Some("tel"), false),
+            (NamespaceId::Svg, "input", Some("tel"), false),
+        ] {
+            let node = doc.create_element(LocalName::from(tag), ns, None);
+            if let Some(kind) = kind {
+                doc.set_attr(node, LocalName::from("type"), NamespaceId::None, None, kind);
+            }
+            let el = doc.element(node).expect("element");
+            let got = super::is_telephone_input(&doc, el);
+            assert_eq!(got, want, "{tag} {kind:?} {ns:?}");
+        }
     }
 }

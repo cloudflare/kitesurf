@@ -1317,12 +1317,11 @@ impl TreeSink for WaveTreeSink {
         let Some(links) = doc.links(node.id).cloned() else {
             return;
         };
-        if links.kind == NodeKind::Element && !doc.is_xml() {
-            let is_template = doc.element(node.id).is_some_and(|el| {
-                el.ns().is_html() && *doc.tag_name(el) == local_name!("template")
-            });
-            if is_template
-                && self.root_override.is_none()
+        let tag = doc.html_tag(node.id);
+        let is_option = tag == Some(&local_name!("option"));
+        let is_template = !doc.is_xml() && tag == Some(&local_name!("template"));
+        if is_template {
+            if self.root_override.is_none()
                 && doc.scripting()
                 && links
                     .parent
@@ -1330,7 +1329,7 @@ impl TreeSink for WaveTreeSink {
             {
                 return;
             }
-            if is_template && links.parent.is_none() {
+            if links.parent.is_none() {
                 let shadow_contents = doc
                     .element(node.id)
                     .and_then(|el| el.template_contents())
@@ -1347,7 +1346,7 @@ impl TreeSink for WaveTreeSink {
         }
         finish_style(doc, node.id);
         doc.finish_control_parse(node.id);
-        if doc.is_html_tag(node.id, &local_name!("option")) {
+        if is_option {
             on_option_closed(doc, node.id);
         }
     }
@@ -2870,5 +2869,27 @@ mod tests {
         let paragraph = find_element(&doc, "p").expect("paragraph");
         let color = *doc.computed_style(paragraph).expect("style").get_color();
         assert_eq!(color, AbsoluteColor::srgb_legacy(4, 5, 6, 1.0));
+    }
+
+    #[test]
+    fn only_html_options_close_into_the_selection() {
+        let html = parse(
+            "<!doctype html><select id=s><selectedcontent></selectedcontent>\
+             <option>a</option></select>",
+        );
+        let select = html.get_element_by_id("s").expect("select");
+        let option = html
+            .children(select)
+            .into_iter()
+            .find(|&id| html.html_tag(id) == Some(&local_name!("option")))
+            .expect("option");
+        let chosen = html
+            .element(select)
+            .and_then(|el| el.rare())
+            .and_then(|rare| rare.selected_option);
+        assert_eq!(chosen, Some(option), "closing the option selects it");
+        let svg = parse("<!doctype html><svg><option>a</option></svg>");
+        let svg_option = find_element(&svg, "option").expect("svg option");
+        assert_eq!(svg.html_tag(svg_option), None, "an SVG option is not HTML");
     }
 }
