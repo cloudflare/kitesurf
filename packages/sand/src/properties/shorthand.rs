@@ -143,9 +143,12 @@ fn validate_vec(
     }
 }
 fn longhands_accept(out: &[ExpandedDecl], limits: &StyleLimits) -> bool {
-    out.iter().all(|d| {
-        parse_css_wide(&d.value).is_some() || longhand_accepts(d.property, &d.value, limits)
-    })
+    out.iter()
+        .all(|d| !wide_part(&d.value) && longhand_accepts(d.property, &d.value, limits))
+}
+/// A CSS-wide keyword is valid only as the whole shorthand value, never as one part.
+fn wide_part(value: &str) -> bool {
+    parse_css_wide(value).is_some_and(|keyword| keyword != CssWideKeyword::Initial)
 }
 pub(crate) trait BorrowedSink<'a> {
     fn emit(&mut self, property: PropertyId, value: Cow<'a, str>);
@@ -373,7 +376,7 @@ impl<'a> ExpandSink<'a> for BorrowedOut<'a> {
         let accepted = matches!(spec, Spec::BorderSide | Spec::BorderSides(..))
             || is_hot_box(shorthand, raw_value)
             || borrowed_iter(self).all(|(property, value)| {
-                parse_css_wide(value).is_some() || longhand_accepts(property, value, limits)
+                !wide_part(value) && longhand_accepts(property, value, limits)
             });
         self.1 = if accepted { self.1 } else { 0 };
     }
@@ -4867,6 +4870,8 @@ mod tests {
         );
         assert!(expanded(AnimationRange, "thing").is_empty());
         assert!(expanded(AnimationRange, "entry 10% extra").is_empty());
+        assert!(expanded(AnimationRange, "contain revert-rule").is_empty());
+        assert!(expanded(TimelineTrigger, "cover revert-rule").is_empty());
     }
 
     #[test]
