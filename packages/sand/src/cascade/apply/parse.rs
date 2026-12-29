@@ -792,6 +792,18 @@ pub(crate) const ALIAS_WEBKIT_BACKGROUND_CLIP: u32 = 2;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_ORIGIN: u32 = 3;
 pub(crate) const ALIAS_WEBKIT_MASK_COMPOSITE: u32 = 4;
 
+/// The `d` attribute holds bare path data, which the CSS property takes as a string.
+pub(crate) const ALIAS_PATH_ATTR: u32 = 5;
+
+/// The grammar of a presentational hint; like `alias_kind`, for attribute values.
+pub(crate) fn hint_alias(prop: PropertyId) -> u32 {
+    if prop == PropertyId::D {
+        ALIAS_PATH_ATTR
+    } else {
+        ALIAS_NONE
+    }
+}
+
 pub(crate) fn alias_kind(name: &str) -> u32 {
     if crate::ascii::eq_ci(name, "-webkit-writing-mode") {
         ALIAS_WEBKIT_WRITING_MODE

@@ -209,7 +209,11 @@ impl<'a> WinnerSources<'a> {
         let index = (entry.src & SRC_INDEX_MASK) as usize;
         let (custom_id, value, pending_shorthand, has_substitution) =
             match entry.src & !SRC_INDEX_MASK {
-                SRC_HINT => (0, self.hints.get(index)?.1.as_str(), None, false),
+                SRC_HINT => {
+                    let (property, value) = self.hints.get(index)?;
+                    let alias = parse::hint_alias(*property);
+                    (alias, value.as_str(), None, false)
+                }
                 kind => {
                     let (decl, arena) = match kind {
                         SRC_LAZY => (self.lazy.get(index)?, self.lazy_arena),
@@ -965,18 +969,52 @@ fn is_special_base(prop: PropertyId) -> bool {
     matches!(prop, BorderSpacing | TransformOrigin | PerspectiveOrigin)
 }
 
+/// Longhands that write one component of another property.
+const COMPONENT: [(PropertyId, PropertyId, usize); 7] = [
+    (
+        PropertyId::WebkitBorderHorizontalSpacing,
+        PropertyId::BorderSpacing,
+        0,
+    ),
+    (
+        PropertyId::WebkitBorderVerticalSpacing,
+        PropertyId::BorderSpacing,
+        1,
+    ),
+    (
+        PropertyId::TransformOriginXAxis,
+        PropertyId::TransformOrigin,
+        0,
+    ),
+    (
+        PropertyId::TransformOriginYAxis,
+        PropertyId::TransformOrigin,
+        1,
+    ),
+    (
+        PropertyId::TransformOriginZAxis,
+        PropertyId::TransformOrigin,
+        2,
+    ),
+    (
+        PropertyId::PerspectiveOriginXAxis,
+        PropertyId::PerspectiveOrigin,
+        0,
+    ),
+    (
+        PropertyId::PerspectiveOriginYAxis,
+        PropertyId::PerspectiveOrigin,
+        1,
+    ),
+];
+
+#[inline]
 fn component_slot(prop: PropertyId) -> Option<(PropertyId, usize)> {
-    use PropertyId::*;
-    Some(match prop {
-        WebkitBorderHorizontalSpacing => (BorderSpacing, 0),
-        WebkitBorderVerticalSpacing => (BorderSpacing, 1),
-        TransformOriginXAxis => (TransformOrigin, 0),
-        TransformOriginYAxis => (TransformOrigin, 1),
-        TransformOriginZAxis => (TransformOrigin, 2),
-        PerspectiveOriginXAxis => (PerspectiveOrigin, 0),
-        PerspectiveOriginYAxis => (PerspectiveOrigin, 1),
-        _ => return None,
-    })
+    if !has_flag(prop, PF_COMPONENT) {
+        return None;
+    }
+    let row = COMPONENT.iter().find(|row| row.0 == prop)?;
+    Some((row.1, row.2))
 }
 
 fn write_component(
@@ -1495,7 +1533,7 @@ fn scan_winners(winners: &[WinnerEntry], early: &mut EarlyIndices) -> (bool, boo
     early.clear();
     for (idx, entry) in winners.iter().enumerate() {
         has_custom |= entry.property == PropertyId::Custom;
-        has_component |= component_slot(entry.property).is_some();
+        has_component |= has_flag(entry.property, PF_COMPONENT);
         if is_early_prop(entry.property) {
             early.push(idx as u32);
         }
@@ -1937,6 +1975,7 @@ const PF_LEN_AUTO: u32 = 1 << 6;
 const PF_EARLY_SHIFT: u32 = 7;
 const PF_SIDE_SHIFT: u32 = 14;
 const PF_CORNER_SHIFT: u32 = 16;
+const PF_COMPONENT: u32 = 1 << 18;
 
 const NEG_LENGTH: [PropertyId; 12] = [
     PropertyId::MarginTop,
@@ -2113,6 +2152,11 @@ const fn build_prop_flags() -> [u32; PROPERTY_ID_COUNT] {
     mark!(PF_SIZING, SIZING);
     mark!(PF_REJECT_PCT, REJECT_PCT);
     mark!(PF_LEN_AUTO, LEN_AUTO);
+    let mut row = 0;
+    while row < COMPONENT.len() {
+        table[COMPONENT[row].0 as usize] |= PF_COMPONENT;
+        row += 1;
+    }
     mark_val!(PF_EARLY_SHIFT, EARLY);
     mark_val!(PF_SIDE_SHIFT, SIDE);
     mark_val!(PF_CORNER_SHIFT, CORNER);
@@ -4520,6 +4564,10 @@ fn apply_one(
             && ext::row(prop).is_some_and(|row| row.initial == v)
         {
             s.clear_ext(prop, pool);
+            return true;
+        }
+        if alias == parse::ALIAS_PATH_ATTR {
+            s.set_ext(prop, ext::ExtValue::PathAttr(v.into()), pool);
             return true;
         }
         let parent_ext = if prop == MathDepth {

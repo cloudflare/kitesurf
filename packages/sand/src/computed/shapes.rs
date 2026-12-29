@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::inline_vec::InlineVec;
 use super::serialize::{fmt_num, write_length};
-use super::svg_path::{parse_svg_path, write_svg_path};
+use super::svg_path::{parse_path_attr, parse_svg_path, write_svg_path};
 use crate::computed::types::{finite, keyword_enum, FieldOps, LengthPct};
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
@@ -1983,6 +1983,15 @@ pub fn write_d_path(commands: &[ShapeCommand], out: &mut String) {
     out.push_str("path(\"");
     write_svg_path(commands, out);
     out.push_str("\")");
+}
+/// Writes the computed `d` of a path attribute.
+pub fn write_path_attr(text: &str, out: &mut String) {
+    let commands = parse_path_attr(text);
+    if commands.is_empty() {
+        out.push_str("none");
+    } else {
+        write_d_path(&commands, out);
+    }
 }
 pub fn hash_shape_commands<H: Hasher>(commands: &[ShapeCommand], state: &mut H) {
     commands.len().hash(state);

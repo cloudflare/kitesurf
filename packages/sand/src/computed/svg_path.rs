@@ -174,8 +174,21 @@ fn command(bytes: &[u8], pos: &mut usize, letter: u8) -> Option<ShapeCommand> {
 }
 
 pub(crate) fn parse_svg_path(input: &str) -> Option<Vec<ShapeCommand>> {
-    let bytes = input.as_bytes();
-    let (mut commands, mut pos, mut started) = (Vec::new(), 0, false);
+    let mut commands = Vec::new();
+    read_commands(input.as_bytes(), &mut commands)?;
+    Some(commands)
+}
+
+/// The commands of a `d` attribute, which keeps those before the first error.
+pub(crate) fn parse_path_attr(input: &str) -> Vec<ShapeCommand> {
+    let mut commands = Vec::new();
+    let _ = read_commands(input.as_bytes(), &mut commands);
+    commands
+}
+
+/// Appends the commands of `bytes`; `None` at the first error.
+fn read_commands(bytes: &[u8], commands: &mut Vec<ShapeCommand>) -> Option<()> {
+    let (mut pos, mut started) = (0, false);
     loop {
         if !skip_wsp(bytes, &mut pos) {
             break;
@@ -210,7 +223,7 @@ pub(crate) fn parse_svg_path(input: &str) -> Option<Vec<ShapeCommand>> {
             }
         }
     }
-    Some(commands)
+    Some(())
 }
 
 fn coord_text(value: LengthPct) -> f32 {

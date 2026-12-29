@@ -49,6 +49,8 @@ pub enum ExtValue {
     Shape(Box<ClipPathSpec>),
     OffsetPath(Box<OffsetPathValue>),
     DPath(Box<[ShapeCommand]>),
+    /// Text of a `d` attribute, parsed only when the value is serialized.
+    PathAttr(Box<str>),
     /// `linear()` stops as `(output, input)` pairs.
     Linear(Box<[(f32, f32)]>),
 }
@@ -96,6 +98,7 @@ impl PartialEq for ExtValue {
             (Self::Shape(a), Self::Shape(b)) => a == b,
             (Self::OffsetPath(a), Self::OffsetPath(b)) => a == b,
             (Self::DPath(a), Self::DPath(b)) => a == b,
+            (Self::PathAttr(a), Self::PathAttr(b)) => a == b,
             (Self::Linear(a), Self::Linear(b)) => {
                 a.len() == b.len()
                     && a.iter()
@@ -144,6 +147,7 @@ impl Hash for ExtValue {
             }
             Self::OffsetPath(value) => shapes::hash_offset_path(value, state),
             Self::DPath(value) => shapes::hash_shape_commands(value, state),
+            Self::PathAttr(text) => text.hash(state),
             Self::Linear(stops) => {
                 stops.len().hash(state);
                 for &(y, x) in stops.iter() {
@@ -472,6 +476,7 @@ impl ExtValue {
             Self::Shape(value) => shapes::write_shape_value(pool, value, out),
             Self::OffsetPath(value) => shapes::write_offset_path(pool, value, out),
             Self::DPath(value) => shapes::write_d_path(value, out),
+            Self::PathAttr(text) => shapes::write_path_attr(text, out),
             Self::Linear(stops) => {
                 out.push_str("linear(");
                 for (index, &(y, x)) in stops.iter().enumerate() {

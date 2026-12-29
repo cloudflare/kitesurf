@@ -1284,9 +1284,6 @@ fn svg_attr_property(name: &str, geometry: &[&str]) -> Option<PropertyId> {
 /// SVG attribute mode accepts unitless lengths, which are user units (pixels).
 fn svg_attr_value(prop: PropertyId, raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
-    if prop == D {
-        return svg_path_value(value);
-    }
     if !takes_svg_length(prop) {
         return Some(value.to_owned());
     }
@@ -1294,27 +1291,6 @@ fn svg_attr_value(prop: PropertyId, raw: &str) -> Option<String> {
         Some(number) => fmt_px(number),
         None => value.to_owned(),
     })
-}
-
-/// Wrap SVG path data in the `path("...")` form of the CSS `d` property.
-fn svg_path_value(value: &str) -> Option<String> {
-    if value.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(value.len() + 8);
-    out.push_str("path(\"");
-    for ch in value.chars() {
-        match ch {
-            '"' | '\\' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '\n' | '\r' => out.push_str("\\a "),
-            _ => out.push(ch),
-        }
-    }
-    out.push_str("\")");
-    Some(out)
 }
 
 fn takes_svg_length(prop: PropertyId) -> bool {
@@ -1795,7 +1771,7 @@ mod tests {
         let mut dom = TestDom::new();
         let path = element(&mut dom, "path", &[("d", "M 0 0 L 10 10")]);
         dom.set_namespace(path, NamespaceId::Svg);
-        assert_hint(&dom, path, D, "path(\"M 0 0 L 10 10\")");
+        assert_hint(&dom, path, D, "M 0 0 L 10 10");
         let dash = element(&mut dom, "path", &[("stroke-dasharray", "5 10")]);
         dom.set_namespace(dash, NamespaceId::Svg);
         assert_hint(&dom, dash, StrokeDasharray, "5 10");

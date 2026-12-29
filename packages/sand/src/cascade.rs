@@ -4872,6 +4872,35 @@ mod tests {
     }
 
     #[test]
+    fn path_attribute_computes_like_chrome() {
+        let cases = [
+            ("M0,0L10,10,20,20z", "path(\"M 0 0 L 10 10 L 20 20 Z\")"),
+            ("M0 0 L 10 10 x", "path(\"M 0 0 L 10 10\")"),
+            ("M 0 0 L 5", "path(\"M 0 0\")"),
+            ("garbage", "none"),
+            ("path(\"M 0 0\")", "none"),
+            ("inherit", "none"),
+            ("none", "none"),
+            ("", "none"),
+        ];
+        for (attr, expected) in cases {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let path = element(&mut dom, root, "path", &[("d", attr)]);
+            dom.set_namespace(path, crate::dom::NamespaceId::Svg);
+            let styles = resolve(&dom, "", &[""]);
+            assert_eq!(
+                ext_text(&styles, path, "d").as_deref(),
+                Some(expected),
+                "{attr}"
+            );
+            let styles = resolve(&dom, "", &["path { d: path('M 1 1') }"]);
+            let authored = Some("path(\"M 1 1\")");
+            assert_eq!(ext_text(&styles, path, "d").as_deref(), authored, "{attr}");
+        }
+    }
+
+    #[test]
     fn math_depth_resolves_against_its_parent() {
         let mut dom = TestDom::new();
         let root = dom.root();
