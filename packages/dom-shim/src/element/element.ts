@@ -94,6 +94,7 @@ import {
   childrenCache,
   parsedHandle,
   tablesByNodeId,
+  xmlScriptedNames,
 } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import {
@@ -1184,23 +1185,6 @@ function assertXmlSerializable(node: NodeBase, includeSelf: boolean): void {
     }
     for (const child of Array.from(current.childNodes)) pending.push(child);
   }
-}
-
-// The attribute names the XML writer cannot read from the tree: one line per setAttributeNS
-// attribute with element id, stored name, prefix, local name and namespace, tab-separated.
-// xml-serializer.ts builds the same list for XMLSerializer; importing it here would close a
-// module cycle through parser.ts.
-function xmlScriptedNames(): string {
-  let out = "";
-  for (const [elementId, attributes] of attrNs) {
-    for (const [stored, info] of attributes) {
-      if (info.parsed || !info.ns) continue;
-      const fields = [String(elementId), stored, info.prefix ?? "", info.localName, info.ns];
-      if (fields.some((field) => /[\t\n]/.test(field))) continue;
-      out += `${fields.join("\t")}\n`;
-    }
-  }
-  return out;
 }
 
 function serializeXmlChildren(node: NodeBase): string {

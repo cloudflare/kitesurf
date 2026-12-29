@@ -236,6 +236,21 @@ export const attrNs = new Map<
   >
 >();
 
+// The attribute names the XML writer cannot read from the tree: one line per setAttributeNS
+// attribute with element id, stored name, prefix, local name and namespace, tab-separated.
+export function xmlScriptedNames(): string {
+  let out = "";
+  for (const [elementId, attributes] of attrNs) {
+    for (const [stored, info] of attributes) {
+      if (info.parsed || !info.ns) continue;
+      const fields = [String(elementId), stored, info.prefix ?? "", info.localName, info.ns];
+      if (fields.some((field) => /[\t\n]/.test(field))) continue;
+      out += `${fields.join("\t")}\n`;
+    }
+  }
+  return out;
+}
+
 export const fragmentIds = new Set<number>();
 
 export const templateContentFragment = new Map<number, DocumentFragmentImpl>();
