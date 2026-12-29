@@ -1795,11 +1795,9 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             visible_line_count = visible_line_count.saturating_add(1);
             if first_plan.is_none() { first_plan = Some(*plan); }
             last_plan = Some(*plan);
-            if has_inline_edge {
-                let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
-                let rect = logical_rect(edges.logical.inline_start + plan.band.0, edges.logical.block_start + plan.block + synthetic_offset.1, plan.band.1 - plan.band.0, plan.height, container, style.writing_mode, line_direction);
-                ink = union_rect(ink, rect);
-            }
+            let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
+            let rect = logical_rect(edges.logical.inline_start + plan.band.0, edges.logical.block_start + plan.block + synthetic_offset.1, plan.band.1 - plan.band.0, plan.height, container, style.writing_mode, line_direction);
+            ink = union_rect(ink, rect);
         }
         if let Some(first) = first_plan {
             let first_value = plan_baseline(style, edges, first);
