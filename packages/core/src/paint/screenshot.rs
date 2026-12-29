@@ -276,7 +276,7 @@ pub(crate) fn paint_document_to_image_scrolled(
 
 /// The premultiplied RGBA pixels of a scene that holds its own images.
 pub(crate) fn rasterize_recording(
-    mut recording: crate::paint::scene_record::RecordingScene,
+    recording: crate::paint::scene_record::RecordingScene,
     size: RenderSize,
 ) -> Result<Vec<u8>, String> {
     use anyrender::ImageRenderer as _;

@@ -1142,7 +1142,8 @@ impl WaveDoc {
                     continue;
                 }
                 let in_svg = self.dom.element(id).is_some_and(|el| {
-                    el.ns.is_svg() && inline_svg_root(&self.dom, id).is_some_and(|root| root != id)
+                    el.ns().is_svg()
+                        && inline_svg_root(&self.dom, id).is_some_and(|root| root != id)
                 });
                 if in_svg {
                     continue;
@@ -2594,7 +2595,7 @@ impl WaveDoc {
                 // Every element got its first style in this pass, and the list holds none.
                 for (node, links) in self.dom.iter_nodes() {
                     if links.kind == NodeKind::Element
-                        && self.dom.element(node).is_some_and(|el| el.ns.is_svg())
+                        && self.dom.element(node).is_some_and(|el| el.ns().is_svg())
                         && inline_svg_root(&self.dom, node).is_some()
                     {
                         self.svg_changes.insert(node);
