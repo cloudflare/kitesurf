@@ -201,12 +201,14 @@ fn try_handoff_to_await(
     {
         return None;
     }
-    let dst = base as usize + usize::from(ret_dst);
-    let slot = vm.regs.get_mut(dst)?;
     let dest_reg = decode_bx(word) as u8;
+    let dst = base as usize + usize::from(ret_dst);
+    if dst >= vm.regs.len() {
+        return None;
+    }
     let in_use = (payload >> 8) as u8;
     if caller_flags & FRAME_IS_INVOKE != 0 {
-        *slot = Value::UNDEFINED;
+        vm.regs[dst] = Value::UNDEFINED;
         if let Some(top) = vm.frames.last_mut() {
             top.set_pc(pc as u32 + 2);
         }
@@ -217,7 +219,7 @@ fn try_handoff_to_await(
             | u32::from(source_reg);
         return Some(crate::vm::ReturnOutcome::Invoked(value));
     }
-    *slot = value;
+    vm.regs[dst] = value;
     if let Some(top) = vm.frames.last_mut() {
         top.set_pc(pc as u32 + 2);
     }
@@ -295,6 +297,10 @@ fn failure(vm: &mut Vm, callers: usize) -> Turn {
     while vm.frames.len() > callers {
         pop_frame_for_unwind(vm);
     }
+    if vm.is_terminated() {
+        vm.pending_throw = None;
+        return Turn::Throw(Value::UNDEFINED);
+    }
     let thrown = vm.pending_throw.take();
     if let Some(error) = vm.pending_error.take() {
         return Turn::Throw(caught_value(vm, &error));
@@ -317,7 +323,7 @@ fn run_until_suspend(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> (Value, u32) 
 /// below it, so one more than that afterwards means that it waits.
 fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, callers: usize, task: Option<Task>) -> Turn {
     let (value, packed) = run_until_suspend(vm, host);
-    if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+    if vm.has_failure() {
         return failure(vm, callers);
     }
     if vm.frames.len() <= callers {
@@ -435,6 +441,10 @@ pub(super) fn park_for_await_inline(
     }) else {
         unreachable!();
     };
+    if vm.is_terminated() {
+        let _ = crate::vm::exception::unwind_terminated(vm);
+        return ExtOutcome::Unhandled;
+    }
     store_promise_result(vm, ret_dst, promise);
     ExtOutcome::Caught
 }
@@ -768,7 +778,7 @@ pub(crate) fn resume_async_fn(
         }
     };
     let packed = core::mem::replace(&mut vm.await_suspend, 0);
-    if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+    if vm.has_failure() {
         settle_failure(vm, host, Some(task), callers);
         return;
     }
@@ -869,7 +879,14 @@ pub(crate) fn call_async_fn(
             }
             Ok(run(vm, host, callers, None))
         })?;
-        Ok(Value::from_object(finish(vm, host, None, turn, false)))
+        if let Some(error) = vm.terminated_error() {
+            return Err(error);
+        }
+        let promise = finish(vm, host, None, turn, false);
+        if let Some(error) = vm.terminated_error() {
+            return Err(error);
+        }
+        Ok(Value::from_object(promise))
     })
 }
 

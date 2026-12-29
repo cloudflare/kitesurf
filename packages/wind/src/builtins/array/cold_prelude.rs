@@ -37,7 +37,7 @@ const INTRINSICS: [&[&str]; 9] = [
 #[rustfmt::skip]
 #[optimize(size)]
 fn cold_is_constructor(vm: &mut Vm, _host: &mut dyn crate::host::HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    Ok(if crate::vm::value_is_constructor(vm, arg(args, 0)) { TRUE } else { FALSE })
+    Ok(if crate::vm::value_is_constructor(vm, arg(args, 0))? { TRUE } else { FALSE })
 }
 
 #[rustfmt::skip]
@@ -124,7 +124,6 @@ const PRELUDE: &str = concat!(
     "asyncIteratorSymbol,iteratorSymbol,ObjectCtor,globalObject,isConstructor,construct,toObject,",
     "lengthOf,defineElement,isSloppy,promiseIntrinsic){",
     "\"use strict\";",
-    "var MAX=1048576;",
     "function toInteger(v){if(v===undefined)return 0;var n=+v;if(n!==n)return 0;",
     "if(n===Infinity||n===-Infinity)return n;return n<0?-mathFloor(-n):mathFloor(n);}",
     r#"function invoke(fn,thisArg,a,b,c){switch("#,
@@ -194,8 +193,8 @@ const PRELUDE: &str = concat!(
     "case 0:{var len=arguments.length-1;var out=isConstructor(this)?construct(this,len):",
     "new IntrinsicArray(len);for(var k=0;k<len;k++)defineElement(out,k,arguments[k+1]);",
     "out.length=len;return out;}",
-    "case 1:{var O=toObject(this);var len=lengthOf(O);if(len>MAX)throw new RangeErrorCtor(",
-    "\"Invalid array length\");var out=new IntrinsicArray(len);for(var k=0;k<len;k++)",
+    "case 1:{var O=toObject(this);var len=lengthOf(O);var out=new IntrinsicArray(len);",
+    "for(var k=0;k<len;k++)",
     "defineElement(out,k,O[len-1-k]);return out;}",
     "case 3:{var argc=arguments.length-1;var O=toObject(this);var len=lengthOf(O);",
     "var rel=toInteger(a);var at=rel<0?rel+len:rel;if(at<0)at=0;else if(at>len)at=len;",
@@ -203,14 +202,12 @@ const PRELUDE: &str = concat!(
     "var rem=len-at;if(dc<0)dc=0;if(dc>rem)dc=rem;del=dc;}",
     "var itemCount=argc>2?argc-2:0;var newLen=len-del+itemCount;",
     "if(newLen>9007199254740991)throw new TypeErrorCtor(\"Invalid array length\");",
-    "if(newLen>MAX)throw new RangeErrorCtor(\"Invalid array length\");",
     "var out=new IntrinsicArray(newLen);var idx=0;for(var k=0;k<at;k++)defineElement(out,idx++,O[k]);",
     "for(var k=3;k<arguments.length;k++)defineElement(out,idx++,arguments[k]);",
     "for(var k=at+del;k<len;k++)defineElement(out,idx++,O[k]);return out;}",
     "case 6:{return invoke(fromAsync,this,a,b,arguments[3]);}",
     "default:{var O=toObject(this);var len=lengthOf(O);var rel=toInteger(a);",
     "if(rel<0)rel=rel+len;if(rel<0||rel>=len)throw new RangeErrorCtor(\"invalid array index\");",
-    "if(len>MAX)throw new RangeErrorCtor(\"Invalid array length\");",
     "var out=new IntrinsicArray(len);for(var k=0;k<len;k++)defineElement(out,k,k===rel?b:O[k]);",
     "return out;}}};})",
 );

@@ -386,7 +386,8 @@ fn install_global_methods(
     global: &str,
     specs: &[MethodSpec],
 ) -> Result<Value, JsError> {
-    let target = get_global(vm, global).ok_or_else(|| missing(global))?;
+    let atom = vm.atoms.intern(global);
+    let target = vm.hidden_global(atom).ok_or_else(|| missing(global))?;
     vm.root_temp(target);
     install_methods(vm, host, target, specs);
     Ok(target)

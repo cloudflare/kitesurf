@@ -27,7 +27,7 @@ test("Wind eval errors carry a Wind source location", async ({ page }) => {
     if (Date.now() > deadline) throw new Error("timed out waiting for __ksWindStacks");
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  expect(out.nullX).toMatch(/^TypeError: [^\n]+\n    at <inline>:1:\d+/);
+  expect(out.nullX).toMatch(/^TypeError: [^\n]+\n    at <anonymous>:1:6/);
   expect(out.nullX).not.toContain("wasm-glue.js");
   expect(out.thrown).toContain("Error: boom");
   expect(out.thrown).toMatch(/\n    at <anonymous>:1:7/);

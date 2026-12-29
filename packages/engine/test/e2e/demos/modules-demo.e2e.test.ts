@@ -11,9 +11,9 @@ test("modules-demo", async ({ page }) => {
   await page.goto(FIXTURE_URL, { timeout: 15000 });
 
   const probe = await page.evaluate(() => ({
-    log: globalThis.__ks_module_log,
-    foo: globalThis.__ks_module_FOO,
-    barSeen: globalThis.__ks_module_BAR_seen,
+    log: globalThis.__test_module_log,
+    foo: globalThis.__test_module_FOO,
+    barSeen: globalThis.__test_module_BAR_seen,
   }));
   console.log("[mod] log =", JSON.stringify(probe.log));
 

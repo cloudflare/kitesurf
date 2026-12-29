@@ -8,8 +8,8 @@ use super::super::formatter::locale_matcher;
 use super::super::{
     BRAND_COLLATOR, Field, Host, ResolvedOptions, add_method, alloc_intl_instance, brand_state,
     canonicalize_locale_list, get_option_bool, get_option_enum, get_option_string,
-    install_intl_class, join_fields, make_bound_function, options_object, proto_for_call,
-    requested_locale, split_fields, to_text,
+    install_intl_class, join_fields, make_bound_function, options_object, requested_locale,
+    split_fields, to_text, with_proto,
 };
 use crate::builtins::string::extra::collator::{TieBreak, compare_strings_shared};
 use crate::builtins::{R, arg, with_roots};
@@ -36,9 +36,7 @@ fn collator_collations(locale: &str) -> Vec<&'static str> {
     }
 }
 fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let proto = proto_for_call(vm, host, this, collator_ctor, "Collator")?;
-    with_roots(vm, |vm| {
-        vm.root_temp(Value::from_object(proto));
+    with_proto(vm, host, this, collator_ctor, "Collator", |vm, host, proto| {
         let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
         let options = options_object(vm, arg(args, 1))?;
         let usage = get_option_enum(vm, host, options, "usage", &["sort", "search"])?

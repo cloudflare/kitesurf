@@ -11,7 +11,7 @@ use super::string_ops;
 use crate::builtins::{R, err, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::host::HostHooks;
-use crate::string::{MAX_STRING_UNITS, SHORT_ASCII, StringArena, Text, TextBuilder};
+use crate::string::{SHORT_ASCII, StringArena, Text, TextBuilder};
 use crate::value::{StringId, Value};
 use crate::vm::Vm;
 
@@ -105,7 +105,7 @@ pub(crate) fn replace_first(
     };
     let tail = at + needle.len();
     let out_len = input.len() - needle.len() + with.len();
-    if out_len > MAX_STRING_UNITS as usize {
+    if out_len > strings.max_string_units() as usize {
         return None;
     }
     let work = (input.len() + at + with.len()) as u64;
@@ -147,6 +147,7 @@ pub(crate) fn replace_all_plain(
     if needle.is_empty() || with.contains(&(DOLLAR as u8)) {
         return None;
     }
+    let limit = strings.max_string_units() as usize;
     if needle.len() == 1 && with.len() == 1 {
         let Some(first) = string_ops::find_byte(input, needle[0]) else {
             return Some((input_id, input.len() as u64));
@@ -185,11 +186,11 @@ pub(crate) fn replace_all_plain(
     } else {
         input.len().saturating_add(with.len() - needle.len())
     };
-    out.try_reserve(capacity).ok()?;
+    out.try_reserve(capacity.min(limit)).ok()?;
     let mut pos = 0usize;
     loop {
         let gap = at - pos;
-        if out.len().saturating_add(gap).saturating_add(with.len()) > MAX_STRING_UNITS as usize {
+        if out.len().saturating_add(gap).saturating_add(with.len()) > limit {
             return None;
         }
         out.try_reserve(gap + with.len()).ok()?;
@@ -203,7 +204,7 @@ pub(crate) fn replace_all_plain(
         at = pos + rel;
     }
     let tail = &input[pos..];
-    if out.len().saturating_add(tail.len()) > MAX_STRING_UNITS as usize {
+    if out.len().saturating_add(tail.len()) > limit {
         return None;
     }
     out.try_reserve(tail.len()).ok()?;
@@ -249,8 +250,8 @@ impl Job {
 
 /// Fails before anything is copied. A short template can ask for far more text than there is
 /// memory, as `$'` stands for everything behind a match.
-fn check_length(out: &TextBuilder, more: u64) -> R<()> {
-    if out.len() as u64 + more > u64::from(MAX_STRING_UNITS) {
+fn check_length(out: &TextBuilder, more: u64, limit: usize) -> R<()> {
+    if out.len() as u64 + more > limit as u64 {
         return Err(err(ErrorKind::RangeError, "Invalid string length"));
     }
     Ok(())
@@ -293,8 +294,9 @@ pub(super) fn replace(
         search_len: vm.heap.strings.len(search),
     };
     vm.charge_work(u64::from(job.input_len))?;
-    let limit = if all { usize::MAX } else { 1 };
-    let starts = string_ops::match_starts(&mut vm.heap, input, search, limit);
+    let string_limit = vm.heap.strings.max_string_units() as usize;
+    let match_limit = if all { usize::MAX } else { 1 };
+    let starts = string_ops::match_starts(&mut vm.heap, input, search, match_limit);
     if starts.is_empty() {
         return Ok(input);
     }
@@ -302,19 +304,23 @@ pub(super) fn replace(
     let mut copied = 0;
     for start in starts {
         let written = out.len();
-        check_length(&out, u64::from(start - copied))?;
+        check_length(&out, u64::from(start - copied), string_limit)?;
         out.push_range(&vm.heap.strings, input, copied, start - copied);
         match replacement {
             Replacement::Function(function) => {
                 let id = call_replacer(vm, host, *function, &job, start)?;
-                check_length(&out, u64::from(vm.heap.strings.len(id)))?;
+                check_length(&out, u64::from(vm.heap.strings.len(id)), string_limit)?;
                 out.push_string(&vm.heap.strings, id);
             }
             Replacement::Template(template, pieces) => {
                 let parts = pieces
                     .iter()
                     .map(|&piece| job.part(*template, piece, start));
-                check_length(&out, parts.clone().map(|(_, _, len)| u64::from(len)).sum())?;
+                check_length(
+                    &out,
+                    parts.clone().map(|(_, _, len)| u64::from(len)).sum(),
+                    string_limit,
+                )?;
                 for (id, from, len) in parts {
                     out.push_range(&vm.heap.strings, id, from, len);
                 }
@@ -324,7 +330,7 @@ pub(super) fn replace(
         vm.charge_work((out.len() - written) as u64)?;
     }
     let rest = job.input_len - copied;
-    check_length(&out, u64::from(rest))?;
+    check_length(&out, u64::from(rest), string_limit)?;
     out.push_range(&vm.heap.strings, input, copied, rest);
     Ok(out.finish(&mut vm.heap.strings))
 }

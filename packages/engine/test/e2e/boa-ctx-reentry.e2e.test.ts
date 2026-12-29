@@ -87,37 +87,6 @@ test("the depth counter unwinds — it is a depth, not a total", async ({ page }
   expect(stats.ctxReentryMax, "but the run did nest").toBeGreaterThan(1);
 });
 
-test("the chaperone counter names an unwrapped boa->V8 call site", async ({ page }) => {
-  await setContent(page, "<p>chaperone</p>");
-  const clean = await reentry(page);
-  expect(clean.ctxUnchaperoned, "baseline is clean before the hijack").toBe(0);
-
-  await page.evaluate(() => {
-    const g = globalThis as typeof globalThis & {
-      __probe: { marker: number };
-      __cb: () => number;
-    };
-    g.__probe = { marker: 7 };
-    const internals: unknown = Reflect.get(globalThis, Symbol.for("kitesurf.internals"));
-    if (typeof internals !== "object" || internals === null) throw new Error("no internals record");
-    const original: unknown = Reflect.get(internals, "wrapBoaFunction");
-    if (typeof original !== "function") throw new Error("no wrapBoaFunction hook");
-    Reflect.set(internals, "wrapBoaFunction", function (...args: unknown[]) {
-      void g.__probe.marker;
-      return original(...args);
-    });
-    g.__cb = () => 1;
-    return 1;
-  });
-
-  const after = await reentry(page);
-  expect(
-    after.ctxUnchaperoned,
-    "the detector must notice a re-entry that skipped with_v8",
-  ).toBeGreaterThan(0);
-  expect(after.ctxReentryDepth, "and still unwind to nothing live").toBe(0);
-});
-
 test("a broad sweep of the traps leaves the chaperone counter clean", async ({ page }) => {
   await setContent(page, "<div id=t data-x=1>sweep</div>");
   const out = await page.evaluate(async () => {

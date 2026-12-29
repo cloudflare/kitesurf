@@ -688,7 +688,7 @@ pub(crate) fn object_with<const N: usize>(
 ) -> ObjectId {
     header.shape = ShapeId::EMPTY;
     for (atom, _) in properties {
-        header.shape = vm.heap.shapes.transition(header.shape, atom, flags);
+        header.shape = vm.heap.shapes.transition_engine(header.shape, atom, flags);
     }
     let id = vm.rooted_alloc_object(class, header);
     for (slot, (_, value)) in (0..).zip(properties) {
@@ -987,16 +987,21 @@ fn run_prologue_frame_inner(
         let handles_len = vm.handle_stack.len();
         crate::vm::call::push_invoke_frame(vm, closure, chunk, this, args)?;
         vm.clear_leftovers(args.len());
-        let cold_idx = vm.cold_frames.len() as u16;
         let mut cold = CallFrameCold::new();
         cold.dynamic_env = Some(gen_id);
-        vm.cold_frames.push(cold);
+        let Some(cold_id) = vm.alloc_cold_frame(cold) else {
+            return Err(crate::error::range_error(
+                "Maximum call stack size exceeded",
+            ));
+        };
+        let cold_idx = cold_id.raw();
         if let Some(frame) = vm.frames.last_mut() {
             frame.add_flags(FRAME_HAS_COLD);
             frame.set_cold_idx(cold_idx);
         }
         while let RunStep::TierUpYield = vm.run_bytecode(host) {}
-        let outcome = if let Some(error) = vm.pending_error.take() {
+        let outcome = if let Some(error) = vm.terminated_error().or_else(|| vm.pending_error.take())
+        {
             vm.pending_throw = None;
             Err(error)
         } else if let Some(value) = vm.pending_throw.take() {

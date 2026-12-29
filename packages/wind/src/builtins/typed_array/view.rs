@@ -457,7 +457,7 @@ pub(super) fn species_constructor(
     host: HostRef<'_>,
     target: Value,
     default: Value,
-    is_constructor: fn(&Vm, Value) -> bool,
+    is_constructor: fn(&mut Vm, Value) -> R<bool>,
 ) -> R<Value> {
     let ctor = get_property(vm, host, target, crate::atom::Atom::CONSTRUCTOR)?;
     if ctor.is_undefined() {
@@ -470,7 +470,7 @@ pub(super) fn species_constructor(
     if species.is_nullish() {
         return Ok(default);
     }
-    if !is_constructor(vm, species) {
+    if !is_constructor(vm, species)? {
         return Err(te("species constructor is not a constructor"));
     }
     Ok(species)
@@ -615,7 +615,7 @@ pub(super) fn value_to_element(
         }
         if let Some(id) = primitive.as_string() {
             let text = vm.heap.strings.to_rust_string_lossy(id);
-            let big = bigint_ops::from_str_ecma(&text).ok_or_else(|| {
+            let big = bigint_ops::from_str_ecma_checked(vm, &text)?.ok_or_else(|| {
                 JsError::new(ErrorKind::SyntaxError, "cannot convert string to BigInt")
             })?;
             return Ok(bigint_element(kind, &big));

@@ -32,7 +32,21 @@ pub fn cell_table_hint() -> usize {
 /// Clears the cell-table hint when the table is released so a reused address is not mistaken
 /// for a new cell table by the Wasm allocator.
 pub fn clear_cell_table_hint() {
-    CELL_TABLE.store(0, core::sync::atomic::Ordering::Relaxed);
+    CELL_TABLE.store(0, core::sync::atomic::Ordering::Release);
+}
+/// Clears `CELL_TABLE` only if it still equals `expected_ptr`, preventing a secondary `Heap`
+/// drop from clearing another live `Heap`'s top-block hint.
+pub fn clear_cell_table_hint_if(expected_ptr: usize) -> bool {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire};
+    expected_ptr != 0 && CELL_TABLE.compare_exchange(expected_ptr, 0, AcqRel, Acquire).is_ok()
+}
+/// Claims or updates `CELL_TABLE` via CAS from `prev_ptr` (or `0`) without clobbering another
+/// live heap's cell-table hint.
+pub(crate) fn claim_cell_table_hint(prev_ptr: usize, new_ptr: usize) -> bool {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire};
+    new_ptr != 0
+        && ((prev_ptr != 0 && CELL_TABLE.compare_exchange(prev_ptr, new_ptr, AcqRel, Acquire).is_ok())
+            || CELL_TABLE.compare_exchange(0, new_ptr, AcqRel, Acquire).is_ok())
 }
 static ROOM_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static ROOM_OLD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -91,6 +105,7 @@ pub(crate) fn set_force_move_cells(enabled: bool) {
 
 fn make_room_in_cells(
     cells: &mut Vec<[u64; 2]>,
+    cell_table_ptr: &mut usize,
     last_room_request: &mut (usize, usize),
     req: Option<(usize, usize, usize)>,
 ) {
@@ -108,7 +123,7 @@ fn make_room_in_cells(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (cells, last_room_request, req);
+        let _ = (cells, cell_table_ptr, last_room_request, req);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -125,9 +140,13 @@ fn make_room_in_cells(
         if cap * GRANULE_BYTES < 256 * 1024 {
             return;
         }
+        let before = cells.as_ptr() as usize;
+        if !claim_cell_table_hint(*cell_table_ptr, before) {
+            return;
+        }
+        *cell_table_ptr = before;
         *last_room_request = (ptr, new_bytes);
         let ord = core::sync::atomic::Ordering::Relaxed;
-        CELL_TABLE.store(cells.as_ptr() as usize, ord);
         ROOM_PTR.store(ptr & !1, ord);
         ROOM_OLD.store(old_bytes, ord);
         ROOM_NEW.store(new_bytes, ord);
@@ -137,7 +156,10 @@ fn make_room_in_cells(
             cells.reserve_exact(PAGE_GRANULES as usize);
         }
         ROOM_NEW.store(0, ord);
-        CELL_TABLE.store(cells.as_ptr() as usize, ord);
+        let after = cells.as_ptr() as usize;
+        if claim_cell_table_hint(*cell_table_ptr, after) {
+            *cell_table_ptr = after;
+        }
     }
 }
 
@@ -145,6 +167,7 @@ fn make_room_in_cells(
 #[inline(never)]
 fn ensure_growth_room_parts(
     cells: &mut Vec<[u64; 2]>,
+    cell_table_ptr: &mut usize,
     strings: &mut StringArena,
     last_room_request: &mut (usize, usize),
     ptr: usize,
@@ -153,7 +176,12 @@ fn ensure_growth_room_parts(
 ) {
     strings.clear_large_view();
     *last_room_request = (0, 0);
-    make_room_in_cells(cells, last_room_request, Some((ptr, old_bytes, new_bytes)));
+    make_room_in_cells(
+        cells,
+        cell_table_ptr,
+        last_room_request,
+        Some((ptr, old_bytes, new_bytes)),
+    );
 }
 
 /// Doubles small slabs up to 256 KiB (and any slab without a top-block allocator), then adds
@@ -315,6 +343,7 @@ fn grow_kind(
     len: u32,
     value: Value,
     cells: &mut Vec<[u64; 2]>,
+    cell_table_ptr: &mut usize,
     strings: &mut StringArena,
     last_room: &mut (usize, usize),
 ) -> Value {
@@ -362,6 +391,7 @@ fn grow_kind(
                 let old = cap.saturating_mul(core::mem::size_of::<Value>());
                 ensure_growth_room_parts(
                     cells,
+                    cell_table_ptr,
                     strings,
                     last_room,
                     data.as_ptr() as usize,
@@ -377,6 +407,7 @@ fn grow_kind(
                 let old = cap.saturating_mul(core::mem::size_of::<i32>());
                 ensure_growth_room_parts(
                     cells,
+                    cell_table_ptr,
                     strings,
                     last_room,
                     data.as_ptr() as usize,
@@ -399,6 +430,7 @@ fn grow_kind(
             if cap >= LARGE_F64_ROOM_CAP && data.len() == cap {
                 ensure_growth_room_parts(
                     cells,
+                    cell_table_ptr,
                     strings,
                     last_room,
                     data.as_ptr() as usize,
@@ -414,7 +446,7 @@ fn grow_kind(
                 let bytes = (len as usize)
                     .saturating_add(1)
                     .saturating_mul(core::mem::size_of::<Value>());
-                ensure_growth_room_parts(cells, strings, last_room, 0, 0, bytes);
+                ensure_growth_room_parts(cells, cell_table_ptr, strings, last_room, 0, 0, bytes);
             }
             other.set(len, value);
         }
@@ -423,6 +455,12 @@ fn grow_kind(
 }
 
 impl Heap {
+    fn publish_cell_table(&mut self, ptr: usize) {
+        if claim_cell_table_hint(self.cell_table_ptr, ptr) {
+            self.cell_table_ptr = ptr;
+        }
+    }
+
     pub(super) fn reserve_granules(&mut self, additional: usize) {
         let len = self.cells.len();
         if len + additional > self.cells.capacity() {
@@ -432,18 +470,23 @@ impl Heap {
             // pre-promotion code sees `cell_table_hint() == 0` while `promote_top` still hits.
             if (len + add) * GRANULE_BYTES >= 256 * 1024 {
                 let hint = self.cells.as_ptr() as usize;
-                CELL_TABLE.store(hint, core::sync::atomic::Ordering::Relaxed);
+                self.publish_cell_table(hint);
             }
             self.cells.reserve_exact(add);
             if self.cells.capacity() * GRANULE_BYTES >= 256 * 1024 {
                 let current = self.cells.as_ptr() as usize;
-                CELL_TABLE.store(current, core::sync::atomic::Ordering::Relaxed);
+                self.publish_cell_table(current);
             }
         }
     }
 
     pub(crate) fn make_room_below_table(&mut self, req: Option<(usize, usize, usize)>) {
-        make_room_in_cells(&mut self.cells, &mut self.last_room_request, req);
+        make_room_in_cells(
+            &mut self.cells,
+            &mut self.cell_table_ptr,
+            &mut self.last_room_request,
+            req,
+        );
     }
 
     #[cold]
@@ -464,6 +507,7 @@ impl Heap {
     ) {
         ensure_growth_room_parts(
             &mut self.cells,
+            &mut self.cell_table_ptr,
             &mut self.strings,
             &mut self.last_room_request,
             ptr,
@@ -524,11 +568,20 @@ impl Heap {
             cells,
             strings,
             last_room_request,
+            cell_table_ptr,
             ..
         } = self;
         elements
             .with_mut_at(id, len, |kind| {
-                grow_kind(kind, len, value, cells, strings, last_room_request)
+                grow_kind(
+                    kind,
+                    len,
+                    value,
+                    cells,
+                    cell_table_ptr,
+                    strings,
+                    last_room_request,
+                )
             })
             .unwrap_or(Value::EMPTY)
     }
@@ -718,11 +771,17 @@ impl Heap {
         wide: bool,
         read: &mut dyn FnMut(TextView<'_>) -> T,
     ) -> T {
+        self.ensure_string_view_room(id, wide);
+        self.strings.with_view_slow(id, wide, read)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_string_view_room(&mut self, id: StringId, wide: bool) {
         let need = string_view_room(&self.strings, id, wide);
         if need >= LARGE_ROOM_MIN {
             self.ensure_room_below(need);
         }
-        self.strings.with_view_slow(id, wide, read)
     }
 
     /// Reads one UTF-16 code unit, reserving room below `Heap::cells` only before rope flattening.

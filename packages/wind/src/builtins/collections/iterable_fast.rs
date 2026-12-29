@@ -61,7 +61,7 @@ pub(super) fn capture_array_iterator_originals(vm: &mut Vm, host: Host<'_>) {
         let values = [iter_fn, proto_value, next_value];
         for (name, value) in ARRAY_ITER_GLOBALS.into_iter().zip(values) {
             let atom = vm.atoms.intern(name);
-            vm.declare_global(atom, value, true);
+            vm.declare_hidden(atom, value);
         }
     }
     vm.exit_roots(base);

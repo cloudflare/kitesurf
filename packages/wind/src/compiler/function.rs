@@ -80,11 +80,15 @@ struct FunctionHeader<'a> {
     uses_arguments: bool,
 }
 
+fn too_many_params() -> JsError {
+    JsError::new(ErrorKind::InternalError, "too many function parameters")
+}
+
 fn decode_function_header<'a>(
     arena: &'a AstArena,
     fn_id: FnId,
     parent_strict: bool,
-) -> FunctionHeader<'a> {
+) -> Result<FunctionHeader<'a>, JsError> {
     let func = &arena.functions[fn_id.0 as usize];
     let (body_range, body_stmts, is_expr_body) = match func.body(arena) {
         FunctionBody::Stmts { range, stmts } => (range, stmts, false),
@@ -97,11 +101,14 @@ fn decode_function_header<'a>(
     let is_arrow = func.is_arrow;
     let func_has_direct_eval = func.has_direct_eval;
     let param_pats = arena.pat_items(func.params);
-    let param_count = param_pats.len() as u16;
+    if param_pats.len() > crate::compiler::bytecode::MAX_PARAM_COUNT {
+        return Err(too_many_params());
+    }
+    let param_count = u16::try_from(param_pats.len()).map_err(|_| too_many_params())?;
     let simple_params = param_pats
         .iter()
         .all(|&pat| matches!(arena.pat(pat).kind, PatKind::Ident(_)));
-    FunctionHeader {
+    Ok(FunctionHeader {
         name: func.name.unwrap_or(Atom::INVALID),
         body_range,
         body_stmts,
@@ -119,7 +126,7 @@ fn decode_function_header<'a>(
         param_count,
         simple_params,
         uses_arguments: !is_arrow && (func.mentions_arguments || func_has_direct_eval),
-    }
+    })
 }
 
 impl<'a> Compiler<'a> {
@@ -274,7 +281,7 @@ impl<'a> Compiler<'a> {
         init_fields: bool,
     ) -> Result<(), JsError> {
         let parent_strict = parent.is_some_and(|p| self.funcs[p].strict);
-        let h = decode_function_header(self.arena, fn_id, parent_strict);
+        let h = decode_function_header(self.arena, fn_id, parent_strict)?;
         let fast = h.simple_params
             && h.param_count <= 63
             && !h.uses_arguments
@@ -381,10 +388,7 @@ impl<'a> Compiler<'a> {
             && !h.func_mentions_arguments
             && !h.func_has_direct_eval;
         if param_count > 254 && !spill_params {
-            return Err(JsError::new(
-                ErrorKind::InternalError,
-                "too many function parameters",
-            ));
+            return Err(too_many_params());
         }
         self.ctx_mut().param_count = param_count;
         let plain_params = h.simple_params && !spill_params;
@@ -392,10 +396,7 @@ impl<'a> Compiler<'a> {
         if plain_params && !h.uses_arguments {
             for &pat_id in h.param_pats {
                 let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
-                    return Err(JsError::new(
-                        ErrorKind::InternalError,
-                        "too many function parameters",
-                    ));
+                    return Err(too_many_params());
                 };
                 let slot = self.alloc_hidden_local(h.span)?;
                 self.bind_param_name(atom, slot)?;
@@ -403,22 +404,20 @@ impl<'a> Compiler<'a> {
         } else {
             if spill_params {
                 if param_count > 254 {
-                    let start_slot = param_count + 1;
+                    let start_slot = param_count.checked_add(1).ok_or_else(too_many_params)?;
                     let f = self.ctx_mut();
                     f.wide_locals_next = f.wide_locals_next.max(start_slot);
                 }
                 let mut copies: Vec<(u8, u16)> = Vec::new();
                 for (index, &pat_id) in h.param_pats.iter().enumerate() {
                     let PatKind::Ident(atom) = self.arena.pat(pat_id).kind else {
-                        return Err(JsError::new(
-                            ErrorKind::InternalError,
-                            "too many function parameters",
-                        ));
+                        return Err(too_many_params());
                     };
                     if index >= 255 {
-                        let slot = (1 + index) as u16;
+                        let slot = u16::try_from(1 + index).map_err(|_| too_many_params())?;
+                        let max_regs = slot.checked_add(1).ok_or_else(too_many_params)?;
                         let f = self.ctx_mut();
-                        f.max_regs = f.max_regs.max(slot + 1);
+                        f.max_regs = f.max_regs.max(max_regs);
                         self.bind_param_name_slot(atom, 0, Some(slot))?;
                         plans.push(ParamPlan {
                             slot: 0,
@@ -429,7 +428,8 @@ impl<'a> Compiler<'a> {
                     }
                     let (reg, wide) = self.alloc_local_slot(h.span)?;
                     if let Some(slot) = wide {
-                        copies.push(((1 + index) as u8, slot));
+                        let copy = u8::try_from(1 + index).map_err(|_| too_many_params())?;
+                        copies.push((copy, slot));
                     }
                     self.bind_param_name_slot(atom, reg, wide)?;
                     plans.push(ParamPlan {
@@ -463,7 +463,8 @@ impl<'a> Compiler<'a> {
                         self.bind_param_name(*atom, plan.slot)?;
                     }
                     PatKind::Rest(inner) => {
-                        plan.kind = ParamKind::Rest(index as u16);
+                        plan.kind =
+                            ParamKind::Rest(u16::try_from(index).map_err(|_| too_many_params())?);
                         self.bind_param_pat(*inner, plan.slot, h.span)?;
                     }
                     PatKind::Default { pat: inner, init } => {
@@ -795,7 +796,8 @@ impl<'a> Compiler<'a> {
         };
         self.facts.remove(&fn_id);
         result?;
-        let length = self.function_length(params_range) as u16;
+        let length =
+            u16::try_from(self.function_length(params_range)).map_err(|_| too_many_params())?;
         let func = self.funcs.pop().ok_or_else(|| {
             JsError::new(ErrorKind::InternalError, "missing active compiler frame")
         })?;

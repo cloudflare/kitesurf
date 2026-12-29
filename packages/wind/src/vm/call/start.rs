@@ -111,8 +111,8 @@ pub(super) fn push_bound_args(
     }
     let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
     let (this_raw, c0_raw, c1_raw) = match (own, upvalues) {
-        (1, [_, this_cell, c0]) => (this_cell.raw(), c0.raw(), None),
-        (2, [_, this_cell, c0, c1]) => (this_cell.raw(), c0.raw(), Some(c1.raw())),
+        (1, [_, this_cell, _, c0]) => (this_cell.raw(), c0.raw(), None),
+        (2, [_, this_cell, _, c0, c1]) => (this_cell.raw(), c0.raw(), Some(c1.raw())),
         _ => return PackedResume::NONE,
     };
     let this = match data.home {

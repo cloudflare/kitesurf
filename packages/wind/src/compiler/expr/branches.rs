@@ -65,12 +65,25 @@ impl Compiler<'_> {
     #[optimize(size)]
     fn emit_branch(
         &mut self,
-        expr: ExprId,
+        mut expr: ExprId,
         label: usize,
-        when: bool,
+        mut when: bool,
         span: Span,
     ) -> Result<(), JsError> {
         let _guard = crate::nesting::guard()?;
+        loop {
+            let id = unwrap_paren(self.arena, expr);
+            match self.arena.expr(id).kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    arg,
+                } => {
+                    when = !when;
+                    expr = arg;
+                }
+                _ => break,
+            }
+        }
         if tuning::LOOP_AT_END
             && let Some(truth) = self.constant_truth(expr)
         {
@@ -82,10 +95,6 @@ impl Compiler<'_> {
         let id = unwrap_paren(self.arena, expr);
         let node = self.arena.expr(id);
         match node.kind {
-            ExprKind::Unary {
-                op: UnaryOp::Not,
-                arg,
-            } => return self.emit_branch(arg, label, !when, span),
             ExprKind::Logical { op, left, right }
                 if op != LogicalOp::Nullish
                     && self.chain_length(id, super::chains::ChainLink::Logical)

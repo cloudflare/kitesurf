@@ -7,7 +7,7 @@
 
 use crate::builtins::string::replace::replace_all_plain;
 use crate::heap::{ElementsKind, ObjectKind};
-use crate::string::{MAX_STRING_UNITS, SHORT_ASCII};
+use crate::string::SHORT_ASCII;
 use crate::value::{ShapeId, StringId, Value};
 use crate::vm::Vm;
 
@@ -129,7 +129,7 @@ fn repeat(vm: &mut Vm, argc: u8, this: Value, first: Value) -> Value {
         return Value::from_string(StringId::EMPTY);
     }
     let total = u64::from(len) * u64::from(count);
-    if total > u64::from(MAX_STRING_UNITS) {
+    if total > u64::from(vm.heap.strings.max_string_units()) {
         return Value::EMPTY;
     }
     if count == 1 {
@@ -196,7 +196,7 @@ fn pad_start(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) ->
     if vm.heap.strings.len(fill_id) == 0 {
         return this;
     }
-    if target > MAX_STRING_UNITS as usize {
+    if target > vm.heap.strings.max_string_units() as usize {
         return Value::EMPTY;
     }
     if vm.fuel != u64::MAX
@@ -258,7 +258,7 @@ fn replace_all(vm: &mut Vm, this: Value, first: Value, second: Value) -> Value {
     else {
         return Value::EMPTY;
     };
-    if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
+    if vm.charge_work(work).is_err() {
         return Value::EMPTY;
     }
     Value::from_string(result)

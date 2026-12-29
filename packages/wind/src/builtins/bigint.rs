@@ -52,7 +52,7 @@ fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<BigInt> {
         return Ok(BigInt::from(integer));
     }
     if let Some(id) = value.as_string() {
-        let text = vm.heap.strings.to_rust_string_lossy(id);
+        let text = vm.heap.strings.try_to_rust_string_lossy(id)?;
         return bigint_ops::from_str_ecma_checked(vm, &text)?.ok_or_else(|| {
             err(
                 ErrorKind::SyntaxError,

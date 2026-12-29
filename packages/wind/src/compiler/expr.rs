@@ -324,7 +324,13 @@ impl<'a> Compiler<'a> {
                 if self.try_emit_folded(dst, expr, span)? {
                     return Ok(());
                 }
-                self.emit_unary(dst, op, arg, span)
+                if matches!(self.arena.expr(arg).kind, ExprKind::Unary { .. })
+                    && self.chain_length(expr, chains::ChainLink::Unary) > CHAIN_LOOP_THRESHOLD
+                {
+                    self.emit_unary_chain(dst, expr)
+                } else {
+                    self.emit_unary(dst, op, arg, span)
+                }
             }
             ExprKind::Update { op, prefix, arg } => {
                 self.emit_update_ast(dst, *op, *prefix, *arg, span)
@@ -336,6 +342,11 @@ impl<'a> Compiler<'a> {
                 }
                 if op == BinaryOp::Add && self.try_emit_add_chain(dst, expr, span)? {
                     return Ok(());
+                }
+                if op == BinaryOp::Exp
+                    && self.chain_length(expr, chains::ChainLink::Exp) > CHAIN_LOOP_THRESHOLD
+                {
+                    return self.emit_exp_chain(dst, expr);
                 }
                 if matches!(self.arena.expr(left).kind, ExprKind::Binary { .. })
                     && self.chain_length(expr, chains::ChainLink::Binary) > CHAIN_LOOP_THRESHOLD
@@ -534,6 +545,53 @@ impl<'a> Compiler<'a> {
         self.bind_label(end);
         Ok(())
     }
+    fn emit_unary_chain(&mut self, dst: u8, root: ExprId) -> Result<(), JsError> {
+        let span = self.arena.expr(root).span;
+        let mark = self.temp_mark();
+        let work = if self.is_scratch_reg(dst) {
+            dst
+        } else {
+            self.alloc_temp(span)?
+        };
+        let result = (|| -> Result<(), JsError> {
+            let mut ops: Vec<(UnaryOp, Span)> = Vec::new();
+            let mut cur = root;
+            loop {
+                let node = self.arena.expr(cur);
+                let ExprKind::Unary { op, arg } = node.kind else {
+                    break;
+                };
+                if !matches!(self.arena.expr(arg).kind, ExprKind::Unary { .. }) {
+                    self.emit_unary(work, op, arg, node.span)?;
+                    break;
+                }
+                ops.push((op, node.span));
+                cur = arg;
+            }
+            for &(op, span) in ops.iter().rev() {
+                self.emit_unary_in_place(work, op, span);
+            }
+            Ok(())
+        })();
+        if result.is_ok() && work != dst {
+            self.emit_mov(dst, work, span);
+        }
+        self.free_temps(mark);
+        result
+    }
+
+    fn emit_unary_in_place(&mut self, dst: u8, op: UnaryOp, span: Span) {
+        match op {
+            UnaryOp::Plus => self.emit_ext(ExtOp::Pos, u16::from(dst), u32::from(dst), span),
+            UnaryOp::Minus => self.emit_abx(Opcode::Neg, dst, u16::from(dst), span),
+            UnaryOp::BitNot => self.emit_ext(ExtOp::BitNot, u16::from(dst), u32::from(dst), span),
+            UnaryOp::Not => self.emit_abx(Opcode::Not, dst, u16::from(dst), span),
+            UnaryOp::Void => self.emit_undefined(dst, span),
+            UnaryOp::Typeof => self.emit_ext(ExtOp::TypeOf, u16::from(dst), u32::from(dst), span),
+            UnaryOp::Delete => self.emit_bool(true, dst, span),
+        }
+    }
+
     #[optimize(size)]
     fn emit_unary(&mut self, dst: u8, op: UnaryOp, arg: ExprId, span: Span) -> Result<(), JsError> {
         match op {

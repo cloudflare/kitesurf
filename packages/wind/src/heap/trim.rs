@@ -82,8 +82,7 @@ impl Heap {
         trim_map(&mut self.stack_trace_objects);
     }
 
-    /// The memory of all lists that grow with the number of objects, in use or not. The allocator
-    /// of the embedder can tell the same, but not to a test in this crate.
+    /// The memory of all lists that grow with the number of objects, in use or not.
     #[cfg(test)]
     pub(crate) fn capacity_bytes(&mut self) -> usize {
         let mut bytes = self.cells.capacity() * super::GRANULE_BYTES

@@ -11,6 +11,7 @@ import { getInternalState } from "./internal-state.js";
 import { state } from "./state.ts";
 import { resourceInflight } from "./resource-fetch.ts";
 import { nativeSleep } from "./native-scheduling.ts";
+import { responseOk, responseStatus, responseText } from "./native-http.ts";
 
 const loadedSprites = new Map<string, Set<string>>();
 const failedSprites = new Set<string>();
@@ -81,16 +82,16 @@ export function rewriteSpriteUses(uses: any[] = collectUses()): number {
 async function loadSprite(url: string): Promise<void> {
   try {
     const response = await fetch(url);
-    if (!response || !response.ok) {
+    if (!response || !responseOk(response)) {
       try {
         console.warn(
-          `[ks-sprites] sprite fetch ${url}: HTTP ${response ? response.status : "null"}`,
+          `[ks-sprites] sprite fetch ${url}: HTTP ${response ? responseStatus(response) : "null"}`,
         );
       } catch {}
       failedSprites.add(url);
       return;
     }
-    const text = await response.text();
+    const text = await responseText(response);
     if (!text || text.length > MAX_SPRITE_BYTES) {
       try {
         console.warn(

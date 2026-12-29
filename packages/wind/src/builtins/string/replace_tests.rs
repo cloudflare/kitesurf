@@ -182,15 +182,19 @@ fn objects_are_converted_in_order_and_may_bring_their_own_method() {
 
 #[test]
 fn the_length_limit_is_checked_before_copying() {
-    check(
-        "const big = 'ab'.repeat(1 << 20), errors = []; let rope = 'x';
-        while (rope.length < 2 ** 28) rope += rope;
-        for (const run of [() => big.replace('a', \"$'\".repeat(1 << 8)),
-            () => 'ab'.replace('b', () => rope),
-            () => big.replaceAll('', \"$'\".repeat(1 << 8))])
-            try { run() } catch (e) { errors.push(e instanceof RangeError && e.message) }
-        return errors.join() === 'Invalid string length,Invalid string length,Invalid string length'",
-    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.heap.strings.set_max_string_units(21);
+    let caught = engine
+        .eval_script(
+            "const errors = [];
+             for (const run of [() => 'abcdefghijkl'.replace('a', \"$'\"),
+                 () => 'abcdefghijkl'.replace('b', () => 'xxxxxxxxxxxx'),
+                 () => 'abcdefghijkl'.replaceAll('', \"$'\")])
+                 try { run(); errors.push('no error') } catch (e) { errors.push(e instanceof RangeError && e.message === 'Invalid string length') }
+             errors.join() === 'true,true,true'",
+        )
+        .expect("replace limit");
+    assert_eq!(caught, "true");
 }
 
 #[test]

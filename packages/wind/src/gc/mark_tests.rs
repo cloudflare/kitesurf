@@ -900,10 +900,7 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
     let mut work = Work::new();
     work.full = true;
     add_roots(&mut heap, &mut work, &[Value::from_object(root)]);
-    work.waiting.get_or_insert_with(Default::default).insert(
-        Value::from_object(dirty_leaf),
-        smallvec::smallvec![Value::from_object(weak_val)],
-    );
+    work.wait_for_key(Value::from_object(dirty_leaf), Value::from_object(weak_val));
     super::drain_full_in(&mut heap, &mut work);
     assert!(work.gray.is_empty() && work.values.is_empty());
     assert_eq!(work.weak_maps.len(), 1);

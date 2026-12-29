@@ -34,13 +34,13 @@ js_test(
     name = "nesting",
     size = "small",
     args = [
-        "$(rootpath //packages/wind-bench:pkg/wind_bench.js)",
-        "$(rootpath //packages/wind-bench:pkg/wind_bench_bg.wasm)",
+        "$(rootpath //packages/wind/bench:pkg/wind_bench.js)",
+        "$(rootpath //packages/wind/bench:pkg/wind_bench_bg.wasm)",
     ],
     data = [
         "//packages/engine/test/e2e:deep_source_shapes",
-        "//packages/wind-bench:pkg/wind_bench.js",
-        "//packages/wind-bench:pkg/wind_bench_bg.wasm",
+        "//packages/wind/bench:pkg/wind_bench.js",
+        "//packages/wind/bench:pkg/wind_bench_bg.wasm",
     ],
     entry_point = "nesting.mjs",
     node_options = ["--experimental-wasm-exnref"],

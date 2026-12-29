@@ -287,13 +287,6 @@ fn check_digits(digits: f64, kind: DigitRange) -> R<()> {
     }
 }
 
-fn js_to_string(vm: &mut Vm, host: Host<'_>, value: Value) -> R<String> {
-    if let Some(number) = value.as_f64() {
-        return Ok(number_ops::number_to_string(number, 10));
-    }
-    super::to_text(vm, host, value)
-}
-
 fn this_number(vm: &Vm, this: Value) -> R<f64> {
     this.as_f64()
         .or_else(|| boxed_number_value(vm, this))
@@ -372,7 +365,7 @@ fn number_parse_float(
 ) -> R<Value> {
     let source = arg(args, 0);
     if let Some(id) = source.as_string() {
-        let number = vm.heap.strings.with_text(id, number_ops::parse_float);
+        let number = vm.heap.strings.try_with_text(id, number_ops::parse_float)?;
         return Ok(Value::from_number(number));
     }
     // The text of a number always reads back as that number. Only the sign of zero is not
@@ -380,8 +373,12 @@ fn number_parse_float(
     if let Some(number) = source.as_f64() {
         return Ok(Value::from_number(number + 0.0));
     }
-    let text = js_to_string(vm, host, source)?;
-    Ok(Value::from_number(number_ops::parse_float(&text)))
+    let text = super::to_str(vm, host, source)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(Value::from_string(text));
+        let number = vm.heap.strings.try_with_text(text, number_ops::parse_float)?;
+        Ok(Value::from_number(number))
+    })
 }
 
 /// The number that `parseInt` finds in the decimal text of another number. An exponent ends the
@@ -407,20 +404,27 @@ fn number_parse_int(
         let number = vm
             .heap
             .strings
-            .with_text(id, |text| number_ops::parse_int(text, radix));
+            .try_with_text(id, |text| number_ops::parse_int(text, radix))?;
         return Ok(Value::from_number(number));
     }
     if let (Some(number), Some(0 | 10)) = (whole_part(source), radix) {
         return Ok(Value::from_number(number));
     }
-    let text = js_to_string(vm, host, source)?;
-    let radix = if args.len() > 1 {
-        let number = to_number_arg(vm, host, args[1])?;
-        number_ops::to_int32(number)
-    } else {
-        0
-    };
-    Ok(Value::from_number(number_ops::parse_int(&text, radix)))
+    let text = super::to_str(vm, host, source)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(Value::from_string(text));
+        let radix = if args.len() > 1 {
+            let number = to_number_arg(vm, host, args[1])?;
+            number_ops::to_int32(number)
+        } else {
+            0
+        };
+        let number = vm
+            .heap
+            .strings
+            .try_with_text(text, |text| number_ops::parse_int(text, radix))?;
+        Ok(Value::from_number(number))
+    })
 }
 
 fn number_to_string_method(
@@ -747,6 +751,7 @@ mod tests {
         assert_eq!(eval(source), "3,true,text,radix");
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_text_has_one_form_everywhere() {
         let source = "const values = [0, -0, 5, -5, 10, 2147483647, -2147483648, 4294967296, 0.1, \
@@ -773,6 +778,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "local-number-formatters")]
     #[test]
     fn number_prototype_formatting_methods() {
         assert_eq!(eval("(255).toString(16)"), "ff");
@@ -856,6 +862,35 @@ mod tests {
         ];
         for (source, expected) in rows {
             assert_eq!(eval(source), *expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn slow_parse_paths_materialize_ropes() {
+        let mut limited = crate::Engine::new().expect("engine");
+        limited
+            .eval_script("var s = '1\\u0100'; for (var i = 0; i < 10; i++) s = s + s;")
+            .expect("rope");
+        limited.realm_mut().vm.heap.strings.set_max_total_bytes(1);
+        for source in [
+            "parseInt(s, '10')",
+            "parseFloat({ toString: function () { return s; } })",
+        ] {
+            let err = limited.eval_script(source).expect_err(source);
+            assert_eq!(err.kind, ErrorKind::RangeError, "{source}");
+        }
+    }
+
+    #[test]
+    fn long_string_parsers_report_range_errors() {
+        let mut limited = crate::Engine::new().expect("engine");
+        limited
+            .eval_script("var s = '1\\u0100'; for (var i = 0; i < 10; i++) s = s + s;")
+            .expect("rope");
+        limited.realm_mut().vm.heap.strings.set_max_total_bytes(1);
+        for source in ["parseInt(s, 10)", "parseFloat(s)", "Number(s)", "+s"] {
+            let err = limited.eval_script(source).expect_err(source);
+            assert_eq!(err.kind, ErrorKind::RangeError, "{source}");
         }
     }
 }

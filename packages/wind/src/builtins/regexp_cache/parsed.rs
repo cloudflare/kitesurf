@@ -2,27 +2,44 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! Per-instance cache of parsed RegExp literal IR closures, keyed by the instance seed
+//! and bounded by entry count and UTF-16 unit length.
+
 use std::cell::RefCell;
 
+use crate::hash::{SeededBuildHasher, SeededHashMap, hash_u16s, seed};
 use crate::parser::RegExpFlags;
-use crate::small_map::SmallMap;
 
 struct ParsedLiteral {
     pattern: Box<[u16]>,
-    build: Box<dyn FnOnce() -> regress::Regex>,
+    build: Box<dyn FnOnce() -> Result<regress::Regex, regress::Error>>,
     stale: bool,
 }
 
-#[derive(Default)]
 struct ParsedCache {
-    map: SmallMap<(u64, u16), ParsedLiteral>,
+    map: Option<SeededHashMap<(u64, u16), ParsedLiteral>>,
     total_units: usize,
 }
 
-thread_local! {
-    static PARSED_LITERALS: RefCell<ParsedCache> = RefCell::new(ParsedCache::default());
+impl ParsedCache {
+    const fn new() -> Self {
+        Self {
+            map: None,
+            total_units: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map = None;
+        self.total_units = 0;
+    }
 }
 
+thread_local! {
+    static PARSED_LITERALS: RefCell<ParsedCache> = const { RefCell::new(ParsedCache::new()) };
+}
+
+const INITIAL_SLOTS: usize = 16;
 const MAX_ENTRIES: usize = 1024;
 const MAX_TOTAL_UNITS: usize = 48 * 1024;
 const MAX_SINGLE_UNITS: usize = 2048;
@@ -54,15 +71,6 @@ pub(super) fn parse_flag_units(units: impl IntoIterator<Item = u16>) -> Option<R
     (!both).then_some(RegExpFlags(bits))
 }
 
-fn hash_units(units: &[u16]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &unit in units {
-        hash ^= u64::from(unit);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 /// `from_unicode` only sets `leading_loop_ip` for non-sticky patterns that can start
 /// with an unbounded character loop, so only those must skip the parsed-IR cache.
 pub(super) fn cannot_have_leading_loop(pattern: &str, flags: RegExpFlags) -> bool {
@@ -75,27 +83,31 @@ pub(super) fn cannot_have_leading_loop(pattern: &str, flags: RegExpFlags) -> boo
 pub(super) fn remember(
     units: Vec<u16>,
     flags: RegExpFlags,
-    build: Box<dyn FnOnce() -> regress::Regex>,
+    build: Box<dyn FnOnce() -> Result<regress::Regex, regress::Error>>,
 ) {
     if units.len() > MAX_SINGLE_UNITS {
         return;
     }
     PARSED_LITERALS.with_borrow_mut(|cache| {
-        if cache.map.len() >= MAX_ENTRIES || cache.total_units + units.len() > MAX_TOTAL_UNITS {
-            cache.map.clear();
+        let map = cache.map.get_or_insert_with(|| {
+            SeededHashMap::with_capacity_and_hasher(INITIAL_SLOTS, SeededBuildHasher::default())
+        });
+        if map.len() >= MAX_ENTRIES || cache.total_units.saturating_add(units.len()) > MAX_TOTAL_UNITS
+        {
+            map.clear();
             cache.total_units = 0;
         }
-        let key = (hash_units(&units), flags.0);
+        let key = (hash_u16s(seed(), &units), flags.0);
         let len = units.len();
         let entry = ParsedLiteral {
             pattern: units.into_boxed_slice(),
             build,
             stale: false,
         };
-        if let Some(old) = cache.map.insert(key, entry) {
+        if let Some(old) = map.insert(key, entry) {
             cache.total_units = cache.total_units.saturating_sub(old.pattern.len());
         }
-        cache.total_units += len;
+        cache.total_units = cache.total_units.saturating_add(len);
     });
 }
 
@@ -103,43 +115,42 @@ pub(super) fn remember(
 /// the map table once empty so unused parse trees cannot pin pages across runs.
 pub(crate) fn sweep_stale() {
     PARSED_LITERALS.with_borrow_mut(|cache| {
-        if cache.map.is_empty() {
+        let Some(map) = cache.map.as_mut() else {
             return;
-        }
-        cache.map.retain(|_, entry| {
+        };
+        map.retain(|_, entry| {
             let keep = !entry.stale;
             entry.stale = true;
             keep
         });
-        if cache.map.is_empty() {
-            *cache = ParsedCache::default();
-        } else {
-            cache.total_units = cache.map.values().map(|entry| entry.pattern.len()).sum();
+        if map.is_empty() {
+            cache.clear();
+            return;
         }
+        cache.total_units = map.values().map(|entry| entry.pattern.len()).sum();
     });
 }
 
-/// Drops uncompiled literal parse trees so tests can isolate their cache state
-/// without waiting for the stale sweep to release them.
+/// Drops uncompiled literal parse trees so tests can isolate their cache state.
 #[cfg(test)]
 pub(crate) fn clear() {
-    PARSED_LITERALS.with_borrow_mut(|cache| *cache = ParsedCache::default());
+    PARSED_LITERALS.with_borrow_mut(ParsedCache::clear);
 }
 
 pub(super) fn take(
     pattern: &[u16],
     flags: RegExpFlags,
-) -> Option<Box<dyn FnOnce() -> regress::Regex>> {
-    let key = (hash_units(pattern), flags.0);
+) -> Option<Box<dyn FnOnce() -> Result<regress::Regex, regress::Error>>> {
     PARSED_LITERALS.with_borrow_mut(|cache| {
-        let matches = cache
-            .map
+        let map = cache.map.as_mut()?;
+        let key = (hash_u16s(seed(), pattern), flags.0);
+        let matches = map
             .get(&key)
             .is_some_and(|entry| entry.pattern.as_ref() == pattern);
         if !matches {
             return None;
         }
-        let entry = cache.map.remove(&key)?;
+        let entry = map.remove(&key)?;
         cache.total_units = cache.total_units.saturating_sub(entry.pattern.len());
         Some(entry.build)
     })

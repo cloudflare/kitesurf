@@ -171,9 +171,10 @@ pub(crate) fn json_stringify_picked_direct(
         (true, true, true)
     };
     let work = JsonWork::from_vm(vm);
+    let string_limit = vm.heap.strings.max_string_units() as usize;
     let (heap, atoms, _layouts, scratch) = vm.json_stringify_parts();
     let mut serializer = Serializer {
-        out: JsonBuf::from_scratch(scratch),
+        out: JsonBuf::from_scratch(scratch).with_limit(string_limit),
         indent: Indent::new(gap),
         stack: SmallVec::new(),
         object_proto,

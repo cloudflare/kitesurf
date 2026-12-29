@@ -298,14 +298,7 @@ fn weak_ref_op(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value], magic: u1
             let Some(mut data) = vm.heap.finalization_registries.get_raw_mut(payload) else {
                 return Ok(FALSE);
             };
-            let before = data.registrations.len() + data.ready.len();
-            let keep =
-                |r: &FinalizationRegistration| !Value::same_value_zero(r.unregister_token, token);
-            data.registrations.retain(keep);
-            data.ready.retain(keep);
-            Ok(bool_value(
-                data.registrations.len() + data.ready.len() < before,
-            ))
+            Ok(bool_value(data.unregister(token)))
         }
     }
 }

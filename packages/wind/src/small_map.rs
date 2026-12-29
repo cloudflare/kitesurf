@@ -393,6 +393,9 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
 
     fn push_entry(&mut self, key: K, value: V, hash: u64) -> usize {
         let slot = self.entries.len();
+        if slot == self.entries.capacity() {
+            assert!(slot < u32::MAX as usize, "SmallMap exceeded 32-bit index space");
+        }
         self.entries.push((key, value));
         if self.entries.len() <= SMALL_LIMIT {
             return slot;

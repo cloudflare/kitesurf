@@ -551,18 +551,123 @@ pub struct FinalizationRegistration {
     pub unregister_token: Value,
 }
 
-/// `FinalizationRegistry` registrations.
+/// Sentinel index terminating a `FinalizationRegistryData` token chain.
+const NO_REG_SLOT: u32 = u32::MAX;
+
+/// `FinalizationRegistry` registrations indexed by `unregister_token` for O(1) unregister.
 #[derive(Clone, Debug, Default)]
 pub struct FinalizationRegistryData {
     /// Strongly held cleanup callback, kept out of the object's properties
     /// so page script can neither read nor replace it.
     pub cleanup: Value,
-    /// Registered cleanup cells.
+    /// Registered cleanup cells (unregistered entries are tombstoned with `target = EMPTY`).
     pub registrations: Vec<FinalizationRegistration>,
     pub(crate) ready: std::collections::VecDeque<FinalizationRegistration>,
+    /// Intrusive next-slot chain parallel to `registrations` for cells sharing a token.
+    pub(crate) next_same_token: Vec<u32>,
+    /// Maps each active `unregister_token` to `(head_slot, active_count)` in `registrations`.
+    pub(crate) token_heads: rustc_hash::FxHashMap<Value, (u32, u32)>,
+    /// Counts how many entries in `ready` carry each `unregister_token`.
+    pub(crate) ready_token_counts: rustc_hash::FxHashMap<Value, u32>,
+    /// Number of tombstoned entries currently in `registrations`.
+    pub(crate) tombstones: usize,
     /// Set while the registry waits in `Heap::pending_finalizations`,
     /// so each registry has at most one queued cleanup job.
     pub queued: bool,
+}
+
+impl FinalizationRegistryData {
+    fn clear_if_matching(slot: &mut FinalizationRegistration, token: Value) -> bool {
+        if slot.target.is_empty() || !Value::same_value_zero(slot.unregister_token, token) {
+            return false;
+        }
+        slot.target = Value::EMPTY;
+        slot.held = Value::EMPTY;
+        slot.unregister_token = Value::UNDEFINED;
+        true
+    }
+
+    /// Removes all registrations and queued ready cells matching `token`.
+    pub(crate) fn unregister(&mut self, token: Value) -> bool {
+        let mut removed = false;
+        if self.next_same_token.len() != self.registrations.len() {
+            self.rebuild_indexes();
+        }
+        if let Some((mut idx, _)) = self.token_heads.remove(&token) {
+            while idx != NO_REG_SLOT {
+                let slot_idx = idx as usize;
+                idx = self
+                    .next_same_token
+                    .get(slot_idx)
+                    .copied()
+                    .unwrap_or(NO_REG_SLOT);
+                if let Some(slot) = self.registrations.get_mut(slot_idx)
+                    && Self::clear_if_matching(slot, token)
+                {
+                    self.tombstones += 1;
+                    removed = true;
+                }
+            }
+            if self.tombstones > 64 && self.tombstones * 2 >= self.registrations.len() {
+                self.registrations.retain(|r| !r.target.is_empty());
+                self.tombstones = 0;
+                self.rebuild_indexes();
+            }
+        }
+        if self.ready_token_counts.remove(&token).is_some() {
+            let before = self.ready.len();
+            self.ready
+                .retain(|r| !Value::same_value_zero(r.unregister_token, token));
+            removed |= self.ready.len() < before;
+        }
+        removed
+    }
+
+    /// Pops the next ready cleanup cell and keeps `ready_token_counts` consistent.
+    pub(crate) fn pop_ready(&mut self) -> Option<FinalizationRegistration> {
+        let cell = self.ready.pop_front()?;
+        if !cell.unregister_token.is_undefined()
+            && let Some(count) = self.ready_token_counts.get_mut(&cell.unregister_token)
+        {
+            if *count <= 1 {
+                self.ready_token_counts.remove(&cell.unregister_token);
+            } else {
+                *count -= 1;
+            }
+        }
+        Some(cell)
+    }
+
+    /// Rebuilds both token indexes from `registrations` and `ready`.
+    pub(crate) fn rebuild_indexes(&mut self) -> bool {
+        self.token_heads.clear();
+        self.ready_token_counts.clear();
+        self.next_same_token.clear();
+        for (i, reg) in self.registrations.iter().enumerate() {
+            if reg.target.is_empty() || reg.unregister_token.is_undefined() {
+                self.next_same_token.push(NO_REG_SLOT);
+                continue;
+            }
+            let token = reg.unregister_token;
+            let existing = self.token_heads.get(&token).copied();
+            self.next_same_token
+                .push(existing.map_or(NO_REG_SLOT, |(head, _)| head));
+            let count = existing.map_or(1, |(_, c)| c.saturating_add(1));
+            self.token_heads.insert(token, (i as u32, count));
+        }
+        for cell in &self.ready {
+            let token = cell.unregister_token;
+            if token.is_undefined() {
+                continue;
+            }
+            if let Some(count) = self.ready_token_counts.get_mut(&token) {
+                *count = count.saturating_add(1);
+            } else {
+                self.ready_token_counts.insert(token, 1);
+            }
+        }
+        true
+    }
 }
 
 /// `Proxy` target and handler.
@@ -904,6 +1009,10 @@ impl super::arena::BufferBytes for FinalizationRegistryData {
     fn buffer_bytes(&self) -> usize {
         self.registrations.capacity() * core::mem::size_of::<FinalizationRegistration>()
             + self.ready.capacity() * core::mem::size_of::<FinalizationRegistration>()
+            + self.next_same_token.capacity() * core::mem::size_of::<u32>()
+            + self.token_heads.capacity()
+                * (core::mem::size_of::<(Value, (u32, u32))>() + 1)
+            + self.ready_token_counts.capacity() * (core::mem::size_of::<(Value, u32)>() + 1)
     }
 }
 

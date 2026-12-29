@@ -323,9 +323,10 @@ pub(crate) fn create_list_from_array_like(
     let mut list: Vec<Value> = Vec::with_capacity(count as usize);
     with_roots(vm, |vm| {
         vm.root_temp(value);
+        let mut buf = [0u8; 10];
         for index in 0..count {
             vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
-            let key = sval(vm, &index.to_string());
+            let key = sval(vm, crate::atom::format_u32(index, &mut buf));
             let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;
             if keys_only {

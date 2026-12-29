@@ -4,8 +4,10 @@
 
 //! ES module items: `import` and `export` declarations and import attributes.
 
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use super::decl_scope::FEW_NAMES;
 use super::ast::{
     ExportDecl, ExportSpecifier, ImportAttrAst, ImportDecl, ImportSpecifier, ModuleExportName,
     ModuleItem, ModuleItemId, PatId, PatKind, Range, StmtId, StrId, VarKind,
@@ -16,6 +18,7 @@ use super::Parser;
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
+use crate::small_map::SmallSet;
 
 impl Parser<'_> {
     pub(crate) fn parse_module_statement_list(&mut self) -> Result<Vec<ModuleItemId>, JsError> {
@@ -85,17 +88,28 @@ impl Parser<'_> {
                 },
             }
         }
-        for (index, &(atom, span)) in lex.iter().enumerate() {
-            if lex[..index].iter().any(|&(other, _)| other == atom) {
-                return Err(self.redeclared(atom, span));
-            }
-            if vars.iter().any(|&(other, _)| other == atom) {
+        let mut seen_lex: SmallSet<Atom> = SmallSet::default();
+        let mut var_set: SmallSet<Atom> = SmallSet::default();
+        for &(atom, _) in &vars {
+            var_set.insert(atom);
+        }
+        for &(atom, span) in &lex {
+            if !seen_lex.insert(atom) || var_set.contains(&atom) {
                 return Err(self.redeclared(atom, span));
             }
         }
-        for (index, (name, span)) in exports.iter().enumerate() {
-            if exports[..index].iter().any(|(other, _)| other == name) {
-                return Err(JsError::syntax("Duplicate export of name", *span));
+        if exports.len() <= FEW_NAMES {
+            for (index, (name, span)) in exports.iter().enumerate() {
+                if exports[..index].iter().any(|(other, _)| other == name) {
+                    return Err(JsError::syntax("Duplicate export of name", *span));
+                }
+            }
+        } else {
+            let mut seen: FxHashSet<&str> = FxHashSet::default();
+            for (name, span) in &exports {
+                if !seen.insert(name.as_str()) {
+                    return Err(JsError::syntax("Duplicate export of name", *span));
+                }
             }
         }
         Ok(())
@@ -456,12 +470,28 @@ impl Parser<'_> {
     }
 
     fn check_duplicate_import_names(&self, names: &[(Atom, Span)]) -> Result<(), JsError> {
-        for (index, &(atom, span)) in names.iter().enumerate() {
-            if names[..index].iter().any(|&(other, _)| other == atom) {
+        if names.len() <= FEW_NAMES {
+            for (index, &(atom, span)) in names.iter().enumerate() {
+                if names[..index].iter().any(|&(other, _)| other == atom) {
+                    return Err(self.redeclared(atom, span));
+                }
+            }
+            return Ok(());
+        }
+        let mut seen: SmallSet<Atom> = SmallSet::default();
+        for &(atom, span) in names {
+            if !seen.insert(atom) {
                 return Err(self.redeclared(atom, span));
             }
         }
         Ok(())
+    }
+
+    fn import_attr_key(&self, key: ModuleExportName) -> String {
+        match key {
+            ModuleExportName::Ident(atom) => format!("i:{}", self.atoms.resolve(atom).unwrap_or("")),
+            ModuleExportName::String(id) => format!("s:{:?}", self.arena.strings.to_utf16(id)),
+        }
     }
 
     fn parse_import_attributes(&mut self) -> Result<Range, JsError> {
@@ -471,6 +501,7 @@ impl Parser<'_> {
         self.bump()?;
         self.expect_punct(Punct::LBrace)?;
         let mut attrs: Vec<ImportAttrAst> = Vec::new();
+        let mut seen_attrs: Option<FxHashSet<String>> = None;
         while !self.at_punct(Punct::RBrace) {
             let (key, key_span, _) = self.parse_module_export_name()?;
             self.expect_punct(Punct::Colon)?;
@@ -481,10 +512,20 @@ impl Parser<'_> {
                 ));
             }
             let (value, _) = self.parse_string_token()?;
-            if attrs
-                .iter()
-                .any(|attr| self.export_names_equal(attr.key, key))
-            {
+            let duplicate = if attrs.len() <= FEW_NAMES {
+                attrs
+                    .iter()
+                    .any(|attr| self.export_names_equal(attr.key, key))
+            } else {
+                let set = seen_attrs.get_or_insert_with(|| {
+                    attrs
+                        .iter()
+                        .map(|attr| self.import_attr_key(attr.key))
+                        .collect()
+                });
+                !set.insert(self.import_attr_key(key))
+            };
+            if duplicate {
                 return Err(JsError::syntax("Duplicate import attribute", key_span));
             }
             attrs.push(ImportAttrAst { key, value });

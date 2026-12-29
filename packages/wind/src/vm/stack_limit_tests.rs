@@ -17,6 +17,38 @@ const CASES: &[(&str, &str)] = &[
         r#"let p; p = new Proxy({}, { get() { d++; return p.x; } }); p.x;"#,
     ),
     (
+        "proxy-set",
+        r#"let p; p = new Proxy({}, { set() { d++; p.x = 1; return true; } }); p.x = 1;"#,
+    ),
+    (
+        "proxy-apply",
+        r#"let p; p = new Proxy(function () {}, { apply() { d++; return p(); } }); p();"#,
+    ),
+    (
+        "proxy-construct",
+        r#"let p; p = new Proxy(function () {}, { construct() { d++; return new p(); } }); new p();"#,
+    ),
+    (
+        "proxy-has",
+        r#"let p; p = new Proxy({}, { has() { d++; return "x" in p; } }); "x" in p;"#,
+    ),
+    (
+        "proxy-own-keys",
+        r#"let p; p = new Proxy({}, { ownKeys() { d++; return Object.keys(p); } }); Object.keys(p);"#,
+    ),
+    (
+        "proxy-descriptor",
+        r#"let p; p = new Proxy({}, { getOwnPropertyDescriptor() { d++; return Object.getOwnPropertyDescriptor(p, "x"); } }); Object.getOwnPropertyDescriptor(p, "x");"#,
+    ),
+    (
+        "proxy-define",
+        r#"let p; p = new Proxy({}, { defineProperty() { d++; Object.defineProperty(p, "x", { value: 1 }); return true; } }); Object.defineProperty(p, "x", { value: 1 });"#,
+    ),
+    (
+        "proxy-delete",
+        r#"let p; p = new Proxy({}, { deleteProperty() { d++; return delete p.x; } }); delete p.x;"#,
+    ),
+    (
         "sort",
         r#"const f = () => { d++; [2, 1].sort(f); }; [2, 1].sort(f);"#,
     ),
@@ -55,6 +87,26 @@ const CASES: &[(&str, &str)] = &[
     (
         "array-from-length",
         r#"let a; a = { length: { valueOf() { d++; return Array.from(a); } } }; Array.from(a);"#,
+    ),
+    (
+        "filter-callback",
+        r#"function f() { d++; return [1].filter(f)[0]; } [1].filter(f);"#,
+    ),
+    (
+        "find-callback",
+        r#"function f() { d++; return [1].find(f); } [1].find(f);"#,
+    ),
+    (
+        "json-replacer",
+        r#"const r = (k, v) => { d++; return JSON.stringify({ a: 1 }, r); }; JSON.stringify({ a: 1 }, r);"#,
+    ),
+    (
+        "tagged-template",
+        r#"function t() { d++; return t`x`; } t`x`;"#,
+    ),
+    (
+        "reflect-apply",
+        r#"function f() { d++; return Reflect.apply(f, null, []); } Reflect.apply(f, null, []);"#,
     ),
     (
         "array-from-callback",
@@ -262,4 +314,82 @@ fn recursion_cases_throw_and_restore_state_on_small_stack() {
         .spawn(run_cases)
         .expect("spawn stack-limit thread");
     thread.join().expect("stack-limit thread panicked");
+}
+
+#[test]
+fn array_like_collection_does_not_reprice_nested_callbacks() {
+    let thread = std::thread::Builder::new()
+        .name("wind-array-like-depth".to_owned())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(run_array_like_depth)
+        .expect("spawn array-like depth thread");
+    thread.join().expect("array-like depth thread panicked");
+}
+
+fn run_array_like_depth() {
+    fn probe(
+        vm: &mut Vm,
+        _host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        Ok(Value::from_i32(vm.stack_weight as i32))
+    }
+    let mut realm = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let atom = realm.vm.intern("probe");
+    let value = realm.vm.register_native(atom, probe as NativeFnPtr);
+    realm.vm.declare_global(atom, value, true);
+    let source = r#"
+        const inner = { valueOf() { return probe(); } };
+        const top = inner + 1;
+        globalThis.__w = 0;
+        const o = { length: { valueOf() { globalThis.__w = inner + 1; return 0; } } };
+        Array.from(o);
+        function r(n) {
+            if (n <= 0) return 0;
+            const t = { valueOf() { return r(n - 1); } };
+            return t + 1;
+        }
+        function ok(fn, n) {
+            try { fn(n); return true; } catch (e) {
+                if (e instanceof RangeError) return false;
+                throw e;
+            }
+        }
+        function maxDepth(inside) {
+            let lo = 0, hi = 2048;
+            while (lo < hi) {
+                const mid = (lo + hi + 1) >> 1;
+                let good;
+                if (inside) {
+                    const a = { length: { valueOf() { r(mid); return 0; } } };
+                    good = ok(function () { Array.from(a); }, 0);
+                } else {
+                    good = ok(r, mid);
+                }
+                if (good) lo = mid; else hi = mid - 1;
+            }
+            return lo;
+        }
+        [top, globalThis.__w, maxDepth(false), maxDepth(true), probe()].join(",")
+    "#;
+    let outcome = eval_string(&mut realm, &mut host, source);
+    let fields: Vec<i32> = outcome
+        .split(',')
+        .map(|field| field.parse().expect("number"))
+        .collect();
+    assert_eq!(fields.len(), 5, "{outcome}");
+    let (top, inside, top_depth, inside_depth, after) =
+        (fields[0], fields[1], fields[2], fields[3], fields[4]);
+    assert_eq!(
+        inside - top,
+        crate::builtins::array::from::ARRAY_LIKE_WEIGHT as i32,
+        "array-like charge must not reprice nested calls: {outcome}"
+    );
+    assert!(
+        top_depth - inside_depth <= 8,
+        "nested callback recursion keeps its depth: {outcome}"
+    );
+    assert_eq!(after, 0, "charge is released: {outcome}");
 }

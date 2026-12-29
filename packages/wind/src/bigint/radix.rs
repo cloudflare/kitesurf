@@ -4,7 +4,8 @@
 
 //! Radix parsing, formatting, and division helpers.
 
-use super::{BigIntOverflow, BigUint, MAX_BIGINT_BITS};
+use super::{BigIntOverflow, BigUint, MAX_BIGINT_BITS, check_bits};
+use crate::string::MAX_STRING_UNITS;
 
 impl BigUint {
     pub fn try_parse_bytes(buf: &[u8], radix: u32) -> Result<Option<BigUint>, BigIntOverflow> {
@@ -34,18 +35,26 @@ impl BigUint {
     pub fn parse_bytes(buf: &[u8], radix: u32) -> Option<BigUint> {
         Self::try_parse_bytes(buf, radix).ok().flatten()
     }
-    pub fn to_str_radix(&self, radix: u32) -> String {
+    pub fn try_to_str_radix(&self, radix: u32) -> Result<String, BigIntOverflow> {
         assert!((2..=36).contains(&radix), "radix must be in 2..=36");
         if self.is_zero() {
-            return "0".to_owned();
+            return Ok("0".to_owned());
+        }
+        let digits = radix_digits_bound(self.bits(), radix);
+        if digits > u64::from(MAX_STRING_UNITS) {
+            return Err(BigIntOverflow);
         }
         if radix.is_power_of_two() {
-            self.to_str_pow2(radix)
+            Ok(self.to_str_pow2(radix))
         } else if radix == 10 {
-            self.to_str_decimal()
+            Ok(self.to_str_decimal())
         } else {
-            self.to_str_general(radix)
+            Ok(self.to_str_general(radix))
         }
+    }
+    pub fn to_str_radix(&self, radix: u32) -> String {
+        self.try_to_str_radix(radix)
+            .expect("BigInt formatting overflow")
     }
     fn to_str_pow2(&self, radix: u32) -> String {
         let bits = u64::from(radix.trailing_zeros());
@@ -128,23 +137,45 @@ impl BigUint {
         }
         out
     }
-    pub fn div_rem(&self, other: &BigUint) -> (BigUint, BigUint) {
-        assert!(!other.is_zero(), "attempt to divide by zero");
+    pub(crate) fn try_div_rem(
+        &self,
+        other: &BigUint,
+    ) -> Result<(BigUint, BigUint), BigIntOverflow> {
+        if other.is_zero() {
+            return Err(BigIntOverflow);
+        }
         if let (Some(a), Some(b)) = (self.as_u64(), other.as_u64()) {
-            return (BigUint::from(a / b), BigUint::from(a % b));
+            return Ok((BigUint::from(a / b), BigUint::from(a % b)));
         }
         if self < other {
-            return (BigUint::ZERO, self.clone());
+            return Ok((BigUint::ZERO, self.clone()));
         }
         let u: Vec<u32> = self.iter_u32_digits().collect();
         let v: Vec<u32> = other.iter_u32_digits().collect();
         if v.len() == 1 {
             let (q, r) = div_rem_small(&u, v[0]);
-            return (BigUint::new(q), BigUint::from(r));
+            let q = BigUint::new(q);
+            check_bits(q.bits())?;
+            return Ok((q, BigUint::from(r)));
         }
         let (q, r) = knuth_div(&u, &v);
-        (BigUint::new(q), BigUint::new(r))
+        let q = BigUint::new(q);
+        let r = BigUint::new(r);
+        check_bits(q.bits())?;
+        check_bits(r.bits())?;
+        Ok((q, r))
     }
+    pub fn div_rem(&self, other: &BigUint) -> (BigUint, BigUint) {
+        assert!(!other.is_zero(), "attempt to divide by zero");
+        self.try_div_rem(other).expect("BigInt overflow")
+    }
+}
+
+/// Upper bound on the digits a `bits`-bit magnitude needs in `radix`.
+fn radix_digits_bound(bits: u64, radix: u32) -> u64 {
+    // floor(16 * log2(radix)), exact in u128 for radix <= 36.
+    let sixteenths = 127 - u64::from(u128::from(radix).pow(16).leading_zeros());
+    bits.saturating_mul(16).div_ceil(sixteenths)
 }
 
 fn digit_value(byte: u8) -> Option<u8> {

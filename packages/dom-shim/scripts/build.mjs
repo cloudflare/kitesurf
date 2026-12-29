@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { build } from "vite";
+import { build, parseSync } from "vite";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,76 @@ const INDEX_OUT = resolve(DIST_DIR, "index.js");
 const TYPES_OUT = resolve(DIST_DIR, "index.d.ts");
 
 const INTERNAL_STATE_RE = /(^|\/)internal-state\.js$/;
+const ENGINE_URL_ID = "ks-engine-url";
+const ENGINE_URL_VIRTUAL_ID = "\0ks-engine-url";
+const ENGINE_URL_SOURCE = resolve(PKG_ROOT, "src/engine-url.ts");
+
+const SKIP_PARENTS = new Set(
+  "ImportSpecifier ImportDefaultSpecifier ImportNamespaceSpecifier ExportSpecifier LabeledStatement BreakStatement ContinueStatement".split(
+    " ",
+  ),
+);
+
+function injectEngineUrl() {
+  return {
+    name: "inject-engine-url",
+    enforce: "post",
+    resolveId: (id) => (id === ENGINE_URL_ID ? ENGINE_URL_VIRTUAL_ID : null),
+    load(id) {
+      if (id !== ENGINE_URL_VIRTUAL_ID) return null;
+      return `export { EngineURL } from ${JSON.stringify(ENGINE_URL_SOURCE)};`;
+    },
+    transform(code, id) {
+      // window.ts keeps its own captured URL intrinsics: an EngineURL subclass of the
+      // bridged host URL stalls the page, so the rewrite stays out of that file.
+      if (
+        !id.startsWith(resolve(PKG_ROOT, "src")) ||
+        id.includes("engine-url.ts") ||
+        id.endsWith("/window.ts")
+      ) {
+        return null;
+      }
+      const { program, errors } = parseSync("module.js", code);
+      if (errors.length) throw new Error(`${id}: ${errors[0].message}`);
+      const edits = [];
+      const seen = new Set();
+      const visit = (node, parent) => {
+        if (!node || typeof node !== "object" || seen.has(node)) return;
+        seen.add(node);
+        if (
+          node.type === "Identifier" &&
+          node.name === "URL" &&
+          parent &&
+          !SKIP_PARENTS.has(parent.type)
+        ) {
+          const property = parent.property === node && !parent.computed;
+          const key = parent.key === node && !parent.computed;
+          const declared = parent.id === node;
+          const shorthand = parent.type === "Property" && parent.shorthand && key;
+          if (!property && !declared && !(key && !shorthand)) {
+            edits.push([node.start, node.end, shorthand ? "URL: EngineURL" : "EngineURL"]);
+          }
+        }
+        for (const value of Object.values(node)) {
+          if (!value || typeof value !== "object") continue;
+          for (const child of Array.isArray(value) ? value : [value]) visit(child, node);
+        }
+      };
+      visit(program, null);
+      if (!edits.length) return null;
+      let out = "";
+      let at = 0;
+      for (const [start, end, text] of edits.sort((a, b) => a[0] - b[0])) {
+        out += code.slice(at, start) + text;
+        at = end;
+      }
+      return {
+        code: `import { EngineURL } from "${ENGINE_URL_ID}";\n${out}${code.slice(at)}`,
+        map: null,
+      };
+    },
+  };
+}
 
 async function run() {
   await rm(DIST_DIR, { recursive: true, force: true });
@@ -53,7 +123,7 @@ async function run() {
           paths: (id) => (INTERNAL_STATE_RE.test(id) ? "./internal-state.js" : id),
         },
         treeshake: true,
-        plugins: [rollupTwinGuard],
+        plugins: [rollupTwinGuard, injectEngineUrl()],
       },
     },
   });

@@ -228,7 +228,6 @@ pub fn install_all(
     intrinsics.map_iterator = vm.intrinsics.map_iterator;
     intrinsics.set_iterator = vm.intrinsics.set_iterator;
     super::typed_array::install_typed_array_builtins(vm, &mut intrinsics);
-    super::atomics::install_atomics_builtins(vm);
     super::disposable::install_disposable_builtins(vm);
     #[cfg(feature = "temporal")]
     super::temporal::install_temporal_builtins(vm);
@@ -240,6 +239,7 @@ pub fn install_all(
     intrinsics.regexp_iterator = vm.intrinsics.regexp_iterator;
     super::proxy::install_proxy_builtins(vm, host);
     super::reflect::install_reflect_builtins(vm, host);
+    super::atomics::install_atomics_builtins(vm);
     super::generator::capture_iterator_helpers(vm, host).expect("iterator helper intrinsics");
     super::console::install_console_builtins(vm);
     sync_global_object_properties(vm);

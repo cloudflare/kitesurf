@@ -469,6 +469,21 @@ impl ShapeTable {
         (Box::new(ShapeLookup::Shared(index)), extra + map_bytes)
     }
 
+    /// Adds a fixed engine-defined transition, bypassing `MAX_TOTAL_SHAPES` so engine object
+    /// builders never receive `DICT`. Page-chosen keys must use `transition`/`transition_bounded`.
+    pub(crate) fn transition_engine(
+        &mut self,
+        parent: ShapeId,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
+        if let Some(next) = self.find_transition(parent, atom, flags) {
+            return next;
+        }
+        let offset = self.hot.get(parent.0 as usize).map_or(0, |s| s.prop_count);
+        self.push_transition(parent, offset, atom, flags)
+    }
+
     /// Adds `atom` to `parent`, reusing an existing transition when possible.
     pub fn transition(&mut self, parent: ShapeId, atom: Atom, flags: PropertyFlags) -> ShapeId {
         if !self.symbol_allowed_in_shape(atom) {
@@ -482,6 +497,9 @@ impl ShapeTable {
         }
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
+        }
+        if self.hot.len() >= MAX_TOTAL_SHAPES {
+            return ShapeId::DICT;
         }
         match self.hot.get(parent.0 as usize) {
             Some(shape) if shape.prop_count < MAX_SHAPE_PROPS => {
@@ -726,9 +744,19 @@ impl ShapeTable {
         atom: Atom,
         flags: PropertyFlags,
     ) -> ShapeId {
-        if !self.symbol_allowed_in_shape(atom) {
+        if self.hot.len() >= MAX_TOTAL_SHAPES || !self.symbol_allowed_in_shape(atom) {
             return ShapeId::DICT;
         }
+        self.push_transition(parent, offset, atom, flags)
+    }
+
+    fn push_transition(
+        &mut self,
+        parent: ShapeId,
+        offset: u16,
+        atom: Atom,
+        flags: PropertyFlags,
+    ) -> ShapeId {
         let prop_count = offset + 1;
         let slot = PropSlot { offset, flags };
         let (lookup, extra) = if prop_count >= FLAT_LOOKUP_MIN_PROPS {

@@ -10,10 +10,8 @@ use super::ast::{
 use super::parse_script;
 use crate::atom::{Atom, AtomTable};
 use crate::parser::ast::visit::{
-    AstVisitor, walk_class, walk_expr, walk_function, walk_pat, walk_stmt, walk_stmts,
+    AstVisitor, walk_class, walk_expr, walk_exprs, walk_function, walk_pat, walk_stmt, walk_stmts,
 };
-
-const MAX_WALK_DEPTH: u32 = 1024;
 
 /// The string-literal arguments of each `importScripts(...)` or `<object>.importScripts(...)`
 /// call, in source order, up to the first argument of any other kind. A script that does not
@@ -37,8 +35,8 @@ fn find_import_scripts_literals(source: &str) -> Vec<String> {
         target,
         urls: Vec::new(),
         aborted: false,
-        depth: 0,
     };
+    let _nesting = crate::nesting::start();
     walk_stmts(&mut finder, &program.arena, program.body);
     if finder.aborted {
         return Vec::new();
@@ -50,31 +48,16 @@ struct Finder {
     target: Atom,
     urls: Vec<String>,
     aborted: bool,
-    depth: u32,
 }
 
 impl Finder {
-    fn enter(&mut self) -> bool {
-        if self.aborted || self.depth > MAX_WALK_DEPTH {
-            self.aborted = true;
-            return false;
+    fn guarded(&mut self, walk: impl FnOnce(&mut Self)) {
+        if self.aborted {
+            return;
         }
-        self.depth += 1;
-        true
-    }
-
-    fn visit_call(&mut self, arena: &AstArena, callee: ExprId, args: Range) {
-        if self.names_import_scripts(arena, callee) {
-            for &arg in arena.expr_items(args) {
-                let Some(url) = self.literal(arena, arg) else {
-                    break;
-                };
-                self.urls.push(url);
-            }
-        }
-        self.visit_expr(arena, callee);
-        for &arg in arena.expr_items(args) {
-            self.visit_expr(arena, arg);
+        match crate::nesting::guard() {
+            Ok(_guard) => walk(self),
+            Err(_) => self.aborted = true,
         }
     }
 
@@ -117,58 +100,44 @@ impl Finder {
 }
 
 impl AstVisitor for Finder {
-    fn enter_list(&mut self) {
-        self.depth += 1;
-    }
-
-    fn leave_list(&mut self) {
-        self.depth -= 1;
-    }
-
     fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
-        if id.is_none() || !self.enter() {
+        if id.is_none() {
             return;
         }
-        walk_stmt(self, arena, id);
-        self.depth -= 1;
+        self.guarded(|finder| walk_stmt(finder, arena, id));
     }
 
     fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
-        if id.is_none() || !self.enter() {
+        if id.is_none() {
             return;
         }
-        if let ExprKind::Call { callee, args, .. } = &arena.expr(id).kind {
-            let (callee, args) = (*callee, *args);
-            self.depth += 1;
-            self.visit_call(arena, callee, args);
-            self.depth -= 1;
-        } else {
-            walk_expr(self, arena, id);
+        self.guarded(|finder| walk_expr(finder, arena, id));
+    }
+
+    fn visit_call_link(&mut self, arena: &AstArena, callee: ExprId, args: Range) {
+        if self.names_import_scripts(arena, callee) {
+            for &arg in arena.expr_items(args) {
+                let Some(url) = self.literal(arena, arg) else {
+                    break;
+                };
+                self.urls.push(url);
+            }
         }
-        self.depth -= 1;
+        walk_exprs(self, arena, args);
     }
 
     fn visit_pat(&mut self, arena: &AstArena, id: PatId) {
-        if id.is_none() || !self.enter() {
+        if id.is_none() {
             return;
         }
-        walk_pat(self, arena, id);
-        self.depth -= 1;
+        self.guarded(|finder| walk_pat(finder, arena, id));
     }
 
     fn visit_function(&mut self, arena: &AstArena, id: FnId) {
-        if !self.enter() {
-            return;
-        }
-        walk_function(self, arena, id);
-        self.depth -= 1;
+        self.guarded(|finder| walk_function(finder, arena, id));
     }
 
     fn visit_class(&mut self, arena: &AstArena, id: ClassId) {
-        if !self.enter() {
-            return;
-        }
-        walk_class(self, arena, id);
-        self.depth -= 1;
+        self.guarded(|finder| walk_class(finder, arena, id));
     }
 }

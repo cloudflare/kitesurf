@@ -9,6 +9,7 @@ use super::{this_string_id, with_string};
 use crate::builtins::meta::{self, MethodSpec};
 use crate::builtins::uri;
 use crate::builtins::{Host, R, arg, global_fn, to_str};
+use crate::string::{MAX_STRING_UNITS, check_string_limit};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -77,6 +78,7 @@ fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic:
         let id = this_string_id(vm, host, this)?;
         let content = vm.heap.strings.code_units(id);
         let units = create_html(tag, None, &content);
+        check_string_limit(units.len(), MAX_STRING_UNITS as usize)?;
         return Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)));
     };
     with_string(vm, host, this, true, |vm, host, id| {
@@ -84,6 +86,7 @@ fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic:
         let content = vm.heap.strings.code_units(id);
         let attribute = vm.heap.strings.code_units(attribute_id);
         let units = create_html(tag, Some((attribute_name, &attribute)), &content);
+        check_string_limit(units.len(), MAX_STRING_UNITS as usize)?;
         Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
     })
 }

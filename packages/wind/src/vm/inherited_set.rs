@@ -18,7 +18,7 @@ use super::property::{
     atom_key_value, canonical_numeric_index, is_callable, is_integer_indexed,
     typed_numeric_index_valid,
 };
-use super::property_cold::{atom_index, element_flags, is_proxy_object, normalize_proxy};
+use super::property_cold::{atom_index, element_flags, is_proxy_object};
 
 pub(super) enum Inherited {
     Handled,
@@ -96,7 +96,6 @@ pub(super) fn set_on_proto(
             continue;
         }
         if is_proxy_object(header) {
-            normalize_proxy(vm, proto, header);
             let allowed = proxy::proxy_set(vm, host, proto, atom, value, recv)?;
             if !allowed && strict {
                 return Err(property_errors::refused_by_proxy(vm, "set", atom));

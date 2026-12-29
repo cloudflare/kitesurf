@@ -7,7 +7,7 @@
 // time of workerd for each round, for the load and for the work on the page.
 
 import { readFileSync, readdirSync } from "node:fs";
-import { startEngine } from "../engine-server/server.mjs";
+import { startEngine } from "../../engine-server/server.mjs";
 import { PAGES, servePages } from "./pages.mjs";
 
 const [root, dist, name, mode, rounds = "5"] = process.argv.slice(2);

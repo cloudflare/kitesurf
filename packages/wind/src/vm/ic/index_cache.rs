@@ -25,8 +25,8 @@ pub(super) struct Indices {
     names: Names,
 }
 
-#[derive(Clone, Copy)]
-enum Names {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Names {
     Unknown,
     Clear,
     Some,
@@ -211,6 +211,19 @@ fn is_plain_array_chain(vm: &Vm, start: ObjectId) -> bool {
         && !computes_properties(h2)
         && has_no_elements(vm, start)
         && has_no_elements(vm, second)
+}
+
+#[cfg(test)]
+pub(super) fn cached_names(vm: &Vm, start: ObjectId) -> Option<Names> {
+    let shift = u32::BITS - INDEX_CHAINS.trailing_zeros();
+    let base = ((start.raw().wrapping_mul(0x9E37_79B1) >> shift) as usize) & !1;
+    let epoch = vm.heap.shapes.global_proto_epoch_u32();
+    let raw = start.raw();
+    let indices = &vm.proto_cache.indices;
+    [base, base + 1]
+        .into_iter()
+        .find(|&w| indices[w].start == raw && indices[w].epoch == epoch)
+        .map(|w| indices[w].names)
 }
 
 fn own_names(vm: &Vm, header: ObjHeader) -> impl Iterator<Item = Atom> + '_ {

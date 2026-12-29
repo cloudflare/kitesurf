@@ -11,6 +11,7 @@
     "./csp": "./src/csp.ts",
     "./mime": "./src/mime.ts",
     "./gate": "./src/gate.ts",
+    "./intrinsics": "./src/intrinsics.ts",
     "./gateway-headers": "./src/gateway-headers.ts",
     "./referrer-policy": "./src/referrer-policy.ts"
   },

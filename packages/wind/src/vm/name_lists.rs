@@ -386,6 +386,12 @@ impl NameLists {
         }
     }
 
+    pub(crate) fn clear_missing_atoms(&mut self) {
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.missing_atoms.fill(MissingAtomEntry::EMPTY);
+        }
+    }
+
     /// Builds a zero-allocation placeholder name-list cache for the static VM swap slot.
     /// Leaves the table box unallocated until a real VM writes a cached entry.
     #[cold]

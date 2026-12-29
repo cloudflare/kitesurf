@@ -7,8 +7,9 @@
 use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::parts::Parts;
 use super::super::{
-    BRAND_LIST_FORMAT, Field, Host, ResolvedOptions, add_method, canonicalize_locale_list,
-    finish_instance, install_intl_class, options_object_strict, receiver_for_call, requested_parts,
+    BRAND_LIST_FORMAT, Field, Host, Receiver, ResolvedOptions, add_method,
+    canonicalize_locale_list, finish_instance, install_intl_class, options_object_strict,
+    requested_parts, with_receiver,
 };
 use crate::atom::Atom;
 use crate::builtins::collections::array_fast_path_ok;
@@ -20,7 +21,18 @@ use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
 fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, host, this, list_format_ctor, "ListFormat", false)?;
+    with_receiver(
+        vm,
+        host,
+        this,
+        list_format_ctor,
+        "ListFormat",
+        false,
+        |vm, host, receiver| list_format_init(vm, host, receiver, args),
+    )
+}
+
+fn list_format_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Value]) -> R<Value> {
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     locale_matcher(vm, host, options)?;
@@ -48,17 +60,20 @@ fn close_list_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) {
 }
 /// Reads an array of strings that nothing in the page can observe. Such arrays are nearly all
 /// lists, and the iterator protocol takes several calls and an object for each element.
-fn collect_array(vm: &mut Vm, id: ObjectId) -> Option<Parts> {
+fn collect_array(vm: &mut Vm, id: ObjectId) -> R<Option<Parts>> {
     if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
-        return None;
+        return Ok(None);
     }
+    let len = array_len(vm, id);
     let mut out = Parts::default();
-    for index in 0..array_len(vm, id) {
-        let item = array_get(vm, id, index).as_string()?;
+    for index in 0..len {
+        let Some(item) = array_get(vm, id, index).as_string() else {
+            return Ok(None);
+        };
         let strings = &vm.heap.strings;
-        strings.with_text(item, |text| out.push("element", text));
+        strings.try_with_text(item, |text| out.push("element", text))?;
     }
-    Some(out)
+    Ok(Some(out))
 }
 fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
     let mut out = Parts::default();
@@ -69,7 +84,8 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
         return Err(err(ErrorKind::TypeError, "value is not iterable"));
     }
     if value.is_string() {
-        for ch in to_text(vm, host, value)?.chars() {
+        let text = to_text(vm, host, value)?;
+        for ch in text.chars() {
             out.push("element", ch.encode_utf8(&mut [0; 4]));
         }
         return Ok(out);
@@ -77,7 +93,7 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
     let Some(id) = value.as_object() else {
         return Err(err(ErrorKind::TypeError, "value is not iterable"));
     };
-    if let Some(list) = collect_array(vm, id) {
+    if let Some(list) = collect_array(vm, id)? {
         return Ok(list);
     }
     let method = crate::vm::get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))?;
@@ -106,15 +122,22 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
                     "iterator result is not an object",
                 ));
             }
-            let done = crate::vm::get_property(vm, host, result, done_atom)?;
-            if crate::builtins::to_bool(vm, done) {
+            let item = with_roots(vm, |vm| -> R<Option<Value>> {
+                vm.root_temp(result);
+                let done = crate::vm::get_property(vm, host, result, done_atom)?;
+                if crate::builtins::to_bool(vm, done) {
+                    return Ok(None);
+                }
+                let item = crate::vm::get_property(vm, host, result, value_atom)?;
+                if !item.is_string() {
+                    close_list_iterator(vm, host, iterator);
+                    return Err(err(ErrorKind::TypeError, "list element must be a string"));
+                }
+                Ok(Some(item))
+            })?;
+            let Some(item) = item else {
                 break;
-            }
-            let item = crate::vm::get_property(vm, host, result, value_atom)?;
-            if !item.is_string() {
-                close_list_iterator(vm, host, iterator);
-                return Err(err(ErrorKind::TypeError, "list element must be a string"));
-            }
+            };
             out.push("element", &to_text(vm, host, item)?);
         }
         Ok(())

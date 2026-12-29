@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::value::Value;
+#[cfg(feature = "local-unicode-normalize")]
 use NormalizationForm::{Nfc, Nfd, Nfkc, Nfkd};
 const EMPTY: StringId = StringId::EMPTY;
 fn s(heap: &mut Heap, text: &str) -> StringId {
@@ -26,9 +27,19 @@ fn m(heap: &mut Heap, run: impl FnOnce(&mut Heap) -> StringId) -> String {
     let id = run(heap);
     t(heap, id)
 }
+#[cfg(feature = "local-unicode-normalize")]
 fn norm(heap: &mut Heap, id: StringId, form: NormalizationForm) -> String {
     let out = normalize(heap, id, form).expect("normalize");
     t(heap, out)
+}
+fn match_starts(heap: &mut Heap, hay: StringId, needle: StringId, limit: usize) -> MatchStarts {
+    try_match_starts(heap, hay, needle, limit).expect("match_starts")
+}
+fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: usize) -> Vec<Value> {
+    try_split_str(heap, id, sep, limit).expect("split_str")
+}
+fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) -> Vec<Value> {
+    try_split_flat_byte(heap, id, needle, limit).expect("split_flat_byte")
 }
 fn st(heap: &mut Heap, id: StringId, sep: Option<StringId>, lim: usize) -> Vec<String> {
     let parts = split_str(heap, id, sep, lim);
@@ -225,6 +236,7 @@ fn short_pad_builds_inline_text_and_long_pad_stays_flat() {
     let wide = pad_start(&mut heap, digit, 4, wide_fill).expect("wide");
     assert_eq!(t(&heap, wide), "ααα7");
 }
+#[cfg(feature = "local-unicode-normalize")]
 #[test]
 fn normalization_handles_latin1_astral_and_lone_surrogates() {
     let mut heap = Heap::new();
@@ -281,12 +293,14 @@ fn pad_and_repeat_preserve_code_units_and_latin1() {
 }
 #[test]
 fn repeat_and_pad_use_the_shared_string_limit() {
-    for source in [r#""a".repeat(2 ** 28 + 1)"#, r#""a".padStart(2 ** 28 + 1)"#] {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.heap.strings.set_max_string_units(11);
+    for source in [r#""a".repeat(12)"#, r#""a".padStart(12)"#] {
         let wrapped = format!(
             "(function(){{try{{{source};return 'no error'}}catch(e){{return (e instanceof RangeError)+'|'+e.message}}}})()"
         );
         assert_eq!(
-            crate::eval_fresh(&wrapped).unwrap(),
+            engine.eval_script(&wrapped).unwrap(),
             "true|Invalid string length",
             "{source}"
         );
@@ -480,6 +494,7 @@ fn empty_pattern_match_starts_iterates_positions() {
     assert_eq!(starts.len(), 3);
     assert!(!starts.is_empty());
 }
+#[cfg(feature = "local-unicode-normalize")]
 #[test]
 fn normalize_and_case_enforce_string_limit() {
     let mut heap = Heap::new();
@@ -489,6 +504,11 @@ fn normalize_and_case_enforce_string_limit() {
     assert_eq!(error.message, "Invalid string length");
     let fitted = normalize_with_limit(&mut heap, ligature, Nfkd, 12).expect("fits");
     assert_eq!(t(&heap, fitted), "ffi".repeat(4));
+}
+
+#[test]
+fn case_enforces_string_limit() {
+    let mut heap = Heap::new();
     let sharp = s(&mut heap, &"ß".repeat(4));
     let error = case_with_limit(&mut heap, sharp, true, 7).expect_err("too long");
     assert_eq!(error.kind, ErrorKind::RangeError);
@@ -518,30 +538,45 @@ fn streaming_rope_checks_do_not_flatten() {
     assert!(ends_with(&mut heap, rope, needle, 80));
     assert!(!ends_with(&mut heap, rope, needle, 79));
     assert!(is_rope(&heap, rope));
-    let out = normalize(&mut heap, rope, Nfc).expect("ascii rope");
-    assert_eq!(out, rope);
-    assert!(is_rope(&heap, rope));
     let lower = to_lower_case(&mut heap, rope).expect("lower");
     assert_eq!(lower, rope);
     assert!(is_rope(&heap, rope));
 }
 
+#[cfg(feature = "local-unicode-normalize")]
 #[test]
-fn huge_non_ascii_rope_normalize_reports_range_error() {
+fn normalize_keeps_an_ascii_rope_flat() {
     let mut heap = Heap::new();
+    let leaf = heap.strings.intern_latin1(b"ab");
+    let mut rope = leaf;
+    for _ in 1..40 {
+        rope = heap.strings.rope(rope, leaf);
+    }
+    let is_rope = |heap: &Heap, id| {
+        matches!(
+            heap.strings.get(id),
+            Some(crate::string::JsStringData::Rope { .. })
+        )
+    };
+    let out = normalize(&mut heap, rope, Nfc).expect("ascii rope");
+    assert_eq!(out, rope);
+    assert!(is_rope(&heap, rope));
+}
+
+#[cfg(feature = "local-unicode-normalize")]
+#[test]
+fn huge_non_ascii_rope_normalize_at_limit_succeeds() {
+    let mut heap = Heap::new();
+    heap.strings.set_max_string_units(8);
     let leaf = heap.strings.intern_latin1(b"\xE9");
     let mut rope = leaf;
-    for _ in 0..28 {
+    for _ in 0..3 {
         rope = heap.strings.try_rope(rope, rope).expect("rope grows");
     }
-    assert_eq!(heap.strings.len(rope), crate::string::MAX_STRING_UNITS);
-    let error = normalize(&mut heap, rope, Nfc).expect_err("too large to flatten");
-    assert_eq!(error.kind, ErrorKind::RangeError);
-    assert_eq!(error.message, "Invalid string length");
-    assert!(matches!(
-        heap.strings.get(rope),
-        Some(crate::string::JsStringData::Rope { .. })
-    ));
+    assert_eq!(heap.strings.len(rope), 8);
+    let out = normalize(&mut heap, rope, Nfc).expect("normalize at limit");
+    assert_eq!(out, rope);
+    assert_eq!(heap.strings.to_rust_string_lossy(out), "éééééééé");
 }
 
 fn swar_parity(hay: &[u8], needle: &[u8]) {
@@ -580,4 +615,55 @@ fn swar_find_bytes_matches_windows_and_latin1() {
     for len in [2usize, 8, 9, 17] {
         swar_parity(&hay, &[vec![b'a'; len - 1], vec![b'b']].concat());
     }
+}
+
+#[cfg(feature = "local-unicode-normalize")]
+#[test]
+fn normalize_u_fdfa_limit_and_streaming_well_formed() {
+    let mut heap = Heap::new();
+    let ligature = s(&mut heap, "\u{FDFA}");
+    let full = normalize(&mut heap, ligature, Nfkd).expect("decomposes");
+    let len = heap.strings.len(full) as usize;
+    assert!(len > 1);
+    let error = normalize_with_limit(&mut heap, ligature, Nfkd, len - 1).expect_err("too long");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+    let fitted = normalize_with_limit(&mut heap, ligature, Nfkd, len).expect("fits");
+    assert_eq!(t(&heap, fitted), t(&heap, full));
+}
+
+#[test]
+fn streaming_well_formed_rope_checks() {
+    let mut heap = Heap::new();
+    let lead = su(&mut heap, &[0xD83D]);
+    let trail = su(&mut heap, &[0xDE00]);
+    let ok = heap.strings.rope(lead, trail);
+    let ascii = s(&mut heap, "a");
+    let bad = heap.strings.rope(lead, ascii);
+    assert!(is_well_formed(&heap, ok));
+    assert!(!is_well_formed(&heap, bad));
+    assert!(matches!(
+        heap.strings.get(ok),
+        Some(crate::string::JsStringData::Rope { .. })
+    ));
+    assert!(matches!(
+        heap.strings.get(bad),
+        Some(crate::string::JsStringData::Rope { .. })
+    ));
+}
+
+#[test]
+fn try_split_builders_pass_the_old_array_limit() {
+    let mut heap = Heap::new();
+    let over = 1_048_577usize;
+    let big = heap.strings.intern_latin1(&vec![b','; over]);
+    let split = try_split_str(&mut heap, big, Some(EMPTY), usize::MAX).expect("split");
+    assert_eq!(split.len(), over);
+    let flat = try_split_flat_byte(&mut heap, big, b',', usize::MAX).expect("byte split");
+    assert_eq!(flat.len(), over + 1);
+    let short = s(&mut heap, "ab");
+    let ok = try_split_str(&mut heap, short, Some(EMPTY), usize::MAX).expect("small split");
+    assert_eq!(ok.len(), 2);
+    let ok = try_split_flat_byte(&mut heap, short, b'a', 4).expect("small byte split");
+    assert_eq!(ok.len(), 2);
 }

@@ -327,7 +327,12 @@ impl ChunkArena {
     }
 
     pub(crate) fn note_eviction(&mut self) {
-        self.evictions = self.evictions.wrapping_add(1);
+        self.evictions = self.evictions.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_evictions(&mut self, value: u32) {
+        self.evictions = value;
     }
 
     pub fn mark(&self) -> ChunkMark {

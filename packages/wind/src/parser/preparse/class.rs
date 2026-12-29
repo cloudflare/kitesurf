@@ -153,6 +153,16 @@ impl Parser<'_> {
             ) {
                 return Ok(false);
             }
+            let escaped_key = self.cur.kind == TokenKind::IdentEsc
+                || (self.cur.kind == TokenKind::String
+                    && self.slice(self.cur.span).as_bytes().contains(&b'\\'));
+            if escaped_key
+                && self.escaped_key_text(self.cur.span).is_none_or(|text| {
+                    text == "constructor" || (is_static && text == "prototype")
+                })
+            {
+                return Ok(false);
+            }
             let is_name_tok = matches!(self.cur.kind, TokenKind::Ident | TokenKind::String);
             let key_is_ctor = is_name_tok
                 && matches!(
@@ -203,8 +213,10 @@ impl Parser<'_> {
                     let scope = self.push_lazy_scope();
                     self.declare_lazy_specials(false);
                     let ok = self.pp_assign(pp, true).is_some();
+                    let seen_super = self.mentions_super;
                     self.pop_lazy_scope(scope);
                     self.restore_fn(save, false);
+                    self.mentions_super = seen_super;
                     if !ok {
                         return Ok(false);
                     }
@@ -229,6 +241,7 @@ impl Parser<'_> {
         }
         self.mentions_arguments = false;
         self.mentions_new_target = false;
+        self.mentions_super = false;
         self.has_var = false;
         self.allow_in = true;
         self.ctx = FuncContext {

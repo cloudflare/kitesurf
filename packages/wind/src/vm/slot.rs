@@ -179,6 +179,9 @@ impl<'a> SwapGuard<'a> {
 impl Drop for SwapGuard<'_> {
     #[inline(always)]
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.slot.poison();
+        }
         core::mem::swap(self.caller, self.slot);
     }
 }
@@ -192,7 +195,7 @@ fn empty_placeholder() -> Vm {
     Vm {
         call_cache: super::call::CallCache::empty_placeholder(),
         heap: Heap::empty_placeholder(),
-        atoms: AtomTable::new(),
+        atoms: AtomTable::with_seed(0),
         pinned_atoms_end: 0,
         atoms_watermark: 0,
         chunks: ChunkArena::new(),
@@ -218,6 +221,7 @@ fn empty_placeholder() -> Vm {
         parked_gen: super::iter::ParkedSlot::empty(),
         frames: Vec::new(),
         cold_frames: Vec::new(),
+        cold_frames_free: Vec::new(),
         handle_stack: Vec::new(),
         kept_targets: FxHashSet::default(),
         job_epoch: 0,
@@ -226,6 +230,8 @@ fn empty_placeholder() -> Vm {
         globals: Vec::new(),
         global_index: super::GlobalIndex::default(),
         hidden_globals: FxHashMap::default(),
+        module_slot_bits: Vec::new(),
+        module_atoms: Vec::new(),
         source_tables: Default::default(),
         installing_builtins: false,
         live_globals: FxHashMap::default(),
@@ -248,6 +254,8 @@ fn empty_placeholder() -> Vm {
         pending_rejection: None,
         pending_thrown_value: None,
         pending_thrown_error: None,
+        terminated: None,
+        termination_error: None,
         fuel: u64::MAX,
         work_remainder: 0,
         regex_work_remainder: 0,
@@ -519,10 +527,12 @@ mod tests {
                 && active_upvals_len() == 0
         );
         assert!(SLOT.with(|cell| cell.try_borrow_mut().is_ok()));
-        let value = realm
+        assert!(realm.vm.is_poisoned());
+        let err = realm
             .eval_value("keep + 1", &mut DefaultHost)
-            .expect("keep");
-        assert_eq!(value.as_i32(), Some(42));
+            .expect_err("poisoned VM must refuse subsequent execution");
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE);
     }
 
     struct MemStore(Mutex<Vec<Vec<u8>>>);

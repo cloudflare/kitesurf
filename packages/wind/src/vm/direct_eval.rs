@@ -89,9 +89,15 @@ pub(crate) fn lookup_global(
         let value = property::get_property(vm, host, namespace, prop_atom)?;
         return Ok(GlobalLookup::Value(value));
     }
-    if (!vm.is_hidden_global_atom(atom) || vm.hidden_globals_allowed())
-        && let Some(binding) = vm.global_binding(atom)
-    {
+    if vm.is_hidden_global_atom(atom) {
+        if vm.hidden_globals_allowed()
+            && let Some(value) = vm.hidden_global(atom)
+        {
+            return Ok(GlobalLookup::Value(value));
+        }
+    } else if let Some(value) = vm.hidden_global(atom) {
+        return Ok(GlobalLookup::Value(value));
+    } else if let Some(binding) = vm.global_binding(atom) {
         return Ok(if binding.defined {
             GlobalLookup::Value(binding.value)
         } else {
@@ -145,11 +151,7 @@ pub(crate) fn declare_global_lexical(vm: &mut Vm, atom: Atom, constant: bool) {
     }
     // The name can already be a property of the global object, which the declaration hides. The
     // slot of an import has its value before the module declares it.
-    let hides = new
-        && !vm
-            .atoms
-            .resolve(atom)
-            .is_some_and(crate::module::namespace::is_module_slot);
+    let hides = new && !vm.is_module_slot_atom(atom);
     if hides || !vm.global_binding(atom).is_some_and(|b| b.defined) {
         vm.declare_global(atom, Value::EMPTY, false);
     }
@@ -164,7 +166,7 @@ pub(crate) fn declare_global_var(
     function: bool,
 ) -> Result<(), JsError> {
     if vm.is_hidden_global_atom(atom) && vm.hidden_globals_allowed() {
-        if vm.global_binding(atom).is_none_or(|b| !b.defined) {
+        if vm.hidden_global(atom).is_none() {
             vm.declare_hidden(atom, Value::UNDEFINED);
         }
         return Ok(());
@@ -232,7 +234,7 @@ pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
         vm.declare_hidden(atom, value);
         return Ok(true);
     }
-    if vm.atoms.resolve(atom).is_some_and(crate::module::namespace::is_module_slot) {
+    if vm.is_module_slot_atom(atom) {
         vm.declare_global(atom, value, true);
         return Ok(true);
     }
@@ -253,7 +255,11 @@ pub(crate) fn assign_global_identifier(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
 #[rustfmt::skip]
 #[optimize(size)]
 pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
-    if vm.is_hidden_global_atom(atom) && !vm.hidden_globals_allowed() { return; }
+    if vm.is_module_slot_atom(atom) { return; }
+    if vm.is_hidden_global_atom(atom) {
+        if vm.hidden_globals_allowed() { vm.declare_hidden(atom, value); }
+        return;
+    }
     if !is_lexical_global(vm, atom) { cache_global_write(vm, atom, value); }
 }
 /// Follows a `defineProperty` on the global object. A plain write reports its value, but this can
@@ -262,7 +268,11 @@ pub(crate) fn sync_global_write(vm: &mut Vm, atom: Atom, value: Value) {
 pub(crate) fn sync_global_definition(vm: &mut Vm, id: crate::value::ObjectId, atom: Atom) {
     // A proxy decides for itself what a definition does, and it has no properties to read back.
     let global = vm.global_object == Some(id) && vm.heap.kind_of(id) != ObjectKind::Proxy;
-    if !global || vm.is_hidden_global_atom(atom) || is_lexical_global(vm, atom) {
+    if !global
+        || vm.is_module_slot_atom(atom)
+        || vm.is_hidden_global_atom(atom)
+        || is_lexical_global(vm, atom)
+    {
         return;
     }
     match property::own_private(vm, id, atom) {
@@ -605,7 +615,13 @@ pub(crate) fn indirect_eval(
     let this = vm
         .global_object
         .map_or(Value::UNDEFINED, Value::from_object);
-    let result = vm.call_value(closure, this, &[], host);
+    let result = vm.call_value_weighted(
+        closure,
+        this,
+        &[],
+        host,
+        super::property_cold::ACCESSOR_STACK_WEIGHT,
+    );
     vm.exit_roots(base);
     result
 }
@@ -910,7 +926,13 @@ pub(super) fn direct_eval(
         args,
         source_reg,
     )?;
-    let value = vm.call_value(closure, this, &[], host)?;
+    let value = vm.call_value_weighted(
+        closure,
+        this,
+        &[],
+        host,
+        super::property_cold::ACCESSOR_STACK_WEIGHT,
+    )?;
     set_dest(vm, base + window, value);
     Ok(ExtOutcome::Continue)
 }

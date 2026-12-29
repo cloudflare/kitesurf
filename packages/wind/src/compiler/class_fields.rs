@@ -318,7 +318,8 @@ impl<'a> Compiler<'a> {
 
     #[optimize(size)]
     pub(crate) fn finalize_function(&mut self, params: Range) -> Result<ChunkId, JsError> {
-        let length = self.function_length(params) as u16;
+        let length = u16::try_from(self.function_length(params))
+            .map_err(|_| JsError::new(ErrorKind::InternalError, "too many function parameters"))?;
         let id = self.finalize_current()?;
         if let Some(body) = self
             .chunks

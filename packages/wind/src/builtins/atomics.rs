@@ -29,23 +29,27 @@ use crate::vm::{Vm, get_property};
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
-/// Where the install-time `queueMicrotask` waits for the first `waitAsync` call.
-const WAIT_HELPER_CAPTURED: &str = "\0ks_atomics_wait_microtask";
-const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
+/// Where the install-time intrinsic captures wait for the first `waitAsync` call.
+const WAIT_HELPER_CAPTURED: &str = "__ks_atomics_wait_microtask";
+const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask, reflectApply, WeakMapCtor, MapCtor, PromiseCtor, RangeErrorCtor, weakGet, weakSet, weakDelete, mapGet, mapSet, mapDelete, promiseWithResolvers, arrayPush, arrayPop) {
   var MAX_WAITERS = 65536;
-  var buckets = new WeakMap();
+  var buckets = new WeakMapCtor();
   var liveCount = 0;
+  function call(fn, self, a, b, c) {
+    return reflectApply(fn, self, [a, b, c]);
+  }
   function remove(waiter) {
     var bucket = waiter.bucket;
     if (!bucket) { return; }
     var list = bucket.list;
-    var last = list.pop();
+    var last = call(arrayPop, list);
     if (last !== waiter) { list[waiter.pos] = last; last.pos = waiter.pos; }
     waiter.bucket = null;
     liveCount--;
     if (list.length === 0) {
-      bucket.map.delete(bucket.index);
-      if (bucket.map.size === 0) { buckets.delete(bucket.buffer); }
+      call(mapDelete, bucket.map, bucket.index);
+      bucket.owner.count--;
+      if (bucket.owner.count === 0) { call(weakDelete, buckets, bucket.buffer); }
     }
   }
   function finish(waiter, outcome) {
@@ -58,18 +62,22 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
   return {
     create: function(buffer, index, timeout) {
       if (liveCount >= MAX_WAITERS) {
-        throw new RangeError("Too many Atomics.waitAsync waiters");
+        throw new RangeErrorCtor("Too many Atomics.waitAsync waiters");
       }
-      var map = buckets.get(buffer);
-      if (!map) { map = new Map(); buckets.set(buffer, map); }
-      var bucket = map.get(index);
+      var owner = call(weakGet, buckets, buffer);
+      if (!owner) {
+        owner = { map: new MapCtor(), count: 0 };
+        call(weakSet, buckets, buffer, owner);
+      }
+      var bucket = call(mapGet, owner.map, index);
       if (!bucket) {
-        bucket = { buffer: buffer, index: index, map: map, list: [] };
-        map.set(index, bucket);
+        bucket = { buffer: buffer, index: index, map: owner.map, owner: owner, list: [] };
+        call(mapSet, owner.map, index, bucket);
+        owner.count++;
       }
-      var cap = Promise.withResolvers();
+      var cap = call(promiseWithResolvers, PromiseCtor);
       var waiter = { done: false, resolve: cap.resolve, bucket: bucket, pos: bucket.list.length };
-      bucket.list.push(waiter);
+      reflectApply(arrayPush, bucket.list, [waiter]);
       liveCount++;
       if (timeout !== Infinity) {
         __windQueueMicrotask(function() {
@@ -79,9 +87,9 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
       return cap.promise;
     },
     notify: function(buffer, index, count) {
-      var map = buckets.get(buffer);
-      if (!map) { return 0; }
-      var bucket = map.get(index);
+      var owner = call(weakGet, buckets, buffer);
+      if (!owner) { return 0; }
+      var bucket = call(mapGet, owner.map, index);
       if (!bucket) { return 0; }
       var woken = 0;
       while (bucket.list.length > 0 && woken < count) {
@@ -94,14 +102,33 @@ const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
 })"#;
 
 #[rustfmt::skip]
+const WAIT_INTRINSICS: [&[&str]; 15] = [
+    &["queueMicrotask"],
+    &["Reflect", "apply"],
+    &["WeakMap"],
+    &["Map"],
+    &["Promise"],
+    &["RangeError"],
+    &["WeakMap", "prototype", "get"],
+    &["WeakMap", "prototype", "set"],
+    &["WeakMap", "prototype", "delete"],
+    &["Map", "prototype", "get"],
+    &["Map", "prototype", "set"],
+    &["Map", "prototype", "delete"],
+    &["Promise", "withResolvers"],
+    &["Array", "prototype", "push"],
+    &["Array", "prototype", "pop"],
+];
+
+#[rustfmt::skip]
 const WAIT_HELPER_SPEC: PreludeSpec = PreludeSpec {
     source: WAIT_HELPER_PRELUDE,
-    capture: CaptureMode::Existing("queueMicrotask"),
+    capture: CaptureMode::Paths { intrinsics: &WAIT_INTRINSICS, extras: &[] },
     captured: WAIT_HELPER_CAPTURED,
     prefix: &[],
     outputs: &[],
     result_name: WAIT_HELPER_GLOBAL,
-    result_hidden: false,
+    result_hidden: true,
 };
 
 #[derive(Clone, Copy)]
@@ -288,7 +315,7 @@ fn to_bigint_primitive(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
         return Err(type_error("cannot convert value to BigInt"));
     };
     let text = vm.heap.strings.to_rust_string_lossy(string);
-    let parsed = bigint_ops::from_str_ecma(&text)
+    let parsed = bigint_ops::from_str_ecma_checked(vm, &text)?
         .ok_or_else(|| err(ErrorKind::SyntaxError, "invalid BigInt string"))?;
     let id = vm.heap.alloc_bigint(parsed);
     Ok(Value::from_bigint(id))
@@ -357,11 +384,14 @@ fn atomics_store(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R
     let index = access_index(vm, host, &target, arg(args, 1))?;
     let value = arg(args, 2);
     if target.kind.is_bigint() {
-        let converted = to_bigint_primitive(vm, host, value)?;
-        let raw = bigint_bits(vm, converted)?;
-        let target = revalidate_access(vm, host, typed, false, true, index)?;
-        write_raw(vm, host, &target, index, raw)?;
-        return Ok(converted);
+        return with_roots(vm, |vm| {
+            let converted = to_bigint_primitive(vm, host, value)?;
+            vm.root_temp(converted);
+            let raw = bigint_bits(vm, converted)?;
+            let target = revalidate_access(vm, host, typed, false, true, index)?;
+            write_raw(vm, host, &target, index, raw)?;
+            Ok(converted)
+        });
     }
     let number = to_num(vm, host, value)?;
     let integer = number_ops::to_integer_or_infinity(number);
@@ -526,7 +556,8 @@ fn atomics_wait_async(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value])
         return wait_async_result(vm, host, false, value);
     }
     let buffer = Value::from_object(wait.target.buffer);
-    let index = Value::from_number(wait.index as f64);
+    let byte_offset = wait.target.offset + wait.index * wait.target.kind.elem_size() as usize;
+    let index = Value::from_number(byte_offset as f64);
     let timeout = Value::from_number(wait.timeout);
     let promise = call_wait_helper(vm, host, "create", &[buffer, index, timeout])?;
     wait_async_result(vm, host, true, promise)
@@ -549,7 +580,8 @@ fn atomics_notify(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> 
     }
     let target = revalidate_access(vm, host, typed, true, false, index)?;
     let buffer = Value::from_object(target.buffer);
-    let index = Value::from_number(index as f64);
+    let byte_offset = target.offset + index * target.kind.elem_size() as usize;
+    let index = Value::from_number(byte_offset as f64);
     let count = Value::from_number(count);
     call_wait_helper(vm, host, "notify", &[buffer, index, count])
 }
@@ -886,7 +918,7 @@ mod tests {
     fn pending_waiters(engine: &mut crate::Engine) -> i32 {
         let vm = &mut engine.realm_mut().vm;
         let atom = vm.atoms.intern(super::WAIT_HELPER_GLOBAL);
-        let helper = vm.global_binding(atom).expect("wait helper").value;
+        let helper = vm.hidden_global(atom).expect("wait helper");
         let count_atom = vm.atoms.intern("count");
         let mut host = crate::DefaultHost;
         let count_fn =
@@ -1001,5 +1033,85 @@ mod tests {
             eval("var a=new Int32Array(new SharedArrayBuffer(8));Atomics.add(a,0,2)"),
             "0"
         );
+    }
+
+    #[test]
+    fn wait_helper_is_hidden_and_waiter_keys_use_byte_offsets() {
+        let checks = r#"
+            (function () {
+              var out = [];
+              var names = Object.getOwnPropertyNames(globalThis);
+              out.push(names.indexOf("__ks_atomics_wait_helpers") === -1);
+              out.push(names.indexOf("__ks_atomics_wait_microtask") === -1);
+              out.push(globalThis["__ks_atomics_wait_helpers"] === undefined);
+              out.push(globalThis["__ks_atomics_wait_microtask"] === undefined);
+              try { __ks_atomics_wait_helpers; out.push("read"); }
+              catch (e) { out.push(e.name); }
+              try { __ks_atomics_wait_microtask; out.push("read"); }
+              catch (e) { out.push(e.name); }
+              try {
+                (function () { "use strict";
+                  __ks_atomics_wait_helpers = { create: function () { throw new Error("h"); } };
+                })();
+                out.push("wrote");
+              } catch (e) { out.push(e.name); }
+              try {
+                (function () { "use strict";
+                  __ks_atomics_wait_microtask = function () { throw new Error("h"); };
+                })();
+                out.push("wrote");
+              } catch (e) { out.push(e.name); }
+              return out.join(",");
+            })()
+        "#;
+        assert_eq!(
+            eval(checks),
+            "true,true,true,true,ReferenceError,ReferenceError,ReferenceError,ReferenceError"
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "var sab = new SharedArrayBuffer(16); var a = new Int32Array(sab, 0); \
+                 var b = new Int32Array(sab, 4); var w = Atomics.waitAsync(a, 1, 0);",
+            )
+            .expect("setup");
+        assert_eq!(
+            engine
+                .eval_script("Atomics.notify(b, 0, 1)")
+                .expect("notify"),
+            "1"
+        );
+        assert_eq!(
+            engine
+                .eval_script("Atomics.notify(a, 0, 1)")
+                .expect("other"),
+            "0"
+        );
+        engine
+            .eval_script(
+                "globalThis['__ks_atomics_wait_helpers'] = \
+                 { create: function () { throw new Error('hijack'); } }; \
+                 globalThis['__ks_atomics_wait_microtask'] = function () { \
+                   throw new Error('hijack'); }; \
+                 var w2 = Atomics.waitAsync(a, 0, 0);",
+            )
+            .expect("hidden");
+        assert_eq!(
+            engine
+                .eval_script("Atomics.notify(a, 0, 1)")
+                .expect("notify2"),
+            "1"
+        );
+    }
+
+    #[test]
+    fn wait_async_uses_captured_reflect_apply() {
+        let source = "var sab = new SharedArrayBuffer(4); \
+            var saved = Function.prototype.call; \
+            Function.prototype.call = function () { return 0; }; \
+            var result = Atomics.waitAsync(new Int32Array(sab), 0, 0); \
+            Function.prototype.call = saved; \
+            [result.async, typeof result.value.then].join(',')";
+        assert_eq!(eval(source), "true,function");
     }
 }

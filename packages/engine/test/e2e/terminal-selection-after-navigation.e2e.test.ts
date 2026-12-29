@@ -14,18 +14,11 @@ test("a drag selection is readable after link navigation", async ({ page, cdpSes
 
   const rect = await page.evaluate(() => {
     const r = document.querySelector("#target")!.getBoundingClientRect();
-    const internals: unknown = Reflect.get(globalThis, Symbol.for("kitesurf.internals"));
-    return {
-      cellW:
-        typeof internals === "object" && internals !== null
-          ? Reflect.get(internals, "ttyCellWidth")
-          : undefined,
-      left: r.left,
-      y: r.top + r.height / 2,
-    };
+    return { left: r.left, y: r.top + r.height / 2 };
   });
-  expect(rect.cellW).toBe(8);
-  const cw = rect.cellW!;
+  // The URL asks for ks_tty_cell=8x17. The internals record that held the cell width is no
+  // longer reachable from the page, so the width comes from the request.
+  const cw = 8;
   const start = { x: rect.left + 5 * cw + cw / 2, y: rect.y };
   const end = { x: rect.left + 11 * cw + cw / 2, y: rect.y };
 

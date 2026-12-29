@@ -298,7 +298,7 @@ fn throw_in_loop(
     payload: u32,
     instr_pc: u32,
 ) -> Option<NonZeroI32> {
-    if payload != 0 {
+    if payload != 0 || vm.is_terminated() {
         return None;
     }
     let value = pin.reg(usize::from(decode_bx(word) as u8));

@@ -508,6 +508,42 @@ fn bound_chains_forward_new_target_and_reflect_construct() {
 }
 
 #[test]
+fn bound_new_target_compares_the_called_chain_not_target_shape() {
+    assert_eq!(
+        eval(
+            "function C() { this.t = new.target; } const f1 = C.bind(null), f2 = C.bind(null); \
+             const x = Reflect.construct(f1, [], f2); [x.t === f2, x.t === C].join('|')"
+        ),
+        "true|false"
+    );
+    assert_eq!(
+        eval(
+            "function C() { this.t = new.target; } const f1 = C.bind(null); \
+             const f2 = f1.bind(null); const f3 = f2.bind(null); \
+             const un = C.bind(null); class K {} \
+             const r = [f3, f2, f1, un, K].map(nt => Reflect.construct(f3, [], nt)); \
+             [r[0].t === C, r[1].t === C, r[2].t === C, r[3].t === un, r[4].t === K].join('|')"
+        ),
+        "true|true|true|true|true"
+    );
+}
+
+#[test]
+#[cfg(not(feature = "gc_zeal"))]
+fn bound_chain_of_100000_links_resolves_new_target() {
+    let source = "function C() { this.t = new.target; } \
+        let f = C, first; \
+        for (let i = 0; i < 100000; i++) { f = f.bind(null); if (i === 0) first = f; } \
+        const a = Reflect.construct(f, [], f); \
+        const b = Reflect.construct(f, [], first); \
+        [a.t === C, b.t === C].join('|')";
+    assert_eq!(
+        crate::eval_fresh(source).expect("bound chain should finish"),
+        "true|true"
+    );
+}
+
+#[test]
 fn bound_chains_call_async_functions_and_construct_classes() {
     let mut engine = crate::Engine::new().expect("engine");
     engine
@@ -557,7 +593,7 @@ fn bound_chains_delegate_instanceof_and_guard_the_stack() {
              try { String(x instanceof f) } catch (e) { e.name + ':' + e.message }"
         )
         .expect("instanceof chain should finish"),
-        "RangeError:Maximum call stack size exceeded"
+        "true"
     );
 }
 

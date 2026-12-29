@@ -6,7 +6,10 @@
 //! They skip comments, strings, templates and regexps without touching the lexer.
 
 use memchr::{memchr, memchr2};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
+use super::super::expr::{ArrowCache, ParenArrow};
 use super::super::lexer::{find_block_comment_end, swar_prescan_skip, swar_string_stop_len};
 use super::super::skip_scan::is_immediately_invoked;
 
@@ -291,26 +294,35 @@ fn prescan_template(
     Some(bytes.len())
 }
 
+#[inline(never)]
 pub(super) fn prescan_should_preparse(
     source: &str,
     open_brace: usize,
     min: usize,
     can_be_iife: bool,
+    cache: &mut FxHashMap<u32, u32>,
 ) -> bool {
     let bytes = source.as_bytes();
     if bytes.get(open_brace) != Some(&b'{') {
         return false;
+    }
+    if can_be_iife && let Some(&end) = cache.get(&(open_brace as u32)) {
+        let end = end as usize;
+        return end - open_brace >= min && !is_immediately_invoked(source, end);
     }
     let limit = if can_be_iife {
         bytes.len()
     } else {
         bytes.len().min(open_brace.saturating_add(min))
     };
+    let mut opens: SmallVec<[u32; 16]> = smallvec::smallvec![open_brace as u32];
     let (mut pos, mut depth, mut tpl_mask, mut in_tpl) = (open_brace + 1, 1u32, 0u64, false);
     while pos < limit {
         if in_tpl {
             let Some(next) = prescan_template(bytes, pos, &mut depth, &mut tpl_mask, &mut in_tpl)
             else {
+                #[cfg(test)]
+                super::add_prescan_bytes(pos - open_brace);
                 return true;
             };
             pos = next;
@@ -323,6 +335,10 @@ pub(super) fn prescan_should_preparse(
         match bytes[pos] {
             b'{' => {
                 depth += 1;
+                // Only an unlimited scan can reach an inner body's end, so only it is cached.
+                if can_be_iife {
+                    opens.push(pos as u32);
+                }
                 if depth <= 64 {
                     tpl_mask &= !(1u64 << (depth - 1));
                 }
@@ -331,13 +347,20 @@ pub(super) fn prescan_should_preparse(
             b'}' => {
                 depth -= 1;
                 pos += 1;
-                if depth == 0 {
-                    return pos - open_brace >= min
-                        && !(can_be_iife && is_immediately_invoked(source, pos));
-                }
                 if depth < 64 && (tpl_mask & (1u64 << depth)) != 0 {
                     tpl_mask &= !(1u64 << depth);
                     in_tpl = true;
+                } else if can_be_iife
+                    && let Some(open) = opens.pop()
+                    && pos - open as usize >= min
+                {
+                    cache.insert(open, pos as u32);
+                }
+                if depth == 0 {
+                    #[cfg(test)]
+                    super::add_prescan_bytes(pos - open_brace);
+                    return pos - open_brace >= min
+                        && !(can_be_iife && is_immediately_invoked(source, pos));
                 }
             }
             b'\'' | b'"' => pos = skip_string_bytes(bytes, pos),
@@ -349,6 +372,8 @@ pub(super) fn prescan_should_preparse(
             _ => pos += 1,
         }
     }
+    #[cfg(test)]
+    super::add_prescan_bytes(pos - open_brace);
     !can_be_iife
 }
 
@@ -532,22 +557,54 @@ fn arrow_after_close_paren(bytes: &[u8], mut pos: usize) -> Option<bool> {
 }
 
 /// Checks if `(` at `open` closes right before `=>` without an intervening line terminator.
-pub(super) fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
-    let (mut pos, mut depth, mut has_expr) = (open, 0u32, false);
+pub(super) fn paren_is_arrow(
+    bytes: &[u8],
+    open: usize,
+    cache: &mut ArrowCache,
+) -> Option<bool> {
+    if let Some(cached) = cache.lookup_scan(open as u32) {
+        match cached {
+            ParenArrow::No => return Some(false),
+            ParenArrow::Definite => return Some(true),
+            ParenArrow::Maybe => {}
+        }
+    }
+    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
+    let mut inner: SmallVec<[(u32, ParenArrow); 8]> = SmallVec::new();
+    let (mut pos, mut has_expr, mut saw_arrow) = (open, false, false);
+    let mut res = Some(false);
+    let mut range_set = false;
     while let Some(&b) = bytes.get(pos) {
         match b {
             b'(' => {
-                if depth > 0 && !has_expr {
-                    return Some(false);
+                if !opens.is_empty() && !has_expr {
+                    pos += 1;
+                    break;
                 }
-                depth += 1;
+                opens.push(pos as u32);
                 pos += 1;
             }
             b')' => {
-                depth = depth.saturating_sub(1);
+                let Some(inner_open) = opens.pop() else {
+                    break;
+                };
                 pos += 1;
-                if depth == 0 {
-                    return arrow_after_close_paren(bytes, pos);
+                let arrow = arrow_after_close_paren(bytes, pos);
+                if opens.is_empty() {
+                    if arrow == Some(false) && !saw_arrow {
+                        cache.no_arrow_range = (open as u32, (pos - 1) as u32);
+                        range_set = true;
+                    }
+                    res = arrow;
+                    break;
+                }
+                match arrow {
+                    Some(false) => inner.push((inner_open, ParenArrow::No)),
+                    Some(true) => {
+                        saw_arrow = true;
+                        inner.push((inner_open, ParenArrow::Definite));
+                    }
+                    None => saw_arrow = true,
                 }
             }
             b'"' | b'\'' => pos = skip_string_bytes(bytes, pos),
@@ -557,12 +614,17 @@ pub(super) fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
                 } else if bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
                     pos += 1;
                 } else {
-                    return Some(false);
+                    pos += 1;
+                    break;
                 }
             }
             b'=' => {
                 if !has_expr && matches!(bytes.get(pos + 1), Some(b'=' | b'>')) {
-                    return Some(false);
+                    pos += 1;
+                    break;
+                }
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    saw_arrow = true;
                 }
                 has_expr = true;
                 pos += 1;
@@ -575,22 +637,48 @@ pub(super) fn paren_is_arrow(bytes: &[u8], open: usize) -> Option<bool> {
             | b'%'
                 if !has_expr =>
             {
-                return Some(false);
+                pos += 1;
+                break;
             }
             b'`' => {
                 if !has_expr {
-                    return Some(false);
+                    pos += 1;
+                    break;
                 }
-                pos = skip_template_bytes(bytes, pos)?;
+                saw_arrow = true;
+                let Some(next) = skip_template_bytes(bytes, pos) else {
+                    res = None;
+                    break;
+                };
+                pos = next;
             }
             b'/' => {
                 if !has_expr && !matches!(bytes.get(pos + 1), Some(b'/' | b'*')) {
-                    return Some(false);
+                    pos += 1;
+                    break;
                 }
                 pos = skip_slash_bytes(bytes, open, pos);
             }
             _ => pos += 1,
         }
     }
-    Some(false)
+    let _ = pos;
+    #[cfg(test)]
+    super::super::expr::add_arrow_scan_bytes(pos - open);
+    // A proven no-arrow range answers every open inside it, so inner entries only help
+    // when the scan did not prove one.
+    if !range_set {
+        for (inner_open, tag) in inner {
+            match tag {
+                ParenArrow::No => cache.record_scan(inner_open, ParenArrow::No),
+                _ => cache.record_inner(bytes, inner_open, tag),
+            }
+        }
+        if res == Some(false) {
+            for &inner_open in opens.iter().skip(1) {
+                cache.record_scan(inner_open, ParenArrow::No);
+            }
+        }
+    }
+    res
 }

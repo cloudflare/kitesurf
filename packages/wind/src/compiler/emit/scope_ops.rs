@@ -5,8 +5,8 @@
 //! Scope closing, break-target tracking, label binding, and local allocator helpers.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ExtOp, Opcode, encode_abx};
-use crate::compiler::emit::Compiler;
+use crate::compiler::bytecode::{ExtOp, NO_FAST_REG, Opcode, encode_abx};
+use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
 use crate::error::Span;
 
 impl<'a> Compiler<'a> {
@@ -46,12 +46,12 @@ impl<'a> Compiler<'a> {
 
     /// Emits `CloseUpvals` closing every slot at or above `(locals, wide)`.
     pub(crate) fn close_upvalues_from(&mut self, locals: u16, wide: u16, span: Span) {
-        self.emit_ext(
-            ExtOp::CloseUpvals,
-            u16::from(locals as u8),
-            u32::from(wide),
-            span,
-        );
+        let no_fast = locals >= MAX_LOCAL_REG || locals >= self.ctx().max_regs;
+        if no_fast && wide >= self.ctx().wide_locals_next {
+            return;
+        }
+        let fast = if no_fast { NO_FAST_REG } else { locals as u8 };
+        self.emit_ext(ExtOp::CloseUpvals, u16::from(fast), u32::from(wide), span);
     }
 
     /// Records a breakable statement's exit point and the scope depth at its entry.

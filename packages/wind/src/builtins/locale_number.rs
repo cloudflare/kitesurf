@@ -12,7 +12,7 @@ use crate::vm::Vm;
 
 fn intrinsic_number_format_ctor(vm: &mut Vm) -> Option<Value> {
     let atom = vm.atoms.intern("__ks_intl_number_format");
-    vm.global_binding(atom).map(|binding| binding.value)
+    vm.hidden_global(atom)
 }
 
 /// Formats `value` (Number or BigInt) with the intrinsic `Intl.NumberFormat`.
@@ -22,10 +22,11 @@ pub(crate) fn format_with_intl_number_format(
     value: Value,
     args: &[Value],
 ) -> R<Value> {
+    // Without Wind's own `Intl` only the host sets the constructor, and a frame's is a wrapper.
     if let Some(ctor) = intrinsic_number_format_ctor(vm)
         && ctor
             .as_object()
-            .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Host)
+            .is_some_and(|id| !cfg!(feature = "intl") || vm.heap.kind_of(id) == ObjectKind::Host)
     {
         return with_roots(vm, |vm| {
             vm.root_temp(ctor);
@@ -62,13 +63,7 @@ pub(crate) fn format_with_intl_number_format(
             return Ok(crate::builtins::sval(vm, &text));
         }
         if let Some(id) = value.as_bigint() {
-            let text = vm
-                .heap
-                .bigint(id)
-                .map(|big| big.to_str_radix(10))
-                .ok_or_else(|| {
-                    crate::builtins::err(crate::error::ErrorKind::TypeError, "invalid BigInt value")
-                })?;
+            let text = crate::builtins::bigint_ops::bigint_to_string(vm, id, 10)?;
             return Ok(crate::builtins::sval(vm, &text));
         }
         crate::builtins::to_str(vm, host, value).map(Value::from_string)

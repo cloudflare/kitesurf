@@ -13,7 +13,7 @@ use crate::shape::PropSlot;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 use crate::vm::prop_policy::{
-    computes_properties, creates_on_first_use, is_global, is_kind_computed_atom,
+    computes_properties, creates_on_first_use, dict_cache_allows, is_global, is_kind_computed_atom,
 };
 use crate::vm::property::{Entry as OwnEntry, own_private, read_own_slot};
 use crate::vm::property_cold::closure_has_prototype;
@@ -457,7 +457,7 @@ fn probe_own_accessor(
     let subj = subject(id.raw(), atom);
     let expected = ACCESSOR_OWN | if is_setter { ACCESSOR_SETTER } else { 0 };
     let own_epoch = vm.heap.shapes.own_accessor_epoch();
-    let code_epoch = vm.chunks.evictions() & CODE_EPOCH_MASK;
+    let code_epoch = vm.chunks.evictions();
     let off = usize::from(is_setter);
     for way in [set + off, set + 2 + off] {
         let entry = &getters[way];
@@ -474,7 +474,7 @@ fn probe_own_accessor(
 /// Reports whether a cached `getters` entry still matches its live epoch and code epoch.
 /// Lets `record_accessor` reuse stale ways after collections before evicting live entries.
 fn getter_entry_live(vm: &Vm, entry: &AccessorEntry) -> bool {
-    if entry.subject == 0 || entry.code_epoch() != (vm.chunks.evictions() & CODE_EPOCH_MASK) {
+    if entry.subject == 0 || entry.code_epoch() != vm.chunks.evictions() {
         return false;
     }
     if entry.flags() & ACCESSOR_SHAPE != 0 {
@@ -522,7 +522,7 @@ fn validate_proto_accessor(
     let entry = getters.get(slot as usize)?;
     let expected = if is_setter { ACCESSOR_SETTER } else { 0 };
     if entry.flags() & (ACCESSOR_OWN | ACCESSOR_SETTER | ACCESSOR_SHAPE) != expected
-        || entry.code_epoch() != (vm.chunks.evictions() & CODE_EPOCH_MASK)
+        || entry.code_epoch() != vm.chunks.evictions()
     {
         return None;
     }
@@ -579,6 +579,9 @@ pub(crate) fn record_accessor(
     target: crate::vm::call::Target,
     is_setter: bool,
 ) -> Option<(u32, bool)> {
+    if vm.chunks.evictions() > CODE_EPOCH_MASK {
+        return None;
+    }
     let chunk = vm
         .chunks
         .get(target.chunk)
@@ -709,7 +712,7 @@ pub(crate) fn probe_native_accessor(
     let getters = vm.proto_cache.getters.as_deref()?;
     let set = getter_set(proto.raw(), atom);
     let subj = subject(proto.raw(), atom);
-    let code_epoch = vm.chunks.evictions() & CODE_EPOCH_MASK;
+    let code_epoch = vm.chunks.evictions();
     for base in [set, set + 2] {
         let entry = &getters[base];
         let Some(FastTarget::Native(native)) = entry.target else {
@@ -1036,6 +1039,7 @@ pub(crate) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Ato
     if kind_raw == ObjectKind::Host as u64
         || kind_raw == ObjectKind::Proxy as u64
         || shape == ShapeId::PROXY
+        || (shape == ShapeId::DICT && !dict_cache_allows(kind_raw as u8))
     {
         return Value::EMPTY;
     }

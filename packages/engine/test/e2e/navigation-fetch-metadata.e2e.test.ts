@@ -14,7 +14,7 @@ const via = (host: string, to: string) =>
   `https://${host}/__fixtures/cors-redirect?to=${encodeURIComponent(to)}`;
 
 const SENT = `(() => {
-  const h = globalThis.__ks_doc_headers;
+  const h = globalThis.__test_doc_headers;
   return [
     h["sec-fetch-dest"] ?? null,
     h["sec-fetch-mode"] ?? null,
@@ -26,7 +26,7 @@ const SENT = `(() => {
 
 async function sent(page: Page, url: string): Promise<Array<string | null>> {
   await expect.poll(() => page.url(), { timeout: 15_000 }).toBe(url);
-  await page.waitForFunction("globalThis.__ks_doc_headers !== undefined", { timeout: 15_000 });
+  await page.waitForFunction("globalThis.__test_doc_headers !== undefined", { timeout: 15_000 });
   return (await page.evaluate(SENT)) as Array<string | null>;
 }
 

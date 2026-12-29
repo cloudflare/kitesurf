@@ -92,10 +92,8 @@ pub(super) enum PureEq {
 #[cold]
 #[inline(never)]
 pub(super) fn raise_fuel_error(vm: &mut Vm, pc: u32) -> bool {
-    matches!(
-        exception::raise_error(vm, pc, exception::fuel_error()),
-        OpResult::Caught
-    )
+    let _ = exception::fuel_exhausted(vm, pc);
+    false
 }
 
 #[cold]

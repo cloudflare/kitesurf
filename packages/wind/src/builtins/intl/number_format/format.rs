@@ -140,10 +140,9 @@ pub(super) fn parse_math_value(
     value: Value,
 ) -> R<ParsedValue> {
     if let Some(id) = value.as_bigint() {
-        let text = vm.heap.bigint(id).map(|big| big.to_string());
-        let text = text.as_deref().unwrap_or("0");
+        let text = crate::builtins::bigint_ops::bigint_to_string(vm, id, 10)?;
         let negative = text.starts_with('-');
-        let dec = parse_decimal_text(text).unwrap_or_else(Decimal::zero);
+        let dec = parse_decimal_text(&text).unwrap_or_else(Decimal::zero);
         return Ok(ParsedValue::of_decimal(negative, dec));
     }
     if value.is_string() {

@@ -180,3 +180,4 @@ fn bound_getters_belong_to_their_own_object() {
     })()";
     assert_eq!(eval(source), "1970|January|true|true|1|1,234");
 }
+

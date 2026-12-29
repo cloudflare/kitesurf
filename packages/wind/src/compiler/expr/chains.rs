@@ -9,7 +9,8 @@ use smallvec::SmallVec;
 use crate::compiler::bytecode::ExtOp;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::Resolved;
-use crate::error::Span;
+use crate::compiler::spill::OUT_OF_LOCALS;
+use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
@@ -19,6 +20,8 @@ use super::{CHAIN_LOOP_THRESHOLD, unwrap_paren};
 pub(super) enum ChainLink {
     Conditional,
     Binary,
+    Exp,
+    Unary,
     Logical,
     Member,
 }
@@ -32,6 +35,15 @@ impl<'a> Compiler<'a> {
             let next = match (link, &self.arena.expr(cur).kind) {
                 (ChainLink::Conditional, ExprKind::Conditional { alternate, .. }) => *alternate,
                 (ChainLink::Binary, ExprKind::Binary { left, .. }) => *left,
+                (
+                    ChainLink::Exp,
+                    ExprKind::Binary {
+                        op: BinaryOp::Exp,
+                        right,
+                        ..
+                    },
+                ) => *right,
+                (ChainLink::Unary, ExprKind::Unary { arg, .. }) => *arg,
                 (ChainLink::Logical, ExprKind::Logical { left, .. }) => *left,
                 (
                     ChainLink::Member,
@@ -220,6 +232,70 @@ impl<'a> Compiler<'a> {
         self.emit_mov(dst, work, span);
         self.free_temps(mark);
         Ok(())
+    }
+
+    #[optimize(size)]
+    pub(super) fn emit_exp_chain(&mut self, dst: u8, root: ExprId) -> Result<(), JsError> {
+        let mut lefts: Vec<(ExprId, Span)> = Vec::new();
+        let mut cur = root;
+        loop {
+            let node = self.arena.expr(cur);
+            let ExprKind::Binary {
+                op: BinaryOp::Exp,
+                left,
+                right,
+            } = node.kind
+            else {
+                break;
+            };
+            lefts.push((left, node.span));
+            cur = right;
+        }
+        let span = self.arena.expr(root).span;
+        let saved_wide = self.ctx().wide_locals_next;
+        let mark = self.temp_mark();
+        let work = if self.is_scratch_reg(dst) {
+            dst
+        } else {
+            self.alloc_temp(span)?
+        };
+        let inner_mark = self.temp_mark();
+        let result = (|| -> Result<(), JsError> {
+            let mut slots: Vec<u16> = Vec::with_capacity(lefts.len());
+            for &(left, node_span) in &lefts {
+                let slot = self.alloc_wide_temp()?;
+                slots.push(slot);
+                let reg = self.alloc_temp(node_span)?;
+                self.compile_expr_to(left, reg)?;
+                self.emit_set_wide_local(reg, slot, node_span);
+                self.free_temps(inner_mark);
+            }
+            self.compile_expr_to(cur, work)?;
+            for (&slot, &(_, node_span)) in slots.iter().zip(lefts.iter()).rev() {
+                let left_reg = self.alloc_temp(node_span)?;
+                self.emit_get_wide_local(left_reg, slot, node_span);
+                self.emit_binary_regs(work, BinaryOp::Exp, left_reg, work, node_span);
+                self.free_temps(inner_mark);
+            }
+            Ok(())
+        })();
+        if result.is_ok() && work != dst {
+            self.emit_mov(dst, work, span);
+        }
+        self.ctx_mut().wide_locals_next = saved_wide;
+        self.free_temps(mark);
+        result
+    }
+
+    fn alloc_wide_temp(&mut self) -> Result<u16, JsError> {
+        let slot = self.ctx().wide_locals_next;
+        if slot == u16::MAX {
+            return Err(JsError::new(ErrorKind::InternalError, OUT_OF_LOCALS));
+        }
+        let f = self.ctx_mut();
+        f.wide_locals_next = slot + 1;
+        f.max_regs = f.max_regs.max(slot + 1);
+        Ok(slot)
     }
 
     #[optimize(size)]

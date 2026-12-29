@@ -48,17 +48,29 @@ impl Vm {
             frames: &self.frames,
         };
         let stats = collect_with_code(&mut self.heap, &roots, host, asked, code);
-        if stats.chunks_freed > 0 {
-            self.private_names.forget_freed_code(&self.chunks);
-            self.call_cache.clear();
-            self.proto_cache.clear_getters();
-            if self.parked_gen.is_some() {
-                super::iter::spill_parked(self);
-            }
-        }
+        self.after_freed_code(&stats);
         self.adopt_texts();
         self.clear_collection_caches();
         stats
+    }
+
+    /// Clears every cache that a freed chunk invalidates. Runs before `adopt_texts` and
+    /// `clear_collection_caches`, which both read the chunk table.
+    pub(super) fn after_freed_code(&mut self, stats: &GcStats) {
+        if stats.chunks_freed == 0 {
+            return;
+        }
+        self.forget_freed_code();
+    }
+
+    /// The same clear, for a path whose collection freed chunks but reported no stats.
+    pub(super) fn forget_freed_code(&mut self) {
+        self.private_names.forget_freed_code(&self.chunks);
+        self.call_cache.clear();
+        self.proto_cache.clear_getters();
+        if self.parked_gen.is_some() {
+            super::iter::spill_parked(self);
+        }
     }
 
     /// Hands the texts that outlived their strings to the table of chunks. Only that can tell

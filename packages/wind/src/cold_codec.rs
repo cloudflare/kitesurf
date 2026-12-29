@@ -431,6 +431,7 @@ pub fn decode_column(
     out: &mut Vec<u64>,
 ) -> Result<(), ColdCodecError> {
     out.clear();
+    n.checked_mul(8).ok_or(ColdCodecError::LengthMismatch)?;
     let mut p = 0usize;
     match read_arr::<1>(raw, &mut p)?[0] {
         0 => out.resize(n, u64::from_le_bytes(read_arr(raw, &mut p)?)),
@@ -452,7 +453,11 @@ pub fn decode_column(
                 return Err(ColdCodecError::InvalidTag(bw));
             }
             let src = &raw[p..];
-            if src.len() < n.saturating_mul(bw as usize).div_ceil(8) {
+            let need = n
+                .checked_mul(bw as usize)
+                .ok_or(ColdCodecError::LengthMismatch)?
+                .div_ceil(8);
+            if src.len() < need {
                 return Err(ColdCodecError::Truncated);
             }
             out.resize(n, tag0 | min_v as u64);
@@ -498,7 +503,11 @@ pub fn decode_column(
             }
         }
         5 => {
-            if raw.len() != 1 + n.saturating_mul(8) {
+            let expected = n
+                .checked_mul(8)
+                .and_then(|bytes| bytes.checked_add(1))
+                .ok_or(ColdCodecError::LengthMismatch)?;
+            if raw.len() != expected {
                 return Err(ColdCodecError::LengthMismatch);
             }
             out.reserve(n);
@@ -520,7 +529,8 @@ pub fn random_get_column(raw: &[u8], row: usize) -> Result<Option<u64>, ColdCode
             let tag0 = u64::from_le_bytes(read_arr(raw, &mut p)?);
             let base = u32::from_le_bytes(read_arr(raw, &mut p)?) as i64;
             let stride = i32::from_le_bytes(read_arr(raw, &mut p)?) as i64;
-            Ok(Some(tag0 | ((base + (row as i64) * stride) as u32 as u64)))
+            let value = (row as i64).wrapping_mul(stride).wrapping_add(base);
+            Ok(Some(tag0 | (value as u32 as u64)))
         }
         3 => {
             let tag0 = u64::from_le_bytes(read_arr(raw, &mut p)?);
@@ -536,10 +546,13 @@ pub fn random_get_column(raw: &[u8], row: usize) -> Result<Option<u64>, ColdCode
             let bit_off = row
                 .checked_mul(bw as usize)
                 .ok_or(ColdCodecError::Truncated)?;
-            let (byte_off, shift) = (bit_off >> 3, bit_off & 7);
-            if byte_off >= data.len() {
+            let end_bit = bit_off
+                .checked_add(bw as usize)
+                .ok_or(ColdCodecError::Truncated)?;
+            if end_bit.div_ceil(8) > data.len() {
                 return Err(ColdCodecError::Truncated);
             }
+            let (byte_off, shift) = (bit_off >> 3, bit_off & 7);
             let mut w = 0u64;
             for k in 0..8.min(data.len() - byte_off) {
                 w |= (data[byte_off + k] as u64) << (k * 8);
@@ -572,7 +585,16 @@ fn intern_tok(
     unique: &mut usize,
 ) {
     let len = end - start;
-    if len == 0 || len > u16::MAX as usize {
+    if len == 0 {
+        return;
+    }
+    if len > usize::from(u16::MAX) {
+        let mut at = start;
+        while at < end {
+            let stop = end.min(at.saturating_add(usize::from(u16::MAX)));
+            intern_tok(strings, si, at, stop, sc, unique);
+            at = stop;
+        }
         return;
     }
     let tok = &strings[si as usize][start..end];
@@ -670,8 +692,8 @@ pub fn encode_strings(strings: &[&[u8]], sc: &mut ColdCodecScratch, out: &mut Ve
         dict_lens[id] = tok.len() as u8;
         dict_bytes.extend_from_slice(tok);
     }
-    let (mut tok_ids, mut lit_lens, mut lit_bytes, mut ri) =
-        (Vec::new(), Vec::new(), Vec::new(), 0usize);
+    let (mut tok_ids, mut lit_lens, mut lit_bytes, mut ri, mut emitted) =
+        (Vec::new(), Vec::new(), Vec::new(), 0usize, 0usize);
     for &slot in &sc.tok_slots {
         if slot == SLOT_END {
             tok_ids.push(255);
@@ -684,16 +706,22 @@ pub fn encode_strings(strings: &[&[u8]], sc: &mut ColdCodecScratch, out: &mut Ve
             let sidx = (slot as usize) & TOK_MASK;
             let id = sc.slot_to_id[sidx];
             if id < 254 {
+                emitted += key_slice(strings, sc.slot_keys[sidx]).len();
                 tok_ids.push(id);
                 continue;
             }
             key_slice(strings, sc.slot_keys[sidx])
         };
+        emitted += lit.len();
         for chunk in lit.chunks(255) {
             tok_ids.push(254);
             lit_lens.push(chunk.len() as u8);
             lit_bytes.extend_from_slice(chunk);
         }
+    }
+    if emitted != total_bytes {
+        write_raw_strings(strings, out);
+        return;
     }
     let (mut s_tok, mut s_len, mut s_lit) = (Vec::new(), Vec::new(), Vec::new());
     encode_rans(&tok_ids, sc, &mut s_tok);
@@ -736,7 +764,13 @@ pub fn decode_strings(
     let tag = read_arr::<1>(blob, &mut p)?[0];
     if tag == 0 {
         let n = u32::from_le_bytes(read_arr(blob, &mut p)?) as usize;
-        offsets.reserve(n + 1);
+        let offsets_bytes = n.checked_mul(4).ok_or(ColdCodecError::LengthMismatch)?;
+        let remaining = blob.len().saturating_sub(p);
+        if offsets_bytes > remaining {
+            return Err(ColdCodecError::Truncated);
+        }
+        let count = n.checked_add(1).ok_or(ColdCodecError::LengthMismatch)?;
+        offsets.reserve(count);
         offsets.push(0);
         for _ in 0..n {
             let len = u32::from_le_bytes(read_arr(blob, &mut p)?) as usize;
@@ -780,9 +814,12 @@ pub fn decode_strings(
     if off != dict_byte_len {
         return Err(ColdCodecError::LengthMismatch);
     }
-    let mut dict_pad = Vec::with_capacity(dict_byte_len + 8);
+    let pad_len = dict_byte_len
+        .checked_add(8)
+        .ok_or(ColdCodecError::LengthMismatch)?;
+    let mut dict_pad = Vec::with_capacity(pad_len);
     dict_pad.extend_from_slice(dict_src);
-    dict_pad.resize(dict_byte_len + 8, 0);
+    dict_pad.resize(pad_len, 0);
     let mut streams = [&[][..]; 3];
     for s in &mut streams {
         let len = u32::from_le_bytes(read_arr(blob, &mut p)?) as usize;
@@ -797,8 +834,14 @@ pub fn decode_strings(
     decode_rans(streams[0], sc, &mut tok_ids)?;
     decode_rans(streams[1], sc, &mut lit_lens)?;
     decode_rans(streams[2], sc, &mut lit_bytes)?;
-    arena.resize(total_bytes + 8, 0);
-    offsets.reserve(n_strings + 1);
+    let arena_len = total_bytes
+        .checked_add(8)
+        .ok_or(ColdCodecError::LengthMismatch)?;
+    arena.resize(arena_len, 0);
+    let offset_count = n_strings
+        .checked_add(1)
+        .ok_or(ColdCodecError::LengthMismatch)?;
+    offsets.reserve(offset_count);
     offsets.push(0);
     let (mut wp, mut li, mut lb) = (0usize, 0usize, 0usize);
     for id in tok_ids {
@@ -808,7 +851,7 @@ pub fn decode_strings(
             }
             let meta = dict_meta[id as usize];
             let (d_off, len) = ((meta >> 8) as usize, (meta & 0xFF) as usize);
-            if wp + len > total_bytes {
+            if wp.checked_add(len).is_none_or(|end| end > total_bytes) {
                 return Err(ColdCodecError::LengthMismatch);
             }
             if len <= 8 {
@@ -822,7 +865,11 @@ pub fn decode_strings(
         } else {
             let len = *lit_lens.get(li).ok_or(ColdCodecError::Truncated)? as usize;
             li += 1;
-            if wp + len > total_bytes || lb + len > lit_bytes.len() {
+            let wp_end = wp.checked_add(len);
+            let lb_end = lb.checked_add(len);
+            if wp_end.is_none_or(|end| end > total_bytes)
+                || lb_end.is_none_or(|end| end > lit_bytes.len())
+            {
                 return Err(ColdCodecError::LengthMismatch);
             }
             arena[wp..wp + len].copy_from_slice(&lit_bytes[lb..lb + len]);
@@ -830,7 +877,7 @@ pub fn decode_strings(
             lb += len;
         }
     }
-    if wp != total_bytes || offsets.len() != n_strings + 1 {
+    if wp != total_bytes || offsets.len() != offset_count {
         return Err(ColdCodecError::LengthMismatch);
     }
     arena.truncate(total_bytes);
@@ -921,6 +968,28 @@ mod tests {
     }
 
     #[test]
+    fn column_decoder_rejects_oversized_counts_and_truncated_for_bits() {
+        let (mut sc, mut dec) = (ColdCodecScratch::default(), Vec::new());
+        let mut const_col = vec![0u8];
+        const_col.extend_from_slice(&7u64.to_le_bytes());
+        assert_eq!(
+            decode_column(&const_col, usize::MAX, &mut sc, &mut dec),
+            Err(ColdCodecError::LengthMismatch)
+        );
+        let mut for_col = vec![3u8];
+        for_col.extend_from_slice(&0u64.to_le_bytes());
+        for_col.extend_from_slice(&0u32.to_le_bytes());
+        for_col.push(8);
+        for_col.push(5);
+        assert_eq!(
+            random_get_column(&for_col, 1),
+            Err(ColdCodecError::Truncated)
+        );
+        for_col.push(6);
+        assert_eq!(random_get_column(&for_col, 1), Ok(Some(6)));
+    }
+
+    #[test]
     fn strings_round_trip_boundaries_urls_and_reuse() {
         let (mut sc, mut enc, mut arena, mut offs) = (
             ColdCodecScratch::default(),
@@ -953,5 +1022,45 @@ mod tests {
         let (mut fresh, mut enc_fresh) = (ColdCodecScratch::with_seed(sc.seed), Vec::new());
         encode_strings(&small, &mut fresh, &mut enc_fresh);
         assert_eq!(enc, enc_fresh);
+    }
+
+    #[test]
+    fn strings_with_tokens_past_u16_round_trip() {
+        let (mut sc, mut enc, mut arena, mut offs) = (
+            ColdCodecScratch::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        for len in [65_535usize, 65_536, 131_072] {
+            let long = vec![b'x'; len];
+            let mut second = vec![b'y'; 1000];
+            second[0] = b' ';
+            let refs: [&[u8]; 2] = [&long, &second];
+            encode_strings(&refs, &mut sc, &mut enc);
+            decode_strings(&enc, &mut sc, &mut arena, &mut offs)
+                .unwrap_or_else(|error| panic!("len {len}: {error:?}"));
+            assert_eq!(offs.len(), 3, "len {len}");
+            for (index, want) in refs.iter().enumerate() {
+                assert_eq!(
+                    &arena[offs[index] as usize..offs[index + 1] as usize],
+                    *want,
+                    "len {len} string {index}"
+                );
+            }
+        }
+        let short = vec![b'z'; 65_534];
+        let refs: [&[u8]; 1] = [&short];
+        encode_strings(&refs, &mut sc, &mut enc);
+        decode_strings(&enc, &mut sc, &mut arena, &mut offs).expect("short round trip");
+        assert_eq!(&arena[..], &short[..]);
+    }
+
+    #[test]
+    fn string_decoder_rejects_wrapping_length_headers() {
+        let (mut sc, mut arena, mut offs) = (ColdCodecScratch::default(), Vec::new(), Vec::new());
+        let mut tag0 = vec![0u8];
+        tag0.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_strings(&tag0, &mut sc, &mut arena, &mut offs).is_err());
     }
 }

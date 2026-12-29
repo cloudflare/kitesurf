@@ -10,18 +10,16 @@ use crate::bigint::{BigInt, BigIntOverflow, BigUint, MAX_BIGINT_BITS, Sign, try_
 
 use super::number_ops::{
     decode_positive, is_js_whitespace, parse_bigint_digits, strip_radix_prefix, strip_sign,
+    valid_bigint_digits,
 };
 use crate::builtins::bigint_div::{self, DivisionScratch};
-use crate::error::{ErrorKind, JsError};
+use crate::error::{ErrorKind, JsError, range_error};
+use crate::value::BigIntId;
 use crate::vm::Vm;
 
 const MAX_BIGINT_MESSAGE: &str = "Maximum BigInt size exceeded";
 
-fn range_error(message: &'static str) -> JsError {
-    JsError::new(ErrorKind::RangeError, message)
-}
-
-fn overflow_error() -> JsError {
+pub(crate) fn overflow_error() -> JsError {
     range_error(MAX_BIGINT_MESSAGE)
 }
 
@@ -49,7 +47,7 @@ pub(crate) fn div(
     if y == &BigInt::ZERO {
         return Err(range_error("BigInt division by zero"));
     }
-    Ok(bigint_div::div(scratch, x, y))
+    bigint_div::try_div(scratch, x, y).map_err(|_| overflow_error())
 }
 
 /// Returns the remainder of BigInt division.
@@ -61,7 +59,7 @@ pub(crate) fn rem(
     if y == &BigInt::ZERO {
         return Err(range_error("BigInt division by zero"));
     }
-    Ok(bigint_div::rem(scratch, x, y))
+    bigint_div::try_rem(scratch, x, y).map_err(|_| overflow_error())
 }
 
 /// Computes `base ** exponent`; negative exponents throw a RangeError.
@@ -92,23 +90,23 @@ pub fn pow(base: &BigInt, exponent: &BigInt) -> Result<BigInt, JsError> {
 }
 
 /// Bitwise AND of two BigInts.
-pub fn and(x: &BigInt, y: &BigInt) -> BigInt {
-    x & y
+pub fn checked_and(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_bitand(y).map_err(|_| overflow_error())
 }
 
 /// Bitwise OR of two BigInts.
-pub fn or(x: &BigInt, y: &BigInt) -> BigInt {
-    x | y
+pub fn checked_or(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_bitor(y).map_err(|_| overflow_error())
 }
 
 /// Bitwise XOR of two BigInts.
-pub fn xor(x: &BigInt, y: &BigInt) -> BigInt {
-    x ^ y
+pub fn checked_xor(x: &BigInt, y: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_bitxor(y).map_err(|_| overflow_error())
 }
 
 /// Bitwise NOT (two's-complement complement) of a BigInt.
-pub fn not(x: &BigInt) -> BigInt {
-    !x
+pub fn checked_not(x: &BigInt) -> Result<BigInt, JsError> {
+    x.checked_not().map_err(|_| overflow_error())
 }
 
 /// Shifts a BigInt left; a negative amount shifts right.
@@ -152,8 +150,7 @@ fn shr_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
             BigInt::ZERO
         });
     };
-    let shift32 = u32::try_from(shift).map_err(|_| overflow_error())?;
-    Ok(x >> shift32)
+    x.checked_shr(shift).map_err(|_| overflow_error())
 }
 
 /// Wraps a BigInt to the signed `bits`-wide integer range.
@@ -235,14 +232,14 @@ fn twos_complement(digits: &mut [u64], bits: u32) {
 }
 
 /// Digits per limb-multiply chunk for the radix conversion loops.
-fn chunk_digits(radix: u8) -> u64 {
+const fn chunk_digits(radix: u8) -> u64 {
     let mut base = 1u32;
     let mut digits = 0u64;
-    while let Some(next) = base.checked_mul(u32::from(radix)) {
+    while let Some(next) = base.checked_mul(radix as u32) {
         base = next;
         digits += 1;
     }
-    digits.max(1)
+    if digits == 0 { 1 } else { digits }
 }
 
 /// Upper bound on the limb-times-chunk work of formatting `value` in `radix`.
@@ -290,6 +287,9 @@ fn parse_ecma(
         Some(prefix) => prefix,
         None => (10, rest),
     };
+    if !valid_bigint_digits(digits, radix) {
+        return Ok(None);
+    }
     charge(parse_work(digits.len(), radix))?;
     let parsed = parse_bigint_digits(digits, radix).map_err(|_| overflow_error())?;
     let Some(magnitude) = parsed else {
@@ -315,7 +315,16 @@ pub fn to_string_radix(value: &BigInt, radix: u8) -> Result<String, JsError> {
             "radix must be an integer at least 2 and no greater than 36",
         ));
     }
-    Ok(value.to_str_radix(u32::from(radix)))
+    value
+        .try_to_str_radix(u32::from(radix))
+        .map_err(|_| overflow_error())
+}
+
+/// Formats the BigInt `id` in `radix`.
+pub(crate) fn bigint_to_string(vm: &mut Vm, id: BigIntId, radix: u8) -> Result<String, JsError> {
+    let invalid = || JsError::new(ErrorKind::TypeError, "invalid BigInt value");
+    let big = vm.heap.bigint(id).ok_or_else(invalid)?;
+    to_string_radix(big, radix)
 }
 
 /// Divides `magnitude` by `2 ** shift`, rounding the quotient to nearest, ties to even.
@@ -380,7 +389,7 @@ pub fn from_f64_exact(number: f64) -> Option<BigInt> {
     }
     let (mantissa, exponent) = decode_positive(number.abs());
     let magnitude = if exponent >= 0 {
-        BigInt::from(mantissa) << exponent as u32
+        BigInt::from(mantissa).checked_shl(exponent as u64).ok()?
     } else {
         BigInt::from(mantissa >> (-exponent) as u32)
     };
@@ -479,18 +488,48 @@ mod tests {
 
     #[test]
     fn bitwise_ops_use_twos_complement() {
-        assert_eq!(and(&int("-5"), &int("3")), int("3"));
-        assert_eq!(or(&int("-5"), &int("2")), int("-5"));
-        assert_eq!(xor(&int("-5"), &int("3")), int("-8"));
-        assert_eq!(not(&int("5")), int("-6"));
-        assert_eq!(not(&int("-5")), int("4"));
-        assert_eq!(not(&int("0")), int("-1"));
+        assert_eq!(checked_and(&int("-5"), &int("3")).unwrap(), int("3"));
+        assert_eq!(checked_or(&int("-5"), &int("2")).unwrap(), int("-5"));
+        assert_eq!(checked_xor(&int("-5"), &int("3")).unwrap(), int("-8"));
+        assert_eq!(checked_not(&int("5")).unwrap(), int("-6"));
+        assert_eq!(checked_not(&int("-5")).unwrap(), int("4"));
+        assert_eq!(checked_not(&int("0")).unwrap(), int("-1"));
         assert_eq!(
-            and(&int("-1"), &int("9007199254740991")),
+            checked_and(&int("-1"), &int("9007199254740991")).unwrap(),
             int("9007199254740991")
         );
-        assert_eq!(or(&int("-1"), &int("9007199254740991")), int("-1"));
-        assert_eq!(xor(&int("-1"), &int("-1")), int("0"));
+        assert_eq!(
+            checked_or(&int("-1"), &int("9007199254740991")).unwrap(),
+            int("-1")
+        );
+        assert_eq!(checked_xor(&int("-1"), &int("-1")).unwrap(), int("0"));
+        assert_eq!(checked_and(&int("-5"), &int("-3")).unwrap(), int("-7"));
+        assert_eq!(checked_or(&int("-5"), &int("-3")).unwrap(), int("-1"));
+        assert_eq!(checked_xor(&int("-5"), &int("-3")).unwrap(), int("6"));
+        let big = BigInt::from(1u8) << 100u32;
+        assert_eq!(
+            checked_and(&(-big.clone()), &(big.clone() - BigInt::ONE)).unwrap(),
+            BigInt::ZERO
+        );
+    }
+
+    #[test]
+    fn oversized_results_reject_before_charging_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(50_000_000);
+        for source in [
+            "2n ** 4294967295n",
+            "let x = 1n << 600000000n; x * x",
+            "1n << 9223372036854775807n",
+        ] {
+            let error = engine.eval_script(source).expect_err("oversized result");
+            assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
+            assert_eq!(error.message, "Maximum BigInt size exceeded", "{source}");
+        }
+        let error = engine
+            .eval_script(r#"BigInt("1" + "z".repeat(1000000))"#)
+            .expect_err("invalid digits");
+        assert_eq!(error.kind, ErrorKind::SyntaxError);
     }
 
     #[test]

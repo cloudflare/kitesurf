@@ -9,6 +9,10 @@
 mod prng;
 #[path = "wind_v8_host/handles.rs"]
 mod handles;
+#[path = "wind_v8_host/roots.rs"]
+mod roots;
+#[path = "wind_v8_host/ffi_guard.rs"]
+mod ffi_guard;
 #[path = "wind_v8_host/gray.rs"]
 mod gray;
 #[path = "wind_v8_host/realm.rs"]
@@ -49,7 +53,10 @@ pub(crate) use dom::{
     mark_special as fastpath_mark_special,
 };
 pub(crate) use dom::stats_json as fastpath_stats;
+pub(crate) use ffi_guard::{catch_ffi_result, catch_ffi_value};
+pub(crate) use glue::seal_boot;
 pub(crate) use handles::snapshot_v8_intrinsics;
+pub(crate) use locale::capture_intl;
 pub(crate) use modules::spawn_import as import_module;
 pub(crate) use realm::prepare_realm;
 pub(crate) use runtime::{
@@ -70,8 +77,10 @@ pub(crate) fn global_this() -> wasm_bindgen::JsValue {
     GLOBAL_THIS.with(Clone::clone)
 }
 
-/// Returns a fresh 64-bit isolate hash seed from the shared xoshiro256++ stream.
+/// Returns a fresh 64-bit hash seed directly from platform CSPRNG (`getrandom`).
 #[allow(dead_code)]
-pub(crate) fn page_hash_seed() -> u64 {
+pub(crate) fn page_hash_seed() -> Result<u64, getrandom::Error> {
     prng::page_hash_seed()
 }
+
+pub(crate) use prng::hash_seed_source;

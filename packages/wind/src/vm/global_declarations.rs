@@ -11,6 +11,7 @@ use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, Value};
 
+use crate::builtins::with_roots;
 use crate::vm::{Vm, property, property_cold};
 
 use super::direct_eval::{already_declared, clear_global_identifier, is_lexical_global};
@@ -131,11 +132,42 @@ pub(super) fn define_function(
     Ok(())
 }
 
+/// JavaScript language built-ins that Wind installs on its own global. Hiding the host's
+/// copies keeps V8's intrinsics off the global prototype that page code can reach.
+#[rustfmt::skip]
+pub fn is_language_global(name: &str) -> bool {
+    matches!(
+        name,
+        "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Symbol" | "BigInt"
+        | "Math" | "JSON" | "Reflect" | "Proxy" | "Promise" | "Date" | "RegExp" | "Map" | "Set"
+        | "WeakMap" | "WeakSet" | "WeakRef" | "FinalizationRegistry" | "Iterator"
+        | "ArrayBuffer" | "SharedArrayBuffer" | "DataView" | "Atomics" | "Intl"
+        | "Int8Array" | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array"
+        | "Int32Array" | "Uint32Array" | "Float16Array" | "Float32Array" | "Float64Array"
+        | "BigInt64Array" | "BigUint64Array"
+        | "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" | "EvalError"
+        | "URIError" | "AggregateError" | "SuppressedError" | "DisposableStack"
+        | "AsyncDisposableStack"
+        | "parseInt" | "parseFloat" | "isNaN" | "isFinite"
+        | "encodeURI" | "encodeURIComponent" | "decodeURI" | "decodeURIComponent"
+        | "escape" | "unescape" | "eval" | "globalThis" | "undefined" | "NaN" | "Infinity"
+    )
+}
+
 #[optimize(size)]
 fn stays_on_wind_global(vm: &Vm, atom: Atom) -> bool {
     vm.atoms.resolve(atom).is_some_and(|name| {
-        matches!(name, "window" | "self") || crate::module::namespace::is_module_slot(name)
+        matches!(name, "window" | "self")
+            || crate::module::namespace::is_module_slot(name)
+            || is_language_global(name)
     })
+}
+
+/// Roots the values a descriptor holds, for the page code that defining it can run.
+fn root_desc(vm: &mut Vm, desc: &PropDesc) {
+    for field in [desc.value, desc.get, desc.set].into_iter().flatten() {
+        vm.root_temp(field);
+    }
 }
 
 /// Declares a `var` or a function on the page's window, where plain writes of the name go too, and
@@ -155,26 +187,33 @@ pub(super) fn declare_on_window(
     let Some(window) = on_window.filter(|_| !own).map(Value::from_object) else {
         return Ok(false);
     };
-    let key = property::atom_key_value(vm, atom);
-    let value = match property::get_own_property_desc(vm, host, window, key)? {
-        None => Some(Value::UNDEFINED),
-        Some(desc) => {
-            let refuses = match desc.get.or(desc.set) {
-                Some(_) => desc.set.is_none_or(|set| set.is_undefined()),
-                None => desc.writable == Some(false),
-            };
-            // A page may replace a read-only attribute such as `screen` with its own variable.
-            if refuses && desc.configurable == Some(true) {
-                Some(property::get_property(vm, host, window, atom)?)
-            } else {
-                None
+    with_roots(vm, |vm| -> Result<(), JsError> {
+        vm.root_temp(window);
+        let key = property::atom_key_value(vm, atom);
+        vm.root_temp(key);
+        let value = match property::get_own_property_desc(vm, host, window, key)? {
+            None => Some(Value::UNDEFINED),
+            Some(desc) => {
+                root_desc(vm, &desc);
+                let refuses = match desc.get.or(desc.set) {
+                    Some(_) => desc.set.is_none_or(|set| set.is_undefined()),
+                    None => desc.writable == Some(false),
+                };
+                // A page may replace a read-only attribute such as `screen` with its own variable.
+                if refuses && desc.configurable == Some(true) {
+                    Some(property::get_property(vm, host, window, atom)?)
+                } else {
+                    None
+                }
             }
+        };
+        if let Some(value) = value {
+            vm.root_temp(value);
+            let desc = PropDesc::data(value, true, true, true);
+            crate::vm::define_own_property(vm, host, window, key, &desc)?;
         }
-    };
-    if let Some(value) = value {
-        let desc = PropDesc::data(value, true, true, true);
-        crate::vm::define_own_property(vm, host, window, key, &desc)?;
-    }
+        Ok(())
+    })?;
     clear_global_identifier(vm, atom);
     Ok(true)
 }
@@ -198,8 +237,13 @@ pub(crate) fn define_on_window(
     let Some(window) = vm.heap.header(id).proto.map(Value::from_object) else {
         return Ok(None);
     };
-    let key = property::atom_key_value(vm, atom);
-    let defined = crate::vm::define_own_property(vm, host, window, key, desc)?;
+    let defined = with_roots(vm, |vm| -> Result<bool, JsError> {
+        vm.root_temp(window);
+        let key = property::atom_key_value(vm, atom);
+        vm.root_temp(key);
+        root_desc(vm, desc);
+        crate::vm::define_own_property(vm, host, window, key, desc)
+    })?;
     if defined {
         super::direct_eval::sync_global_definition(vm, id, atom);
     }
@@ -324,5 +368,70 @@ mod tests {
             Object.defineProperty(Object.prototype, 'p', { set(v) { log.push(v); }, get() { return 7; }, configurable: true }); \
             p = 1; log.push(p, globalThis.hasOwnProperty('p')); log.join()";
         assert_eq!(eval_fresh(source).expect("setter"), "1,7,false");
+    }
+
+    #[test]
+    fn language_globals_stay_on_the_wind_global() {
+        use crate::atom::Atom;
+        use crate::host::{HostHandle as H, HostHooks, PropDesc};
+        use crate::value::Value;
+        use crate::vm::Vm;
+
+        type R<T> = Result<T, crate::error::JsError>;
+        struct Window;
+        impl HostHooks<Vm> for Window {
+            fn host_get_own_prop_desc(
+                &mut self,
+                _: &mut Vm,
+                _: H,
+                _: Value,
+            ) -> R<Option<PropDesc>> {
+                Ok(None)
+            }
+            fn host_has_prop(&mut self, _: &mut Vm, _: H, _: Value) -> R<bool> {
+                Ok(false)
+            }
+            fn host_set_prop(&mut self, _: &mut Vm, _: H, _: Value, _: Atom, _: Value) -> R<bool> {
+                Ok(false)
+            }
+            fn host_define_own_prop(&mut self, _: &mut Vm, _: H, _: Value, _: PropDesc) -> R<bool> {
+                Ok(true)
+            }
+        }
+        fn eval(vm: &mut Vm, host: &mut Window, source: &str) -> String {
+            let value = vm.eval_source(source, host).expect(source);
+            let id = value.as_string().expect("string result");
+            vm.heap.strings.to_rust_string_lossy(id)
+        }
+        assert!(super::is_language_global("Promise"));
+        assert!(!super::is_language_global("WebAssembly"));
+        let mut engine = crate::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let window = vm.alloc_host_object(H::new(7), false);
+        vm.root_temp(window);
+        let global = vm.global_object.expect("global");
+        let mut header = vm.heap.header(global);
+        header.proto = window.as_object();
+        vm.heap.set_header(global, &header);
+        let mut host = Window;
+        let promise = vm.atoms.intern("Promise");
+        assert!(super::stays_on_wind_global(vm, promise));
+        let page_var = vm.atoms.intern("pageVar");
+        assert!(!super::stays_on_wind_global(vm, page_var));
+        let deleted = "delete globalThis.Promise; 'ok'";
+        eval(vm, &mut host, deleted);
+        let data = "delete globalThis.Promise; \
+            Object.defineProperty(globalThis, 'Promise', \
+            { value: 7, writable: true, configurable: true }); \
+            String(globalThis.Promise)";
+        assert_eq!(eval(vm, &mut host, data), "7");
+        let accessor = "delete globalThis.Promise; \
+            Object.defineProperty(globalThis, 'Promise', \
+            { get() { return 9; }, configurable: true }); String(Promise)";
+        assert_eq!(eval(vm, &mut host, accessor), "9");
+        eval(vm, &mut host, deleted);
+        let declared = "var Promise = function Polyfill() {}; \
+            [Promise === globalThis.Promise, typeof Promise].join()";
+        assert_eq!(eval(vm, &mut host, declared), "true,function");
     }
 }

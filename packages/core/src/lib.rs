@@ -398,6 +398,8 @@ pub fn start() {
     install_panic_hook();
     ks_tracing::init();
     style::cssom::init_style_prefs();
+    #[cfg(target_arch = "wasm32")]
+    wind::set_seed_source(crate::js::wind_v8_host::hash_seed_source);
 }
 
 fn install_panic_hook() {

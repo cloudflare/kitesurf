@@ -18,7 +18,7 @@ exports_files(
         "src/swap_alloc.rs",
         "src/talc_heap.rs",
     ],
-    visibility = ["//packages/wind-bench:__pkg__"],
+    visibility = ["//packages/wind/bench:__pkg__"],
 )
 
 cargo_toml_env_vars(

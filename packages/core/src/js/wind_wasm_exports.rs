@@ -38,12 +38,31 @@ fn runtime_busy() -> RuntimeError {
     }
 }
 
-fn forward_rejection(event: PromiseRejectionEvent) {
-    REJECTION_HOOK.with(|cell| {
-        if let Some(hook) = cell.borrow_mut().as_mut() {
-            hook(event);
+struct RejectionHookGuard {
+    hook: Option<RejectionHook>,
+}
+
+impl Drop for RejectionHookGuard {
+    fn drop(&mut self) {
+        if let Some(hook) = self.hook.take() {
+            REJECTION_HOOK.with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.is_none() {
+                        *slot = Some(hook);
+                    }
+                }
+            });
         }
-    });
+    }
+}
+
+fn forward_rejection(event: PromiseRejectionEvent) {
+    let hook =
+        REJECTION_HOOK.with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    let mut guard = RejectionHookGuard { hook };
+    if let Some(hook) = guard.hook.as_mut() {
+        hook(event);
+    }
 }
 
 fn with_runtime<T>(run: impl FnOnce(&mut WindRuntime) -> T) -> Result<T, RuntimeError> {

@@ -13,7 +13,7 @@ use super::{Ctx, JsonWork, is_callable};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{DenseView, Heap, ObjHeader, ObjectKind};
-use crate::string::{JsStringData, Text};
+use crate::string::{ChunkCursor, JsStringData, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry};
 use crate::vm::Vm;
@@ -50,22 +50,22 @@ impl AsciiIndent {
 }
 
 /// The `space` argument: member and indent separators, precomputed for ASCII gaps.
-pub(super) struct Indent<'a> {
+pub(crate) struct Indent<'a> {
     gap: &'a str,
     ascii: Option<AsciiIndent>,
 }
 
 impl<'a> Indent<'a> {
-    pub(super) fn new(gap: &'a str) -> Self {
+    pub(crate) fn new(gap: &'a str) -> Self {
         let ascii = (!gap.is_empty() && gap.is_ascii()).then(|| AsciiIndent::new(gap.as_bytes()));
         Self { gap, ascii }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.gap.is_empty()
     }
 
-    pub(super) fn newline(&self, out: &mut JsonBuf, depth: usize) {
+    pub(crate) fn newline(&self, out: &mut JsonBuf, depth: usize) {
         if self.gap.is_empty() {
             return;
         }
@@ -84,11 +84,14 @@ impl<'a> Indent<'a> {
     fn newline_slow(&self, out: &mut JsonBuf, depth: usize) {
         out.push_byte(b'\n');
         for _ in 0..depth {
-            push_utf8(out, self.gap);
+            if out.is_failed() {
+                return;
+            }
+            out.push_utf8(self.gap);
         }
     }
 
-    pub(super) fn member_separator(&self, out: &mut JsonBuf, first: bool, depth: usize) {
+    pub(crate) fn member_separator(&self, out: &mut JsonBuf, first: bool, depth: usize) {
         if self.gap.is_empty() {
             if !first {
                 out.push_byte(b',');
@@ -115,7 +118,7 @@ impl<'a> Indent<'a> {
     }
 
     #[optimize(size)]
-    pub(super) fn colon(&self, out: &mut JsonBuf) {
+    pub(crate) fn colon(&self, out: &mut JsonBuf) {
         out.push_byte(b':');
         if !self.gap.is_empty() {
             out.push_byte(b' ');
@@ -158,9 +161,10 @@ pub(crate) fn json_stringify_direct(
         (true, true, true)
     };
     let work = JsonWork::from_vm(vm);
+    let string_limit = vm.heap.strings.max_string_units() as usize;
     let (heap, atoms, layouts, scratch) = vm.json_stringify_parts();
     let mut serializer = Serializer {
-        out: JsonBuf::from_scratch(scratch),
+        out: JsonBuf::from_scratch(scratch).with_limit(string_limit),
         indent: Indent::new(gap),
         stack: SmallVec::new(),
         object_proto,
@@ -490,36 +494,8 @@ impl Serializer<'_> {
     }
 }
 
-/// Appends a JSON string literal to `out` for any string, including non-ASCII text.
-pub(crate) fn push_json_string_full(out: &mut String, value: Value, heap: &Heap) -> bool {
-    let Some(id) = value.as_string() else {
-        return false;
-    };
-    let mut buf = JsonBuf::default();
-    write_string(&mut buf, id, heap);
-    out.push_str(&buf.into_lossy_string());
-    true
-}
-
-/// Appends a JSON string literal to `out` for ASCII strings, without a temporary buffer.
-pub(crate) fn push_json_string(out: &mut String, value: Value, heap: &Heap) -> bool {
-    let Some(id) = value.as_string() else {
-        return false;
-    };
-    let Some(Text::Latin1(bytes)) = heap.strings.text(id) else {
-        return false;
-    };
-    if !bytes.is_ascii() {
-        return false;
-    }
-    out.push('"');
-    write_escaped::<String, true>(out, bytes);
-    out.push('"');
-    true
-}
-
 #[cfg_attr(not(debug_assertions), inline(always))]
-pub(super) fn write_string(out: &mut JsonBuf, id: StringId, heap: &Heap) {
+pub(crate) fn write_string(out: &mut JsonBuf, id: StringId, heap: &Heap) {
     if !id.is_gc_managed() {
         if id == StringId::EMPTY {
             out.push_ascii(b"\"\"");
@@ -581,23 +557,50 @@ fn write_string_slow(out: &mut JsonBuf, id: StringId, heap: &Heap) {
         }
         Some(Text::Utf16(units)) => write_utf16_json(out, units),
         Some(Text::Wide(wide)) => write_utf16_json(out, &wide.to_vec()),
-        None => {
-            let units = heap.strings.code_units(id);
-            write_utf16_json(out, &units);
-        }
+        None => write_rope_json(out, id, heap),
     }
 }
 
-#[optimize(size)]
-fn push_utf8(out: &mut JsonBuf, text: &str) {
-    if text.is_ascii() {
-        out.push_ascii(text.as_bytes());
-        return;
+/// Streams a rope into the output without materializing it, so OOM cannot drop its text.
+#[cold]
+#[inline(never)]
+fn write_rope_json(out: &mut JsonBuf, id: StringId, heap: &Heap) {
+    let len = heap.strings.len(id);
+    let mut cursor = ChunkCursor::new(&heap.strings, id, 0, len);
+    out.push_byte(b'"');
+    let mut high: Option<u16> = None;
+    while let Some(unit) = cursor.next_unit() {
+        if out.is_failed() {
+            return;
+        }
+        if let Some(pending) = high.take() {
+            if (0xDC00..=0xDFFF).contains(&unit) {
+                out.push_utf16(&[pending, unit]);
+                continue;
+            }
+            push_unicode_escape(out, pending);
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            high = Some(unit);
+            continue;
+        }
+        write_rope_unit(out, unit);
     }
-    for character in text.chars() {
-        let mut buffer = [0u16; 2];
-        let units = character.encode_utf16(&mut buffer);
-        out.push_utf16(units);
+    if let Some(pending) = high {
+        push_unicode_escape(out, pending);
+    }
+    out.push_byte(b'"');
+}
+
+fn write_rope_unit(out: &mut JsonBuf, unit: u16) {
+    if unit == 0x22 || unit == 0x5C {
+        push_ascii_escape(out, unit as u8);
+    } else if unit < 0x20 {
+        push_control_escape(out, unit as u8);
+    } else if (0xD800..=0xDFFF).contains(&unit) {
+        push_unicode_escape(out, unit);
+    } else {
+        out.push_utf16(&[unit]);
     }
 }
 
@@ -643,7 +646,7 @@ pub(super) enum PrimitiveOutcome {
 }
 
 #[inline]
-pub(super) fn push_i32_buf(out: &mut JsonBuf, value: i32) {
+pub(crate) fn push_i32_buf(out: &mut JsonBuf, value: i32) {
     if let Some((cur, pos)) = out.ensure_ascii_room(12) {
         let end = super::buf::write_i32_to_buf(cur, pos, value);
         out.set_pos(end);
@@ -655,7 +658,7 @@ pub(super) fn push_i32_buf(out: &mut JsonBuf, value: i32) {
 }
 
 #[inline]
-pub(super) fn push_f64_buf(out: &mut JsonBuf, value: f64) {
+pub(crate) fn push_f64_buf(out: &mut JsonBuf, value: f64) {
     if let Some((cur, pos)) = out.ensure_ascii_room(24) {
         let end = super::fast::write_f64_to_buf(cur, pos, value);
         out.set_pos(end);
@@ -710,28 +713,6 @@ impl JsonSink for JsonBuf {
 
     fn push_escaped(&mut self, byte: u8) {
         push_ascii_escape(self, byte);
-    }
-}
-
-impl JsonSink for String {
-    fn push_ascii_run(&mut self, bytes: &[u8]) {
-        self.push_str(core::str::from_utf8(bytes).unwrap_or(""));
-    }
-
-    fn push_latin1_run(&mut self, bytes: &[u8]) {
-        self.extend(bytes.iter().map(|&byte| char::from(byte)));
-    }
-
-    fn push_escaped(&mut self, byte: u8) {
-        match byte {
-            b'"' => self.push_str("\\\""),
-            b'\\' => self.push_str("\\\\"),
-            0..=0x1F => {
-                let (escape, len) = control_escape(byte);
-                self.push_str(core::str::from_utf8(&escape[..len]).unwrap_or(""));
-            }
-            _ => self.push(char::from(byte)),
-        }
     }
 }
 
@@ -794,6 +775,9 @@ pub(super) fn write_utf16_json(out: &mut JsonBuf, units: &[u16]) {
     out.push_byte(b'"');
     let mut index = 0;
     while index < units.len() {
+        if out.is_failed() {
+            return;
+        }
         let plain = super::scan_utf16_stop(&units[index..]);
         if plain > 0 {
             out.push_utf16(&units[index..index + plain]);

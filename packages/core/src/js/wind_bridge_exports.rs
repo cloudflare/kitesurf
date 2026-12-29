@@ -91,6 +91,11 @@ pub fn ks_bridge_buffer_bytes(v: JsValue) -> JsValue {
 }
 
 #[wasm_bindgen]
+pub fn ks_init_host_hooks(hooks: JsValue) -> bool {
+    crate::js::internals::init_host_capabilities(hooks)
+}
+
+#[wasm_bindgen]
 pub fn ks_snapshot_v8_intrinsics() {
     crate::js::wind_v8_host::snapshot_v8_intrinsics();
 }

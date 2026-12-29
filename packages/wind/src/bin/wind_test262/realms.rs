@@ -219,7 +219,7 @@ fn bytes_module_source(bytes: &[u8]) -> String {
 }
 
 #[rustfmt::skip]
-fn global_value(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); let value = vm.global_binding(atom).filter(|b| b.defined).map(|b| b.value); if let Some(v) = value { vm.native_objects.push(v); } value }
+fn global_value(vm: &mut Vm, name: &str) -> Option<Value> { let atom = vm.atoms.intern(name); let value = vm.hidden_global(atom).or_else(|| vm.global_binding(atom).filter(|b| b.defined).map(|b| b.value)); if let Some(v) = value { vm.native_objects.push(v); } value }
 fn reset_realms(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, use_agent: bool) {
     let fresh = RealmTable {
         realms: vec![RealmState::default()],
@@ -259,7 +259,7 @@ fn realm_id_arg(_vm: &mut Vm, args: &[Value], index: usize) -> Result<usize, JsE
     Ok(id)
 }
 #[rustfmt::skip]
-fn realm_binding(vm: &Vm, id: usize, atom: Atom) -> Option<GlobalBinding> { if active_realm() == id { return vm.global_binding(atom); } table(|table| table.realms.get(id).and_then(|s| s.binding(atom))) }
+fn realm_binding(vm: &Vm, id: usize, atom: Atom) -> Option<GlobalBinding> { if active_realm() == id { return vm.global_binding(atom).or_else(|| vm.hidden_global(atom).map(|value| GlobalBinding::new(atom, value, true))); } table(|table| table.realms.get(id).and_then(|s| s.binding(atom))) }
 #[rustfmt::skip]
 fn realm_declare(vm: &mut Vm, id: usize, atom: Atom, value: Value) { if active_realm() == id { vm.declare_global(atom, value, true); return; } table(|table| { if let Some(s) = table.realms.get_mut(id) { s.declare(atom, value); } }); vm.native_objects.push(value); }
 #[rustfmt::skip]
@@ -376,10 +376,10 @@ fn create_realm(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<usize, JsEr
         sync_global_bindings(vm, host, id)?;
         // No property leads to %ThrowTypeError%. Strict functions put it in their `arguments`.
         let thrower = vm.atoms.intern("__ks_arguments_thrower");
-        if let Some(binding) = vm.global_binding(thrower) {
-            let wrapped = wrap_value(vm, host, id, binding.value, true)?;
+        if let Some(value) = vm.hidden_global(thrower) {
+            let wrapped = wrap_value(vm, host, id, value, true)?;
             vm.intrinsics.throw_type_error = wrapped.as_object();
-            vm.declare_global(thrower, wrapped, true);
+            vm.declare_hidden(thrower, wrapped);
         }
         install_realm_262(vm, host)
     })();
@@ -654,7 +654,7 @@ fn install_html_dda(vm: &mut Vm) {
     let mut header = vm.heap.header(id);
     header.flags = (header.flags & !FLAG_CTOR) | NON_CONSTRUCTIBLE;
     vm.heap.set_header(id, &header);
-    vm.declare_global(atom, Value::undetectable_object(id), true);
+    vm.declare_hidden(atom, Value::undetectable_object(id));
 }
 #[rustfmt::skip]
 fn detach_array_buffer_native(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -688,7 +688,7 @@ fn kind_name(kind: ErrorKind) -> &'static str {
 fn install_native(vm: &mut Vm, name: &str, func: NativeFnPtr) {
     let atom = vm.atoms.intern(name);
     let value = vm.register_native(atom, func);
-    vm.declare_global(atom, value, true);
+    vm.declare_hidden(atom, value);
 }
 
 /// Installs `$262` natives and runs the setup script for one test.

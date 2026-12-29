@@ -84,7 +84,7 @@ fn a_script_that_does_not_parse_gives_none() {
 
 #[test]
 fn deep_nesting_gives_none_instead_of_overflowing() {
-    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("f(", ")"), ("!", "")] {
+    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("f(", ")")] {
         let source = format!(
             "importScripts('a.js');{}1{}",
             open.repeat(100_000),
@@ -92,6 +92,9 @@ fn deep_nesting_gives_none_instead_of_overflowing() {
         );
         assert_eq!(urls(&source), Vec::<String>::new(), "{open}");
     }
+    // A `!` chain is walked without recursion, so it parses and keeps the script URL.
+    let bangs = format!("importScripts('a.js');{}1", "!".repeat(100_000));
+    assert_eq!(urls(&bangs), ["a.js"]);
     // An unoptimized build uses far more stack per level than the release wasm, so stay shallow.
     let shallow = format!("importScripts('a.js');{}1{}", "(".repeat(3), ")".repeat(3));
     assert_eq!(urls(&shallow), ["a.js"]);

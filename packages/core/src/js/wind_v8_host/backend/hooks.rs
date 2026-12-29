@@ -137,6 +137,9 @@ impl V8Host {
         let reason = state.map_or(Value::UNDEFINED, |(_, reason)| reason);
         let reason_v8 = wind_to_v8(vm, &self.shared, reason);
         let promise_v8 = wind_to_v8(vm, &self.shared, promise);
+        if vm.pending_error.is_some() || vm.is_terminated() {
+            return;
+        }
         let kind = if unhandled { "unhandled" } else { "handled" };
         let shared = self.shared.clone();
         super::super::runtime::fire_rejection(vm, &shared, kind, promise_v8, reason_v8);
@@ -152,7 +155,7 @@ impl V8Host {
     }
 
     pub(super) fn hook_random_f64(&mut self) -> f64 {
-        super::super::prng::random_f64()
+        self.shared.borrow_mut().prng.next_f64()
     }
 
     pub(super) fn hook_resolve_module(
@@ -173,6 +176,7 @@ impl V8Host {
     ) -> Result<ObjectId, JsError> {
         let spec = wind_to_v8(vm, &self.shared, spec);
         let opts = wind_to_v8(vm, &self.shared, opts);
+        check_crossing(vm)?;
         let referrer = referrer.map_or(JsValue::UNDEFINED, JsValue::from_str);
         let result =
             super::super::modules::call_v8_import(vm, &self.shared, &spec, &referrer, &opts)?;
@@ -199,7 +203,10 @@ impl V8Host {
         vm.push_host_microtask(job);
         let _arm = super::ArmV8Ran;
         let result = {
-            let _swap = VmSwap::enter_unchecked(vm, self.shared.clone());
+            let Some(_swap) = VmSwap::enter(vm, self.shared.clone()) else {
+                vm.drop_last_host_microtask(job);
+                return false;
+            };
             queue.call1(&JsValue::UNDEFINED, &callback)
         };
         if result.is_err() {

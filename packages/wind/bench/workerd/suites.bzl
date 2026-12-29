@@ -1,5 +1,5 @@
 """The files of each Octane benchmark after base.js, and the files in operations/.
-JetStream's workloads are listed in packages/wind-bench/workloads.bzl."""
+JetStream's workloads are listed in packages/wind/bench/workloads.bzl."""
 
 OCTANE = {
     "box2d": ["box2d.js"],

@@ -89,7 +89,7 @@ fn prepare_stateful_functions(vm: &mut Vm, promise: &mut PromiseIntrinsics) {
         shape = vm
             .heap
             .shapes
-            .transition(shape, atom, PropertyFlags::CONFIGURABLE);
+            .transition_engine(shape, atom, PropertyFlags::CONFIGURABLE);
     }
     promise.function_shape = Some(shape);
     promise.function_index = vm.natives.len() as u32;
@@ -200,7 +200,7 @@ fn install_prelude_helpers(vm: &mut Vm) {
     for (name, func) in helpers {
         let atom = vm.atoms.intern(name);
         let helper = vm.register_native(atom, func);
-        vm.declare_global(atom, helper, true);
+        vm.declare_hidden(atom, helper);
     }
 }
 

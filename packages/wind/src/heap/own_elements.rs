@@ -109,7 +109,7 @@ impl ElementsArena {
         self.spares.trim();
     }
 
-    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn spares_capacity_bytes(&self) -> usize {
         self.spares.capacity_bytes()
     }

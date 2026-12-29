@@ -3,9 +3,49 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::{Find, MatchStarts, SIMD_THRESHOLD, Starts, find_byte, find_bytes, find_units};
+use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
 use crate::string::{SHORT_ASCII, Text};
 use crate::value::{StringId, Value};
+
+#[optimize(size)]
+pub(crate) fn array_limit_error() -> JsError {
+    JsError::new(ErrorKind::RangeError, "Invalid array length")
+}
+
+/// Fallible array builder enforcing its caller limit.
+pub(crate) struct BudgetedArrayBuilder<T = Value> {
+    items: Vec<T>,
+    limit: usize,
+}
+
+impl<T> BudgetedArrayBuilder<T> {
+    pub(crate) fn with_capacity(hint: usize, limit: usize) -> Result<Self, JsError> {
+        Ok(Self {
+            items: Vec::with_capacity(hint.min(limit)),
+            limit,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, value: T) -> Result<(), JsError> {
+        if self.items.len() >= self.limit {
+            return Err(array_limit_error());
+        }
+        self.items.push(value);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        self.items
+    }
+}
 
 fn scan<T>(hay: &[T], needle: &[T], limit: usize, find: Find<T>) -> Starts {
     let mut starts = Starts::new();
@@ -74,6 +114,36 @@ pub fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: us
         parts.push(piece(heap, id, from, len - from));
     }
     parts
+}
+
+#[cfg(test)]
+pub(crate) fn try_match_starts(
+    heap: &mut Heap,
+    hay: StringId,
+    needle: StringId,
+    limit: usize,
+) -> Result<MatchStarts, JsError> {
+    Ok(match_starts(heap, hay, needle, limit))
+}
+
+#[cfg(test)]
+pub(crate) fn try_split_str(
+    heap: &mut Heap,
+    id: StringId,
+    sep: Option<StringId>,
+    limit: usize,
+) -> Result<Vec<Value>, JsError> {
+    Ok(split_str(heap, id, sep, limit))
+}
+
+#[cfg(test)]
+pub(crate) fn try_split_flat_byte(
+    heap: &mut Heap,
+    id: StringId,
+    needle: u8,
+    limit: usize,
+) -> Result<Vec<Value>, JsError> {
+    Ok(split_flat_byte(heap, id, needle, limit))
 }
 
 const SHORT_CACHE_MAX: u8 = 7;

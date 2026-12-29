@@ -227,6 +227,7 @@ fn host_objects_answer_every_read_through_a_chain() {
     );
 }
 
+#[cfg(feature = "local-number-formatters")]
 #[test]
 fn number_prototype_methods_stay_fast_and_track_changes() {
     if !cfg!(feature = "gc_zeal") {

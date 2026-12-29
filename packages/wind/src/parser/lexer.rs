@@ -228,6 +228,8 @@ pub struct Lexer<'a> {
     pub(crate) number_value: f64,
     pub(super) trivia_line_term: bool,
     forbid_html_comments: bool,
+    /// Start of the first thing that is not first-line trivia, once a `-->` has searched for it.
+    first_line_trivia_end: std::cell::Cell<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -239,6 +241,7 @@ impl<'a> Lexer<'a> {
             number_value: 0.0,
             trivia_line_term: false,
             forbid_html_comments: false,
+            first_line_trivia_end: std::cell::Cell::new(usize::MAX),
         }
     }
 
@@ -610,35 +613,40 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// True when `source[..end]` holds only whitespace and line-free block comments.
+    /// True when `source[..end]` holds only whitespace and line-free block comments. The answer
+    /// is false for every later `end` once it is false, so repeated calls stay linear.
     #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn first_line_trivia_only(&self, end: usize) -> bool {
+        if end > self.first_line_trivia_end.get() {
+            return false;
+        }
         let bytes = &self.bytes()[..end];
         let mut pos = 0usize;
         while pos < end {
             let b = bytes[pos];
             if TRIVIA_START[b as usize] == 1 {
                 pos += 1;
-            } else if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
-                let body_start = pos + 2;
-                let Some(rel) = find_block_comment_end(&bytes[body_start..]) else {
-                    return false;
-                };
-                if swar::has_line_terminator(&bytes[body_start..body_start + rel]) {
-                    return false;
-                }
-                pos = body_start + rel + 2;
-            } else if b >= 0x80 {
-                let ch = self.source[pos..].chars().next().unwrap_or('\0');
-                if !is_whitespace_char(ch) {
-                    return false;
-                }
-                pos += ch.len_utf8();
-            } else {
-                return false;
+                continue;
             }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                let body = &bytes[pos + 2..];
+                if let Some(rel) = find_block_comment_end(body)
+                    && !swar::has_line_terminator(&body[..rel])
+                {
+                    pos += rel + 4;
+                    continue;
+                }
+            } else if b >= 0x80
+                && let Some(ch) = self.source[pos..].chars().next()
+                && is_whitespace_char(ch)
+            {
+                pos += ch.len_utf8();
+                continue;
+            }
+            self.first_line_trivia_end.set(pos);
+            return false;
         }
         true
     }
@@ -714,9 +722,35 @@ mod tests {
     }
 
     #[test]
+    fn mid_line_html_close_lexes_linearly_after_long_trivia() {
+        let mut source = " ".repeat(200_000);
+        source.push_str("a-->0;");
+        let mut lexer = Lexer::new(&source);
+        let ident = lexer.next_token().expect("ident");
+        assert_eq!(ident.kind, TokenKind::Ident);
+        assert_eq!(ident.span.start as usize, 200_000);
+        assert_eq!(lexer.next_token().expect("minus").kind, TokenKind::MinusMinus);
+        assert_eq!(lexer.next_token().expect("gt").kind, TokenKind::Gt);
+        assert_eq!(lexer.next_token().expect("num").kind, TokenKind::Number);
+        let repeat_source = "a-->0;".repeat(20_000);
+        let mut repeats = Lexer::new(&repeat_source);
+        let mut minus_minus = 0usize;
+        loop {
+            let token = repeats.next_token().expect("repeat token");
+            if token.kind == TokenKind::Eof {
+                break;
+            }
+            if token.kind == TokenKind::MinusMinus {
+                minus_minus += 1;
+            }
+        }
+        assert_eq!(minus_minus, 20_000);
+    }
+
+    #[test]
     fn hashbang_requires_source_start() {
         let mut lexer = Lexer::new("#! comment\n1");
-        let token = lexer.next_token().ok().expect("hashbang at offset zero");
+        let token = lexer.next_token().expect("hashbang at offset zero");
         assert_eq!(token.kind, TokenKind::Number);
         assert_eq!(lexer.number_value, 1.0);
         assert!(!parses("\u{FEFF}#! comment\n1"));
@@ -730,7 +764,7 @@ mod tests {
             "'abcdefghijklmnopqrstuvwxyz0123456789\u{2028}\u{2029}'",
         ] {
             let mut lexer = Lexer::new(source);
-            let token = lexer.next_token().ok().expect("string should lex");
+            let token = lexer.next_token().expect("string should lex");
             assert_eq!(token.kind, TokenKind::String);
         }
         assert!(!parses("\"a\nb\""));
@@ -753,11 +787,11 @@ mod tests {
     #[test]
     fn number_value_survives_peek_and_checkpoint() {
         let mut lexer = Lexer::new("1.5 2.5");
-        let first = lexer.next_token().ok().expect("first number");
+        let first = lexer.next_token().expect("first number");
         assert_eq!(first.kind, TokenKind::Number);
         assert_eq!(lexer.number_value, 1.5);
         let state = lexer.state();
-        let second = lexer.next_token().ok().expect("second number");
+        let second = lexer.next_token().expect("second number");
         assert_eq!(second.kind, TokenKind::Number);
         assert_eq!(lexer.number_value, 2.5);
         lexer.restore(state);
@@ -817,7 +851,7 @@ mod tests {
             "with",
         ];
         for kw in keywords {
-            let token = Lexer::new(kw).next_token().ok().expect(kw);
+            let token = Lexer::new(kw).next_token().expect(kw);
             assert!(matches!(token.kind, k if k.is_keyword()), "{kw}");
         }
         for ident in [
@@ -831,7 +865,7 @@ mod tests {
             "instanceofs",
             "a1_$Z",
         ] {
-            let token = Lexer::new(ident).next_token().ok().expect(ident);
+            let token = Lexer::new(ident).next_token().expect(ident);
             assert_eq!(token.kind, TokenKind::Ident, "{ident}");
         }
         assert_eq!(

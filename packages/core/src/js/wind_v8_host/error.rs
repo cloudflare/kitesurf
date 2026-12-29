@@ -76,6 +76,24 @@ impl RuntimeError {
             v8_error: None,
         }
     }
+
+    pub(crate) fn disposed() -> Self {
+        Self {
+            kind: ErrorKind::InternalError,
+            stack: "InternalError: wind realm disposed".to_owned(),
+            message: "wind realm disposed".to_owned(),
+            v8_error: None,
+        }
+    }
+
+    pub(crate) fn poisoned() -> Self {
+        Self {
+            kind: ErrorKind::InternalError,
+            stack: "InternalError: wind realm poisoned".to_owned(),
+            message: "wind realm poisoned".to_owned(),
+            v8_error: None,
+        }
+    }
 }
 
 fn set_string_prop(target: &JsValue, key: &str, value: &str) {

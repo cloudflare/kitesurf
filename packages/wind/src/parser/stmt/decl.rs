@@ -18,6 +18,7 @@ use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::parser::skip_scan::is_immediately_invoked;
 use crate::error::Span;
+use crate::small_map::SmallSet;
 
 /// Context for parsing a function header and body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -279,7 +280,7 @@ impl Parser<'_> {
         in_for_head: bool,
     ) -> Result<Range, JsError> {
         let mut decls: Vec<VarDeclarator> = Vec::new();
-        let mut lexical_names: SmallVec<[BoundName; 8]> = SmallVec::new();
+        let mut lexical_names: SmallSet<Atom> = SmallSet::default();
         loop {
             let pat = self.parse_binding_pattern(kind != VarKind::Var)?;
             if kind.is_using() && !matches!(self.arena.pat(pat).kind, PatKind::Ident(_)) {
@@ -292,10 +293,9 @@ impl Parser<'_> {
                 let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
                 collect_pat_names(&self.arena, pat, None, &mut names);
                 for &(atom, span) in &names {
-                    if lexical_names.iter().any(|&(other, _)| other == atom) {
+                    if !lexical_names.insert(atom) {
                         return Err(self.redeclared(atom, span));
                     }
-                    lexical_names.push((atom, span));
                 }
             } else {
                 if self.lazy_depth > 0 {
@@ -715,8 +715,8 @@ impl Parser<'_> {
         outer_await_reserved: bool,
         outer_yield_reserved: bool,
     ) -> Result<(), JsError> {
-        let escaped = self.slice(span).as_bytes().contains(&b'\\');
-        let name = self.token_identifier_text(atom, span, escaped);
+        let escaped = self.span_bytes(span).contains(&b'\\');
+        let name = self.token_identifier_bytes(atom, span, escaped);
         self.check_reserved_word(name, span, outer_await_reserved, outer_yield_reserved)
     }
 

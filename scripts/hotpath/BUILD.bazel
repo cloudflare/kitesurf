@@ -22,7 +22,7 @@ js_library(
 js_library(
     name = "compare_source",
     srcs = ["compare.mjs"],
-    visibility = ["//packages/wind-bench:__pkg__"],
+    visibility = ["//packages/wind/bench:__pkg__"],
 )
 
 bool_flag(

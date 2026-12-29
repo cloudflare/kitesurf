@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::small_map::{SmallMap, SmallSet};
 
 use crate::atom::Atom;
+use crate::error::{ErrorKind, JsError};
 use crate::compiler::bytecode::{
     ChunkArena, ChunkFlags, ChunkMark, ChunkStorage, SourceText, UpvalueDesc, source_text_from_str,
     trim_list,
@@ -295,6 +296,10 @@ pub struct LazyMemStats {
     pub snapshot_count: u64,
     pub snapshot_bytes: u64,
 }
+fn too_many_private_scopes() -> JsError {
+    JsError::new(ErrorKind::InternalError, "too many private scopes")
+}
+
 fn reserve_quarter<T>(list: &mut Vec<T>, extra: usize) {
     if list.len() + extra > list.capacity() && list.len() >= 1024 {
         list.reserve_exact((list.len() >> 2).max(extra).max(256));
@@ -377,22 +382,22 @@ impl LazyStore {
         self.live_plan_items += descs.len();
         (start, descs.len() as u16)
     }
-    pub(crate) fn push_privates(&mut self, privates: &[Atom]) -> u16 {
+    pub(crate) fn push_privates(&mut self, privates: &[Atom]) -> Result<u16, JsError> {
         if privates.is_empty() {
-            return 0;
+            return Ok(0);
         }
         if self.privates.last().is_some_and(|last| &**last == privates) {
-            return self.privates.len() as u16;
+            return u16::try_from(self.privates.len()).map_err(|_| too_many_private_scopes());
         }
-        if self.privates.len() >= u16::MAX as usize {
+        if self.privates.len() >= usize::from(u16::MAX) {
             if let Some(pos) = self.privates.iter().position(|p| &**p == privates) {
-                return (pos + 1) as u16;
+                return u16::try_from(pos + 1).map_err(|_| too_many_private_scopes());
             }
-            return u16::MAX;
+            return Err(too_many_private_scopes());
         }
         self.privates.push(Box::<[Atom]>::from(privates));
         self.privates_bytes += core::mem::size_of_val(privates);
-        self.privates.len() as u16
+        u16::try_from(self.privates.len()).map_err(|_| too_many_private_scopes())
     }
     pub fn plan_descs(&self, id: u32) -> &[UpvalueDesc] {
         let Some(entry) = self.entry(id) else {
@@ -949,4 +954,28 @@ fn snapshot_bytes(
     }
     bytes += snapshot.private_scopes.capacity() * 24;
     bytes as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_privates_dedupes_and_reports_overflow() {
+        let mut store = LazyStore::default();
+        assert_eq!(store.push_privates(&[]).expect("empty"), 0);
+        assert_eq!(store.push_privates(&[Atom(1)]).expect("first"), 1);
+        assert_eq!(store.push_privates(&[Atom(1)]).expect("same tail"), 1);
+        assert_eq!(store.push_privates(&[Atom(2)]).expect("second"), 2);
+        while store.privates.len() < usize::from(u16::MAX) {
+            let atom = Atom(store.privates.len() as u32 + 3);
+            store.privates.push(Box::from([atom]));
+        }
+        assert_eq!(store.push_privates(&[Atom(2)]).expect("existing"), 2);
+        let error = store
+            .push_privates(&[Atom(u32::MAX)])
+            .expect_err("private scope overflow");
+        assert_eq!(error.kind, ErrorKind::InternalError);
+        assert_eq!(error.message, "too many private scopes");
+    }
 }

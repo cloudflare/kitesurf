@@ -4,16 +4,17 @@
 
 //! Zero-AST preparser for deferred function bodies.
 
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::ast::Range;
+use super::decl_scope::FEW_NAMES;
 use super::lexer::{Punct, TokenKind};
 use super::pattern::{BoundName, FormalParams};
 use super::skip_scan::is_immediately_invoked;
 use super::{FuncContext, PError, PResult, Parser};
 use crate::atom::{Atom, AtomTable};
 use crate::error::Span;
+use crate::small_map::SmallSet;
 
 pub(crate) const MIN_PREPARSE_SOURCE: usize = 98_304;
 pub(super) const MIN_PREPARSE_INDIRECT_EVAL_SOURCE: usize = 8_192;
@@ -104,8 +105,24 @@ enum TryPreparse {
         body_span: Span,
         skip_refs: bool,
     },
+    SkipOuter,
     Fallback,
     DepthLimit,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREPARSE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn add_prescan_bytes(n: usize) {
+    PREPARSE_WORK.with(|c| c.set((c.get().0 + n, c.get().1)));
+}
+
+#[cfg(test)]
+pub(super) fn take_preparse_work() -> (usize, usize) {
+    PREPARSE_WORK.with(|c| c.replace((0, 0)))
 }
 
 /// Preparser rollback state: it omits arena and labels because `preparse_function_body`
@@ -235,6 +252,7 @@ struct FnSave {
     allow_in: bool,
     mentions_arguments: bool,
     mentions_new_target: bool,
+    mentions_super: bool,
     has_var: bool,
 }
 
@@ -285,7 +303,7 @@ fn check_lex(
     vars: &[Atom],
     extra: &[BoundName],
 ) -> PResult<()> {
-    if lex.len() <= 16 {
+    if lex.len() <= FEW_NAMES {
         for (i, &(atom, span)) in lex.iter().enumerate() {
             if lex[..i].iter().any(|&(o, _)| o == atom)
                 || extra.iter().any(|&(o, _)| o == atom)
@@ -296,9 +314,17 @@ fn check_lex(
         }
         return Ok(());
     }
-    let mut seen: FxHashSet<Atom> = FxHashSet::default();
+    let mut extra_set: SmallSet<Atom> = SmallSet::default();
+    for &(atom, _) in extra {
+        extra_set.insert(atom);
+    }
+    let mut var_set: SmallSet<Atom> = SmallSet::default();
+    for &atom in vars {
+        var_set.insert(atom);
+    }
+    let mut seen: SmallSet<Atom> = SmallSet::default();
     for &(atom, span) in lex {
-        if !seen.insert(atom) || extra.iter().any(|&(o, _)| o == atom) || vars.contains(&atom) {
+        if !seen.insert(atom) || extra_set.contains(&atom) || var_set.contains(&atom) {
             return Err(super::messages::redeclared(atoms, atom, span));
         }
     }
@@ -348,11 +374,11 @@ impl Parser<'_> {
                 body_span,
                 skip_refs,
             } => return Ok((Range::EMPTY, had_use_strict, body_span, true, skip_refs)),
-            TryPreparse::DepthLimit => true,
-            TryPreparse::Fallback => false,
+            TryPreparse::SkipOuter => false,
+            TryPreparse::DepthLimit | TryPreparse::Fallback => true,
         };
         // Disabling preparsing for this body avoids quadratic re-preparsing of inner functions
-        // after a depth bailout while preserving preparsing for later sibling functions.
+        // after a fallback or depth bailout while preserving preparsing for later siblings.
         let saved_min = self.preparse_min_bytes;
         if disable_nested {
             self.preparse_min_bytes = 0;
@@ -373,16 +399,17 @@ impl Parser<'_> {
         can_be_iife: bool,
     ) -> PResult<TryPreparse> {
         let prev = prev_punct_before_fn(self.source, start);
-        if prev == PrevPunct::Immediate
-            || (min > 1 && prev == PrevPunct::NumericColon)
-            || !prescan_should_preparse(
-                self.source,
-                self.cur.span.start as usize,
-                min as usize,
-                can_be_iife && prev != PrevPunct::ColonOrComma,
-            )
-        {
-            return Ok(TryPreparse::Fallback);
+        if prev == PrevPunct::Immediate || (min > 1 && prev == PrevPunct::NumericColon) {
+            return Ok(TryPreparse::SkipOuter);
+        }
+        if !prescan_should_preparse(
+            self.source,
+            self.cur.span.start as usize,
+            min as usize,
+            can_be_iife && prev != PrevPunct::ColonOrComma,
+            &mut self.brace_ends,
+        ) {
+            return Ok(TryPreparse::SkipOuter);
         }
         let skip_refs = !self.is_module
             && !self.in_direct_eval
@@ -398,6 +425,8 @@ impl Parser<'_> {
             self.lazy_depth = 0;
             self.lazy_user = 0;
         }
+        #[cfg(test)]
+        PREPARSE_WORK.with(|c| c.set((c.get().0, c.get().1 + 1)));
         let outcome = self.preparse_function_body(params, name, can_be_iife);
         self.lazy_depth = saved_lazy_depth;
         self.lazy_user = saved_lazy_user;
@@ -421,13 +450,13 @@ impl Parser<'_> {
                     skip_refs,
                 })
             }
-            PreparseOutcome::DepthLimit => {
+            outcome => {
                 self.restore_preparse_mark(mark, skip_refs);
-                Ok(TryPreparse::DepthLimit)
-            }
-            _ => {
-                self.restore_preparse_mark(mark, skip_refs);
-                Ok(TryPreparse::Fallback)
+                Ok(match outcome {
+                    PreparseOutcome::DepthLimit => TryPreparse::DepthLimit,
+                    PreparseOutcome::Fallback => TryPreparse::Fallback,
+                    PreparseOutcome::Skipped { .. } => TryPreparse::SkipOuter,
+                })
             }
         }
     }
@@ -473,6 +502,7 @@ impl Parser<'_> {
         self.prev_end = mark.prev_end;
         self.depth = mark.depth;
         self.clamp_safe_depth();
+        self.arrow_cache.clear_scans();
         self.ctx = mark.ctx;
         let flags = mark.flags;
         self.strict = flags & 1 != 0;
@@ -495,6 +525,15 @@ impl Parser<'_> {
                 mark.lazy_top_flags,
             );
         }
+    }
+
+    pub(super) fn escaped_key_text(&self, span: Span) -> Option<String> {
+        if self.cur.kind == TokenKind::IdentEsc {
+            return super::lexer::decode_identifier(self.source, span).ok();
+        }
+        let mut arena = super::ast::AstArena::new();
+        let id = super::lexer::decode_string(&mut arena, self.source, span, self.strict, false);
+        Some(arena.strings.to_lossy_string(id.ok()?))
     }
 
     pub(crate) fn preparse_function_body(

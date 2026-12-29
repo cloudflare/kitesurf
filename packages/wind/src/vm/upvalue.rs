@@ -822,8 +822,7 @@ fn define_plain_property(
 
 fn hidden_proto(vm: &mut Vm, name: &str) -> Option<ObjectId> {
     let atom = vm.atoms.intern(name);
-    vm.global_binding(atom)
-        .and_then(|binding| binding.value.as_object())
+    vm.hidden_global(atom).and_then(Value::as_object)
 }
 
 /// Classes stay out: they define the `prototype` of their constructor themselves, read-only

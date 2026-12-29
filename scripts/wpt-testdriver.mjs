@@ -208,12 +208,12 @@ export function resolveKey(value) {
   return { key: ch, code: "", keyCode: 0, location: 0, text: ch, shifted: false };
 }
 
-export const TESTDRIVER_BINDING = "__ks_testdriver";
+export const TESTDRIVER_BINDING = "__test_testdriver";
 
 export const TESTDRIVER_HOOK_SOURCE =
   String.raw`
 (() => {
-  const td = (globalThis.__ks_td = globalThis.__ks_td ||
+  const td = (globalThis.__test_td = globalThis.__test_td ||
     { seq: 0, queue: [], pending: {} });
 
   // Park a resolver, queue the request, ring the doorbell. The
@@ -577,7 +577,7 @@ export function createTestdriverBridge({ page, session }) {
   }
 
   const TAKE_QUEUE = `(() => {
-    const t = globalThis.__ks_td;
+    const t = globalThis.__test_td;
     if (!t || !t.queue.length) return null;
     return JSON.stringify(t.queue.splice(0));
   })()`;
@@ -585,7 +585,7 @@ export function createTestdriverBridge({ page, session }) {
   function settleSource(id, error) {
     const tail = error ? `p.reject(new Error(${JSON.stringify(error)}))` : "p.resolve()";
     return `(() => {
-      const t = globalThis.__ks_td;
+      const t = globalThis.__test_td;
       const p = t && t.pending[${id}];
       if (p) { delete t.pending[${id}]; ${tail}; }
     })()`;

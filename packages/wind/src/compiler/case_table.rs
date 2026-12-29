@@ -23,6 +23,12 @@ const MAX_TABLE_CASES: usize = 1 << 15;
 /// Its length alone tells it from nearly every case, so a longer one is compared with each.
 const LONG_TEXT: u32 = 256;
 
+/// Maximum linear-probe distance allowed when building a `Switch` hash table.
+/// Cases that exceed this bound spill to a branch chain, preventing compile-time O(N^2) DoS.
+const MAX_PROBE_LEN: usize = 16;
+
+const CASE_STR_DOMAIN: u64 = 0x94d0_49bb_1331_11eb;
+
 /// Returns the form that all numbers equal to this one share. NaN is not even equal to itself
 /// and has none. Strings keep their id, although the same text can have another one.
 pub(crate) fn strict_key(value: Value) -> Option<Value> {
@@ -33,16 +39,18 @@ pub(crate) fn strict_key(value: Value) -> Option<Value> {
     (!number.is_nan()).then(|| Value::from_number(number + 0.0))
 }
 
-/// The number of the slot where the search for a value starts, before it is cut to the size of
-/// the table. The interpreter loop looks at that slot itself.
+/// Computes the seeded starting slot hash for a constant `switch` key using the instance seed.
 #[inline(always)]
 pub(crate) fn case_hash(strings: &StringArena, value: Value) -> u32 {
+    let seed = crate::hash::seed();
     match value.as_string() {
-        Some(id) => strings.known_hash(id),
-        None => value.to_bits() as u32,
+        Some(id) => crate::hash::hash_u32(seed ^ CASE_STR_DOMAIN, strings.known_hash(id)),
+        None => {
+            let mixed = crate::hash::hash_u64(seed, value.to_bits());
+            (mixed ^ (mixed >> 32)) as u32
+        }
     }
 }
-
 /// Tracks remaining fuel and remainder while probing a `Switch` table without indirect
 /// closures or `JsError` construction on each case comparison.
 pub(crate) struct CaseFuel {
@@ -95,12 +103,18 @@ pub(crate) fn find_case(
     Some(slot.filter(|&slot| !slots[slot].is_empty()))
 }
 
-/// Returns the slot of `key`, or the free slot where the search for it ends. A damaged table can
-/// lack a free one, and must not make this search forever.
-fn find_slot(strings: &StringArena, slots: &[Value], key: Value) -> Option<usize> {
+/// Returns the slot of `key` or the first free slot within `max_probes` steps.
+/// Returning `None` signals pathological clustering so the compiler spills to a branch chain.
+fn find_slot_bounded(
+    strings: &StringArena,
+    slots: &[Value],
+    key: Value,
+    max_probes: usize,
+) -> Option<usize> {
     let start = case_hash(strings, key) as usize;
     let mask = slots.len().wrapping_sub(1);
-    (0..slots.len())
+    let limit = max_probes.min(slots.len());
+    (0..limit)
         .map(|step| start.wrapping_add(step) & mask)
         .find(|&slot| slots[slot].is_empty() || is_same(strings, slots[slot], key))
 }
@@ -208,20 +222,79 @@ impl FuncCtx {
         let size = (cases.len() * 2).next_power_of_two();
         let mut slots = vec![Value::EMPTY; size];
         let mut labels = vec![miss; size + 1];
+        let mut overflow: Vec<(Value, usize)> = Vec::new();
         for &(value, label) in cases {
             let key = match value.as_string() {
                 Some(id) => Value::from_string(text_key(strings, id)),
                 None => value,
             };
             // The first of two equal cases gets the slot, as it would win a chain of tests.
-            // The clause of the second one can still be reached from the clause above it.
-            if let Some(slot) = find_slot(strings, &slots, key)
-                && slots[slot].is_empty()
-            {
-                slots[slot] = key;
-                labels[slot] = label;
+            // Cases exceeding `MAX_PROBE_LEN` spill in order so duplicates stay ordered too.
+            match find_slot_bounded(strings, &slots, key, MAX_PROBE_LEN) {
+                Some(slot) if slots[slot].is_empty() => {
+                    slots[slot] = key;
+                    labels[slot] = label;
+                }
+                Some(_) => {}
+                None => overflow.push((key, label)),
             }
         }
+        if overflow.is_empty() {
+            self.emit_raw_switch_table(reg, slots, labels, span);
+            return;
+        }
+        let overflow_label = self.labels.len();
+        self.labels.push(None);
+        for (idx, target) in labels.iter_mut().enumerate() {
+            if idx == slots.len() || slots[idx].is_empty() {
+                *target = overflow_label;
+            }
+        }
+        self.emit_raw_switch_table(reg, slots, labels, span);
+        self.last_label = Some(self.code.len());
+        self.labels[overflow_label] = self.last_label;
+        let mut fell_through = true;
+        for (idx, &(value, label)) in overflow.iter().enumerate() {
+            if self.emit_constant_jump(reg, value, label, true, span) {
+                fell_through = true;
+                continue;
+            }
+            let next = if idx + 1 < overflow.len() {
+                let id = self.labels.len();
+                self.labels.push(None);
+                id
+            } else {
+                miss
+            };
+            let slot = (case_hash(strings, value) as usize) & 1;
+            let mut single = vec![Value::EMPTY; 2];
+            let mut single_labels = vec![next; 3];
+            single[slot] = value;
+            single_labels[slot] = label;
+            self.emit_raw_switch_table(reg, single, single_labels, span);
+            fell_through = false;
+            if next != miss {
+                self.last_label = Some(self.code.len());
+                self.labels[next] = self.last_label;
+            }
+        }
+        if fell_through {
+            let pc = self.code.len();
+            self.fixups.push(Fixup { pc, label: miss, kind: FixupKind::Rel24 });
+            self.code.push(encode_sjx(Opcode::Jmp, 0));
+            self.spans.push(span);
+            self.last_op = None;
+        }
+    }
+
+    fn emit_raw_switch_table(
+        &mut self,
+        reg: u8,
+        slots: Vec<Value>,
+        labels: Vec<usize>,
+        span: Span,
+    ) {
+        let size = slots.len();
         let header = encode_abx(Opcode::Switch, reg, (size - 1) as u16);
         self.code.extend([header, self.consts.len() as u32]);
         self.consts.extend(slots);
@@ -234,7 +307,6 @@ impl FuncCtx {
         self.spans.resize(self.code.len(), span);
         self.last_op = None;
     }
-
     /// Emits a `Switch` whose eight jumps correspond to `TYPE_NAMES`, skipping both `TypeOf`
     /// string materialization and a constant-pool hash lookup at runtime.
     pub(crate) fn emit_typeof_table(&mut self, reg: u8, labels: [usize; 8], span: Span) {
@@ -258,7 +330,7 @@ mod tests {
     fn table(strings: &mut StringArena, cases: &[Value]) -> Vec<Value> {
         let mut slots = vec![Value::EMPTY; (cases.len() * 2).next_power_of_two()];
         for &case in cases {
-            let slot = find_slot(strings, &slots, case).expect("free slot");
+            let slot = find_slot_bounded(strings, &slots, case, slots.len()).expect("free slot");
             slots[slot] = case;
         }
         slots
@@ -380,5 +452,45 @@ mod tests {
             Some(cases[2])
         );
         assert_eq!(enough.fuel, 1);
+    }
+
+    #[test]
+    fn case_hash_disperses_multiples_of_table_size_and_low_zero_floats() {
+        let strings = StringArena::new();
+        let mask = (1u32 << 13) - 1;
+        let mut int_buckets = vec![0u32; (mask + 1) as usize];
+        for k in 0..4096i32 {
+            let val = Value::from_i32(k.wrapping_mul(65_536));
+            int_buckets[(case_hash(&strings, val) & mask) as usize] += 1;
+        }
+        let max_int_bucket = int_buckets.into_iter().max().unwrap_or(0);
+        assert!(max_int_bucket < 16, "i32 clustering: {max_int_bucket}");
+
+        let mut float_buckets = vec![0u32; 2048];
+        for exp in 1..=512u32 {
+            let val = Value::from_f64((f64::from(exp)) * 4_294_967_296.0);
+            float_buckets[(case_hash(&strings, val) & 2047) as usize] += 1;
+        }
+        let max_float_bucket = float_buckets.into_iter().max().unwrap_or(0);
+        assert!(max_float_bucket < 16, "f64 clustering: {max_float_bucket}");
+    }
+
+    #[test]
+    fn find_slot_bounded_caps_probe_distance_on_full_cluster() {
+        let strings = StringArena::new();
+        let mut slots = vec![Value::EMPTY; 64];
+        let key = Value::from_i32(42);
+        let start = (case_hash(&strings, key) as usize) & 63;
+        for step in 0..MAX_PROBE_LEN {
+            slots[(start + step) & 63] = Value::from_i32(1000 + step as i32);
+        }
+        assert_eq!(
+            find_slot_bounded(&strings, &slots, key, MAX_PROBE_LEN),
+            None
+        );
+        assert!(
+            find_slot_bounded(&strings, &slots, key, MAX_PROBE_LEN + 1).is_some(),
+            "slot just beyond cap is free"
+        );
     }
 }

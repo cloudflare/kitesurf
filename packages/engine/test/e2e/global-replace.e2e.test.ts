@@ -211,3 +211,172 @@ test("transpiled Blob and Headers subclasses survive the Reflect.construct featu
     headers: "y",
   });
 });
+
+test("window reaches the realm's language globals", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const out = await page.evaluate(`(() => {
+    const names = ["JSON", "Math", "Object", "Reflect", "Promise"];
+    const same = names.filter((name) => window[name] !== globalThis[name]);
+    const direct = {
+      json: window.JSON === JSON,
+      math: window.Math === Math,
+      object: window.Object === Object,
+      reflect: window.Reflect === Reflect,
+      promise: window.Promise === Promise,
+    };
+    return { same, direct, parse: window.JSON.parse('{"a":1}').a };
+  })()`);
+  expect(out).toEqual({
+    same: [],
+    direct: { json: true, math: true, object: true, reflect: true, promise: true },
+    parse: 1,
+  });
+}, 60_000);
+
+test("writing and deleting language globals through window updates the realm", async ({
+  page,
+}) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const out = await page.evaluate(`(() => {
+    const original = window.JSON;
+    const custom = { parse: function () { return "custom"; } };
+    window.JSON = custom;
+    const written =
+      window.JSON === custom && JSON === custom && window.JSON.parse("{}") === "custom";
+    window.JSON = original;
+    const restored = window.JSON === JSON && JSON.parse('{"b":2}').b === 2;
+    const promise = window.Promise;
+    delete window.Promise;
+    const deleted = typeof window.Promise === "undefined" && typeof Promise === "undefined";
+    window.Promise = promise;
+    const desc = Object.getOwnPropertyDescriptor(window, "Promise");
+    const redefined = window.Promise === promise && Promise === promise;
+    return { written, restored, deleted, redefined, enumerable: desc && desc.enumerable };
+  })()`);
+  expect(out).toEqual({
+    written: true,
+    restored: true,
+    deleted: true,
+    redefined: true,
+    enumerable: true,
+  });
+}, 60_000);
+
+test("defineProperty through window keeps the descriptor the page gave", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const out = await page.evaluate(`(() => {
+    const saved = Object.getOwnPropertyDescriptor(window, "Math");
+    Object.defineProperty(window, "Math", {
+      value: 7,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    const desc = Object.getOwnPropertyDescriptor(window, "Math");
+    const read = window.Math === 7 && Math === 7;
+    Object.defineProperty(window, "Math", saved);
+    return {
+      read,
+      value: desc.value,
+      writable: desc.writable,
+      enumerable: desc.enumerable,
+      configurable: desc.configurable,
+      restored: window.Math === Math && typeof Math.floor === "function",
+    };
+  })()`);
+  expect(out).toEqual({
+    read: true,
+    value: 7,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+    restored: true,
+  });
+}, 60_000);
+
+test("a deleted language global exposes no V8 intrinsic through the global prototype", async ({
+  page,
+}) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const out = await page.evaluate(`(() => {
+    const proto = Object.getPrototypeOf(globalThis);
+    const saved = Object.getOwnPropertyDescriptor(window, "JSON");
+    delete window.JSON;
+    const hidden = proto.JSON === undefined && !("JSON" in proto) && window.JSON === undefined;
+    const computed = proto["JS" + "ON"] === undefined && !(("JS" + "ON") in proto);
+    const wide = proto["\\u004aSON"] === undefined;
+    window.JSON = saved.value;
+    const restored = window.JSON === JSON;
+    return { hidden, computed, wide, restored };
+  })()`);
+  expect(out).toEqual({ hidden: true, computed: true, wide: true, restored: true });
+}, 60_000);
+
+test("the global prototype matches Window.prototype without exposing V8 built-ins", async ({
+  page,
+}) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const out = await page.evaluate(`(() => {
+    const proto = Object.getPrototypeOf(globalThis);
+    const wproto = Object.getPrototypeOf(window);
+    const names = ["Date", "Uint8Array"];
+    const chain = [];
+    let current = proto;
+    while (current && chain.length < 8) {
+      chain.push({
+        isObjectProto: current === Object.prototype,
+        hasDate: Object.prototype.hasOwnProperty.call(current, "Date"),
+        hasUint8Array: Object.prototype.hasOwnProperty.call(current, "Uint8Array"),
+        ctorIsObject: current.constructor === Object,
+      });
+      current = Object.getPrototypeOf(current);
+    }
+    const end = chain[chain.length - 1];
+    return {
+      sameProto: proto === wproto,
+      protoIsGlobal: proto === globalThis,
+      protoIsWindow: proto === window,
+      own: names.filter((name) => Object.prototype.hasOwnProperty.call(proto, name)),
+      keys: Object.getOwnPropertyNames(proto).filter((name) => names.includes(name)),
+      present: names.filter((name) => name in proto || proto[name] !== undefined),
+      constructorIsWindow: proto.constructor === Window,
+      chainLength: chain.length > 1,
+      endIsObjectProto:
+        end !== undefined && end.isObjectProto && Object.getPrototypeOf(Object.prototype) === null,
+      noLanguageOnChain: chain.every((link) => !link.hasDate && !link.hasUint8Array),
+      onlyObjectProtoHasObjectCtor: chain.every((link) => link.ctorIsObject === link.isObjectProto),
+      symbolValuesStayInPage: Object.getOwnPropertySymbols(proto).every((symbol) => {
+        const value = proto[symbol];
+        return value !== Object.prototype && value !== Array.prototype && value !== Function.prototype;
+      }),
+      forInHasDate: (() => {
+        for (const key in globalThis) if (key === "Date") return true;
+        return false;
+      })(),
+      forInHasToString: (() => {
+        for (const key in globalThis) if (key === "toString") return true;
+        return false;
+      })(),
+      protoIsProto: proto.isPrototypeOf(globalThis),
+      windowInstanceofWindow: window instanceof Window,
+    };
+  })()`);
+  expect(out).toEqual({
+    sameProto: true,
+    protoIsGlobal: false,
+    protoIsWindow: false,
+    own: [],
+    keys: [],
+    present: [],
+    constructorIsWindow: true,
+    chainLength: true,
+    endIsObjectProto: true,
+    noLanguageOnChain: true,
+    onlyObjectProtoHasObjectCtor: true,
+    symbolValuesStayInPage: true,
+    forInHasDate: false,
+    forInHasToString: false,
+    protoIsProto: true,
+    windowInstanceofWindow: true,
+  });
+}, 60_000);

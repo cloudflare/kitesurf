@@ -17,11 +17,11 @@ use std::rc::Rc;
 use super::formatter::{self, choice, state_fields, word};
 use super::parts::{Parts, TaggedParts};
 use super::{
-    BRAND_NUMBER_FORMAT, Host, ResolvedOptions, add_method, alloc_intl_instance,
+    BRAND_NUMBER_FORMAT, Host, Receiver, ResolvedOptions, add_method, alloc_intl_instance,
     canonicalize_locale_list, default_proto, finish_instance, get_option_number, get_option_string,
     get_prop, install_intl_class, join_fields, make_bound_function, numbering_system_name,
-    option_get, options_object, receiver_for_call, requested_parts, resolved_numbering_locale,
-    split_fields, tables, to_bool, to_text, type_value_option,
+    option_get, options_object, requested_parts, resolved_numbering_locale, split_fields, tables,
+    to_bool, to_text, type_value_option, with_receiver,
 };
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
@@ -116,7 +116,23 @@ fn currency_digits(code: &str) -> u32 {
 }
 
 fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, host, this, number_format_ctor, "NumberFormat", true)?;
+    with_receiver(
+        vm,
+        host,
+        this,
+        number_format_ctor,
+        "NumberFormat",
+        true,
+        |vm, host, receiver| number_format_init(vm, host, receiver, args),
+    )
+}
+
+fn number_format_init(
+    vm: &mut Vm,
+    host: Host<'_>,
+    receiver: Receiver,
+    args: &[Value],
+) -> R<Value> {
     let config = resolve(vm, host, arg(args, 0), arg(args, 1))?;
     finish_instance(vm, receiver, BRAND_NUMBER_FORMAT, &config.encode())
 }

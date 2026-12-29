@@ -91,8 +91,7 @@ impl Compiler<'_> {
         }
         let arena = self.arena;
         let func = &arena.functions[id.0 as usize];
-        let inside =
-            |span: crate::error::Span| func.span.start <= span.start && span.end <= func.span.end;
+        let inside = |span: crate::error::Span| func.span.contains(span);
         // The parser finishes inner functions and classes first, so the arena has them in front,
         // ordered by where they end.
         let last =

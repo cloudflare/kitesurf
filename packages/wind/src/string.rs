@@ -34,7 +34,7 @@ pub(crate) use text_places::TextPlaceSlot;
 pub(crate) use view::{AsciiSlice, TextView, VIEW_CACHED_LEN};
 
 /// Maximum combined UTF-16 length of one rope allocation.
-pub(crate) const MAX_STRING_UNITS: u32 = 1 << 28;
+pub(crate) const MAX_STRING_UNITS: u32 = (1 << 29) - 24;
 
 #[optimize(size)]
 pub(crate) fn invalid_string_length() -> JsError {
@@ -85,7 +85,6 @@ pub(crate) fn push_units<T: Copy>(out: &mut Vec<T>, units: &[T]) -> Result<(), J
     out.extend_from_slice(units);
     Ok(())
 }
-/// Total pre-allocated static string ids (`0` is empty, `1..=128` are ASCII bytes).
 pub const STATIC_STRING_COUNT: u32 = 129;
 /// Non-GC parent id marking a `Slice` slot that owns an entry in `StringArena::buffers`.
 /// Static strings never own slices, so `StringId(1)` cannot collide with any real parent.
@@ -146,6 +145,11 @@ pub struct StringArena {
     /// programs create nothing else.
     pub(crate) call_limit: usize,
     pub(crate) unswept: Option<Box<crate::heap::arena::ArenaSweep>>,
+    /// Optional per-arena cap on single-string UTF-16 units (`0` means `MAX_STRING_UNITS`).
+    max_string_units: u32,
+    /// Test-only cap on materialized string bytes (`0` means unbounded).
+    #[cfg(test)]
+    max_total_bytes: usize,
 }
 
 impl crate::heap::arena::BufferBytes for JsStringData {
@@ -167,6 +171,44 @@ impl StringArena {
             .buffer_bytes_with_pending(self.unswept.as_ref().map_or(0, |s| s.free_pending))
     }
 
+    /// Returns the effective per-string code unit ceiling for this arena.
+    #[inline(always)]
+    pub fn max_string_units(&self) -> u32 {
+        if self.max_string_units == 0 {
+            MAX_STRING_UNITS
+        } else {
+            self.max_string_units.min(MAX_STRING_UNITS)
+        }
+    }
+
+    /// Configures a per-string code unit ceiling (clamped to `MAX_STRING_UNITS`).
+    #[allow(dead_code)]
+    pub fn set_max_string_units(&mut self, limit: u32) {
+        self.max_string_units = limit.min(MAX_STRING_UNITS);
+    }
+
+    /// Configures a per-arena byte budget for string materialization (`0` clears the cap).
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn set_max_total_bytes(&mut self, limit: usize) {
+        self.max_total_bytes = limit;
+    }
+
+    /// Test-only check that a materialized string fits the arena byte budget.
+    #[cfg(test)]
+    #[inline(always)]
+    fn check_byte_budget(&self, units: u32, unit_bytes: usize) -> Result<(), JsError> {
+        let byte_limit = self.max_total_bytes;
+        if byte_limit != 0 {
+            let Some(needed) = (units as usize).checked_mul(unit_bytes) else {
+                return Err(invalid_string_length());
+            };
+            if needed > byte_limit || self.live_bytes().saturating_add(needed) > byte_limit {
+                return Err(invalid_string_length());
+            }
+        }
+        Ok(())
+    }
     #[inline]
     pub(super) fn raw(id: StringId) -> Option<u32> {
         if id.is_gc_managed() {
@@ -286,7 +328,6 @@ impl StringArena {
         }
         self.get(id).map(|data| data.len()).unwrap_or(0)
     }
-
     /// Returns `true` when the string has zero code units.
     pub fn is_empty(&self, id: StringId) -> bool {
         self.len(id) == 0
@@ -546,8 +587,14 @@ impl StringArena {
 
     /// Resolves `id` to its flat root, the root offset, and the view length.
     pub fn resolve_flat(&mut self, id: StringId) -> (StringId, u32, u32) {
+        self.try_resolve_flat(id)
+            .unwrap_or_else(|_| (id, 0, self.len(id)))
+    }
+
+    /// Resolves `id` to its flat root, propagating flatten failures instead of hiding them.
+    pub fn try_resolve_flat(&mut self, id: StringId) -> Result<(StringId, u32, u32), JsError> {
         if !id.is_gc_managed() {
-            return (id, 0, self.len(id));
+            return Ok((id, 0, self.len(id)));
         }
         let outer_len = self.len(id);
         let mut root = id;
@@ -558,7 +605,7 @@ impl StringArena {
                     Some((*parent, *start))
                 }
                 Some(JsStringData::Rope { .. }) => {
-                    self.flatten(root);
+                    self.try_flatten(root)?;
                     None
                 }
                 _ => None,
@@ -572,7 +619,7 @@ impl StringArena {
                 break;
             }
         }
-        (root, offset, outer_len)
+        Ok((root, offset, outer_len))
     }
 
     fn alloc_rope(&mut self, left: StringId, right: StringId, len: u32) -> StringId {
@@ -607,10 +654,19 @@ impl StringArena {
         }
         let Some(len) = left_len
             .checked_add(right_len)
-            .filter(|&len| len <= MAX_STRING_UNITS)
+            .filter(|&len| len <= self.max_string_units())
         else {
-            return Err(JsError::new(ErrorKind::RangeError, "Invalid string length"));
+            return Err(invalid_string_length());
         };
+        #[cfg(test)]
+        {
+            let unit_bytes = if self.is_utf16(left) || self.is_utf16(right) {
+                2
+            } else {
+                1
+            };
+            self.check_byte_budget(len, unit_bytes)?;
+        }
         Ok(self.alloc_rope(left, right, len))
     }
 
@@ -633,14 +689,20 @@ impl StringArena {
         if matches!(self.pending_of(id), Pending::None) {
             return Ok(());
         }
-        if self.len(id) >= MAX_STRING_UNITS {
+        if self.len(id) > self.max_string_units() {
             return Err(invalid_string_length());
+        }
+        #[cfg(test)]
+        {
+            let len = self.len(id);
+            let unit_bytes = if self.is_utf16(id) { 2 } else { 1 };
+            self.check_byte_budget(len, unit_bytes)?;
         }
         let kind = match self.try_latin1_bytes(id)? {
             Some(bytes) => build::latin1_kind(bytes),
             None => {
                 let units = self.try_code_units(id)?;
-                self.flat_wide_or_utf16(&units)
+                self.try_flat_wide_or_utf16(units)?
             }
         };
         self.replace_kind(id, kind);
@@ -669,8 +731,14 @@ impl StringArena {
 
     /// Resolves `id` into UTF-16 code units without mutating the arena or aborting on OOM.
     pub fn try_code_units(&self, id: StringId) -> Result<Vec<u16>, JsError> {
+        let len = self.len(id);
+        if len > self.max_string_units() {
+            return Err(invalid_string_length());
+        }
+        #[cfg(test)]
+        self.check_byte_budget(len, 2)?;
         let mut out = Vec::new();
-        if out.try_reserve_exact(self.len(id) as usize).is_err() {
+        if out.try_reserve_exact(len as usize).is_err() {
             return Err(invalid_string_length());
         }
         let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
@@ -771,8 +839,15 @@ impl StringArena {
                 self.append_wide(out, *slot, start, len);
             }
             _ => {
-                let units = self.code_units(parent);
-                out.extend_from_slice(clip(&units, start, len));
+                for chunk in self.chunk_iter(parent, start, start.saturating_add(len)) {
+                    match chunk {
+                        Text::Latin1(bytes) => {
+                            out.extend(bytes.iter().map(|&byte| u16::from(byte)));
+                        }
+                        Text::Utf16(units) => out.extend_from_slice(units),
+                        Text::Wide(wide) => wide.append_to(out),
+                    }
+                }
             }
         }
     }
@@ -784,24 +859,36 @@ impl StringArena {
         units == other_units
     }
 
+    /// Returns a lossy Rust string, reporting the `RangeError` when a rope cannot be
+    /// materialized.
+    pub fn try_to_rust_string_lossy(&self, id: StringId) -> Result<String, JsError> {
+        if self.is_ascii(id)
+            && let Some(bytes) = self.try_latin1_bytes(id)?
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            return Ok(text);
+        }
+        Ok(String::from_utf16_lossy(&self.try_code_units(id)?))
+    }
+
     /// Returns a lossy Rust string; lone surrogates become U+FFFD.
     #[optimize(size)]
     pub fn to_rust_string_lossy(&self, id: StringId) -> String {
-        if self.is_ascii(id)
-            && let Some(Ok(text)) = self.latin1_bytes(id).map(String::from_utf8)
-        {
-            return text;
-        }
-        String::from_utf16_lossy(&self.code_units(id))
+        self.try_to_rust_string_lossy(id).unwrap_or_default()
     }
 
     /// Flattens `id` and returns its Latin-1 bytes when the string fits Latin-1.
     pub fn as_latin1(&mut self, id: StringId) -> Option<&[u8]> {
+        self.try_as_latin1(id).ok().flatten()
+    }
+
+    /// Fallibly flattens `id` and returns its Latin-1 bytes when the string fits Latin-1.
+    pub fn try_as_latin1(&mut self, id: StringId) -> Result<Option<&[u8]>, JsError> {
         if !id.is_gc_managed() {
-            return Self::static_latin1(id);
+            return Ok(Self::static_latin1(id));
         }
-        self.flatten(id);
-        match self.get(id) {
+        self.try_flatten(id)?;
+        Ok(match self.get(id) {
             Some(data @ (JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. })) => {
                 data.ascii_bytes()
             }
@@ -813,27 +900,10 @@ impl StringArena {
                 self.buffer_bytes(*start)
             }
             _ => None,
-        }
+        })
     }
 
-    #[inline(always)]
-    pub(crate) fn known_hash_fast(&self, id: StringId) -> u32 {
-        self.get(id).map_or(0, JsStringData::known_hash_raw)
-    }
-
-    /// Hashing a rope or slice also flattens it, as the equality check that follows a hash match
-    /// would otherwise build its text again. Its parts stay as they are.
-    pub fn hash_of(&mut self, id: StringId) -> u32 {
-        if let Some(bytes) = Self::static_latin1(id) {
-            return hash_latin1(bytes);
-        }
-        let Some(data) = self.get(id) else {
-            return hash_latin1(&[]);
-        };
-        let known = data.known_hash_raw();
-        if known != 0 {
-            return known;
-        }
+    fn flat_hash(&self, data: &JsStringData, known: u32) -> Option<(u32, bool)> {
         let store = matches!(
             data,
             JsStringData::AsciiLong { .. }
@@ -854,17 +924,95 @@ impl StringArena {
                 self.wide_hash(*start)
             }
             JsStringData::AsciiShort { .. } => known,
-            JsStringData::Slice { .. } | JsStringData::Rope { .. } => {
-                self.flatten(id);
-                return self.hash_of(id);
-            }
+            JsStringData::Slice { .. } | JsStringData::Rope { .. } => return None,
         };
+        Some((hash, store))
+    }
+
+    /// Streams FNV-1a across leaf chunks without flattening or recursing.
+    #[cold]
+    #[inline(never)]
+    fn stream_hash(&self, id: StringId) -> u32 {
+        let len = self.len(id);
+        if (len as usize) <= SHORT_ASCII {
+            let mut buf = [0u8; SHORT_ASCII];
+            let mut written = 0usize;
+            let mut all_ascii = true;
+            let mut cursor = ChunkCursor::new(self, id, 0, len);
+            while let Some(unit) = cursor.next_unit() {
+                if unit >= 0x80 || written >= SHORT_ASCII {
+                    all_ascii = false;
+                    break;
+                }
+                buf[written] = unit as u8;
+                written += 1;
+            }
+            if all_ascii && written == len as usize {
+                return ascii::hash_short_words(&buf, len);
+            }
+        }
+        let prime2 = FNV_PRIME.wrapping_mul(FNV_PRIME);
+        let mut hash = FNV_OFFSET;
+        for chunk in self.chunk_iter(id, 0, len) {
+            match chunk {
+                Text::Latin1(bytes) => {
+                    for &byte in bytes {
+                        hash = (hash ^ u32::from(byte)).wrapping_mul(prime2);
+                    }
+                }
+                Text::Utf16(units) => hash = hash_units_step(hash, units.iter().copied()),
+                Text::Wide(wide) => hash = hash_units_step(hash, wide.iter()),
+            }
+        }
+        hash.max(1)
+    }
+
+    fn hash_flat_cached(&mut self, id: StringId) -> Option<u32> {
+        let data = self.get(id)?;
+        let known = data.known_hash_raw();
+        if known != 0 {
+            return Some(known);
+        }
+        let (hash, store) = self.flat_hash(data, known)?;
         if store && let Some(mut data) = self.get_mut(id) {
             data.set_hash(hash);
         }
-        hash
+        Some(hash)
     }
 
+    fn hash_of_inner(&mut self, id: StringId, fallible: bool) -> Result<u32, JsError> {
+        if let Some(bytes) = Self::static_latin1(id) {
+            return Ok(hash_latin1(bytes));
+        }
+        if self.get(id).is_none() {
+            return Ok(hash_latin1(&[]));
+        }
+        if let Some(hash) = self.hash_flat_cached(id) {
+            return Ok(hash);
+        }
+        match self.try_flatten(id) {
+            Ok(()) => {
+                if let Some(hash) = self.hash_flat_cached(id) {
+                    return Ok(hash);
+                }
+            }
+            Err(err) if fallible => return Err(err),
+            Err(_) => {}
+        }
+        Ok(self.stream_hash(id))
+    }
+
+    /// Fallibly flattens and hashes `id`, returning `RangeError` if flattening fails.
+    pub fn try_hash_of(&mut self, id: StringId) -> Result<u32, JsError> {
+        self.hash_of_inner(id, true)
+    }
+
+    /// Hashing a rope or slice flattens it when possible and falls back to streaming leaves on
+    /// OOM failure so hashing never recurses or traps.
+    pub fn hash_of(&mut self, id: StringId) -> u32 {
+        self.hash_of_inner(id, false)
+            .unwrap_or_else(|_| self.stream_hash(id))
+    }
     #[cfg(test)]
     pub(crate) fn children(&self, id: StringId) -> [Option<StringId>; 2] {
         self.get(id).map_or([None; 2], JsStringData::children)
@@ -986,6 +1134,13 @@ fn hash_units(units: &[u16]) -> u32 {
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     if hash == 0 { 1 } else { hash }
+}
+fn hash_units_step(mut hash: u32, units: impl Iterator<Item = u16>) -> u32 {
+    for unit in units {
+        hash = (hash ^ u32::from(unit & 0xFF)).wrapping_mul(FNV_PRIME);
+        hash = (hash ^ u32::from(unit >> 8)).wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 #[cfg(test)]

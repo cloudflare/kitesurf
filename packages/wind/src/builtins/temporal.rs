@@ -22,6 +22,7 @@ pub(crate) mod state;
 pub mod zoned;
 
 use crate::atom::Atom;
+use crate::builtins::error::stack::is_error_header;
 use crate::builtins::meta::{MethodImpl, define_method_native, set_flags};
 use crate::builtins::object::{define_data, own_entry, set_function_meta};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, err, fresh_object, sval};
@@ -93,14 +94,13 @@ fn proto_atom(vm: &mut Vm, name: &str) -> Atom {
 
 fn store_proto(vm: &mut Vm, name: &str, id: ObjectId) {
     let atom = proto_atom(vm, name);
-    vm.declare_global(atom, Value::from_object(id), true);
+    vm.declare_hidden(atom, Value::from_object(id));
 }
 
 /// Looks up an installed prototype by constructor name.
 pub(crate) fn intrinsic_proto(vm: &mut Vm, name: &str) -> R<ObjectId> {
     let atom = proto_atom(vm, name);
-    vm.global_binding(atom)
-        .map(|binding| binding.value)
+    vm.hidden_global(atom)
         .and_then(Value::as_object)
         .ok_or_else(|| err(ErrorKind::TypeError, "missing Temporal prototype"))
 }
@@ -165,6 +165,9 @@ pub(crate) fn value_tag(vm: &Vm, value: Value) -> Option<u32> {
     if header.kind != ObjectKind::Ordinary {
         return None;
     }
+    if is_error_header(&header) {
+        return None;
+    }
     let tag = header.aux_u32.checked_sub(TEMPORAL_AUX_BASE)?;
     (TAG_DATE..=TAG_ZONED).contains(&tag).then_some(tag)
 }
@@ -199,6 +202,8 @@ pub(crate) fn instance_state(vm: &Vm, value: Value, tag: u32) -> Option<String> 
     Some(vm.heap.strings.to_rust_string_lossy(string))
 }
 
+/// Resolves the prototype a temporal constructor call builds its instance on. Only the
+/// constructor itself, or the context wind passes for another new target, is accepted.
 fn resolve_construct_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -324,6 +329,110 @@ mod tests {
         let source = "Temporal.PlainDate.from({calendar:\"gregory\", era:\"bc\", \
                       eraYear:-2147483648, month:1, day:1})";
         assert_eq!(eval_err(source), ErrorKind::RangeError);
+    }
+
+    fn eval_in(realm: &mut crate::realm::Realm, src: &str) -> String {
+        let mut host = crate::DefaultHost;
+        let value = realm.vm.eval_source(src, &mut host).expect(src);
+        crate::builtins::to_text(&mut realm.vm, &mut host, value).expect("text")
+    }
+
+    #[test]
+    fn temporal_constructor_call_rejects_error_headers() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let setup = "var errs = [];\
+            for (let i = 0; i < 12; i++) errs.push(new Error('e' + i));\
+            var stacks = errs.map(e => e.stack);\
+            var threw = 0;\
+            for (const e of errs) {\
+                Object.setPrototypeOf(e, Object.create(Temporal.PlainDate.prototype));\
+                try { Temporal.PlainDate.call(e, 2020, 1, 1); }\
+                catch (x) { threw += x.name === 'TypeError' ? 1 : 0; }\
+            }\
+            threw + ':' + errs.every((e, i) => e.stack === stacks[i]);";
+        assert_eq!(eval_in(&mut realm, setup), "12:true");
+        realm.vm.collect_garbage(&mut crate::DefaultHost);
+        let after = "var fresh = new Error('fresh');\
+            errs.every((e, i) => e.stack === stacks[i]) + ':' + (fresh.stack.indexOf('fresh') > 0)";
+        assert_eq!(eval_in(&mut realm, after), "true:true");
+    }
+
+    #[test]
+    fn temporal_getters_reject_error_headers() {
+        let mut realm = crate::realm::Realm::new().expect("realm");
+        let src = "var errs = [];\
+            for (let i = 0; i < 12; i++) errs.push(new Error('g' + i));\
+            var names = [];\
+            for (const e of errs) {\
+                Object.setPrototypeOf(e, Object.create(Temporal.PlainDate.prototype));\
+                try { Temporal.PlainDate.call(e, 2020, 1, 1); } catch (x) {}\
+                try { e.year; names.push('value'); } catch (x) { names.push(x.name); }\
+            }\
+            names.join(',');";
+        let expected = ["TypeError"; 12].join(",");
+        assert_eq!(eval_in(&mut realm, src), expected);
+    }
+
+    #[test]
+    fn temporal_subclass_and_new_target_construction() {
+        let src = "var out = [];\
+            class D extends Temporal.PlainDate {}; out.push(new D(2020, 1, 1).year);\
+            class T extends Temporal.PlainTime {\
+            constructor(...a) { super(...a); } };\
+            out.push(new T(12, 34).hour);\
+            class DT extends Temporal.PlainDateTime {}; out.push(new DT(2020, 1, 2, 3, 4).day);\
+            class YM extends Temporal.PlainYearMonth {}; out.push(new YM(2020, 5).month);\
+            class MD extends Temporal.PlainMonthDay {}; out.push(new MD(5, 6).day);\
+            class Du extends Temporal.Duration {}; out.push(new Du(1, 2).months);\
+            class I extends Temporal.Instant {}; out.push(new I(0n).epochMilliseconds);\
+            class Z extends Temporal.ZonedDateTime {}; out.push(new Z(0n, 'UTC').timeZoneId);\
+            out.push(Reflect.construct(Temporal.PlainDate, [2020, 1, 3],\
+                class extends Temporal.PlainDate {}).day);\
+            out.push(new Temporal.PlainDate(2020, 1, 4).day);\
+            out.join(',');";
+        assert_eq!(eval(src), "2020,12,2,5,6,2,0,UTC,3,4");
+    }
+
+    #[test]
+    fn temporal_prototypes_are_hidden_from_page() {
+        let delete_control = "delete globalThis.__ks_temporal_proto_PlainDate_control; \
+            try { Temporal.PlainDate.from('2020-01-02').year } \
+            catch (e) { 'threw:' + e.message }";
+        assert_eq!(eval(delete_control), "2020");
+        let replace_control = "globalThis.__ks_temporal_proto_PlainDate_control = { fake: 1 }; \
+            String(Temporal.PlainDate.from('2020-01-02').fake)";
+        assert_eq!(eval(replace_control), "undefined");
+        assert_eq!(
+            eval("typeof globalThis.__ks_temporal_proto_PlainDate"),
+            "undefined"
+        );
+        let delete_proto = "delete globalThis.__ks_temporal_proto_PlainDate; \
+            try { Temporal.PlainDate.from('2020-01-02').year } \
+            catch (e) { 'threw:' + e.message }";
+        assert_eq!(eval(delete_proto), "2020");
+        let replace_proto = "globalThis.__ks_temporal_proto_PlainDate = { fake: 1 }; \
+            String(Temporal.PlainDate.from('2020-01-02').fake)";
+        assert_eq!(eval(replace_proto), "undefined");
+    }
+
+    #[test]
+    fn page_lexical_declarations_do_not_replace_temporal_prototypes() {
+        for declaration in ["let", "const"] {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine
+                .eval_script(&format!(
+                    "{declaration} __ks_temporal_proto_PlainDate = {{ fake: 1 }}; 0"
+                ))
+                .unwrap_or_else(|error| panic!("{declaration}: {error}"));
+            let year = engine
+                .eval_script("Temporal.PlainDate.from('2020-01-02').year")
+                .unwrap_or_else(|error| panic!("{declaration} year: {error}"));
+            assert_eq!(year, "2020", "{declaration}");
+            let fake = engine
+                .eval_script("String(Temporal.PlainDate.from('2020-01-02').fake)")
+                .unwrap_or_else(|error| panic!("{declaration} fake: {error}"));
+            assert_eq!(fake, "undefined", "{declaration}");
+        }
     }
 
     fn live_traces(engine: &mut crate::Engine) -> usize {

@@ -54,6 +54,7 @@ pub(super) use direct_eval::{
 };
 pub(crate) use direct_eval::{indirect_eval, sync_global_definition};
 pub(crate) use global_declarations::define_on_window;
+pub use global_declarations::is_language_global;
 
 #[derive(Clone, Copy)]
 struct ExtArgs {
@@ -238,7 +239,7 @@ fn cold_step(
             base,
             args.b0(),
             args.reg0(),
-            args.b1(),
+            (args.payload >> 8) as u8,
             instr_pc,
         );
     }
@@ -393,6 +394,22 @@ fn run_family(
     }
 }
 
+/// Handles BigInt `~` outside `run_ops` so its cold locals stay out of the hot frame.
+#[cold]
+#[inline(never)]
+fn bit_not_bigint(vm: &mut Vm, value: Value, base: usize, reg: u8) -> Step {
+    let Some(id) = value.as_bigint() else {
+        return Err(crate::error::error(ErrorKind::TypeError, "invalid BigInt operand").into());
+    };
+    let result = vm
+        .heap
+        .bigint(id)
+        .ok_or_else(|| crate::error::error(ErrorKind::TypeError, "invalid BigInt operand"))
+        .and_then(bigint_ops::checked_not)?;
+    let id = vm.heap.alloc_bigint(result);
+    Ok(put(vm, base, reg, Value::from_bigint(id)))
+}
+
 #[inline(never)]
 #[optimize(size)]
 fn run_ops(
@@ -437,13 +454,8 @@ fn run_ops(
             } else {
                 value
             };
-            if let Some(id) = value.as_bigint() {
-                let Some(result) = vm.heap.bigint(id).map(bigint_ops::not) else {
-                    let error = crate::error::error(ErrorKind::TypeError, "invalid BigInt operand");
-                    return Err(error.into());
-                };
-                let id = vm.heap.alloc_bigint(result);
-                return Ok(put(vm, base, reg, Value::from_bigint(id)));
+            if value.is_bigint() {
+                return bit_not_bigint(vm, value, base, reg);
             }
             let int = ops::to_int32_with_host(vm, host, value)?;
             Ok(put(vm, base, reg, Value::from_i32(!int)))

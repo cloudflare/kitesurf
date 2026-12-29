@@ -284,13 +284,13 @@ mod tests {
             for (tail, expected) in [("$%", Punct::Percent), ("_^", Punct::BitXor)] {
                 let src = format!("{base}{tail}1");
                 let mut lexer = Lexer::new(&src);
-                let id = lexer.next_token().ok().expect("ident");
+                let id = lexer.next_token().expect("ident");
                 let id_end = (pad_len + 2) as u32;
                 assert_eq!(id.kind, TokenKind::Ident, "{src}");
                 assert_eq!(id.span, Span::new(0, id_end), "{src}");
-                let op = lexer.next_token().ok().expect("punct");
+                let op = lexer.next_token().expect("punct");
                 assert_eq!(op.kind, expected, "{src}");
-                let num = lexer.next_token().ok().expect("num");
+                let num = lexer.next_token().expect("num");
                 assert_eq!(num.kind, TokenKind::Number);
                 assert_eq!(lexer.number_value, 1.0);
             }
@@ -302,34 +302,34 @@ mod tests {
             "abcdefghij\\u006b",
             "this\\u0073",
         ] {
-            let tok = Lexer::new(esc).next_token().ok().expect(esc);
+            let tok = Lexer::new(esc).next_token().expect(esc);
             assert_eq!(tok.kind, TokenKind::IdentEsc, "{esc}");
             assert_eq!(tok.span, Span::new(0, esc.len() as u32), "{esc}");
         }
         for uni in ["aé", "abé", "abcdefghié", "abcdefghijé"] {
-            let tok = Lexer::new(uni).next_token().ok().expect(uni);
+            let tok = Lexer::new(uni).next_token().expect(uni);
             assert_eq!(tok.kind, TokenKind::Ident, "{uni}");
             assert_eq!(tok.span, Span::new(0, uni.len() as u32), "{uni}");
         }
         let quoted = "ab\"café\"";
         let mut lexer = Lexer::new(quoted);
-        let t1 = lexer.next_token().ok().expect("ident before utf8 string");
+        let t1 = lexer.next_token().expect("ident before utf8 string");
         assert_eq!(t1.kind, TokenKind::Ident);
         assert_eq!(t1.span, Span::new(0, 2));
-        let t2 = lexer.next_token().ok().expect("utf8 string");
+        let t2 = lexer.next_token().expect("utf8 string");
         assert_eq!(t2.kind, TokenKind::String);
         assert_eq!(t2.span, Span::new(2, quoted.len() as u32));
         assert_eq!(
-            Lexer::new("this").next_token().ok().expect("this").kind,
+            Lexer::new("this").next_token().expect("this").kind,
             Kw::This
         );
         assert_eq!(
-            Lexer::new("true").next_token().ok().expect("true").kind,
+            Lexer::new("true").next_token().expect("true").kind,
             Kw::True
         );
         for non_kw in ["this_", "thi"] {
             assert_eq!(
-                Lexer::new(non_kw).next_token().ok().expect(non_kw).kind,
+                Lexer::new(non_kw).next_token().expect(non_kw).kind,
                 TokenKind::Ident
             );
         }
@@ -343,7 +343,7 @@ mod tests {
         for d in 0u8..=9 {
             let s = d.to_string();
             let mut lexer = Lexer::new(&s);
-            let tok = lexer.next_token().ok().expect(&s);
+            let tok = lexer.next_token().expect(&s);
             assert_eq!(tok.kind, TokenKind::Number);
             assert_eq!(lexer.number_value, f64::from(d));
         }
@@ -358,7 +358,7 @@ mod tests {
             ("1e2", false, 100.0),
         ] {
             let mut lexer = Lexer::new(src);
-            let tok = lexer.next_token().ok().expect(src);
+            let tok = lexer.next_token().expect(src);
             assert_eq!(
                 tok.kind,
                 if octal {
@@ -371,7 +371,7 @@ mod tests {
             assert_eq!(lexer.number_value, expected, "{src}");
         }
         assert_eq!(
-            Lexer::new("0n").next_token().ok().expect("0n").kind,
+            Lexer::new("0n").next_token().expect("0n").kind,
             TokenKind::BigInt
         );
         for bad in ["1a", "1$", "1\\u0061", "1é", "0_1"] {

@@ -210,6 +210,16 @@ impl Parser<'_> {
                 return Some(());
             }
         }
+        let escaped_key = self.cur.kind == TokenKind::IdentEsc
+            || (self.cur.kind == TokenKind::String
+                && self.slice(self.cur.span).as_bytes().contains(&b'\\'));
+        if escaped_key
+            && self
+                .escaped_key_text(self.cur.span)
+                .is_none_or(|text| text == "__proto__")
+        {
+            return None;
+        }
         let is_proto = !has_mod
             && matches!(
                 self.slice(self.cur.span),
@@ -255,10 +265,8 @@ impl Parser<'_> {
             return None;
         }
         self.note_lazy_ref(atom);
-        Some(matches!(
-            self.token_identifier_text(atom, sp, has_escape),
-            "eval" | "arguments"
-        ))
+        let name = self.token_identifier_bytes(atom, sp, has_escape);
+        Some(name == b"eval" || name == b"arguments")
     }
 
     #[inline(always)]

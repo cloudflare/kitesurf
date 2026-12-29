@@ -8,9 +8,13 @@ import { captureWindowGlobalBaseline, isDomNode, xmlDocumentFromHandle } from ".
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
+import * as wasmGlue from "./wasm-glue.js";
 import {
+  __ks_bridge_record_language_original,
   ks_bridge_buffer_bytes,
+  ks_bridge_enter_reaction,
   ks_bridge_ever_minted,
+  ks_bridge_exit_reaction,
   ks_eval_page,
   ks_import,
   ks_is_bridged,
@@ -44,16 +48,18 @@ import {
 } from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
-import { newHeaders } from "./native-http.ts";
+import { blobArrayBuffer, blobType, decodeBytes } from "./native-http.ts";
+import { responseFollowedUrl, responseHeaders, responseOk, responseStatus } from "./native-http.ts";
+import { hdrEntries, hdrGet, newHeaders, responseArrayBuffer } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
 import { storageBuckets } from "./storage-buckets.ts";
 import { StorageInterface } from "./web-storage.ts";
-import { getInternalState } from "./internal-state.js";
+import { getInternalState, sealInternalHooks } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
 import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
-import { ksInternals } from "./internals.ts";
+import { ksInternals, nativeDateNow } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
@@ -284,9 +290,9 @@ function xhrTextResponse(
   else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
   else label = charsetOf(overrideMime) ?? charsetOf(responseMime) ?? "utf-8";
   try {
-    return new NativeTextDecoder(label).decode(bytes);
+    return decodeBytes(bytes, label);
   } catch {
-    return new NativeTextDecoder("utf-8").decode(bytes);
+    return decodeBytes(bytes, "utf-8");
   }
 }
 
@@ -467,9 +473,9 @@ function installWebAssemblyShim(): void {
       webAssembly.compileStreaming = stampFunction(
         async (source: any) => {
           const response = await Promise.resolve(source);
-          const byUrl = matchWasmByUrl(response && response.url);
+          const byUrl = matchWasmByUrl(response ? responseFollowedUrl(response) : null);
           if (byUrl) return byUrl;
-          const bytes = await response.arrayBuffer();
+          const bytes = await responseArrayBuffer(response);
           return webAssembly.compile(bytes);
         },
         "compileStreaming",
@@ -478,14 +484,14 @@ function installWebAssemblyShim(): void {
       webAssembly.instantiateStreaming = stampFunction(
         async (source: any, importObject?: any) => {
           const response = await Promise.resolve(source);
-          const byUrl = matchWasmByUrl(response && response.url);
+          const byUrl = matchWasmByUrl(response ? responseFollowedUrl(response) : null);
           if (byUrl) {
             return {
               module: byUrl,
               instance: new webAssembly.Instance(byUrl, importObject),
             };
           }
-          const bytes = await response.arrayBuffer();
+          const bytes = await responseArrayBuffer(response);
           return webAssembly.instantiate(bytes, importObject);
         },
         "instantiateStreaming",
@@ -548,6 +554,7 @@ function installWebAssemblyShim(): void {
 // installGlobals runs again on teardown; Function and eval are patched once.
 let functionPatched = false;
 let evalPatched = false;
+let hostHooksSealed = false;
 // Reverse registry (ctor to defined tag), filled by customElements.define() and read by the
 // HTMLElement constructor. Module-level: only the first installGlobals defines customElements,
 // but every call re-wraps HTMLElement, so both must see the same map.
@@ -690,18 +697,28 @@ export function installGlobals(
   if (!functionPatched) {
     functionPatched = true;
     const NativeFunction = globalThis.Function;
+    const NativeApply = Function.prototype.apply;
+    const NativeCall = Function.prototype.call;
+    const NativeString = String;
+    const NativeDefineProperty = Object.defineProperty;
+    const NativeStrIncludes = NativeCall.bind(String.prototype.includes);
     const Patched: any = function (this: any, ...args: any[]) {
       try {
-        return NativeFunction.apply(this, args);
+        return NativeCall.call(NativeApply, NativeFunction, this, args);
       } catch (e: any) {
         if (
           e &&
           e.name === "EvalError" &&
           typeof e.message === "string" &&
-          e.message.includes("Code generation from strings disallowed")
+          NativeStrIncludes(e.message, "Code generation from strings disallowed")
         ) {
-          const body = args.length ? String(args[args.length - 1]) : "";
-          const params = args.slice(0, -1).map(String).join(",");
+          const len = args.length;
+          const body = len ? NativeString(args[len - 1]) : "";
+          let params = "";
+          for (let i = 0; i < len - 1; i++) {
+            if (i > 0) params += ",";
+            params += NativeString(args[i]);
+          }
           const generatedFunction = ks_eval_page("(function(" + params + "\n) {\n" + body + "\n})");
           if (typeof generatedFunction === "function") return generatedFunction;
         }
@@ -709,8 +726,8 @@ export function installGlobals(
       }
     };
     Patched.prototype = NativeFunction.prototype;
-    Object.defineProperty(Patched, "name", { value: "Function", configurable: true });
-    Object.defineProperty(Patched, "length", { value: 1, configurable: true });
+    NativeDefineProperty(Patched, "name", { value: "Function", configurable: true });
+    NativeDefineProperty(Patched, "length", { value: 1, configurable: true });
     ksGlobal.Function = Patched;
   }
   // Fixed-arity bridge shims expose c0..c5 / m0..m3; Closure shims use varargs.
@@ -909,50 +926,69 @@ export function installGlobals(
       },
     });
   }
+  const resolveImportMapHook = function (spec: unknown, referrerUrl?: string): string {
+    return resolveImportMap(spec, referrerUrl || ksGlobal.location?.href || "about:blank");
+  };
+  const dynamicImportHook = function (
+    spec: unknown,
+    referrerUrl?: string,
+    options?: unknown,
+  ): unknown {
+    let type: string | undefined;
+    let specifier: string;
+    let referrer: string;
+    try {
+      type = importModuleType(options);
+      specifier = String(spec);
+      referrer =
+        typeof referrerUrl === "string" && referrerUrl.length > 0
+          ? referrerUrl
+          : ksGlobal.location?.href || "about:blank";
+      // Reject non-page schemes (file:///bundle/, cloudflare:, node:) before ks_import.
+      const resolved = resolveImportMap(specifier, referrer);
+      if (!/^(?:https?:|blob:|data:)/i.test(resolved)) {
+        return Promise.reject(new TypeError(`Not a page module URL: ${specifier}`));
+      }
+    } catch (err) {
+      // import() rejects on bad options or blocked specifiers; it never throws out of the call.
+      return Promise.reject(err);
+    }
+    // The page may revoke a blob URL before the loader runs; capture its bytes now.
+    const isBlob = specifier.startsWith("blob:");
+    if (isBlob) retainBlobModule(specifier);
+    const pending = ks_import(specifier, referrer, type);
+    return (
+      Promise.resolve(pending)
+        .catch((err: unknown) => {
+          if (err instanceof Error) throw err;
+          const message = String(err);
+          // A loader refusal is a TypeError in a browser; the wasm boundary flattens it to a
+          // string. A module that threw while evaluating keeps its own rejection.
+          if (message.includes("module refused for")) throw new TypeError(message);
+          throw err;
+        })
+        // A URL already in boa's module map resolves without reaching the loader, so the
+        // retained Blob is released when the import settles rather than when it is fetched.
+        .finally(() => {
+          if (isBlob) releaseBlobModule(specifier);
+        })
+    );
+  };
   if (!ksGlobal.__ks_resolve_import_map) {
-    ksGlobal.__ks_resolve_import_map = function (spec: unknown, referrerUrl?: string): string {
-      return resolveImportMap(spec, referrerUrl || ksGlobal.location?.href || "about:blank");
-    };
+    Object.defineProperty(ksGlobal, "__ks_resolve_import_map", {
+      value: resolveImportMapHook,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
   }
   if (!ksGlobal.__ks_import) {
-    ksGlobal.__ks_import = function (
-      spec: unknown,
-      referrerUrl?: string,
-      options?: unknown,
-    ): unknown {
-      let type: string | undefined;
-      try {
-        type = importModuleType(options);
-      } catch (err) {
-        // import() rejects on bad options; it never throws out of the call.
-        return Promise.reject(err);
-      }
-      const specifier = String(spec);
-      // The page may revoke a blob URL before the loader runs; capture its bytes now.
-      const isBlob = specifier.startsWith("blob:");
-      if (isBlob) retainBlobModule(specifier);
-      const pending = ks_import(
-        specifier,
-        referrerUrl || ksGlobal.location?.href || "about:blank",
-        type,
-      );
-      return (
-        Promise.resolve(pending)
-          .catch((err: unknown) => {
-            if (err instanceof Error) throw err;
-            const message = String(err);
-            // A loader refusal is a TypeError in a browser; the wasm boundary flattens it to a
-            // string. A module that threw while evaluating keeps its own rejection.
-            if (message.includes("module refused for")) throw new TypeError(message);
-            throw err;
-          })
-          // A URL already in boa's module map resolves without reaching the loader, so the
-          // retained Blob is released when the import settles rather than when it is fetched.
-          .finally(() => {
-            if (isBlob) releaseBlobModule(specifier);
-          })
-      );
-    };
+    Object.defineProperty(ksGlobal, "__ks_import", {
+      value: dynamicImportHook,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
   }
   if (!ksInternals.nativeImport) {
     ksInternals.nativeImport = function (url, type) {
@@ -984,7 +1020,7 @@ export function installGlobals(
   if (!evalPatched) {
     evalPatched = true;
     const nativeEval = globalThis.eval;
-    globalThis.eval = function (src: unknown): unknown {
+    const patchedEval = function (src: unknown): unknown {
       if (typeof src !== "string") return src;
       try {
         return nativeEval(src);
@@ -1000,21 +1036,16 @@ export function installGlobals(
         throw e;
       }
     };
+    globalThis.eval = patchedEval;
+    __ks_bridge_record_language_original("eval", patchedEval);
   }
   if (doc && win) {
     globalThis.document = doc;
     globalThis.window = win;
     globalThis.location = win.location;
     ksGlobal.navigator = win.navigator;
-    try {
-      const queryString = String((win.location && win.location.search) || "");
-      if (/[?&]ks_boa_lenient=1(&|$)/.test(queryString)) {
-        ks_set_boa_strict(false);
-        console.log("[kitesurf] boa lenient mode ON (boa exceptions swallowed)");
-      } else if (/[?&]ks_boa_strict=1(&|$)/.test(queryString)) {
-        ks_set_boa_strict(true);
-      }
-    } catch {}
+    // Host exception strictness is fixed on; untrusted page URL params cannot weaken it.
+    ks_set_boa_strict(true);
     globalThis.history = win.history;
     ksGlobal.self = win;
     try {
@@ -2291,6 +2322,31 @@ export function installGlobals(
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
+    // Register sealed host capabilities once in Wasm before any page script executes.
+    if (!hostHooksSealed) {
+      const initHostHooks: unknown = Reflect.get(wasmGlue, "ks_init_host_hooks");
+      if (typeof initHostHooks !== "function") {
+        throw new Error("kitesurf: missing ks_init_host_hooks wasm export");
+      }
+      const sealed = initHostHooks(
+        Object.freeze({
+          internals: ksInternals,
+          reportException: ksInternals.reportException,
+          nativeImport: ksInternals.nativeImport,
+          fetchModuleSource: ksInternals.fetchModuleSource,
+          resolveImportMap: ksGlobal.__ks_resolve_import_map ?? resolveImportMapHook,
+          dynamicImport: ksGlobal.__ks_import ?? dynamicImportHook,
+        }),
+      );
+      if (sealed !== true) {
+        throw new Error("kitesurf: ks_init_host_hooks failed to seal host capabilities");
+      }
+      hostHooksSealed = true;
+    }
+    try {
+      Reflect.deleteProperty(globalThis, Symbol.for("kitesurf.bridge.pageProxies"));
+    } catch {}
+    sealInternalHooks();
     // Snapshot pristine V8 intrinsics before page scripts run, keeping Boa lazy until needed.
     ks_snapshot_v8_intrinsics();
     if (built.AbstractRange) globalThis.AbstractRange = built.AbstractRange;
@@ -2311,11 +2367,11 @@ export function installGlobals(
       const __nativeNow =
         __nativePerf && typeof __nativePerf.now === "function"
           ? __nativePerf.now.bind(__nativePerf)
-          : () => Date.now();
+          : () => nativeDateNow();
       const __nativeTimeOrigin =
         __nativePerf && typeof __nativePerf.timeOrigin === "number"
           ? __nativePerf.timeOrigin
-          : Date.now();
+          : nativeDateNow();
       // Captured before any page script runs: a fake-timer library that replaces
       // globalThis.setTimeout must not stop PerformanceObserver from delivering entries.
       const scheduleTask =
@@ -3282,9 +3338,25 @@ export function installGlobals(
       const failedElements = new WeakSet<object>();
       const queuedAttributeChanges = new WeakMap<object, any[][]>();
       const whenDefinedResolvers = new Map();
+      const isStackOverflow = (error: unknown): boolean => {
+        if (typeof error !== "object" || error === null) return false;
+        if (!("name" in error) || !("message" in error)) return false;
+        return error.name === "RangeError" && error.message === "Maximum call stack size exceeded";
+      };
       const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
+        if (isStackOverflow(error)) return;
         ksInternals.reportException?.(error);
         console.error("[kitesurf] " + callback + " for " + tagName + " threw:", error);
+      };
+      const invokeCallback = (tagName: string, name: string, run: () => void): void => {
+        ks_bridge_enter_reaction();
+        try {
+          run();
+        } catch (error) {
+          reportCallbackError(name, tagName, error);
+        } finally {
+          ks_bridge_exit_reaction();
+        }
       };
       const upgradeCustomElement = (
         element: any,
@@ -3336,27 +3408,19 @@ export function installGlobals(
           if (observed && attributeChanged) {
             for (const attr of initialAttributes) {
               if (!observed.has(attr.name)) continue;
-              try {
-                attributeChanged.call(element, attr.name, null, attr.value, attr.namespace);
-              } catch (error) {
-                reportCallbackError("attributeChangedCallback", tagName, error);
-              }
+              invokeCallback(tagName, "attributeChangedCallback", () =>
+                attributeChanged.call(element, attr.name, null, attr.value, attr.namespace),
+              );
             }
             for (const args of queuedAttributeChanges.get(element) || []) {
-              try {
-                attributeChanged.call(element, ...args);
-              } catch (error) {
-                reportCallbackError("attributeChangedCallback", tagName, error);
-              }
+              invokeCallback(tagName, "attributeChangedCallback", () =>
+                attributeChanged.call(element, ...args),
+              );
             }
           }
           queuedAttributeChanges.delete(element);
           if (options.fireConnectedCallback && typeof element.connectedCallback === "function") {
-            try {
-              element.connectedCallback();
-            } catch (error) {
-              reportCallbackError("connectedCallback", tagName, error);
-            }
+            invokeCallback(tagName, "connectedCallback", () => element.connectedCallback());
           }
         } catch (error) {
           console.warn("[kitesurf] custom element upgrade failed for " + tagName, error);
@@ -3397,11 +3461,9 @@ export function installGlobals(
           queuedAttributeChanges.set(element, queued);
           return;
         }
-        try {
-          attributeChanged.call(element, name, oldValue, newValue, namespace);
-        } catch (error) {
-          reportCallbackError("attributeChangedCallback", tagName, error);
-        }
+        invokeCallback(tagName, "attributeChangedCallback", () =>
+          attributeChanged.call(element, name, oldValue, newValue, namespace),
+        );
       };
       ksInternals.customElementObservesAttribute = (element: any, name: string): boolean => {
         const customElementConstructor = registry.get(String(element?.localName || ""));
@@ -3459,14 +3521,12 @@ export function installGlobals(
             }
             const custom = !failedElements.has(element) && !upgradingElements.has(element);
             if (custom && typeof element.connectedCallback === "function") {
-              try {
-                element.connectedCallback();
-              } catch (error) {
-                reportCallbackError("connectedCallback", tagName, error);
-              }
+              invokeCallback(tagName, "connectedCallback", () => element.connectedCallback());
             }
           }
-        } catch {}
+        } catch (error) {
+          if (isStackOverflow(error)) throw error;
+        }
       };
       globalThis.customElements = {
         define(tagName, customElementConstructor) {
@@ -4585,16 +4645,15 @@ export function installGlobals(
         }
         _headerMime() {
           try {
-            return this._resHeaders?.get("content-type") ?? null;
+            return hdrGet(this._resHeaders, "content-type");
           } catch {
             return null;
           }
         }
         _mimeFor() {
           if (this._overrideMimeType) return this._overrideMimeType;
-          const responseHeaders = this._resHeaders;
           try {
-            return (responseHeaders && responseHeaders.get("content-type")) || "";
+            return hdrGet(this._resHeaders, "content-type") || "";
           } catch {
             return "";
           }
@@ -4695,13 +4754,14 @@ export function installGlobals(
                   finishError("error");
                   return;
                 }
-                const buf = await blob.arrayBuffer();
+                const type = blobType(blob);
+                const buf = await blobArrayBuffer(blob);
                 if (!live()) return;
                 this.status = 200;
                 this.statusText = "OK";
                 this.responseURL = url;
                 this._resHeaders = newHeaders({
-                  "content-type": blob.type || "",
+                  "content-type": type || "",
                   "content-length": String(blob.size ?? 0),
                 });
                 this._rsc(2);
@@ -4712,7 +4772,7 @@ export function installGlobals(
                     buf,
                     this._responseType,
                     this._overrideMimeType,
-                    blob.type || null,
+                    type || null,
                   );
                 }
                 this._rsc(4);
@@ -4761,13 +4821,13 @@ export function installGlobals(
                 resourceType: "XHR",
                 initiator: "script",
               });
-              const responseBuffer = await response.arrayBuffer();
+              const responseBuffer = await responseArrayBuffer(response);
               if (timeoutTimer) clearTimeout(timeoutTimer);
               if (!live()) return;
-              this.status = response.status;
+              this.status = responseStatus(response);
               this.statusText = response.statusText || "";
-              this.responseURL = response.url || url;
-              this._resHeaders = response.headers;
+              this.responseURL = responseFollowedUrl(response) || url;
+              this._resHeaders = responseHeaders(response);
               this._rsc(2);
               this._rsc(3);
               // responseType is fixed from LOADING on. A document is parsed from the bytes.
@@ -4784,7 +4844,7 @@ export function installGlobals(
                   responseBuffer,
                   responseType,
                   this._overrideMimeType,
-                  response.headers.get("content-type"),
+                  hdrGet(this._resHeaders, "content-type"),
                 );
               }
               this._rsc(4);
@@ -4829,21 +4889,19 @@ export function installGlobals(
           (this as any)._overrideMimeType = String(mime == null ? "" : mime);
         }
         getResponseHeader(name) {
-          const responseHeaders = this._resHeaders;
-          if (!responseHeaders) return null;
+          if (!this._resHeaders) return null;
           if (isForbiddenResponseHeader(String(name))) return null;
           try {
-            return responseHeaders.get(String(name));
+            return hdrGet(this._resHeaders, String(name));
           } catch {
             return null;
           }
         }
         getAllResponseHeaders() {
-          const responseHeaders = this._resHeaders;
-          if (!responseHeaders) return "";
+          if (!this._resHeaders) return "";
           let out = "";
           try {
-            for (const [headerName, headerValue] of responseHeaders.entries()) {
+            for (const [headerName, headerValue] of hdrEntries(this._resHeaders)) {
               if (isForbiddenResponseHeader(headerName)) continue;
               out += headerName + ": " + headerValue + "\r\n";
             }
@@ -4954,7 +5012,7 @@ export function installGlobals(
             this._fire("loadstart");
           });
           Promise.resolve()
-            .then(() => blob.arrayBuffer())
+            .then(() => blobArrayBuffer(blob))
             .then((buffer: ArrayBuffer) => {
               if (this._gen !== readGeneration) return;
               const bytes = new Uint8Array(buffer);
@@ -4963,8 +5021,7 @@ export function installGlobals(
                 result = buffer;
               } else if (readType === "text") {
                 try {
-                  const decoder = new TextDecoder(encoding || "utf-8");
-                  result = decoder.decode(bytes);
+                  result = decodeBytes(bytes, encoding || "utf-8");
                 } catch {
                   result = "";
                 }
@@ -4978,7 +5035,7 @@ export function installGlobals(
                 for (let i = 0; i < bytes.length; i++)
                   binaryString += String.fromCharCode(bytes[i]);
                 const base64 = ksGlobal.btoa ? ksGlobal.btoa(binaryString) : "";
-                const mediaType = (blob.type && String(blob.type)) || "application/octet-stream";
+                const mediaType = blobType(blob) || "application/octet-stream";
                 result = "data:" + mediaType + ";base64," + base64;
               }
               this._fire("progress", {
@@ -5567,7 +5624,7 @@ export function installGlobals(
             this.status = "loaded";
             const internalState = getInternalState();
             internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
-            internalState.lastMutationAt = Date.now();
+            internalState.lastMutationAt = nativeDateNow();
             return this;
           } catch (error) {
             this.status = "error";
@@ -5587,7 +5644,7 @@ export function installGlobals(
             if (blob) {
               addFontInflight(url);
               try {
-                return new Uint8Array(await blob.arrayBuffer());
+                return new Uint8Array(await blobArrayBuffer(blob));
               } catch (error) {
                 lastError = error;
                 continue;
@@ -5598,11 +5655,11 @@ export function installGlobals(
             addFontInflight(url);
             try {
               const response = await trustedFetch(url, undefined, { resourceType: "Font" });
-              if (!response.ok) {
-                lastError = new TypeError(`FontFace ${this.family}: ${response.status}`);
+              if (!responseOk(response)) {
+                lastError = new TypeError(`FontFace ${this.family}: ${responseStatus(response)}`);
                 continue;
               }
-              return new Uint8Array(await response.arrayBuffer());
+              return new Uint8Array(await responseArrayBuffer(response));
             } catch (error) {
               lastError = error;
             } finally {

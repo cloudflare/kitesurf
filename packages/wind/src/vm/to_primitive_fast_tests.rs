@@ -3,8 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::error::ErrorKind;
+#[cfg(feature = "local-date-parse")]
 use crate::host::HostHooks;
+#[cfg(feature = "local-date-parse")]
 use crate::realm::Realm;
+#[cfg(feature = "local-date-parse")]
 use crate::vm::Vm;
 use crate::{Engine, eval_fresh};
 
@@ -209,6 +212,7 @@ fn date_numeric_coercion_and_default_hint_match_v8() {
     assert_eq!(eval(source), expected);
 }
 
+#[cfg(feature = "local-date-parse")]
 #[test]
 fn date_constructor_fast_paths_and_clipping_match_v8() {
     let source = r#"

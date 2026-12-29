@@ -14,6 +14,10 @@ fn parse_lazy(source: &str, min_bytes: u32) -> Result<(Program, AtomTable), crat
     Ok((program, atoms))
 }
 
+fn prescan_should_preparse(src: &str, open: usize, min: usize, iife: bool) -> bool {
+    super::prescan_should_preparse(src, open, min, iife, &mut Default::default())
+}
+
 fn forced_engine() -> crate::Engine {
     let mut engine = crate::Engine::new().expect("engine");
     engine.realm_mut().vm.enable_lazy_compilation_forced();
@@ -164,6 +168,7 @@ fn early_syntax_errors_match_full_parser() {
         "function f() { return -2 ** 3; }",
         "function f() { for (async of x) {} }",
         "function f() { return new a?.b(); }",
+        "function f() { a: { b: { a: ; } } }",
     ];
     for src in invalid {
         assert!(
@@ -174,6 +179,17 @@ fn early_syntax_errors_match_full_parser() {
             parse_lazy(src, 1).is_err(),
             "preparser should reject: {src}"
         );
+    }
+}
+
+#[test]
+fn duplicate_label_accepts_siblings_and_nested_functions() {
+    for src in [
+        "function f() { a: { b: ; } a: { b: ; } }",
+        "function f() { a: { function g() { a: ; } } }",
+    ] {
+        assert!(parse_lazy(src, 0).is_ok(), "full: {src}");
+        assert!(parse_lazy(src, 1).is_ok(), "preparse: {src}");
     }
 }
 
@@ -217,30 +233,25 @@ fn prescan_rejects_small_and_iife_bodies_and_handles_literals_and_comments() {
             "{src}"
         );
     }
-    assert!(!super::prescan_should_preparse(
-        "{ return 1; }",
-        0,
-        64,
-        false
-    ));
+    assert!(!prescan_should_preparse("{ return 1; }", 0, 64, false));
     let long_decl = format!("{{ {}; return 1; }}", "a = 1".repeat(20));
-    assert!(super::prescan_should_preparse(&long_decl, 0, 64, false));
+    assert!(prescan_should_preparse(&long_decl, 0, 64, false));
     let long_iife = format!("{{ {}; }}()", "a = 1".repeat(20));
-    assert!(!super::prescan_should_preparse(&long_iife, 0, 64, true));
+    assert!(!prescan_should_preparse(&long_iife, 0, 64, true));
     let long_call = format!("{{ {}; }}.call(this)", "a = 1".repeat(20));
-    assert!(!super::prescan_should_preparse(&long_call, 0, 64, true));
+    assert!(!prescan_should_preparse(&long_call, 0, 64, true));
     let long_expr = format!("{{ {}; }};", "a = 1".repeat(20));
-    assert!(super::prescan_should_preparse(&long_expr, 0, 64, true));
+    assert!(prescan_should_preparse(&long_expr, 0, 64, true));
     let tricky =
         "{ let a = '}'; let b = /}/; let c = `x${{k:1}}y}z`; // }\n /* } */ return a + b + c; };";
-    assert!(super::prescan_should_preparse(tricky, 0, 64, true));
+    assert!(prescan_should_preparse(tricky, 0, 64, true));
     let tricky_iife =
         "{ let a = '}'; let b = /}/; let c = `x${{k:1}}y}z`; // }\n /* } */ return a + b + c; }()";
-    assert!(!super::prescan_should_preparse(tricky_iife, 0, 64, true));
+    assert!(!prescan_should_preparse(tricky_iife, 0, 64, true));
     let div_iife =
         "{ let a = x / y; /* 01234567890123456789012345678901234567890123456789 */ return a; }()";
-    assert!(!super::prescan_should_preparse(div_iife, 0, 64, true));
-    assert!(!super::prescan_should_preparse("{ let x = 1; ", 0, 4, true));
+    assert!(!prescan_should_preparse(div_iife, 0, 64, true));
+    assert!(!prescan_should_preparse("{ let x = 1; ", 0, 4, true));
 }
 
 #[test]
@@ -925,32 +936,12 @@ fn top_level_functions_omit_empty_snapshots_and_share_lexical_snapshots() {
 fn prescan_swar_handles_all_offsets_and_prop_iife() {
     for pad in 0..16usize {
         let body = format!("{{ {} }}", "a".repeat(pad + 70));
-        assert!(!super::prescan_should_preparse(
-            &format!("{body}()"),
-            0,
-            64,
-            true
-        ));
-        assert!(super::prescan_should_preparse(
-            &format!("{body};"),
-            0,
-            64,
-            true
-        ));
+        assert!(!prescan_should_preparse(&format!("{body}()"), 0, 64, true));
+        assert!(prescan_should_preparse(&format!("{body};"), 0, 64, true));
     }
     let s = "{ let s = '01234567}89'; /* 01234567 * } */ // }\n let t = `01234567${ {a:1} }`; return 1; }";
-    assert!(!super::prescan_should_preparse(
-        &format!("{s}()"),
-        0,
-        64,
-        true
-    ));
-    assert!(super::prescan_should_preparse(
-        &format!("{s};"),
-        0,
-        64,
-        true
-    ));
+    assert!(!prescan_should_preparse(&format!("{s}()"), 0, 64, true));
+    assert!(prescan_should_preparse(&format!("{s};"), 0, 64, true));
     let body = "var local = 1; ".repeat(10);
     let src = format!(
         "{}obj.support = function() {{ {body} return 1; }}();",
@@ -1012,5 +1003,87 @@ fn preparsed_async_and_generator_early_syntax_errors() {
         class C { async *ag() { var yield = 1; } }";
     for src in bad.split('|') {
         assert!(parse_lazy(src, 1).is_err(), "should reject: {src}");
+    }
+}
+
+#[test]
+fn preparse_matches_full_for_super_escaped_keys_and_object_rest() {
+    for (src, want_super) in [
+        ("function f() { return { m() { return super.x; } }; }", false),
+        (
+            "function f() { class B {} class C extends B { m() { return super.x; } static { super.y; } } return C; }",
+            false,
+        ),
+        (
+            "class B {} class C extends B { m() { const g = () => super.x; return g(); } }",
+            true,
+        ),
+        ("function f() { class C { x = super.y; } }", true),
+        ("function f() { class C extends B { static x = () => super.y; } }", true),
+    ] {
+        let (full, _) = parse_lazy(src, 0).expect(src);
+        let (prep, _) = parse_lazy(src, 1).expect(src);
+        let ff = full.arena.functions.last().expect("full");
+        let pf = prep.arena.functions.last().expect("prep");
+        assert!(pf.lazy.has(LazyBits::PREPARSED), "preparse: {src}");
+        assert_eq!(pf.mentions_super, want_super, "super: {src}");
+        assert_eq!(pf.mentions_super, ff.mentions_super, "parity: {src}");
+    }
+    for src in [
+        r#"function f() { class C { async c\u006fnstructor() {} } }"#,
+        r#"function f() { class C { "\u0063onstructor" = 1; } }"#,
+        r#"function f() { class C { static p\u0072ototype() {} } }"#,
+        r#"function f() { class C { static "proto\u0074ype"() {} } }"#,
+        r#"function f() { return { __proto__: 1, \u005f_proto__: 2 }; }"#,
+        r#"function f() { return { __proto__: 1, "\u005f_proto__": 2 }; }"#,
+        "function f(x) { let { ...[a] } = x; }",
+        "function f(x) { let { ...{ a } } = x; }",
+        "function f(x) { let { ...let } = x; }",
+        "function f(x) { 'use strict'; var { ...eval } = x; }",
+    ] {
+        assert_eq!(parse_lazy(src, 1).is_err(), parse_lazy(src, 0).is_err(), "{src}");
+        assert!(parse_lazy(src, 1).is_err(), "reject: {src}");
+    }
+    for src in [
+        r#"function f() { class C { constructor() {} foo() { return 1; } "bar"() { return 2; } } return C; }"#,
+        r#"function f() { return { __proto__: null, foo: 1, "bar": 2 }; }"#,
+        "function f(x) { let { a, ...rest } = x; return a + rest.b; }",
+    ] {
+        let (full, fa) = parse_lazy(src, 0).expect(src);
+        let (prep, pa) = parse_lazy(src, 1).expect(src);
+        let ff = full.arena.functions.last().expect("full");
+        let pf = prep.arena.functions.last().expect("prep");
+        assert!(pf.lazy.has(LazyBits::PREPARSED), "negative control: {src}");
+        assert_eq!(free_names(&prep, pf, &pa), free_names(&full, ff, &fa));
+    }
+}
+
+#[test]
+fn nested_functions_and_preparsed_arrows_scan_linearly() {
+    let fn_builders: [fn(usize) -> String; 2] = [
+        |d| format!("{}eval();{}", "var f = function() { ".repeat(d), " };".repeat(d)),
+        |d| format!("var f = {}1{};", "function() { return ".repeat(d), " }".repeat(d)),
+    ];
+    for build in fn_builders {
+        parse_lazy(&build(24), 1).expect("parse 24");
+        let (b1, a1) = super::take_preparse_work();
+        parse_lazy(&build(48), 1).expect("parse 48");
+        let (b2, a2) = super::take_preparse_work();
+        assert!(b1 > 0 && b2 * 10 <= b1 * 25 + 64, "prescan {b1} -> {b2}");
+        assert!(a1 <= 1 && a2 <= 1, "preparse attempts {a1} -> {a2}");
+    }
+    let pp_builders: [fn(usize) -> String; 2] = [
+        |d| format!("function f() {{ return {} (() => 1) {}; }}", "(a = ".repeat(d), ")".repeat(d)),
+        |d| format!("function f() {{ return {}1{}; }}", "(a = ".repeat(d), ") => a".repeat(d)),
+    ];
+    for build in pp_builders {
+        let _ = crate::parser::expr::take_arrow_work();
+        let (p1, _) = parse_lazy(&build(24), 1).expect("prep 24");
+        assert!(p1.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+        let b1 = crate::parser::expr::take_arrow_work().0;
+        let (p2, _) = parse_lazy(&build(48), 1).expect("prep 48");
+        assert!(p2.arena.functions[0].lazy.has(LazyBits::PREPARSED));
+        let b2 = crate::parser::expr::take_arrow_work().0;
+        assert!(b1 > 0 && b2 * 10 <= b1 * 25 + 64, "pp arrow {b1} -> {b2}");
     }
 }

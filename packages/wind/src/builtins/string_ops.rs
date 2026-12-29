@@ -18,7 +18,9 @@ use memchr::memmem;
 #[path = "string_split.rs"]
 mod split;
 
-pub(crate) use split::match_starts;
+pub(crate) use split::{BudgetedArrayBuilder, match_starts};
+#[cfg(test)]
+pub(crate) use split::{try_match_starts, try_split_flat_byte, try_split_str};
 pub use split::{split_flat_byte, split_str};
 use crate::error::{ErrorKind, JsError};
 use crate::heap::Heap;
@@ -783,31 +785,48 @@ fn normalize_with_limit(
 pub fn normalize(heap: &mut Heap, id: StringId, form: NormalizationForm) -> JsResult<StringId> {
     normalize_with_limit(heap, id, form, MAX_STRING_UNITS as usize)
 }
-fn units_well_formed(units: &[u16]) -> bool {
-    let mut index = 0usize;
-    while index < units.len() {
-        let (next, lone) = scalar_span(units, index);
-        if lone {
-            return false;
-        }
-        index = next;
-    }
-    true
-}
+/// Checks UTF-16 well-formedness by streaming leaf chunks without allocating a flat copy.
 pub fn is_well_formed(heap: &Heap, id: StringId) -> bool {
     if !heap.strings.is_utf16(id) {
         return true;
     }
-    units_well_formed(&heap.strings.code_units(id))
+    let mut pending_lead = false;
+    let check_units = |pending: &mut bool, units: &mut dyn Iterator<Item = u16>| -> bool {
+        for unit in units {
+            if *pending {
+                if !is_trail(unit) {
+                    return false;
+                }
+                *pending = false;
+            } else if is_lead(unit) {
+                *pending = true;
+            } else if is_trail(unit) {
+                return false;
+            }
+        }
+        true
+    };
+    let len = heap.strings.len(id);
+    for chunk in heap.strings.chunk_iter(id, 0, len) {
+        match chunk {
+            Text::Latin1(bytes) if pending_lead && !bytes.is_empty() => return false,
+            Text::Latin1(_) => {}
+            Text::Utf16(units) if !check_units(&mut pending_lead, &mut units.iter().copied()) => {
+                return false;
+            }
+            Text::Wide(wide) if !check_units(&mut pending_lead, &mut wide.iter()) => {
+                return false;
+            }
+            Text::Utf16(_) | Text::Wide(_) => {}
+        }
+    }
+    !pending_lead
 }
 pub fn to_well_formed(heap: &mut Heap, id: StringId) -> StringId {
-    if !heap.strings.is_utf16(id) {
+    if !heap.strings.is_utf16(id) || is_well_formed(heap, id) {
         return id;
     }
     let units = heap.strings.code_units(id);
-    if units_well_formed(&units) {
-        return id;
-    }
     let mut out = Vec::with_capacity(units.len());
     let mut index = 0usize;
     while index < units.len() {
@@ -880,7 +899,7 @@ pub(crate) fn pad_to(
     if heap.strings.len(pad) == 0 {
         return Ok(id);
     }
-    if target as u64 > MAX_STRING_UNITS {
+    if target as u64 > u64::from(heap.strings.max_string_units()) {
         return invalid_length();
     }
     let target = target as usize;
@@ -912,9 +931,10 @@ pub fn repeat(heap: &mut Heap, id: StringId, count: i64) -> JsResult<StringId> {
     if count == 0 || len == 0 {
         return Ok(StringId::EMPTY);
     }
+    let limit = u64::from(heap.strings.max_string_units());
     let total = (len as u64)
         .checked_mul(count as u64)
-        .filter(|&value| value <= MAX_STRING_UNITS);
+        .filter(|&value| value <= limit);
     let Some(total) = total else {
         return invalid_length();
     };

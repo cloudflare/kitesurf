@@ -17,12 +17,12 @@ https://opensource.org/licenses/Apache-2.0
 <div id="hidden">hidden</div>
 <div id="asym"></div>
 <script>
-  globalThis.__ks_ro = [];
+  globalThis.__test_ro = [];
   const ro = new ResizeObserver((entries) => {
     for (const e of entries) {
-      globalThis.__ks_ro.push([Math.round(e.contentRect.width), Math.round(e.contentRect.height)]);
+      globalThis.__test_ro.push([Math.round(e.contentRect.width), Math.round(e.contentRect.height)]);
     }
   });
   ro.observe(document.getElementById("box"));
-  globalThis.__ks_grow = () => { document.getElementById("box").style.width = "500px"; };
+  globalThis.__test_grow = () => { document.getElementById("box").style.width = "500px"; };
 </script>

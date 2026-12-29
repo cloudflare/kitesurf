@@ -22,17 +22,10 @@ use super::property::{
     typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(crate) fn is_proxy_object(header: ObjHeader) -> bool {
-    header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
-}
-pub(crate) fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) -> ObjHeader {
-    if header.shape != ShapeId::PROXY {
-        return header;
-    }
-    // Lower the sentinel shape so writes reach proxy routing in try_set_own.
-    let mut next = header;
-    next.shape = ShapeId::EMPTY;
-    vm.heap.set_header(id, &next);
-    next
+    let proxy = header.kind == ObjectKind::Proxy;
+    debug_assert!(header.shape != ShapeId::PROXY || proxy);
+    debug_assert!(!proxy || matches!(header.shape, ShapeId::PROXY | ShapeId::DICT));
+    proxy
 }
 pub(crate) fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     crate::builtins::object::parse_index_string(vm.atoms.resolve(atom)?)
@@ -79,8 +72,10 @@ pub(super) fn get_hidden_private(
 ) -> Result<Value, JsError> {
     let by_recv = if recv.is_empty() {
         None
+    } else if let Some(id) = recv.as_object() {
+        find_hidden(vm, id, atom)?
     } else {
-        recv.as_object().and_then(|id| find_hidden(vm, id, atom))
+        None
     };
     let owner = by_recv.or_else(|| {
         let frame = vm.frames.last().copied()?;
@@ -219,7 +214,6 @@ pub(crate) fn define_data_property(
         return result;
     }
     if is_proxy_object(header) {
-        normalize_proxy(vm, id, header);
         let desc = PropDesc::data(
             value,
             flags.is_writable(),
@@ -476,17 +470,14 @@ fn get_on_object_with(
         return Ok(Some((Some(value), None)));
     }
     if is_proxy_object(header) {
-        normalize_proxy(vm, id, header);
         let value = proxy::proxy_get(vm, host, id, atom, recv)?;
         return Ok(Some((Some(value), None)));
     }
-    // Reading is the one thing that works without properties: scripts go through the characters
-    // of a boxed string, but hardly ever list or change them.
     if header.kind == ObjectKind::BoxedString
         && let Some(index) = atom_index(vm, atom)
+        && let Some(unit) = boxed_string::character(vm, id, index)
     {
-        let unit = boxed_string::character(vm, id, index);
-        return Ok(Some((unit, header.proto)));
+        return Ok(Some((Some(unit), None)));
     }
     let header = super::observe_closure_meta(vm, id, header, atom)?;
     if header.kind == ObjectKind::TypedArray
@@ -561,7 +552,6 @@ pub(super) fn try_set_own(
 ) -> Result<bool, JsError> {
     let header = vm.heap.header(id);
     if is_proxy_object(header) {
-        normalize_proxy(vm, id, header);
         let allowed = proxy::proxy_set(vm, host, id, atom, value, recv)?;
         if !allowed && strict {
             return Err(property_errors::refused_by_proxy(vm, "set", atom));
@@ -698,7 +688,6 @@ pub fn get_own_property_desc(
         return result;
     }
     if is_proxy_object(header) {
-        normalize_proxy(vm, id, header);
         let Ok(atom) = super::ops::value_to_atom(vm, host, key) else {
             return Ok(None);
         };
@@ -808,7 +797,6 @@ pub(crate) fn has_property_full(
             return result;
         }
         if is_proxy_object(header) {
-            normalize_proxy(vm, current, header);
             return proxy::proxy_has(vm, host, current, atom);
         }
         if header.kind == ObjectKind::TypedArray

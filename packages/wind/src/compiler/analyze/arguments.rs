@@ -12,6 +12,7 @@ use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::nesting::NestingGuard;
 use crate::parser::PError as JsError;
+use crate::small_map::SmallSet;
 use crate::parser::ast::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,14 +76,13 @@ impl Compiler<'_> {
     /// when there is no parameter to map.
     pub(crate) fn arguments_map_payload(&mut self, plans: &[ParamPlan]) -> Result<u32, JsError> {
         let params = simple_names(self.arena, plans).unwrap_or_default();
-        let mut units: Vec<u16> = Vec::with_capacity(params.len());
-        for (index, atom) in params.iter().enumerate() {
-            let duplicated_later = params[index + 1..].iter().any(|other| other == atom);
+        let mut units: Vec<u16> = vec![0; params.len()];
+        let mut seen: SmallSet<Atom> = SmallSet::default();
+        for (index, atom) in params.iter().enumerate().rev() {
+            let duplicated_later = !seen.insert(*atom);
             let slot = plans[index].slot;
-            if duplicated_later || slot == 0 {
-                units.push(0);
-            } else {
-                units.push(u16::from(slot));
+            if !duplicated_later && slot != 0 {
+                units[index] = u16::from(slot);
             }
         }
         if units.iter().all(|&unit| unit == 0) {

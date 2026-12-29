@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-//! Long mostly-Latin-1 text in fixed narrow and wide blocks, with indexed access and search.
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use memchr::{memchr, memrchr};
-use super::{JsStringData, StringArena};
+use super::{JsStringData, MAX_STRING_UNITS, StringArena, invalid_string_length};
+use crate::error::JsError;
 use crate::value::StringId;
 pub(crate) const WIDE_PARENT: StringId = StringId(2);
 const BLOCK_SHIFT: u32 = 11;
@@ -304,15 +305,27 @@ fn finish_stream(state: StreamState) -> UnitsBuild {
     }
     UnitsBuild::Utf16(wb.slice(0, total as u32).to_vec().into_boxed_slice())
 }
+fn try_narrow_latin1(units: &[u16]) -> Result<Vec<u8>, JsError> {
+    Ok(units.iter().map(|&unit| unit as u8).collect())
+}
+fn try_into_boxed_u16(units: Cow<'_, [u16]>) -> Result<Box<[u16]>, JsError> {
+    match units {
+        Cow::Owned(vec) => Ok(vec.into_boxed_slice()),
+        Cow::Borrowed(slice) => Ok(slice.to_vec().into_boxed_slice()),
+    }
+}
 #[cold]
 #[inline(never)]
 #[optimize(size)]
-fn classify_units(units: &[u16]) -> UnitsBuild {
+fn try_classify_units(units: Cow<'_, [u16]>) -> Result<UnitsBuild, JsError> {
+    if units.len() > MAX_STRING_UNITS as usize {
+        return Err(invalid_string_length());
+    }
     if !(WIDE_MIN_LEN..=MAX_WIDE_UNITS).contains(&units.len()) {
         return if units.iter().all(|&unit| unit <= 0xFF) {
-            UnitsBuild::Latin1(units.iter().map(|&unit| unit as u8).collect())
+            Ok(UnitsBuild::Latin1(try_narrow_latin1(&units)?))
         } else {
-            UnitsBuild::Utf16(units.to_vec().into_boxed_slice())
+            Ok(UnitsBuild::Utf16(try_into_boxed_u16(units)?))
         };
     }
     let mut counts = (0usize, 0usize, 0usize);
@@ -326,18 +339,25 @@ fn classify_units(units: &[u16]) -> UnitsBuild {
     }
     let (narrow_len, wide_len, num_blocks) = counts;
     if wide_len == 0 {
-        return UnitsBuild::Latin1(units.iter().map(|&unit| unit as u8).collect());
+        return Ok(UnitsBuild::Latin1(try_narrow_latin1(&units)?));
     }
     if compact(units.len(), narrow_len, wide_len, num_blocks) {
-        return UnitsBuild::Wide(WideBlocks::pack(units, narrow_len, wide_len, num_blocks));
+        return Ok(UnitsBuild::Wide(WideBlocks::try_pack(
+            &units, narrow_len, wide_len, num_blocks,
+        )?));
     }
-    UnitsBuild::Utf16(units.to_vec().into_boxed_slice())
+    Ok(UnitsBuild::Utf16(try_into_boxed_u16(units)?))
 }
 impl WideBlocks {
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    fn pack(units: &[u16], narrow_len: usize, wide_len: usize, num_blocks: usize) -> Self {
+    fn try_pack(
+        units: &[u16],
+        narrow_len: usize,
+        wide_len: usize,
+        num_blocks: usize,
+    ) -> Result<Self, JsError> {
         let mut blocks = Vec::with_capacity(num_blocks);
         let mut narrow = Vec::with_capacity(narrow_len);
         let mut wide = Vec::with_capacity(wide_len);
@@ -350,12 +370,12 @@ impl WideBlocks {
                 wide.extend_from_slice(chunk);
             }
         }
-        Self {
+        Ok(Self {
             len: units.len() as u32,
             blocks: blocks.into_boxed_slice(),
             narrow: narrow.into_boxed_slice(),
             wide: wide.into_boxed_slice(),
-        }
+        })
     }
     #[inline]
     pub(crate) fn unit_at(&self, index: u32) -> Option<u16> {
@@ -532,6 +552,9 @@ impl<'a> WideSlice<'a> {
         self.append_to(&mut out);
         out
     }
+    pub(crate) fn try_to_vec(self) -> Result<Vec<u16>, JsError> {
+        Ok(self.to_vec())
+    }
     pub(crate) fn iter(self) -> impl Iterator<Item = u16> + 'a {
         self.units()
     }
@@ -644,15 +667,15 @@ impl<'a> WideSlice<'a> {
         tail: bool,
         is_ws: impl Fn(u16) -> bool,
     ) -> Option<(u32, u32)> {
-        let units = self.to_vec();
-        let (mut start, mut end) = (0usize, units.len());
-        while head && start < end && is_ws(units[start]) {
+        let len = self.len;
+        let (mut start, mut end) = (0u32, len);
+        while head && start < end && self.unit_at(start).is_some_and(&is_ws) {
             start += 1;
         }
-        while tail && end > start && is_ws(units[end - 1]) {
+        while tail && end > start && self.unit_at(end - 1).is_some_and(&is_ws) {
             end -= 1;
         }
-        (start != 0 || end != units.len()).then_some((start as u32, end as u32))
+        (start != 0 || end != len).then_some((start, end))
     }
     fn chunks(self) -> WideChunks<'a> {
         WideChunks {
@@ -751,26 +774,38 @@ fn mostly_wide(text: &str) -> bool {
 }
 impl StringArena {
     pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
+        self.try_intern_utf16(units).unwrap_or(StringId::EMPTY)
+    }
+    pub fn try_intern_utf16(&mut self, units: &[u16]) -> Result<StringId, JsError> {
+        self.try_intern_utf16_cow(Cow::Borrowed(units))
+    }
+    pub fn try_adopt_utf16(&mut self, units: Vec<u16>) -> Result<StringId, JsError> {
+        self.try_intern_utf16_cow(Cow::Owned(units))
+    }
+    fn try_intern_utf16_cow(&mut self, units: Cow<'_, [u16]>) -> Result<StringId, JsError> {
         if units.is_empty() {
-            return StringId::EMPTY;
+            return Ok(StringId::EMPTY);
+        }
+        if units.len() > MAX_STRING_UNITS as usize {
+            return Err(invalid_string_length());
         }
         if units.len() == 1 && units[0] < 128 {
-            return StringId(u32::from(units[0]) + 1);
+            return Ok(StringId(u32::from(units[0]) + 1));
         }
         if units.len() >= WIDE_MIN_LEN {
-            return self.intern_long_utf16(units);
+            return self.try_intern_long_utf16(units);
         }
         if units.iter().all(|&unit| unit <= 0xFF) {
-            return self.alloc_latin1(units.iter().map(|&unit| unit as u8).collect());
+            return Ok(self.alloc_latin1(try_narrow_latin1(&units)?));
         }
-        self.alloc_data(JsStringData::utf16(units.to_vec().into_boxed_slice()))
+        Ok(self.alloc_data(JsStringData::utf16(try_into_boxed_u16(units)?)))
     }
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    fn intern_long_utf16(&mut self, units: &[u16]) -> StringId {
-        let build = classify_units(units);
-        self.finish_units(build)
+    fn try_intern_long_utf16(&mut self, units: Cow<'_, [u16]>) -> Result<StringId, JsError> {
+        let build = try_classify_units(units)?;
+        Ok(self.finish_units(build))
     }
     fn finish_units(&mut self, build: UnitsBuild) -> StringId {
         match build {
@@ -808,7 +843,7 @@ impl StringArena {
         if mostly_wide(&text) {
             let units: Vec<u16> = text.encode_utf16().collect();
             drop(text);
-            return self.intern_utf16(&units);
+            return self.try_adopt_utf16(units).unwrap_or(StringId::EMPTY);
         }
         let build = from_string_stream(text);
         self.finish_units(build)
@@ -822,8 +857,11 @@ impl StringArena {
     #[cold]
     #[inline(never)]
     #[optimize(size)]
-    pub(super) fn flat_wide_or_utf16(&mut self, units: &[u16]) -> JsStringData {
-        match classify_units(units) {
+    pub(super) fn try_flat_wide_or_utf16(
+        &mut self,
+        units: Vec<u16>,
+    ) -> Result<JsStringData, JsError> {
+        Ok(match try_classify_units(Cow::Owned(units))? {
             UnitsBuild::Latin1(bytes) => super::build::latin1_kind(bytes),
             UnitsBuild::Wide(wb) => {
                 let len = wb.len;
@@ -831,7 +869,7 @@ impl StringArena {
                 JsStringData::slice(WIDE_PARENT, slot, len, false, true)
             }
             UnitsBuild::Utf16(units) => JsStringData::utf16(units),
-        }
+        })
     }
     pub(super) fn wide_blocks(&self, slot: u32) -> Option<&WideBlocks> {
         self.wide.as_deref()?.blocks.get(slot as usize)?.as_ref()

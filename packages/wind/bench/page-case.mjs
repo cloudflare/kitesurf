@@ -8,11 +8,11 @@
 import { spawnSync } from "node:child_process";
 import { cpus } from "node:os";
 import { dirname, resolve } from "node:path";
-import { compare, median } from "../../scripts/hotpath/compare.mjs";
+import { compare, median } from "../../../scripts/hotpath/compare.mjs";
 
 const [license, page, mode = "quick", against = "v8", invocation] = process.argv.slice(2);
 const root = dirname(resolve(license));
-const built = resolve(import.meta.dirname, "../engine");
+const built = resolve(import.meta.dirname, "../../engine");
 const saved = resolve(import.meta.dirname, "baseline-engine");
 const ROUNDS = mode === "quick" ? 3 : 6;
 

@@ -28,9 +28,7 @@ use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
 use crate::string::StringArena;
 use crate::value::StringId;
-pub(crate) use lazy_state::{
-    LazyRefs, parse_dynamic_function_with_scratch, parse_script_rules_with_scratch,
-};
+pub(crate) use lazy_state::{LazyRefs, parse_script_rules_with_scratch};
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use smallvec::SmallVec;
 
@@ -103,6 +101,7 @@ pub(crate) fn parser_units(text: &str) -> Vec<u16> {
 }
 
 /// Compact parser error handle; the inner `JsError` is boxed to keep `Ok` returns small.
+#[derive(Debug)]
 pub(crate) struct PError(JsError);
 
 impl PError {
@@ -138,10 +137,6 @@ impl From<JsError> for PError {
 }
 
 type PResult<T> = Result<T, PError>;
-
-/// Maximum prefix/right-assoc chain operators. Chains parse iteratively; the AST still
-/// recurses in the compiler, whose wasm32 limit is measured at 3874 unary / 5168 `**` nodes.
-pub(crate) const MAX_CHAIN_LENGTH: u32 = 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FuncContext {
@@ -259,8 +254,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
     pub(crate) failed_arrows: SmallSet<u64>,
-    /// Opens in this byte range were scanned and cannot start an arrow.
-    pub(crate) no_arrow_range: (u32, u32),
+    pub(crate) arrow_cache: expr::ArrowCache,
+    pub(crate) brace_ends: rustc_hash::FxHashMap<u32, u32>,
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
@@ -428,20 +423,52 @@ fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> P
     parser.into_module_program()
 }
 
-/// Parses `(function (<params>\n) {\n<body>\n})` for `new Function` in one pass.
-/// Checking the body braces rejects parameters or bodies that close the wrapper early.
-#[allow(dead_code)]
-pub(crate) fn parse_dynamic_function(
+/// Syntactic form compiled by the dynamic function constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynamicFunctionKind {
+    Normal,
+    Async,
+    Generator,
+    AsyncGenerator,
+}
+
+impl DynamicFunctionKind {
+    pub(crate) const fn is_async(self) -> bool {
+        matches!(self, Self::Async | Self::AsyncGenerator)
+    }
+
+    pub(crate) const fn is_generator(self) -> bool {
+        matches!(self, Self::Generator | Self::AsyncGenerator)
+    }
+}
+
+/// Options for parsing a dynamic function constructor wrapper with reusable scratch storage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynamicFunctionParse {
+    pub(crate) proposals: bool,
+    pub(crate) expected_body_open: u32,
+    pub(crate) kind: DynamicFunctionKind,
+    pub(crate) skip_lazy_refs: bool,
+}
+
+/// Parses any dynamic function constructor wrapper (`Function`, `AsyncFunction`,
+/// `GeneratorFunction`, `AsyncGeneratorFunction`) with strict body-brace boundary checks.
+pub(crate) fn parse_dynamic_function_kind_with_scratch(
     source: &str,
     atoms: &mut AtomTable,
-    proposals: bool,
-    expected_body_open: u32,
+    opts: DynamicFunctionParse,
+    arena: Option<AstArena>,
+    lazy_refs: &mut Option<Box<LazyRefs>>,
 ) -> Result<(Program, FnId), JsError> {
     let _nesting = crate::nesting::start();
-    let mut parser = Parser::new(source, atoms, false, false).map_err(PError::into_inner)?;
-    parser.proposals = proposals;
-    let (result, lazy_refs) = parser.into_dynamic_function_program(expected_body_open);
-    drop(lazy_refs);
+    let mut parser = Parser::new_with_scratch(source, atoms, false, false, arena, lazy_refs.take())
+        .map_err(PError::into_inner)?;
+    parser.proposals = opts.proposals;
+    parser.skip_lazy_refs = opts.skip_lazy_refs;
+    parser.skip_lazy_blocks = opts.skip_lazy_refs;
+    let (result, refs) =
+        parser.into_dynamic_function_program_kind(opts.expected_body_open, opts.kind);
+    *lazy_refs = refs;
     result.map_err(PError::into_inner)
 }
 
@@ -498,11 +525,32 @@ impl<'a> Parser<'a> {
         (Ok(program), lazy_refs)
     }
 
-    fn parse_dynamic_function_body(&mut self, expected_body_open: u32) -> PResult<(Range, FnId)> {
+    fn parse_dynamic_function_body(
+        &mut self,
+        expected_body_open: u32,
+        kind: DynamicFunctionKind,
+    ) -> PResult<(Range, FnId)> {
         let invalid = |span| PError::syntax("invalid function constructor source", span);
         let open_paren = self.expect_punct(Punct::LParen)?;
-        let fn_start = self.expect_kw(Kw::Function)?.start;
-        let saved = self.enter_function_scope(ScopeEnter::new(false, false, false));
+        let fn_start = if kind.is_async() {
+            if !self.at_contextual("async") {
+                return Err(invalid(self.cur.span));
+            }
+            let start = self.cur.span.start;
+            self.bump()?;
+            self.expect_kw(Kw::Function)?;
+            start
+        } else {
+            self.expect_kw(Kw::Function)?.start
+        };
+        if kind.is_generator() {
+            self.expect_punct(Punct::Star)?;
+        }
+        let saved = self.enter_function_scope(ScopeEnter::new(
+            false,
+            kind.is_async(),
+            kind.is_generator(),
+        ));
         let params = self.parse_formal_parameters()?;
         if !self.at_punct(Punct::LBrace) || self.cur.span.start != expected_body_open {
             return Err(invalid(self.cur.span));
@@ -522,8 +570,8 @@ impl<'a> Parser<'a> {
                 body: body_range,
                 expr_body: ExprId::NONE,
                 strict: final_strict,
-                is_async: false,
-                is_generator: false,
+                is_async: kind.is_async(),
+                is_generator: kind.is_generator(),
                 kind: FunctionKind::Expression,
                 span: fn_span,
                 lazy_allowed: true,
@@ -532,6 +580,9 @@ impl<'a> Parser<'a> {
             },
             saved,
         );
+        if let Some(error) = self.take_pending_scope_error() {
+            return Err(error);
+        }
         if self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE {
             self.arena.functions[func.0 as usize]
                 .lazy
@@ -552,11 +603,12 @@ impl<'a> Parser<'a> {
         Ok((body, func))
     }
 
-    fn into_dynamic_function_program(
+    fn into_dynamic_function_program_kind(
         mut self,
         expected_body_open: u32,
+        kind: DynamicFunctionKind,
     ) -> (PResult<(Program, FnId)>, Option<Box<LazyRefs>>) {
-        let (body, func) = match self.parse_dynamic_function_body(expected_body_open) {
+        let (body, func) = match self.parse_dynamic_function_body(expected_body_open, kind) {
             Ok(parsed) => parsed,
             Err(err) => return (Err(err), self.lazy_refs),
         };
@@ -801,10 +853,11 @@ impl<'a> Parser<'a> {
     pub(crate) fn at_ident(&self) -> bool {
         self.cur.kind.is_ident()
     }
+    #[inline]
     pub(crate) fn at_contextual(&self, name: &str) -> bool {
-        self.cur.kind == TokenKind::Ident && self.slice(self.cur.span) == name
+        self.cur.kind == TokenKind::Ident && self.span_bytes(self.cur.span) == name.as_bytes()
     }
-    /// Whether the current token is the contextual keyword `async`, checked without a compare.
+    /// Whether the current token is the contextual keyword `async`, usually without a compare.
     #[inline]
     pub(crate) fn at_async_keyword(&self) -> bool {
         let span = self.cur.span;
@@ -812,19 +865,20 @@ impl<'a> Parser<'a> {
             && self.source.as_bytes().get(span.start as usize) == Some(&b'a')
             && self.at_contextual("async")
     }
+    /// The source bytes of a span, with a bounds check only, for comparing against fixed words.
+    #[inline]
+    pub(crate) fn span_bytes(&self, span: Span) -> &'a [u8] {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        self.source.as_bytes().get(start..end).unwrap_or(&[])
+    }
     #[inline(always)]
-    #[allow(
-        unsafe_code,
-        reason = "unchecked UTF-8 slice on lexer-validated byte span"
-    )]
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         let start = span.start as usize;
         let end = span.end as usize;
         debug_assert!(start <= end && end <= self.source.len());
         debug_assert!(self.source.is_char_boundary(start) && self.source.is_char_boundary(end));
-        // SAFETY: `source.len() <= u32::MAX` (`lazy_state.rs`) and lexer steps, seeks, and
-        // sub-spans advance only by UTF-8 chars or ASCII delimiters, keeping UTF-8 bounds valid.
-        unsafe { self.source.get_unchecked(start..end) }
+        &self.source[start..end]
     }
     #[inline]
     pub(crate) fn eat_punct(&mut self, p: Punct) -> PResult<bool> {

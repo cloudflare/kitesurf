@@ -9,6 +9,7 @@
 import { retryWhenIoAllowed } from "./defer-shim.ts";
 import { nativeClearTimeout, nativeSetTimeout } from "./native-scheduling.ts";
 import { ksEventCtors, state } from "./state.ts";
+import { nativeDateNow } from "./internals.ts";
 
 const TICK_MS = 16;
 
@@ -124,7 +125,7 @@ function drainTick(): void {
   )
     return;
 
-  const now = Date.now();
+  const now = nativeDateNow();
   const sampleDue = now >= sampleDueAt;
   if (armedSinceSchedule && deferredTicks < MAX_DEFERRED_TICKS) {
     let pending = false;

@@ -15,10 +15,17 @@ use crate::vm::ops::string_compare_work;
 
 use super::{StrView, compare_views, str_cmp, string_view};
 
-pub(super) enum SortKey {
+/// Longest primitive text kept inline in a key; longer text (BigInt) copies into a String.
+const INLINE_KEY: usize = 24;
+
+pub(crate) enum SortKey {
     /// A flattened string handle next to the code unit count its comparisons charge for.
     Str(StringId, u32),
     Owned(String),
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_KEY],
+    },
     Undefined,
     Hole,
 }
@@ -26,9 +33,40 @@ pub(super) enum SortKey {
 impl SortKey {
     fn rank(&self) -> u8 {
         match self {
-            Self::Str(..) | Self::Owned(_) => 0,
+            Self::Str(..) | Self::Owned(_) | Self::Inline { .. } => 0,
             Self::Undefined => 1,
             Self::Hole => 2,
+        }
+    }
+
+    /// Keeps short ASCII text inline and copies longer text into a String.
+    pub(crate) fn text(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        if text.is_ascii() && bytes.len() <= INLINE_KEY {
+            let mut inline = [0u8; INLINE_KEY];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            return Self::Inline {
+                len: bytes.len() as u8,
+                bytes: inline,
+            };
+        }
+        Self::Owned(text.to_owned())
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Owned(text) => Some(text),
+            Self::Inline { len, bytes } => core::str::from_utf8(&bytes[..usize::from(*len)]).ok(),
+            _ => None,
+        }
+    }
+
+    fn text_len(&self) -> u32 {
+        match self {
+            Self::Str(_, len) => *len,
+            Self::Owned(text) => owned_len(text),
+            Self::Inline { len, .. } => u32::from(*len),
+            _ => 0,
         }
     }
 }
@@ -110,7 +148,7 @@ fn short_string_order(keys: &[SortKey], vm: &Vm) -> Option<Vec<usize>> {
     }))
 }
 
-pub(super) fn sort_with_keys<T: Copy>(
+pub(crate) fn sort_with_keys<T: Copy>(
     values: &mut [T],
     keys: &[SortKey],
     vm: &mut Vm,
@@ -141,6 +179,21 @@ fn string_len(strings: &StringArena, id: StringId) -> u32 {
     string_view(strings, id).map_or_else(|| strings.len(id), view_len)
 }
 
+/// Flattens a string used as a sort key, charging the work a rope of its length costs.
+pub(crate) fn flatten_sort_string(vm: &mut Vm, id: StringId) -> Result<u32, JsError> {
+    if vm
+        .heap
+        .strings
+        .get(id)
+        .is_some_and(|data| data.has_children())
+    {
+        let len = vm.heap.strings.len(id);
+        vm.charge_work(u64::from(len).max(1))?;
+    }
+    vm.heap.strings.flatten(id);
+    Ok(string_len(&vm.heap.strings, id))
+}
+
 fn compare_str_owned(strings: &StringArena, id: StringId, owned: &str) -> Ordering {
     if let Some(view) = string_view(strings, id) {
         return compare_views(view, StrView::Latin1(owned.as_bytes()));
@@ -163,24 +216,15 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Orde
     if left_rank != right_rank {
         return Ok(left_rank.cmp(&right_rank));
     }
-    let work = {
-        match (left, right) {
-            (SortKey::Str(a, la), SortKey::Str(b, lb)) => {
-                if a == b {
-                    return Ok(Ordering::Equal);
-                }
-                string_compare_work(*la, *lb)
-            }
-            (SortKey::Str(_, la), SortKey::Owned(b)) => string_compare_work(*la, owned_len(b)),
-            (SortKey::Owned(a), SortKey::Str(_, lb)) => string_compare_work(owned_len(a), *lb),
-            (SortKey::Owned(a), SortKey::Owned(b)) => {
-                if a == b {
-                    return Ok(Ordering::Equal);
-                }
-                string_compare_work(owned_len(a), owned_len(b))
-            }
-            _ => 0,
-        }
+    if matches!((left, right), (SortKey::Str(a, _), SortKey::Str(b, _)) if a == b) {
+        return Ok(Ordering::Equal);
+    }
+    if matches!((left, right), (SortKey::Owned(a), SortKey::Owned(b)) if a == b) {
+        return Ok(Ordering::Equal);
+    }
+    let work = match (left, right) {
+        (SortKey::Str(_, la), SortKey::Str(_, lb)) => string_compare_work(*la, *lb),
+        _ => string_compare_work(left.text_len(), right.text_len()),
     };
     if work > 0 {
         vm.charge_work(work)?;
@@ -188,14 +232,22 @@ fn compare_lex_keys(left: &SortKey, right: &SortKey, vm: &mut Vm) -> Result<Orde
     let strings = &vm.heap.strings;
     Ok(match (left, right) {
         (SortKey::Str(a, _), SortKey::Str(b, _)) => str_cmp(strings, *a, *b),
-        (SortKey::Str(a, _), SortKey::Owned(b)) => compare_str_owned(strings, *a, b),
-        (SortKey::Owned(a), SortKey::Str(b, _)) => compare_str_owned(strings, *b, a).reverse(),
-        (SortKey::Owned(a), SortKey::Owned(b)) => a.as_bytes().cmp(b.as_bytes()),
-        _ => Ordering::Equal,
+        (SortKey::Str(a, _), other) => match other.as_str() {
+            Some(text) => compare_str_owned(strings, *a, text),
+            None => Ordering::Equal,
+        },
+        (other, SortKey::Str(b, _)) => match other.as_str() {
+            Some(text) => compare_str_owned(strings, *b, text).reverse(),
+            None => Ordering::Equal,
+        },
+        _ => match (left.as_str(), right.as_str()) {
+            (Some(a), Some(b)) => a.as_bytes().cmp(b.as_bytes()),
+            _ => Ordering::Equal,
+        },
     })
 }
 
-pub(super) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
+pub(crate) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsError> {
     if value.is_empty() {
         return Ok(Some(SortKey::Hole));
     }
@@ -203,33 +255,21 @@ pub(super) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsEr
         return Ok(Some(SortKey::Undefined));
     }
     if let Some(id) = value.as_string() {
-        let pending = vm
-            .heap
-            .strings
-            .get(id)
-            .is_some_and(|data| data.has_children());
-        if pending {
-            let len = vm.heap.strings.len(id);
-            vm.charge_work(u64::from(len).max(1))?;
-        }
-        vm.heap.strings.flatten(id);
-        let len = string_len(&vm.heap.strings, id);
-        return Ok(Some(SortKey::Str(id, len)));
+        return Ok(Some(SortKey::Str(id, flatten_sort_string(vm, id)?)));
     }
     if let Some(integer) = value.as_i32() {
-        return Ok(Some(SortKey::Owned(integer.to_string())));
+        let mut buffer = ryu_js::Buffer::new();
+        return Ok(Some(SortKey::text(buffer.format(f64::from(integer)))));
     }
     if value.is_f64() {
         let mut buffer = ryu_js::Buffer::new();
-        let text = buffer.format(value.as_f64_unchecked()).to_owned();
-        return Ok(Some(SortKey::Owned(text)));
+        return Ok(Some(SortKey::text(buffer.format(value.as_f64_unchecked()))));
     }
     if let Some(flag) = value.as_bool() {
-        let text = if flag { "true" } else { "false" }.to_owned();
-        return Ok(Some(SortKey::Owned(text)));
+        return Ok(Some(SortKey::text(if flag { "true" } else { "false" })));
     }
     if value.is_null() {
-        return Ok(Some(SortKey::Owned("null".to_owned())));
+        return Ok(Some(SortKey::text("null")));
     }
     if let Some(id) = value.as_bigint() {
         let Some(big) = vm.heap.bigint(id) else {
@@ -238,7 +278,7 @@ pub(super) fn lex_key(value: Value, vm: &mut Vm) -> Result<Option<SortKey>, JsEr
                 "bigint handle is not live",
             ));
         };
-        return Ok(Some(SortKey::Owned(big.to_string())));
+        return Ok(Some(SortKey::text(&big.to_string())));
     }
     Ok(None)
 }

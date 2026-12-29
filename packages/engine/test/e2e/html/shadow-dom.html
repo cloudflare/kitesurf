@@ -14,7 +14,7 @@ https://opensource.org/licenses/Apache-2.0
   // Incremental recording: a throw keeps everything computed so
   // far, plus the error itself, visible to the e2e assertions.
   const out = {};
-  globalThis.__ks_shadow = out;
+  globalThis.__test_shadow = out;
   try {
     const host = document.getElementById("host");
     const root = host.attachShadow({ mode: "open" });

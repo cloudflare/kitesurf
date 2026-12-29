@@ -16,10 +16,10 @@ use super::{Parser, ScopeEnter};
 use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
+use crate::small_map::SmallMap;
 
 #[derive(Clone, Copy)]
 struct PrivateEntry {
-    atom: Atom,
     accessor_bits: u8,
     is_static: bool,
 }
@@ -104,7 +104,7 @@ impl Parser<'_> {
         let mut write = priv_mark;
         for read in priv_mark..self.private_uses.len() {
             let entry = self.private_uses[read];
-            if !state.private_names.iter().any(|decl| decl.atom == entry.0) {
+            if !state.private_names.contains_key(&entry.0) {
                 self.private_uses[write] = entry;
                 write += 1;
             }
@@ -326,10 +326,7 @@ impl Parser<'_> {
         is_static: bool,
         span: Span,
     ) -> Result<(), JsError> {
-        for entry in &mut state.private_names {
-            if entry.atom != atom {
-                continue;
-            }
+        if let Some(entry) = state.private_names.get_mut(&atom) {
             let pair =
                 (entry.accessor_bits == 2 && bits == 4) || (entry.accessor_bits == 4 && bits == 2);
             if pair && entry.is_static == is_static {
@@ -342,11 +339,13 @@ impl Parser<'_> {
                 span,
             ));
         }
-        state.private_names.push(PrivateEntry {
+        state.private_names.insert(
             atom,
-            accessor_bits: bits,
-            is_static,
-        });
+            PrivateEntry {
+                accessor_bits: bits,
+                is_static,
+            },
+        );
         Ok(())
     }
 
@@ -416,5 +415,5 @@ impl Parser<'_> {
 struct ClassElementState {
     derived: bool,
     has_constructor: bool,
-    private_names: Vec<PrivateEntry>,
+    private_names: SmallMap<Atom, PrivateEntry>,
 }

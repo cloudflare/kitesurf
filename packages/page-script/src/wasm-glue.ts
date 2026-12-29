@@ -47,6 +47,9 @@ export declare function ks_eval_page(src: string): unknown;
 export declare function ks_eval_page_at(src: string, url: string): unknown;
 export declare function ks_run_page_jobs(): void;
 
+export declare function ks_bridge_enter_reaction(): void;
+export declare function ks_bridge_exit_reaction(): void;
+
 export declare function font_families_json(): string;
 
 export declare function ks_import(
@@ -178,6 +181,9 @@ export declare function __setOnTerminated(fn: (err: unknown) => void): void;
 // Wraps the native Proxy constructor so the bridge can tell which objects the page made; the
 // BRIDGE_GLUE template in scripts/bridge-glue.mjs adds it to the glue.
 export declare function __ks_wrap_proxy_constructor(NativeProxy: typeof Proxy): typeof Proxy;
+
+// Records the engine's own replacement as the expected original for a language global.
+export declare function __ks_bridge_record_language_original(name: string, value: unknown): void;
 
 export declare function set_ks_tracing(enabled: boolean): void;
 export declare function set_ks_trace_parent(spanIdHex: string): void;

@@ -611,6 +611,46 @@ console.log("[build-wasm] post-pass: capture the built-ins that imports call");
   }
 }
 
+// Capture TextDecoder/TextEncoder originals; page JS shares their prototypes.
+console.log("[build-wasm] post-pass: lock TextDecoder and TextEncoder instances");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// TEXT-CODEC-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else if (!/new TextDecoder\(/.test(original) || !/new TextEncoder\(/.test(original)) {
+    console.error("[build-wasm] FATAL: no TextDecoder/TextEncoder creation in glue");
+    process.exit(1);
+  } else {
+    const replaced = original
+      .replace(/new TextDecoder\(/g, "__ksNewDecoder(")
+      .replace(/new TextEncoder\(/g, "__ksNewEncoder(");
+    const preamble =
+      "// TEXT-CODEC-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "const __ksCodecApply = Reflect.apply, __ksCodecDefine = Object.defineProperty;\n" +
+      "const __ksDecoder = TextDecoder, __ksDecoderDecode = TextDecoder.prototype.decode;\n" +
+      "const __ksEncoder = TextEncoder, __ksEncoderEncode = TextEncoder.prototype.encode;\n" +
+      "const __ksEncoderEncodeInto = TextEncoder.prototype.encodeInto;\n" +
+      "function __ksLock(target, name, method) {\n" +
+      "  __ksCodecDefine(target, name, {\n" +
+      "    value: (...args) => __ksCodecApply(method, target, args),\n" +
+      "  });\n" +
+      "}\n" +
+      "function __ksNewDecoder(...args) {\n" +
+      "  const decoder = new __ksDecoder(...args);\n" +
+      '  __ksLock(decoder, "decode", __ksDecoderDecode);\n' +
+      "  return decoder;\n" +
+      "}\n" +
+      "function __ksNewEncoder() {\n" +
+      "  const encoder = new __ksEncoder();\n" +
+      '  __ksLock(encoder, "encode", __ksEncoderEncode);\n' +
+      '  if (__ksEncoderEncodeInto) __ksLock(encoder, "encodeInto", __ksEncoderEncodeInto);\n' +
+      "  return encoder;\n" +
+      "}\n";
+    writeFileSync(gluePath, preamble + replaced);
+  }
+}
+
 console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
 const glue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
 // The page isolate loads this copy beside the page's own scripts.

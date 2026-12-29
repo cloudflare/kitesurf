@@ -593,6 +593,7 @@ impl<'a> Compiler<'a> {
 
     #[optimize(size)]
     pub(crate) fn emit_bigint(&mut self, dst: u8, id: StrId, span: Span) -> Result<(), JsError> {
+        use crate::builtins::bigint_ops;
         let text = self.strings.to_lossy_string(id);
         let cleaned = text.trim_end_matches('n');
         let (radix, digits) = if let Some(rest) = cleaned
@@ -614,12 +615,7 @@ impl<'a> Compiler<'a> {
             (10, cleaned)
         };
         let value = crate::bigint::BigInt::try_parse_bytes(digits.as_bytes(), radix)
-            .map_err(|_| {
-                JsError::new(
-                    crate::error::ErrorKind::RangeError,
-                    "Maximum BigInt size exceeded",
-                )
-            })?
+            .map_err(|_| bigint_ops::overflow_error())?
             .unwrap_or_default();
         let handle = self.heap.alloc_bigint(value);
         let packed = Value::from_bigint(handle);

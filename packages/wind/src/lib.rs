@@ -21,6 +21,7 @@ pub mod cold_store;
 mod counters;
 pub mod error;
 pub mod gc;
+pub(crate) mod hash;
 pub mod heap;
 pub mod host;
 pub mod host_abi;
@@ -42,9 +43,6 @@ use crate::vm::Vm;
 
 pub use crate::realm::{Intrinsics, Realm, RealmOptions, RealmSnapshot as Snapshot};
 
-/// Upper bound on microtasks drained after one standalone script evaluation.
-const MAX_MICROTASK_STEPS: usize = 4096;
-
 /// Default embedder hooks for standalone execution.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultHost;
@@ -65,7 +63,7 @@ pub fn finish_job(
 ) -> Result<usize, JsError> {
     vm.with_root(result, |vm| {
         let steps = builtins::promise::drain_microtasks(vm, host, limit)?;
-        if steps >= limit || !vm.frames.is_empty() {
+        if steps >= limit || !vm.no_call_active() {
             return Ok(steps);
         }
         vm.end_job();
@@ -130,7 +128,7 @@ impl<T> Drop for Cold<T> {
 /// Script evaluation engine backed by one realm.
 pub struct Engine {
     realm: Cold<Realm>,
-    host: Cold<DefaultHost>,
+    host: Cold<crate::host::SeededHost>,
 }
 
 impl Engine {
@@ -138,12 +136,10 @@ impl Engine {
     pub fn new() -> Result<Self, JsError> {
         Self::with_options(crate::realm::RealmOptions::default())
     }
-
-    /// Creates an engine with the given realm options.
     pub fn with_options(options: crate::realm::RealmOptions) -> Result<Self, JsError> {
         Ok(Self {
             realm: Cold::new(Realm::with_options(options)?),
-            host: Cold::new(DefaultHost),
+            host: Cold::new(crate::host::SeededHost::new()),
         })
     }
 
@@ -151,7 +147,7 @@ impl Engine {
     pub fn from_snapshot(snapshot: &RealmSnapshot) -> Self {
         Self {
             realm: Cold::new(snapshot.instantiate()),
-            host: Cold::new(DefaultHost),
+            host: Cold::new(crate::host::SeededHost::new()),
         }
     }
 
@@ -165,12 +161,7 @@ impl Engine {
     /// Evaluates `src` and formats its completion value with ECMAScript `ToString`.
     pub fn eval_script(&mut self, src: &str) -> Result<String, JsError> {
         let value = self.eval_value(src)?;
-        finish_job(
-            &mut self.realm.vm,
-            &mut *self.host,
-            value,
-            MAX_MICROTASK_STEPS,
-        )?;
+        finish_job(&mut self.realm.vm, &mut *self.host, value, usize::MAX)?;
         if let Some(int) = value.as_i32() {
             return Ok(int.to_string());
         }
@@ -217,6 +208,7 @@ pub(crate) use small_map::SmallMap;
 pub use atom::{Atom, AtomTable};
 pub use error::{ErrorKind, JsError, Span};
 pub use gc::{collect, GcStats, GrayGraphSnapshot, RootScope, RootStack};
+pub use hash::set_seed_source;
 pub use heap::{
     Arena, ElementsArena, ElementsKind, Heap, ObjHeader, ObjectKind, SlabClass, SparseElements,
 };

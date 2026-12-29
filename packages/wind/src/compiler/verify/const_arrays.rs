@@ -208,17 +208,15 @@ pub(super) fn verify_switch(
     }
     for (offset, &word) in table.iter().enumerate() {
         let jump_pc = pc + 2 + offset;
-        let target = (jump_pc as i64) + 1 + i64::from(decode_sjx(word));
-        if target < 0 {
-            let mut message = String::with_capacity(64);
+        let delta = decode_sjx(word);
+        if delta < 0 {
+            let mut message = String::with_capacity(56);
             message.push_str("switch jump at pc ");
             push_u64(&mut message, jump_pc as u64);
-            message.push_str(" targets ");
-            message.push('-');
-            push_u64(&mut message, target.unsigned_abs());
+            message.push_str(" is not forward");
             return Err(invalid(message));
         }
-        jumps_list.push((jump_pc, target));
+        jumps_list.push((jump_pc, (jump_pc as i64) + 1 + i64::from(delta)));
     }
     Ok(())
 }

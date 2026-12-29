@@ -6,10 +6,10 @@
 
 use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::{
-    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, Field, Host, ResolvedOptions, add_method,
+    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, Field, Host, Receiver, ResolvedOptions, add_method,
     canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
-    install_intl_class, join_fields, options_object_strict, receiver_for_call, requested_parts,
-    tables, valid_type_value,
+    install_intl_class, join_fields, options_object_strict, requested_parts, tables,
+    valid_type_value, with_receiver,
 };
 use crate::builtins::{R, arg, err, sval, to_text, with_roots};
 use crate::error::ErrorKind;
@@ -17,7 +17,18 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = receiver_for_call(vm, host, this, display_names_ctor, "DisplayNames", false)?;
+    with_receiver(
+        vm,
+        host,
+        this,
+        display_names_ctor,
+        "DisplayNames",
+        false,
+        |vm, host, receiver| display_names_init(vm, host, receiver, args),
+    )
+}
+
+fn display_names_init(vm: &mut Vm, host: Host<'_>, receiver: Receiver, args: &[Value]) -> R<Value> {
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
     locale_matcher(vm, host, options)?;

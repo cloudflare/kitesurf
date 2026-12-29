@@ -81,6 +81,26 @@ pub enum PendingCompletion {
     Return(Value),
 }
 
+/// Typed index into `Vm::cold_frames`, guaranteed strictly below the `u16::MAX` sentinel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ColdFrameId(u16);
+
+impl ColdFrameId {
+    #[inline(always)]
+    pub(crate) const fn new(index: u16) -> Option<Self> {
+        if index == u16::MAX {
+            None
+        } else {
+            Some(Self(index))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
 /// Cold per-frame state kept out of ordinary call paths.
 #[derive(Clone, Debug)]
 pub struct CallFrameCold {
@@ -88,6 +108,7 @@ pub struct CallFrameCold {
     pub arguments_obj: Option<ObjectId>,
     pub dynamic_env: Option<ObjectId>,
     pub pending_completion: Option<PendingCompletion>,
+    pub(crate) occupied: bool,
 }
 
 impl CallFrameCold {
@@ -98,6 +119,7 @@ impl CallFrameCold {
             arguments_obj: None,
             dynamic_env: None,
             pending_completion: None,
+            occupied: false,
         }
     }
 }

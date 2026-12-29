@@ -14,6 +14,7 @@ import { getInternalState } from "./internal-state.js";
 import { packResult } from "./pack.ts";
 import { ksGlobal, state } from "./state.ts";
 import { sanitizeCdpNodeTree } from "./cdp-nodes.ts";
+import { nativeDateNow } from "./internals.ts";
 
 const CONSOLE_BUFFER_CAP = 1000;
 
@@ -38,7 +39,7 @@ export function pushConsole(level: ConsoleLevel, args: ArrayLike<unknown>): void
       __consoleBuffer.push({
         level: "warn",
         args: [__captureArg("[kitesurf] console buffer full; dropping oldest entries")],
-        timestamp: Date.now(),
+        timestamp: nativeDateNow(),
       });
     }
     __consoleBuffer.shift();
@@ -50,7 +51,7 @@ export function pushConsole(level: ConsoleLevel, args: ArrayLike<unknown>): void
   __consoleBuffer.push({
     level,
     args: captured,
-    timestamp: Date.now(),
+    timestamp: nativeDateNow(),
   });
 }
 

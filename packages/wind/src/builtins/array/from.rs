@@ -8,6 +8,10 @@ use super::*;
 use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
+/// Native stack units array-like collection charges while it runs page code. One unit is the
+/// guarded call's own; the rest is added to the budget so nested calls keep their own price.
+pub(crate) const ARRAY_LIKE_WEIGHT: u32 = 3;
+
 pub(super) fn array_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -27,7 +31,7 @@ pub(super) fn array_from(
     }
     let this_arg = arg(args, 2);
     let plain_target =
-        this.as_object() == vm.intrinsics.array_ctor || !value_is_constructor(vm, this);
+        this.as_object() == vm.intrinsics.array_ctor || !value_is_constructor(vm, this)?;
     if mapfn.is_undefined() && plain_target {
         if can_collect_plain(vm, items) {
             let collected = with_roots(vm, |vm| {
@@ -62,7 +66,7 @@ pub(super) fn array_from(
         }
         if !method.is_nullish() {
             vm.root_temp(method);
-            let target = if value_is_constructor(vm, this) {
+            let target = if value_is_constructor(vm, this)? {
                 construct_value_inner(vm, host, this, &[])?
             } else {
                 array_with_len(vm, 0)?
@@ -306,7 +310,7 @@ fn construct_with_len(
     this: Value,
     len: u64,
 ) -> R<Value> {
-    if value_is_constructor(vm, this) {
+    if value_is_constructor(vm, this)? {
         return construct_value_inner(vm, host, this, &[Value::from_number(len as f64)]);
     }
     let len = u32::try_from(len).map_err(|_| err(ErrorKind::RangeError, "Invalid array length"))?;
@@ -325,7 +329,14 @@ fn with_mapper<T>(
     let mut out = None;
     with_callback_dyn(vm, host, mapfn, this_arg, &mut |vm, host, mapper| {
         if let Some(run) = body.take() {
-            out = Some(run(vm, host, (!mapfn.is_undefined()).then_some(mapper))?);
+            if mapfn.is_undefined() {
+                out = Some(run(vm, host, None)?);
+            } else {
+                let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 2) else {
+                    return Err(err(ErrorKind::RangeError, "Maximum call stack size exceeded"));
+                };
+                out = Some(run(&mut *guard.vm, host, Some(mapper))?);
+            }
         }
         Ok(())
     })?;
@@ -382,6 +393,11 @@ fn from_iterable_loop(
     })
 }
 
+fn with_array_like_weight<T>(vm: &mut Vm, run: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
+    let guard = crate::vm::StackWeightGuard::enter(vm, ARRAY_LIKE_WEIGHT - 1);
+    run(&mut *guard.vm)
+}
+
 #[optimize(size)]
 fn from_array_like(
     vm: &mut Vm,
@@ -391,16 +407,13 @@ fn from_array_like(
     this_arg: Value,
     this: Value,
 ) -> R<Value> {
-    let len = length_of(vm, host, items)?;
-    if len > MAX_ARRAY_MATERIALIZE_LEN {
-        return Err(err(ErrorKind::RangeError, "Invalid array length"));
-    }
+    let len = with_array_like_weight(vm, |vm| length_of(vm, host, items))?;
     let target = construct_with_len(vm, host, this, len)?;
     vm.root_temp(target);
     with_mapper(vm, host, mapfn, this_arg, |vm, host, mapper| {
         for index in 0..len {
             let roots = vm.heap.roots.len();
-            let value = value_at(vm, host, items, index)?;
+            let value = with_array_like_weight(vm, |vm| value_at(vm, host, items, index))?;
             store_mapped(vm, host, mapper, target, index, value)?;
             vm.heap.roots.truncate(roots);
         }
@@ -452,6 +465,84 @@ mod tests {
                 .expect("define length"),
             "4294967295"
         );
+    }
+
+    #[test]
+    fn array_from_array_like_charges_native_stack_units() {
+        use crate::DefaultHost;
+        use crate::error::JsError;
+        use crate::host::HostHooks;
+        use crate::realm::Realm;
+        use crate::value::Value;
+        use crate::vm::{NativeFnPtr, Vm};
+        fn probe(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            Ok(Value::from_i32(vm.stack_weight as i32))
+        }
+        let mut realm = Realm::new().expect("realm");
+        let mut host = DefaultHost;
+        let atom = realm.vm.intern("probe");
+        let value = realm.vm.register_native(atom, probe as NativeFnPtr);
+        realm.vm.declare_global(atom, value, true);
+        let source = r#"
+            globalThis.__w = 0;
+            const o = { length: { valueOf: function () { globalThis.__w = probe(); return 0; } } };
+            Array.from(o);
+            globalThis.__w + ":" + probe()
+        "#;
+        let value = realm.vm.eval_source(source, &mut host).expect("eval");
+        let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+            .expect("string value");
+        let text = realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(text.as_string().expect("string"));
+        assert_eq!(text, format!("{}:0", super::ARRAY_LIKE_WEIGHT));
+    }
+
+    #[test]
+    fn array_from_iterable_and_packed_array_charge_only_their_own_guards() {
+        use crate::DefaultHost;
+        use crate::error::JsError;
+        use crate::host::HostHooks;
+        use crate::realm::Realm;
+        use crate::value::Value;
+        use crate::vm::{NativeFnPtr, Vm};
+        fn probe(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            Ok(Value::from_i32(vm.stack_weight as i32))
+        }
+        let mut realm = Realm::new().expect("realm");
+        let mut host = DefaultHost;
+        let atom = realm.vm.intern("probe");
+        let value = realm.vm.register_native(atom, probe as NativeFnPtr);
+        realm.vm.declare_global(atom, value, true);
+        let source = r#"
+            globalThis.__w = 0;
+            function* g() { yield 1; }
+            Array.from(g(), (x) => { globalThis.__w = probe(); return x; });
+            const iterable = globalThis.__w;
+            Array.from([1], (x) => { globalThis.__w = probe(); return x; });
+            iterable + ":" + globalThis.__w + ":" + probe()
+        "#;
+        let value = realm.vm.eval_source(source, &mut host).expect("eval");
+        let text = crate::vm::ops::to_string_value_with_host(&mut realm.vm, &mut host, value)
+            .expect("string value");
+        let text = realm
+            .vm
+            .heap
+            .strings
+            .to_rust_string_lossy(text.as_string().expect("string"));
+        assert_eq!(text, "3:3:0");
     }
 
     #[test]
@@ -549,7 +640,7 @@ mod tests {
 
     #[test]
     fn change_by_copy_rejects_huge_array_like_length() {
-        let error = crate::eval_fresh("Array.prototype.toReversed.call({ length: 4294967295 })")
+        let error = crate::eval_fresh("Array.prototype.toReversed.call({ length: 4294967296 })")
             .expect_err("huge length");
         assert_eq!(error.kind, ErrorKind::RangeError);
     }

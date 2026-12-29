@@ -10,8 +10,9 @@ use crate::compiler::bytecode::decode::sign_extend_24;
 use crate::compiler::bytecode::entry::{SCAN_EXTRA_ARGS, scan_ext};
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, CALL_ITER_NEXT, ChunkBody, ChunkFlags, CompareTest, ExtOp,
-    HAS_THROUGH_CACHE, IcKind, ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, Opcode,
-    PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind, REGEXP_REPLACE_LIT,
+    HAS_THROUGH_CACHE, IcKind, ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, NO_FAST_REG,
+    Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH, PRIM_TYPE, PRIM_TYPE_LAST, PrimKind,
+    REGEXP_REPLACE_LIT,
     REGEXP_TEST_LIT, RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE,
     SPREAD_TAIL_MODE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c,
     decode_imm8, decode_op, decode_sbx, decode_sjx,
@@ -305,9 +306,17 @@ fn verify_ext(
         }
         ExtOp::NewRegExpRegs => check_reg2(arg0 as u8, (arg0 >> 8) as u8, max)?,
         ExtOp::CloseUpvals => {
-            check_reg(arg0 as u8, max)?;
-            let wide = u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX);
-            if payload != 0 && !wide.contains(&payload) {
+            if arg0 == u16::from(NO_FAST_REG) {
+                if payload == 0 {
+                    return Err(invalid("CloseUpvals no-fast sentinel needs a wide start"));
+                }
+            } else {
+                let reg =
+                    u8::try_from(arg0).map_err(|_| invalid("CloseUpvals register out of range"))?;
+                check_reg(reg, max)?;
+            }
+            let wide_range = u32::from(WIDE_SLOT_BASE)..=u32::from(u16::MAX);
+            if payload != 0 && !wide_range.contains(&payload) {
                 return Err(invalid("CloseUpvals wide start out of range"));
             }
         }

@@ -430,6 +430,9 @@ fn brand_check(vm: &mut Vm, handle: HostHandle) -> i32 {
     let Some(verdict) = verdict else {
         return -1;
     };
+    if verdict == i32::MIN {
+        return -1;
+    }
     NID_BY_HANDLE.with(|map| {
         map.borrow_mut().insert((realm, handle.raw()), verdict);
     });
@@ -443,6 +446,9 @@ fn revalidate(vm: &mut Vm, op: u8) -> Option<u32> {
         let source = guard.source.as_mut()?;
         source.revalidate(vm, op)
     };
+    if mask == u32::MAX {
+        return None;
+    }
     DEOPT_MASK.with(|deopt| deopt.set(deopt.get() | mask));
     Some(mask)
 }

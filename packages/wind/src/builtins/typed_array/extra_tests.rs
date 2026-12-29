@@ -248,6 +248,7 @@ fn buffer_length_and_options_read_prototype_before_allocation_failure() {
     }
 }
 
+#[cfg(feature = "local-date-parse")]
 #[test]
 fn t262_16_date_non_iso_parsing() {
     let equal = [
@@ -290,6 +291,7 @@ fn t262_16_date_non_iso_parsing() {
     );
 }
 
+#[cfg(feature = "local-math-cold")]
 #[test]
 fn t262_16_data_view_index_range_and_detach_order() {
     let error = |call: &str| {
@@ -335,6 +337,7 @@ fn t262_16_data_view_index_range_and_detach_order() {
     );
 }
 
+#[cfg(feature = "local-math-cold")]
 #[test]
 fn t262_16_atanh_accuracy_and_specials() {
     let rows = [

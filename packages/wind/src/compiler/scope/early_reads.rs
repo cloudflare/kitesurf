@@ -471,6 +471,7 @@ impl Flow<'_> {
             | StmtKind::ForOf {
                 left, right, body, ..
             } => {
+                self.for_head_init(left);
                 self.expr(*right);
                 self.maybe(|flow| {
                     flow.loop_head(left);
@@ -572,6 +573,15 @@ impl Flow<'_> {
                     ExprKind::Identifier(atom) => self.write(atom),
                     _ => self.maybe(|flow| flow.expr(*target)),
                 }
+            }
+        }
+    }
+
+    /// An Annex B `for (var x = init in o)` runs `init` before the object expression.
+    fn for_head_init(&mut self, head: &ForHead) {
+        if let ForHead::Var(_, decls) = head {
+            for decl in self.arena.declarators(*decls) {
+                self.expr(decl.init);
             }
         }
     }

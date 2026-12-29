@@ -190,7 +190,7 @@ fn read_vec<T>(
     read: fn(&mut Reader<'_>) -> Result<T, JsError>,
 ) -> Result<Vec<T>, JsError> {
     let len = r.len()?;
-    let mut out = Vec::with_capacity(len.min(cap));
+    let mut out = Vec::with_capacity(len.min(cap).min(r.remaining()));
     for _ in 0..len {
         out.push(read(r)?);
     }
@@ -198,18 +198,17 @@ fn read_vec<T>(
 }
 
 #[optimize(size)]
-fn write_body(body: &ChunkBody, w: &mut Writer, stored: bool, globals: Option<&[GlobalBinding]>) {
+fn write_body_head(body: &ChunkBody, w: &mut Writer) {
     w.u32(body.name.0);
     w.u32(body.inferred_name.0);
     w.u16(body.flags.0 & !ChunkFlags::SCAN_MASK);
     w.u16(body.param_count);
     w.u16(body.length);
     w.u16(body.max_regs);
-    if stored {
-        write_stored_code(body, w, globals);
-    } else {
-        w.list(&body.code, |w, word| w.u32(*word));
-    }
+}
+
+#[optimize(size)]
+fn write_body_tail(body: &ChunkBody, w: &mut Writer, stored: bool) {
     w.list(&body.consts, |w, value| w.u64(value.to_bits()));
     w.list(body.atoms(), |w, atom| w.u32(atom.0));
     w.list(&body.ic_atoms, |w, atom| w.u32(atom.0));
@@ -271,17 +270,22 @@ fn write_body(body: &ChunkBody, w: &mut Writer, stored: bool, globals: Option<&[
 }
 
 #[optimize(size)]
-fn write_stored_code(body: &ChunkBody, w: &mut Writer, globals: Option<&[GlobalBinding]>) {
+fn write_stored_code(
+    body: &ChunkBody,
+    w: &mut Writer,
+    globals: Option<&[GlobalBinding]>,
+) -> Result<(), JsError> {
     let Some(globals) = globals else {
         w.list(&body.code, |w, word| w.u32(*word));
-        return;
+        return Ok(());
     };
-    w.u32(body.code.len() as u32);
+    let code_len = u32::try_from(body.code.len()).map_err(|_| corrupt("chunk code too long"))?;
+    w.u32(code_len);
     let mut pc = 0;
     while pc < body.code.len() {
         let word = body.code[pc];
         let words = instruction_words(word);
-        w.u32(stored_word(body, word, globals));
+        w.u32(try_stored_word(body, word, globals)?);
         for extra in 1..words {
             if let Some(&tail) = body.code.get(pc + extra) {
                 w.u32(tail);
@@ -289,22 +293,40 @@ fn write_stored_code(body: &ChunkBody, w: &mut Writer, globals: Option<&[GlobalB
         }
         pc += words;
     }
+    Ok(())
 }
 
 /// The word that name_globals leaves for word, without mutating body.
 pub(crate) fn stored_word(body: &ChunkBody, word: u32, globals: &[GlobalBinding]) -> u32 {
+    try_stored_word(body, word, globals).unwrap_or(word)
+}
+
+/// Fallible form of `stored_word` that never rewrites a global to atom zero.
+pub(crate) fn try_stored_word(
+    body: &ChunkBody,
+    word: u32,
+    globals: &[GlobalBinding],
+) -> Result<u32, JsError> {
     let (op, reg) = (decode_op(word), decode_a(word));
     if op == Opcode::SetGlobalSlot {
-        encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg))
+        Ok(encode_abx(
+            Opcode::Ext,
+            ExtOp::SetGlobalIc as u8,
+            u16::from(reg),
+        ))
     } else if op == Opcode::GetGlobalSlot {
-        let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
-        let index = body.atoms().iter().position(|&atom| Some(atom) == name);
-        match index.and_then(|index| u16::try_from(index).ok()) {
-            Some(index) => encode_abx(Opcode::GetGlobalIc, reg, index),
-            None => word,
-        }
+        let binding = globals
+            .get(usize::from(decode_bx(word)))
+            .ok_or_else(|| corrupt("global slot out of range"))?;
+        let index = body
+            .atoms()
+            .iter()
+            .position(|&atom| atom == binding.atom)
+            .ok_or_else(|| corrupt("global atom missing from chunk"))?;
+        let index = u16::try_from(index).map_err(|_| corrupt("global atom index out of range"))?;
+        Ok(encode_abx(Opcode::GetGlobalIc, reg, index))
     } else {
-        word
+        Ok(word)
     }
 }
 
@@ -503,20 +525,28 @@ fn write_spans(spans: &SpanTable, index: &[Checkpoint], w: &mut Writer) {
 /// Serializes `body` deterministically with header and length.
 #[optimize(size)]
 pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
-    serialize(body, false, None)
+    let mut payload = Writer::new(1024);
+    write_body_head(body, &mut payload);
+    payload.list(&body.code, |w, word| w.u32(*word));
+    write_body_tail(body, &mut payload, false);
+    wrap_payload(payload.out)
 }
 
 /// Serializes `body` as stored code with cleared caches and optionally named globals.
 #[optimize(size)]
-fn serialize_store(body: &ChunkBody, globals: Option<&[GlobalBinding]>) -> Vec<u8> {
-    serialize(body, true, globals)
+fn serialize_store(
+    body: &ChunkBody,
+    globals: Option<&[GlobalBinding]>,
+) -> Result<Vec<u8>, JsError> {
+    let mut payload = Writer::new(1024);
+    write_body_head(body, &mut payload);
+    write_stored_code(body, &mut payload, globals)?;
+    write_body_tail(body, &mut payload, true);
+    Ok(wrap_payload(payload.out))
 }
 
 #[optimize(size)]
-fn serialize(body: &ChunkBody, stored: bool, globals: Option<&[GlobalBinding]>) -> Vec<u8> {
-    let mut payload = Writer::new(1024);
-    write_body(body, &mut payload, stored, globals);
-    let payload_bytes = payload.out;
+fn wrap_payload(payload_bytes: Vec<u8>) -> Vec<u8> {
     let mut out = Writer::new(payload_bytes.len() + 10);
     out.slice(MAGIC);
     out.u16(SWAP_VERSION);
@@ -725,7 +755,9 @@ pub(crate) fn evict_chunk_named(
     {
         return Ok(false);
     }
-    let bytes = serialize_store(body, globals);
+    let Ok(bytes) = serialize_store(body, globals) else {
+        return Ok(false);
+    };
     if bytes.len() < store.min_bytes() {
         return Ok(false);
     }
@@ -951,5 +983,57 @@ mod tests {
         assert!(read_const_array(&mut Reader::new(&empty), max).is_err());
 
         assert!(read_const_array(&mut Reader::new(&[9u8]), max).is_err());
+    }
+
+    #[test]
+    fn large_chunks_round_trip_past_read_vec_caps() {
+        let code = vec![encode_abx(Opcode::LoadSmi, 0, 0); 70_000];
+        let consts = vec![Value::from_i32(3); 70_000];
+        let upvalues = vec![
+            UpvalueDesc {
+                is_local: true,
+                index: 1,
+            };
+            5_000
+        ];
+        let body = ChunkBody {
+            code: code.into_boxed_slice(),
+            consts,
+            upvalues,
+            ..ChunkBody::default()
+        };
+        let decoded = deserialize_chunk(&serialize_chunk(&body)).expect("large chunk");
+        assert_eq!(decoded.code.len(), 70_000);
+        assert_eq!(decoded.consts.len(), 70_000);
+        assert_eq!(decoded.upvalues.len(), 5_000);
+    }
+
+    #[test]
+    fn stored_word_reports_missing_global_atoms_instead_of_zero() {
+        let word = encode_abx(Opcode::GetGlobalSlot, 1, 0);
+        let globals = [GlobalBinding::new(Atom(9), Value::UNDEFINED, true)];
+        let missing = ChunkBody {
+            code: Box::from([word]),
+            ..ChunkBody::default()
+        };
+        assert!(try_stored_word(&missing, word, &globals).is_err());
+        assert_eq!(stored_word(&missing, word, &globals), word);
+        let mut named = ChunkBody {
+            code: Box::from([word]),
+            ..ChunkBody::default()
+        };
+        named.cold = ChunkBody::pack_cold(
+            vec![Atom(9)],
+            Box::default(),
+            Vec::new(),
+            Box::default(),
+            Box::default(),
+            0,
+        );
+        assert_eq!(
+            try_stored_word(&named, word, &globals).expect("named global"),
+            encode_abx(Opcode::GetGlobalIc, 1, 0)
+        );
+        assert!(try_stored_word(&named, word, &[]).is_err());
     }
 }

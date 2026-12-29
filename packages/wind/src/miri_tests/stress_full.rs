@@ -140,10 +140,8 @@ fn full_callbacks() {
     assert!(engine.realm().vm.heap.gc_count() > gc_before);
 }
 
-#[test]
-fn full_generators() {
+fn generators_engine(store: Arc<MemStore>, full_at: &'static [u32]) -> Engine {
     let mut engine = Engine::new().expect("engine");
-    let store = Arc::new(MemStore::default());
     {
         let vm = &mut engine.realm_mut().vm;
         vm.set_code_store(store.clone());
@@ -151,7 +149,23 @@ fn full_generators() {
         declare_native(vm, "drainJobs", native_drain_jobs);
         declare_native(vm, "drainBoom", native_drain_boom);
     }
-    reset_stress(0, 0, &[5, 14, 24], Some(store));
+    reset_stress(0, 0, full_at, Some(store));
+    engine
+}
+
+fn eval_poisoned(engine: &mut Engine, source: &str) {
+    let err = engine
+        .eval_script(source)
+        .expect_err("a poisoned engine must refuse the script");
+    assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+    assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE);
+    assert!(engine.realm().vm.is_poisoned());
+}
+
+#[test]
+fn full_generators() {
+    let store = Arc::new(MemStore::default());
+    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
     let gc_before = engine.realm().vm.heap.gc_count();
 
     assert_eq!(
@@ -213,28 +227,42 @@ fn full_generators() {
         "0"
     );
     assert_eq!(eval_str(&mut engine, "agRes"), "3");
-    assert_eq!(
-        eval_str(
-            &mut engine,
-            "function* pg(x = boom()) { yield x; } survive(() => pg())"
-        ),
-        "1"
+    let (ticks, cell_moves, reg_moves, _, _) = stress_counts();
+    assert!(ticks > 0);
+    assert!(cell_moves > 0);
+    assert!(reg_moves > 0);
+    assert!(engine.realm().vm.heap.gc_count() > gc_before);
+
+    // A caught host panic poisons the engine, so every panic site gets its own engine.
+    eval_poisoned(
+        &mut engine,
+        "function* pg(x = boom()) { yield x; } survive(() => pg())",
     );
+    assert!(engine.realm().vm.frames.is_empty());
+
+    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
+    eval_poisoned(
+        &mut engine,
+        "function* bg() { boom(); yield 1; } survive(() => bg().next())",
+    );
+    assert!(engine.realm().vm.frames.is_empty());
+
+    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
     assert_eq!(
         eval_str(
             &mut engine,
-            "function* bg() { boom(); yield 1; } survive(() => bg().next())"
+            "function* seq(n) { let acc = 1; const sc = v => acc * v; for (let i = 1; i <= n; i++) { yield sc(i); acc += 1; } } let s = 0; for (const v of seq(4)) s += tick(v); s"
         ),
-        "1"
+        "30"
     );
     assert_eq!(eval_str(&mut engine, "[...seq(2)].join()"), "1,4");
-    assert_eq!(
-        eval_str(
-            &mut engine,
-            "function microPanicSite() { const keep = 40; Promise.resolve().then(() => boom()); const hit = drainBoom(); let after = 0; Promise.resolve(2).then(v => { after = v; }); drainJobs(); return keep + hit + after; } microPanicSite()"
-        ),
-        "43"
+    eval_poisoned(
+        &mut engine,
+        "function microPanicSite() { const keep = 40; Promise.resolve().then(() => boom()); const hit = drainBoom(); let after = 0; Promise.resolve(2).then(v => { after = v; }); drainJobs(); return keep + hit + after; } microPanicSite()",
     );
+    assert!(engine.realm().vm.frames.is_empty());
+
+    let mut engine = generators_engine(store.clone(), &[5, 14, 24]);
     let _ = engine
         .realm_mut()
         .vm
@@ -253,13 +281,14 @@ fn full_generators() {
     assert!(engine.realm().vm.frames.is_empty());
     assert_eq!(engine.realm().vm.heap.roots.len(), roots_before);
     assert_eq!(crate::vm::slot::active_snapshot(), active_before);
-    assert_eq!(
-        eval_str(
-            &mut engine,
-            "let afterTop = 0; Promise.resolve(99).then(v => { afterTop = v; }); 0"
-        ),
-        "0"
-    );
+    assert!(engine.realm().vm.is_poisoned());
+    let after_script = "let afterTop = 0; Promise.resolve(99).then(v => { afterTop = v; }); 0";
+    eval_poisoned(&mut engine, after_script);
+
+    // The follow-up scripts need an engine that was not poisoned by the caught panic.
+    let mut engine = generators_engine(store, &[1]);
+    let gc_before = engine.realm().vm.heap.gc_count();
+    assert_eq!(eval_str(&mut engine, after_script), "0");
     assert_eq!(eval_str(&mut engine, "afterTop"), "99");
     assert_eq!(
         eval_str(

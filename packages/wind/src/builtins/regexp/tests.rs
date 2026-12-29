@@ -415,12 +415,12 @@ fn regexp_fuel_error_matches_loop_fuel_error() {
         engine.realm_mut().vm.reset_fuel(200_000);
         let caught = engine
             .eval_script(&format!(
-                "var caught = false; try {{ {source}; }} catch (e) {{ \
-                 caught = e instanceof Error && e.name === 'InternalError' && e.message === {LOOPS:?}; }} \
-                 caught"
+                "var caught = false; try {{ {source}; }} catch (e) {{ caught = true; }} caught"
             ))
-            .expect("catch fuel error");
-        assert_eq!(caught, "true", "{source}");
+            .expect_err("fuel error is uncatchable");
+        assert_eq!(caught.kind, crate::error::ErrorKind::InternalError, "{source}");
+        assert_eq!(caught.message, LOOPS, "{source}");
+        assert_eq!(engine.realm().vm.fuel, 0, "{source}");
     }
 }
 
@@ -798,4 +798,127 @@ fn inline_regexp_gc_compile_write_barrier_and_ctor_handle() {
             .expect("frozen"),
         "z:1:true"
     );
+}
+
+#[test]
+fn regexp_to_string_checks_budget_and_getter_order() {
+    check(
+        "var log=[];RegExp.prototype.toString.call({get source(){log.push('source');return 'a'},get flags(){log.push('flags');return 'g'}})+'|'+log.join()",
+        "/a/g|source,flags",
+    );
+    let mut r = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    let mut leaf = r.vm.heap.strings.intern_latin1(b"a");
+    for _ in 0..28 {
+        leaf = r.vm.heap.strings.try_rope(leaf, leaf).expect("rope grows");
+    }
+    let huge = V::from_string(leaf);
+    r.vm.root_temp(huge);
+    let target = eval(&mut r, "var o={};o");
+    let source_atom = r.vm.atoms.intern("source");
+    let flags_atom = r.vm.atoms.intern("flags");
+    crate::vm::set_property(&mut r.vm, &mut host, target, source_atom, huge, false)
+        .expect("source");
+    crate::vm::set_property(&mut r.vm, &mut host, target, flags_atom, huge, false)
+        .expect("flags");
+    let error = super::regexp_to_string(&mut r.vm, &mut host, target, &[])
+        .expect_err("too large");
+    assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+}
+
+#[test]
+fn replacer_primitive_checks_string_budget() {
+    check(r#""ab".replace(/b/, function(){ return 7 })"#, "a7");
+    let mut r = Realm::new().expect("realm");
+    let mut host = DefaultHost;
+    r.vm.heap.strings.set_max_string_units(1 << 20);
+    let mut leaf = r.vm.heap.strings.intern_latin1(b"a");
+    for _ in 0..20 {
+        leaf = r.vm.heap.strings.try_rope(leaf, leaf).expect("rope grows");
+    }
+    let huge = V::from_string(leaf);
+    r.vm.root_temp(huge);
+    let globals = r.vm.global_object.expect("global");
+    let atom = r.vm.atoms.intern("huge");
+    crate::vm::set_property(&mut r.vm, &mut host, V::from_object(globals), atom, huge, false)
+        .expect("set huge");
+    let input = eval(&mut r, "var s='ab';s");
+    let rx = eval(&mut r, "var re=/b/;re");
+    let replacer = eval(&mut r, "var fn=function(){return huge};fn");
+    let error = regexp_replace(&mut r.vm, &mut host, rx, &[input, replacer])
+        .expect_err("too large");
+    assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
+    assert_eq!(error.message, "Invalid string length");
+}
+
+#[test]
+fn compiling_large_patterns_spends_fuel_and_cached_ones_do_not() {
+    let mut realm = Realm::new().expect("realm");
+    let vm = &mut realm.vm;
+    let flags = crate::parser::RegExpFlags(0);
+    let source = vm.heap.strings.intern_str(&"a".repeat(20_000));
+    vm.reset_fuel(10_000);
+    let before = vm.fuel;
+    super::engine::compile(vm, source, flags).expect("compile");
+    let spent = before - vm.fuel;
+    assert!(spent >= 625, "compile spent {spent} steps");
+    vm.reset_fuel(10_000);
+    super::engine::compile(vm, source, flags).expect("cached");
+    assert_eq!(vm.fuel, 10_000, "cached compile is free");
+    let other = vm.heap.strings.intern_str(&"b".repeat(20_000));
+    vm.reset_fuel(500);
+    let error = super::engine::compile(vm, other, flags).expect_err("compile fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
+
+fn install_gc(engine: &mut crate::Engine) {
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("gc");
+    let value = vm.register_native(atom, crate::builtins::error::gc_native);
+    vm.declare_global(atom, value, true);
+}
+
+#[test]
+fn replace_result_getters_cannot_reuse_the_matched_string() {
+    let mut engine = crate::Engine::new().expect("engine");
+    install_gc(&mut engine);
+    let source = concat!(
+        "var junk=[];var r=/x/;",
+        "r.exec=function(){var result={length:1,0:['mat','ched'].join('')};",
+        "Object.defineProperty(result,'index',{get:function(){",
+        "result[0]='other';gc();",
+        "for(var i=0;i<256;i++)junk.push('c'+i);return 0;}});return result;};",
+        "r[Symbol.replace]('abc','[$&]')"
+    );
+    assert_eq!(engine.eval_script(source).expect("replace"), "[matched]");
+}
+
+#[test]
+fn constructor_keeps_source_across_new_target_prototype_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    install_gc(&mut engine);
+    let source = concat!(
+        "var junk=[],s=['a','b','c'].join(''),re=new RegExp(s);s=null;",
+        "var nt=function(){}.bind(null);",
+        "Object.defineProperty(nt,'prototype',{get:function(){",
+        "re.compile('z');gc();",
+        "for(var i=0;i<256;i++)junk.push('c'+i);return RegExp.prototype;}});",
+        "Reflect.construct(RegExp,[re],nt).source"
+    );
+    assert_eq!(engine.eval_script(source).expect("construct"), "abc");
+}
+
+#[test]
+fn compile_keeps_source_across_flags_conversion_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    install_gc(&mut engine);
+    let source = concat!(
+        "var junk=[],r=/a/;",
+        "var pat={toString:function(){return ['a','b'].join('');}};",
+        "var flags={toString:function(){gc();",
+        "for(var i=0;i<256;i++)junk.push('c'+i);return '';}};",
+        "r.compile(pat,flags);r.source"
+    );
+    assert_eq!(engine.eval_script(source).expect("compile"), "ab");
 }

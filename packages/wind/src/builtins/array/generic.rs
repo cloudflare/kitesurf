@@ -72,6 +72,13 @@ pub(super) fn index_atom(vm: &mut Vm, index: u64) -> Atom {
     vm.atoms.intern_u64(index)
 }
 
+/// Looks up an array index atom without interning it, so sparse probes leak no atoms.
+fn index_lookup(vm: &Vm, index: u64) -> Option<Atom> {
+    let mut buf = [0u8; 20];
+    let text = crate::atom::format_u64(index, &mut buf);
+    vm.atoms.find_bytes(text.as_bytes())
+}
+
 /// ECMA-262 `ToObject`: wraps primitives in an ordinary object with the
 /// matching intrinsic prototype, and rejects `null`/`undefined`.
 pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<Value> {
@@ -96,15 +103,6 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
 
 fn is_proxy_header(header: ObjHeader) -> bool {
     header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
-}
-
-fn normalize_proxy(vm: &mut Vm, id: ObjectId, header: ObjHeader) {
-    if header.shape != ShapeId::PROXY {
-        return;
-    }
-    let mut next = header;
-    next.shape = ShapeId::EMPTY;
-    vm.heap.set_header(id, &next);
 }
 
 fn own_has_atom(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
@@ -155,7 +153,6 @@ pub(super) fn has_at(
             return crate::vm::has_property(vm, host, Value::from_object(id), atom);
         }
         if is_proxy_header(header) {
-            normalize_proxy(vm, id, header);
             let atom = index_atom(vm, index);
             return proxy::proxy_has(vm, host, id, atom);
         }
@@ -172,8 +169,15 @@ pub(super) fn has_at(
         if own_has_element(vm, id, header, index) {
             return Ok(true);
         }
-        let atom = index_atom(vm, index);
-        if own_has_atom(vm, header, atom) {
+        if header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && crate::vm::inherits_no_index(vm, header.proto)
+        {
+            return Ok(false);
+        }
+        if let Some(atom) = index_lookup(vm, index)
+            && own_has_atom(vm, header, atom)
+        {
             return Ok(true);
         }
         cursor = header.proto;
@@ -265,7 +269,7 @@ fn proto_set_chain(
     id: ObjectId,
     target: Value,
     index: u64,
-    atom: Atom,
+    lookup: Option<Atom>,
     value: Value,
 ) -> R<bool> {
     let mut cursor = vm.heap.header(id).proto;
@@ -275,14 +279,16 @@ fn proto_set_chain(
             return Ok(false);
         }
         if is_proxy_header(header) {
-            normalize_proxy(vm, proto, header);
+            let atom = lookup.unwrap_or_else(|| index_atom(vm, index));
             let allowed = proxy::proxy_set(vm, host, proto, atom, value, target)?;
             if !allowed {
                 return Err(property_errors::refused_by_proxy(vm, "set", atom));
             }
             return Ok(true);
         }
-        if let Some(entry) = own_entry(vm, proto, atom) {
+        if let Some(atom) = lookup
+            && let Some(entry) = own_entry(vm, proto, atom)
+        {
             if entry.flags.is_accessor() {
                 if !is_callable(vm, entry.setter) {
                     return Err(property_errors::read_only(vm, target, atom));
@@ -297,6 +303,7 @@ fn proto_set_chain(
         }
         if own_has_element(vm, proto, header, index) {
             if header.flags & FLAG_FROZEN != 0 || header.kind == ObjectKind::BoxedString {
+                let atom = lookup.unwrap_or_else(|| index_atom(vm, index));
                 return Err(property_errors::read_only(vm, target, atom));
             }
             return Ok(false);
@@ -447,7 +454,7 @@ pub(super) fn shiftable(vm: &mut Vm, target: Value, len: u64) -> R<Option<Object
 /// Returns true when no prototype in `target`'s chain has an own property at
 /// `index`, so a dense write can skip `[[Set]]` prototype interception.
 pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
-    let atom = index_atom(vm, index);
+    let atom = index_lookup(vm, index);
     let mut cursor = vm.heap.header(id).proto;
     while let Some(proto) = cursor {
         let header = vm.heap.header(proto);
@@ -456,7 +463,9 @@ pub(super) fn proto_index_clear(vm: &mut Vm, id: ObjectId, index: u64) -> bool {
         {
             return false;
         }
-        if own_has_element(vm, proto, header, index) || own_has_atom(vm, header, atom) {
+        if own_has_element(vm, proto, header, index)
+            || atom.is_some_and(|atom| own_has_atom(vm, header, atom))
+        {
             return false;
         }
         cursor = header.proto;
@@ -551,7 +560,10 @@ pub(super) fn put_at(
     }
     if matches!(
         header.kind,
-        ObjectKind::Host | ObjectKind::TypedArray | ObjectKind::Arguments
+        ObjectKind::Host
+            | ObjectKind::TypedArray
+            | ObjectKind::Arguments
+            | ObjectKind::BoxedString
     ) || is_proxy_header(header)
     {
         return match crate::vm::set_element(vm, host, target, index_key(index), value, true)? {
@@ -559,14 +571,17 @@ pub(super) fn put_at(
             false => Err(err(ErrorKind::TypeError, "cannot set array element")),
         };
     }
-    let atom = index_atom(vm, index);
     let element_slot = u32::try_from(index)
         .ok()
         .filter(|_| !(header.kind == ObjectKind::Array && index >= u64::from(u32::MAX)));
     if header.kind == ObjectKind::Array && index >= u64::from(u32::MAX) {
-        if own_entry(vm, id, atom).is_none() && !header.is_extensible() {
+        let lookup = index_lookup(vm, index);
+        let exists = lookup.is_some_and(|atom| own_entry(vm, id, atom).is_some());
+        if !exists && !header.is_extensible() {
+            let atom = lookup.unwrap_or_else(|| index_atom(vm, index));
             return Err(property_errors::not_extensible(vm, atom));
         }
+        let atom = lookup.unwrap_or_else(|| index_atom(vm, index));
         if !crate::vm::set_property(vm, host, target, atom, value, true)? {
             return Err(err(ErrorKind::TypeError, "cannot set array element"));
         }
@@ -574,6 +589,7 @@ pub(super) fn put_at(
     }
     if own_has_element(vm, id, header, index) {
         if header.flags & FLAG_FROZEN != 0 {
+            let atom = index_atom(vm, index);
             return Err(property_errors::read_only(vm, target, atom));
         }
         if let Some(slot) = element_slot
@@ -584,16 +600,20 @@ pub(super) fn put_at(
         }
         return Ok(());
     }
-    if own_entry(vm, id, atom).is_some() {
+    let lookup = index_lookup(vm, index);
+    if let Some(atom) = lookup
+        && own_entry(vm, id, atom).is_some()
+    {
         if crate::vm::set_property(vm, host, target, atom, value, true)? {
             return Ok(());
         }
         return Err(err(ErrorKind::TypeError, "cannot set array element"));
     }
-    if proto_set_chain(vm, host, id, target, index, atom, value)? {
+    if proto_set_chain(vm, host, id, target, index, lookup, value)? {
         return Ok(());
     }
     if !header.is_extensible() {
+        let atom = index_atom(vm, index);
         return Err(property_errors::not_extensible(vm, atom));
     }
     if header.kind == ObjectKind::Array {
@@ -609,6 +629,7 @@ pub(super) fn put_at(
             return Ok(());
         }
     }
+    let atom = index_atom(vm, index);
     if crate::vm::set_property(vm, host, target, atom, value, true)? {
         return Ok(());
     }
@@ -661,21 +682,26 @@ pub(super) fn delete_at(
     if header.kind == ObjectKind::TypedArray {
         return Ok(());
     }
-    let atom = index_atom(vm, index);
     if header.kind == ObjectKind::Proxy {
+        let atom = index_atom(vm, index);
         if !proxy::proxy_delete_property(vm, host, id, atom)? {
             return Err(property_errors::not_deletable(vm, target, atom));
         }
         return Ok(());
     }
-    if matches!(header.kind, ObjectKind::Host | ObjectKind::Arguments)
-        || is_proxy_header(header)
-        || own_entry(vm, id, atom).is_some()
+    let dense = own_has_element(vm, id, header, index);
+    if matches!(
+        header.kind,
+        ObjectKind::Host | ObjectKind::Arguments | ObjectKind::BoxedString
+    ) || is_proxy_header(header)
+        || (!dense && index_lookup(vm, index).is_some_and(|atom| own_entry(vm, id, atom).is_some()))
     {
+        let atom = index_atom(vm, index);
         return delete_or_throw(vm, host, target, atom);
     }
-    if own_has_element(vm, id, header, index) {
+    if dense {
         if header.flags & (FLAG_SEALED | FLAG_FROZEN) != 0 {
+            let atom = index_atom(vm, index);
             return Err(property_errors::not_deletable(vm, target, atom));
         }
         if let Ok(slot) = u32::try_from(index)
@@ -720,7 +746,6 @@ pub(super) fn create_data_property_or_throw(
     }
     let atom = atom.unwrap_or_else(|| index_atom(vm, index));
     let defined = if is_proxy_header(header) {
-        normalize_proxy(vm, id, header);
         let desc = PropDesc::data(value, true, true, true);
         proxy::proxy_define_own_property(vm, host, id, atom, &desc)?
     } else if let Ok(slot) = u32::try_from(index)
@@ -755,19 +780,19 @@ pub(super) fn species_create(
     len: u64,
 ) -> R<Option<Value>> {
     if makes_plain_arrays(vm, original) {
-        return Ok(None);
+        return plain_array_result(len);
     }
     // A host array's constructor is another realm's %Array%, which the spec ignores.
     let target = super::proxy_target(vm, original)?;
     if !target.is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Array) {
-        return Ok(None);
+        return plain_array_result(len);
     }
     let constructor_atom = Atom::CONSTRUCTOR;
     let mut ctor = get_property(vm, host, original, constructor_atom)?;
     if is_foreign_array_constructor(vm, host, ctor)
         || (is_construct_call(vm, ctor, super::array_ctor) && array_species_is_default(vm))
     {
-        return Ok(None);
+        return plain_array_result(len);
     }
     if ctor.is_object() {
         let species_atom = Atom::from_symbol(SYMBOL_SPECIES);
@@ -777,11 +802,19 @@ pub(super) fn species_create(
         }
     }
     if ctor.is_undefined() || is_construct_call(vm, ctor, super::array_ctor) {
-        return Ok(None);
+        return plain_array_result(len);
     }
     let target = construct_value_inner(vm, host, ctor, &[Value::from_number(len as f64)])?;
     vm.root_temp(target);
     Ok(Some(target))
+}
+
+/// Returns the default Array result, rejecting lengths past the spec array limit.
+fn plain_array_result(len: u64) -> R<Option<Value>> {
+    if len > u64::from(u32::MAX) {
+        return Err(err(ErrorKind::RangeError, "Invalid array length"));
+    }
+    Ok(None)
 }
 
 fn is_foreign_array_constructor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
@@ -853,23 +886,6 @@ pub(crate) fn makes_plain_arrays(vm: &mut Vm, original: Value) -> bool {
         && header.shape == ShapeId::DENSE_ARRAY
         && header.proto == vm.intrinsics.array_proto
         && array_species_is_default(vm)
-}
-
-/// Defines sequential own data properties starting at `start`, skipping holes.
-pub(super) fn define_values(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    target: Value,
-    values: &[Value],
-    start: u64,
-) -> R<()> {
-    for (offset, &value) in values.iter().enumerate() {
-        if value.is_empty() {
-            continue;
-        }
-        create_data_property_or_throw(vm, host, target, start + offset as u64, value)?;
-    }
-    Ok(())
 }
 
 pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectId>) -> R<Value> {

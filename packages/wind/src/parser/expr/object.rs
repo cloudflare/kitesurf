@@ -136,7 +136,7 @@ impl Parser<'_> {
                 } else {
                     digits
                 };
-                PropKey::String(self.arena.intern_str(&name))
+                PropKey::String(self.arena.intern_str(&name)?)
             }
             k @ (TokenKind::Number | TokenKind::NumberLegacyOctal) => {
                 let legacy_octal = k == TokenKind::NumberLegacyOctal;
@@ -252,7 +252,7 @@ impl Parser<'_> {
             if self.is_webpack_module_key(&parsed.key) {
                 self.mark_immediate_function(value);
             }
-            let key = self.normalize_proto_key(parsed.key);
+            let key = self.normalize_proto_key(parsed.key)?;
             return Ok(self.arena.push_prop(PropAst::Init {
                 key,
                 value,
@@ -281,12 +281,12 @@ impl Parser<'_> {
     }
 
     #[optimize(size)]
-    fn normalize_proto_key(&mut self, key: PropKey) -> PropKey {
+    fn normalize_proto_key(&mut self, key: PropKey) -> Result<PropKey, JsError> {
         if let PropKey::Ident(atom) = key
             && self.atom_is(atom, "__proto__")
         {
-            return PropKey::String(self.arena.intern_str("__proto__"));
+            return Ok(PropKey::String(self.arena.intern_str("__proto__")?));
         }
-        key
+        Ok(key)
     }
 }

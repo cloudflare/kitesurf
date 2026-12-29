@@ -36,8 +36,8 @@ fn legacy_property(vm: &Vm, atom: Atom) -> Option<LegacyProperty> {
 
 fn is_realm_thrower(vm: &mut Vm, value: Value) -> bool {
     let key = vm.atoms.intern(THROWER_KEY);
-    vm.global_binding(key)
-        .is_some_and(|binding| binding.value.to_bits() == value.to_bits())
+    vm.hidden_global(key)
+        .is_some_and(|found| found.to_bits() == value.to_bits())
 }
 
 /// Returns whether `value` is a sloppy plain function with legacy properties.

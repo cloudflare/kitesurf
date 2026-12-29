@@ -150,20 +150,19 @@ impl<'a> Compiler<'a> {
 
     /// Whether `expr` runs no page code and cannot throw before its value is converted.
     #[optimize(size)]
-    fn only_reads(&mut self, expr: ExprId) -> Result<bool, JsError> {
-        let inner = unwrap_paren(self.arena, expr);
-        let unary = match &self.arena.expr(inner).kind {
-            ExprKind::Unary { op, arg } => Some((*op, *arg)),
-            _ => None,
-        };
-        if let Some((op, arg)) = unary {
-            return match op {
-                UnaryOp::Typeof => self.template_unaffected(arg),
-                UnaryOp::Not => self.only_reads(arg),
-                _ => Ok(false),
+    fn only_reads(&mut self, mut expr: ExprId) -> Result<bool, JsError> {
+        loop {
+            let inner = unwrap_paren(self.arena, expr);
+            let node = self.arena.expr(inner);
+            let ExprKind::Unary { op, arg } = node.kind else {
+                return self.template_unaffected(inner);
             };
+            match op {
+                UnaryOp::Typeof => return self.template_unaffected(arg),
+                UnaryOp::Not => expr = arg,
+                _ => return Ok(false),
+            }
         }
-        self.template_unaffected(inner)
     }
 
     fn template_unaffected(&mut self, expr: ExprId) -> Result<bool, JsError> {
@@ -222,11 +221,11 @@ impl<'a> Compiler<'a> {
             })
             .collect();
         let argc = 1 + exprs.len();
-        if !self.temps_fit(2 + argc as u16) {
+        if !self.temps_fit(2 + argc) {
             return self.emit_large_tagged_template(dst, tag, &quasi_ids, &exprs, span);
         }
         let mark = self.temp_mark();
-        let base = self.alloc_temps(2 + argc as u16, span)?;
+        let base = self.alloc_temps(crate::compiler::spill::reg_count(2 + argc)?, span)?;
         let result = self.emit_tagged_inner(base, dst, tag, &quasi_ids, &exprs, span);
         self.free_temps(mark);
         result

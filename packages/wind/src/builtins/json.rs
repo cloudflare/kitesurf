@@ -5,10 +5,11 @@
 //! ECMA-262 `JSON` parse/stringify, reviver/replacer, and raw JSON support.
 
 use super::array::is_array_value;
+use std::collections::HashSet;
+
 use super::json_codec::{
-    JsonSources, json_parse_string_with_sources, member_separator, newline_indent,
-    push_json_string, push_json_string_full, type_error, validate_json_primitive,
-    write_number_json,
+    Indent, JsonBuf, JsonSources, json_parse_string_with_sources, push_f64_buf, push_i32_buf,
+    type_error, validate_json_primitive, write_string,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -20,6 +21,7 @@ use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass
 use crate::host::{HostHooks, PropDesc};
 use crate::realm::Intrinsics;
 use crate::shape::PropertyFlags;
+use crate::string::ChunkCursor;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
@@ -167,7 +169,8 @@ fn raw_json_native(
     args: &[Value],
 ) -> R<Value> {
     let text_id = to_str(vm, host, arg(args, 0))?;
-    validate_json_primitive(&vm.heap.strings.to_rust_string_lossy(text_id))?;
+    let text = vm.heap.strings.try_to_rust_string_lossy(text_id)?;
+    validate_json_primitive(&text)?;
     let text_value = Value::from_string(text_id);
     with_roots(vm, |vm| {
         vm.root_temp(text_value);
@@ -213,8 +216,9 @@ fn source_for<'a>(
 ) -> Option<&'a str> {
     let holder_id = holder.as_object()?;
     let key = vm.heap.strings.name_text(name.as_string()?);
-    let entry = sources.find(holder_id, &key)?;
-    crate::builtins::proxy::same_value(vm, entry.value, value).then_some(entry.source.as_str())
+    let atom = vm.atoms.lookup(&key)?;
+    let entry = sources.find(holder_id, atom)?;
+    crate::builtins::proxy::same_value(vm, entry.value, value).then(|| sources.source_text(entry))
 }
 
 #[optimize(size)]
@@ -460,7 +464,7 @@ pub(crate) fn root_holder(vm: &mut Vm, value: Value) -> R<(ObjectId, Value, Valu
     let shape = vm
         .heap
         .shapes
-        .transition(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT);
+        .transition_engine(ShapeId::EMPTY, atom, PropertyFlags::DEFAULT);
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.shape = shape;
     header.proto = vm.intrinsics.object_proto;
@@ -512,9 +516,14 @@ fn parse_native(
             vm.root_temp(entry.value);
         }
         let (root, holder, empty) = root_holder(vm, parsed)?;
-        sources.attach_root(root, String::new());
+        sources.attach_root(root, vm.atoms.intern(""));
         internalize(vm, host, holder, empty, reviver, &sources, true)
     })
+}
+
+fn enter_stringify_guard(vm: &mut Vm) -> R<crate::vm::NativeCallGuard<'_>> {
+    crate::vm::NativeCallGuard::enter_weighted(vm, 0)
+        .ok_or_else(|| err(ErrorKind::RangeError, "Maximum call stack size exceeded"))
 }
 
 #[optimize(size)]
@@ -528,7 +537,9 @@ fn build_property_list(
     }
     let length = length_of(vm, host, replacer)?;
     let mut list: Vec<Value> = Vec::new();
+    let mut seen: HashSet<Atom> = HashSet::new();
     for index in 0..length {
+        let iter_mark = vm.heap.roots.len();
         let item = get_element(vm, host, replacer, Value::from_number(index as f64))?;
         vm.root_temp(item);
         let key = if item.is_string() {
@@ -540,15 +551,22 @@ fn build_property_list(
         {
             Value::from_string(to_str(vm, host, item)?)
         } else {
+            vm.heap.roots.truncate(iter_mark);
             continue;
         };
-        vm.root_temp(key);
-        let duplicate = list
-            .iter()
-            .any(|&existing| crate::builtins::proxy::same_value(vm, existing, key));
-        if !duplicate {
-            list.push(key);
+        let Some(sid) = key.as_string() else {
+            vm.heap.roots.truncate(iter_mark);
+            continue;
+        };
+        let atom = crate::vm::ops::string_to_atom(vm, sid);
+        if seen.contains(&atom) {
+            vm.heap.roots.truncate(iter_mark);
+            continue;
         }
+        seen.insert(atom);
+        vm.heap.roots.truncate(iter_mark);
+        vm.root_temp(key);
+        list.push(key);
     }
     Ok(Some(list))
 }
@@ -567,9 +585,16 @@ fn compute_gap(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, space: Value) -> R<Str
         return Ok(" ".repeat(count));
     }
     if let Some(id) = space.as_string() {
-        let units = vm.heap.strings.code_units(id);
-        let length = units.len().min(10);
-        return Ok(String::from_utf16_lossy(&units[..length]));
+        let mut buffer = [0u16; 10];
+        let mut length = 0usize;
+        let mut cursor = ChunkCursor::new(&vm.heap.strings, id, 0, 10);
+        while length < 10
+            && let Some(unit) = cursor.next_unit()
+        {
+            buffer[length] = unit;
+            length += 1;
+        }
+        return Ok(String::from_utf16_lossy(&buffer[..length]));
     }
     Ok(String::new())
 }
@@ -580,15 +605,15 @@ enum Property {
     Value(Value),
 }
 
-struct StringifyState {
-    out: String,
-    gap: String,
+struct StringifyState<'a> {
+    out: JsonBuf,
+    indent: Indent<'a>,
     replacer: Option<Value>,
     property_list: Option<Vec<Value>>,
     stack: Vec<ObjectId>,
 }
 
-impl StringifyState {
+impl StringifyState<'_> {
     #[optimize(size)]
     fn write_value(
         &mut self,
@@ -598,26 +623,35 @@ impl StringifyState {
         depth: usize,
     ) -> R<()> {
         if value.is_null() {
-            self.out.push_str("null");
+            self.out.push_ascii(b"null");
             return Ok(());
         }
         if value.is_bool() {
-            let text = ["false", "true"][usize::from(value == Value::TRUE)];
-            self.out.push_str(text);
+            let text: &[u8] = if value == Value::TRUE {
+                b"true"
+            } else {
+                b"false"
+            };
+            self.out.push_ascii(text);
             return Ok(());
         }
-        if value.is_string() {
-            if !push_json_string(&mut self.out, value, &vm.heap) {
-                push_json_string_full(&mut self.out, value, &vm.heap);
-            }
+        if let Some(id) = value.as_string() {
+            write_string(&mut self.out, id, &vm.heap);
             return Ok(());
         }
-        if write_number_json(&mut self.out, value) {
+        if value.is_i32() {
+            push_i32_buf(&mut self.out, value.as_i32_unchecked());
+            return Ok(());
+        }
+        if value.is_f64() {
+            push_f64_buf(&mut self.out, value.as_f64_unchecked());
             return Ok(());
         }
         let Some(id) = value.as_object() else {
             return Ok(());
         };
+        let guard = enter_stringify_guard(vm)?;
+        let vm = &mut *guard.vm;
         self.stack.push(id);
         let result = if is_array_value(vm, host, value)? {
             self.write_array(vm, host, value, depth)
@@ -636,7 +670,7 @@ impl StringifyState {
         depth: usize,
     ) -> R<()> {
         match property {
-            Property::Raw(text) => self.out.push_str(&text),
+            Property::Raw(text) => self.out.push_utf8(&text),
             Property::Value(value) => self.write_value(value, vm, host, depth)?,
         }
         Ok(())
@@ -650,22 +684,26 @@ impl StringifyState {
         depth: usize,
     ) -> R<()> {
         let length = length_of(vm, host, value)?;
-        self.out.push('[');
+        self.out.push_ascii_byte(b'[');
+        let loop_roots = vm.heap.roots.len();
         for index in 0..length {
+            vm.heap.roots.truncate(loop_roots);
             vm.charge_work(1)?;
-            member_separator(&mut self.out, &self.gap, index == 0, depth);
+            self.indent
+                .member_separator(&mut self.out, index == 0, depth);
             let mut buf = [0u8; 20];
             let key = sval(vm, format_u64(index, &mut buf));
             vm.root_temp(key);
             match resolve_property(vm, host, self, key, value, depth + 1)? {
                 Some(property) => self.write_resolved(property, vm, host, depth + 1)?,
-                None => self.out.push_str("null"),
+                None => self.out.push_ascii(b"null"),
             }
         }
+        vm.heap.roots.truncate(loop_roots);
         if length > 0 {
-            newline_indent(&mut self.out, &self.gap, depth);
+            self.indent.newline(&mut self.out, depth);
         }
-        self.out.push(']');
+        self.out.push_ascii_byte(b']');
         Ok(())
     }
     #[optimize(size)]
@@ -676,6 +714,7 @@ impl StringifyState {
         value: Value,
         depth: usize,
     ) -> R<()> {
+        let obj_roots = vm.heap.roots.len();
         let keys = match self.property_list.clone() {
             Some(list) => list,
             None => {
@@ -693,23 +732,25 @@ impl StringifyState {
                 keys
             }
         };
-        self.out.push('{');
+        self.out.push_ascii_byte(b'{');
         let mut first = true;
+        let loop_roots = vm.heap.roots.len();
         for key in keys {
+            vm.heap.roots.truncate(loop_roots);
             let Some(property) = resolve_property(vm, host, self, key, value, depth + 1)? else {
                 continue;
             };
-            member_separator(&mut self.out, &self.gap, first, depth);
+            self.indent.member_separator(&mut self.out, first, depth);
             first = false;
             write_key(&mut self.out, vm, host, key)?;
-            self.out
-                .push_str(if self.gap.is_empty() { ":" } else { ": " });
+            self.indent.colon(&mut self.out);
             self.write_resolved(property, vm, host, depth + 1)?;
         }
+        vm.heap.roots.truncate(obj_roots);
         if !first {
-            newline_indent(&mut self.out, &self.gap, depth);
+            self.indent.newline(&mut self.out, depth);
         }
-        self.out.push('}');
+        self.out.push_ascii_byte(b'}');
         Ok(())
     }
 }
@@ -718,7 +759,7 @@ impl StringifyState {
 fn resolve_property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    state: &mut StringifyState,
+    state: &mut StringifyState<'_>,
     key: Value,
     holder: Value,
     depth: usize,
@@ -774,15 +815,13 @@ fn resolve_property(
 }
 
 #[optimize(size)]
-fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<()> {
+fn write_key(out: &mut JsonBuf, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> R<()> {
     let value = key_string(vm, host, key)?;
-    if push_json_string(out, value, &vm.heap) {
-        return Ok(());
-    }
-    if !push_json_string_full(out, value, &vm.heap) {
+    let Some(id) = value.as_string() else {
         return Err(type_error("invalid JSON key"));
-    }
-    Ok(())
+    };
+    write_string(out, id, &vm.heap);
+    out.check_js()
 }
 
 fn stringify_native(
@@ -817,6 +856,8 @@ fn stringify_native(
                 super::json_codec::DirectResult::Fallback => {}
             }
         }
+        let guard = enter_stringify_guard(vm)?;
+        let vm = &mut *guard.vm;
         let (replacer_fn, property_list) = if replacer_callable {
             (Some(replacer), None)
         } else {
@@ -833,8 +874,8 @@ fn stringify_native(
         }
         let (_, holder, empty) = root_holder(vm, value)?;
         let mut state = StringifyState {
-            out: String::new(),
-            gap,
+            out: JsonBuf::default().with_limit(vm.heap.strings.max_string_units() as usize),
+            indent: Indent::new(&gap),
             replacer: replacer_fn,
             property_list,
             stack: Vec::new(),
@@ -843,7 +884,12 @@ fn stringify_native(
             Some(property) => state.write_resolved(property, vm, host, 0)?,
             None => return Ok(Value::UNDEFINED),
         }
-        Ok(sval(vm, &state.out))
+        state.out.check_js()?;
+        let (id, scratch) = state.out.finish(&mut vm.heap.strings);
+        if !scratch.is_empty() {
+            vm.return_json_buf(scratch);
+        }
+        Ok(Value::from_string(id))
     })
 }
 
@@ -898,3 +944,42 @@ pub fn install_json_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 #[cfg(test)]
 #[path = "json_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rope_tests {
+    use crate::Engine;
+
+    fn engine_with(setup: &str) -> Engine {
+        let mut engine = Engine::new().expect("engine");
+        engine.eval_script(setup).expect("setup");
+        engine
+    }
+
+    #[test]
+    fn json_stringify_streams_ropes_and_boxed_strings() {
+        let mut engine = engine_with(
+            r#"var rope = '"'; rope = rope + '\\' + '\n'; var boxed = new String(rope);"#,
+        );
+        let expected = engine
+            .eval_script(r#"JSON.stringify('"\\\n')"#)
+            .expect("flat");
+        let expected_boxed = engine
+            .eval_script(r#"JSON.stringify(new String('"\\\n'))"#)
+            .expect("flat boxed");
+        assert_eq!(
+            engine.eval_script("JSON.stringify(rope)").expect("rope"),
+            expected
+        );
+        assert_eq!(
+            engine.eval_script("JSON.stringify(boxed)").expect("boxed"),
+            expected_boxed
+        );
+        let mut pair = Engine::new().expect("engine");
+        pair.eval_script(r#"var p = '\ud83d'; p = p + '\ude00';"#)
+            .expect("pair");
+        assert_eq!(
+            pair.eval_script("JSON.stringify(p)").expect("pair rope"),
+            pair.eval_script(r#"JSON.stringify('\ud83d\ude00')"#).expect("flat")
+        );
+    }
+}

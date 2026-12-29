@@ -18,6 +18,7 @@ use wind::vm::Vm;
 
 use super::glue;
 use super::handles::{SharedRef, VmSwap};
+use super::roots::VmRootScope;
 
 /// Size of one cached host byte window.
 pub(crate) const BUFFER_WINDOW_BYTES: u32 = 4096;
@@ -37,7 +38,7 @@ const TYPED_NAMES: [&str; 12] = [
     "BigUint64Array",
 ];
 
-const TYPED_METHODS: [&str; 30] = [
+const TYPED_METHODS: [&str; 27] = [
     "at",
     "set",
     "subarray",
@@ -65,9 +66,6 @@ const TYPED_METHODS: [&str; 30] = [
     "toReversed",
     "toSorted",
     "with",
-    "keys",
-    "values",
-    "entries",
 ];
 
 const AB_METHODS: [&str; 4] = ["slice", "resize", "transfer", "transferToFixedLength"];
@@ -268,22 +266,13 @@ impl BinaryIntrinsics {
             .call2(&JsValue::UNDEFINED, ctor.as_ref(), args)
     }
 
-    pub(crate) fn args(&self, values: &[JsValue]) -> Option<JsValue> {
+    pub(crate) fn args(&self, values: &[JsValue]) -> JsValue {
         match values {
-            [] => Some(glue::args0()),
-            [a] => Some(glue::args1(a)),
-            [a, b] => Some(glue::args2(a, b)),
-            [a, b, c] => Some(glue::args3(a, b, c)),
-            _ => {
-                let array = glue::args0();
-                for (index, value) in values.iter().enumerate() {
-                    let index = u32::try_from(index).ok()?;
-                    if !glue::args_define(&array, index, value) {
-                        return None;
-                    }
-                }
-                Some(array)
-            }
+            [] => glue::args0(),
+            [a] => glue::args1(a),
+            [a, b] => glue::args2(a, b),
+            [a, b, c] => glue::args3(a, b, c),
+            _ => glue::arg_array(values),
         }
     }
 
@@ -435,7 +424,9 @@ pub(crate) fn before_v8_entry(shared: &SharedRef) {
 
 /// Drops cached windows after V8 code may have mutated a buffer.
 pub(crate) fn after_v8_call(shared: &SharedRef) {
-    let mut shared_state = shared.borrow_mut();
+    let Ok(mut shared_state) = shared.try_borrow_mut() else {
+        return;
+    };
     shared_state.binary.buffer_windows.clear();
     let next = shared_state.binary.v8_epoch.wrapping_add(1).max(1);
     shared_state.binary.v8_epoch = next;
@@ -443,7 +434,10 @@ pub(crate) fn after_v8_call(shared: &SharedRef) {
 
 /// Drops cached windows after a read-only V8 entry.
 pub(crate) fn after_v8_read(shared: &SharedRef) {
-    shared.borrow_mut().binary.buffer_windows.clear();
+    let Ok(mut shared_state) = shared.try_borrow_mut() else {
+        return;
+    };
+    shared_state.binary.buffer_windows.clear();
 }
 
 /// Flushes dirty windows before a V8 entry and drops windows after it.
@@ -477,7 +471,7 @@ fn wasm_memory_view(intrinsics: &BinaryIntrinsics, ptr: *const u8, len: usize) -
         buffer,
         JsValue::from_f64(f64::from(ptr as u32)),
         JsValue::from_f64(len as f64),
-    ])?;
+    ]);
     let ctor = intrinsics.typed_ctors[1].as_ref()?;
     intrinsics.construct(ctor, &args).ok()
 }
@@ -486,9 +480,7 @@ fn copy_view_to_rust(intrinsics: &BinaryIntrinsics, view: &JsValue, dst: &mut [u
     let Some(dst_view) = wasm_memory_view(intrinsics, dst.as_mut_ptr(), dst.len()) else {
         return false;
     };
-    let Some(args) = intrinsics.args(std::slice::from_ref(view)) else {
-        return false;
-    };
+    let args = intrinsics.args(std::slice::from_ref(view));
     let Some(set) = intrinsics.typed_methods.get("set") else {
         return false;
     };
@@ -499,9 +491,7 @@ fn copy_rust_to_view(intrinsics: &BinaryIntrinsics, src: &[u8], view: &JsValue) 
     let Some(src_view) = wasm_memory_view(intrinsics, src.as_ptr(), src.len()) else {
         return false;
     };
-    let Some(args) = intrinsics.args(&[src_view]) else {
-        return false;
-    };
+    let args = intrinsics.args(&[src_view]);
     let Some(set) = intrinsics.typed_methods.get("set") else {
         return false;
     };
@@ -527,9 +517,7 @@ fn flush_window(intrinsics: &BinaryIntrinsics, window: &BufferWindow) {
     let Some(src) = wasm_memory_view(intrinsics, &window.bytes[lo], hi - lo) else {
         return;
     };
-    let Some(args) = intrinsics.args(&[src, JsValue::from_f64(f64::from(window.dirty_lo))]) else {
-        return;
-    };
+    let args = intrinsics.args(&[src, JsValue::from_f64(f64::from(window.dirty_lo))]);
     let Some(set) = intrinsics.typed_methods.get("set") else {
         return;
     };
@@ -609,7 +597,7 @@ fn ensure_window(shared: &SharedRef, raw: u32, offset: u32) -> Option<(u32, u32)
             value,
             JsValue::from_f64(f64::from(start)),
             JsValue::from_f64(f64::from(wlen)),
-        ])?;
+        ]);
         let ctor = intrinsics.typed_ctors[1].as_ref()?;
         let view_js = intrinsics.construct(ctor, &args).ok()?;
         let mut bytes = vec![0u8; wlen as usize];
@@ -619,6 +607,11 @@ fn ensure_window(shared: &SharedRef, raw: u32, offset: u32) -> Option<(u32, u32)
         (view_js, bytes)
     };
     let view: js_sys::Uint8Array = view_js.unchecked_into();
+    if shared.borrow().binary.buffer_windows.len()
+        >= crate::js::wind_bridge::security::MAX_BUFFER_WINDOWS
+    {
+        before_v8_entry(shared);
+    }
     shared.borrow_mut().binary.buffer_windows.insert(
         raw,
         BufferWindow {
@@ -819,14 +812,23 @@ pub(crate) fn v8_binary_to_wind(
         let is_shared = intrinsics.is_shared_buffer(&buffer_js).unwrap_or(false);
         let buffer_id = v8_buffer_to_wind(vm, host, shared, &buffer_js, is_shared)?;
         let handle = HostHandle::new(raw);
+        let mut scope = VmRootScope::enter(vm);
+        scope.root_object(buffer_id);
         let id = if kind_code == u8::MAX {
-            let proto = vm.intrinsics.data_view_proto;
-            wind_buffer::alloc_external_data_view(vm, buffer_id, byte_offset, length, proto, handle)
+            let proto = scope.vm().intrinsics.data_view_proto;
+            wind_buffer::alloc_external_data_view(
+                scope.vm(),
+                buffer_id,
+                byte_offset,
+                length,
+                proto,
+                handle,
+            )
         } else {
             let kind = TypedArrayKind::from_code(kind_code)?;
-            let proto = wind_buffer::typed_array_proto_for_kind(vm, host, kind);
+            let proto = wind_buffer::typed_array_proto_for_kind(scope.vm(), host, kind);
             wind_buffer::alloc_external_typed_array(
-                vm,
+                scope.vm(),
                 buffer_id,
                 kind_code,
                 byte_offset,
@@ -841,7 +843,7 @@ pub(crate) fn v8_binary_to_wind(
     }
     let inherits = {
         // A proxy of the page can run a script of Wind here.
-        let _swap = VmSwap::enter_unchecked(vm, shared.clone());
+        let _swap = VmSwap::enter(vm, shared.clone())?;
         intrinsics.inherits_from_buffer(value)
     };
     if !inherits {
@@ -864,7 +866,7 @@ fn wind_buffer_info_to_v8(
         return shared.borrow().lookup(handle.raw());
     }
     if info.detached {
-        let args = intrinsics.args(&[JsValue::from_f64(0.0)])?;
+        let args = intrinsics.args(&[JsValue::from_f64(0.0)]);
         return intrinsics.construct(&intrinsics.ab_ctor, &args).ok();
     }
     let prefix_len = wind_buffer::buffer_committed_bytes(vm, id)?.len();
@@ -876,10 +878,10 @@ fn wind_buffer_info_to_v8(
     };
     let buffer_js = if use_options {
         let options = glue::buffer_options(info.max);
-        let args = intrinsics.args(&[JsValue::from_f64(f64::from(byte_len)), options])?;
+        let args = intrinsics.args(&[JsValue::from_f64(f64::from(byte_len)), options]);
         intrinsics.construct(&ctor, &args).ok()?
     } else {
-        let args = intrinsics.args(&[JsValue::from_f64(f64::from(byte_len))])?;
+        let args = intrinsics.args(&[JsValue::from_f64(f64::from(byte_len))]);
         intrinsics.construct(&ctor, &args).ok()?
     };
     if prefix_len > 0 {
@@ -888,7 +890,7 @@ fn wind_buffer_info_to_v8(
             buffer_js.clone(),
             JsValue::from_f64(0.0),
             JsValue::from_f64(prefix_len as f64),
-        ])?;
+        ]);
         let view = intrinsics.construct(u8_ctor, &view_args).ok()?;
         let prefix = wind_buffer::buffer_committed_bytes(vm, id)?;
         if !copy_rust_to_view(intrinsics, prefix, &view) {
@@ -933,13 +935,13 @@ pub(crate) fn wind_binary_to_v8(
             .and_then(|ctor| ctor.clone())?
     };
     let args = if tracking {
-        intrinsics.args(&[buffer_js, JsValue::from_f64(f64::from(parts.byte_offset))])?
+        intrinsics.args(&[buffer_js, JsValue::from_f64(f64::from(parts.byte_offset))])
     } else {
         intrinsics.args(&[
             buffer_js,
             JsValue::from_f64(f64::from(parts.byte_offset)),
             JsValue::from_f64(f64::from(parts.length)),
-        ])?
+        ])
     };
     let view_js = intrinsics.construct(&ctor, &args).ok()?;
     let raw = shared.borrow_mut().intern(&view_js);

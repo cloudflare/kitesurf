@@ -1008,21 +1008,31 @@ pub(super) fn backward_slow(
     left: u32,
     back_edges: &mut BackEdges,
 ) -> BackwardOutcome {
+    let regs_before = vm.regs.as_ptr();
+    if vm.check_limits(host).is_some() {
+        let _ = super::exception::unwind_terminated(vm);
+        return BackwardOutcome::Return;
+    }
+    let limits_moved = vm.regs.as_ptr() != regs_before;
     let live = vm.heap.live_bytes();
     let gc_threshold = vm.heap.effective_gc_threshold(live);
     let count = back_edges.advance(left, live, gc_threshold);
+    if vm.is_terminated() {
+        let _ = super::exception::unwind_terminated(vm);
+        return BackwardOutcome::Return;
+    }
     if vm.fuel != u64::MAX {
         vm.fuel = vm.fuel.saturating_sub(1);
         if vm.fuel == 0 {
-            return match super::exception::fuel_exhausted(vm, instr_pc) {
-                OpResult::Caught => BackwardOutcome::Caught,
-                _ => BackwardOutcome::Return,
-            };
+            let _ = super::exception::fuel_exhausted(vm, instr_pc);
+            return BackwardOutcome::Return;
         }
     }
-    // Always re-enter through `Resume::top` after `collect_due`, because `before_gc` can grow
-    // `vm.regs` in place and `drop_unused_registers` borrows `vm.regs` mutably.
-    let collected = if live >= gc_threshold {
+    let moved = if limits_moved {
+        true
+    } else if live >= gc_threshold {
+        // Always re-enter through `Resume::top` after `collect_due`, because `before_gc` can
+        // grow `vm.regs` in place and `drop_unused_registers` borrows `vm.regs` mutably.
         let _ = vm.collect_due(host);
         back_edges.note_live(vm.heap.live_bytes());
         true
@@ -1030,7 +1040,7 @@ pub(super) fn backward_slow(
         false
     };
     let yields = count >= back_edges.threshold;
-    if (yields || collected)
+    if (yields || moved)
         && let Some(frame) = vm.frames.last_mut()
     {
         frame.set_pc(target);
@@ -1040,7 +1050,7 @@ pub(super) fn backward_slow(
         vm.tier_up_yields = vm.tier_up_yields.saturating_add(1);
         return BackwardOutcome::Yield;
     }
-    if collected {
+    if moved {
         return BackwardOutcome::Caught;
     }
     BackwardOutcome::Continue

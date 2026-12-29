@@ -9,6 +9,32 @@ use super::super::*;
 use super::{parse_err, parse_module_err, parse_module_ok, parse_ok, parse_program};
 
 #[test]
+fn large_module_name_lists_detect_duplicates() {
+    let names: Vec<String> = (0..40).map(|i| format!("m{i}")).collect();
+    let unique = names.join(", ");
+    parse_module_ok(&format!("import {{{unique}}} from \"m\";"));
+    let mut duplicate = names.clone();
+    duplicate.push("m0".into());
+    let duplicate = duplicate.join(", ");
+    parse_module_err(&format!("import {{{duplicate}}} from \"m\";"));
+    let declarations = names
+        .iter()
+        .map(|name| format!("let {name};"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    parse_module_ok(&format!("{declarations} export {{{unique}}};"));
+    parse_module_err(&format!("{declarations} export {{{duplicate}}};"));
+    let attrs = (0..40)
+        .map(|i| format!("a{i}: \"v\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    parse_module_ok(&format!("import x from \"m\" with {{{attrs}}};"));
+    parse_module_err(&format!(
+        "import x from \"m\" with {{{attrs}, a0: \"w\"}};"
+    ));
+}
+
+#[test]
 fn classes_private_fields_and_static_blocks() {
     for source in [
         "class A { #x; constructor(x) { this.#x = x; } get x() { return this.#x; } set x(v) { this.#x = v; } }",

@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import type { Page } from "@cloudflare/puppeteer";
+
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 import { readJsonReport } from "./eval-report";
@@ -84,22 +86,9 @@ const html = `<table><tbody id=tb></tbody></table><div id=d>text</div><template 
     document.body.appendChild(idFrag);
     out.namedGlobal = window.cfp === idTarget;
     // usvg turns svg <text> into outlines, so a parse that can create one
-    // asks for the full fonts, as innerHTML does.
-    var demands = 0;
-    var ksInternals = globalThis[Symbol.for("kitesurf.internals")];
-    var origDemand = ksInternals.demandFontOutlines;
-    ksInternals.demandFontOutlines = function () {
-      demands++;
-      return origDemand ? origDemand.apply(this, arguments) : undefined;
-    };
-    try {
-      fragmentAt(document.body, "<svg><text x=0 y=10>Hi</text></svg>");
-      fragmentAt(document.getElementById("sv"), "<text x=0 y=10>Hi</text>");
-      fragmentAt(document.body, "<p>no svg text</p>");
-    } finally {
-      ksInternals.demandFontOutlines = origDemand;
-    }
-    out.fontDemand = demands;
+    // asks for the full fonts, as innerHTML does. Expose the parser so the
+    // test can watch the upgrade the parse demands.
+    globalThis.__cfFragAt = fragmentAt;
     // A <tbody> context keeps the <tr>; a <div> context drops the row
     // and cell tags and keeps only their text.
     out.tbody = fragmentAt(document.getElementById("tb"), "<tr><td>x</td></tr>").firstChild.nodeName;
@@ -123,7 +112,7 @@ const html = `<table><tbody id=tb></tbody></table><div id=d>text</div><template 
   })();
 </script>`;
 
-test("Range.createContextualFragment parses in context", async ({ page, cdpSession }) => {
+test("Range.createContextualFragment parses in context", async ({ page, cdpSession, browser }) => {
   await setContent(page, html, { waitUntil: "load" });
   await page.waitForFunction("typeof globalThis.__cfReport === 'string'");
   expect(await readJsonReport(cdpSession, "globalThis.__cfReport")).toEqual({
@@ -131,7 +120,6 @@ test("Range.createContextualFragment parses in context", async ({ page, cdpSessi
     customElement: [1, 1, "I"],
     hooks: [[], "TR"],
     namedGlobal: true,
-    fontDemand: 2,
     tbody: "TR",
     div: "#text",
     text: "B",
@@ -141,4 +129,38 @@ test("Range.createContextualFragment parses in context", async ({ page, cdpSessi
     nullMarkup: "null",
     scripts: [true, true],
   });
+
+  // Parsing markup that can create svg <text> upgrades the page to full fonts; plain markup
+  // does not. The upgrade is visible as the font loader's console log.
+  const watchUpgrades = (target: Page): string[] => {
+    const upgrades: string[] = [];
+    target.on("console", (message) => {
+      const text = message.text();
+      if (text.includes("[kitesurf-fonts] upgraded")) upgrades.push(text);
+    });
+    return upgrades;
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+
+  const upgrades = watchUpgrades(page);
+  await page.evaluate('globalThis.__cfFragAt(document.body, "<p>no svg text</p>")');
+  await settle();
+  expect(upgrades, "plain markup does not demand full fonts").toEqual([]);
+  await page.evaluate(
+    'globalThis.__cfFragAt(document.body, "<svg><text x=0 y=10>Hi</text></svg>")',
+  );
+  await expect.poll(() => upgrades.length, { timeout: 10_000 }).toBeGreaterThan(0);
+
+  const second = await browser.newPage();
+  try {
+    await setContent(second, html, { waitUntil: "load" });
+    await second.waitForFunction("typeof globalThis.__cfReport === 'string'");
+    const secondUpgrades = watchUpgrades(second);
+    await second.evaluate(
+      'globalThis.__cfFragAt(document.getElementById("sv"), "<text x=0 y=10>Hi</text>")',
+    );
+    await expect.poll(() => secondUpgrades.length, { timeout: 10_000 }).toBeGreaterThan(0);
+  } finally {
+    await second.close();
+  }
 }, 60_000);

@@ -185,7 +185,7 @@ fn exhausted_fuel_stops_unbounded_array_loops() {
     }
     let caught = "var m; try { [].includes.call({ length: 2 ** 40 }, 1) } \
                   catch (e) { m = e.message } m";
-    assert_eq!(eval_with_fuel(caught, 1_000).0, LOOPS);
+    assert_eq!(eval_with_fuel(caught, 1_000), exhausted);
 }
 #[test]
 fn iterator_slots_are_not_page_visible() {

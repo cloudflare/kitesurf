@@ -25,6 +25,7 @@ import {
   responseHeaders,
   responseStatus,
   responseText,
+  responseType,
   streamCancel,
   streamGetReader,
 } from "./native-http.ts";
@@ -2925,7 +2926,7 @@ export function installFetchShim(): void {
       } catch {}
     }
     try {
-      if ((response.type as string) === "opaqueredirect") return response;
+      if (responseType(response) === "opaqueredirect") return response;
       const finalRequestUrl = followed.url || requestUrlString(resolved, inputRequest);
       let computedType: "basic" | "cors" | "opaque" = "basic";
       if (DATA_URL_PATTERN.test(finalRequestUrl)) {

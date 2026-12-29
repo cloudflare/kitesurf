@@ -47,7 +47,7 @@ test("a parse burst's interner entries are reclaimed at the eval tail", async ({
 
   const n = 3000;
   const decls = Array.from({ length: n }, (_, i) => `let ks_uniq_ident_${i} = ${i};`).join("");
-  const src = `(() => { ${decls} globalThis.__ks_keep = () => "alive"; return ks_uniq_ident_1 + ks_uniq_ident_${n - 1}; })()`;
+  const src = `(() => { ${decls} globalThis.__test_keep = () => "alive"; return ks_uniq_ident_1 + ks_uniq_ident_${n - 1}; })()`;
   expect(await page.evaluate(src)).toBe(1 + (n - 1));
 
   const after = await settleAndStats(page, before.internerReclaims);
@@ -59,7 +59,7 @@ test("a parse burst's interner entries are reclaimed at the eval tail", async ({
     `${n} burst identifiers must not stay interned`,
   ).toBeLessThan(200);
 
-  expect(await page.evaluate("globalThis.__ks_keep()")).toBe("alive");
+  expect(await page.evaluate("globalThis.__test_keep()")).toBe("alive");
   expect(await page.evaluate(src)).toBe(1 + (n - 1));
 });
 

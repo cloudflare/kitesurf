@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 mod resolve;
 
 type Res<T> = Result<T, JsError>;
+
 type EvalRes<T> = Result<T, EvaluationError>;
 
 #[repr(transparent)]
@@ -146,6 +147,12 @@ fn type_error(message: impl Into<String>) -> JsError {
 fn internal(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
+fn module_graph_overflow() -> JsError {
+    JsError::new(
+        ErrorKind::RangeError,
+        "Module graph exceeds maximum number of modules",
+    )
+}
 fn rb(module: ModuleId, binding: BindingName) -> ResolvedBinding {
     ResolvedBinding { module, binding }
 }
@@ -155,6 +162,8 @@ struct GraphState {
     records: Vec<CyclicModuleRecord>,
     cache: HashMap<ModuleKey, ModuleId, FxBuildHasher>,
     next_async_order: u32,
+    #[cfg(test)]
+    max_id: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -170,13 +179,18 @@ impl ModuleGraph {
         let key = (url.to_owned(), mod_type.map(str::to_owned));
         self.state.borrow().cache.get(&key).copied()
     }
-    pub fn add_module(&self, url: &str, mt: Option<&str>, info: ModuleStaticInfo) -> ModuleId {
+    pub fn add_module(&self, url: &str, mt: Option<&str>, info: ModuleStaticInfo) -> Res<ModuleId> {
         let mut state = self.state.borrow_mut();
         let key = (url.to_owned(), mt.map(str::to_owned));
         if let Some(&id) = state.cache.get(&key) {
-            return id;
+            return Ok(id);
         }
-        let id = ModuleId(state.records.len() as u32);
+        let raw = u32::try_from(state.records.len()).map_err(|_| module_graph_overflow())?;
+        #[cfg(test)]
+        if state.max_id.is_some_and(|max| raw > max) {
+            return Err(module_graph_overflow());
+        }
+        let id = ModuleId(raw);
         let requested_modules = vec![None; info.requests.len()];
         state.records.push(CyclicModuleRecord {
             id,
@@ -188,7 +202,7 @@ impl ModuleGraph {
             ..CyclicModuleRecord::default()
         });
         state.cache.insert(key, id);
-        id
+        Ok(id)
     }
     pub fn bind_request(&self, m: ModuleId, i: usize, target: ModuleId) -> Res<()> {
         let mut state = self.state.borrow_mut();
@@ -218,7 +232,7 @@ impl ModuleGraph {
                     Some(id) => id,
                     None => {
                         let info = loader.load(&key.0, key.1.as_deref())?;
-                        let id = self.add_module(&key.0, key.1.as_deref(), info);
+                        let id = self.add_module(&key.0, key.1.as_deref(), info)?;
                         queue.push_back(id);
                         id
                     }

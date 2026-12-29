@@ -9,12 +9,12 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use js_sys::{Array, WeakMap};
 use rustc_hash::FxHasher;
 use wasm_bindgen::JsValue;
 use wind::gc::RootScope;
 use wind::value::{ObjectId, Value};
 
+use super::glue::{self, ObjectIds};
 use super::handles::{SharedRef, VmLease};
 use super::realm::RealmHandle;
 use crate::js::wind_cc::{export_gray_graph, GrayGraph};
@@ -23,7 +23,7 @@ const CC_MAX_IDLE_SHIFT: u32 = 4;
 
 #[derive(Default)]
 struct Collector {
-    keepers: Option<WeakMap<JsValue, JsValue>>,
+    keepers: Option<ObjectIds>,
     runs: u64,
     weakened: u64,
     revoked: u64,
@@ -278,17 +278,14 @@ fn hold_all(own: &[(u32, Vec<JsValue>)], kids: &[JsValue]) -> Option<JsValue> {
         (None, []) => None,
         (None, [kid]) => Some(kid.clone()),
         _ => {
-            let held = Array::new();
-            for value in own_values.chain(kids) {
-                held.push(value);
-            }
-            Some(held.into())
+            let values: Vec<JsValue> = own_values.chain(kids).cloned().collect();
+            Some(glue::arg_array(&values))
         }
     }
 }
 
-fn build_keepers(realms: &[RealmGraph]) -> (WeakMap<JsValue, JsValue>, u64) {
-    let keepers: WeakMap<JsValue, JsValue> = WeakMap::new_typed();
+fn build_keepers(realms: &[RealmGraph]) -> (ObjectIds, u64) {
+    let keepers = ObjectIds::new();
     let mut plans = Vec::with_capacity(realms.len());
     for realm in realms {
         let graph = &realm.graph;
@@ -317,7 +314,7 @@ fn build_keepers(realms: &[RealmGraph]) -> (WeakMap<JsValue, JsValue>, u64) {
                 continue;
             };
             if wrapper.is_object() || wrapper.is_function() {
-                let _ = keepers.set(wrapper, held);
+                keepers.set_value(wrapper, held);
             }
         }
         plans.push(PendingRealm {

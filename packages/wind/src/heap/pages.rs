@@ -588,9 +588,9 @@ impl Heap {
         }
         let start = self.cells.len();
         let end = checked_next_page_end(start, max_granules());
+        let start = super::budget::checked_next_page_start(start);
         self.reserve_granules(PAGE_GRANULES as usize);
         self.cells.resize(end, [0u64; 2]);
-        let start = start as u32;
         self.page_class.push(class as u8);
         self.pages.used.push(start >> PAGE_SHIFT);
         let stride = class.granules_per_cell();

@@ -26,8 +26,8 @@ https://opensource.org/licenses/Apache-2.0
 <canvas id="c2" width="8" height="8"></canvas>
 <canvas id="c3" width="8" height="8"></canvas>
 <script>
-globalThis.__ks_canvas = null;
-globalThis.__ks_canvas_ready = (async () => {
+globalThis.__test_canvas = null;
+globalThis.__test_canvas_ready = (async () => {
   // Wait up to LOAD_POLLS * POLL_MS for each image, give each draw
   // DRAW_SETTLE_MS to land, then read the 8x8 canvas's center pixel.
   const LOAD_POLLS = 100;
@@ -60,7 +60,7 @@ globalThis.__ks_canvas_ready = (async () => {
     const img = document.getElementById(id);
     return img.naturalWidth + "x" + img.naturalHeight + ":" + img.complete;
   };
-  globalThis.__ks_canvas = {
+  globalThis.__test_canvas = {
     sameNat: natural("same"),
     crossNat: natural("cross"),
     same: await draw("c1", "same"),

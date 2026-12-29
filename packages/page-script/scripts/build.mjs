@@ -102,7 +102,8 @@ function __memprofRecordFree(ptr) {
 }
 const __memprofImports = {};
 ${hookClosures}
-const __memprofInternals = globalThis[Symbol.for("kitesurf.internals")];
+import { getInternals as __memprofGetInternals } from "./internal-state.js";
+const __memprofInternals = __memprofGetInternals();
 __memprofInternals.memprofImports = __memprofImports;
 __memprofInternals.memprofDump = function() {
   const groups = new Map();
@@ -193,6 +194,7 @@ async function run() {
       "./__ks_user_classic_async.js",
       "./__ks_wasm_registry.js",
     ],
+    inject: [resolve(PKG_ROOT, "../dom-shim/src/engine-url.ts")],
     define: CAPTURED_DEFINE,
     banner: { js: OWN_COLLECTIONS + memprofBanner() },
     keepNames: true,

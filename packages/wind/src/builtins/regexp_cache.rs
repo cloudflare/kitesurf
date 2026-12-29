@@ -2,22 +2,22 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! ECMA-262 RegExp compilation, bounded LRU cache, and UTF-16-safe matching.
+//! ECMA-262 RegExp compilation, bounded literal caches, and UTF-16-safe matching.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
+use crate::hash::{SeededBuildHasher, SeededHashMap};
 use crate::heap::{Heap, ObjHeader, ObjectKind, SlabClass};
 use crate::parser::RegExpFlags;
 use crate::shape::PropertyFlags;
-use crate::string::{Text, TextView};
+use crate::string::{MAX_STRING_UNITS, Text, TextView, invalid_string_length, reserve_string_exact};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
@@ -26,13 +26,17 @@ mod legacy_case;
 mod parsed;
 
 pub(crate) use decode::{is_high_surrogate, is_low_surrogate};
-use parsed::{flag_bit, parse_flag_units};
-pub(crate) use parsed::sweep_stale as sweep_parsed_literals;
 #[cfg(test)]
 pub(crate) use parsed::clear as clear_parsed_literals;
+pub(crate) use parsed::sweep_stale as sweep_parsed_literals;
+use parsed::{flag_bit, parse_flag_units};
 
 /// Maximum number of compiled patterns retained by the LRU cache.
 pub const REGEXP_CACHE_CAPACITY: usize = 64;
+const MAX_RETAINED_CAPTURES: usize = 128;
+const VALID_LITERALS_INITIAL_SLOTS: usize = 16;
+const MAX_VALID_LITERALS: usize = 1024;
+const MAX_REMEMBERED_BYTES: usize = 4096;
 
 const ALL_FLAGS: u16 = RegExpFlags::HAS_INDICES
     | RegExpFlags::GLOBAL
@@ -159,29 +163,33 @@ impl Steps {
     /// A search that ran out of steps has decided nothing. It ends the script like an endless
     /// loop, because reporting it as a failed match would be a wrong answer.
     pub(crate) fn charge(&self, vm: &mut Vm) -> Result<(), JsError> {
-        if vm.fuel == u64::MAX {
-            return Ok(());
-        }
         if self.exhausted {
             return Err(vm.exhaust_fuel());
+        }
+        if vm.fuel == u64::MAX {
+            return Ok(());
         }
         vm.charge_regex_work(self.used)
     }
 }
 
 thread_local! {
-    static MATCH_SCRATCH: std::cell::Cell<Option<Box<regress::MatchScratch>>> =
-        const { std::cell::Cell::new(None) };
+    static MATCH_SCRATCH: Cell<Option<Box<regress::MatchScratch>>> = const { Cell::new(None) };
+    /// Literals without errors. The same code is often parsed again, when a function is called
+    /// for the first time or a script runs twice, and checking a pattern is slow.
+    static VALID_LITERALS: RefCell<ValidLiterals> = const { RefCell::new(ValidLiterals::new()) };
 }
-/// Borrows the thread's reusable `MatchScratch` and returns it bounded on drop.
+
+/// Borrows the reusable `MatchScratch` and returns it bounded on drop.
 /// Nested matches take a fresh buffer so callbacks and getters never alias state.
 pub(crate) struct ScratchGuard {
     scratch: Option<Box<regress::MatchScratch>>,
 }
+
 impl ScratchGuard {
     #[inline]
     pub(crate) fn take() -> Self {
-        let scratch = MATCH_SCRATCH.with(std::cell::Cell::take);
+        let scratch = MATCH_SCRATCH.with(Cell::take);
         let scratch = scratch.unwrap_or_else(|| Box::new(regress::MatchScratch::default()));
         Self {
             scratch: Some(scratch),
@@ -193,9 +201,9 @@ impl ScratchGuard {
         self.scratch.as_deref_mut().expect("scratch guard active")
     }
 }
+
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
-        const MAX_RETAINED_CAPTURES: usize = 128;
         if let Some(scratch) = self.scratch.take()
             && scratch.captures().len() <= MAX_RETAINED_CAPTURES
         {
@@ -203,7 +211,6 @@ impl Drop for ScratchGuard {
         }
     }
 }
-/// A validated, compiled pattern with metadata for JS match results.
 #[derive(Debug)]
 pub struct CompiledRegExp {
     pub(crate) regex: regress::Regex,
@@ -333,7 +340,7 @@ pub struct RegExpCache {
 }
 
 impl RegExpCache {
-    /// Creates an empty cache.
+    /// Creates an empty cache with zero heap allocation.
     pub fn new() -> Self {
         Self::default()
     }
@@ -366,7 +373,8 @@ impl RegExpCache {
             self.entries.push_back(entry);
             return Ok(compiled);
         }
-        let compiled = Rc::new(compile_regexp(pattern, flags)?);
+        let named = scan_pattern(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0).named;
+        let compiled = Rc::new(CompiledRegExp::compile_with(pattern, flags, named)?);
         if self.entries.len() >= REGEXP_CACHE_CAPACITY {
             self.entries.pop_front();
         }
@@ -389,10 +397,57 @@ impl RegExpCache {
     ) -> Result<Option<RegExpMatch>, JsError> {
         let units = heap.strings.code_units(pattern);
         let compiled = self.compile(&units, flags)?;
-        Ok(compiled.exec_heap(heap, input, start))
+        let mut steps = Steps::new(u64::MAX);
+        let found =
+            heap.with_string_view(input, false, |text| compiled.exec_view(text, start, &mut steps));
+        if steps.exhausted {
+            return Err(JsError::new(
+                ErrorKind::InternalError,
+                crate::vm::FUEL_EXHAUSTED_MESSAGE,
+            ));
+        }
+        Ok(found)
     }
 }
 
+/// Lazy cache of validated regex literals keyed by the instance seed.
+struct ValidLiterals {
+    entries: Option<SeededHashMap<Box<str>, SmallVec<[u16; 4]>>>,
+}
+
+impl ValidLiterals {
+    const fn new() -> Self {
+        Self { entries: None }
+    }
+
+    fn contains(&self, pattern: &str, flags: u16) -> bool {
+        self.entries
+            .as_ref()
+            .and_then(|map| map.get(pattern))
+            .is_some_and(|seen| seen.contains(&flags))
+    }
+
+    fn insert(&mut self, pattern: &str, flags: u16) {
+        let map = self.entries.get_or_insert_with(|| {
+            SeededHashMap::with_capacity_and_hasher(
+                VALID_LITERALS_INITIAL_SLOTS,
+                SeededBuildHasher::default(),
+            )
+        });
+        if let Some(seen) = map.get_mut(pattern) {
+            if !seen.contains(&flags) {
+                seen.push(flags);
+            }
+            return;
+        }
+        if map.len() >= MAX_VALID_LITERALS {
+            map.clear();
+        }
+        let mut seen = SmallVec::new();
+        seen.push(flags);
+        map.insert(Box::from(pattern), seen);
+    }
+}
 /// Parses and validates ES2025 RegExp flags from a Rust string.
 pub fn parse_regexp_flags(flags: &str) -> Result<RegExpFlags, JsError> {
     let units = flags
@@ -445,7 +500,7 @@ pub(crate) fn regexp_shape(vm: &mut Vm) -> ShapeId {
     }
     let atom = last_index_atom(vm);
     let shapes = &mut vm.heap.shapes;
-    let shape = shapes.transition(ShapeId::EMPTY, atom, PropertyFlags::WRITABLE);
+    let shape = shapes.transition_engine(ShapeId::EMPTY, atom, PropertyFlags::WRITABLE);
     vm.heap.regexp_lookups.object_shape = Some(shape);
     shape
 }
@@ -498,19 +553,49 @@ pub fn advance_string_index(input: &[u16], index: u32, unicode: bool) -> u32 {
     }
 }
 
-fn escape_heap(heap: &mut Heap, input: StringId, escape: fn(&[u16]) -> Vec<u16>) -> StringId {
-    let units = heap.strings.code_units(input);
-    heap.strings.intern_utf16(&escape(&units))
+fn escape_heap(
+    heap: &mut Heap,
+    input: StringId,
+    escape: fn(&[u16], usize) -> Result<Vec<u16>, JsError>,
+) -> Result<StringId, JsError> {
+    let limit = heap.strings.max_string_units() as usize;
+    let units = heap.strings.try_code_units(input)?;
+    heap.strings.try_adopt_utf16(escape(&units, limit)?)
 }
 
 /// Escapes a heap string for literal use in a RegExp (`RegExp.escape`).
-pub fn escape_regexp_pattern(heap: &mut Heap, input: StringId) -> StringId {
+pub fn escape_regexp_pattern(heap: &mut Heap, input: StringId) -> Result<StringId, JsError> {
     escape_heap(heap, input, escape_regexp_pattern_units)
+}
+fn escaped_code_point_len(cp: u32, force_alnum: bool) -> usize {
+    let literal = if cp <= 0xFFFF { 1 } else { 2 };
+    match cp {
+        _ if is_syntax_character(cp) => 1 + literal,
+        0x0009..=0x000D => 2,
+        _ if is_regexp_whitespace(cp) => 4 + 2 * usize::from(cp > 0xFF),
+        _ if (0x21..=0x7E).contains(&cp) && cp != u32::from(b'_') => {
+            4 - 3 * usize::from(is_ascii_alnum(cp) && !force_alnum)
+        }
+        _ => literal,
+    }
+}
+fn pattern_escape_size(units: &[u16]) -> Option<usize> {
+    let mut first = true;
+    char::decode_utf16(units.iter().copied()).try_fold(0usize, |total, decoded| {
+        let len = match decoded {
+            Ok(character) => escaped_code_point_len(character as u32, first),
+            Err(_) => 6,
+        };
+        first = false;
+        total.checked_add(len)
+    })
 }
 
 /// Escapes UTF-16 code units for literal use in a RegExp (`RegExp.escape`).
-pub fn escape_regexp_pattern_units(units: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(units.len());
+pub fn escape_regexp_pattern_units(units: &[u16], limit: usize) -> Result<Vec<u16>, JsError> {
+    let capacity = pattern_escape_size(units).ok_or_else(invalid_string_length)?;
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, capacity, limit)?;
     let mut index = 0usize;
     let mut first = true;
     while index < units.len() {
@@ -539,20 +624,55 @@ pub fn escape_regexp_pattern_units(units: &[u16]) -> Vec<u16> {
         }
         first = false;
     }
-    out
+    Ok(out)
 }
-
 /// Returns the escaped pattern source for `RegExp.prototype.source`.
-pub fn escape_regexp_source(heap: &mut Heap, pattern: StringId) -> StringId {
+pub fn escape_regexp_source(heap: &mut Heap, pattern: StringId) -> Result<StringId, JsError> {
     escape_heap(heap, pattern, escape_regexp_source_units)
 }
-
-/// Escapes pattern UTF-16 code units as required for `.source`.
-pub fn escape_regexp_source_units(pattern: &[u16]) -> Vec<u16> {
+fn source_unit_len(unit: u16) -> usize {
+    1 + usize::from(matches!(unit, 0x000A | 0x000D))
+        + 5 * usize::from(matches!(unit, 0x2028 | 0x2029))
+}
+fn source_escape_size(pattern: &[u16]) -> Option<usize> {
     if pattern.is_empty() {
-        return "(?:)".encode_utf16().collect();
+        return Some(4);
     }
-    let mut out = Vec::with_capacity(pattern.len());
+    let (mut total, mut index, mut in_class) = (0usize, 0usize, false);
+    while index < pattern.len() {
+        let unit = pattern[index];
+        index += 1;
+        let len = if unit == u16::from(b'\\') {
+            let next = pattern.get(index).copied();
+            index += usize::from(next.is_some());
+            match next {
+                Some(next) if is_line_terminator_unit(next) => source_unit_len(next),
+                Some(_) => 2,
+                None => 1,
+            }
+        } else if unit == u16::from(b'/') && !in_class {
+            2
+        } else {
+            if unit == u16::from(b'[') && !in_class {
+                in_class = true;
+            } else if unit == u16::from(b']') && in_class {
+                in_class = false;
+            }
+            source_unit_len(unit)
+        };
+        total = total.checked_add(len)?;
+    }
+    Some(total)
+}
+/// Escapes pattern UTF-16 code units as required for `.source`.
+pub fn escape_regexp_source_units(pattern: &[u16], limit: usize) -> Result<Vec<u16>, JsError> {
+    let capacity = source_escape_size(pattern).ok_or_else(invalid_string_length)?;
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, capacity, limit)?;
+    if pattern.is_empty() {
+        out.extend("(?:)".encode_utf16());
+        return Ok(out);
+    }
     let mut in_class = false;
     let mut index = 0usize;
     while index < pattern.len() {
@@ -582,7 +702,7 @@ pub fn escape_regexp_source_units(pattern: &[u16]) -> Vec<u16> {
             _ => push_source_unit(unit, &mut out),
         }
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn is_line_terminator_unit(unit: u16) -> bool {
@@ -608,7 +728,10 @@ fn invalid_flags(text: &str) -> JsError {
 }
 
 fn invalid_pattern(pattern: &[u16], flags: RegExpFlags, reason: &str) -> JsError {
-    let source = String::from_utf16_lossy(&escape_regexp_source_units(pattern));
+    let source = match escape_regexp_source_units(pattern, MAX_STRING_UNITS as usize) {
+        Ok(units) => String::from_utf16_lossy(&units),
+        Err(_) => String::from_utf16_lossy(pattern),
+    };
     let reason = if reason == "Unbalanced bracket" {
         "Unterminated character class"
     } else {
@@ -650,26 +773,13 @@ pub(crate) fn add_steps_spent(used: u64) {
     STEPS_SPENT.with(|spent| spent.set(spent.get() + used));
 }
 
-thread_local! {
-    /// Literals without errors. The same code is often parsed again, when a function is called
-    /// for the first time or a script runs twice, and checking a pattern is slow.
-    static VALID_LITERALS: RefCell<FxHashMap<Box<str>, SmallVec<[u16; 32]>>> = RefCell::default();
-}
-
-const MAX_VALID_LITERALS: usize = 1024;
-const MAX_REMEMBERED_BYTES: usize = 4096;
-
 #[inline(never)]
 pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), JsError> {
     if pattern.len() > MAX_REMEMBERED_BYTES {
         let units: Vec<u16> = pattern.encode_utf16().collect();
         return validate_regexp(&units, flags);
     }
-    if VALID_LITERALS.with_borrow(|known| {
-        known
-            .get(pattern)
-            .is_some_and(|seen| seen.contains(&flags.0))
-    }) {
+    if VALID_LITERALS.with_borrow(|known| known.contains(pattern, flags.0)) {
         return Ok(());
     }
     let units: Vec<u16> = pattern.encode_utf16().collect();
@@ -679,33 +789,19 @@ pub(crate) fn validate_literal(pattern: &str, flags: RegExpFlags) -> Result<(), 
     let (codepoints, regress_flags) = decode_and_flags(&units, flags)?;
     let mut ire = regress::backends::try_parse(codepoints.iter().copied(), regress_flags)
         .map_err(|err| invalid_pattern(&units, flags, &err.to_string()))?;
-    VALID_LITERALS.with_borrow_mut(|known| {
-        if let Some(seen) = known.get_mut(pattern) {
-            if !seen.contains(&flags.0) {
-                seen.push(flags.0);
-            }
-            return;
-        }
-        if known.len() >= MAX_VALID_LITERALS {
-            known.clear();
-        }
-        let mut seen = SmallVec::new();
-        seen.push(flags.0);
-        known.insert(Box::from(pattern), seen);
-    });
+    VALID_LITERALS.with_borrow_mut(|known| known.insert(pattern, flags.0));
     if parsed::cannot_have_leading_loop(pattern, flags) {
         parsed::remember(
             units,
             flags,
             Box::new(move || {
                 regress::backends::optimize(&mut ire);
-                regress::Regex::from(regress::backends::emit(&ire))
+                regress::backends::try_emit(&ire).map(regress::Regex::from)
             }),
         );
     }
     Ok(())
 }
-
 /// Validates a pattern and flags without optimizing or emitting the regex.
 pub fn validate_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<(), JsError> {
     #[cfg(test)]
@@ -748,7 +844,9 @@ fn compile_named(
     named: Vec<(Box<str>, u32)>,
 ) -> Result<CompiledRegExp, JsError> {
     let regex = match parsed::take(pattern, flags) {
-        Some(finish) => finish(),
+        Some(finish) => {
+            finish().map_err(|err| invalid_pattern(pattern, flags, &err.to_string()))?
+        }
         None => {
             let (codepoints, regress_flags) = decode_and_flags(pattern, flags)?;
             regress::Regex::from_unicode(codepoints.iter().copied(), regress_flags)
@@ -762,12 +860,6 @@ fn compile_named(
         flags,
         named_groups: named.into(),
     })
-}
-
-#[optimize(size)]
-fn compile_regexp(pattern: &[u16], flags: RegExpFlags) -> Result<CompiledRegExp, JsError> {
-    let named = scan_pattern(pattern, flags.0 & RegExpFlags::UNICODE_SETS != 0).named;
-    compile_named(pattern, flags, named)
 }
 
 /// Named groups and backreferences found by one walk over a pattern.
@@ -997,3 +1089,4 @@ fn push_literal_code_point(cp: u32, out: &mut Vec<u16>) {
 #[cfg(test)]
 #[path = "regexp_cache_tests.rs"]
 mod tests;
+

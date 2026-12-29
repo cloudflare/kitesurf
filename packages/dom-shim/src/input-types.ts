@@ -12,6 +12,7 @@ import {
   MS_PER_WEEK,
   STEP_ALIGNMENT_EPSILON,
 } from "./constants.js";
+import { nativeDate } from "./internals.js";
 
 export type SteppableType =
   | "number"
@@ -91,13 +92,13 @@ const RX_DATETIME_LOCAL =
 const RX_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function utcMs(y: number, mo0: number, d: number, h = 0, mi = 0, s = 0, ms = 0): number {
-  const dt = new Date(0);
+  const dt = new nativeDate(0);
   dt.setUTCFullYear(y, mo0, d);
   dt.setUTCHours(h, mi, s, ms);
   return dt.getTime();
 }
 function daysInMonth(year: number, month1: number): number {
-  return new Date(utcMs(year, month1, 0)).getUTCDate();
+  return new nativeDate(utcMs(year, month1, 0)).getUTCDate();
 }
 
 function isValidYMD(y: number, m: number, d: number): boolean {
@@ -127,7 +128,7 @@ export function parseMonth(value: string): number | null {
 }
 
 function weeksInISOYear(year: number): number {
-  const jan1 = new Date(utcMs(year, 0, 1)).getUTCDay();
+  const jan1 = new nativeDate(utcMs(year, 0, 1)).getUTCDay();
   const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   if (jan1 === 4 || (isLeap && jan1 === 3)) return 53;
   return 52;
@@ -135,7 +136,7 @@ function weeksInISOYear(year: number): number {
 
 function isoWeekMondayUTC(year: number, week: number): number {
   const jan4 = utcMs(year, 0, 4);
-  const jan4Day = new Date(jan4).getUTCDay();
+  const jan4Day = new nativeDate(jan4).getUTCDay();
   const isoDay = jan4Day === 0 ? 7 : jan4Day;
   const week1Monday = jan4 - (isoDay - 1) * MS_PER_DAY;
   return week1Monday + (week - 1) * MS_PER_WEEK;
@@ -210,7 +211,7 @@ function pad(n: number, w: number): string {
 }
 
 function ymdFromMs(ms: number): [number, number, number] {
-  const d = new Date(ms);
+  const d = new nativeDate(ms);
   return [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
 }
 
@@ -227,13 +228,13 @@ export function serializeMonth(nMonths: number): string {
 }
 
 export function serializeWeek(ms: number): string {
-  const d = new Date(ms);
+  const d = new nativeDate(ms);
   const day = d.getUTCDay() || 7;
-  const thursday = new Date(d);
+  const thursday = new nativeDate(d);
   thursday.setUTCDate(d.getUTCDate() + (4 - day));
   const y = thursday.getUTCFullYear();
   const yStart = utcMs(y, 0, 4);
-  const yStartDay = new Date(yStart).getUTCDay() || 7;
+  const yStartDay = new nativeDate(yStart).getUTCDay() || 7;
   const week1Monday = yStart - (yStartDay - 1) * MS_PER_DAY;
   const w = Math.round((thursday.getTime() - week1Monday) / MS_PER_WEEK) + 1;
   return `${pad(y, 4)}-W${pad(w, 2)}`;
@@ -253,7 +254,7 @@ export function serializeTime(ms: number): string {
 }
 
 export function serializeDateTimeLocal(ms: number): string {
-  const d = new Date(ms);
+  const d = new nativeDate(ms);
   const y = d.getUTCFullYear();
   const mo = d.getUTCMonth() + 1;
   const day = d.getUTCDate();
@@ -296,8 +297,8 @@ export function valueAsDateFromString(type: string, value: string): Date | null 
   if (!acceptsValueAsDate(type)) return null;
   const n = parseByType(type, value);
   if (n == null) return null;
-  if (type === "month") return new Date(utcMs(MONTH_VALUE_EPOCH_YEAR, n, 1));
-  return new Date(n);
+  if (type === "month") return new nativeDate(utcMs(MONTH_VALUE_EPOCH_YEAR, n, 1));
+  return new nativeDate(n);
 }
 
 export function valueAsDateToString(type: string, d: Date | null): string | null {

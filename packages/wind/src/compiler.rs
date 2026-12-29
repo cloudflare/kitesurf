@@ -326,8 +326,13 @@ pub(crate) fn resolve_jumps(f: &mut emit::FuncCtx) -> CResult<()> {
     if f.fixups.len() > 1 {
         thread_jumps(f);
     }
-    while expand_unfit_pass(f, true)? {}
-    while expand_unfit_pass(f, false)? {}
+    loop {
+        let fused = expand_unfit_pass(f, true)?;
+        let rel16 = expand_unfit_pass(f, false)?;
+        if !fused && !rel16 {
+            break;
+        }
+    }
     for index in 0..f.fixups.len() {
         let fixup = f.fixups[index];
         let target = label_pos(f, fixup.label)? as i64;

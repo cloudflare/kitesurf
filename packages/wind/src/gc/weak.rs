@@ -5,7 +5,7 @@
 //! Weak collections, weak references and finalization registries. An entry that a young
 //! collection does not see is old on both sides, so it cannot have to go.
 
-use super::mark::{Work, drain, waiting_key};
+use super::mark::{Work, drain};
 use crate::heap::{Edges, Heap, NO_KEY_STRING, payload_index, trim_map};
 use crate::value::{ObjectId, Value};
 
@@ -44,11 +44,7 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
         if heap.is_settled(key) {
             work.value(value);
         } else {
-            work.waiting
-                .get_or_insert_with(Default::default)
-                .entry(waiting_key(key))
-                .or_default()
-                .push(value);
+            work.wait_for_key(key, value);
         }
     }
 }
@@ -111,6 +107,9 @@ fn expire_targets(heap: &mut Heap, registry: ObjectId) {
     }
     let ready = &mut data.ready;
     data.registrations.retain_mut(|cell| {
+        if cell.target.is_empty() {
+            return false;
+        }
         if heap.is_settled(cell.target) {
             return true;
         }
@@ -118,6 +117,10 @@ fn expire_targets(heap: &mut Heap, registry: ObjectId) {
         ready.push_back(*cell);
         false
     });
+    data.tombstones = 0;
+    data.rebuild_indexes();
+    trim_map(&mut data.token_heads);
+    trim_map(&mut data.ready_token_counts);
     heap.finalization_registries
         .revise(raw, |slot| *slot = data);
     heap.queue_finalization_cleanup(registry);

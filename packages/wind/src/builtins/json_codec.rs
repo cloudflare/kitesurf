@@ -6,7 +6,7 @@
 use core::cell::Cell;
 
 use crate::atom::{Atom, AtomTable};
-use crate::error::{ErrorKind, JsError, push_i64};
+use crate::error::{ErrorKind, JsError, Span};
 use crate::vm::Vm;
 
 use super::json_errors::{fault, unexpected_token};
@@ -40,8 +40,9 @@ pub(crate) use validator::validate_json_primitive;
 pub use raw::json_stringify_value;
 pub(crate) use picked::json_stringify_picked_direct;
 pub(crate) use members::read_plain_property_fast;
+pub(crate) use buf::JsonBuf;
 pub(crate) use stringify::{
-    DirectResult, json_stringify_direct, push_json_string, push_json_string_full,
+    DirectResult, Indent, json_stringify_direct, push_f64_buf, push_i32_buf, write_string,
 };
 use scan::{
     hex_value, push_utf8_units, scan_ascii_stop, scan_utf16_stop, short_ascii_clean, simple_escape,
@@ -71,30 +72,35 @@ fn reserve_json_entries_room(heap: &mut Heap, entries: &Vec<(Atom, Value)>) {
 /// Source text recorded for one parsed primitive property value.
 pub struct JsonSource {
     pub value: Value,
-    pub source: String,
+    pub source: Span,
 }
 /// Source text table collected during JSON parsing.
 #[derive(Default)]
 pub struct JsonSources {
     pub entries: Vec<JsonSource>,
-    root: Option<(Value, String)>,
-    index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<String, usize>>,
+    root: Option<(Value, Span)>,
+    index: rustc_hash::FxHashMap<ObjectId, rustc_hash::FxHashMap<Atom, usize>>,
+    text: String,
 }
 #[rustfmt::skip]
 impl JsonSources {
+    fn set_input(&mut self, input: &str) {
+        self.text.push_str(input);
+    }
+    pub fn source_text(&self, entry: &JsonSource) -> &str { self.text.get(entry.source.start as usize..entry.source.end as usize).unwrap_or("") }
     #[optimize(size)]
-    fn push_entry(&mut self, owner: ObjectId, key: String, value: Value, source: String) {
+    fn push_entry(&mut self, owner: ObjectId, key: Atom, value: Value, source: Span) {
         let position = self.entries.len();
         self.index.entry(owner).or_default().insert(key, position);
         self.entries.push(JsonSource { value, source });
     }
     #[optimize(size)]
-    pub fn attach_root(&mut self, owner: ObjectId, key: String) {
+    pub fn attach_root(&mut self, owner: ObjectId, key: Atom) {
         if let Some((v, s)) = self.root.take() { self.push_entry(owner, key, v, s); }
     }
     #[optimize(size)]
-    pub fn find(&self, owner: ObjectId, key: &str) -> Option<&JsonSource> {
-        let position = *self.index.get(&owner)?.get(key)?; self.entries.get(position)
+    pub fn find(&self, owner: ObjectId, key: Atom) -> Option<&JsonSource> {
+        let position = *self.index.get(&owner)?.get(&key)?; self.entries.get(position)
     }
 }
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -120,7 +126,7 @@ struct Parser<'a, 'b> {
     heap: &'a mut Heap, atoms: &'a mut AtomTable, scratch: &'a mut ParseScratch,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
     sources: Option<&'a mut JsonSources>, reject_proto: Option<Atom>,
-    entries: Vec<(Atom, Value)>, entry_sources: Vec<(usize, String)>,
+    entries: Vec<(Atom, Value)>, entry_sources: Vec<(usize, Span)>,
     array_values: Vec<Value>, shape_cache: CacheSlot<'b>,
     string_cache: StringCacheSlot, objects_seen: u32,
 }
@@ -147,9 +153,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         value: Value,
         start: usize,
     ) {
-        let source = self.input_str()[start..self.pos].to_owned();
+        let source = Span::new(start as u32, self.pos as u32);
+        let key = self.atoms.intern_u32(index);
         if let Some(sources) = self.sources.as_deref_mut() {
-            sources.push_entry(owner, index.to_string(), value, source);
+            sources.push_entry(owner, key, value, source);
         }
     }
     #[optimize(size)]
@@ -200,7 +207,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 cache.last_root = hint; }
             value
         } else { self.parse_value(0)? };
-        if !value.is_object() && self.sources.is_some() { let source = self.input_str()[start..self.pos].to_owned();
+        if !value.is_object() && self.sources.is_some() { let source = Span::new(start as u32, self.pos as u32);
             if let Some(sources) = self.sources.as_deref_mut() { sources.root = Some((value, source)); } }
         self.skip_ws();
         if self.pos != self.bytes.len() {
@@ -567,7 +574,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     #[rustfmt::skip]
     fn push_entry_source(&mut self, base: usize, start: usize) {
         let rel = self.entries.len() - base;
-        let source = self.input_str()[start..self.pos].to_owned();
+        let source = Span::new(start as u32, self.pos as u32);
         self.entry_sources.push((rel, source));
     }
     #[rustfmt::skip]
@@ -764,13 +771,12 @@ impl<'a, 'b> Parser<'a, 'b> {
     #[inline(never)]
     #[rustfmt::skip]
     fn flush_object_sources(&mut self, base: usize, src_base: usize, id: ObjectId) {
-        let Self { entries, entry_sources, atoms, sources, .. } = self;
+        let Self { entries, entry_sources, sources, .. } = self;
         let Some(sources) = sources.as_deref_mut() else {
             entry_sources.truncate(src_base); return; };
         for (rel, source) in entry_sources.drain(src_base..) {
             let Some(&(atom, value)) = entries.get(base + rel) else { continue; };
-            let key = atoms.resolve(atom).unwrap_or("").to_owned();
-            sources.push_entry(id, key, value, source); }
+            sources.push_entry(id, atom, value, source); }
     }
     #[cold]
     #[inline(never)]
@@ -924,7 +930,10 @@ fn parse_string_impl(
     let base = heap.roots.push_frame();
     heap.roots.push(Value::from_string(id));
     heap.ensure_parse_text_room(id);
-    let taken = heap.strings.take_parse_text(id);
+    let taken = match heap.strings.try_take_parse_text(id) {
+        Ok(taken) => taken,
+        Err(err) => { heap.roots.pop_frame(base); return Err(err); }
+    };
     let mut scratch = ParseScratch::default();
     let result = parse_impl(taken.as_str(), heap, atoms, proto_obj, proto_arr, sources, None,
         CacheSlot::Owned(None), &mut scratch);
@@ -964,11 +973,16 @@ pub(crate) fn json_parse_string_vm(
     } else {
         let base = vm.enter_roots();
         vm.root_temp(Value::from_string(id));
-        vm.heap.ensure_parse_text_room(id); let taken = vm.heap.strings.take_parse_text(id);
-        let (heap, atoms, cache) = vm.json_parse_parts();
-        let result = parse_impl(taken.as_str(), heap, atoms, object_proto,
-            array_proto, None, None, CacheSlot::Borrowed(cache), &mut scratch);
-        heap.strings.restore_parse_text(taken); vm.exit_roots(base); result
+        vm.heap.ensure_parse_text_room(id);
+        match vm.heap.strings.try_take_parse_text(id) {
+            Ok(taken) => {
+                let (heap, atoms, cache) = vm.json_parse_parts();
+                let result = parse_impl(taken.as_str(), heap, atoms, object_proto,
+                    array_proto, None, None, CacheSlot::Borrowed(cache), &mut scratch);
+                heap.strings.restore_parse_text(taken); vm.exit_roots(base); result
+            }
+            Err(err) => { vm.exit_roots(base); Err(err) }
+        }
     };
     vm.scratch.put_bytes(core::mem::take(&mut scratch.bytes));
     vm.scratch.put_u16(core::mem::take(&mut scratch.units));
@@ -1008,9 +1022,10 @@ fn parse_impl<'b>(
 fn parse_bytes_impl<'a, 'b>(
     input: Option<&'a str>, bytes: &'a [u8], heap: &mut Heap, atoms: &mut AtomTable,
     proto_obj: Option<ObjectId>, proto_arr: Option<ObjectId>,
-    sources: Option<&mut JsonSources>, reject_proto: Option<Atom>, shape_cache: CacheSlot<'b>,
+    mut sources: Option<&mut JsonSources>, reject_proto: Option<Atom>, shape_cache: CacheSlot<'b>,
     scratch: &mut ParseScratch,
 ) -> Result<Value, JsError> {
+    if let Some(s) = sources.as_deref_mut() { s.set_input(input.unwrap_or("")); }
     let base = if cfg!(feature = "gc_zeal") { heap.roots.push_frame() } else { 0 };
     let mut parser = Parser {
         input, bytes, pos: 0, heap, atoms, scratch, proto_obj, proto_arr, sources, reject_proto,
@@ -1066,39 +1081,10 @@ impl Ctx<'_> {
         }
     }
 }
-#[optimize(size)]
-#[rustfmt::skip]
-pub(crate) fn newline_indent(out: &mut String, gap: &str, depth: usize) {
-    if gap.is_empty() { return; }
-    out.push('\n');
-    for _ in 0..depth { out.push_str(gap); }
-}
-#[optimize(size)]
-#[rustfmt::skip]
-pub(crate) fn member_separator(out: &mut String, gap: &str, first: bool, depth: usize) {
-    if !first { out.push(','); }
-    newline_indent(out, gap, depth + 1);
-}
-#[optimize(size)]
-#[rustfmt::skip]
-pub(crate) fn write_number_json(out: &mut String, value: Value) -> bool {
-    if value.is_i32() { push_i64(out, i64::from(value.as_i32_unchecked())); return true; }
-    if value.is_f64() { push_f64(out, value.as_f64_unchecked()); return true; }
-    false
-}
 #[rustfmt::skip]
 pub(crate) fn is_callable(header: &ObjHeader) -> bool {
     header.flags & FLAG_CALLABLE != 0
         || matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn | ObjectKind::BoundFn)
-}
-#[optimize(size)]
-#[rustfmt::skip]
-fn push_f64(out: &mut String, value: f64) {
-    if !value.is_finite() { out.push_str("null"); }
-    else if value == 0.0 { out.push('0'); }
-    else {
-        let mut buffer = ryu_js::Buffer::new(); out.push_str(buffer.format_finite(value));
-    }
 }
 #[cfg(test)]
 #[path = "json_parse_tests.rs"]

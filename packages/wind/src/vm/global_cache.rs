@@ -143,10 +143,6 @@ pub(crate) struct GlobalCache {
 impl Vm {
     /// Creates or updates a global binding.
     pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
-        if self.is_hidden_global_atom(atom) {
-            self.hidden_globals.insert(atom, value);
-            return;
-        }
         let fresh = GlobalBinding::new(atom, value, defined);
         if let Some(slot) = self.global_index.get(atom) {
             let binding = &mut self.globals[slot as usize];
@@ -189,12 +185,6 @@ impl Vm {
         } else if !cache.by_name {
             cache.free.push(slot);
         }
-    }
-
-    /// Removes a temporary bootstrap global binding.
-    pub(crate) fn remove_global(&mut self, atom: Atom) {
-        self.hidden_globals.remove(&atom);
-        self.remove_binding(atom);
     }
 
     /// Reads the binding in `slot`, or `EMPTY` when the name has to be looked up: it may be
@@ -782,40 +772,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_resolve_globals_by_name_requires_idle_vm_and_is_idempotent() {
+    fn resolve_realm() -> (Realm, ResolveHost) {
         let mut realm = Realm::new().expect("realm");
         let callable = realm.vm.alloc_host_object(HostHandle::new(1), true);
         let atom = realm.vm.intern("flip");
         realm.vm.declare_global(atom, callable, true);
-        let mut host = ResolveHost;
+        (realm, ResolveHost)
+    }
 
+    #[test]
+    fn host_resolve_globals_by_name_requires_idle_vm_and_is_idempotent() {
+        let (mut nested_realm, mut nested_host) = resolve_realm();
         let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            realm.vm.eval_source(
+            nested_realm.vm.eval_source(
                 "var x = 1; ({ valueOf() { return flip(); } }) + 0",
-                &mut host,
+                &mut nested_host,
             )
         }));
         assert!(nested.is_err());
-        assert!(!realm.vm.globals_by_name());
-        assert!(realm.vm.frames.is_empty());
+        assert!(nested_realm.vm.is_poisoned());
+        assert_eq!(nested_realm.vm.suspended_exec_depth, 0);
+        assert!(!nested_realm.vm.globals_by_name());
+        assert!(nested_realm.vm.frames.is_empty());
 
+        let (mut direct_realm, mut direct_host) = resolve_realm();
         let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            realm.vm.eval_source("flip()", &mut host)
+            direct_realm.vm.eval_source("flip()", &mut direct_host)
         }));
         assert!(direct.is_err());
-        assert!(!realm.vm.globals_by_name());
-        assert!(realm.vm.frames.is_empty());
+        assert!(direct_realm.vm.is_poisoned());
+        assert_eq!(direct_realm.vm.suspended_exec_depth, 0);
+        assert!(!direct_realm.vm.globals_by_name());
+        assert!(direct_realm.vm.frames.is_empty());
 
+        let (mut suspended_realm, suspended_host) = resolve_realm();
         let suspended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            realm
+            suspended_realm
                 .vm
                 .with_suspended_exec_state(|vm| vm.resolve_globals_by_name())
         }));
         assert!(suspended.is_err());
-        assert_eq!(realm.vm.suspended_exec_depth, 0);
-        assert!(!realm.vm.globals_by_name());
+        assert_eq!(suspended_realm.vm.suspended_exec_depth, 0);
+        assert!(!suspended_realm.vm.globals_by_name());
 
+        // Suspended-state unwinding restores the VM without a run guard, so it stays usable.
+        let mut realm = suspended_realm;
+        let mut host = suspended_host;
         realm.vm.resolve_globals_by_name();
         assert!(realm.vm.globals_by_name());
 

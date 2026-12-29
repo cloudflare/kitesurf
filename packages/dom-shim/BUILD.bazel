@@ -25,7 +25,11 @@ js_library(
         ":node_modules/@opentelemetry/api",
         ":node_modules/webmcp-types",
     ],
-    visibility = ["//packages/engine/test/e2e:__pkg__"],
+    visibility = [
+        "//packages/engine/test/e2e:__pkg__",
+        "//packages/page-script:__pkg__",
+        "//packages/worker-script:__pkg__",
+    ],
 )
 
 js_library(

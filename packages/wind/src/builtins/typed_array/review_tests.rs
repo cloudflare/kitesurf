@@ -166,3 +166,75 @@ fn fill_fast_paths_cover_widths_values_and_detachment() {
         "2,2,2,2|-1,-1,-1|255,255,255|-2,-2,-2|0.5,0.5|true,true|TypeError|TypeError"
     );
 }
+
+#[test]
+fn buffer_resize_and_transfer_check_lengths_before_charging_fuel() {
+    let mut engine = crate::Engine::new().expect("engine");
+    for (setup, source, kind) in [
+        (
+            "var b = new ArrayBuffer(0, { maxByteLength: 8 });",
+            "b.resize(0xFFFFFFFF)",
+            ErrorKind::RangeError,
+        ),
+        (
+            "var b = new ArrayBuffer(0, { maxByteLength: 8 });",
+            "b.transfer(0xFFFFFFFF)",
+            ErrorKind::RangeError,
+        ),
+        (
+            "var b = new ArrayBuffer(0, { maxByteLength: 8 }); b.transfer();",
+            "b.resize(0)",
+            ErrorKind::TypeError,
+        ),
+    ] {
+        engine.eval_script(setup).expect(setup);
+        engine.realm_mut().vm.reset_fuel(1_000_000);
+        let err = engine.eval_script(source).expect_err(source);
+        assert_eq!(err.kind, kind, "{source}");
+        assert!(engine.realm().vm.fuel > 0, "{source} spent all fuel");
+    }
+}
+
+#[test]
+fn bulk_buffer_copies_keep_contents() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var b = new ArrayBuffer(16); var u = new Uint8Array(b); \
+             for (var i = 0; i < 16; i++) u[i] = i + 1;",
+        )
+        .expect("setup");
+    assert_eq!(
+        engine
+            .eval_script(
+                "var s = new Uint8Array(b.slice(4, 8)); var t = new Uint8Array(b.transfer()); \
+                 s.join(',') + '|' + t.join(',') + '|' + b.byteLength"
+            )
+            .expect("copies"),
+        "5,6,7,8|1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16|0"
+    );
+}
+
+/// Fills the lazy-buffer budget with zero-memory buffers inside the prototype getter, drops
+/// them, and constructs a typed array whose buffer allocation collects. The fresh prototype
+/// object must survive that collection and keep its property.
+#[test]
+fn constructor_keeps_the_resolved_prototype_across_lazy_budget_collection() {
+    let src = "var seen = 0; var C = (function () {}).bind(null); \
+        Object.defineProperty(C, 'prototype', { get: function () { \
+            var list = []; \
+            for (var i = 0; i < 16; i++) list.push(new ArrayBuffer(256 * 1024 * 1024)); \
+            list.length = 0; \
+            seen += 1; \
+            return { tag: seen }; \
+        } }); \
+        var ta = Reflect.construct(Uint8Array, [1024 * 1024], C); \
+        var proto = Object.getPrototypeOf(ta); \
+        var junk = []; \
+        for (var i = 0; i < 4096; i++) junk.push({ a: i, b: [i] }); \
+        var lenGetter = Object.getOwnPropertyDescriptor( \
+            Object.getPrototypeOf(Uint8Array.prototype), 'length').get; \
+        [proto === Object.getPrototypeOf(ta), proto.tag, proto !== Uint8Array.prototype, \
+            ta.length, lenGetter.call(ta), ta[0], junk.length].join('|')";
+    assert_eq!(eval(src), "true|1|true||1048576|0|4096");
+}

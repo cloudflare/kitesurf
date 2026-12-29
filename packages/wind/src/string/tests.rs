@@ -156,11 +156,12 @@ fn hashes_are_nonzero_cached_and_content_stable() {
 #[test]
 fn try_rope_rejects_lengths_past_the_cap() {
     let mut arena = StringArena::new();
+    arena.set_max_string_units(16);
     let mut id = arena.intern_latin1(b"aa");
-    for _ in 0..27 {
+    for _ in 0..3 {
         id = arena.try_rope(id, id).expect("rope grows");
     }
-    assert_eq!(arena.len(id), MAX_STRING_UNITS);
+    assert_eq!(arena.len(id), 16);
     let error = arena.try_rope(id, id).expect_err("overflow");
     assert_eq!(error.kind, ErrorKind::RangeError);
 }
@@ -632,4 +633,75 @@ fn alloc_short_words_handles_static_short_and_reused_slots() {
     assert_eq!(reused, rope);
     assert_eq!(reuse.ascii_text(reused), Some("hello world"));
     assert!(!reuse.compound.contains(rope_raw));
+}
+
+#[test]
+fn rope_streaming_hash_and_limit_flatten() {
+    let mut arena = StringArena::new();
+    let ab = arena.intern_latin1(b"ab");
+    let cd = arena.intern_latin1(b"cd");
+    let rope = arena.rope(ab, cd);
+    let flat = arena.intern_latin1(b"abcd");
+    let other = arena.intern_latin1(b"abce");
+    let expected = arena.hash_of(flat);
+    assert_eq!(arena.stream_hash(rope), expected);
+    assert!(matches!(
+        arena.get(rope),
+        Some(JsStringData::Rope { .. })
+    ));
+    assert!(arena.same_text(rope, flat));
+    assert!(!arena.same_text(rope, other));
+    assert_eq!(arena.compare(rope, flat), std::cmp::Ordering::Equal);
+    assert_eq!(arena.compare(rope, other), std::cmp::Ordering::Less);
+    assert_eq!(arena.try_hash_of(rope).expect("hash"), expected);
+    assert_eq!(arena.code_units(rope), vec![97, 98, 99, 100]);
+    arena.try_flatten(rope).expect("flattens");
+    assert_eq!(arena.as_latin1(rope), Some(&b"abcd"[..]));
+    arena.set_max_string_units(16);
+    let mut huge = arena.intern_latin1(b"ab");
+    for _ in 0..3 {
+        huge = arena.try_rope(huge, huge).expect("rope grows");
+    }
+    assert_eq!(arena.len(huge), 16);
+    let huge_flat = arena.intern_latin1(b"abababababababab");
+    assert_eq!(
+        arena.try_hash_of(huge).expect("hash"),
+        arena.hash_of(huge_flat)
+    );
+    {
+        let text = arena.try_read(huge).expect("read");
+        assert_eq!(
+            text.units().as_ref(),
+            &[97u16, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98, 97, 98]
+        );
+    }
+    {
+        let (left, right) = arena.try_read_pair(huge, flat).expect("read pair");
+        assert_eq!(left.len(), 16);
+        assert_eq!(right.units().as_ref(), &[97u16, 98, 99, 100]);
+    }
+    arena.try_flatten(huge).expect("flattens");
+    assert_eq!(arena.as_latin1(huge), Some(&b"abababababababab"[..]));
+}
+
+#[test]
+fn text_builder_budget_and_doubled_rope_pieces() {
+    let mut arena = StringArena::new();
+    assert!(matches!(
+        TextBuilder::try_with_capacity(MAX_STRING_UNITS as usize + 1),
+        Err(err) if err.kind == ErrorKind::RangeError
+    ));
+    let leaf = arena.intern_latin1(b"ab");
+    let twice = arena.rope(leaf, leaf);
+    let four = arena.rope(twice, twice);
+    let mut builder = TextBuilder::try_with_capacity(4).expect("small builder");
+    builder.try_push_string(&arena, four).expect("doubled rope");
+    builder
+        .try_push_text(Text::Utf16(&[0x20AC]))
+        .expect("widens");
+    let id = builder.try_finish(&mut arena).expect("finish");
+    assert_eq!(
+        arena.code_units(id),
+        vec![97, 98, 97, 98, 97, 98, 97, 98, 0x20AC]
+    );
 }

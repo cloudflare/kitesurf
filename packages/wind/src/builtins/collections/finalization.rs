@@ -58,7 +58,7 @@ fn cleanup_registry(vm: &mut Vm, host: Host<'_>, payload: u32, callback: Value) 
             .heap
             .finalization_registries
             .get_raw_mut(payload)
-            .and_then(|mut data| data.ready.pop_front())
+            .and_then(|mut data| data.pop_ready())
         else {
             break;
         };

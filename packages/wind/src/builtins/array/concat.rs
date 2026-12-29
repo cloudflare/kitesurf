@@ -23,9 +23,9 @@ const SPREADABLE: Atom = Atom::from_symbol(SYMBOL_CONCAT_SPREADABLE);
 
 static EMPTY_ELEMENTS: ElementsKind = ElementsKind::Empty;
 
-enum Part<'a> {
+enum Part {
     One(Value),
-    All(&'a ElementsKind),
+    All(Option<ElementsId>),
 }
 
 /// Joins `this` and `args`, or returns `None` when one of them is unusual. The caller keeps
@@ -39,26 +39,28 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
     {
         return Some(result);
     }
-    let mut parts: SmallVec<[Part<'_>; 8]> = SmallVec::new();
-    let mut length = 0usize;
+    let mut parts: SmallVec<[Part; 8]> = SmallVec::new();
+    let mut length = 0u64;
     let mut integers = true;
     for item in once(this).chain(args.iter().copied()) {
         let part = part(vm, item)?;
         match &part {
             Part::One(value) => {
-                length += 1;
+                length = length.saturating_add(1);
                 integers &= value.is_i32();
             }
-            Part::All(kind) => {
-                length += kind.len() as usize;
+            Part::All(elements) => {
+                let kind = part_kind(vm, *elements);
+                length = length.saturating_add(kind.len() as u64);
                 integers &= matches!(kind.as_dense(), Some(DenseView::I32(_) | DenseView::Empty));
             }
         }
+        if length > u64::from(MAX_DENSE_ARRAY_LEN) {
+            return None;
+        }
         parts.push(part);
     }
-    if length > MAX_DENSE_ARRAY_LEN as usize {
-        return None;
-    }
+    let length = length as usize;
     let kind = if length == 0 {
         ElementsKind::Empty
     } else if integers {
@@ -66,8 +68,8 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
         for part in &parts {
             match part {
                 Part::One(value) => joined.extend(value.as_i32()),
-                Part::All(kind) => {
-                    if let Some(DenseView::I32(data)) = kind.as_dense() {
+                Part::All(elements) => {
+                    if let Some(DenseView::I32(data)) = part_kind(vm, *elements).as_dense() {
                         joined.extend_from_slice(data);
                     }
                 }
@@ -79,7 +81,7 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
         for part in &parts {
             match part {
                 Part::One(value) => joined.push(*value),
-                Part::All(kind) => kind.append_to(&mut joined),
+                Part::All(elements) => part_kind(vm, *elements).append_to(&mut joined),
             }
         }
         elements_from_owned(joined)
@@ -100,9 +102,16 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
     }
 }
 
+/// The elements buffer of a part, or empty for an array without elements.
+fn part_kind(vm: &Vm, elements: Option<ElementsId>) -> &ElementsKind {
+    elements
+        .and_then(|id| vm.heap.elements.get(id))
+        .unwrap_or(&EMPTY_ELEMENTS)
+}
+
 /// What `item` adds to the result. An array counts only with all its elements, because a
 /// missing one leaves a hole or is inherited.
-fn part(vm: &Vm, item: Value) -> Option<Part<'_>> {
+fn part(vm: &Vm, item: Value) -> Option<Part> {
     let Some(id) = item.as_object() else {
         return Some(Part::One(item));
     };
@@ -119,12 +128,12 @@ fn part(vm: &Vm, item: Value) -> Option<Part<'_>> {
         return None;
     }
     let Some(elements) = header.elements else {
-        return Some(Part::All(&EMPTY_ELEMENTS));
+        return Some(Part::All(None));
     };
     let kind = vm.heap.elements.get(elements)?;
     match kind.as_dense()? {
         DenseView::Values(data) if data.iter().any(|value| value.is_empty()) => None,
-        _ => Some(Part::All(kind)),
+        _ => Some(Part::All(Some(elements))),
     }
 }
 

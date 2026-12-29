@@ -957,8 +957,8 @@ function main() {
       "type-sizes": { type: "string" },
     },
   });
-  const root = resolve(import.meta.dirname, "../..");
-  const path = positionals[0] ?? join(root, "bazel-bin/packages/wind-bench/pkg/wind_bench_bg.wasm");
+  const root = resolve(import.meta.dirname, "../../..");
+  const path = positionals[0] ?? join(root, "bazel-bin/packages/wind/bench/pkg/wind_bench_bg.wasm");
   const baselinePath = values.baseline ?? join(import.meta.dirname, "baseline/wind_bench_bg.wasm");
   const current = readFileSync(path);
   const baseline = values.baseline || existsSync(baselinePath) ? readFileSync(baselinePath) : null;

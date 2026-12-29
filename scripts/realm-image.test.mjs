@@ -120,10 +120,16 @@ test("the shipped Wasm starts with the real glue and runs scripts in the prepare
   glue.initSync({ module: new WebAssembly.Module(readFileSync(join(PKG, WASM))) });
   const liveBytes = () => JSON.parse(glue.ks_swap_alloc_stats()).liveBytes;
   const atStart = liveBytes();
+  const source = "[1, 2, 3].map((x) => x * 2).join()";
 
-  assert.equal(glue.ks_eval_page("[1, 2, 3].map((x) => x * 2).join()"), "2,4,6");
-  // A realm is almost everything that is live here, so a second one would double it.
-  assert.ok(liveBytes() < atStart * 1.5, `${atStart} bytes grew to ${liveBytes()}`);
+  assert.equal(glue.ks_eval_page(source), "2,4,6");
+  // One allocator slab can land in the first evaluation with no second realm, so allow up to
+  // double; a second realm would add about a realm's worth again on the repeated evaluation.
+  assert.ok(liveBytes() < atStart * 2, `${atStart} bytes grew to ${liveBytes()}`);
+  const afterFirst = liveBytes();
+  assert.equal(glue.ks_eval_page(source), "2,4,6");
+  const repeated = liveBytes() - afterFirst;
+  assert.ok(repeated < 64 * 1024, `repeated evaluation added ${repeated} bytes`);
 
   // The realm has no console of its own, so a page gets the one of V8.
   console.madeByV8 = "yes";

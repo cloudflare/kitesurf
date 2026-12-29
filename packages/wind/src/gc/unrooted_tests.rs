@@ -6,9 +6,10 @@
 //! page code, then allocates, so a value that nothing roots is freed and its cell used again.
 
 use super::young_tests::{engine, run};
+use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::SlabClass;
-use crate::host::HostHooks;
+use crate::host::{HostHandle, HostHooks};
 use crate::value::{ShapeId, Value};
 use crate::vm::{CallFrame, MAX_CALL_DEPTH, NativeFnPtr, Vm};
 use crate::{DefaultHost, Engine};
@@ -47,6 +48,16 @@ fn assert_kept(name: &str, source: &str, expected: &str) {
     run(&mut engine, &format!("{REUSE}; 0"));
     let source = format!("(() => {{ try {{ {source} }} catch (e) {{ return 'threw ' + e }} }})()");
     assert_eq!(run(&mut engine, &source), expected, "{name}");
+}
+
+#[test]
+fn a_native_callback_keeps_its_arguments_while_it_converts_its_receiver() {
+    let source = "const list = [['nee', 'dle'].join('')];
+        const receiver = { toString() { list.length = 0; reuse();
+            const junk = []; for (let i = 0; i < 256; i++) junk.push('c' + i);
+            return 'needle in hay'; } };
+        return list.some(String.prototype.startsWith, receiver)";
+    assert_kept("some", source, "true");
 }
 
 #[test]
@@ -492,6 +503,83 @@ fn prototype_walks_restore_the_root_stack() {
 }
 
 #[test]
+fn instanceof_keeps_the_prototype_from_an_accessor_while_traps_run() {
+    let source = "const F = Object.defineProperty(() => {}, 'prototype', { get() { return {}; } }); \
+        let steps = 0; const next = () => new Proxy({}, { getPrototypeOf() { \
+        if (steps++ === 0) full(); if (steps > 1500) return null; \
+        const link = {}; Object.setPrototypeOf(link, next()); return link; } }); \
+        const value = Object.create(next()); return value instanceof F;";
+    assert_kept("instanceof", source, "false");
+}
+
+struct HostConstructor {
+    target: Value,
+    proxy: Value,
+    prototype: Option<crate::value::ObjectId>,
+}
+
+impl HostHooks<Vm> for HostConstructor {
+    fn host_get_prop(
+        &mut self,
+        vm: &mut Vm,
+        _h: HostHandle,
+        _recv: Value,
+        key: Atom,
+    ) -> Result<Value, JsError> {
+        let target = self.target;
+        let value = crate::vm::property::get_property(vm, self, target, key)?;
+        self.prototype = value.as_object();
+        Ok(value)
+    }
+
+    fn host_get_proto(
+        &mut self,
+        vm: &mut Vm,
+        _h: HostHandle,
+    ) -> Result<Option<crate::value::ObjectId>, JsError> {
+        let proxy = self.proxy;
+        let id = proxy.as_object().expect("proxy");
+        let result = crate::builtins::proxy::proxy_get_prototype_of(vm, self, id);
+        if let Some(proto) = self.prototype {
+            assert!(vm.heap.is_live(proto), "prototype collected during walk");
+        }
+        result
+    }
+}
+
+#[test]
+fn instanceof_keeps_the_prototype_of_a_host_constructor_while_traps_run() {
+    let mut engine = engine();
+    let vm = &mut engine.realm_mut().vm;
+    let target = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+    vm.root_temp(target);
+    let ctor = vm.alloc_host_object(HostHandle::new(71), true);
+    vm.root_temp(ctor);
+    let left = vm.alloc_host_object(HostHandle::new(72), false);
+    vm.root_temp(left);
+    let target_atom = vm.atoms.intern("hostTarget");
+    vm.declare_global(target_atom, target, true);
+    let ctor_atom = vm.atoms.intern("HostCtor");
+    vm.declare_global(ctor_atom, ctor, true);
+    let left_atom = vm.atoms.intern("hostLeft");
+    vm.declare_global(left_atom, left, true);
+    let mut host = HostConstructor {
+        target,
+        proxy: Value::UNDEFINED,
+        prototype: None,
+    };
+    let proxy_source = "new Proxy({}, { getPrototypeOf() { \
+        const junk = []; for (let i = 0; i < 64; i++) junk.push({}); full(); return null; } })";
+    let proxy = vm.eval_source(proxy_source, &mut host).expect("proxy");
+    vm.root_temp(proxy);
+    host.proxy = proxy;
+    let source = "Object.defineProperty(hostTarget, 'prototype', { get() { return {}; } }); \
+        hostLeft instanceof HostCtor";
+    let result = vm.eval_source(source, &mut host).expect("instanceof");
+    assert_eq!(result.as_bool(), Some(false));
+}
+
+#[test]
 fn iterator_protocol_keeps_results_while_getters_run() {
     let step_getter = r#"
         const it = {
@@ -685,6 +773,59 @@ fn rooted_allocation_keeps_its_prototype() {
     assert_ne!(child, proto);
     assert_eq!(vm.heap.header(child).proto, Some(proto));
     assert_eq!(vm.heap.get_inline(proto, 0), Some(Value::from_i32(7)));
+}
+
+#[test]
+fn declare_on_window_keeps_a_dynamic_name_across_its_getter() {
+    use crate::atom::Atom;
+    use crate::error::JsError;
+    use crate::host::{HostHandle as H, HostHooks, PropDesc};
+    use crate::vm::Vm;
+
+    type R<T> = Result<T, JsError>;
+    type D = Option<PropDesc>;
+    #[derive(Default)]
+    struct Host {
+        getter: Value,
+        defined: Vec<String>,
+    }
+    impl HostHooks<Vm> for Host {
+        fn host_get_own_prop_desc(&mut self, _: &mut Vm, _: H, _: Value) -> R<D> {
+            let desc = PropDesc::accessor(self.getter, Value::UNDEFINED, true, true);
+            Ok(Some(desc))
+        }
+        fn host_get_prop(&mut self, vm: &mut Vm, _: H, recv: Value, _: Atom) -> R<Value> {
+            let getter = self.getter;
+            vm.call_value(getter, recv, &[], self)
+        }
+        fn host_define_own_prop(&mut self, vm: &mut Vm, _: H, key: Value, d: PropDesc) -> R<bool> {
+            let id = key.as_string();
+            let name = id.map(|i| vm.heap.strings.to_rust_string_lossy(i));
+            self.defined.push(name.unwrap_or_default());
+            let kept = d.value.and_then(Value::as_string);
+            let kept = kept.map(|i| vm.heap.strings.to_rust_string_lossy(i));
+            assert_eq!(kept.as_deref(), Some("kept!"), "the getter's value");
+            Ok(true)
+        }
+    }
+    let mut engine = engine();
+    let vm = &mut engine.realm_mut().vm;
+    let window = vm.alloc_host_object(H::new(70), false);
+    vm.root_temp(window);
+    let global = vm.global_object.expect("global");
+    let mut header = vm.heap.header(global);
+    header.proto = window.as_object();
+    vm.heap.set_header(global, &header);
+    let mut host = Host::default();
+    let source = "(function () { full(); const junk = []; for (let i = 0; i < 64; i++) \
+        junk.push({ j: i }, () => i, [i], 'k'.repeat(298) + (i % 10) + (i % 7)); return 'kept' + '!'; })";
+    let getter = vm.eval_source(source, &mut host).expect("getter");
+    vm.root_temp(getter);
+    host.getter = getter;
+    let name = "v".repeat(300);
+    let script = format!("var {name};");
+    vm.eval_source(&script, &mut host).expect("var");
+    assert_eq!(host.defined, [name], "the declared name");
 }
 
 #[test]

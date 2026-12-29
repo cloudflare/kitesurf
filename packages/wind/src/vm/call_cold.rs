@@ -14,8 +14,8 @@ use crate::value::{ChunkId, ObjectId, Value};
 use super::call::{
     CallSite, ERR_MAX_STACK, body_of, bound_function, chunk_is_derived_ctor, closure_flags,
     fail_call, fail_callee, fast_prototype, instance, is_bound_value, is_default_derived_ctor,
-    is_host_callable, pop_frame_cleanup, push_from_rust, read_call_args, settle_code, store_pc,
-    unwind_bound_chain,
+    is_host_callable, pop_frame_cleanup, push_from_rust, read_call_args, resolve_bound_new_target,
+    settle_code, store_pc, unwind_bound_chain,
 };
 use super::frame::{
     CLEAR_ON_RETURN, CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
@@ -66,57 +66,64 @@ fn bound_target(vm: &Vm, header: ObjHeader) -> Option<Value> {
         .and_then(|data| data.env)
         .map(Value::from_object)
 }
-pub(crate) fn closure_is_constructor(vm: &Vm, id: ObjectId) -> bool {
+pub(crate) fn closure_is_constructor(vm: &mut Vm, id: ObjectId) -> Result<bool, JsError> {
     value_is_constructor(vm, Value::from_object(id))
 }
-pub(crate) fn value_is_constructor(vm: &Vm, value: Value) -> bool {
+const MAX_PROXY_HOPS: u32 = 1024;
+pub(crate) fn value_is_constructor(vm: &mut Vm, value: Value) -> Result<bool, JsError> {
     let mut current = value;
+    let mut hops = 0u32;
     loop {
         let Some(id) = current.as_object() else {
-            return false;
+            return Ok(false);
         };
         let header = vm.heap.header(id);
         match header.kind {
             ObjectKind::Proxy => {
+                hops += 1;
+                if hops > MAX_PROXY_HOPS {
+                    return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+                }
                 let Some(proxy) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                    return false;
+                    return Ok(false);
                 };
                 current = proxy.target;
             }
             ObjectKind::Closure => {
                 if header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-                    return false;
+                    return Ok(false);
                 }
                 if header.flags & FLAG_BOUND != 0 {
                     let Some(target) = bound_target(vm, header) else {
-                        return false;
+                        return Ok(false);
                     };
                     current = target;
                     continue;
                 }
                 let Some(flags) = closure_flags(vm, header) else {
-                    return false;
+                    return Ok(false);
                 };
                 const NON_CTOR: u16 = ChunkFlags::ARROW
                     | ChunkFlags::GENERATOR
                     | ChunkFlags::ASYNC
                     | ChunkFlags::METHOD;
-                return flags.0 & NON_CTOR == 0
-                    && (header.flags & FLAG_CTOR != 0 || flags.0 & CTOR_FLAGS == 0);
+                return Ok(flags.0 & NON_CTOR == 0
+                    && (header.flags & FLAG_CTOR != 0 || flags.0 & CTOR_FLAGS == 0));
             }
             ObjectKind::NativeFn => {
-                return vm
+                return Ok(vm
                     .natives
                     .get(header.aux_u32 as usize)
                     .is_some_and(|n| vm.atoms.resolve(n.name) == Some("Symbol"))
                     || (header.flags & FLAG_CTOR != 0
-                        && header.flags & FLAG_NON_CONSTRUCTIBLE == 0);
+                        && header.flags & FLAG_NON_CONSTRUCTIBLE == 0));
             }
             ObjectKind::Host => {
-                return header.flags & crate::heap::FLAG_CALLABLE != 0
-                    && header.flags & FLAG_CTOR != 0;
+                return Ok(
+                    header.flags & crate::heap::FLAG_CALLABLE != 0 && header.flags & FLAG_CTOR != 0
+                );
             }
-            _ => return false,
+            _ => return Ok(false),
         }
     }
 }
@@ -294,7 +301,7 @@ pub(crate) fn create_class(
             null_heritage = true;
             None
         } else {
-            if !value_is_constructor(vm, heritage) {
+            if !value_is_constructor(vm, heritage)? {
                 return Err(property_errors::not_a_base_class(vm, heritage));
             }
             heritage.as_object()
@@ -415,7 +422,7 @@ fn construct_with_target(
     let header = vm.heap.header(id);
     match header.kind {
         ObjectKind::Closure => {
-            if !closure_is_constructor(vm, id) {
+            if !closure_is_constructor(vm, id)? {
                 return Err(super::call_text::not_constructible(vm, callee));
             }
             if header.flags & FLAG_BOUND != 0 {
@@ -451,6 +458,14 @@ fn construct_bound(
         vm.charge_work(1)?;
         let effective = if new_target.as_object() == Some(id) {
             target
+        } else if is_bound_value(vm, new_target) {
+            let Some(first) = bound_function(vm, id) else {
+                return Err(JsError::new(
+                    ErrorKind::InternalError,
+                    "bound function is missing",
+                ));
+            };
+            resolve_bound_new_target(vm, id, &first, new_target)?
         } else {
             new_target
         };
@@ -539,11 +554,11 @@ fn new_target_prototype_getter(
 }
 fn new_target_prototype_getter_value(vm: &mut Vm) -> Value {
     let atom = vm.atoms.intern(PROTOTYPE_GETTER_ATOM);
-    if let Some(binding) = vm.global_binding(atom) {
-        return binding.value;
+    if let Some(value) = vm.hidden_global(atom) {
+        return value;
     }
     let getter = vm.register_native(atom, new_target_prototype_getter);
-    vm.declare_global(atom, getter, true);
+    vm.declare_hidden(atom, getter);
     getter
 }
 /// Builds the constructor receiver a native constructor reads `prototype` from.
@@ -705,6 +720,9 @@ fn construct_closure(
     new_target: Value,
     existing: Option<Value>,
 ) -> Result<Value, JsError> {
+    if args.len() > usize::from(u16::MAX) {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    }
     let mut chunk = closure_chunk_of(vm, callee)?;
     while is_default_derived_ctor(vm, callee, chunk) {
         vm.charge_work(1)?;
@@ -716,7 +734,7 @@ fn construct_closure(
         if parent_header.kind != ObjectKind::Closure || parent_header.flags & FLAG_BOUND != 0 {
             return construct_with_target(vm, host, parent, args, new_target, existing);
         }
-        if !closure_is_constructor(vm, parent_id) {
+        if !closure_is_constructor(vm, parent_id)? {
             return Err(super::call_text::not_constructible(vm, parent));
         }
         callee = parent_id;
@@ -753,10 +771,14 @@ fn construct_closure(
     let flags = FRAME_IS_INVOKE | FRAME_IS_CONSTRUCT | FRAME_IS_GUARDED | sampled;
     push_from_rust(vm, chunk, callee, flags, this, args)?;
     if new_target.as_object() != Some(callee) {
-        let index = exception::ensure_cold_frame(vm, vm.frames.len() - 1);
+        let Some(index) = exception::ensure_cold_frame(vm, vm.frames.len() - 1) else {
+            return Err(crate::error::range_error(
+                "Maximum call stack size exceeded",
+            ));
+        };
         vm.cold_frames[usize::from(index)].new_target = new_target;
     }
-    vm.run_to_completion(host)
+    vm.run_to_completion_guarded(host)
 }
 #[optimize(size)]
 fn pop_frame_tail(vm: &mut Vm, frame: CallFrame) {

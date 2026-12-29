@@ -633,11 +633,11 @@ fn explode(
 
 #[test]
 fn a_panic_in_a_function_leaves_no_frames_behind() {
-    let mut engine = engine_with("explode", explode);
     for call in [
         "[1, 2].map((v) => explode(v))",
         "[2, 1].sort((a, b) => [a].map(() => explode(b)))",
     ] {
+        let mut engine = engine_with("explode", explode);
         let outcome = catch_unwind(AssertUnwindSafe(|| engine.eval_script(call)));
         assert!(outcome.is_err(), "{call}");
         let vm = &engine.realm().vm;
@@ -645,7 +645,10 @@ fn a_panic_in_a_function_leaves_no_frames_behind() {
         let counts = (vm.native_depth, vm.stack_weight);
         assert_eq!(counts, (0, 0), "{call}");
         let after = engine.eval_script("[1, 2].map((v) => v * 2).join()");
-        assert_eq!(after.expect("recovers"), "2,4");
+        let err = after.expect_err("panic poisons the vm");
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError, "{call}");
+        assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE, "{call}");
+        assert!(engine.realm().vm.is_poisoned(), "{call}");
     }
 }
 

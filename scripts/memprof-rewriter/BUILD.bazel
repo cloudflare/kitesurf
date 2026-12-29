@@ -13,7 +13,7 @@ rust_binary(
     edition = "2021",
     visibility = [
         "//packages/core/pkg:__pkg__",
-        "//packages/wind-bench:__pkg__",
+        "//packages/wind/bench:__pkg__",
     ],
     deps = all_crate_deps(normal = True) + ["//vendor/wasm-memprof/instrumentor"],
 )

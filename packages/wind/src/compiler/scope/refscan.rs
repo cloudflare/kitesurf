@@ -212,6 +212,15 @@ pub(crate) fn analyze_lexicals(
         if node.span.start >= max_init {
             break;
         }
+        if matches!(
+            &node.kind,
+            StmtKind::Empty
+                | StmtKind::Break { .. }
+                | StmtKind::Continue { .. }
+                | StmtKind::Debugger
+        ) {
+            continue;
+        }
         tracker.skip_functions = matches!(&node.kind, StmtKind::FunctionDecl { .. });
         BodyScanner::new(&mut tracker, max_init, eval_atom).visit_stmt(arena, stmt);
     }

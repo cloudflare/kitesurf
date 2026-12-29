@@ -1012,17 +1012,22 @@ fn object_tags_follow_the_value_and_its_prototype() {
 }
 
 #[test]
-fn huge_rope_string_key_lists_fail_with_range_error() {
-    let make = "const s = 'a'.repeat(600000) + 'b'.repeat(500000); ";
-    for body in [
-        "Object.keys(s)",
-        "Object.getOwnPropertyNames(s)",
-        "(() => { for (const k in s) return k; })()",
+fn rope_string_key_lists_pass_the_old_limit() {
+    let make = "const s = 'a'.repeat(1048577); ";
+    for (body, expected) in [
+        ("Object.keys(s).length", "1048577"),
+        ("Object.getOwnPropertyNames(s).length", "1048578"),
+        (
+            "(() => { let n = 0; for (const k in s) n++; return n; })()",
+            "1048577",
+        ),
     ] {
         let source = format!("(() => {{ {make} return {body}; }})()");
-        let error = crate::eval_fresh(&source).expect_err(&source);
-        assert_eq!(error.kind, crate::error::ErrorKind::RangeError, "{source}");
-        assert_eq!(error.message, "Invalid array length", "{source}");
+        assert_eq!(
+            crate::eval_fresh(&source).expect(&source),
+            expected,
+            "{source}"
+        );
     }
     assert_eq!(
         crate::eval_fresh("Object.keys('ab').join()").expect("small keys"),
@@ -1040,3 +1045,25 @@ fn huge_rope_string_key_lists_fail_with_range_error() {
         "01"
     );
 }
+
+#[test]
+fn string_primitive_names_reserve_exact_capacity() {
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .eval_script("var names = Object.getOwnPropertyNames('a'.repeat(100000));")
+        .expect("names");
+    let id = engine
+        .eval_value("names")
+        .expect("array")
+        .as_object()
+        .expect("object");
+    let elements = engine.realm().vm.heap.elements_of(id).expect("elements");
+    let Some(crate::ElementsKind::PackedValues(data)) =
+        engine.realm().vm.heap.elements.get(elements)
+    else {
+        panic!("expected PackedValues");
+    };
+    assert_eq!(data.len(), 100001);
+    assert_eq!(data.capacity(), 100001);
+}
+

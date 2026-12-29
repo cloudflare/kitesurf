@@ -18,17 +18,12 @@ fn call_method(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
     name: Atom,
-    hint: Option<&str>,
 ) -> Result<Option<Value>, JsError> {
     let method = get_property(vm, host, value, name)?;
     if !is_callable(vm, method) {
         return Ok(None);
     }
-    let args = match hint {
-        Some(text) => vec![sval(vm, text)],
-        None => Vec::new(),
-    };
-    let result = vm.call_value(method, value, &args, host)?;
+    let result = vm.call_value(method, value, &[], host)?;
     Ok(Some(result))
 }
 
@@ -63,13 +58,7 @@ fn to_primitive_object(
     let exotic = get_property(vm, host, value, symbol_key)?;
     if !exotic.is_nullish() {
         if !is_callable(vm, exotic) {
-            return Err(err(
-                ErrorKind::TypeError,
-                &format!(
-                    "{} is not a function",
-                    crate::builtins::describe::call_site_text(vm, exotic)
-                ),
-            ));
+            return Err(not_callable_error(vm, exotic));
         }
         let hint = sval(vm, if hint_string { "string" } else { "number" });
         let result = vm.call_value(exotic, value, &[hint], host)?;
@@ -87,7 +76,7 @@ fn to_primitive_object(
         [Atom::VALUE_OF, Atom::TO_STRING]
     };
     for name in order {
-        if let Some(result) = call_method(vm, host, value, name, None)?
+        if let Some(result) = call_method(vm, host, value, name)?
             && !result.is_object()
         {
             return Ok(result);
@@ -97,6 +86,19 @@ fn to_primitive_object(
         ErrorKind::TypeError,
         "Cannot convert object to primitive value",
     ))
+}
+
+/// Builds the error for a non-callable `Symbol.toPrimitive` outside the recursion frame.
+#[cold]
+#[inline(never)]
+fn not_callable_error(vm: &Vm, exotic: Value) -> JsError {
+    err(
+        ErrorKind::TypeError,
+        &format!(
+            "{} is not a function",
+            crate::builtins::describe::call_site_text(vm, exotic)
+        ),
+    )
 }
 
 /// Converts any value with ECMAScript `ToString` using `host`.
@@ -119,10 +121,7 @@ pub(crate) fn to_string_value(
         ));
     }
     if let Some(id) = value.as_bigint() {
-        let text = vm.heap.bigint(id).map(|big| big.to_string());
-        let Some(text) = text else {
-            return Err(err(ErrorKind::TypeError, "invalid BigInt value"));
-        };
+        let text = crate::builtins::bigint_ops::bigint_to_string(vm, id, 10)?;
         return Ok(sval(vm, &text));
     }
     ops::to_string_value_with_host(vm, host, value)
@@ -139,10 +138,16 @@ pub(crate) fn to_number(
         return to_number(vm, host, primitive);
     }
     if let Some(id) = value.as_string() {
-        let strings = &vm.heap.strings;
-        return Ok(strings.with_text(id, number_ops::string_to_number));
+        return string_to_number(vm, id);
     }
     ops::to_number(vm, host, value)
+}
+
+/// Converts a string value to a number outside the recursion frame.
+#[inline(never)]
+fn string_to_number(vm: &mut Vm, id: crate::value::StringId) -> Result<f64, JsError> {
+    let strings = &vm.heap.strings;
+    strings.try_with_text(id, number_ops::string_to_number)
 }
 
 #[cfg(test)]

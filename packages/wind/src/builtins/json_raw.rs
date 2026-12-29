@@ -30,7 +30,7 @@ pub fn json_stringify_value(
     space: Option<&str>,
 ) -> Result<Option<String>, JsError> {
     let mut raw = Raw {
-        out: JsonBuf::default(),
+        out: JsonBuf::default().with_limit(heap.strings.max_string_units() as usize),
         indent: Indent::new(space.unwrap_or("")),
         stack: SmallVec::new(),
         heap,

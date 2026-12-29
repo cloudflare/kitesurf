@@ -4,7 +4,7 @@
 
 //! Generator suspension records and iterator installation.
 
-use crate::builtins::object::{define_data, get_global};
+use crate::builtins::object::define_data;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_DYNAMIC_CTOR, GeneratorState, ObjectKind, SlabClass};
 use crate::host::HostHooks;
@@ -26,12 +26,12 @@ pub(crate) fn record_intrinsic_iterator(vm: &mut Vm, ctor: Value, proto: Value) 
 /// Returns the intrinsic Iterator prototype when `callee` is the Iterator constructor.
 pub(crate) fn iterator_proto(vm: &mut Vm, callee: ObjectId) -> Option<ObjectId> {
     let ctor_atom = vm.atoms.intern(ITERATOR_CTOR_HIDDEN);
-    let ctor = vm.global_binding(ctor_atom)?.value;
+    let ctor = vm.hidden_global(ctor_atom)?;
     if ctor.as_object() != Some(callee) {
         return None;
     }
     let proto_atom = vm.atoms.intern(ITERATOR_PROTO_HIDDEN);
-    vm.global_binding(proto_atom)?.value.as_object()
+    vm.hidden_global(proto_atom)?.as_object()
 }
 
 /// Async generator suspension state.
@@ -111,21 +111,6 @@ impl GeneratorRecord {
     }
 }
 
-fn native_set_function_source(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let func = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let Some(source_id) = args.get(1).and_then(|value| value.as_string()) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let text = vm.heap.strings.to_rust_string_lossy(source_id);
-    crate::builtins::function::set_function_source(vm, host, func, &text);
-    Ok(Value::UNDEFINED)
-}
-
 pub(crate) fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
     if let Some(id) = value.as_object() {
         let mut header = vm.heap.header(id);
@@ -145,8 +130,10 @@ fn async_from_sync_create(
         let next = args.get(1).copied().unwrap_or(Value::UNDEFINED);
         vm.root_temp(iterator);
         vm.root_temp(next);
-        let proto = get_global(vm, "__ks_async_from_sync_proto")
-            .and_then(|value| value.as_object())
+        let proto_atom = vm.atoms.intern("__ks_async_from_sync_proto");
+        let proto = vm
+            .hidden_global(proto_atom)
+            .and_then(Value::as_object)
             .ok_or_else(|| err(ErrorKind::InternalError, "async from sync proto missing"))?;
         let wrapper = fresh_object(
             vm,
@@ -183,10 +170,7 @@ pub(crate) fn capture_iterator_helpers(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
 ) -> Result<(), JsError> {
-    helpers::capture_helpers(vm, host)?;
-    let atom = vm.atoms.intern("__ks_set_function_source");
-    vm.remove_global(atom);
-    Ok(())
+    helpers::capture_helpers(vm, host)
 }
 
 /// Installs `Iterator`, `Iterator.from`, and ES2025 iterator helpers.
@@ -194,9 +178,6 @@ pub(crate) fn capture_iterator_helpers(
 pub fn install_iterator_builtins(vm: &mut Vm) {
     let mut host = crate::DefaultHost;
     let base = vm.enter_roots();
-    let source_atom = vm.atoms.intern("__ks_set_function_source");
-    let source_fn = vm.register_native(source_atom, native_set_function_source);
-    vm.declare_global(source_atom, source_fn, true);
     let proposals = if vm.proposals {
         Value::TRUE
     } else {

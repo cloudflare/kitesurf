@@ -15,8 +15,8 @@ https://opensource.org/licenses/Apache-2.0
   <button id="btn" type="button">click me</button>
   <div id="counter">0</div>
   <script>
-    globalThis.__ks_path = [];
-    const log = (label) => globalThis.__ks_path.push(label);
+    globalThis.__test_path = [];
+    const log = (label) => globalThis.__test_path.push(label);
 
     const btn = document.querySelector("#btn");
     const body = document.body;
@@ -43,7 +43,7 @@ https://opensource.org/licenses/Apache-2.0
 
     // Element.click() shortcut sanity check: programmatically
     // invokable from page.evaluate without going through Input domain.
-    globalThis.__ks_clickBtn = () => btn.click();
+    globalThis.__test_clickBtn = () => btn.click();
 
     // Counter handler exercises mutation from inside an event handler.
     let n = 0;

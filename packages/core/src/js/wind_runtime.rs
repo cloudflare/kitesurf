@@ -20,8 +20,6 @@ use wind::host::{CodeStore, HostHooks, RejectionOp};
 use wind::value::{ChunkId, ObjectId, Value};
 use wind::vm::Vm;
 
-const MAX_PENDING_REJECTIONS: usize = 256;
-
 type RealmContext = WindEvalContext<CycleHost<RuntimeHost>>;
 type CdpResult = Result<CdpValue, RuntimeError>;
 type ValueResult = Result<Value, RuntimeError>;
@@ -414,9 +412,6 @@ impl WindRuntime {
             }
             return;
         }
-        if self.pending_rejections.len() >= MAX_PENDING_REJECTIONS {
-            self.pending_rejections.remove(0);
-        }
         self.pending_rejections.push(event);
     }
 
@@ -733,5 +728,20 @@ mod tests {
         assert_keys(&collect, "beforeBytes afterBytes threshold");
         assert!(rt.cycle_collect(false) >= 0.0);
         assert!(rt.cycle_stats().contains("\"ccRuns\":3,"));
+    }
+
+    #[test]
+    fn every_unhandled_rejection_is_reported_without_a_count_cap() {
+        let mut rt = WindRuntime::new().expect("runtime");
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let sink = Rc::clone(&log);
+        rt.set_promise_rejection_hook(move |event| sink.borrow_mut().push(event.kind));
+        rt.eval_page("var ps = []; for (var i = 0; i < 300; i++) ps.push(Promise.reject(i)); 0")
+            .unwrap();
+        let pending = rt.take_unhandled_rejections();
+        assert_eq!(pending.len(), 300);
+        assert_eq!(log.borrow().len(), 300);
+        assert_eq!(pending[0].reason.as_i32(), Some(0));
+        assert_eq!(pending[299].reason.as_i32(), Some(299));
     }
 }

@@ -205,6 +205,14 @@ impl DictObject {
         }
     }
 
+    /// Creates an empty dictionary with fallible room for `count` properties.
+    pub(crate) fn try_with_capacity(count: usize) -> Result<Self, ()> {
+        Ok(Self {
+            entries: Vec::with_capacity(count),
+            ..Self::default()
+        })
+    }
+
     /// Returns the backing bytes `with_indexed_capacity(count)` allocates for entries and index.
     /// Callers use this to reserve room below `Heap::cells` before building a large dict.
     pub(crate) fn bytes_for_indexed_capacity(count: usize) -> usize {

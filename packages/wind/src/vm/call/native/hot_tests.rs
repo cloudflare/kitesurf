@@ -584,6 +584,7 @@ fn monkey_patching_bypasses_new_direct_shortcuts() {
     assert_eq!(eval(source), "CA|11|AT|22|33|44|55|66");
 }
 
+#[cfg(feature = "local-math-cold")]
 #[test]
 fn unary_math_shortcuts_match_v8_and_handle_fallbacks() {
     let source = r#"(() => {
@@ -633,6 +634,7 @@ fn unary_math_shortcuts_match_v8_and_handle_fallbacks() {
     );
 }
 
+#[cfg(feature = "local-math-cold")]
 #[test]
 fn unary_math_shortcuts_agree_with_reflect_apply() {
     let source = r#"(() => {
@@ -660,6 +662,7 @@ fn unary_math_shortcuts_agree_with_reflect_apply() {
     assert_eq!(eval(source), "0");
 }
 
+#[cfg(feature = "local-math-cold")]
 #[test]
 fn unary_math_shortcuts_take_no_builtin_call() {
     let mut engine = Engine::new().expect("engine");

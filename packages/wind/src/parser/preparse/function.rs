@@ -85,18 +85,24 @@ impl Parser<'_> {
             allow_in: self.allow_in,
             mentions_arguments: self.mentions_arguments,
             mentions_new_target: self.mentions_new_target,
+            mentions_super: self.mentions_super,
             has_var: self.has_var,
         }
     }
 
     pub(super) fn restore_fn(&mut self, s: FnSave, is_arrow: bool) {
-        let (ma, mnt) = (self.mentions_arguments, self.mentions_new_target);
+        let (ma, mnt, ms) = (
+            self.mentions_arguments,
+            self.mentions_new_target,
+            self.mentions_super,
+        );
         self.strict = s.strict;
         self.ctx = s.ctx;
         self.allow_in = s.allow_in;
         self.has_var = s.has_var;
         self.mentions_arguments = s.mentions_arguments || (is_arrow && ma);
         self.mentions_new_target = s.mentions_new_target || (is_arrow && mnt);
+        self.mentions_super = s.mentions_super || (is_arrow && ms);
     }
 
     #[optimize(size)]
@@ -124,6 +130,7 @@ impl Parser<'_> {
         }
         self.mentions_arguments = false;
         self.mentions_new_target = false;
+        self.mentions_super = false;
         self.has_var = false;
         self.strict = enter.strict;
         self.allow_in = true;

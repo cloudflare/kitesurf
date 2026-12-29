@@ -361,6 +361,7 @@ fn make_typed_array_with(
             .ok_or_else(|| re("byte length is out of bounds"))?;
         let proto = proto_source.resolve(vm, host, kind)?;
         with_roots(vm, |vm| {
+            vm.root_temp(Value::from_object(proto));
             let ab_proto = vm.intrinsics.array_buffer_proto;
             let buf = alloc_buffer(vm, host, byte_len, byte_len, false, false, false, ab_proto)?;
             vm.root_temp(Value::from_object(buf));

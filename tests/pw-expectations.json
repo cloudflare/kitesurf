@@ -882,17 +882,9 @@
     "expected": "SKIP",
     "reason": "fails slowly (21s): Error: page.evaluate: PanicError: capacity overflow"
   },
-  "page-evaluate.spec.ts::should work even when JSON is set to null": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-evaluate.spec.ts::should work with busted Array.prototype.map/push": {
     "expected": "SKIP",
     "reason": "times out"
-  },
-  "page-evaluate.spec.ts::should work with overwritten Promise": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-event-console.spec.ts::should format the message correctly with time/timeLog/timeEnd": {
     "expected": "FAIL",

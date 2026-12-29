@@ -2,105 +2,192 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// The Bazel test of one workload. Machines differ more than two builds of the engine do,
-// so every run of it measures both builds on the same one.
+// The Bazel test of one workload. Both sides of a comparison run on the same executor.
 
-import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { plan, readResource } from "../../wind-bench/plan.mjs";
-import { rows } from "./rows.mjs";
+import { pairCountFor } from "./stats.mjs";
 
-const [workerdPath, wasmPath, sourcePath, kind, name, files, mode = "cold"] = process.argv.slice(2);
-const workerd = resolve(workerdPath);
-const root = dirname(resolve(sourcePath));
-const candidate = dirname(resolve(wasmPath));
-const baseline = join(import.meta.dirname, "baseline");
+const [driver, candidateWasm, memoryWasm, workload, mode = "quick", against = "v8", invocation] =
+  process.argv.slice(2);
+const root = dirname(resolve(driver));
+const candidate = candidateWasm === "-" ? null : dirname(resolve(candidateWasm));
+const memoryDirectory = memoryWasm === "-" ? null : dirname(resolve(memoryWasm));
+let baseline = "v8";
+if (against === "self") baseline = candidate;
+else if (against !== "v8") baseline = resolve(import.meta.dirname, "baseline");
 
-function readWorkload() {
-  if (kind !== "jetstream") {
-    const list = files.split(",");
-    const scripts = list.map((url) => ({ url, text: readFileSync(join(root, url), "utf8") }));
-    return { scripts, resources: {} };
+function argsFor(engine, { flags = [], mode = "" } = {}) {
+  // V8 runs without its JIT, which is how it compares to an interpreter in Wasm.
+  const engineFlags = engine === "v8" ? ["--jitless"] : ["--experimental-wasm-exnref"];
+  const script = resolve(import.meta.dirname, "run.mjs");
+  return [...engineFlags, ...flags, script, root, workload, engine, mode];
+}
+
+const counterPath = process.env.WIND_COUNT ? resolve(process.env.WIND_COUNT) : null;
+let countDirectory = null;
+let countSequence = 0;
+
+function runOnce(engine, options = {}) {
+  const args = argsFor(engine, options);
+  let command = process.execPath;
+  let commandArgs = args;
+  let jsonPath = null;
+  if (counterPath) {
+    if (!countDirectory) {
+      countDirectory = mkdtempSync(join(process.env.TEST_TMPDIR ?? tmpdir(), "count-"));
+    }
+    jsonPath = join(countDirectory, `run-${countSequence++}.json`);
+    command = counterPath;
+    commandArgs = [jsonPath, process.execPath, ...args];
   }
-  const scripts = plan(root).get(name);
-  const { benchmark } = scripts.pop();
-  const paths = Object.values(benchmark.preload ?? {}).map((file) => resolve(root, file));
+  const child = spawnSync(command, commandArgs, { encoding: "utf8", maxBuffer: 1 << 28 });
+  if (child.error) throw child.error;
+  if (child.status !== 0) {
+    throw new Error(`${workload} on ${engine}: ${child.signal ?? ""} ${child.stderr.slice(-3000)}`);
+  }
+  const output = JSON.parse(child.stdout.trim().split("\n").at(-1));
+  if (!jsonPath) return { output, instructions: null, reason: "no counter configured" };
+  let counted;
+  try {
+    counted = JSON.parse(readFileSync(jsonPath, "utf8"));
+  } catch (error) {
+    return { output, instructions: null, reason: `counter output unreadable: ${error.message}` };
+  }
+  if (!Number.isFinite(counted.instructions)) {
+    const reason = counted.unavailable ?? "counter returned no instructions";
+    return { output, instructions: null, reason };
+  }
+  if (counted.running < counted.enabled) {
+    const reason = `counter ran ${counted.running} of ${counted.enabled} ns`;
+    return { output, instructions: null, reason };
+  }
+  return { output, instructions: counted.instructions, reason: null };
+}
+
+function runAsync(engine, options = {}) {
+  const args = argsFor(engine, options);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "",
+      stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (status, signal) => {
+      if (status !== 0) {
+        reject(new Error(`${workload} on ${engine}: ${signal ?? ""} ${stderr.slice(-3000)}`));
+        return;
+      }
+      resolvePromise(JSON.parse(stdout.trim().split("\n").at(-1)));
+    });
+  });
+}
+
+// The pair count is fixed from the discarded warm-up pair, never from the results, so
+// the interval has no optional stopping. Baseline runs first in even pairs.
+function measure() {
+  const environment = { cpu: cpus()[0].model, node: process.version };
+  const memory = { baseline: [], candidate: [] };
+  const runPair = (index) => {
+    let order = ["baseline", "candidate"];
+    if (index % 2 !== 0) order = ["candidate", "baseline"];
+    const sides = {};
+    for (const side of order) {
+      let engine = candidate;
+      if (side === "baseline") engine = baseline;
+      sides[side] = runOnce(engine);
+    }
+    return [sides.baseline, sides.candidate];
+  };
+  const quick = mode === "quick";
+  let pairCount = 2;
+  if (!quick) {
+    const [warmBaseline, warmCandidate] = runPair(0);
+    pairCount = pairCountFor(warmBaseline.output.wallMs + warmCandidate.output.wallMs, 600000);
+  }
+  const wallMs = [];
+  const cpuMs = [];
+  const instructions = [];
+  let instructionsReason = null;
+  for (let index = 0; index < pairCount; index++) {
+    const [before, after] = runPair(index);
+    memory.baseline.push(before.output.memoryBytes);
+    memory.candidate.push(after.output.memoryBytes);
+    wallMs.push([before.output.wallMs, after.output.wallMs]);
+    cpuMs.push([before.output.cpuMs, after.output.cpuMs]);
+    if (before.instructions !== null && after.instructions !== null) {
+      instructions.push([before.instructions, after.instructions]);
+    } else if (instructionsReason === null) {
+      instructionsReason = before.reason ?? after.reason;
+    }
+  }
+  const sameBuild =
+    candidate !== null &&
+    baseline !== "v8" &&
+    (baseline === candidate ||
+      readFileSync(join(candidate, "wind_bench_bg.wasm")).equals(
+        readFileSync(join(baseline, "wind_bench_bg.wasm")),
+      ));
+  const result = {
+    name: workload,
+    quick,
+    pairCount,
+    environment,
+    wallMs,
+    cpuMs,
+    memory,
+    sameBuild,
+  };
+  if (instructionsReason === null && instructions.length === pairCount) {
+    result.instructions = instructions;
+  } else {
+    result.instructionsReason = instructionsReason ?? "instructions unavailable";
+  }
+  if (countDirectory) rmSync(countDirectory, { recursive: true, force: true });
+  return result;
+}
+
+function memorySummary(hooked, summarize) {
+  const { allocations, memoryBytes } = hooked;
   return {
-    benchmark,
-    scripts: scripts.map(({ url, source }) => ({ url, text: source() })),
-    resources: Object.fromEntries(
-      paths.map((path) => [path, readResource(path).toString("base64")]),
-    ),
+    peakBytes: allocations.peakBytes,
+    memoryBytes,
+    total: summarize(allocations.total),
+    peak: summarize(allocations.peak),
+    endLive: summarize(allocations.endLive ?? []),
+    reallocs: summarize(allocations.reallocs ?? []),
+    shrinkMoves: summarize(allocations.shrinkMoves ?? []),
+    smallSites: allocations.smallSites ?? [],
+    lifetimeBuckets: allocations.lifetimeBuckets ?? [],
+    exact: allocations.exact ?? null,
   };
 }
 
-// The glue keeps its instance in variables, so the run before the timed one needs glue of
-// its own, and has to let go of the instance for its memory to be freed.
-const RELEASE = `
-export function release() {
-  wasm = wasmInstance = wasmModule = undefined;
-  cachedDataViewMemory0 = cachedUint8ArrayMemory0 = null;
-}
-`;
-
-// Bounds are checked in code, as in every host where V8 cannot use its trap handler. With
-// the handler these checks cost nothing, and the times would look better than they are.
-const CONFIG = `using Workerd = import "/workerd/workerd.capnp";
-const config :Workerd.Config = (
-  services = [(name = "main", worker = .worker)],
-  v8Flags = ["--wasm-enforce-bounds-checks"],
-);
-const worker :Workerd.Worker = (
-  modules = [
-    (name = "worker.mjs", esModule = embed "worker.mjs"),
-    (name = "steps.mjs", esModule = embed "steps.mjs"),
-    (name = "engine.js", esModule = embed "engine.js"),
-    (name = "first-engine.js", esModule = embed "first-engine.js"),
-    (name = "engine.wasm", wasm = embed "engine.wasm"),
-    (name = "workload.json", text = embed "workload.json"),
-  ],
-  compatibilityDate = "2026-12-17",
-  limits = (memoryMb = 0),
-);
-`;
-
-function measure(engine, workload) {
-  const directory = mkdtempSync(join(process.env.TEST_TMPDIR ?? tmpdir(), "wind-"));
-  const write = (file, text) => writeFileSync(join(directory, file), text);
-  for (const file of ["worker.mjs", "steps.mjs"]) {
-    copyFileSync(join(import.meta.dirname, file), join(directory, file));
-  }
-  const glue = readFileSync(join(engine, "wind_bench.js"), "utf8");
-  copyFileSync(join(engine, "wind_bench_bg.wasm"), join(directory, "engine.wasm"));
-  write("engine.js", glue);
-  write("first-engine.js", glue + RELEASE);
-  write("workload.json", JSON.stringify({ ...workload, kind, name, warm: mode === "warm" }));
-  write("bench.capnp", CONFIG);
-  const output = join(directory, "result.json");
-  const args = ["bench", "--no-startup", "--format", "json", "--output", output];
-  const child = spawnSync(workerd, [...args, join(directory, "bench.capnp")], {
-    encoding: "utf8",
-    maxBuffer: 1 << 28,
-  });
-  const cases = existsSync(output) ? JSON.parse(readFileSync(output, "utf8")).groups[0].cases : [];
-  const failed = cases.find((entry) => entry.status !== "ok");
-  const report = child.stdout.split("\n").find((line) => line.startsWith("WIND_WORKLOAD:"));
-  if (failed || !report) {
-    const reason = failed ? `${failed.name}: ${failed.error}` : child.stderr.slice(-3000);
-    throw new Error(`${kind} ${name}: ${reason}`);
-  }
-  const samples = new Map(cases.map((entry) => [entry.name, entry.wallNs.samples]));
-  return rows({ kind, name, samples, ...JSON.parse(report.slice("WIND_WORKLOAD:".length)) });
+async function profile() {
+  const { cpuSamples, summarize } = await import("./profile.mjs");
+  const directory = mkdtempSync(join(process.env.TEST_TMPDIR ?? tmpdir(), "cpu-"));
+  const flags = ["--cpu-prof", "--cpu-prof-interval=500", "--cpu-prof-dir=" + directory];
+  const [candidateRun, hooked] = await Promise.all([
+    runAsync(candidate, { flags }),
+    runAsync(memoryDirectory, { mode: "--memory" }),
+  ]);
+  const [file] = readdirSync(directory);
+  const cpu = summarize(cpuSamples(JSON.parse(readFileSync(join(directory, file), "utf8"))));
+  const { times, cpuMs } = candidateRun;
+  const memory = memorySummary(hooked, summarize);
+  return { name: workload, times, cpuMs, collections: hooked.collections, cpu, memory };
 }
 
-const workload = readWorkload();
-const engines = [["candidate", candidate]];
-if (existsSync(join(baseline, "wind_bench_bg.wasm"))) engines.unshift(["baseline", baseline]);
-// The second engine finds a warmer machine, which would count as a gain for it. So the
-// order changes with every run.
-if (Number(process.env.TEST_RUN_NUMBER ?? 1) % 2 === 0) engines.reverse();
-const sides = Object.fromEntries(engines.map(([side, path]) => [side, measure(path, workload)]));
-const result = { kind, name, mode, cpu: cpus()[0].model, ...sides };
-console.log("WIND_BENCH:" + JSON.stringify(result));
+async function memory() {
+  const { summarize } = await import("./profile.mjs");
+  const hooked = await runAsync(memoryDirectory, { mode: "--memory" });
+  const summary = memorySummary(hooked, summarize);
+  return { name: workload, collections: hooked.collections, cpu: null, memory: summary };
+}
+
+const result =
+  mode === "profile" ? await profile() : mode === "memory" ? await memory() : measure();
+console.log(`WIND_RESULT:${invocation}:${JSON.stringify(result)}`);

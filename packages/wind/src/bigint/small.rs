@@ -442,15 +442,6 @@ fn cmp_mag(a: &BigUint, b: &BigUint) -> Ordering {
 }
 
 impl BigInt {
-    pub(crate) fn from_heap_limbs(sign: Sign, limbs: Box<[u64]>) -> BigInt {
-        BigInt {
-            sign,
-            mag: BigUint {
-                limbs: Limbs::Heap(limbs),
-            },
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn is_one(&self) -> bool {
         self.sign == Sign::Plus && self.mag.limbs == Limbs::Inline(1, 0)

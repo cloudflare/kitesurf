@@ -580,12 +580,18 @@ mod tests {
         assert!(realm.vm.handle_stack.is_empty());
         assert!(realm.vm.pending_error.is_none());
         assert!(realm.vm.pending_throw.is_none());
-        let value = realm
+        assert!(realm.vm.is_poisoned());
+        let script = "function* ok(x = 7) { yield x + 1; } ok().next().value";
+        let err = realm
             .vm
-            .eval_source(
-                "function* ok(x = 7) { yield x + 1; } ok().next().value",
-                &mut crate::DefaultHost,
-            )
+            .eval_source(script, &mut crate::DefaultHost)
+            .expect_err("poisoned eval");
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE);
+        let mut fresh = crate::realm::Realm::new().expect("realm");
+        let value = fresh
+            .vm
+            .eval_source(script, &mut crate::DefaultHost)
             .expect("post-panic eval");
         assert_eq!(value, crate::value::Value::from_i32(8));
     }
@@ -615,12 +621,18 @@ mod tests {
         assert!(realm.vm.handle_stack.is_empty());
         assert!(realm.vm.pending_error.is_none());
         assert!(realm.vm.pending_throw.is_none());
-        let value = realm
+        assert!(realm.vm.is_poisoned());
+        let script = "function* ok() { yield 41; } ok().next().value + 1";
+        let err = realm
             .vm
-            .eval_source(
-                "function* ok() { yield 41; } ok().next().value + 1",
-                &mut crate::DefaultHost,
-            )
+            .eval_source(script, &mut crate::DefaultHost)
+            .expect_err("poisoned eval");
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE);
+        let mut fresh = crate::realm::Realm::new().expect("realm");
+        let value = fresh
+            .vm
+            .eval_source(script, &mut crate::DefaultHost)
             .expect("post-panic eval");
         assert_eq!(value, crate::value::Value::from_i32(42));
     }
@@ -650,9 +662,18 @@ mod tests {
         assert!(realm.vm.handle_stack.is_empty());
         assert!(realm.vm.pending_error.is_none());
         assert!(realm.vm.pending_throw.is_none());
-        let value = realm
+        assert!(realm.vm.is_poisoned());
+        let script = "20 + 22";
+        let err = realm
             .vm
-            .eval_source("20 + 22", &mut crate::DefaultHost)
+            .eval_source(script, &mut crate::DefaultHost)
+            .expect_err("poisoned eval");
+        assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
+        assert_eq!(err.message, crate::vm::POISONED_VM_MESSAGE);
+        let mut fresh = crate::realm::Realm::new().expect("realm");
+        let value = fresh
+            .vm
+            .eval_source(script, &mut crate::DefaultHost)
             .expect("post-panic eval");
         assert_eq!(value, crate::value::Value::from_i32(42));
     }

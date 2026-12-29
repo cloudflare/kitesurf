@@ -213,6 +213,7 @@ import {
   KsDocumentTimeline,
   KsKeyframeEffect,
 } from "./animations.js";
+import { nativeDateNow } from "./internals.js";
 
 // nodePeek bypasses fastpath revalidation, so capture its intrinsics before page scripts run.
 const nativeCall = Function.prototype.call;
@@ -305,7 +306,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   installCurrentScriptHook();
   const getCurrentUrl =
     typeof opts.getCurrentUrl === "function" ? opts.getCurrentUrl : () => opts.pageUrl;
-  ksState().lastMutationAt = Date.now();
+  ksState().lastMutationAt = nativeDateNow();
 
   function makeNamedAccessProxy(node: Element, localName: string) {
     const isForm = localName === "form";

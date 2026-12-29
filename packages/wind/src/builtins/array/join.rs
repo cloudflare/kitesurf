@@ -47,7 +47,6 @@ impl<'a> Separator<'a> {
         }
     }
 }
-
 fn push_values_run(
     strings: &StringArena,
     items: &[Value],
@@ -286,7 +285,9 @@ fn join_plain_builder(vm: &mut Vm, id: ObjectId, len: u32, separator: Value) -> 
     if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
         return Value::EMPTY;
     }
-    let (id, buf) = out.finish_pooled(&mut vm.heap.strings);
+    let Ok((id, buf)) = out.try_finish_pooled(&mut vm.heap.strings) else {
+        return Value::EMPTY;
+    };
     vm.scratch.put_bytes(buf);
     Value::from_string(id)
 }
@@ -610,5 +611,33 @@ mod tests {
             assert_eq!(out, "160");
             assert_eq!(total(Event::BuiltinCall) - before, 0);
         }
+    }
+    #[test]
+    fn join_holes_does_not_intern_index_atoms() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script("var a = []; a.length = 100000; Array.prototype[5] = 'p';")
+            .expect("setup");
+        let before = engine.realm().vm.atoms.len();
+        let out = engine.eval_script("a.join(',')").expect("join");
+        assert!(engine.realm().vm.atoms.len() - before < 100);
+        assert_eq!(out.split(',').nth(5), Some("p"));
+    }
+
+    #[test]
+    fn join_past_max_string_length_throws_range_error() {
+        let mut engine = Engine::new().expect("engine");
+        engine.realm_mut().vm.heap.strings.set_max_string_units(11);
+        let err = engine
+            .eval_script(r#"["aaaaaaaa", "bbbbbbbb"].join("")"#)
+            .expect_err("join past the string limit must throw");
+        assert_eq!(err.kind, crate::error::ErrorKind::RangeError);
+        assert_eq!(err.message, "Invalid string length");
+        let caught = engine
+            .eval_script(
+                r#"(function(){try { ["aaaaaaaa", "bbbbbbbb"].join(""); return "ok"; } catch (e) { return (e instanceof RangeError) + "|" + e.message; }})()"#,
+            )
+            .expect("catchable");
+        assert_eq!(caught, "true|Invalid string length");
     }
 }

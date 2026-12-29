@@ -122,7 +122,11 @@ impl Parser<'_> {
                 self.pp_yield_expr(pp, allow_in)
             );
         } else if self.at_punct(Punct::LParen) {
-            match paren_is_arrow(self.source.as_bytes(), self.cur.span.start as usize) {
+            match paren_is_arrow(
+                self.source.as_bytes(),
+                self.cur.span.start as usize,
+                &mut self.arrow_cache,
+            ) {
                 Some(true) => {
                     let enter = ScopeEnter {
                         is_arrow: true,
@@ -163,7 +167,11 @@ impl Parser<'_> {
             return self.pp_arrow_nested(pp, enter);
         }
         if matches!(next.kind, Punct::LParen) {
-            match paren_is_arrow(self.source.as_bytes(), next.span.start as usize) {
+            match paren_is_arrow(
+                self.source.as_bytes(),
+                next.span.start as usize,
+                &mut self.arrow_cache,
+            ) {
                 Some(true) => {
                     pp_guard!(!self.pp_bump(pp), PpArrow::Bail);
                     let enter = ScopeEnter {
@@ -260,28 +268,20 @@ impl Parser<'_> {
     #[inline(never)]
     fn pp_binary_rest(&mut self, pp: &mut PpState, allow_in: bool, mut unary: bool) -> Option<Lhs> {
         let (mut nullish, mut logic) = (false, false);
-        let mut exp_links = 0u32;
         loop {
             match self.cur.kind {
                 Punct::StarStar => {
                     pp_guard!(unary, None);
-                    exp_links += 1;
-                    if exp_links > super::super::MAX_CHAIN_LENGTH {
-                        pp.depth_exceeded = true;
-                        return None;
-                    }
                 }
                 Punct::QuestionQuestion => {
-                    exp_links = 0;
                     pp_guard!(logic, None);
                     nullish = true;
                 }
                 Punct::AndAnd | Punct::OrOr => {
-                    exp_links = 0;
                     pp_guard!(nullish, None);
                     logic = true;
                 }
-                _ => exp_links = 0,
+                _ => {}
             }
             pp_guard!(!self.pp_bump(pp), None);
             let (_, u) = self.pp_unary(pp).into_lhs()?;
@@ -323,27 +323,23 @@ impl Parser<'_> {
         PpUnary::from_lhs(lhs)
     }
 
-    // Iterative prefix scanning matches parse_unary_expression_inner so 1,024-deep chains
-    // never grow the Wasm stack and longer chains bail to the full parser.
+    // Iterative prefix scanning matches parse_unary_expression_inner so long chains never grow
+    // the Wasm stack.
     #[cold]
     #[inline(never)]
     #[optimize(size)]
     fn pp_unary_prefix_slow(&mut self, pp: &mut PpState) -> PpUnary {
-        let mut count = 0u32;
         let mut last_kind;
         let mut first_is_update = false;
+        let mut first = true;
         loop {
             let kind = self.cur.kind;
             let is_update = matches!(kind, Punct::PlusPlus | Punct::MinusMinus);
-            if count == 0 {
+            if first {
                 first_is_update = is_update;
+                first = false;
             }
             last_kind = kind;
-            count += 1;
-            if count > super::super::MAX_CHAIN_LENGTH {
-                pp.depth_exceeded = true;
-                return PpUnary::Bail;
-            }
             pp_guard!(!self.pp_bump(pp), PpUnary::Bail);
             let more = matches!(
                 self.cur.kind,
@@ -660,10 +656,13 @@ impl Parser<'_> {
                         return pp.fail_none(err);
                     }
                     self.note_lazy_ref(atom);
-                    match self.token_identifier_text(atom, sp, has_escape) {
-                        "eval" => Lhs::Eval,
-                        "arguments" => Lhs::Arguments,
-                        _ => Lhs::Ident,
+                    let name = self.token_identifier_bytes(atom, sp, has_escape);
+                    if name == b"eval" {
+                        Lhs::Eval
+                    } else if name == b"arguments" {
+                        Lhs::Arguments
+                    } else {
+                        Lhs::Ident
                     }
                 };
                 Some(lhs)

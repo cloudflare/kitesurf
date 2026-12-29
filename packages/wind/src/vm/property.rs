@@ -89,24 +89,30 @@ pub(super) fn own_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<Entry> {
 pub(super) fn find_private(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
     own_private(vm, id, atom).map(|_| id)
 }
-pub(super) fn find_hidden(vm: &Vm, id: ObjectId, atom: Atom) -> Option<ObjectId> {
+pub(super) fn find_hidden(
+    vm: &mut Vm,
+    id: ObjectId,
+    atom: Atom,
+) -> Result<Option<ObjectId>, JsError> {
     let mut cur = Some(id);
     while let Some(o) = cur {
         let h = vm.heap.header(o);
         if h.kind == ObjectKind::Proxy {
-            let p = vm.heap.proxies.get_raw(h.payload as u32)?;
+            let Some(p) = vm.heap.proxies.get_raw(h.payload as u32) else {
+                return Ok(None);
+            };
             if p.revoked {
-                return None;
+                return Ok(None);
             }
             cur = p.target.as_object();
             continue;
         }
         if own_private(vm, o, atom).is_some() {
-            return Some(o);
+            return Ok(Some(o));
         }
         cur = h.proto;
     }
-    None
+    Ok(None)
 }
 pub(crate) fn read_own_slot(vm: &Vm, id: ObjectId, header: ObjHeader, offset: u16) -> Value {
     if offset < u16::from(header.inline_cap) {
@@ -425,6 +431,9 @@ pub fn has_property(
             vm.exit_roots(base);
             return result;
         }
+        if super::property_cold::is_proxy_object(header) {
+            return crate::builtins::proxy::proxy_has(vm, host, id, atom);
+        }
         if header.kind == ObjectKind::Arguments
             && let Some(index) = super::property_cold::atom_index(vm, atom)
             && super::arguments::is_mapped(vm, current, index)
@@ -597,9 +606,9 @@ fn to_bigint_set(
         }
         if let Some(id) = primitive.as_string() {
             let text = vm.heap.strings.to_rust_string_lossy(id);
-            return crate::builtins::bigint_ops::from_str_ecma(&text).ok_or_else(|| {
-                crate::error::error(ErrorKind::SyntaxError, "invalid BigInt string")
-            });
+            return crate::builtins::bigint_ops::from_str_ecma_checked(vm, &text)?.ok_or_else(
+                || crate::error::error(ErrorKind::SyntaxError, "invalid BigInt string"),
+            );
         }
         Err(type_error("cannot convert value to BigInt"))
     })();
@@ -691,27 +700,10 @@ fn get_index(
     }
     if let Some(id) = recv.as_object() {
         let header = vm.heap.header(id);
-        if let Some(value) = super::arguments::read_mapped(vm, id, index) {
-            return Ok(value);
-        }
         if header.kind == ObjectKind::Host {
             return host.host_get_elem(vm, header.host_handle(), index);
         }
-        if let Some(value) = boxed_string::character(vm, id, index) {
-            return Ok(value);
-        }
-        if header.kind == ObjectKind::TypedArray {
-            if let Some(value) = typed_array_get_with_host(vm, host, id, index) {
-                return Ok(value);
-            }
-            if typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW) {
-                return Ok(Value::UNDEFINED);
-            }
-        }
-        if let Some(elements_id) = header.elements
-            && let Some(value) = vm.heap.elements.get_elem(elements_id, index)
-            && !value.is_empty()
-        {
+        if let Some(value) = read_own_index(vm, host, id, header, index) {
             return Ok(value);
         }
     }
@@ -721,8 +713,69 @@ fn get_index(
             return Ok(crate::builtins::object::str_idx(vm, id, index));
         }
     }
-    let atom = vm.atoms.intern_u32(index);
+    let mut buf = [0u8; 10];
+    let text = crate::atom::format_u32(index, &mut buf);
+    let Some(atom) = vm.atoms.find_bytes(text.as_bytes()) else {
+        return get_index_without_atom(vm, host, recv, index);
+    };
     get_property(vm, host, recv, atom)
+}
+fn read_own_index(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    id: ObjectId,
+    header: ObjHeader,
+    index: u32,
+) -> Option<Value> {
+    if let Some(value) = super::arguments::read_mapped(vm, id, index) {
+        return Some(value);
+    }
+    if let Some(value) = boxed_string::character(vm, id, index) {
+        return Some(value);
+    }
+    if header.kind == ObjectKind::TypedArray {
+        if let Some(value) = typed_array_get_with_host(vm, host, id, index) {
+            return Some(value);
+        }
+        if typed_view(vm, id).is_some_and(|view| view.kind != crate::realm::TYPED_DATA_VIEW) {
+            return Some(Value::UNDEFINED);
+        }
+    }
+    if let Some(elements_id) = header.elements
+        && let Some(value) = vm.heap.elements.get_elem(elements_id, index)
+        && !value.is_empty()
+    {
+        return Some(value);
+    }
+    None
+}
+fn get_index_without_atom(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    recv: Value,
+    index: u32,
+) -> Result<Value, JsError> {
+    let Some(mut cursor) = recv.as_object() else {
+        let atom = vm.atoms.intern_u32(index);
+        return get_property(vm, host, recv, atom);
+    };
+    loop {
+        let header = vm.heap.header(cursor);
+        if header.kind == ObjectKind::Host
+            || header.kind == ObjectKind::Proxy
+            || header.shape == ShapeId::PROXY
+        {
+            let atom = vm.atoms.intern_u32(index);
+            return get_property(vm, host, recv, atom);
+        }
+        if let Some(value) = read_own_index(vm, host, cursor, header, index) {
+            return Ok(value);
+        }
+        let Some(proto) = header.proto else {
+            return Ok(Value::UNDEFINED);
+        };
+        cursor = proto;
+    }
 }
 /// Implements `[[Set]]` for a runtime key value.
 pub fn set_element(

@@ -24,6 +24,59 @@ fn returning(code: Vec<u32>) -> ChunkBody {
 }
 
 #[test]
+fn close_upvals_accepts_no_fast_reg_sentinel_only_with_a_wide_start() {
+    let close = |arg0: u16, payload: u32, max_regs: u16| ChunkBody {
+        max_regs,
+        code: Box::from([
+            encode_abx(Opcode::Ext, ExtOp::CloseUpvals as u8, arg0),
+            payload,
+            encode_abx(Opcode::Return, 0, 0),
+        ]),
+        ..ChunkBody::default()
+    };
+    let sentinel = u16::from(crate::compiler::bytecode::NO_FAST_REG);
+    let wide = u32::from(crate::compiler::bytecode::WIDE_SLOT_BASE);
+    assert!(verify_chunk(&close(sentinel, wide, 255)).is_ok());
+    assert!(verify_chunk(&close(sentinel, wide, 1)).is_ok());
+    assert!(verify_chunk(&close(sentinel, 0, 255)).is_err());
+    assert!(verify_chunk(&close(254, wide, 255)).is_ok());
+    assert!(verify_chunk(&close(254, wide, 254)).is_err());
+    assert!(verify_chunk(&close(256, wide, 255)).is_err());
+    assert!(verify_chunk(&close(sentinel, 1, 255)).is_err());
+}
+
+#[test]
+fn switch_tables_reject_backward_jumps() {
+    let mut code = vec![encode_abx(Opcode::LoadSmi, 0, 0); 8];
+    code.push(encode_abx(Opcode::Switch, 0, 0));
+    code.push(0);
+    code.push(encode_sjx(Opcode::Jmp, 0));
+    code.push(encode_sjx(Opcode::Jmp, 0));
+    code.push(encode_abx(Opcode::Return, 0, 0));
+    let forward = ChunkBody {
+        max_regs: 1,
+        consts: vec![Value::from_i32(1)],
+        code: code.into_boxed_slice(),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&forward).is_ok());
+
+    let mut backward_code = vec![encode_abx(Opcode::LoadSmi, 0, 0); 8];
+    backward_code.push(encode_abx(Opcode::Switch, 0, 0));
+    backward_code.push(0);
+    backward_code.push(encode_sjx(Opcode::Jmp, -5));
+    backward_code.push(encode_sjx(Opcode::Jmp, 0));
+    backward_code.push(encode_abx(Opcode::Return, 0, 0));
+    let backward = ChunkBody {
+        max_regs: 1,
+        consts: vec![Value::from_i32(1)],
+        code: backward_code.into_boxed_slice(),
+        ..ChunkBody::default()
+    };
+    assert!(verify_chunk(&backward).is_err());
+}
+
+#[test]
 fn neg_and_not_check_the_full_operand_width() {
     for op in [Opcode::Neg, Opcode::Not] {
         let valid = returning(vec![encode_abx(op, 0, 0), encode_abx(Opcode::Return, 0, 0)]);
@@ -405,7 +458,7 @@ fn verify_split_handles_63_64_and_512_word_boundaries_and_damage() {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Filled from the assertion message when the verifier changes on purpose.
-const EXPECTED_VERIFY_HASH: u64 = 0xb0aa_0119_a3bb_9a48;
+const EXPECTED_VERIFY_HASH: u64 = 0xc40a_8c74_1dfc_8e6e;
 const MAX_REGS: u16 = 4;
 
 // Operand words above the opcode byte: register, index and jump boundaries.

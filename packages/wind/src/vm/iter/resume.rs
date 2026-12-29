@@ -711,11 +711,27 @@ fn begin(
     }
 }
 
+fn range_error() -> JsError {
+    JsError::new(crate::error::ErrorKind::RangeError, "Invalid array length")
+}
+
+fn raise_follow(vm: &mut Vm, frame: CallFrame, first: usize, error: JsError) -> Step {
+    match exception::raise_error(vm, frame.pc().saturating_sub(2), error) {
+        OpResult::Unhandled => {
+            vm.handle_stack.truncate(first);
+            Step::Unhandled
+        }
+        _ => Step::Running,
+    }
+}
+
 /// Takes a step of the iterator that the generator in the top frame waits for. After an item
 /// or `Call` that generator still waits, and the caller has to suspend it.
 fn follow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, mut delegate: Delegate, sent: Value) -> Step {
+    let first = vm.handle_stack.len();
     loop {
         let Some(frame) = vm.frames.last().copied() else {
+            vm.handle_stack.truncate(first);
             return Step::Unhandled;
         };
         let collects = frame.flags() & FRAME_COLLECTS;
@@ -730,6 +746,9 @@ fn follow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, mut delegate: Delegate, sen
         match step {
             Ok(ControlFlow::Continue(inner)) => delegate = inner,
             Ok(ControlFlow::Break(Step::Item(Some(value)))) if collects != 0 => {
+                if vm.handle_stack.try_reserve(1).is_err() {
+                    return raise_follow(vm, frame, first, range_error());
+                }
                 vm.handle_stack.push(value);
             }
             Ok(ControlFlow::Break(Step::Item(None))) => {
@@ -737,12 +756,7 @@ fn follow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, mut delegate: Delegate, sen
                 return Step::Running;
             }
             Ok(ControlFlow::Break(step)) => return step,
-            Err(error) => {
-                return match exception::raise_error(vm, frame.pc().saturating_sub(2), error) {
-                    OpResult::Unhandled => Step::Unhandled,
-                    _ => Step::Running,
-                };
-            }
+            Err(error) => return raise_follow(vm, frame, first, error),
         }
     }
 }
@@ -972,22 +986,41 @@ pub(super) fn collect(
 ) -> Result<bool, JsError> {
     const KEPT: usize = 1024;
     let first = vm.handle_stack.len();
-    let step = step_nested(vm, host, generator, FRAME_COLLECTS)?;
-    for index in first..vm.handle_stack.len() {
-        let value = vm.handle_stack[index];
-        vm.root_temp(value);
-        out.push(value);
-    }
+    let step = match step_nested(vm, host, generator, FRAME_COLLECTS) {
+        Ok(step) => step,
+        Err(error) => {
+            vm.handle_stack.truncate(first);
+            return Err(error);
+        }
+    };
+    let added = vm.handle_stack.len() - first;
+    let copied = collect_handles(vm, first, added, out);
     vm.handle_stack.truncate(first);
     if vm.handle_stack.capacity() > KEPT {
         vm.handle_stack.shrink_to(KEPT);
     }
+    copied?;
     // Only a generator that ran can be asked for its state. Any other object may be here with
     // a borrowed `next`, and the call of that has to throw.
     Ok(match step {
         Step::Running => has_ended(vm, generator),
         step => matches!(step, Step::Item(None)),
     })
+}
+
+fn collect_handles(
+    vm: &mut Vm,
+    first: usize,
+    added: usize,
+    out: &mut Vec<Value>,
+) -> Result<(), JsError> {
+    out.try_reserve(added).map_err(|_| range_error())?;
+    for index in first..first + added {
+        let value = vm.handle_stack[index];
+        vm.root_temp(value);
+        out.push(value);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

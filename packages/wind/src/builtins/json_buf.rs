@@ -6,19 +6,25 @@ use smallvec::SmallVec;
 
 const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 use super::stringify::{DirectResult, FastError, write_escaped};
-use super::{Ctx, find_json_special_ascii, short_ascii_clean};
+use super::{Ctx, short_ascii_clean};
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+use super::find_json_special_ascii;
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
-use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};
+use crate::string::{
+    MAX_STRING_UNITS, StringArena, copy_slice_no_bulk, copy_up_to_8, invalid_string_length,
+};
 use crate::value::{ObjectId, StringId, Value};
 use crate::vm::Vm;
 use crate::vm::name_lists::JsonPlainLayout;
 
 const CHUNK_BYTES: usize = 512 * 1024;
-const MAX_JSON_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const INLINE_COPY_MAX: usize = 8;
 const NO_BULK_COPY_MAX: usize = 64;
 
-pub(super) struct JsonBuf {
+pub(super) fn json_output_limit_error() -> crate::error::JsError {
+    invalid_string_length()
+}
+pub(crate) struct JsonBuf {
     cur: Vec<u8>,
     pos: usize,
     #[allow(clippy::box_collection)]
@@ -26,6 +32,7 @@ pub(super) struct JsonBuf {
     wide: Option<Vec<u16>>,
     ascii: bool,
     flushed: usize,
+    limit: usize,
     failed: bool,
 }
 
@@ -44,18 +51,33 @@ impl JsonBuf {
             wide: None,
             ascii: true,
             flushed: 0,
+            limit: MAX_STRING_UNITS as usize,
             failed: false,
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), super::stringify::FastError> {
+    pub(crate) fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        if self.cur.len() > limit {
+            self.cur.truncate(limit);
+        }
+        self
+    }
+
+    pub(crate) fn check_js(&self) -> Result<(), crate::error::JsError> {
         if self.failed {
-            return Err(super::stringify::FastError::Error(crate::builtins::err(
-                crate::error::ErrorKind::RangeError,
-                "JSON output exceeds the 64 MiB limit",
-            )));
+            return Err(json_output_limit_error());
         }
         Ok(())
+    }
+
+    pub(super) fn check(&self) -> Result<(), super::stringify::FastError> {
+        self.check_js().map_err(super::stringify::FastError::Error)
+    }
+
+    #[inline(always)]
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed
     }
 
     pub(super) fn finish_direct(
@@ -65,6 +87,7 @@ impl JsonBuf {
     ) -> Result<DirectResult, crate::error::JsError> {
         match result {
             Ok(true) => {
+                self.check_js()?;
                 let (id, scratch) = self.finish(&mut vm.heap.strings);
                 vm.return_json_buf(scratch);
                 Ok(DirectResult::Value(id))
@@ -91,7 +114,7 @@ impl JsonBuf {
     }
 
     pub(super) fn into_reusable_buf(self) -> Option<Vec<u8>> {
-        (self.wide.is_none() && self.chunks.is_none()).then_some(self.cur)
+        (!self.failed && self.wide.is_none() && self.chunks.is_none()).then_some(self.cur)
     }
 
     #[inline(always)]
@@ -119,6 +142,11 @@ impl JsonBuf {
         if self.failed || self.is_wide() || need > CHUNK_BYTES {
             return None;
         }
+        // A budgeted fast-path request that cannot fit returns None so the slow path writes.
+        let remaining = self.limit.saturating_sub(self.flushed);
+        if self.pos.saturating_add(need) > remaining {
+            return None;
+        }
         if self.pos.saturating_add(need) > CHUNK_BYTES {
             self.flush_chunk();
         }
@@ -131,7 +159,7 @@ impl JsonBuf {
     // Unoptimized tests recurse 512 levels through JSON layout writes, so forcing inlining under
     // `debug_assertions` bloats their frames past the test stack limit.
     #[cfg_attr(not(debug_assertions), inline(always))]
-    pub(super) fn push_ascii_byte(&mut self, byte: u8) {
+    pub(crate) fn push_ascii_byte(&mut self, byte: u8) {
         debug_assert!(byte < 0x80);
         let pos = self.pos;
         if let Some(slot) = self.cur.get_mut(pos) {
@@ -143,7 +171,7 @@ impl JsonBuf {
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
-    pub(super) fn push_ascii(&mut self, bytes: &[u8]) {
+    pub(crate) fn push_ascii(&mut self, bytes: &[u8]) {
         debug_assert!(bytes.is_ascii());
         let start = self.pos;
         let end = start.saturating_add(bytes.len());
@@ -237,9 +265,54 @@ impl JsonBuf {
         self.push_byte_slow(byte);
     }
 
+    #[optimize(size)]
+    pub(crate) fn push_utf8(&mut self, text: &str) {
+        if self.failed {
+            return;
+        }
+        if text.is_ascii() {
+            self.push_ascii(text.as_bytes());
+            return;
+        }
+        for character in text.chars() {
+            if self.failed {
+                return;
+            }
+            let mut buffer = [0u16; 2];
+            let units = character.encode_utf16(&mut buffer);
+            self.push_utf16(units);
+        }
+    }
+
+    #[inline]
+    fn reserve_wide(&mut self, extra: usize) -> Option<&mut Vec<u16>> {
+        if self.failed {
+            return None;
+        }
+        let wide = self.wide.as_mut()?;
+        let Some(needed) = wide.len().checked_add(extra) else {
+            self.fail();
+            return None;
+        };
+        if needed > self.limit {
+            self.fail();
+            return None;
+        }
+        if needed > wide.capacity() && wide.try_reserve(extra).is_err() {
+            self.fail();
+            return None;
+        }
+        self.wide.as_mut()
+    }
+
     pub(super) fn push_utf16(&mut self, units: &[u16]) {
-        if let Some(wide) = self.wide.as_mut() {
-            wide.extend_from_slice(units);
+        if self.failed {
+            return;
+        }
+        if self.wide.is_some() {
+            if let Some(wide) = self.reserve_wide(units.len()) {
+                wide.extend_from_slice(units);
+            }
             return;
         }
         self.push_utf16_slow(units);
@@ -249,7 +322,10 @@ impl JsonBuf {
     #[inline(never)]
     fn fail(&mut self) {
         self.failed = true;
-        self.cur.truncate(self.pos);
+        self.cur.clear();
+        self.pos = 0;
+        self.chunks = None;
+        self.wide = None;
     }
 
     #[cold]
@@ -258,12 +334,16 @@ impl JsonBuf {
         if self.pos == 0 || self.failed {
             return;
         }
-        if self.flushed.saturating_add(self.pos) > MAX_JSON_OUTPUT_BYTES {
+        let Some(total) = self.flushed.checked_add(self.pos) else {
+            self.fail();
+            return;
+        };
+        if total > self.limit {
             self.fail();
             return;
         }
         self.cur.truncate(self.pos);
-        let remaining = MAX_JSON_OUTPUT_BYTES - self.flushed - self.pos;
+        let remaining = self.limit - total;
         let next_len = CHUNK_BYTES.min(remaining);
         let mut fresh = Vec::new();
         if fresh.try_reserve_exact(next_len).is_err() {
@@ -285,8 +365,11 @@ impl JsonBuf {
         if self.failed {
             return;
         }
-        let needed = self.pos.saturating_add(extra);
-        let limit = MAX_JSON_OUTPUT_BYTES.saturating_sub(self.flushed);
+        let Some(needed) = self.pos.checked_add(extra) else {
+            self.fail();
+            return;
+        };
+        let limit = self.limit.saturating_sub(self.flushed);
         if needed > limit {
             self.fail();
             return;
@@ -311,8 +394,14 @@ impl JsonBuf {
     #[inline(never)]
     #[optimize(size)]
     fn slow_room(&mut self, need: usize) -> bool {
+        if self.failed {
+            return false;
+        }
         if self.pos >= CHUNK_BYTES {
             self.flush_chunk();
+            if self.failed {
+                return false;
+            }
         }
         let room = CHUNK_BYTES - self.pos;
         let want = need.min(room);
@@ -325,8 +414,13 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn push_byte_slow(&mut self, byte: u8) {
-        if let Some(wide) = self.wide.as_mut() {
-            wide.push(u16::from(byte));
+        if self.failed {
+            return;
+        }
+        if self.wide.is_some() {
+            if let Some(wide) = self.reserve_wide(1) {
+                wide.push(u16::from(byte));
+            }
             return;
         }
         if !self.slow_room(1) {
@@ -339,6 +433,9 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn push_latin1_slow(&mut self, bytes: &[u8]) {
+        if self.failed {
+            return;
+        }
         if self.ascii && !bytes.is_ascii() {
             self.ascii = false;
         }
@@ -348,8 +445,13 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn push_bytes_slow(&mut self, mut bytes: &[u8]) {
-        if let Some(wide) = self.wide.as_mut() {
-            wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
+        if self.failed {
+            return;
+        }
+        if self.wide.is_some() {
+            if let Some(wide) = self.reserve_wide(bytes.len()) {
+                wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
+            }
             return;
         }
         while !bytes.is_empty() {
@@ -360,6 +462,10 @@ impl JsonBuf {
                 .len()
                 .min(CHUNK_BYTES - self.pos)
                 .min(self.cur.len() - self.pos);
+            if take == 0 {
+                self.fail();
+                return;
+            }
             let end = self.pos + take;
             self.cur[self.pos..end].copy_from_slice(&bytes[..take]);
             self.pos = end;
@@ -370,7 +476,26 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn push_utf16_slow(&mut self, units: &[u16]) {
-        let mut wide = Vec::new();
+        if self.failed {
+            return;
+        }
+        let Some(total) = self
+            .flushed
+            .checked_add(self.pos)
+            .and_then(|n| n.checked_add(units.len()))
+        else {
+            self.fail();
+            return;
+        };
+        if total > self.limit {
+            self.fail();
+            return;
+        }
+        let mut wide: Vec<u16> = Vec::new();
+        if wide.try_reserve(total).is_err() {
+            self.fail();
+            return;
+        }
         if let Some(chunks) = self.chunks.take() {
             for chunk in chunks.iter() {
                 wide.extend(chunk.iter().map(|&byte| u16::from(byte)));
@@ -380,10 +505,11 @@ impl JsonBuf {
         wide.extend_from_slice(units);
         self.cur = Vec::new();
         self.pos = 0;
+        self.flushed = 0;
         self.wide = Some(wide);
     }
 
-    pub(super) fn finish(mut self, strings: &mut StringArena) -> (StringId, Vec<u8>) {
+    pub(crate) fn finish(mut self, strings: &mut StringArena) -> (StringId, Vec<u8>) {
         if let Some(units) = self.wide.take() {
             return (strings.intern_utf16(&units), Vec::new());
         }
@@ -1044,5 +1170,56 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn wide_mode_enforces_string_limit_and_stops_writes() {
+        let mut buf = JsonBuf::default().with_limit(1024);
+        buf.push_utf16(&[0x3042]);
+        assert!(buf.is_wide());
+        let chunk = vec![0x3042u16; 512];
+        for _ in 0..3 {
+            buf.push_utf16(&chunk);
+        }
+        assert!(buf.is_failed());
+        let error = buf.check_js().expect_err("wide limit");
+        assert_eq!(error.kind, crate::error::ErrorKind::RangeError);
+        assert_eq!(error.message, "Invalid string length");
+        buf.push_byte_slow(b'x');
+        buf.push_bytes_slow(b"more");
+        assert!(buf.is_failed());
+        assert!(buf.into_reusable_buf().is_none());
+
+        let mut wide_bytes = JsonBuf::default().with_limit(1024);
+        wide_bytes.push_utf16(&[0x3042]);
+        let ascii_chunk = vec![b'a'; 512];
+        for _ in 0..3 {
+            wide_bytes.push_bytes_slow(&ascii_chunk);
+        }
+        assert!(wide_bytes.is_failed());
+        assert!(wide_bytes.check_js().is_err());
+
+        let mut latin_to_wide = JsonBuf::default().with_limit(1024);
+        latin_to_wide.push_ascii(&vec![b'a'; 1024]);
+        assert!(!latin_to_wide.is_failed());
+        latin_to_wide.push_utf16(&[0x3042]);
+        assert!(latin_to_wide.is_failed());
+        assert!(latin_to_wide.check_js().is_err());
+    }
+
+    #[test]
+    fn json_stringify_reports_catchable_range_error_at_arena_limit() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.heap.strings.set_max_string_units(16);
+        let caught = engine
+            .eval_script(
+                r#"(function(){try{JSON.stringify({a:'xxxxxxxxxxxxxxxxxxxx'});return 'no error'}catch(e){return (e instanceof RangeError)+'|'+e.message}})()"#,
+            )
+            .expect("eval");
+        assert_eq!(caught, "true|Invalid string length");
+        let ok = engine
+            .eval_script(r#"JSON.stringify({a:'xxxxxxxx'})"#)
+            .expect("within limit");
+        assert_eq!(ok, r#"{"a":"xxxxxxxx"}"#);
     }
 }

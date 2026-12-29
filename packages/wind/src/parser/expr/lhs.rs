@@ -407,8 +407,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::SyntaxError);
         let unary = "!".repeat(5000) + "1";
         let eval_source = format!("(0, eval)({unary:?})");
-        let error = eval_fresh(&eval_source).expect_err("unary depth");
-        assert_eq!(error.kind, ErrorKind::SyntaxError);
+        assert_eq!(eval_fresh(&eval_source).expect("unary chain"), "true");
         let parens = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
         let error = eval_fresh(&parens).expect_err("paren depth");
         assert_eq!(error.kind, ErrorKind::SyntaxError);

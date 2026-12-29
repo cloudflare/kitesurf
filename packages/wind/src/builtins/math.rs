@@ -562,6 +562,7 @@ mod tests {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
     }
 
+    #[cfg(feature = "local-math-cold")]
     #[test]
     fn math_constants_and_unary_functions() {
         assert_eq!(eval("Math.PI > 3.14 && Math.PI < 3.15"), "true");
@@ -588,6 +589,7 @@ mod tests {
         assert_eq!(eval("Math.log10(1000) + Math.log2(8)"), "6");
     }
 
+    #[cfg(feature = "local-math-cold")]
     #[test]
     fn math_variadic_integer_and_random_functions() {
         assert_eq!(eval("Math.max(1, 5, -2)"), "5");
@@ -607,6 +609,7 @@ mod tests {
         assert_eq!(eval("Math.random.length"), "0");
     }
 
+    #[cfg(feature = "local-math-cold")]
     #[test]
     fn math_number_fast_paths_preserve_signed_zero_and_nan() {
         assert_eq!(eval("1 / Math.max(-0.0, -0.0)"), "-Infinity");
@@ -651,6 +654,7 @@ mod tests {
         assert_eq!(eval("Math.imul(-0.0, 2)"), "0");
     }
 
+    #[cfg(feature = "local-math-cold")]
     #[test]
     fn math_coerces_all_arguments_left_to_right() {
         assert_eq!(

@@ -22,7 +22,8 @@ use wind::vm::{Vm, get_property};
 
 use realms::{RealmHost, install_host, normalize_path, test262_options, value_text};
 
-const FUEL_PER_TEST: u64 = 5_000_000;
+// Equals the production loop budget in packages/core/src/js/wind_bridge/security.rs.
+const FUEL_PER_TEST: u64 = 50_000_000;
 const AGENT_DRAIN_MS: u64 = 5_000;
 
 #[derive(Default)]

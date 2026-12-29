@@ -9,6 +9,7 @@ import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
 import { dom, shadowRootModes } from "../state.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
+import { nativeDateNow } from "../internals.js";
 
 export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
 
@@ -121,7 +122,7 @@ export class KsEvent implements Idl.Event {
       timeStamp:
         typeof performance !== "undefined" && typeof performance.now === "function"
           ? performance.now()
-          : Date.now(),
+          : nativeDateNow(),
       target: null,
       currentTarget: null,
       relatedTarget: null,

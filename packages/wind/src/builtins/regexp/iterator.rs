@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::builtins::array_ops::kind_from_values_owned;
+use crate::builtins::string_ops::{is_lead, is_trail};
 use crate::builtins::regexp_cache::ScratchGuard;
 use crate::heap::{ObjHeader, RegExpProtocol};
 use crate::realm::IteratorIds;
@@ -185,12 +186,17 @@ fn set_iter_done(vm: &mut Vm, id: Oid) {
 }
 
 #[inline(always)]
-fn advance_empty(vm: &Vm, input: Sid, pos: u32, unicode: bool) -> u32 {
+pub(super) fn advance_units(vm: &Vm, input: Sid, pos: u32, unicode: bool) -> u32 {
+    let next = pos.saturating_add(1);
     if !unicode || vm.heap.strings.is_ascii(input) {
-        return pos.saturating_add(1);
+        return next;
     }
-    let units = vm.heap.strings.code_units(input);
-    advance_string_index(&units, pos, true)
+    let first = vm.heap.strings.code_unit_at(input, pos);
+    let second = vm.heap.strings.code_unit_at(input, next);
+    match (first, second) {
+        (Some(first), Some(second)) if is_lead(first) && is_trail(second) => next + 1,
+        _ => next,
+    }
 }
 
 #[inline(always)]
@@ -310,7 +316,7 @@ fn update_after_match(
         return Ok(());
     }
     let next = if empty {
-        advance_empty(vm, input, end, unicode)
+        advance_units(vm, input, end, unicode)
     } else {
         end
     };
@@ -372,8 +378,8 @@ fn step_slow_match_all(
         let match_id = result_zero(vm, host, result)?;
         if vm.heap.strings.len(match_id) == 0 {
             let last = get_last_index(vm, host, rx)?;
-            let units = vm.heap.strings.code_units(input_id);
-            let next = advance_index(&units, to_length(vm, host, last)?, unicode);
+            let idx = to_length(vm, host, last)?;
+            let next = advance_index(vm, input_id, idx, unicode);
             set_last_index(vm, host, rx, vnum(next))?;
         }
         Ok(Some(result))

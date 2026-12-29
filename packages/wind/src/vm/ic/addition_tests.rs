@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::index_cache::Names;
 use crate::eval_fresh;
 
 fn eval(source: &str) -> String {
@@ -506,4 +507,37 @@ fn two_way_pair_alignment_keeps_even_and_odd_hash_neighbors() {
     let ps1 = super::proto_cache::subject(shape.0, pa1);
     let ps2 = super::proto_cache::subject(shape.0, pa2);
     assert!(pkept.contains(&ps1) && pkept.contains(&ps2));
+}
+
+fn proto_names(engine: &mut crate::Engine, name: &str) -> Option<Names> {
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.atoms.intern(name);
+    let proto = vm
+        .global_binding(atom)
+        .and_then(|b| b.value.as_object())
+        .expect("global object");
+    super::index_cache::cached_names(vm, proto)
+}
+
+#[test]
+fn names_cache_is_clear_past_the_prototype_hop_limit() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = "class Sub extends Array {} for (let i = 0; i < 100; i++) Sub.prototype['m' + i] = () => i; var proto = Sub.prototype, sub = new Sub(); sub[0] = 1; sub[1] = 2;";
+    engine.eval_script(script).expect("stores");
+    assert_eq!(proto_names(&mut engine, "proto"), Some(Names::Clear));
+}
+
+#[test]
+fn names_cache_sees_an_index_setter_past_the_prototype_hop_limit() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = "class Sub extends Array {} for (let i = 0; i < 100; i++) Sub.prototype['m' + i] = () => i; let calls = 0; Object.defineProperty(Sub.prototype, '5', { configurable: true, set(v) { calls += v } }); var proto = Sub.prototype; const sub = new Sub(); sub[0] = 1; sub[5] = 7; calls + ',' + Object.hasOwn(sub, 5)";
+    assert_eq!(engine.eval_script(script).expect("eval"), "7,false");
+    assert_eq!(proto_names(&mut engine, "proto"), Some(Names::Some));
+}
+
+#[test]
+fn names_cache_sees_prototype_changes_after_the_first_store() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let script = "class Sub extends Array {} for (let i = 0; i < 100; i++) Sub.prototype['m' + i] = () => i; const sub = new Sub(); sub[0] = 1; let calls = 0; Object.defineProperty(Sub.prototype, '1', { configurable: true, set(v) { calls += v } }); sub[1] = 2; const base = { set 2(v) { calls += v } }; const other = new Sub(); other[3] = 4; Object.setPrototypeOf(Sub.prototype, base); other[2] = 8; calls + ',' + Object.hasOwn(sub, 1) + ',' + Object.hasOwn(other, 2)";
+    assert_eq!(engine.eval_script(script).expect("eval"), "10,false,false");
 }

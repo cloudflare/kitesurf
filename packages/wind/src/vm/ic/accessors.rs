@@ -159,7 +159,7 @@ pub(crate) fn probe_shape_getter(vm: &Vm, getter: Value) -> Option<crate::vm::ca
     let entry = &entries[((bits as usize) >> 1) & proto_cache::GETTERS_MASK];
     if entry.subject == bits
         && entry.epoch == vm.heap.shapes.gc_object_epoch()
-        && entry.code_epoch() == (vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK)
+        && entry.code_epoch() == vm.chunks.evictions()
         && entry.flags() == proto_cache::ACCESSOR_SHAPE
     {
         return proto_cache::js_target(entry.target());
@@ -188,6 +188,9 @@ pub(crate) fn record_shape_getter(
     }
     let trivial = bind_trivial(vm, target);
     let (tag, data) = trivial.pack();
+    if vm.chunks.evictions() > proto_cache::CODE_EPOCH_MASK {
+        return trivial;
+    }
     let bits = getter.to_bits();
     let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
     let gc_epoch = vm.fresh_gc_object_epoch();
@@ -346,11 +349,13 @@ fn own_field_miss(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn eval_trivial(
     vm: &mut Vm,
     cells: *mut u64,
     word0: u64,
     word3: u64,
+    recv: Value,
     id: ObjectId,
     trivial: TrivialGetter,
     idx: usize,
@@ -358,7 +363,7 @@ fn eval_trivial(
     match trivial {
         TrivialGetter::None => Value::EMPTY,
         TrivialGetter::Const(val) => val,
-        TrivialGetter::This => Value::from_object(id),
+        TrivialGetter::This => recv,
         TrivialGetter::Upval(upval_raw) => read_upval(vm, upval_raw),
         TrivialGetter::OwnField {
             atom,
@@ -378,11 +383,13 @@ fn eval_trivial(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn eval_own(
     vm: &mut Vm,
     mut cells: *mut u64,
     word0: u64,
     word3: u64,
+    recv: Value,
     id: ObjectId,
     slot: u32,
     is_pair: bool,
@@ -419,8 +426,7 @@ fn eval_own(
             Some(entries)
                 if entries[idx].subject == bits
                     && entries[idx].epoch == vm.heap.shapes.gc_object_epoch()
-                    && entries[idx].code_epoch()
-                        == (vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK)
+                    && entries[idx].code_epoch() == vm.chunks.evictions()
                     && entries[idx].flags() == proto_cache::ACCESSOR_SHAPE =>
             {
                 Some(entries[idx].trivial())
@@ -438,16 +444,18 @@ fn eval_own(
             trivial
         }
     };
-    eval_trivial(vm, cells, word0, word3, id, trivial, idx)
+    eval_trivial(vm, cells, word0, word3, recv, id, trivial, idx)
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn eval_proto(
     vm: &mut Vm,
     cells: *mut u64,
     word0: u64,
     word3: u64,
     atom: Atom,
+    recv: Value,
     id: ObjectId,
     slot: u32,
 ) -> Value {
@@ -463,7 +471,7 @@ fn eval_proto(
             let set = proto_cache::getter_set(id.raw(), atom);
             let subj = proto_cache::subject(id.raw(), atom);
             let own_epoch = vm.heap.shapes.own_accessor_epoch();
-            let code_epoch = vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK;
+            let code_epoch = vm.chunks.evictions();
             for idx in [set, set + 2] {
                 let entry = &getters[idx];
                 if entry.subject == subj
@@ -488,7 +496,7 @@ fn eval_proto(
                     | proto_cache::ACCESSOR_SETTER
                     | proto_cache::ACCESSOR_SHAPE)
                 == 0
-                && entry.code_epoch() == (vm.chunks.evictions() & proto_cache::CODE_EPOCH_MASK)
+                && entry.code_epoch() == vm.chunks.evictions()
                 && entry.subject == proto_cache::subject(proto.raw(), atom)
                 && entry.epoch == proto_cache::epoch(vm, proto, above)
             {
@@ -500,7 +508,7 @@ fn eval_proto(
     let Some((idx, trivial)) = found else {
         return Value::EMPTY;
     };
-    eval_trivial(vm, cells, word0, word3, id, trivial, idx)
+    eval_trivial(vm, cells, word0, word3, recv, id, trivial, idx)
 }
 
 #[inline(never)]
@@ -509,6 +517,7 @@ pub(super) fn eval_accessor_fast(
     cells: *mut u64,
     ic_index: u8,
     slot_aux: u64,
+    recv: Value,
     id: ObjectId,
 ) -> Value {
     let (shape, atom) = {
@@ -533,12 +542,22 @@ pub(super) fn eval_accessor_fast(
             cells,
             word0,
             word3,
+            recv,
             id,
             (slot_aux >> 32) as u32,
             aux & OWN_ACCESSOR_PAIR_BIT != 0,
         )
     } else if allows_accessor_receiver(vm, kind, atom) {
-        eval_proto(vm, cells, word0, word3, atom, id, (slot_aux >> 32) as u32)
+        eval_proto(
+            vm,
+            cells,
+            word0,
+            word3,
+            atom,
+            recv,
+            id,
+            (slot_aux >> 32) as u32,
+        )
     } else {
         Value::EMPTY
     }
@@ -552,6 +571,7 @@ pub(super) fn eval_own_pic(
     word0: u64,
     word3: u64,
     atom: Atom,
+    recv: Value,
     id: ObjectId,
     slot: u32,
     is_pair: bool,
@@ -561,16 +581,18 @@ pub(super) fn eval_own_pic(
     {
         return Value::EMPTY;
     }
-    eval_own(vm, cells, word0, word3, id, slot, is_pair)
+    eval_own(vm, cells, word0, word3, recv, id, slot, is_pair)
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_proto_pic(
     vm: &mut Vm,
     cells: *mut u64,
     word0: u64,
     word3: u64,
     atom: Atom,
+    recv: Value,
     id: ObjectId,
     slot: u32,
 ) -> Value {
@@ -579,7 +601,7 @@ pub(super) fn eval_proto_pic(
     {
         return Value::EMPTY;
     }
-    eval_proto(vm, cells, word0, word3, atom, id, slot)
+    eval_proto(vm, cells, word0, word3, atom, recv, id, slot)
 }
 
 /// Polymorphic getter match returned to `enter_prop_get_fast` from a single PIC scan.

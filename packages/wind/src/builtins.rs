@@ -69,7 +69,6 @@ pub(crate) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 pub(crate) const TRUE: Value = Value::TRUE;
 pub(crate) const FALSE: Value = Value::FALSE;
 pub(crate) const MAX_DENSE_ARRAY_LEN: u32 = 1_048_576;
-pub(crate) const MAX_ARRAY_MATERIALIZE_LEN: u64 = 1_048_576;
 const JSON_DEPTH_ERROR: &str = "Maximum call stack size exceeded";
 
 pub(crate) fn err(kind: ErrorKind, message: &str) -> JsError {

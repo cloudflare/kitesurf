@@ -48,11 +48,11 @@ async function expectValidSignature(
 test("web-bot-auth signs the document and subresource fetches", async ({ page }) => {
   await page.goto(FIXTURE_URL, { waitUntil: "domcontentloaded" });
 
-  const docHeaders = (await page.evaluate("globalThis.__ks_doc_headers")) as EchoedHeaders;
+  const docHeaders = (await page.evaluate("globalThis.__test_doc_headers")) as EchoedHeaders;
   await expectValidSignature(docHeaders, "document fetch");
 
-  await page.evaluate("globalThis.__ks_fetch_ready");
-  const fetchHeaders = (await page.evaluate("globalThis.__ks_fetch_headers")) as EchoedHeaders;
+  await page.evaluate("globalThis.__test_fetch_ready");
+  const fetchHeaders = (await page.evaluate("globalThis.__test_fetch_headers")) as EchoedHeaders;
   expect(fetchHeaders?.error, "in-page fetch succeeded").toBeUndefined();
   await expectValidSignature(fetchHeaders, "page fetch()");
 

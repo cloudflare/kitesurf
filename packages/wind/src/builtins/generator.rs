@@ -847,8 +847,9 @@ mod tests {
             for (temp, hidden) in values {
                 let source = vm.atoms.intern(hidden);
                 let value = vm
-                    .global_binding(source)
-                    .map_or(Value::UNDEFINED, |binding| binding.value);
+                    .hidden_global(source)
+                    .or_else(|| vm.global_binding(source).map(|binding| binding.value))
+                    .unwrap_or(Value::UNDEFINED);
                 let target = vm.atoms.intern(temp);
                 vm.declare_global(target, value, true);
             }
@@ -941,5 +942,86 @@ asyncFuncProto|proto=Function.prototype|extensible=true|names=constructor:data:w
 asyncFromSyncProto|proto=asyncIterProto|extensible=true|names=next:data:w1e0c1=fn:next/1,return:data:w1e0c1=fn:return/1,throw:data:w1e0c1=fn:throw/1|symbols=
 arrayIteratorProto|proto=Iterator.prototype|extensible=true|names=next:data:w1e0c1=fn:next/0|symbols=[Symbol(Symbol.toStringTag)]:data:w0e0c1=str:Array Iterator"#;
         assert_eq!(dump, expected);
+    }
+
+    #[test]
+    fn dynamic_async_and_generator_ctors_reject_param_and_body_breakout() {
+        let script = r#"(function () {
+          var AF = async function () {}.constructor;
+          var GF = function* () {}.constructor;
+          var AGF = async function* () {}.constructor;
+          var ctors = [AF, GF, AGF];
+          var ran = 0;
+          globalThis.__hit = function () { ran += 1; return {}; };
+          var payloads = [
+            ["a) { __hit(); } ({}) //", ""],
+            ["a = 1) {}, __hit(), (function(", ""],
+            ["", "return 1; } __hit(); ({}) //"],
+            ["a", "return a; } , __hit() //"],
+          ];
+          var syntaxErrors = 0;
+          for (var i = 0; i < ctors.length; i++) {
+            for (var j = 0; j < payloads.length; j++) {
+              try {
+                ctors[i].apply(null, payloads[j]);
+              } catch (e) {
+                if (e instanceof SyntaxError) syntaxErrors += 1;
+              }
+            }
+          }
+          // Negative control: valid async, generator, and async generator functions still work.
+          var g = new GF("x", "yield x + 1; yield x + 2;");
+          var it = g(10);
+          var af = AF("x", "return await Promise.resolve(x * 2);");
+          var agf = AGF("x", "yield x;");
+          return [
+            syntaxErrors,
+            ran,
+            it.next().value,
+            it.next().value,
+            af.name,
+            af.length,
+            typeof agf(1).next,
+          ].join("|");
+        })()"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("dynamic ctors"),
+            "12|0|11|12|anonymous|1|function"
+        );
+    }
+
+    #[test]
+    fn async_generator_queued_requests_all_succeed_and_settle_in_order() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                r#"
+                var settled = 0;
+                var outOfOrder = 0;
+                var failed = 0;
+                var normalSum = 0;
+                (async function () {
+                  async function* seq(n) {
+                    for (var i = 0; i < n; i++) yield i;
+                  }
+                  var g = seq(262150);
+                  for (var i = 0; i < 262150; i++) {
+                    g.next().then(function (r) {
+                      if (r.done || r.value !== settled) outOfOrder++;
+                      settled++;
+                    }, function () { failed++; });
+                  }
+                  async function* normal() { yield 10; yield 20; yield 12; }
+                  for await (var v of normal()) { normalSum += v; }
+                })();
+                "#,
+            )
+            .expect("async gen queue test");
+        assert_eq!(
+            engine
+                .eval_script("failed + '|' + outOfOrder + '|' + settled + '|' + normalSum")
+                .expect("result"),
+            "0|0|262150|42"
+        );
     }
 }

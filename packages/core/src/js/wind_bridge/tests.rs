@@ -39,6 +39,16 @@ struct FakeBackend {
     /// Answers DOM fast-path reads and counts them.
     dom_fast: bool,
     dom_fast_calls: Rc<Cell<u32>>,
+    /// Runs nested host work during `own_keys`; optionally collects garbage there.
+    nested_host: Option<Rc<RefCell<WindBridgeHost<FakeBackend>>>>,
+    nested_collect: bool,
+}
+
+#[test]
+fn own_keys_reserve_converted_values_exactly() {
+    let mut out = Vec::new();
+    super::reserve_own_keys(&mut out, 100000).expect("reserve");
+    assert_eq!(out.capacity(), 100000);
 }
 
 #[test]
@@ -187,6 +197,14 @@ impl V8HostCallbacks for FakeBackend {
     }
     fn own_keys(&mut self, vm: &mut Vm, _slot: u32) -> Result<HostOwnKeys, JsError> {
         self.key_reads += 1;
+        if let Some(nested) = self.nested_host.clone() {
+            let mut nested = nested.borrow_mut();
+            if self.nested_collect {
+                vm.collect_garbage(&mut *nested);
+            } else {
+                let _ = nested.host_own_keys(vm, HostHandle::new(1));
+            }
+        }
         Ok(HostOwnKeys {
             keys: vec![Value::from_string(vm.heap.alloc_latin1(b"cached"))],
             ran_js: false,
@@ -584,14 +602,15 @@ fn reused_caches_see_a_property_changed_while_parked() {
         Value::from_i32(1)
     );
     host.v8_exit(&mut vm).unwrap();
-    let caches = host.into_caches();
+    let caches = host.into_boxed_caches();
 
-    let mut host = WindBridgeHost::with_caches(
+    let mut host = WindBridgeHost::with_boxed_caches(
         FakeBackend {
             leaseable: true,
             ..FakeBackend::default()
         },
         caches,
+        &vm,
     );
     host.backend().value.set(2.0);
     assert_eq!(
@@ -677,4 +696,92 @@ fn host_instanceof_flushes_dirty_leases_first() {
         .is_none());
     assert_eq!(host.backend().sets.get(), 1);
     assert_eq!(host.backend().value.get(), 9.0);
+}
+
+type TestHost = WindBridgeHost<FakeBackend>;
+
+fn host_with_nested(collect: bool) -> TestHost {
+    let nested = Rc::new(RefCell::new(WindBridgeHost::new(FakeBackend::default())));
+    WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        nested_host: Some(nested),
+        nested_collect: collect,
+        ..FakeBackend::default()
+    })
+}
+
+fn assert_read(h: &mut TestHost, v: &mut Vm, handle: HostHandle, atom: Atom, want: i32) {
+    let value = h.host_get_prop(v, handle, Value::UNDEFINED, atom).unwrap();
+    assert_eq!(value, Value::from_i32(want));
+}
+
+#[test]
+fn external_sweep_advances_the_epoch_and_drops_index_leases() {
+    let snapshot = IndexSnapshot {
+        kind: 2,
+        values: vec![1.0, 2.0],
+    };
+    let mut host = WindBridgeHost::new(FakeBackend {
+        snapshot: Rc::new(RefCell::new(Some(snapshot))),
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let handle = HostHandle::new(3);
+    let read = |h: &mut TestHost, vm: &mut Vm| h.host_get_elem(vm, handle, 1).unwrap();
+    assert_eq!(read(&mut host, &mut vm), Value::from_i32(2));
+    assert!(host.caches.index_leases.get(handle.raw()).is_some());
+    let before = host.caches.epoch;
+    host.on_external_object_swept(handle);
+    assert_ne!(host.caches.epoch, before);
+    assert!(host.caches.index_leases.get(handle.raw()).is_none());
+    assert_eq!(read(&mut host, &mut vm), Value::from_i32(2));
+    assert_eq!(host.backend().index_snaps.get(), 2);
+}
+
+#[test]
+fn outer_host_drops_leases_after_a_nested_host_collects() {
+    let mut host = host_with_nested(true);
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(5);
+    host.backend().value.set(1.0);
+    assert_read(&mut host, &mut vm, handle, atom, 1);
+    assert_eq!(host.backend().gets.get(), 1);
+    host.backend().value.set(2.0);
+    host.host_own_keys(&mut vm, handle).unwrap();
+    assert_read(&mut host, &mut vm, handle, atom, 2);
+    assert_eq!(host.backend().gets.get(), 2);
+}
+
+#[test]
+fn outer_host_keeps_leases_after_nested_work_without_a_collection() {
+    let mut host = host_with_nested(false);
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(5);
+    host.backend().value.set(1.0);
+    assert_read(&mut host, &mut vm, handle, atom, 1);
+    host.host_own_keys(&mut vm, handle).unwrap();
+    assert_read(&mut host, &mut vm, handle, atom, 1);
+    assert_eq!(host.backend().gets.get(), 1);
+}
+
+#[test]
+fn spare_caches_drop_leases_after_a_collection() {
+    let mut host = WindBridgeHost::new(FakeBackend {
+        leaseable: true,
+        ..FakeBackend::default()
+    });
+    let mut vm = Vm::new();
+    let atom = vm.intern("x");
+    let handle = HostHandle::new(6);
+    host.backend().value.set(1.0);
+    assert_read(&mut host, &mut vm, handle, atom, 1);
+    let caches = host.into_boxed_caches();
+    let mut other = WindBridgeHost::new(FakeBackend::default());
+    vm.collect_garbage(&mut other);
+    let mut host = WindBridgeHost::with_boxed_caches(FakeBackend::default(), caches, &vm);
+    host.backend().value.set(2.0);
+    assert_read(&mut host, &mut vm, handle, atom, 2);
+    assert_eq!(host.backend().gets.get(), 1);
 }

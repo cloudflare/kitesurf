@@ -195,29 +195,37 @@ impl HostHooks<Vm> for ResolveHost {
     }
 }
 
-#[test]
-fn resolve_globals_nested() {
+fn resolve_vm() -> (Vm, ResolveHost) {
     let mut vm = mini_vm();
     let callable = vm.alloc_host_object(HostHandle::new(1), true);
     let atom = vm.intern("flip");
     vm.declare_global(atom, callable, true);
-    let mut host = ResolveHost;
+    (vm, ResolveHost)
+}
 
+#[test]
+fn resolve_globals_nested() {
+    let (mut nested_vm, mut nested_host) = resolve_vm();
     let nested = catch_unwind(AssertUnwindSafe(|| {
-        vm.eval_source(
+        nested_vm.eval_source(
             "var x = 1; ({ valueOf() { return flip(); } }) + 0",
-            &mut host,
+            &mut nested_host,
         )
     }));
     assert!(nested.is_err());
-    assert!(!vm.globals_by_name());
-    assert!(vm.frames.is_empty());
+    assert!(nested_vm.is_poisoned());
+    assert!(!nested_vm.globals_by_name());
+    assert!(nested_vm.frames.is_empty());
+
+    // The caught panic poisoned that VM, so the rest runs in a fresh one.
+    let (mut vm, mut host) = resolve_vm();
     assert_eq!(eval_i32(&mut vm, "20 + 22"), 42);
 
     let suspended = catch_unwind(AssertUnwindSafe(|| {
         vm.with_suspended_exec_state(|vm| vm.resolve_globals_by_name())
     }));
     assert!(suspended.is_err());
+    assert!(!vm.is_poisoned());
     assert!(!vm.globals_by_name());
     assert_eq!(vm.suspended_exec_depth, 0);
 

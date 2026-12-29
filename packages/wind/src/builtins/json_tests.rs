@@ -667,3 +667,77 @@ fn reviver_respects_property_attribute_changes() {
         "[[2,true,true,false],[1,2,3,4,5,6]]"
     );
 }
+#[test]
+fn stringify_dedups_replacer_keys() {
+    let dedup = r#"
+        const keys = [];
+        for (let i = 0; i < 200; i++) keys.push("k" + (i % 50));
+        const obj = { k0: 1, k1: 2, k49: 3, extra: 4 };
+        JSON.stringify(obj, keys)
+    "#;
+    assert_eq!(eval(dedup), r#"{"k0":1,"k1":2,"k49":3}"#);
+}
+
+#[test]
+fn stringify_enforces_the_maximum_length_on_utf16_fast_and_slow_paths() {
+    let utf16_fast_dag = r#"
+        let s = "\u3042".repeat(1024);
+        let o = { a: s, b: s };
+        for (let i = 0; i < 16; i++) o = { a: o, b: o };
+        JSON.stringify(o)
+    "#;
+    let slow_cap_dag = r#"
+        let s = "x".repeat(1024);
+        let o = { a: s, b: s };
+        for (let i = 0; i < 17; i++) o = { a: o, b: o };
+        JSON.stringify(o, (k, v) => v)
+    "#;
+    for source in [utf16_fast_dag, slow_cap_dag] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.heap.strings.set_max_string_units(1 << 20);
+        let error = engine.eval_script(source).expect_err(source);
+        assert_eq!(error.kind, ErrorKind::RangeError, "{source}");
+        assert_eq!(error.message, "Invalid string length", "{source}");
+    }
+
+    let dedup = r#"
+        const keys = [];
+        for (let i = 0; i < 200; i++) keys.push("k" + (i % 50));
+        const obj = { k0: 1, k1: 2, k49: 3, extra: 4 };
+        JSON.stringify(obj, keys)
+    "#;
+    assert_eq!(eval(dedup), r#"{"k0":1,"k1":2,"k49":3}"#);
+}
+
+#[test]
+fn stringify_slow_path_guards_reentrant_to_json_and_replacer_depth() {
+    let reentrant_to_json = r#"
+        let root;
+        let leaf = { toJSON() { return JSON.stringify(root); } };
+        let cur = leaf;
+        for (let i = 0; i < 120; i++) cur = { a: cur };
+        root = cur;
+        JSON.stringify(root)
+    "#;
+    assert_eq!(eval_err(reentrant_to_json), ErrorKind::RangeError);
+
+    let reentrant_replacer = r#"
+        let root;
+        let cur = { end: 1 };
+        for (let i = 0; i < 120; i++) cur = { a: cur };
+        root = cur;
+        function rep(k, v) {
+            if (k === "end") return JSON.stringify(root, rep);
+            return v;
+        }
+        JSON.stringify(root, rep)
+    "#;
+    assert_eq!(eval_err(reentrant_replacer), ErrorKind::RangeError);
+
+    let valid_nested = r#"
+        const inner = { toJSON() { return JSON.stringify({ ok: 1 }); } };
+        JSON.stringify({ a: { b: inner } })
+    "#;
+    assert_eq!(eval(valid_nested), r#"{"a":{"b":"{\"ok\":1}"}}"#);
+}
+

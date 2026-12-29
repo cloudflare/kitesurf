@@ -361,10 +361,33 @@ pub fn decode_uri_component(input: &[u16]) -> Result<Vec<u16>, JsError> {
     decode_impl(input, false)
 }
 
+/// Output length of `escape` for `input`, rejecting results past `limit`.
+#[cfg(feature = "local-uri")]
+fn escape_len(input: &[u16], limit: usize) -> Result<usize, JsError> {
+    let mut total = 0usize;
+    for &unit in input {
+        let width = if unit < 0x80 && is_escape_unescaped(unit as u8) {
+            1
+        } else if unit < 0x100 {
+            3
+        } else {
+            6
+        };
+        let Some(next) = total.checked_add(width) else {
+            return Err(invalid_string_length());
+        };
+        total = next;
+    }
+    check_string_limit(total, limit)?;
+    Ok(total)
+}
+
 /// Implements Annex B `escape` over UTF-16 code units.
 #[cfg(feature = "local-uri")]
-pub fn escape(input: &[u16]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(input.len());
+pub fn escape(input: &[u16]) -> Result<Vec<u16>, JsError> {
+    let limit = MAX_STRING_UNITS as usize;
+    let len = escape_len(input, limit)?;
+    let mut out = Vec::with_capacity(len);
     for &unit in input {
         if unit < 0x80 && is_escape_unescaped(unit as u8) {
             out.push(unit);
@@ -379,12 +402,12 @@ pub fn escape(input: &[u16]) -> Vec<u16> {
             out.push(u16::from(HEX[usize::from(unit & 0x0F)]));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Implements Annex B `unescape` over UTF-16 code units.
 #[cfg(feature = "local-uri")]
-pub fn unescape(input: &[u16]) -> Vec<u16> {
+pub fn unescape(input: &[u16]) -> Result<Vec<u16>, JsError> {
     let mut out = Vec::with_capacity(input.len());
     let mut index = 0usize;
     while index < input.len() {
@@ -408,7 +431,7 @@ pub fn unescape(input: &[u16]) -> Vec<u16> {
         out.push(input[index]);
         index += 1;
     }
-    out
+    Ok(out)
 }
 
 #[cfg(feature = "local-uri")]
@@ -828,14 +851,14 @@ pub fn decode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId
 #[cfg(feature = "local-uri")]
 pub fn escape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
     let units = heap.strings.code_units(id);
-    intern_units(heap, &escape(&units))
+    intern_units(heap, &escape(&units)?)
 }
 
 /// Annex B `unescape` over heap string handles.
 #[cfg(feature = "local-uri")]
 pub fn unescape_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
     let units = heap.strings.code_units(id);
-    intern_units(heap, &unescape(&units))
+    intern_units(heap, &unescape(&units)?)
 }
 
 #[cfg(not(feature = "local-uri"))]

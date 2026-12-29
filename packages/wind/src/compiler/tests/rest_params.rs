@@ -129,6 +129,7 @@ fn rest_bytecode_classification() {
         "(function ({ x }, ...a) { return a.length })",
         "(function (...[x]) { return x })",
         "(function (...a) { return arguments.length + a.length })",
+        "(function (...r) { return r + (c ? 1 : 2) })",
         "(function* (...a) { yield a.length })",
         "(async function (...a) { return a.length })",
         "(class B extends A { constructor(...a) { super(...a) } })",

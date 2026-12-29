@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Endless recursion across Wind and V8 must throw a RangeError the page catches, and the page
-// must stay usable. Fixed depths that fit Chrome's event dispatch limit must still work.
+// Endless recursion across Wind and V8 must end as it does in Chrome, mostly with a RangeError the
+// page catches, and the page must stay usable. Depths within Chrome's dispatch limit must work.
 import type { Browser, CDPSession } from "@cloudflare/puppeteer";
 
 import { expect, test } from "./harness";
@@ -14,7 +14,11 @@ interface CrossingCase {
   setup?: string;
   body: string;
   result?: string;
+  expected?: string;
 }
+
+const matches = (c: CrossingCase, outcome: string) =>
+  c.expected === undefined ? outcome.startsWith("caught:RangeError:") : outcome === c.expected;
 
 const CASES: CrossingCase[] = [
   {
@@ -28,10 +32,20 @@ const CASES: CrossingCase[] = [
     body: `caught = "none"; document.dispatchEvent(new Event("ks-cross"));`,
     result: `caught`,
   },
+  // Chrome stops this recursion without an error: appendChild returns and nothing is reported.
   {
     name: "append-child",
+    expected: "none",
     setup: `class KsCrossEl extends HTMLElement { connectedCallback() { try { d++; document.body.appendChild(document.createElement("ks-cross-el")); } catch (e) { caught = "caught:" + (e && e.name) + ":d=" + d + ":" + String(e && e.message); } } } customElements.define("ks-cross-el", KsCrossEl);`,
     body: `caught = "none"; document.body.appendChild(document.createElement("ks-cross-el"));`,
+    result: `caught`,
+  },
+  // Chrome also stops attributeChangedCallback recursion silently: setAttribute returns.
+  {
+    name: "attribute-changed",
+    expected: "none",
+    setup: `class KsCrossAttr extends HTMLElement { static get observedAttributes() { return ["ks-cross"]; } attributeChangedCallback() { try { d++; this.setAttribute("ks-cross", String(d)); } catch (e) { caught = "caught:" + (e && e.name) + ":d=" + d + ":" + String(e && e.message); } } } customElements.define("ks-cross-attr", KsCrossAttr);`,
+    body: `caught = "none"; const el = document.createElement("ks-cross-attr"); document.body.appendChild(el); el.setAttribute("ks-cross", "0");`,
     result: `caught`,
   },
   {
@@ -146,7 +160,7 @@ async function pageStillWorks(session: CDPSession): Promise<string> {
   return await evaluate(session, "[1, 2].map((x) => x * 2).join()");
 }
 
-test("endless crossing recursion throws a RangeError the page catches", async ({
+test("endless crossing recursion ends and the page keeps working", async ({
   browserFactory,
 }) => {
   const browser = await browserFactory();
@@ -155,7 +169,7 @@ test("endless crossing recursion throws a RangeError the page catches", async ({
     for (let attempt = 1; attempt <= 2; attempt++) {
       const { page, session } = await freshPage(browser);
       const outcome = await evaluate(session, endlessExpression(c));
-      if (!outcome.startsWith("caught:RangeError:")) {
+      if (!matches(c, outcome)) {
         failures.push(`${c.name}#${attempt}: ${outcome}`);
         await closePage(page, session);
         break;
@@ -172,7 +186,7 @@ test("endless crossing recursion throws a RangeError the page catches", async ({
   expect(failures).toEqual([]);
 }, 600_000);
 
-test("endless crossing recursion inside Wind frames throws a RangeError", async ({
+test("endless crossing recursion inside Wind frames ends and the page keeps working", async ({
   browserFactory,
 }) => {
   const browser = await browserFactory();
@@ -180,7 +194,7 @@ test("endless crossing recursion inside Wind frames throws a RangeError", async 
   for (const c of CASES) {
     const { page, session } = await freshPage(browser);
     const outcome = await evaluate(session, endlessExpression(c, 100));
-    if (!outcome.startsWith("caught:RangeError:")) {
+    if (!matches(c, outcome)) {
       failures.push(`${c.name}: ${outcome}`);
     } else {
       const working = await pageStillWorks(session);

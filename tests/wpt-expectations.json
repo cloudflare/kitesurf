@@ -28344,12 +28344,22 @@
     "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
   },
   "/html/browsers/history/the-session-history-of-browsing-contexts/navigation-in-onload_form-submission-1.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "ERROR",
+    "reason": "Page 2 throws \"Cannot read properties of null (reading 'verify')\" in a timer because window.top.opener is null here, so no results are posted. The error used to be hidden and the test timed out; since timer errors are reported, the runner records ERROR.",
+    "reclassified": {
+      "from": "TIMEOUT",
+      "to": "ERROR",
+      "commit": "7c6f838ca8141a3c4464db5a13183bb758c8833c"
+    }
   },
   "/html/browsers/history/the-session-history-of-browsing-contexts/navigation-in-onload_form-submission-2.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "ERROR",
+    "reason": "Page 2 throws \"Cannot read properties of null (reading 'verify')\" in a timer because window.top.opener is null here, so no results are posted. The error used to be hidden and the test timed out; since timer errors are reported, the runner records ERROR.",
+    "reclassified": {
+      "from": "TIMEOUT",
+      "to": "ERROR",
+      "commit": "7c6f838ca8141a3c4464db5a13183bb758c8833c"
+    }
   },
   "/html/browsers/history/the-session-history-of-browsing-contexts/navigation-in-onload_form-submission-dynamic-iframe.html": {
     "expected": "TIMEOUT",

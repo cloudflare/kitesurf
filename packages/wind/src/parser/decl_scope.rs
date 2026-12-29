@@ -6,11 +6,11 @@
 
 use smallvec::SmallVec;
 
-use crate::small_map::SmallMap;
+use crate::small_map::{SmallMap, SmallSet};
 
 use super::ast::{
-    AstArena, ExportDecl, ImportSpecifier, ModuleItem, ModuleItemId, PatId, PatKind, PatProp,
-    Range, StmtId, StmtKind, VarKind,
+    AstArena, ExportDecl, ExprId, ImportSpecifier, ModuleItem, ModuleItemId, PatId, PatKind,
+    PatProp, Range, StmtId, StmtKind, VarKind,
 };
 use super::messages::{redeclared, undeclared_private};
 use super::pattern::BoundName;
@@ -46,7 +46,22 @@ impl LexName {
 
 /// How many names of a scope are compared one by one. Most scopes have few names, and a table
 /// would allocate for each of them.
-const FEW_NAMES: usize = 16;
+pub(crate) const FEW_NAMES: usize = 16;
+
+pub(crate) const RESOLVED_OBJ_SPAN: Span = Span::new(u32::MAX, u32::MAX);
+
+/// Marks the object literal's deferred early error as resolved by assignment-target checking.
+pub(crate) fn resolve_obj_error(errors: &mut [(ExprId, ObjEarlyError)], expr: ExprId) {
+    let Ok(index) = errors.binary_search_by_key(&expr.0, |&(id, _)| id.0) else {
+        return;
+    };
+    let (_, error) = &mut errors[index];
+    match error {
+        ObjEarlyError::CoverInit(span) | ObjEarlyError::DupProto(span) => {
+            *span = RESOLVED_OBJ_SPAN;
+        }
+    }
+}
 
 /// Vars declared in one open scope. Small scopes avoid a hash table and an empty one is free.
 pub(crate) enum VarBucket {
@@ -352,6 +367,10 @@ pub(crate) fn check_scope_list(
     for &param in arena.pat_items(params) {
         collect_pat_names(arena, param, None, &mut param_names);
     }
+    let mut param_set: SmallSet<Atom> = SmallSet::default();
+    for &(name, _) in &param_names {
+        param_set.insert(name);
+    }
     let many = lexical.len() > FEW_NAMES;
     let mut table: SmallMap<Atom, bool> = SmallMap::default();
     for (index, entry) in lexical.iter().enumerate() {
@@ -363,7 +382,7 @@ pub(crate) fn check_scope_list(
                 .map(|other| other.duplicate_ok)
         };
         let allowed = previous.is_none_or(|ok| ok && entry.duplicate_ok && !strict);
-        if !allowed || param_names.iter().any(|&(name, _)| name == entry.atom) {
+        if !allowed || param_set.contains(&entry.atom) {
             return Err(redeclared(atoms, entry.atom, entry.span));
         }
     }
@@ -415,8 +434,9 @@ pub(crate) fn catch_names(
 ) -> Result<SmallVec<[BoundName; 8]>, PError> {
     let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     collect_pat_names(arena, param, None, &mut names);
-    for (index, &(atom, _)) in names.iter().enumerate() {
-        if names[..index].iter().any(|&(other, _)| other == atom) {
+    let mut seen: SmallSet<Atom> = SmallSet::default();
+    for &(atom, _) in &names {
+        if !seen.insert(atom) {
             return Err(redeclared(atoms, atom, arena.pat(param).span));
         }
     }
@@ -447,8 +467,12 @@ pub(crate) fn check_catch_body(
     if let StmtKind::Block { body: stmts } = &arena.stmt(body).kind {
         let mut lexical: Vec<LexName> = Vec::new();
         collect_direct_lexical(arena, arena.stmt_items(*stmts), &mut lexical);
+        let mut name_set: SmallSet<Atom> = SmallSet::default();
+        for &(name, _) in names {
+            name_set.insert(name);
+        }
         for entry in &lexical {
-            if names.iter().any(|&(name, _)| name == entry.atom) {
+            if name_set.contains(&entry.atom) {
                 return Err(redeclared(atoms, entry.atom, entry.span));
             }
         }
@@ -506,10 +530,13 @@ impl Parser<'_> {
     /// The earliest expression early error the parser recorded, ignoring resolved private uses.
     #[optimize(size)]
     pub(crate) fn take_pending_expr_error(&self, eval_privates: &[Atom]) -> Option<PError> {
+        let mut eval_set: SmallSet<Atom> = SmallSet::default();
+        for &atom in eval_privates {
+            eval_set.insert(atom);
+        }
         let mut best: Option<(u32, PError)> = None;
         for &(atom, span) in &self.private_uses {
-            if !eval_privates.contains(&atom)
-                && best.as_ref().is_none_or(|(start, _)| span.start < *start)
+            if !eval_set.contains(&atom) && best.as_ref().is_none_or(|(start, _)| span.start < *start)
             {
                 let error = undeclared_private(&*self.atoms, atom, span);
                 best = Some((span.start, error));
@@ -523,6 +550,9 @@ impl Parser<'_> {
                     "Duplicate __proto__ fields are not allowed in object literals",
                 ),
             };
+            if span.start == RESOLVED_OBJ_SPAN.start {
+                continue;
+            }
             if best.as_ref().is_none_or(|(start, _)| span.start < *start) {
                 best = Some((span.start, PError::syntax(message, span)));
             }

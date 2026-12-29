@@ -129,6 +129,7 @@ fn regexp_pattern_is_stringified_before_construction() {
     ]);
 }
 
+#[cfg(feature = "local-uri")]
 #[test]
 fn annex_b_html_and_uri_edge_cases() {
     let mut env = TestEnv::new();
@@ -355,4 +356,101 @@ fn pad_skips_fill_conversion_when_target_does_not_grow_text() {
     for (src, expected) in cases {
         assert_eq!(eval(src), *expected, "{src}");
     }
+}
+
+#[test]
+fn string_raw_annex_html_and_replace_all_budget() {
+    let mut env = TestEnv::new();
+    env.cases(&[
+        ("String.raw({ raw: ['a', 'b'] }, 1)", "a1b"),
+        (
+            "'x'.link('http://a\"b')",
+            "<a href=\"http://a&quot;b\">x</a>",
+        ),
+        ("'x'.bold()", "<b>x</b>"),
+    ]);
+    assert_eq!(
+        err_kind("String.raw({ raw: { length: 2 ** 32 } })"),
+        ErrorKind::RangeError
+    );
+    assert_eq!(
+        err_kind(r#""1".repeat(1 << 20).replaceAll("1".repeat(1 << 14), "$&".repeat(1 << 15))"#),
+        ErrorKind::RangeError
+    );
+}
+
+#[test]
+fn string_iterator_hidden_slots_survive_global_and_prototype_edits() {
+    let mut env = TestEnv::new();
+    assert!(env.vm.hidden_globals.contains_key(&Atom::STRING_ITER_PROTO));
+    env.cases(&[
+        (
+            r#"(function(){delete globalThis.__ks_string_iter_proto; globalThis.__ks_string_iter_proto = null; return [...'ab'].join('|')})()"#,
+            "a|b",
+        ),
+        (
+            r#"(function(){var hits=0; Object.defineProperty(Object.prototype, '\0ksStringIndex', {configurable:true, set:function(){hits++}, get:function(){hits++; return 0}}); var it='ab'[Symbol.iterator](); var a=it.next().value, b=it.next().value, d=it.next().done; delete Object.prototype['\0ksStringIndex']; return [a,b,d,hits].join('|')})()"#,
+            "a|b|true|0",
+        ),
+    ]);
+    assert!(env.vm.hidden_globals.contains_key(&Atom::STRING_ITER_PROTO));
+}
+#[test]
+fn string_iterator_slots_are_hidden_from_page_code() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(function(){var it='ab'[Symbol.iterator]();return [Object.getOwnPropertyNames(it).length,Object.getOwnPropertySymbols(it).length,Reflect.ownKeys(it).length].join('|')})()"#,
+            "0|0|0",
+        ),
+        (
+            r#"(function(){var it='ab'[Symbol.iterator]();var fake={'\0ksStringTarget':'ab','\0ksStringIndex':0};try{it.next.call(fake);return 'accepted'}catch(e){return e.name}})()"#,
+            "TypeError",
+        ),
+        (
+            r#"(function(){var it='ab'[Symbol.iterator]();var a={...it},b=Object.assign({},it);var c=typeof structuredClone!=='function'||Object.keys(structuredClone(it)).length===0;return [Object.keys(a).length,Object.keys(b).length,c].join('|')})()"#,
+            "0|0|true",
+        ),
+        (
+            r#"(function(){var out=[];for(var c of 'a\ud83d\ude00b')out.push(c.codePointAt(0));var lone=String.fromCharCode(97,55357,98);var units=[];for(var c of lone)units.push(c.charCodeAt(0));return out.join(',')+'|'+units.join(',')})()"#,
+            "97,128512,98|97,55357,98",
+        ),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(&eval(script), expected, "{script}");
+    }
+}
+
+#[test]
+fn replace_all_plain_uses_vm_charge_work() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.reset_fuel(1000);
+    let ok = engine
+        .eval_script(r#""a".repeat(2000).replaceAll("a", "bb").length"#)
+        .expect("1000 steps covers 2000 plain replacements");
+    assert_eq!(ok, "4000");
+
+    engine.realm_mut().vm.reset_fuel(10);
+    let err = engine
+        .eval_script(r#""a".repeat(2000).replaceAll("a", "bb")"#)
+        .expect_err("tiny fuel must exhaust");
+    assert_eq!(err.kind, ErrorKind::InternalError);
+    assert_eq!(err.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
+
+#[test]
+fn long_replace_and_array_results_pass_the_old_limits() {
+    let mut env = TestEnv::new();
+    env.cases(&[
+        (r#""a".repeat(200000).replaceAll("a", "b").length"#, "200000"),
+        (
+            r#"(function(){var s="a".repeat((1<<20)+1),r=s.replace(/a/g,"b");return [r.length,r[0],r[r.length-1]].join()})()"#,
+            "1048577,b,b",
+        ),
+        (r#"",".repeat(1<<20).split(",").length"#, "1048577"),
+        (r#""a".repeat((1<<20)+1).match(/a/g).length"#, "1048577"),
+        (
+            r#"(function(){function* g(){for(var i=0;i<1048577;i++)yield i}return [...g()].length})()"#,
+            "1048577",
+        ),
+    ]);
 }
