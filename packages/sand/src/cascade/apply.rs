@@ -212,7 +212,8 @@ impl<'a> WinnerSources<'a> {
                 SRC_HINT => {
                     let (property, value) = self.hints.get(index)?;
                     let alias = parse::hint_alias(*property);
-                    (alias, value.as_str(), None, false)
+                    let substitutes = crate::values::var::contains_call(value);
+                    (alias, value.as_str(), None, substitutes)
                 }
                 kind => {
                     let (decl, arena) = match kind {
