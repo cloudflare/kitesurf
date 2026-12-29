@@ -14,7 +14,7 @@ use wave_dom::{Document, NodeId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::style_extract::{BoxStyle, DisplayMode, GridTrackList, ListStyleType};
-use crate::BoxId;
+use crate::{BoxId, DenseBits};
 use kept_boxes::KeptBoxes;
 use style_table::StyleTable;
 
@@ -512,6 +512,8 @@ pub struct BoxTree {
     split_blocks: FxHashMap<BoxId, NodeId>,
     /// The first such block of each element.
     split_nodes: FxHashMap<NodeId, BoxId>,
+    /// One bit per node index in `split_nodes`, checked before the map lookup.
+    split_node_bits: DenseBits,
     /// Whether the tree holds a ruby box, which alone can reach outside its line.
     has_ruby: bool,
     /// Boxes with a natural size that follows the state of their control. Every layout compares
@@ -1254,6 +1256,7 @@ impl BoxTree {
     pub fn set_split_block(&mut self, id: BoxId, node: NodeId) {
         self.split_blocks.insert(id, node);
         self.split_nodes.entry(node).or_insert(id);
+        self.split_node_bits.insert(node.index());
     }
 
     /// The inline element whose block children `id` holds.
@@ -1268,7 +1271,7 @@ impl BoxTree {
     /// Whether blocks inside the inline element `node` split it.
     #[inline]
     pub fn is_split_inline(&self, node: NodeId) -> bool {
-        !self.split_nodes.is_empty() && self.split_nodes.contains_key(&node)
+        self.split_node_bits.contains(node.index()) && self.split_nodes.contains_key(&node)
     }
 
     /// Whether blocks split any inline element.

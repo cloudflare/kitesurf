@@ -7152,11 +7152,14 @@ fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode,
 }
 fn extents(edges: LogicalEdges) -> (f32, f32) { (edges.inline_start + edges.inline_end, edges.block_start + edges.block_end) }
 fn padding(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
+    if style.rare.is_none() { return PhysicalEdges::default(); }
     let [top, right, bottom, left] = style.padding().map(|v| v.resolve_or_zero(basis).max(0.0));
     PhysicalEdges { top, right, bottom, left }
 }
 fn margins(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {
-    let [top, right, bottom, left] = style.margin.map(|v| v.resolve(basis).filter(|v| v.is_finite()).unwrap_or(0.0));
+    let margin = style.margin;
+    if margin.iter().all(|v| matches!(v, LengthPctAuto::Px(px) if px.to_bits() == 0)) { return PhysicalEdges::default(); }
+    let [top, right, bottom, left] = margin.map(|v| v.resolve(basis).filter(|v| v.is_finite()).unwrap_or(0.0));
     PhysicalEdges { top, right, bottom, left }
 }
 fn phys(values: [f32; 4]) -> PhysicalEdges { PhysicalEdges { top: values[0].max(0.0), right: values[1].max(0.0), bottom: values[2].max(0.0), left: values[3].max(0.0) } }
