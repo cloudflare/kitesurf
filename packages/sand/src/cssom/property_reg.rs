@@ -354,29 +354,44 @@ pub(crate) fn parse_one_property(
     let end = start.saturating_add(at.decl_len as usize);
     let end = end.min(sheet.decls.len());
     let decls = sheet.decls.get(start..end)?;
-    let find = |key: &str| {
-        decls
-            .iter()
-            .rev()
-            .find(|d| d.name_span.slice(src).trim().eq_ignore_ascii_case(key))
-    };
-    let syntax_decl = find("syntax")?;
-    let inherits_decl = find("inherits")?;
-    let initial_decl = find("initial-value");
-    let important = syntax_decl.important
-        || inherits_decl.important
-        || initial_decl.is_some_and(|decl| decl.important);
-    if important {
-        return None;
-    }
-    let syntax = parse_syntax_value(syntax_decl.value_span.slice(src))?;
-    let inherits = parse_inherits(inherits_decl.value_span.slice(src))?;
-    let initial_value = match initial_decl {
-        Some(decl) => Some(parse_initial_value(
-            &syntax,
-            decl.value_span.slice(src).trim(),
-            limits,
-        )?),
+    let syntax = decls
+        .iter()
+        .rev()
+        .filter(|decl| {
+            !decl.important
+                && decl
+                    .name_span
+                    .slice(src)
+                    .trim()
+                    .eq_ignore_ascii_case("syntax")
+        })
+        .find_map(|decl| parse_syntax_value(decl.value_span.slice(src)))?;
+    let inherits = decls
+        .iter()
+        .rev()
+        .filter(|decl| {
+            !decl.important
+                && decl
+                    .name_span
+                    .slice(src)
+                    .trim()
+                    .eq_ignore_ascii_case("inherits")
+        })
+        .find_map(|decl| parse_inherits(decl.value_span.slice(src)))?;
+    let initial_value = match decls
+        .iter()
+        .rev()
+        .filter(|decl| {
+            !decl.important
+                && decl
+                    .name_span
+                    .slice(src)
+                    .trim()
+                    .eq_ignore_ascii_case("initial-value")
+        })
+        .find_map(|decl| parse_initial_value(&syntax, decl.value_span.slice(src).trim(), limits))
+    {
+        Some(value) => Some(value),
         None if matches!(syntax, PropertySyntax::Universal) => None,
         None => return None,
     };
@@ -1132,9 +1147,6 @@ mod tests {
         let dropped = [
             "@property --x { syntax: <color>; inherits: false; initial-value: red }",
             "@property --x { syntax: foo | bar; inherits: false; initial-value: foo }",
-            "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 10px; \
-             initial-value: red }",
-            "@property --x { syntax: \"*\"; inherits: true; initial-value: var(--y) }",
             "@property --x { syntax: \"<length>\"; inherits: \"true\"; initial-value: 10px }",
             "@property foo { syntax: \"<length>\"; inherits: false; initial-value: 10px }",
             "@property -foo { syntax: \"<length>\"; inherits: false; initial-value: 10px }",
@@ -1143,141 +1155,189 @@ mod tests {
             let registry = parse_registry(src, &limits);
             assert!(registry.get("--x").is_none(), "{src}");
             assert!(registry.get("--foo").is_none(), "{src}");
-        }
-        let universal = parse_registry("@property --u { syntax: \"*\"; inherits: false }", &limits);
-        let reg = universal.get("--u").expect("universal registration");
-        assert_eq!(reg.initial_value, None);
-        let empty = parse_registry(
-            "@property --e { syntax: \"*\"; inherits: false; initial-value: ; }",
-            &limits,
-        );
-        let reg = empty.get("--e").expect("empty universal initial value");
-        assert_eq!(reg.initial_value.as_deref(), Some(""));
-        let dropped_empty = parse_registry(
-            "@property --t { syntax: \"<length>\"; inherits: false; initial-value: ; }",
-            &limits,
-        );
-        assert!(dropped_empty.get("--t").is_none());
-    }
-
-    #[test]
-    fn property_batches_flush_once_across_sheets() {
-        use crate::cascade::build_rule_index;
-        use crate::dom::DefaultMediaEnv;
-        let (limits, media) = (StyleLimits::default(), DefaultMediaEnv::default());
-        let work = |sheets: usize| -> usize {
-            let owned: Vec<String> = (0..sheets)
-                .map(|i| format!("@property --p{i} {{syntax:\"*\";inherits:false}}"))
-                .collect();
-            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            BATCH_WORK.with(|work| work.set(0));
-            let index = build_rule_index("", &refs, &media, &limits);
-            assert_eq!(index.properties.iter().count(), sheets);
-            BATCH_WORK.with(|work| work.get())
-        };
-        let (small, large) = (work(200), work(400));
-        assert!(large <= small * 3, "batch work=({small},{large})");
-        let a = "@property --x {syntax:\"*\";inherits:false}";
-        let b = "@property --x {syntax:\"<length>\";inherits:true;initial-value:1px}";
-        let index = build_rule_index("", &[a, b], &media, &limits);
-        assert!(index.properties.get("--x").is_some_and(|x| x.inherits));
-    }
-
-    #[test]
-    fn at_property_name_is_one_dashed_ident_and_initial_value_is_closed() {
-        let limits = StyleLimits::default();
-        let odd = parse_registry(
-            "@property --a b { syntax: \"*\"; inherits: false }",
-            &limits,
-        );
-        assert!(odd.iter().next().is_none());
-        let bad = parse_registry(
-            "@property --x { syntax: \"*\"; inherits: false; initial-value: ) }",
-            &limits,
-        );
-        assert!(bad.get("--x").is_none());
-        let universal = PropertySyntax::Universal;
-        assert_eq!(
-            parse_initial_value(&universal, "(", &limits).as_deref(),
-            Some("()")
-        );
-        assert_eq!(
-            parse_initial_value(&universal, "a (b) c", &limits).as_deref(),
-            Some("a (b) c")
-        );
-        assert_eq!(
-            parse_initial_value(&universal, "a\0b", &limits).as_deref(),
-            Some("a\u{FFFD}b")
-        );
-        assert_eq!(parse_initial_value(&universal, "a; b", &limits), None);
-        assert_eq!(parse_initial_value(&universal, "\"a\nb\"", &limits), None);
-    }
-
-    #[test]
-    fn string_values_are_exactly_one_string_token() {
-        let limits = StyleLimits::default();
-        let ok = |value| {
-            PropertyRegistry::validate_value(
-                &PropertySyntax::Simple(SyntaxType::String),
-                value,
+            let last_valid = parse_registry(
+                "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 10px; \
+             initial-value: red }",
                 &limits,
-            )
-        };
-        assert!(ok("\"x\""));
-        assert!(ok("'a b'"));
-        assert!(!ok("\"x\"; } .b { color: red }"));
-        assert!(!ok("\"x\" \"y\""));
-        assert!(!ok("x"));
-        assert!(!ok("\"x"));
-    }
+            );
+            assert_eq!(
+                last_valid
+                    .get("--x")
+                    .and_then(|reg| reg.initial_value.as_deref()),
+                Some("10px")
+            );
+            let universal_invalid = parse_registry(
+                "@property --x { syntax: \"*\"; inherits: true; initial-value: var(--y) }",
+                &limits,
+            );
+            assert_eq!(
+                universal_invalid
+                    .get("--x")
+                    .map(|reg| reg.initial_value.as_deref()),
+                Some(None)
+            );
+            assert_eq!(reg.initial_value, None);
+            let empty = parse_registry(
+                "@property --e { syntax: \"*\"; inherits: false; initial-value: ; }",
+                &limits,
+            );
+            let reg = empty.get("--e").expect("empty universal initial value");
+            assert_eq!(reg.initial_value.as_deref(), Some(""));
+            let dropped_empty = parse_registry(
+                "@property --t { syntax: \"<length>\"; inherits: false; initial-value: ; }",
+                &limits,
+            );
+            assert!(dropped_empty.get("--t").is_none());
+        }
 
-    #[test]
-    fn initial_value_is_capped_by_bytes_not_syntax_alternatives() {
-        let limits = StyleLimits::default();
-        let register = |syntax: &str, initial: &str, limits: &StyleLimits| {
-            let src = format!(
+        #[test]
+        fn property_batches_flush_once_across_sheets() {
+            use crate::cascade::build_rule_index;
+            use crate::dom::DefaultMediaEnv;
+            let (limits, media) = (StyleLimits::default(), DefaultMediaEnv::default());
+            let work = |sheets: usize| -> usize {
+                let owned: Vec<String> = (0..sheets)
+                    .map(|i| format!("@property --p{i} {{syntax:\"*\";inherits:false}}"))
+                    .collect();
+                let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                BATCH_WORK.with(|work| work.set(0));
+                let index = build_rule_index("", &refs, &media, &limits);
+                assert_eq!(index.properties.iter().count(), sheets);
+                BATCH_WORK.with(|work| work.get())
+            };
+            let (small, large) = (work(200), work(400));
+            assert!(large <= small * 3, "batch work=({small},{large})");
+            let a = "@property --x {syntax:\"*\";inherits:false}";
+            let b = "@property --x {syntax:\"<length>\";inherits:true;initial-value:1px}";
+            let index = build_rule_index("", &[a, b], &media, &limits);
+            assert!(index.properties.get("--x").is_some_and(|x| x.inherits));
+        }
+
+        #[test]
+        fn at_property_name_is_one_dashed_ident_and_initial_value_is_closed() {
+            let limits = StyleLimits::default();
+            let odd = parse_registry(
+                "@property --a b { syntax: \"*\"; inherits: false }",
+                &limits,
+            );
+            assert!(odd.iter().next().is_none());
+            let bad = parse_registry(
+                "@property --x { syntax: \"<length>\"; inherits: false; initial-value: ) }",
+                &limits,
+            );
+            assert!(bad.get("--x").is_none());
+            let universal_bad = parse_registry(
+                "@property --x { syntax: \"*\"; inherits: false; initial-value: ) }",
+                &limits,
+            );
+            let reg = universal_bad
+                .get("--x")
+                .expect("universal registration kept");
+            assert_eq!(reg.initial_value, None);
+            let universal = PropertySyntax::Universal;
+            assert_eq!(
+                parse_initial_value(&universal, "(", &limits).as_deref(),
+                Some("()")
+            );
+            assert_eq!(
+                parse_initial_value(&universal, "a (b) c", &limits).as_deref(),
+                Some("a (b) c")
+            );
+            assert_eq!(
+                parse_initial_value(&universal, "a\0b", &limits).as_deref(),
+                Some("a\u{FFFD}b")
+            );
+            assert_eq!(parse_initial_value(&universal, "a; b", &limits), None);
+            assert_eq!(parse_initial_value(&universal, "\"a\nb\"", &limits), None);
+        }
+
+        #[test]
+        fn string_values_are_exactly_one_string_token() {
+            let limits = StyleLimits::default();
+            let ok = |value| {
+                PropertyRegistry::validate_value(
+                    &PropertySyntax::Simple(SyntaxType::String),
+                    value,
+                    &limits,
+                )
+            };
+            assert!(ok("\"x\""));
+            assert!(ok("'a b'"));
+            assert!(!ok("\"x\"; } .b { color: red }"));
+            assert!(!ok("\"x\" \"y\""));
+            assert!(!ok("x"));
+            assert!(!ok("\"x"));
+        }
+
+        #[test]
+        fn initial_value_is_capped_by_bytes_not_syntax_alternatives() {
+            let limits = StyleLimits::default();
+            let register = |syntax: &str, initial: &str, limits: &StyleLimits| {
+                let src = format!(
                 "@property --x {{ syntax: \"{syntax}\"; inherits: false; initial-value: {initial} }}"
             );
-            parse_registry(&src, limits).get("--x").is_some()
-        };
-        let wide = vec!["<length>+"; 65].join("|");
-        assert!(register(&wide, "1px", &limits));
-        let tight = StyleLimits {
-            max_var_bytes: 32,
-            ..StyleLimits::default()
-        };
-        let syntax = ["<length>+"; 4].join("|");
-        assert!(register(&syntax, "1px 1px 1px", &tight));
-        let long = format!("\"{}\"", "a".repeat(40));
-        assert!(!register("<string>", &long, &tight));
-    }
+                parse_registry(&src, limits).get("--x").is_some()
+            };
+            let wide = vec!["<length>+"; 65].join("|");
+            assert!(register(&wide, "1px", &limits));
+            let tight = StyleLimits {
+                max_var_bytes: 32,
+                ..StyleLimits::default()
+            };
+            let syntax = ["<length>+"; 4].join("|");
+            assert!(register(&syntax, "1px 1px 1px", &tight));
+            let long = format!("\"{}\"", "a".repeat(40));
+            assert!(!register("<string>", &long, &tight));
+        }
 
-    #[test]
-    fn property_initial_value_under_2mib_not_rejected_by_component_count() {
-        let limits = StyleLimits::default();
-        let alts = (0..100)
-            .map(|i| format!("k{i}"))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let initial = format!("\"{}\"", "a".repeat(22_000));
-        let css = format!(
-            "@property --x {{ syntax: \"{alts} | <string>\"; inherits: false; \
+        #[test]
+        fn property_initial_value_under_2mib_not_rejected_by_component_count() {
+            let limits = StyleLimits::default();
+            let alts = (0..100)
+                .map(|i| format!("k{i}"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let initial = format!("\"{}\"", "a".repeat(22_000));
+            let css = format!(
+                "@property --x {{ syntax: \"{alts} | <string>\"; inherits: false; \
              initial-value: {initial}; }}"
-        );
-        let reg = parse_registry(&css, &limits);
-        assert!(reg.get("--x").is_some(), "22 KB initial-value was dropped");
-    }
-    #[test]
-    fn rejects_non_universal_property_without_initial_or_important_descriptors() {
-        let limits = StyleLimits::default();
-        let missing = "@property --x { syntax: \"<length>\"; inherits: false; }";
-        assert!(parse_registry(missing, &limits).get("--x").is_none());
-        let imp = "@property --x { syntax: \"<length>\" !important; inherits: false; \
+            );
+            let reg = parse_registry(&css, &limits);
+            assert!(reg.get("--x").is_some(), "22 KB initial-value was dropped");
+        }
+        #[test]
+        fn rejects_non_universal_property_without_initial_or_important_descriptors() {
+            let limits = StyleLimits::default();
+            let missing = "@property --x { syntax: \"<length>\"; inherits: false; }";
+            assert!(parse_registry(missing, &limits).get("--x").is_none());
+            let imp = "@property --x { syntax: \"<length>\" !important; inherits: false; \
                    initial-value: 1px; }";
-        assert!(parse_registry(imp, &limits).get("--x").is_none());
-        let imp_initial = "@property --x { syntax: \"*\"; inherits: false; \
+            assert!(parse_registry(imp, &limits).get("--x").is_none());
+            let imp_initial = "@property --x { syntax: \"*\"; inherits: false; \
                            initial-value: 1px !important; }";
-        assert!(parse_registry(imp_initial, &limits).get("--x").is_none());
+            let reg = parse_registry(imp_initial, &limits)
+                .get("--x")
+                .expect("universal registration kept");
+            assert_eq!(reg.initial_value, None);
+        }
+
+        #[test]
+        fn property_descriptors_skip_invalid_and_important_entries() {
+            let limits = StyleLimits::default();
+            let src = "@property --x { syntax: \"<length>\" !important; syntax: \"<color>\"; \
+                   syntax: bogus; inherits: no; inherits: true; \
+                   initial-value: red; initial-value: bogus; }";
+            let registry = parse_registry(src, &limits);
+            let reg = registry.get("--x").expect("last valid descriptors win");
+            assert_eq!(reg.syntax, PropertySyntax::Simple(SyntaxType::Color));
+            assert!(reg.inherits);
+            assert_eq!(reg.initial_value.as_deref(), Some("rgb(255, 0, 0)"));
+            let control = parse_registry(
+                "@property --x { syntax: \"<length>\"; inherits: false; initial-value: red }",
+                &limits,
+            );
+            assert!(control.get("--x").is_none());
+        }
     }
 
     #[test]
