@@ -453,6 +453,7 @@ mod tests {
             (PropertyId::RubyOverhang, "spaces", Some("spaces")),
             (PropertyId::RubyOverhang, "none", Some("spaces")),
             (PropertyId::RubyOverhang, "simple", None),
+            (PropertyId::TextAlignAll, "start", Some("start")),
             (PropertyId::TextAlignAll, "center", Some("center")),
             (PropertyId::TextAlignAll, "justify", Some("justify")),
             (
