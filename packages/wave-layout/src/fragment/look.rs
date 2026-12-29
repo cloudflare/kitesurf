@@ -181,7 +181,8 @@ impl FragmentTree {
     /// text that gets its lines back, it can be without lines again.
     pub(crate) fn swap_text(&mut self, old: FragmentId, new: FragmentId, before: &FragmentMark) {
         let shift = self.evicted_layout(old).map(|layout| layout.shift);
-        let layout = self.evicted_layouts.remove(&new);
+        let layout = self.evicted_layouts.remove(new);
+        let partial = self.partial_lines.remove(&new);
         let overflow = self.get(old).map(|fragment| {
             let ink = fragment.ink_overflow(self);
             (ink, fragment.scroll_overflow(self))
@@ -205,6 +206,14 @@ impl FragmentTree {
         if let Some(mut layout) = layout {
             layout.shift = shift.unwrap_or_default();
             self.evicted_layouts.insert(old, layout);
+            match partial {
+                Some(partial) => {
+                    self.partial_lines.insert(old, partial);
+                }
+                None => {
+                    self.partial_lines.remove(&old);
+                }
+            }
         }
     }
 

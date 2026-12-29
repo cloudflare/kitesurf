@@ -247,7 +247,7 @@ impl LayoutEngine {
             (None, []) => (&ends.end, next),
             // What the block placed can be linked behind the child that went. The list of children
             // cannot be cut off there then.
-            (None, &[last]) if flow.placed.is_empty() && is_in_flow(last) => {
+            (None, &[last]) if flow.placed().is_empty() && is_in_flow(last) => {
                 content.before.filter(|&before| is_in_flow(before))?;
                 (&ends.before_last, next)
             }

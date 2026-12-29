@@ -93,20 +93,71 @@ impl FlowEnds {
 pub(crate) struct BlockFlow {
     pub(crate) space: Rc<ConstraintSpace>,
     pub(crate) offset: f32,
-    pub(crate) top_strut: MarginStrut,
     pub(crate) ends: FlowEnds,
-    pub(crate) placed: Box<[PlacedBox]>, // The boxes that waited for this block.
+    /// The top strut and the boxes that waited for this block, only when either is not default.
+    extra: Option<Box<FlowExtra>>,
+}
+
+/// The parts of a block's flow that most blocks do not have.
+#[derive(Clone, Debug, Default)]
+struct FlowExtra {
+    top_strut: MarginStrut,
+    placed: Box<[PlacedBox]>, // The boxes that waited for this block.
 }
 
 impl BlockFlow {
+    pub(crate) fn new(
+        space: Rc<ConstraintSpace>,
+        offset: f32,
+        top_strut: MarginStrut,
+        ends: FlowEnds,
+    ) -> Self {
+        let extra = (top_strut != MarginStrut::default()).then(|| {
+            Box::new(FlowExtra {
+                top_strut,
+                placed: Box::default(),
+            })
+        });
+        Self {
+            space,
+            offset,
+            ends,
+            extra,
+        }
+    }
+
+    pub(crate) fn top_strut(&self) -> MarginStrut {
+        self.extra
+            .as_ref()
+            .map_or_else(MarginStrut::default, |extra| extra.top_strut)
+    }
+
+    /// The boxes that waited for this block.
+    pub(crate) fn placed(&self) -> &[PlacedBox] {
+        self.extra.as_ref().map_or(&[], |extra| &extra.placed)
+    }
+
+    pub(crate) fn set_placed(&mut self, placed: Box<[PlacedBox]>) {
+        if placed.is_empty() && self.top_strut() == MarginStrut::default() {
+            self.extra = None;
+            return;
+        }
+        let extra = self
+            .extra
+            .get_or_insert_with(|| Box::new(FlowExtra::default()));
+        extra.placed = placed;
+    }
+
     /// Give all boxes that it names their ids in a new tree. Returns false if one of them is gone,
     /// since the block then has other content.
     pub(crate) fn renumber(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) -> bool {
-        let mut placed = self.placed.iter_mut();
-        let are_there = placed.all(|placed| {
-            let id = new_id(placed.box_id);
-            *placed = placed.with_box(id.unwrap_or(placed.box_id));
-            id.is_some()
+        let are_there = self.extra.as_mut().is_none_or(|extra| {
+            let mut placed = extra.placed.iter_mut();
+            placed.all(|placed| {
+                let id = new_id(placed.box_id);
+                *placed = placed.with_box(id.unwrap_or(placed.box_id));
+                id.is_some()
+            })
         });
         are_there && self.ends.renumber(&new_id)
     }
@@ -115,7 +166,7 @@ impl BlockFlow {
     /// knows where the block is by now.
     pub(crate) fn space_at(&self, abs_block_y: f32) -> ConstraintSpace {
         let mut space = ConstraintSpace {
-            top_strut: self.top_strut,
+            top_strut: self.top_strut(),
             abs_block_y,
             ..ConstraintSpace::clone(&self.space)
         };

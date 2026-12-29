@@ -17,26 +17,25 @@ impl FragmentTree {
     /// Most blocks of a page have the same few spaces, so they share them. What says where a block
     /// is would make every space a different one.
     pub(crate) fn keep_flow(&mut self, id: FragmentId, space: &ConstraintSpace, ends: FlowEnds) {
-        let flow = BlockFlow {
-            space: self.spaces.share_without_place(space),
-            offset: space.fragmentainer_offset,
-            top_strut: space.top_strut,
+        let flow = BlockFlow::new(
+            self.spaces.share_without_place(space),
+            space.fragmentainer_offset,
+            space.top_strut,
             ends,
-            placed: Box::default(),
-        };
+        );
         self.flows.insert(id, flow);
     }
 
     pub(crate) fn flow(&self, id: FragmentId) -> Option<&BlockFlow> {
-        self.flows.get(&id)
+        self.flows.get(id)
     }
 
     pub(crate) fn flow_mut(&mut self, id: FragmentId) -> Option<&mut BlockFlow> {
-        self.flows.get_mut(&id)
+        self.flows.get_mut(id)
     }
 
     pub(crate) fn take_flow(&mut self, id: FragmentId) -> Option<BlockFlow> {
-        self.flows.remove(&id)
+        self.flows.remove(id)
     }
 
     pub(crate) fn take_pending(&mut self, id: FragmentId) {

@@ -316,9 +316,8 @@ impl EvictedInlines {
         let is_partial = matches!(
             fragments.get(id).map(Fragment::payload),
             Some(FragmentPayload::LineRange { .. })
-        ) && fragments
-            .evicted_layout(id)
-            .is_some_and(|layout| layout.partial.is_some());
+        ) && fragments.evicted_layout(id).is_some()
+            && fragments.partial_lines(id).is_some();
         let entry = SimpleEvicted { id, y, height };
         if is_partial {
             self.partials.push(entry);
@@ -2057,7 +2056,7 @@ impl LayoutEngine {
         self.evicted_inlines = None;
         let (around_scrolled, band) = (self.around_scrolled(), self.root_frame().band);
         let mut far = Vec::new();
-        for id in self.fragments.evicted_layouts.keys().copied() {
+        for id in self.fragments.evicted_layouts.keys() {
             let Some(f) = self.fragments.get(id) else {
                 continue;
             };
@@ -2526,7 +2525,7 @@ impl LayoutEngine {
     /// The kept rows of a partial text, when `fragment` has only some of its lines.
     fn partial_lines(&self, id: FragmentId, fragment: &Fragment) -> Option<PartialLines> {
         matches!(fragment.payload(), FragmentPayload::LineRange { .. })
-            .then(|| self.fragments.evicted_layout(id)?.partial)
+            .then(|| self.fragments.partial_lines(id))
             .flatten()
     }
 

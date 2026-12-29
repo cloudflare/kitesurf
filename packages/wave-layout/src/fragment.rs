@@ -20,7 +20,7 @@ use wave_text::shape::ShapedGlyph;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::context::{ConstraintSpace, OofCandidate, SharedSpaces};
+use crate::context::{ConstraintSpace, MarginStrut, OofCandidate, SharedSpaces};
 use crate::fc::block_flow::BlockFlow;
 use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::field_text::FieldText;
@@ -1043,7 +1043,6 @@ pub(crate) struct EvictedLayout {
     pub(crate) space: Rc<ConstraintSpace>,
     pub(crate) lines_end: f32,
     pub(crate) shift: (f32, f32),
-    pub(crate) partial: Option<PartialLines>,
 }
 
 /// A record of cold data that new fragments are compared with. Its owner may still change it, until
@@ -1074,8 +1073,6 @@ fn grow_text<T>(buf: &mut Vec<T>, extra: usize) {
 #[derive(Debug, Default)]
 struct FragmentExtras {
     perspective: Option<FragmentPerspective>,
-    /// The margins of boxes that collapse through, with and without the box's own end margin.
-    collapsed_margin: Option<(crate::context::MarginStrut, crate::context::MarginStrut)>,
     /// Baseline records a subgrid hands to the grid that holds its shared tracks.
     subgrid_baselines: Option<Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
     ruby_extents: Option<RubyExtents>,
@@ -1092,13 +1089,181 @@ struct FragmentExtras {
 impl FragmentExtras {
     fn is_empty(&self) -> bool {
         self.perspective.is_none()
-            && self.collapsed_margin.is_none()
             && self.subgrid_baselines.is_none()
             && self.ruby_extents.is_none()
             && self.inline_bottom_gap.is_none()
             && self.field_text.is_none()
             && self.anchor_link.is_none()
             && !self.columns_checked
+    }
+}
+
+/// Grow a vector by an eighth of its length, at least 8 entries, so spare room stays small.
+fn grow_small<T>(vec: &mut Vec<T>, extra: usize) {
+    let need = vec.len() + extra;
+    if need <= vec.capacity() {
+        return;
+    }
+    let step = (vec.len() / 8).max(8);
+    vec.reserve_exact((vec.capacity() + step).max(need) - vec.len());
+}
+
+/// A map from a fragment id to a value, in chunks of 256 arena slots. Fragment ids are dense
+/// arena indices, so a chunk and its slot find a value in two loads and no table is copied when
+/// the page grows.
+#[derive(Debug)]
+pub(crate) struct ChunkedMap<V> {
+    chunks: Vec<Option<Box<Chunk<V>>>>,
+}
+
+impl<V> Default for ChunkedMap<V> {
+    fn default() -> Self {
+        Self { chunks: Vec::new() }
+    }
+}
+
+#[derive(Debug)]
+struct Chunk<V> {
+    /// The place in `entries` of each slot whose bit is set in `present`.
+    index: [u8; 256],
+    present: [u64; 4],
+    /// The slot of each entry, so removal can fix the index of the entry it moved.
+    slots: Vec<u8>,
+    entries: Vec<V>,
+}
+
+impl<V> Chunk<V> {
+    fn new() -> Self {
+        Self {
+            index: [0; 256],
+            present: [0; 4],
+            slots: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn position(&self, slot: usize) -> Option<usize> {
+        if self.present[slot >> 6] & (1u64 << (slot & 63)) == 0 {
+            return None;
+        }
+        Some(self.index[slot] as usize)
+    }
+
+    fn insert(&mut self, slot: u8, value: V) {
+        if let Some(at) = self.position(slot as usize) {
+            self.entries[at] = value;
+            return;
+        }
+        let at = self.entries.len();
+        grow_small(&mut self.entries, 1);
+        grow_small(&mut self.slots, 1);
+        self.entries.push(value);
+        self.slots.push(slot);
+        self.index[slot as usize] = at as u8;
+        self.present[(slot as usize) >> 6] |= 1u64 << (slot & 63);
+    }
+
+    fn remove(&mut self, slot: u8) -> Option<V> {
+        let at = self.position(slot as usize)?;
+        self.present[(slot as usize) >> 6] &= !(1u64 << (slot & 63));
+        let removed = self.entries.swap_remove(at);
+        self.slots.swap_remove(at);
+        if let Some(&moved) = self.slots.get(at) {
+            self.index[moved as usize] = at as u8;
+        }
+        Some(removed)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u8, &V)> {
+        self.slots.iter().copied().zip(self.entries.iter())
+    }
+}
+
+impl<V> ChunkedMap<V> {
+    pub(crate) fn get(&self, id: FragmentId) -> Option<&V> {
+        let slot = id.index();
+        let chunk = self.chunks.get((slot >> 8) as usize)?.as_deref()?;
+        let at = chunk.position((slot & 255) as usize)?;
+        chunk.entries.get(at)
+    }
+
+    pub(crate) fn get_mut(&mut self, id: FragmentId) -> Option<&mut V> {
+        let slot = id.index();
+        let chunk = self.chunks.get_mut((slot >> 8) as usize)?.as_mut()?;
+        let at = chunk.position((slot & 255) as usize)?;
+        chunk.entries.get_mut(at)
+    }
+
+    pub(crate) fn contains_key(&self, id: FragmentId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub(crate) fn insert(&mut self, id: FragmentId, value: V) {
+        let slot = id.index();
+        let chunk_index = (slot >> 8) as usize;
+        if chunk_index >= self.chunks.len() {
+            let extra = chunk_index + 1 - self.chunks.len();
+            grow_small(&mut self.chunks, extra);
+            self.chunks.resize_with(chunk_index + 1, || None);
+        }
+        let chunk = self.chunks[chunk_index].get_or_insert_with(|| Box::new(Chunk::new()));
+        chunk.insert((slot & 255) as u8, value);
+    }
+
+    pub(crate) fn remove(&mut self, id: FragmentId) -> Option<V> {
+        let slot = id.index();
+        let chunk_index = (slot >> 8) as usize;
+        let chunk = self.chunks.get_mut(chunk_index)?.as_mut()?;
+        let removed = chunk.remove((slot & 255) as u8)?;
+        if chunk.entries.is_empty() {
+            self.chunks[chunk_index] = None;
+        }
+        Some(removed)
+    }
+
+    /// Every entry, in chunk order. A chunk that holds none has given its memory back.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (FragmentId, &V)> + '_ {
+        self.chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(chunk_index, chunk)| {
+                let base = (chunk_index as u32) << 8;
+                chunk.as_ref().into_iter().flat_map(move |chunk| {
+                    chunk.iter().map(move |(slot, value)| {
+                        let index = base + u32::from(slot);
+                        let id = FragmentId::from_index(index).expect("a stored slot has an id");
+                        (id, value)
+                    })
+                })
+            })
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = FragmentId> + '_ {
+        self.iter().map(|(id, _)| id)
+    }
+
+    /// Keep only the entries that `keep` accepts, freeing a chunk that it empties.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(FragmentId, &mut V) -> bool) {
+        for chunk_index in 0..self.chunks.len() {
+            let base = (chunk_index as u32) << 8;
+            let Some(chunk) = self.chunks[chunk_index].as_mut() else {
+                continue;
+            };
+            let mut at = 0;
+            while at < chunk.entries.len() {
+                let slot = chunk.slots[at];
+                let index = base + u32::from(slot);
+                let id = FragmentId::from_index(index).expect("a stored slot has an id");
+                if keep(id, &mut chunk.entries[at]) {
+                    at += 1;
+                    continue;
+                }
+                chunk.remove(slot);
+            }
+            if chunk.entries.is_empty() {
+                self.chunks[chunk_index] = None;
+            }
+        }
     }
 }
 
@@ -1140,8 +1305,14 @@ pub struct FragmentTree {
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
-    pub(crate) evicted_layouts: FxHashMap<FragmentId, EvictedLayout>,
-    flows: FxHashMap<FragmentId, BlockFlow>,
+    pub(crate) evicted_layouts: ChunkedMap<EvictedLayout>,
+    flows: ChunkedMap<BlockFlow>,
+    /// The kept rows of the very large texts that are partial. Almost none of the evicted texts
+    /// have any, so they are kept apart.
+    partial_lines: FxHashMap<FragmentId, PartialLines>,
+    /// The collapsed margins of boxes that collapse through, which many blocks have. Kept apart
+    /// from `extras` so that the large cold record is only made for the rare rest.
+    collapsed_margins: FxHashMap<FragmentId, (MarginStrut, MarginStrut)>,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
@@ -1177,7 +1348,10 @@ impl FragmentTree {
         self.inline_log.shrink_to_fit();
         self.alloc_order.shrink_to_fit();
         self.extras.shrink_to_fit();
+        self.partial_lines.shrink_to_fit();
+        self.collapsed_margins.shrink_to_fit();
         self.node_first_fragment.shrink_to_fit();
+        self.node_extra_fragments.shrink_to_fit();
         self.inline_node_fragment.shrink_to_fit();
         self.invalidate_child_index();
     }
@@ -1407,6 +1581,9 @@ impl FragmentTree {
 
     /// Drop the whole cold record of a fragment that left the tree, and its perspective flag.
     fn drop_extras(&mut self, id: FragmentId) {
+        if !self.collapsed_margins.is_empty() {
+            self.collapsed_margins.remove(&id);
+        }
         let had_perspective = self
             .extras
             .remove(&id)
@@ -1426,26 +1603,26 @@ impl FragmentTree {
         before_end: crate::context::MarginStrut,
     ) {
         if strut.is_empty() {
-            self.clear_extras(id, |record| record.collapsed_margin = None);
+            self.collapsed_margins.remove(&id);
             return;
         }
-        self.extras_entry(id).collapsed_margin = Some((strut, before_end));
+        self.collapsed_margins.insert(id, (strut, before_end));
     }
 
     pub(crate) fn clear_collapsed_margin(&mut self, id: FragmentId) {
-        self.clear_extras(id, |record| record.collapsed_margin = None);
+        self.collapsed_margins.remove(&id);
     }
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
-        self.extras_of(id)
-            .and_then(|record| record.collapsed_margin)
+        self.collapsed_margins
+            .get(&id)
             .map_or_else(Default::default, |margins| margins.0)
     }
 
     /// The collapsed margin that places the box itself: its own end margin only moves what follows.
     pub fn collapsed_margin_before_end(&self, id: FragmentId) -> crate::context::MarginStrut {
-        self.extras_of(id)
-            .and_then(|record| record.collapsed_margin)
+        self.collapsed_margins
+            .get(&id)
             .map_or_else(Default::default, |margins| margins.1)
     }
 
@@ -1643,25 +1820,43 @@ impl FragmentTree {
             space: self.spaces.share_without_position(space),
             lines_end,
             shift: (0.0, 0.0),
-            partial: None,
         };
         self.evicted_layouts.insert(id, layout);
+        if !self.partial_lines.is_empty() {
+            self.partial_lines.remove(&id);
+        }
     }
 
     pub(crate) fn evicted_layout(&self, id: FragmentId) -> Option<&EvictedLayout> {
-        self.evicted_layouts.get(&id)
+        self.evicted_layouts.get(id)
+    }
+
+    /// The kept rows of a text that has only some of its lines.
+    pub(crate) fn partial_lines(&self, id: FragmentId) -> Option<PartialLines> {
+        self.partial_lines.get(&id).copied()
     }
 
     /// Record or clear the kept rows of a text whose other lines were dropped.
     pub(crate) fn set_partial_lines(&mut self, id: FragmentId, partial: Option<PartialLines>) {
-        if let Some(layout) = self.evicted_layouts.get_mut(&id) {
-            layout.partial = partial;
+        if !self.evicted_layouts.contains_key(id) {
+            return;
+        }
+        match partial {
+            Some(partial) => {
+                self.partial_lines.insert(id, partial);
+            }
+            None => {
+                self.partial_lines.remove(&id);
+            }
         }
     }
 
     fn copy_evicted_layout(&mut self, src: &FragmentTree, src_id: FragmentId, id: FragmentId) {
-        if let Some(layout) = src.evicted_layouts.get(&src_id) {
+        if let Some(layout) = src.evicted_layouts.get(src_id) {
             self.evicted_layouts.insert(id, layout.clone());
+            if let Some(partial) = src.partial_lines(src_id) {
+                self.partial_lines.insert(id, partial);
+            }
         }
     }
 
@@ -1916,8 +2111,9 @@ impl FragmentTree {
                 self.transforms.remove(&id);
                 self.drop_extras(id);
                 self.split_blocks.remove(&id);
-                self.evicted_layouts.remove(&id);
-                self.flows.remove(&id);
+                self.evicted_layouts.remove(id);
+                self.partial_lines.remove(&id);
+                self.flows.remove(id);
                 self.pending_oofs.remove(&id);
                 self.left_floats.remove(&id);
                 self.fragments.free(id.index());
@@ -2208,10 +2404,12 @@ impl FragmentTree {
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
         }
+        if let Some(&margins) = src.collapsed_margins.get(&src_id) {
+            self.collapsed_margins.insert(new_id, margins);
+        }
         if let Some(record) = src.extras_of(src_id) {
             let copy = FragmentExtras {
                 perspective: record.perspective,
-                collapsed_margin: record.collapsed_margin,
                 field_text: record.field_text.clone(),
                 anchor_link: record
                     .anchor_link
@@ -2428,7 +2626,7 @@ impl FragmentTree {
             return;
         };
         fragment.set_flag(FLAG_CONTENT_MOVED, true);
-        if let Some(layout) = self.evicted_layouts.get_mut(&frag_id) {
+        if let Some(layout) = self.evicted_layouts.get_mut(frag_id) {
             layout.shift.0 += dx;
             layout.shift.1 += dy;
         }
@@ -2541,7 +2739,8 @@ impl FragmentTree {
         self.transforms.remove(&new_id);
         self.remove_perspective(new_id);
         self.split_blocks.remove(&new_id);
-        self.evicted_layouts.remove(&new_id);
+        self.evicted_layouts.remove(new_id);
+        self.partial_lines.remove(&new_id);
         self.left_floats.remove(&new_id);
         self.replaced.insert(new_id, Some(old_id));
     }
@@ -2567,8 +2766,9 @@ impl FragmentTree {
             self.transforms.remove(&id);
             self.remove_perspective(id);
             self.split_blocks.remove(&id);
-            self.evicted_layouts.remove(&id);
-            self.flows.remove(&id);
+            self.evicted_layouts.remove(id);
+            self.partial_lines.remove(&id);
+            self.flows.remove(id);
             self.clear_extras(id, |record| record.field_text = None);
             self.replaced.insert(id, None);
         }
@@ -3088,6 +3288,58 @@ mod tests {
         assert_eq!(size_of::<FragmentGlyph>(), 20);
         assert_eq!(size_of::<FragmentPayload>(), 12);
     }
+    fn fragment_id(index: u32) -> FragmentId {
+        FragmentId::from_index(index).expect("fragment id")
+    }
+
+    #[test]
+    fn chunked_map_finds_overwrites_and_removes_out_of_order() {
+        let mut map = super::ChunkedMap::default();
+        let ids = [5u32, 2, 300, 255, 256, 257];
+        let values = [10u32, 20, 30, 40, 50, 60];
+        for (&index, &value) in ids.iter().zip(values.iter()) {
+            map.insert(fragment_id(index), value);
+        }
+        for (&index, &value) in ids.iter().zip(values.iter()) {
+            assert_eq!(map.get(fragment_id(index)), Some(&value));
+        }
+        map.insert(fragment_id(2), 99);
+        assert_eq!(map.get(fragment_id(2)), Some(&99));
+        assert_eq!(map.iter().count(), ids.len());
+        // Removing the middle of a chunk moves the last entry of that chunk into its place.
+        assert_eq!(map.remove(fragment_id(5)), Some(10));
+        assert_eq!(map.get(fragment_id(5)), None);
+        assert_eq!(map.get(fragment_id(255)), Some(&40));
+        assert_eq!(map.get(fragment_id(2)), Some(&99));
+        // Renaming an entry moves its value to another id.
+        let value = map.remove(fragment_id(300)).expect("the value");
+        map.insert(fragment_id(400), value);
+        assert_eq!(map.get(fragment_id(300)), None);
+        assert_eq!(map.get(fragment_id(400)), Some(&30));
+        // A chunk that loses its last entry gives its memory back.
+        assert!(map.chunks[1].is_some());
+        for index in [400, 256, 257] {
+            assert!(map.remove(fragment_id(index)).is_some());
+        }
+        assert!(map.chunks[1].is_none());
+        assert_eq!(map.iter().count(), 2);
+    }
+
+    #[test]
+    fn chunked_map_retains_entries_and_frees_empty_chunks() {
+        let mut map: super::ChunkedMap<u32> = super::ChunkedMap::default();
+        for index in [1u32, 2, 255, 256, 300] {
+            map.insert(fragment_id(index), index);
+        }
+        map.retain(|id, value| {
+            *value += 1;
+            id.index() != 2 && id.index() != 256 && id.index() != 300
+        });
+        let entries: Vec<_> = map.iter().map(|(id, &value)| (id.index(), value)).collect();
+        assert_eq!(entries, vec![(1, 2), (255, 256)]);
+        assert!(map.chunks[1].is_none());
+    }
+
     #[test]
     fn parent_child_links_and_node_index() {
         let mut tree = FragmentTree::new();

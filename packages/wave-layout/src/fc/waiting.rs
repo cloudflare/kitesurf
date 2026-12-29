@@ -160,7 +160,7 @@ impl LayoutCtx<'_> {
                 let unknown = PlacedBox { box_id, at: None };
                 known.get(&box_id).copied().unwrap_or(unknown)
             });
-            flow.placed = boxes.collect();
+            flow.set_placed(boxes.collect());
         }
         placed
     }

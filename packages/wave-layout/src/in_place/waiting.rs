@@ -146,7 +146,7 @@ impl LayoutEngine {
             y: border.top,
             ..padding_box
         };
-        let boxes = flow.placed.iter().map(|&placed| {
+        let boxes = flow.placed().iter().map(|&placed| {
             let fragment = self.cache.last_fragment(placed.box_id)?;
             let is_there = self.fragments.get(fragment)?.parent == Some(id);
             is_there.then_some((placed.box_id, (fragment, placed)))

@@ -127,10 +127,7 @@ impl FragmentTree {
             return FragmentPayload::None;
         };
         let lines = self.lines_for(&text);
-        let partial = self
-            .evicted_layouts
-            .get(&id)
-            .and_then(|layout| layout.partial);
+        let partial = self.partial_lines.get(&id).copied();
         let line_count = partial.map_or_else(
             || u32::try_from(lines.len()).unwrap_or(u32::MAX),
             |partial| partial.line_count,
@@ -143,12 +140,12 @@ impl FragmentTree {
             items.filter_map(inline_piece).collect();
         // A table cell places its content by this when only the rest of its row changes. It asks
         // before it moves the lines.
-        if let Some(layout) = self.evicted_layouts.get_mut(&id) {
-            if layout.partial.is_none() {
+        if let Some(layout) = self.evicted_layouts.get_mut(id) {
+            if partial.is_none() {
                 layout.lines_end = lines_end - layout.shift.1;
             }
-            layout.partial = None;
         }
+        self.partial_lines.remove(&id);
         for (node, rect) in pieces {
             self.add_stand_in(id, text.box_id, node, rect);
         }
@@ -238,14 +235,14 @@ impl FragmentTree {
         old: &Self,
         copy_of: impl Fn(FragmentId) -> Option<FragmentId>,
     ) {
-        for (&id, flow) in &old.flows {
+        for (id, flow) in old.flows.iter() {
             #[cfg(test)]
             crate::fragment_visits::visit();
             if let Some(copy) = copy_of(id) {
                 self.flows.insert(copy, flow.clone());
             }
         }
-        for (&id, layout) in &old.evicted_layouts {
+        for (id, layout) in old.evicted_layouts.iter() {
             #[cfg(test)]
             crate::fragment_visits::visit();
             let (Some(from), Some(copy)) = (old.get(id), copy_of(id)) else {
@@ -257,6 +254,9 @@ impl FragmentTree {
             });
             if is_same_text {
                 self.evicted_layouts.insert(copy, layout.clone());
+                if let Some(&partial) = old.partial_lines.get(&id) {
+                    self.partial_lines.insert(copy, partial);
+                }
             }
         }
     }
@@ -343,7 +343,7 @@ impl FragmentTree {
         self.drop_extras(id);
         self.pending_oofs.remove(&id);
         self.left_floats.remove(&id);
-        self.flows.remove(&id);
+        self.flows.remove(id);
         self.fragments.free(id.index());
     }
 
