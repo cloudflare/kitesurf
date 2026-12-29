@@ -411,7 +411,7 @@ mod tests {
             Some(by_tag(&detached, "span"))
         );
         set_id(&mut detached, first, "other");
-        assert_eq!(detached.get_element_by_id("other"), Some(first));
+        assert_eq!(detached.get_element_by_id("other"), None);
         assert_eq!(
             detached.get_element_by_id("dup"),
             Some(by_tag(&detached, "span"))

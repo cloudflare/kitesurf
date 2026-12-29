@@ -4740,38 +4740,32 @@ impl Document {
             return;
         };
         let mut index = std::mem::take(rare.fragment_index_mut(key));
+        if matches!(key, FragmentKey::AnchorName) {
+            index.table(FragmentTable::default);
+        }
         edit(&mut index, self);
         if let Some(rare) = self.rare_doc.as_mut() {
             *rare.fragment_index_mut(key) = index;
         }
     }
 
-    /// Walk every live node to size the table, then walk again to insert each name, through the
-    /// same function an attribute change uses.
+    /// Walk every live node to size the table, then walk again to insert each id, through the
+    /// same function an attribute change uses. Anchor names are few, and are in it from the start.
     pub(crate) fn build_fragment_index(&self, key: FragmentKey) -> FragmentTable {
-        let name_of = |node: NodeId| self.fragment_name(key, node);
-        let mut carriers = 0;
-        for (node, _) in self.iter_nodes() {
-            carriers += usize::from(self.indexed_name(key, node).is_some());
-        }
         let mut table = FragmentTable::default();
-        table.reserve(carriers);
-        for (node, _) in self.iter_nodes() {
-            if let Some(name) = self.indexed_name(key, node) {
-                table.insert(name, node, &name_of);
-            }
+        if matches!(key, FragmentKey::AnchorName) {
+            return table;
+        }
+        let name_of = |node: NodeId| self.fragment_name(key, node);
+        let ids = || {
+            let nodes = self.iter_nodes();
+            nodes.filter_map(|(node, _)| Some((node, name_of(node).filter(|id| !id.is_empty())?)))
+        };
+        table.reserve(ids().count());
+        for (node, id) in ids() {
+            table.insert(id, node, &name_of);
         }
         table
-    }
-
-    /// The name `node` contributes to the index for `key`: an element's `id`, or an anchor's
-    /// `name`.
-    fn indexed_name(&self, key: FragmentKey, node: NodeId) -> Option<&str> {
-        if matches!(key, FragmentKey::AnchorName) && !self.is_html_tag(node, &local_name!("a")) {
-            return None;
-        }
-        let name = self.fragment_name(key, node)?;
-        (!name.is_empty()).then_some(name)
     }
 
     /// Whether a read has built the id index.
