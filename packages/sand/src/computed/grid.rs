@@ -14,12 +14,11 @@ use crate::hash::TextMap;
 use crate::ascii::eq_ci;
 use crate::computed::types::canon_f32;
 use self::GridTrackBreadth::{Auto, Calc, Fr, MaxContent, MinContent, Pct, Px};
-use crate::computed::LengthPct;
 use crate::limits::StyleLimits;
 use crate::syntax::tokenizer::with_tokens;
 use crate::syntax::{unescape_css, Token, TokenKind};
-use crate::values::calc::eval_number;
-use crate::values::{parse_length_or_pct, EvalContext};
+use crate::values::calc::{eval_number, parse_length_or_pct_tree, CalcLength, CalcNode};
+use crate::values::EvalContext;
 
 /// Maximum repeat() iteration count and span, matching Chromium's kGridMaxTracks.
 pub const MAX_REPEAT: u32 = 10_000_000;
@@ -35,6 +34,46 @@ pub enum GridTrackBreadth {
     Pct(f32),
     Calc(f32, f32),
     Fr(f32),
+    Expr(Box<CalcNode>),
+}
+
+/// A length-percentage track argument that may stay an unresolved expression.
+#[derive(Clone, Debug)]
+pub enum TrackLength {
+    Px(f32),
+    Pct(f32),
+    Calc(f32, f32),
+    Expr(Box<CalcNode>),
+}
+
+impl PartialEq for TrackLength {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |v: f32| canon_f32(v).to_bits();
+        match (self, other) {
+            (Self::Px(a), Self::Px(b)) | (Self::Pct(a), Self::Pct(b)) => bits(*a) == bits(*b),
+            (Self::Calc { px: ap, pct: aq }, Self::Calc { px: bp, pct: bq }) => {
+                bits(*ap) == bits(*bp) && bits(*aq) == bits(*bq)
+            }
+            (Self::Expr(a), Self::Expr(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TrackLength {}
+
+impl Hash for TrackLength {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Expr(node) => node.hash(state),
+            Self::Calc { px, pct } => {
+                canon_f32(*px).to_bits().hash(state);
+                canon_f32(*pct).to_bits().hash(state);
+            }
+            Self::Px(v) | Self::Pct(v) => canon_f32(*v).to_bits().hash(state),
+        }
+    }
 }
 
 impl PartialEq for GridTrackBreadth {
@@ -50,6 +89,7 @@ impl PartialEq for GridTrackBreadth {
             (Self::Calc(ap, aq), Self::Calc(bp, bq)) => {
                 bits(*ap) == bits(*bp) && bits(*aq) == bits(*bq)
             }
+            (Self::Expr(a), Self::Expr(b)) => a == b,
             _ => false,
         }
     }
@@ -60,15 +100,15 @@ impl Eq for GridTrackBreadth {}
 impl Hash for GridTrackBreadth {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
-        let value = match self {
+        match self {
+            Self::Expr(node) => node.hash(state),
             Self::Calc(px, pct) => {
                 canon_f32(*px).to_bits().hash(state);
-                *pct
+                canon_f32(*pct).to_bits().hash(state);
             }
-            Self::Auto | Self::MinContent | Self::MaxContent => 0.0,
-            Self::Px(v) | Self::Pct(v) | Self::Fr(v) => *v,
-        };
-        canon_f32(value).to_bits().hash(state);
+            Self::Auto | Self::MinContent | Self::MaxContent => 0.0f32.to_bits().hash(state),
+            Self::Px(v) | Self::Pct(v) | Self::Fr(v) => canon_f32(*v).to_bits().hash(state),
+        }
     }
 }
 
@@ -76,7 +116,7 @@ impl Hash for GridTrackBreadth {
 pub enum TrackSize {
     Single(GridTrackBreadth),
     MinMax(GridTrackBreadth, GridTrackBreadth),
-    FitContent(LengthPct),
+    FitContent(TrackLength),
 }
 
 impl Eq for TrackSize {}
@@ -87,23 +127,9 @@ impl Hash for TrackSize {
         match self {
             Self::Single(breadth) => breadth.hash(state),
             Self::MinMax(min, max) => (min, max).hash(state),
-            Self::FitContent(value) => hash_length_pct(state, value),
+            Self::FitContent(value) => value.hash(state),
         }
     }
-}
-
-fn hash_length_pct<H: Hasher>(state: &mut H, value: &LengthPct) {
-    let (tag, first, second) = match value {
-        LengthPct::Px(v) => (0u8, *v, 0.0),
-        LengthPct::Pct(v) => (1u8, 0.0, *v),
-        LengthPct::Calc { px, pct } => (2u8, *px, *pct),
-        LengthPct::Expr(id) => {
-            state.write_u8(3);
-            state.write_u32(id.0);
-            return;
-        }
-    };
-    (tag, canon_f32(first).to_bits(), canon_f32(second).to_bits()).hash(state);
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -366,7 +392,7 @@ impl<'a> Value<'a> {
         &mut self,
         ctx: &EvalContext,
         limits: &StyleLimits,
-    ) -> Option<LengthPct> {
+    ) -> Option<TrackLength> {
         self.skip_ws();
         let token = self.token_at(self.pos)?;
         let function = matches!(token.kind, TokenKind::Function);
@@ -382,7 +408,23 @@ impl<'a> Value<'a> {
             self.pos += 1;
             raw
         };
-        LengthPct::from_resolved_checked(parse_length_or_pct(raw, ctx, limits)?, function)
+        let value = parse_length_or_pct_tree(raw, ctx, limits)?;
+        Some(match value {
+            CalcLength::Px(px) if px.is_finite() && (function || px >= 0.0) => {
+                TrackLength::Px(if function { px.max(0.0) } else { px })
+            }
+            CalcLength::Pct(pct) if pct.is_finite() && (function || pct >= 0.0) => {
+                TrackLength::Pct(if function { pct.max(0.0) } else { pct })
+            }
+            CalcLength::Calc { px, pct } if px.is_finite() && pct.is_finite() => {
+                TrackLength::Calc { px, pct }
+            }
+            CalcLength::Expr(node) => {
+                let node = if function { node.non_negative() } else { node };
+                TrackLength::Expr(Box::new(node))
+            }
+            _ => return None,
+        })
     }
 
     #[inline(never)]
@@ -413,10 +455,10 @@ impl<'a> Value<'a> {
             }
         }
         match self.take_length_component(ctx, limits)? {
-            LengthPct::Px(px) => Some(GridTrackBreadth::Px(px)),
-            LengthPct::Pct(pct) => Some(GridTrackBreadth::Pct(pct)),
-            LengthPct::Calc { px, pct } => Some(GridTrackBreadth::Calc(px, pct)),
-            LengthPct::Expr(_) => None,
+            TrackLength::Px(px) => Some(GridTrackBreadth::Px(px)),
+            TrackLength::Pct(pct) => Some(GridTrackBreadth::Pct(pct)),
+            TrackLength::Calc { px, pct } => Some(GridTrackBreadth::Calc(px, pct)),
+            TrackLength::Expr(node) => Some(GridTrackBreadth::Expr(node)),
         }
     }
 
@@ -496,7 +538,7 @@ fn is_custom_ident(name: &str, excluded: &[&str]) -> bool {
 }
 
 fn track_size_is_fixed(size: &TrackSize) -> bool {
-    let fixed = |b: &GridTrackBreadth| matches!(b, Px(_) | Pct(_) | Calc(..));
+    let fixed = |b: &GridTrackBreadth| matches!(b, Px(_) | Pct(_) | Calc(..) | Expr(_));
     match size {
         TrackSize::Single(breadth) => fixed(breadth),
         TrackSize::MinMax(min, max) => fixed(min) || (!matches!(min, Fr(_)) && fixed(max)),
@@ -986,7 +1028,7 @@ mod tests {
         let (c, l) = eval();
         let fit = parse_track_list("fit-content(50%)", &c, &l);
         let expected = GridTrackList::Tracks(vec![TrackListItem::Track(TrackSize::FitContent(
-            LengthPct::Pct(50.0),
+            TrackLength::Pct(50.0),
         ))]);
         assert_eq!(fit, Some(expected));
         let sizes = parse_track_list("auto min-content max-content 2em 3fr", &c, &l);
@@ -1040,9 +1082,9 @@ mod tests {
         let fit = tracks("fit-content(calc(-0.5em + 10px))", &ctx, &limits);
         assert_eq!(
             fit,
-            vec![TrackListItem::Track(TrackSize::FitContent(LengthPct::Px(
-                0.0
-            )))]
+            vec![TrackListItem::Track(TrackSize::FitContent(
+                TrackLength::Px(0.0)
+            ))]
         );
         assert_eq!(parse_track_list("-10px", &ctx, &limits), None);
         assert_eq!(parse_track_list("fit-content(-10px)", &ctx, &limits), None);

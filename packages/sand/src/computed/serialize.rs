@@ -8,8 +8,8 @@ use crate::computed::bg_filters::{
     write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, InterpMethod, StopPos,
 };
 use crate::computed::grid::{
-    GridLine, GridTrackBreadth, GridTrackList, TrackListItem, TrackRepeatCount, TrackSize,
-    MAX_EXPANDED_TRACKS,
+    GridLine, GridTrackBreadth, GridTrackList, TrackLength, TrackListItem, TrackRepeatCount,
+    TrackSize, MAX_EXPANDED_TRACKS,
 };
 use crate::computed::shapes::write_clip_path;
 use crate::computed::shadows_transforms::{
@@ -771,6 +771,16 @@ fn fmt_breadth(b: &GridTrackBreadth) -> String {
         GridTrackBreadth::Pct(v) => fmt_num_suffix(*v, "%"),
         GridTrackBreadth::Calc(px, pct) => fmt_linear(*px, *pct),
         GridTrackBreadth::Fr(v) => fmt_num_suffix(*v, "fr"),
+        GridTrackBreadth::Expr(node) => fmt_calc(node),
+    }
+}
+
+fn fmt_track_length(value: &TrackLength) -> String {
+    match value {
+        TrackLength::Px(v) => fmt_px(*v),
+        TrackLength::Pct(v) => fmt_num_suffix(*v, "%"),
+        TrackLength::Calc { px, pct } => fmt_linear(*px, *pct),
+        TrackLength::Expr(node) => fmt_calc(node),
     }
 }
 
@@ -787,7 +797,7 @@ fn fmt_track(track: &TrackSize, pool: &StylePool) -> String {
         }
         TrackSize::FitContent(lp) => {
             let mut out = String::from("fit-content(");
-            out.push_str(&fmt_lp(pool, *lp));
+            out.push_str(&fmt_track_length(lp));
             out.push(')');
             out
         }
@@ -1108,7 +1118,11 @@ fn unzoom_track(size: &mut TrackSize, inv: f32) {
             scale(a);
             scale(b);
         }
-        TrackSize::FitContent(lp) => *lp = unzoom_lp(*lp, inv),
+        TrackSize::FitContent(lp) => match lp {
+            TrackLength::Px(v) => *v = unzoom_f32(*v, inv),
+            TrackLength::Calc { px, .. } => *px = unzoom_f32(*px, inv),
+            _ => {}
+        },
     }
 }
 fn unzoom_track_list(list: &mut GridTrackList, inv: f32) {
