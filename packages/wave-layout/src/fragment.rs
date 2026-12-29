@@ -801,6 +801,147 @@ impl Iterator for FragmentChildren<'_> {
     }
 }
 
+/// Slots per dense node chunk. Chunks are allocated on first use, so growing never holds two
+/// copies of the table and unused node ids cost nothing.
+const NODE_CHUNK_SHIFT: u32 = 10;
+const NODE_CHUNK_LEN: usize = 1 << NODE_CHUNK_SHIFT;
+const NODE_CHUNK_MASK: usize = NODE_CHUNK_LEN - 1;
+
+type NodeSlot = Option<(NodeId, FragmentId)>;
+
+/// One fragment per node, indexed by `NodeId::index()` with a sparse fallback for `OVERFLOW`.
+/// Each slot keeps the full id, so a stale generation misses.
+#[derive(Debug, Default)]
+struct DenseNodeFragments {
+    chunks: Vec<Option<Box<[NodeSlot]>>>,
+    overflow: FxHashMap<NodeId, FragmentId>,
+    count: usize,
+}
+
+impl DenseNodeFragments {
+    fn get(&self, node: &NodeId) -> Option<&FragmentId> {
+        if *node == NodeId::OVERFLOW {
+            return self.overflow.get(node);
+        }
+        let index = node.index() as usize;
+        let chunk = self.chunks.get(index >> NODE_CHUNK_SHIFT)?.as_deref()?;
+        match &chunk[index & NODE_CHUNK_MASK] {
+            Some((key, id)) if key == node => Some(id),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, node: NodeId, id: FragmentId) -> Option<FragmentId> {
+        if node == NodeId::OVERFLOW {
+            let before = self.overflow.insert(node, id);
+            if before.is_none() {
+                self.count += 1;
+            }
+            return before;
+        }
+        let index = node.index() as usize;
+        let chunk_index = index >> NODE_CHUNK_SHIFT;
+        if self.chunks.len() <= chunk_index {
+            self.chunks.resize_with(chunk_index + 1, || None);
+        }
+        let chunk = self.chunks[chunk_index]
+            .get_or_insert_with(|| vec![None; NODE_CHUNK_LEN].into_boxed_slice());
+        let previous = chunk[index & NODE_CHUNK_MASK].replace((node, id));
+        match previous {
+            Some((key, old)) if key == node => Some(old),
+            Some(_) => None,
+            None => {
+                self.count += 1;
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, node: &NodeId) -> Option<FragmentId> {
+        if *node == NodeId::OVERFLOW {
+            let removed = self.overflow.remove(node);
+            if removed.is_some() {
+                self.count -= 1;
+            }
+            return removed;
+        }
+        let index = node.index() as usize;
+        let chunk = self
+            .chunks
+            .get_mut(index >> NODE_CHUNK_SHIFT)?
+            .as_deref_mut()?;
+        let slot = &mut chunk[index & NODE_CHUNK_MASK];
+        let matches = matches!(slot, Some((key, _)) if *key == *node);
+        if !matches {
+            return None;
+        }
+        let (_, id) = slot.take()?;
+        self.count -= 1;
+        Some(id)
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.overflow.clear();
+        self.count = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn reserve(&mut self, count: usize) {
+        self.chunks.reserve(count.div_ceil(NODE_CHUNK_LEN));
+    }
+
+    fn shrink_to_fit(&mut self) {
+        while matches!(self.chunks.last(), Some(None)) {
+            self.chunks.pop();
+        }
+        self.chunks.shrink_to_fit();
+        self.overflow.shrink_to_fit();
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&mut FragmentId) -> bool) {
+        let mut count = 0usize;
+        for entry in &mut self.chunks {
+            let Some(chunk) = entry.as_deref_mut() else {
+                continue;
+            };
+            let mut live = 0usize;
+            for slot in chunk.iter_mut() {
+                let Some((_, id)) = slot else {
+                    continue;
+                };
+                if keep(id) {
+                    live += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+            if live == 0 {
+                *entry = None;
+            }
+            count += live;
+        }
+        self.overflow.retain(|_, id| keep(id));
+        self.count = count + self.overflow.len();
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&NodeId, &FragmentId)> + '_ {
+        let dense = self
+            .chunks
+            .iter()
+            .filter_map(|chunk| chunk.as_deref())
+            .flat_map(|chunk| chunk.iter())
+            .filter_map(|slot| match slot {
+                Some((node, id)) => Some((node, id)),
+                None => None,
+            });
+        dense.chain(self.overflow.iter())
+    }
+}
+
 /// One registration of a node with the fragment that holds its text, and the fragment it took
 /// the place of. The log of them lets a rollback put the lookups back as they were.
 #[derive(Clone, Copy, Debug)]
@@ -942,9 +1083,9 @@ pub struct FragmentTree {
     wide_spans: rustc_hash::FxHashSet<NodeId>,
     root: Option<FragmentId>,
     viewport: PhysicalSize,
-    node_first_fragment: FxHashMap<NodeId, FragmentId>,
+    node_first_fragment: DenseNodeFragments,
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
-    inline_node_fragment: FxHashMap<NodeId, FragmentId>,
+    inline_node_fragment: DenseNodeFragments,
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_extra_seen: FxHashSet<(NodeId, FragmentId)>,
     inline_log: Vec<InlineChange>,
@@ -983,6 +1124,8 @@ impl FragmentTree {
         Self::default()
     }
     pub fn clear(&mut self) {
+        self.node_first_fragment.clear();
+        self.inline_node_fragment.clear();
         *self = Self::default();
     }
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
@@ -1130,20 +1273,16 @@ impl FragmentTree {
         id
     }
     fn register_node_fragment(&mut self, node: NodeId, id: FragmentId) {
-        match self.node_first_fragment.entry(node) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(id);
-            }
-            std::collections::hash_map::Entry::Occupied(slot) => {
-                let first = *slot.get();
-                let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
-                    let mut v = SmallVec::new();
-                    v.push(first);
-                    v
-                });
-                list.push(id);
-            }
-        }
+        let Some(&first) = self.node_first_fragment.get(&node) else {
+            self.node_first_fragment.insert(node, id);
+            return;
+        };
+        let list = self.node_extra_fragments.entry(node).or_insert_with(|| {
+            let mut v = SmallVec::new();
+            v.push(first);
+            v
+        });
+        list.push(id);
     }
     fn unregister_node(&mut self, node_id: Option<NodeId>, id: FragmentId) {
         let Some(node) = node_id else { return };
@@ -1758,9 +1897,14 @@ impl FragmentTree {
 
     fn undo_inline_change(&mut self, change: InlineChange) {
         match change {
-            InlineChange::Line(node, before) => {
-                restore_entry(&mut self.inline_node_fragment, node, before);
-            }
+            InlineChange::Line(node, before) => match before {
+                Some(fragment) => {
+                    self.inline_node_fragment.insert(node, fragment);
+                }
+                None => {
+                    self.inline_node_fragment.remove(&node);
+                }
+            },
             InlineChange::Letter(node, before) => {
                 restore_entry(&mut self.letter_fragments, node, before);
             }

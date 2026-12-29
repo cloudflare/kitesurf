@@ -303,7 +303,7 @@ impl FragmentTree {
             *id = current.unwrap_or(*id);
             current.is_some()
         };
-        self.inline_node_fragment.retain(|_, id| settle(id));
+        self.inline_node_fragment.retain(|id| settle(id));
         self.letter_fragments.retain(|_, id| settle(id));
         self.inline_node_extra.retain(|_, ids| {
             ids.retain(settle);
