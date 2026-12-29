@@ -13,7 +13,7 @@ use super::{
     NUMBER_NON_NEGATIVE, NUMBER_UNBOUNDED, PERCENT_UNBOUNDED, STR, URL,
 };
 use crate::computed::shapes::parse_d_path;
-use crate::computed::types::{clamp_length_px, LengthPct};
+use crate::computed::types::{clamp_length_px, LengthPct, MAX_LENGTH_PX};
 use crate::computed::StylePool;
 use crate::values::calc::CalcNode;
 
@@ -54,7 +54,17 @@ fn parse_length_pct_or_number(
     if kind != ComponentKind::Function {
         return Some(ExtValue::Px(clamp_length_px(px)));
     }
-    let node = CalcNode::Sum(vec![CalcNode::Linear { px, pct: 0.0 }]);
+    let clamped = clamp_length_px(px);
+    if clamped != px || clamped.abs() >= MAX_LENGTH_PX {
+        return Some(ExtValue::Px(clamped));
+    }
+    if clamped == 0.0 {
+        return Some(ExtValue::LengthPct(LengthPct::Pct(0.0)));
+    }
+    let node = CalcNode::Sum(vec![CalcNode::Linear {
+        px: clamped,
+        pct: 0.0,
+    }]);
     Some(ExtValue::LengthPct(LengthPct::Expr(
         pool.intern_calc_expr(node),
     )))
