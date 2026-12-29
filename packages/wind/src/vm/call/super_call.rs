@@ -188,19 +188,22 @@ fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         let base = caller.reg_base() as usize + usize::from(a);
         let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
         let proto = Value(proto_bits).as_object();
-        if slot_class & CTOR_FLAT_BIT != 0
-            && let Some(inst) = try_construct_flat_slot(vm, cache_slot, class, proto, base, argc)
-        {
-            store_reg(vm, base, Value::from_object(inst));
-            return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
-        }
-        let target = if slot_class & CTOR_TRIVIAL_BIT != 0 {
-            None
-        } else {
+        let target = if slot_class & (CTOR_FLAT_BIT | CTOR_TRIVIAL_BIT) == 0 {
             match ctor_cache_target(vm, cache_slot) {
                 Some(parts) => Some(parts),
                 None => return PackedResume::NONE,
             }
+        } else if slot_class & CTOR_FLAT_BIT != 0 {
+            if let Some(inst) = try_construct_flat_slot(vm, cache_slot, class, proto, base, argc) {
+                store_reg(vm, base, Value::from_object(inst));
+                return PackedResume::same_frame(vm, base - usize::from(a), resume_pc);
+            }
+            match ctor_cache_target(vm, cache_slot) {
+                Some(parts) => Some(parts),
+                None => return PackedResume::NONE,
+            }
+        } else {
+            None
         };
         #[cfg(not(feature = "gc_zeal"))]
         let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);

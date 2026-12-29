@@ -9,10 +9,12 @@ use alloc::string::String;
 
 use crate::DefaultHost;
 use crate::Engine;
+use crate::compiler::bytecode::ChunkFlags;
 use crate::error::{ErrorKind, TerminationReason};
+use crate::value::{ChunkId, ObjectId};
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
 
-use super::super::{CTOR_FLAT_BIT, ctor_cache_slot};
+use super::super::{CTOR_FLAT_BIT, clear_ctor_cache, ctor_cache_slot};
 
 fn run(engine: &mut Engine, source: &str) -> String {
     engine
@@ -28,15 +30,16 @@ fn collect_full(engine: &mut Engine) {
     engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
 }
 
+fn global_id(engine: &Engine, global_name: &str) -> Option<ObjectId> {
+    let vm = &engine.realm().vm;
+    let atom = vm.atoms.find(global_name)?;
+    vm.global_binding(atom)
+        .and_then(|binding| binding.value.as_object())
+}
+
 fn has_flat_plan(engine: &Engine, global_name: &str) -> bool {
     let vm = &engine.realm().vm;
-    let Some(atom) = vm.atoms.find(global_name) else {
-        return false;
-    };
-    let Some(id) = vm
-        .global_binding(atom)
-        .and_then(|binding| binding.value.as_object())
-    else {
+    let Some(id) = global_id(engine, global_name) else {
         return false;
     };
     let Some(table) = vm.constructor_shapes.ctor_cache.as_deref() else {
@@ -48,6 +51,28 @@ fn has_flat_plan(engine: &Engine, global_name: &str) -> bool {
     }
     let slot_class = (entry.shape_slot_class >> 32) as u32;
     slot_class & CTOR_FLAT_BIT != 0
+}
+
+fn ctor_chunk(engine: &Engine, global_name: &str) -> ChunkId {
+    let vm = &engine.realm().vm;
+    let id = global_id(engine, global_name).expect(global_name);
+    let table = vm
+        .constructor_shapes
+        .ctor_cache
+        .as_deref()
+        .expect("ctor cache");
+    let entry = &table[ctor_cache_slot(id)];
+    assert_eq!(entry.callee_code as u32, id.raw());
+    ChunkId(core::num::NonZeroU32::new(entry.chunk_dict as u32).expect("chunk id"))
+}
+
+fn has_not_flat_flag(engine: &Engine, global_name: &str) -> bool {
+    let vm = &engine.realm().vm;
+    let chunk = ctor_chunk(engine, global_name);
+    vm.chunks
+        .get(chunk)
+        .and_then(|c| c.as_resident())
+        .is_some_and(|body| body.flags.has(ChunkFlags::NOT_FLAT_CTOR))
 }
 
 fn assert_flat(engine: &Engine, name: &str) {
@@ -970,4 +995,184 @@ fn flat_ctor_error_stack_fuel_limit_and_gc_during_allocation() {
         "ok"
     );
     assert!(gc_engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn flat_ctor_dirty_proto_never_sets_flat_bit_and_mutation_clears_it() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"
+        class Shape {
+            constructor(x, y) { this.x = x; this.y = y; }
+            get wide() { return this.x > this.y; }
+        }
+        for (let i = 0; i < 16; i++) new Shape(i, i + 1);
+        0
+    "#,
+    );
+    assert_not_flat(&engine, "Shape");
+    assert!(!has_not_flat_flag(&engine, "Shape"));
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const s = new Shape(3, 2); return s.x === 3 && s.y === 2 && s.wide === true && Object.keys(s).join() === 'x,y' ? 'true' : 'false'; })()"
+        ),
+        "true"
+    );
+    run(&mut engine, "delete Shape.prototype.wide; 0");
+    collect_full(&mut engine);
+    run(
+        &mut engine,
+        "for (let i = 0; i < 2; i++) new Shape(i, i + 1); 0",
+    );
+    assert_flat(&engine, "Shape");
+
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"
+        function Mut(a, b) { this.a = a; this.b = b; }
+        for (let i = 0; i < 16; i++) new Mut(i, i + 1);
+        0
+    "#,
+    );
+    assert_flat(&engine, "Mut");
+    run(
+        &mut engine,
+        r#"
+        Object.defineProperty(Mut.prototype, "g", { get() { return 1; }, configurable: true });
+        new Mut(1, 2);
+        0
+    "#,
+    );
+    assert_not_flat(&engine, "Mut");
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const m = new Mut(3, 4); return m.a === 3 && m.b === 4 ? 'true' : 'false'; })()"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn flat_ctor_memoizes_negative_chunk_and_reuses_plan_across_outgrow_and_eviction() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"
+        function NonFlat(a) { this.a = a + 1; }
+        for (let i = 0; i < 16; i++) new NonFlat(i);
+        0
+    "#,
+    );
+    assert_not_flat(&engine, "NonFlat");
+    assert!(has_not_flat_flag(&engine, "NonFlat"));
+
+    run(
+        &mut engine,
+        r#"
+        function Pair(a, b) { this.a = a; this.b = b; }
+        for (let i = 0; i < 16; i++) new Pair(i, i + 1);
+        0
+    "#,
+    );
+    assert_flat(&engine, "Pair");
+    let pair_chunk = ctor_chunk(&engine, "Pair");
+    let slot = ctor_cache_slot(global_id(&engine, "Pair").expect("Pair"));
+    {
+        let vm = &engine.realm().vm;
+        let plans = vm
+            .constructor_shapes
+            .flat_ctors
+            .as_deref()
+            .expect("flat plans");
+        assert_eq!(plans[slot].chunk, pair_chunk.0.get());
+    }
+    clear_ctor_cache(&mut engine.realm_mut().vm);
+    assert_not_flat(&engine, "Pair");
+    {
+        let vm = &engine.realm().vm;
+        let plans = vm
+            .constructor_shapes
+            .flat_ctors
+            .as_deref()
+            .expect("flat plans");
+        assert_eq!(plans[slot].chunk, pair_chunk.0.get());
+    }
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const p = new Pair(5, 6); return p.a === 5 && p.b === 6 ? 'true' : 'false'; })()"
+        ),
+        "true"
+    );
+    assert_flat(&engine, "Pair");
+
+    let ev = engine.realm().vm.chunks.evictions();
+    engine.realm_mut().vm.chunks.set_evictions_for_test(ev + 1);
+    clear_ctor_cache(&mut engine.realm_mut().vm);
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const p = new Pair(7, 8); return p.a === 7 && p.b === 8 ? 'true' : 'false'; })()"
+        ),
+        "true"
+    );
+    {
+        let vm = &engine.realm().vm;
+        let plans = vm
+            .constructor_shapes
+            .flat_ctors
+            .as_deref()
+            .expect("flat plans");
+        assert_eq!(plans[slot].code_epoch, ev + 1);
+    }
+    assert_flat(&engine, "Pair");
+}
+
+#[test]
+fn flat_ctor_revalidates_after_clean_add_eviction() {
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        r#"
+        function Keep(a, b) { this.a = a; this.b = b; }
+        for (let i = 0; i < 16; i++) new Keep(i, i + 1);
+        0
+    "#,
+    );
+    assert_flat(&engine, "Keep");
+    let keep_proto = engine
+        .eval_value("Keep.prototype")
+        .expect("Keep.prototype")
+        .as_object()
+        .expect("Keep.prototype object");
+    run(
+        &mut engine,
+        r#"
+        for (let k = 0; k < 48; k++) {
+            const F = new Function("a", "this.a = a;");
+            for (let i = 0; i < 4; i++) new F(i);
+        }
+        0
+    "#,
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const k = new Keep(9, 10); return k.a === 9 && k.b === 10 ? 'true' : 'false'; })()"
+        ),
+        "true"
+    );
+    assert_flat(&engine, "Keep");
+    assert!(
+        engine
+            .realm()
+            .vm
+            .heap
+            .shapes
+            .is_clean_add_proto(keep_proto.raw())
+    );
 }

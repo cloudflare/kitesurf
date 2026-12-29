@@ -111,6 +111,20 @@ fn try_mark_clean_add_proto(vm: &mut Vm, start: ObjectId) {
     watch(vm, start, None);
     vm.heap.shapes.insert_clean_add_proto(start);
 }
+
+/// Reports whether `start` is a clean addition prototype for this epoch, verifying
+/// and caching its chain at most once when neither clean nor dirty is recorded yet.
+pub(crate) fn ensure_clean_add_proto(vm: &mut Vm, start: ObjectId) -> bool {
+    if vm.heap.shapes.is_clean_add_proto(start.raw()) {
+        return true;
+    }
+    if vm.heap.shapes.is_known_add_proto(start.raw()) {
+        return false;
+    }
+    try_mark_clean_add_proto(vm, start);
+    vm.heap.shapes.is_clean_add_proto(start.raw())
+}
+
 #[inline(never)]
 fn check_root_addition(
     vm: &mut Vm,

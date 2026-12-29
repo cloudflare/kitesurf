@@ -39,9 +39,9 @@ pub(super) use proto_cache::NO_HOLDER;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, NATIVE_AB_BYTE_LENGTH, NATIVE_DV_BYTE_LENGTH, NATIVE_MAP_SIZE,
     NATIVE_SET_SIZE, ProtoCache, accessor as proto_accessor, accessor_target_at,
-    accessor_target_ordinary, describe, find, inherited, is_absent_in_shape, lookup,
-    note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
-    probe_ordinary_getter_set, probe_place, record_accessor, watch,
+    accessor_target_ordinary, describe, ensure_clean_add_proto, find, inherited,
+    is_absent_in_shape, lookup, note_getter_miss, place, place_inline, probe_has_on_proto,
+    probe_or_search, probe_ordinary_getter_set, probe_place, record_accessor, watch,
 };
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};

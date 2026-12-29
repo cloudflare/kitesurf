@@ -399,13 +399,10 @@ fn dict_ctor_proto_matches(
 }
 
 /// Clears cached constructor layouts when an outgrown prototype changes its slab class.
-/// Entries are rebuilt lazily by the next settled `new` miss for each constructor.
+/// Entries are rebuilt lazily; `flat_ctors` stays guarded by `ctor_cache` and `evictions`.
 pub(crate) fn clear_ctor_cache(vm: &mut Vm) {
     if let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() {
         table.fill(CtorEntry::EMPTY);
-    }
-    if let Some(plans) = vm.constructor_shapes.flat_ctors.as_deref_mut() {
-        plans.fill(flat_ctor::FlatCtorPlan::EMPTY);
     }
 }
 
@@ -516,7 +513,8 @@ pub(super) fn cache_ctor_entry(
     upvals: usize,
     upvals_len: u32,
 ) {
-    if vm.chunks.evictions() == u32::MAX {
+    let evictions = vm.chunks.evictions();
+    if evictions == u32::MAX {
         return;
     }
     let Some((callee_shape, slot_bits, dict_layout, proto_bits)) =
@@ -524,24 +522,22 @@ pub(super) fn cache_ctor_entry(
     else {
         return;
     };
+    let cache_slot = ctor_cache_slot(callee);
     let extra_bits = if is_trivial_ctor(vm, chunk, entry) {
         CTOR_TRIVIAL_BIT
-    } else if let Some(plan) = flat_ctor::analyze_flat_ctor(vm, chunk, entry, class) {
-        vm.constructor_shapes.flat_ctors.get_or_insert_with(|| {
-            Box::new([flat_ctor::FlatCtorPlan::EMPTY; CTOR_CACHE_ENTRIES])
-        })[ctor_cache_slot(callee)] = plan;
+    } else if flat_ctor::prepare_flat_ctor(vm, cache_slot, proto, chunk, entry, class, evictions) {
         CTOR_FLAT_BIT
     } else {
         0
     };
     let slot_class = slot_bits | extra_bits | (u32::from(class as u8) << 24);
     let gc_count = vm.heap.gc_count();
-    let key = u64::from(callee.raw()) | (u64::from(vm.chunks.evictions()) << 32);
+    let key = u64::from(callee.raw()) | (u64::from(evictions) << 32);
     let table = vm
         .constructor_shapes
         .ctor_cache
         .get_or_insert_with(|| Box::new([CtorEntry::EMPTY; CTOR_CACHE_ENTRIES]));
-    table[ctor_cache_slot(callee)] = CtorEntry {
+    table[cache_slot] = CtorEntry {
         callee_code: key,
         gc_count,
         proto_bits,

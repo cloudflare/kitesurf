@@ -124,6 +124,11 @@ impl VerifiedChunkBody {
         self.mutate(|body| body.flags.0 |= ChunkFlags::HAS_RUN);
     }
 
+    #[inline]
+    pub(crate) fn mark_not_flat_ctor(&mut self) {
+        self.mutate(|body| body.flags.0 |= ChunkFlags::NOT_FLAT_CTOR);
+    }
+
     #[cold]
     #[optimize(size)]
     pub(crate) fn cache_class_shapes(
