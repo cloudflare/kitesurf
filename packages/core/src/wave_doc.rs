@@ -2370,7 +2370,6 @@ impl WaveDoc {
         self.svg_measurements.clear();
         self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
-        self.layout.release_scratch();
         self.svgs.outdate_text();
         if self.generated_text_falls_back_to(names) {
             self.dom.mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX);
