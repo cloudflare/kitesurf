@@ -200,7 +200,7 @@ fn marker_inputs_match_stylo() {
         let pool = &styles.pool;
         assert_eq!(
             marker_image_size(&doc, pool, id),
-            crate::box_builder::marker_image_size(&doc, &cv),
+            crate::box_builder::markers::marker_image_size(&doc, &cv),
             "{decl}"
         );
         let (kind, name) = list_style_type(pool, id);

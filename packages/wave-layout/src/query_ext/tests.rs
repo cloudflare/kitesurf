@@ -1,8 +1,9 @@
 use super::*;
-use crate::fragment::{Fragment, FragmentInit, FragmentTree, StickyConstraint};
-use crate::query::{absolute_border_rect, bounding_client_rect};
-use crate::{BoxId, LayoutEngine};
-use wave_dom::Document;
+use crate::fragment::{Fragment, FragmentInit, FragmentPayload, FragmentTree, StickyConstraint};
+use crate::geometry::{PhysicalPoint, PhysicalRect};
+use crate::query::{absolute_border_rect, bounding_client_rect, mat_apply, ScrollState};
+use crate::{BoxId, FragmentId, LayoutEngine};
+use wave_dom::{Document, NodeId};
 use wave_text::bidi_segment::{grapheme_boundaries, utf8_to_utf16_offset};
 use wave_text::TextContext;
 

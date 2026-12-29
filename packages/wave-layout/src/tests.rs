@@ -1,5 +1,6 @@
 use super::{BoxId, FragmentId, LayoutCacheEntry, LayoutEngine};
 use crate::box_tree::BoxKind;
+use crate::evict::{ReshapeCandidate, BAND_MIN_ENTRIES, BAND_QUERY_MIN};
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::PhysicalRect;
 use crate::query;
@@ -88,16 +89,16 @@ fn band_query_finds_the_same_texts_as_a_full_scan() {
         let tree = engine.fragments();
         super::height_with_overflow(tree.get(id).expect("fragment"), tree)
     };
-    assert!(cache.simple.len() > super::BAND_MIN_ENTRIES);
+    assert!(cache.simple.len() > BAND_MIN_ENTRIES);
     assert!(cache
         .simple
         .iter()
         .any(|entry| height(entry.id) != height(first)));
     let (mut full, mut banded) = (Vec::new(), Vec::new());
     engine.collect_cached_candidates(&mut cache, &mut cut, &mut full);
-    cache.simple_queries = super::BAND_QUERY_MIN;
+    cache.simple_queries = BAND_QUERY_MIN;
     engine.collect_cached_candidates(&mut cache, &mut cut, &mut banded);
-    let ids = |list: &[super::ReshapeCandidate]| {
+    let ids = |list: &[ReshapeCandidate]| {
         let mut ids: Vec<FragmentId> = list.iter().map(|candidate| candidate.id).collect();
         ids.sort();
         ids

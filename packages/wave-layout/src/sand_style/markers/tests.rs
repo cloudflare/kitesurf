@@ -98,7 +98,7 @@ fn marker_image_size_matches_stylo() {
         let (mut doc, styles, node) = both(css, "<ul><li id=x>item</li></ul>");
         assert!(doc.set_marker_image_size("https://a/a.png", size));
         let computed = doc.computed_style(node).expect("stylo");
-        let expected = crate::box_builder::marker_image_size(&doc, &computed);
+        let expected = crate::box_builder::markers::marker_image_size(&doc, &computed);
         let style = styles.style_for(node.index() as usize);
         let actual = marker_image_size(&doc, &styles.pool, style);
         assert_eq!(actual, expected, "{css}");

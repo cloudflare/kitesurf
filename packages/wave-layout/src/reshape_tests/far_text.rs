@@ -141,7 +141,7 @@ fn a_round_trip_drops_far_text_and_gives_back_its_room() {
     };
     doc.set_viewport(viewport);
     doc.resolve_styles();
-    let (mut text, mut engine) = (crate::TextContext::new(), crate::LayoutEngine::new());
+    let (mut text, mut engine) = (wave_text::TextContext::new(), crate::LayoutEngine::new());
     engine.set_inline_eviction_enabled(true);
     let _ = engine.layout_document_incremental(&mut doc, &mut text);
     let mut page = Page { doc, text, engine };

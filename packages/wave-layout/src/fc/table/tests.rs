@@ -1,6 +1,19 @@
 use super::*;
 use crate::box_tree::BoxNode;
 use crate::style_extract::OverflowMode;
+use super::cell_copy::{copy_cell_subtree, MAX_COPY_DEPTH};
+use super::model::OccGrid;
+use super::structure::collect_structure;
+use crate::box_tree::{BoxKind, BoxTree};
+use crate::context::ConstraintSpace;
+use crate::fc::{rect, LayoutCtx};
+use crate::FragmentId;
+use crate::geometry::{Direction, PhysicalEdges, PhysicalRect};
+use crate::style_extract::{
+    BorderCollapse, BoxSizing, BoxStyle, CaptionSide, DisplayMode, LengthPctAuto, PositionKind,
+    TableLayoutMode, VerticalAlign,
+};
+use crate::BoxId;
 #[test]
 fn occ_grid_refuses_overflowing_allocation() {
     let mut occ = OccGrid::default();

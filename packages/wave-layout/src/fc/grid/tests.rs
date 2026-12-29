@@ -1,7 +1,9 @@
+use super::line_names::expand_line_names;
+use super::placement::{find_slot, Occupancy, SlotSearch};
 use super::*;
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LayoutCache};
-use crate::style_extract::{DisplayMode, LengthPct};
+use crate::style_extract::{DisplayMode, GridLine, GridLineNameList, LengthPct, NamedGridLine};
 use wave_text::TextContext;
 
 fn add_box(t: &mut BoxTree, p: Option<BoxId>, kind: BoxKind, mut s: BoxStyle) -> BoxId {

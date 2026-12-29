@@ -1,4 +1,6 @@
 use super::*;
+use crate::style_extract::VerticalAlign;
+use wave_dom::NaturalSize;
 use wave_dom::Viewport;
 
 fn parse_doc(html: &str) -> Document {

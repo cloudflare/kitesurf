@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::lookup_steps;
-use crate::query_ext::walk_fragments;
+use crate::query_ext::hit_test::walk_fragments;
 
 struct Page {
     doc: Document,

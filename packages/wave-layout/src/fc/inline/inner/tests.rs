@@ -1,8 +1,19 @@
 use super::*;
+use super::bidi::{
+    compute_edge_ranges, inner_visual_span, place_empty_span_edge, reorder_inline_edges_for_bidi,
+};
+use super::collect::resolve_dom_style;
+use super::fonts::{choose_font, RESOLVE_CORE_CALLS};
+use super::render::RENDER_LINE_CALLS;
+use super::shape::{shape_options, symbol_marker_advance};
 use crate::box_tree::BoxTree;
 use crate::context::{FloatBandSide, FloatExclusion};
-use crate::fragment::{FragmentTree, LayoutCache};
-use crate::style_extract::{LengthPct, OverflowWrap, WordBreak};
+use crate::fragment::{FragmentPayload, FragmentTree, LayoutCache, LineBox, LineItem};
+use crate::geometry::{Direction, LogicalPoint, LogicalRect};
+use crate::style_extract::{
+    DisplayMode, FontFamilyEntry, LengthPct, LengthPctAuto, OverflowMode, OverflowWrap, WordBreak,
+};
+use smallvec::SmallVec;
 use wave_text::bidi_segment::WhiteSpaceMode;
 use wave_text::TextContext;
 fn root(tree: &mut BoxTree, style: BoxStyle) -> BoxId {
@@ -592,7 +603,6 @@ fn font_choices_pick_the_face_for_each_font_style_field() {
 }
 #[test]
 fn registering_a_face_after_layout_changes_the_next_choice() {
-    use wave_text::fonts::FontRegistry;
     let bytes = real_font_bytes("Arimo.ttf");
     let style = BoxStyle {
         font_size: 10.0,
@@ -632,7 +642,7 @@ fn registering_a_face_after_layout_changes_the_next_choice() {
 }
 #[test]
 fn one_style_paragraphs_resolve_the_font_a_fixed_number_of_times() {
-    use wave_text::fonts::{FontRegistry, GenericFamily};
+    use wave_text::fonts::GenericFamily;
     let bytes = real_font_bytes("Arimo.ttf");
     let style = BoxStyle {
         font_size: 10.0,

@@ -1,5 +1,8 @@
 use super::*;
-use crate::fragment::{Fragment, FragmentInit, FragmentTree, LineBox, StickyConstraint};
+use crate::fragment::{
+    Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, StickyConstraint,
+};
+use crate::style_extract::LengthPctAuto;
 use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
 use crate::{BoxId, FragmentId};
 use wave_dom::NodeId;
