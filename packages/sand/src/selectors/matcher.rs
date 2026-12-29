@@ -53,12 +53,14 @@ impl MatchCache {
         self.attempts.clear();
         self.attempt_count = 0;
         self.memo_enabled = false;
+        self.backtrack_depth = 0;
     }
 
     fn begin_match(&mut self, needs_memo: bool) {
         self.memo_enabled = needs_memo;
         self.attempt_count = 0;
         self.attempts.clear();
+        self.backtrack_depth = 0;
     }
 
     fn attempt(&self, node: NodeId, key: usize, scope: u32) -> Option<bool> {
