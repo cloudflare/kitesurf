@@ -47,6 +47,33 @@ static REPEAT: Syntax = Syntax::Map(&REPEAT_LIST, collapse_single);
 static BOX_KEYWORD: Syntax = Syntax::Keywords(&["border-box", "padding-box", "content-box"]);
 static BOX_LIST: Syntax = comma_repeat(&BOX_KEYWORD, usize::MAX);
 
+static MASK_CLIP_KEYWORD: Syntax = Syntax::Keywords(&[
+    "border",
+    "border-box",
+    "padding",
+    "padding-box",
+    "content",
+    "content-box",
+    "fill-box",
+    "stroke-box",
+    "view-box",
+    "no-clip",
+    "text",
+]);
+static MASK_CLIP: Syntax = comma_repeat(&MASK_CLIP_KEYWORD, usize::MAX);
+static MASK_ORIGIN_KEYWORD: Syntax = Syntax::Keywords(&[
+    "border",
+    "border-box",
+    "padding",
+    "padding-box",
+    "content",
+    "content-box",
+    "fill-box",
+    "stroke-box",
+    "view-box",
+]);
+static MASK_ORIGIN: Syntax = comma_repeat(&MASK_ORIGIN_KEYWORD, usize::MAX);
+
 static CLIP_KEYWORD: Syntax =
     Syntax::Keywords(&["border-box", "padding-box", "content-box", "text"]);
 static BACKGROUND_CLIP: Syntax = comma_repeat(&CLIP_KEYWORD, usize::MAX);
@@ -81,7 +108,24 @@ static MASK_MODE: Syntax = comma_repeat(
     usize::MAX,
 );
 static MASK_COMPOSITE: Syntax = comma_repeat(
-    &Syntax::Keywords(&["add", "subtract", "intersect", "exclude"]),
+    &Syntax::Keywords(&[
+        "add",
+        "subtract",
+        "intersect",
+        "exclude",
+        "clear",
+        "copy",
+        "source-over",
+        "source-in",
+        "source-out",
+        "source-atop",
+        "destination-over",
+        "destination-in",
+        "destination-out",
+        "destination-atop",
+        "xor",
+        "plus-lighter",
+    ]),
     usize::MAX,
 );
 static MASK_TYPE: Syntax = Syntax::Keywords(&["luminance", "alpha"]);
@@ -141,11 +185,11 @@ pub static ROWS: &[ExtRow] = rows! {
     BorderImageSource => "none", IMAGE;
     BorderImageWidth => "1", BORDER_IMAGE_WIDTH;
     BoxDecorationBreak => "slice", BOX_DECORATION_BREAK;
-    MaskClip => "border-box", BOX_LIST;
+    MaskClip => "border-box", MASK_CLIP;
     MaskComposite => "add", MASK_COMPOSITE;
     MaskImage => "none", MASK_IMAGE;
     MaskMode => "match-source", MASK_MODE;
-    MaskOrigin => "border-box", BOX_LIST;
+    MaskOrigin => "border-box", MASK_ORIGIN;
     MaskPositionX => "0%", POSITION_X;
     MaskPositionY => "0%", POSITION_Y;
     MaskRepeat => "repeat", REPEAT;
@@ -500,7 +544,13 @@ mod tests {
                 "content-box, border-box",
                 Some("content-box, border-box"),
             ),
-            (PropertyId::MaskClip, "text", None),
+            (PropertyId::MaskClip, "no-clip", Some("no-clip")),
+            (
+                PropertyId::MaskClip,
+                "fill-box, view-box",
+                Some("fill-box, view-box"),
+            ),
+            (PropertyId::MaskClip, "text", Some("text")),
             (PropertyId::MaskClip, "margin-box", None),
             // css-masking/parsing/mask-composite-computed.html
             (PropertyId::MaskComposite, "subtract", Some("subtract")),
@@ -510,7 +560,8 @@ mod tests {
                 "add, subtract",
                 Some("add, subtract"),
             ),
-            (PropertyId::MaskComposite, "xor", None),
+            (PropertyId::MaskComposite, "xor", Some("xor")),
+            (PropertyId::MaskComposite, "source-in", Some("source-in")),
             (PropertyId::MaskComposite, "add subtract", None),
             // css-masking/parsing/mask-image-computed.html
             (PropertyId::MaskImage, "none", Some("none")),
@@ -548,8 +599,14 @@ mod tests {
                 "content-box, padding-box",
                 Some("content-box, padding-box"),
             ),
-            (PropertyId::MaskOrigin, "fill-box", None),
+            (PropertyId::MaskOrigin, "fill-box", Some("fill-box")),
+            (
+                PropertyId::MaskOrigin,
+                "view-box, stroke-box",
+                Some("view-box, stroke-box"),
+            ),
             (PropertyId::MaskOrigin, "text", None),
+            (PropertyId::MaskOrigin, "no-clip", None),
             // css-masking/parsing/mask-position-x-computed.html
             (PropertyId::MaskPositionX, "center", Some("50%")),
             (PropertyId::MaskPositionX, "left -20%", Some("-20%")),
