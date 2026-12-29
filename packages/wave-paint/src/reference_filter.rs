@@ -20,11 +20,20 @@ const SUBREGION_ATTRS: [&str; 4] = ["x", "y", "width", "height"];
 /// A missing or unsupported filter appends nothing, matching an ignored `url()`.
 #[inline(never)]
 pub(crate) fn push_reference_filter(url: &ComputedUrl, doc: &Document, ops: &mut Vec<FilterOp>) {
+    match url {
+        ComputedUrl::Fragment(_, original) => push_url_reference_filter(original, doc, ops),
+        ComputedUrl::Valid(url) => push_url_reference_filter(url.as_str(), doc, ops),
+        _ => {}
+    }
+}
+
+/// Lowers a filter reference: `#id` in this document, or an absolute URL.
+pub(crate) fn push_url_reference_filter(url: &str, doc: &Document, ops: &mut Vec<FilterOp>) {
     let start = ops.len();
-    let pushed = match url {
-        ComputedUrl::Fragment(_, original) => push_document_filter(doc, original, ops),
-        ComputedUrl::Valid(url) => push_data_url_filter(url.as_str(), url.fragment(), ops),
-        _ => None,
+    let pushed = if url.starts_with('#') {
+        push_document_filter(doc, url, ops)
+    } else {
+        push_data_url_filter(url, url.split_once('#').map(|(_, id)| id), ops)
     };
     if pushed.is_none() {
         ops.truncate(start);

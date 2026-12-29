@@ -27,6 +27,12 @@ use wave_paint::style_extract::{current_color, resolve_color};
 use wave_paint::Rgba8;
 
 use crate::style::values::{parse_computed_color, parse_length_token};
+use wave_paint::sand_style::svg::{
+    escape_attr, escape_into, find_closing_paren, is_name, is_paint_element, normalize_color_attr,
+    resolve_font_size_attr, split_var_arguments, stamp_opacity, strip_transform_declarations,
+    SVG_COLOR_ATTRS, SVG_GEOMETRY_ATTRS, SVG_SNAPSHOT_SEED, MAX_VAR_DEPTH, MAX_VAR_OUTPUT_BYTES,
+};
+pub(crate) use wave_paint::sand_style::svg::resolve_viewport_unit;
 
 mod relative;
 mod shared;
@@ -47,7 +53,6 @@ pub(crate) const SYNTHETIC_ID_PREFIX: &str = "__ks_n_";
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
-const SVG_SNAPSHOT_SEED: &str = "__ks_n_";
 const MAX_NESTED_SVG_DEPTH: u8 = 4;
 const MAX_SVG_RASTER_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_SVG_RASTER_DECODE_BYTES: u64 = MAX_SVG_RASTER_RGBA_BYTES * 2;
@@ -57,30 +62,6 @@ const BACKGROUND: &str = "background";
 /// usvg fills only the viewBox with a root `background-color`. This sheet turns that off: usvg
 /// reads it before the sheets of the SVG and keeps the first important value that it finds.
 const NO_VIEWBOX_BACKGROUND: &str = "*{background-color:initial!important}";
-
-const SVG_COLOR_ATTRS: [&str; 6] = [
-    "fill",
-    "stroke",
-    "stop-color",
-    "flood-color",
-    "lighting-color",
-    "color",
-];
-
-const SVG_GEOMETRY_ATTRS: [&str; 12] = [
-    "x",
-    "y",
-    "width",
-    "height",
-    "cx",
-    "cy",
-    "r",
-    "rx",
-    "ry",
-    "dx",
-    "dy",
-    "stroke-width",
-];
 
 const FRAGMENT_REF_ELEMENTS: [&str; 4] = ["<use", "<image", "<feImage", "<feimage"];
 
@@ -358,39 +339,6 @@ fn custom_property_value(style: &ComputedValues, name: &str) -> Option<String> {
     Some(value.to_css_string())
 }
 
-fn find_closing_paren(input: &str) -> Option<usize> {
-    let mut depth = 1usize;
-    for (index, ch) in input.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn split_var_arguments(input: &str) -> (&str, Option<&str>) {
-    let mut depth = 0usize;
-    for (index, ch) in input.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => return (&input[..index], Some(&input[index + 1..])),
-            _ => {}
-        }
-    }
-    (input, None)
-}
-
-const MAX_VAR_DEPTH: usize = 32;
-// Chrome caps var() expansion at 2 MiB.
-const MAX_VAR_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SVG_WRITE_NESTING: usize = 256;
 
 fn substitute_css_vars(input: &str, style: &ComputedValues) -> Option<String> {
@@ -434,14 +382,6 @@ fn substitute_css_vars_bounded(
     }
     out.push_str(rest);
     Some(out)
-}
-
-fn resolve_font_size_attr(value: &str, root_font_px: f32) -> Option<f32> {
-    let trimmed = value.trim();
-    let number = trimmed.strip_suffix("rem")?;
-    let number: f32 = number.trim().parse().ok()?;
-    let px = number * root_font_px;
-    px.is_finite().then_some(px)
 }
 
 /// Parsed SVG tree plus the CSS intrinsic dimensions of its root.
@@ -550,14 +490,6 @@ pub(crate) fn written_elements(doc: &Document, root: NodeId) -> impl Iterator<It
         }
         return Some(node);
     })
-}
-
-/// Attributes that only name an element. They show through the selectors of a `<style>` in the
-/// SVG alone, and lists give every icon others.
-fn is_name(attribute: &str) -> bool {
-    matches!(attribute, "class" | "role")
-        || attribute.starts_with("aria-")
-        || attribute.starts_with("data-")
 }
 
 /// Whether `node` is an `<svg>` root rather than a nested SVG element.
@@ -939,7 +871,7 @@ impl<'a> SvgWriter<'a> {
                 self.has_reserved_id |= value.starts_with(SVG_SNAPSHOT_SEED);
             }
             if SVG_COLOR_ATTRS.contains(&local) {
-                value = normalize_color_attr(&value);
+                value = normalize_color_attr(&value, parse_css_color);
             } else if local == "font-size" {
                 if let Some(px) = resolve_font_size_attr(&value, self.root_font_px) {
                     value = format!("{px}");
@@ -1164,39 +1096,6 @@ fn should_stamp_paint(
     }
 }
 
-fn stamp_opacity(
-    stamps: &mut Vec<(&'static str, String)>,
-    name: &'static str,
-    opacity: f32,
-    parent_opacity: Option<f32>,
-    nesting: usize,
-    has_own: bool,
-) {
-    let differs = parent_opacity != Some(opacity);
-    if (differs || (nesting == 0 && opacity != 1.0)) && (opacity != 1.0 || has_own) {
-        stamps.push((name, format!("{opacity}")));
-    }
-}
-
-fn is_paint_element(local: &str) -> bool {
-    matches!(
-        local,
-        "svg"
-            | "g"
-            | "path"
-            | "rect"
-            | "circle"
-            | "ellipse"
-            | "line"
-            | "polyline"
-            | "polygon"
-            | "text"
-            | "tspan"
-            | "textPath"
-            | "use"
-    )
-}
-
 fn same_paint_as_parent(
     kind: &SvgPaintKind,
     parent_kind: &SvgPaintKind,
@@ -1354,108 +1253,11 @@ pub(crate) fn css_transform(style: &ComputedValues) -> Option<Affine> {
     (resolved != Affine::IDENTITY).then_some(resolved)
 }
 
-fn strip_transform_declarations(style: &str) -> String {
-    style
-        .split(';')
-        .filter(|declaration| {
-            let property = declaration
-                .split_once(':')
-                .map_or("", |(name, _)| name)
-                .trim();
-            !property.eq_ignore_ascii_case("transform")
-                && !property.eq_ignore_ascii_case("transform-origin")
-        })
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-pub(crate) fn resolve_viewport_unit(
-    value: &str,
-    viewport: (f32, f32),
-    root_font_px: f32,
-) -> Option<f32> {
-    let value = value.trim();
-    let number_len = value
-        .trim_end_matches(|ch: char| ch.is_ascii_alphabetic())
-        .len();
-    let (number, unit) = value.split_at(number_len);
-    let number: f32 = number.trim().parse().ok()?;
-    if unit == "rem" {
-        return Some(number * root_font_px);
-    }
-    let (width, height) = viewport;
-    let basis = match unit {
-        "vh" => height,
-        "vw" => width,
-        "vmin" => width.min(height),
-        "vmax" => width.max(height),
-        _ => return None,
-    };
-    Some(number * basis / 100.0)
-}
-
-const CSS_COLOR_FUNCTIONS: [&str; 8] = [
-    "var(",
-    "color-mix(",
-    "light-dark(",
-    "oklch(",
-    "oklab(",
-    "lch(",
-    "lab(",
-    "color(",
-];
-
-fn needs_css_resolution(value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty() || value == "none" || value.eq_ignore_ascii_case("currentcolor") {
-        return false;
-    }
-    if value.starts_with("url(") {
-        return false;
-    }
-    CSS_COLOR_FUNCTIONS
-        .iter()
-        .any(|function| value.contains(function))
-}
-
-fn normalize_color_attr(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.eq_ignore_ascii_case("currentcolor") {
-        return "currentColor".to_string();
-    }
-    if !needs_css_resolution(trimmed) {
-        return value.to_string();
-    }
-    parse_css_color(trimmed).unwrap_or_else(|| value.to_string())
-}
-
 fn parse_css_color(value: &str) -> Option<String> {
     match parse_computed_color(value)? {
         GenericColor::Absolute(abs) => Some(srgb_color_attr(&abs)),
         _ => None,
     }
-}
-
-#[inline(never)]
-fn escape_into(value: &str, out: &mut String, escape_quotes: bool) {
-    let mut start = 0;
-    for (index, ch) in value.char_indices() {
-        let entity = match ch {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' if escape_quotes => "&quot;",
-            _ => continue,
-        };
-        out.push_str(&value[start..index]);
-        out.push_str(entity);
-        start = index + ch.len_utf8();
-    }
-    out.push_str(&value[start..]);
-}
-
-fn escape_attr(value: &str, out: &mut String) {
-    escape_into(value, out, true);
 }
 
 fn escape_text(value: &str, out: &mut String) {

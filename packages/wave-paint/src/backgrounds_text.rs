@@ -95,7 +95,7 @@ pub struct TextShadowSpec {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum DecorationStyle {
+pub(crate) enum DecorationStyle {
     #[default]
     Solid,
     Double,
@@ -105,9 +105,9 @@ enum DecorationStyle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct DecorationRun {
-    spec: TextDecorationSpec,
-    style: DecorationStyle,
+pub(crate) struct DecorationRun {
+    pub(crate) spec: TextDecorationSpec,
+    pub(crate) style: DecorationStyle,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -693,12 +693,12 @@ fn cached_flat_depth(cache: &mut LineInlineCache, doc: &Document, node: NodeId) 
 }
 
 /// How far a blur carries past the box it blurs, as the damage walk measures it.
-const LINE_CULL_SHADOW_REACH: f32 = 2.5;
+pub(crate) const LINE_CULL_SHADOW_REACH: f32 = 2.5;
 /// Synthetic oblique leans this share of a glyph's height to the right.
 const LINE_CULL_SLANT: f32 = 0.25;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-struct LineCullCache {
+pub(crate) struct LineCullCache {
     fonts: FxHashMap<(u32, u32), Option<[f32; 4]>>,
     runs: FxHashMap<(Option<NodeId>, Option<BoxId>, u32), Option<f32>>,
     filters: FxHashMap<NodeId, bool>,
@@ -732,12 +732,12 @@ fn finite_rect(rect: PhysicalRect) -> Option<PhysicalRect> {
     finite.then_some(rect)
 }
 
-fn has_effects_filter(cv: &ComputedValues) -> bool {
+pub(crate) fn has_effects_filter(cv: &ComputedValues) -> bool {
     let effects = cv.get_effects();
     !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
 }
 
-fn inline_chain_has_filter(
+pub(crate) fn inline_chain_has_filter(
     ctx: &LinePaintContext<'_>,
     doc: &Document,
     start: NodeId,
@@ -1327,7 +1327,11 @@ fn vertical_baseline_x(
     line.rect.x + line.rect.width - (line.baseline + shift)
 }
 
-fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) -> PhysicalRect {
+pub(crate) fn text_run_rect(
+    ctx: &LinePaintContext<'_>,
+    line: &LineBox,
+    item: &LineItem,
+) -> PhysicalRect {
     let LineItem::TextRun {
         x,
         y,
@@ -1355,7 +1359,7 @@ fn text_run_rect(ctx: &LinePaintContext<'_>, line: &LineBox, item: &LineItem) ->
     }
 }
 
-fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRect> {
+pub(crate) fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRect> {
     if line.rect.width <= 0.0 || line.rect.height <= 0.0 {
         return None;
     }
@@ -1369,7 +1373,7 @@ fn line_bounds(ctx: &LinePaintContext<'_>, line: &LineBox) -> Option<PhysicalRec
 
 /// The opacity of the box `cv` generates. `display: contents` generates none, so the opacity of
 /// a slot does not reach the text assigned to it.
-fn box_opacity(cv: &ComputedValues) -> f32 {
+pub(crate) fn box_opacity(cv: &ComputedValues) -> f32 {
     if cv.get_box().display.is_contents() {
         return 1.0;
     }
@@ -1463,7 +1467,7 @@ pub(crate) fn inline_element_has_effects(cv: &style::properties::ComputedValues)
         || !matches!(cv.get_svg().clip_path, ClipPath::None)
 }
 
-fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
+pub(crate) fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
     use style::values::specified::box_::DisplayOutside;
     let display = cv.get_box().display;
     !display.is_none() && display.outside() == DisplayOutside::Inline
@@ -1624,20 +1628,20 @@ pub type InlinePieceTotals = OnceCell<HashMap<InlineBoxKey, PhysicalSize>>;
 
 /// The cut ends of an inline box piece and how much of the box comes before it.
 #[derive(Clone, Copy, Default)]
-struct InlinePiece {
-    cut_start: bool,
-    cut_end: bool,
-    before: f32,
+pub(crate) struct InlinePiece {
+    pub(crate) cut_start: bool,
+    pub(crate) cut_end: bool,
+    pub(crate) before: f32,
 }
 
 /// The border and radii a piece keeps after its cut ends lose their sides.
-struct InlinePieceEdges {
-    cut: PhysicalEdges,
-    border: PhysicalEdges,
-    radii: [CornerRadius; 4],
+pub(crate) struct InlinePieceEdges {
+    pub(crate) cut: PhysicalEdges,
+    pub(crate) border: PhysicalEdges,
+    pub(crate) radii: [CornerRadius; 4],
 }
 
-fn inline_axis(cv: &ComputedValues) -> (WritingMode, Direction) {
+pub(crate) fn inline_axis(cv: &ComputedValues) -> (WritingMode, Direction) {
     let box_style = cv.get_inherited_box();
     let mode = match *box_style.get_writing_mode() {
         style::values::computed::WritingModeProperty::HorizontalTb => WritingMode::HorizontalTb,
@@ -1653,7 +1657,7 @@ fn inline_axis(cv: &ComputedValues) -> (WritingMode, Direction) {
     (mode, direction)
 }
 
-fn inline_piece_edges(
+pub(crate) fn inline_piece_edges(
     cv: &ComputedValues,
     target: PhysicalRect,
     piece: InlinePiece,
@@ -1693,7 +1697,7 @@ fn inline_piece_edges(
     InlinePieceEdges { cut, border, radii }
 }
 
-fn inline_has_background_image(cv: &ComputedValues) -> bool {
+pub(crate) fn inline_has_background_image(cv: &ComputedValues) -> bool {
     cv.get_background()
         .background_image
         .0
@@ -1731,7 +1735,7 @@ fn inline_piece_total(
     totals.get(&owner).copied().unwrap_or_default()
 }
 
-fn inline_background_area(
+pub(crate) fn inline_background_area(
     cv: &ComputedValues,
     target: PhysicalRect,
     before: f32,
@@ -1762,7 +1766,7 @@ fn inline_background_area(
     area
 }
 
-fn inline_shadow_clip(
+pub(crate) fn inline_shadow_clip(
     target: PhysicalRect,
     cut: PhysicalEdges,
     shadows: &[crate::BoxShadowParams],
@@ -1806,7 +1810,7 @@ fn inline_shadow_clip(
     ))
 }
 
-fn outline_may_paint(cv: &ComputedValues) -> bool {
+pub(crate) fn outline_may_paint(cv: &ComputedValues) -> bool {
     use style::values::computed::OutlineStyle;
     use style::values::specified::BorderStyle;
     let outline = cv.get_outline();
@@ -2142,7 +2146,7 @@ fn paint_inline_box<S: PaintSink>(
     }
 }
 
-fn is_html_table_element(doc: &Document, node: NodeId) -> bool {
+pub(crate) fn is_html_table_element(doc: &Document, node: NodeId) -> bool {
     doc.element(node).is_some_and(|el| {
         el.ns() == wave_dom::NamespaceId::Html
             && matches!(
@@ -2161,7 +2165,7 @@ fn is_html_table_element(doc: &Document, node: NodeId) -> bool {
     })
 }
 
-fn is_decoration_boundary(
+pub(crate) fn is_decoration_boundary(
     cv: &style::properties::ComputedValues,
     doc: &Document,
     node: NodeId,
@@ -2183,7 +2187,7 @@ fn is_decoration_boundary(
 
 /// Whether `cv` is a container whose items paint as units of their own, so its opacity reaches
 /// text through the item's fragment rather than through the text.
-fn is_item_container(cv: &ComputedValues) -> bool {
+pub(crate) fn is_item_container(cv: &ComputedValues) -> bool {
     use style::values::specified::box_::DisplayInside;
     matches!(
         cv.get_box().display.inside(),
@@ -2217,12 +2221,12 @@ fn fallback_decorations(decoration: Option<TextDecorationSpec>) -> DecorationLis
 
 /// The pseudo-element behind generated text or a first letter. `style` is `None` when no rule
 /// matches the pseudo, which then paints with what it inherits from `origin`.
-struct GeneratedText {
-    origin: NodeId,
-    style: Option<ServoArc<ComputedValues>>,
-    is_marker: bool,
-    is_first_line: bool,
-    owns_fragment: bool,
+pub(crate) struct GeneratedText {
+    pub(crate) origin: NodeId,
+    pub(crate) style: Option<ServoArc<ComputedValues>>,
+    pub(crate) is_marker: bool,
+    pub(crate) is_first_line: bool,
+    pub(crate) owns_fragment: bool,
 }
 
 fn resolve_generated_text(
@@ -2266,14 +2270,14 @@ fn generated_text_for<'a>(
     last.as_ref()?.1.as_ref()
 }
 
-fn generated_text_fill(cv: &ComputedValues) -> Rgba8 {
+pub(crate) fn generated_text_fill(cv: &ComputedValues) -> Rgba8 {
     let text = cv.get_inherited_text();
     resolve_color(&text._webkit_text_fill_color, &text.color)
 }
 
 /// The line `cv` draws through the text in its box. Decorations propagate through boxes and are
 /// not inherited, so an element with `display: contents` draws none.
-fn text_decoration_run(cv: &ComputedValues, font_size_px: f32) -> Option<DecorationRun> {
+pub(crate) fn text_decoration_run(cv: &ComputedValues, font_size_px: f32) -> Option<DecorationRun> {
     if cv.get_box().display.is_contents() {
         return None;
     }
@@ -2290,8 +2294,10 @@ pub(crate) fn glyph_run_style(
     let (weight, font_style, stretch) = text_run_font(cv);
     let italic = font_style != FontStyle::Normal;
     let synthetic_oblique = italic
-        && provider
-            .is_some_and(|provider| provider.synthetic_oblique(cv, weight, font_style, stretch));
+        && provider.is_some_and(|provider| {
+            let box_style = wave_layout::style_extract::extract_box_style(cv);
+            provider.synthetic_oblique(&box_style.font_families, weight, font_style, stretch)
+        });
     GlyphRunStyle {
         weight,
         italic,
@@ -2475,13 +2481,13 @@ fn resolve_text_run_style(
     })
 }
 
-struct TextClipBackground {
-    bounds: PhysicalRect,
-    radii: [CornerRadius; 4],
-    layers: Vec<BackgroundLayer>,
+pub(crate) struct TextClipBackground {
+    pub(crate) bounds: PhysicalRect,
+    pub(crate) radii: [CornerRadius; 4],
+    pub(crate) layers: Vec<BackgroundLayer>,
 }
 
-fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) -> bool {
+pub(crate) fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) -> bool {
     let Some(doc) = ctx.doc else {
         return false;
     };
@@ -2503,16 +2509,20 @@ fn text_run_rtl_override(ctx: &LinePaintContext<'_>, node_id: Option<NodeId>) ->
     .unwrap_or(false)
 }
 
-struct TextClipBoxes {
-    border_rect: PhysicalRect,
-    padding_rect: PhysicalRect,
-    content_rect: PhysicalRect,
-    border: PhysicalEdges,
-    padding: PhysicalEdges,
+pub(crate) struct TextClipBoxes {
+    pub(crate) border_rect: PhysicalRect,
+    pub(crate) padding_rect: PhysicalRect,
+    pub(crate) content_rect: PhysicalRect,
+    pub(crate) border: PhysicalEdges,
+    pub(crate) padding: PhysicalEdges,
 }
 
 impl TextClipBoxes {
-    fn of_fragment(ctx: &LinePaintContext<'_>, view: LayoutView, fragment: Piece) -> Option<Self> {
+    pub(crate) fn of_fragment(
+        ctx: &LinePaintContext<'_>,
+        view: LayoutView,
+        fragment: Piece,
+    ) -> Option<Self> {
         let Rounded(border_box) = view.border_box(fragment)?;
         let edges = view.edges(fragment)?;
         let (border, padding) = (edges.border, edges.padding);
@@ -2543,7 +2553,7 @@ impl TextClipBoxes {
         })
     }
 
-    fn of_inline(target: PhysicalRect, cv: &ComputedValues) -> Self {
+    pub(crate) fn of_inline(target: PhysicalRect, cv: &ComputedValues) -> Self {
         Self {
             border_rect: target,
             padding_rect: target,
@@ -2554,7 +2564,7 @@ impl TextClipBoxes {
     }
 }
 
-fn text_clip_layers(
+pub(crate) fn text_clip_layers(
     ctx: &LinePaintContext<'_>,
     cv: &ComputedValues,
     element: NodeId,
@@ -2580,7 +2590,7 @@ fn text_clip_layers(
     })
 }
 
-fn text_clip_background(
+pub(crate) fn text_clip_background(
     ctx: &LinePaintContext<'_>,
     view: LayoutView,
     fragment: Piece,

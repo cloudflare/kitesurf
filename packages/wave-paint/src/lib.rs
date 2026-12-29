@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-//! Direct display-list painting and KSC0/PDF sink interfaces for Kitesurf.
+//! Direct display-list painting and KSC0/PDF sink interfaces.
 
 pub mod backgrounds_text;
 pub mod border_image;
@@ -13,6 +13,7 @@ pub mod box_styles;
 pub mod effects_replaced;
 pub mod fieldset;
 mod reference_filter;
+pub mod sand_style;
 mod selected_text;
 pub mod stacking;
 pub mod style_extract;
@@ -273,11 +274,11 @@ pub trait PaintResourceProvider {
         None
     }
 
-    /// True when the font of `_cv` needs a synthetic oblique for the requested font style.
-    /// Takes a style, not a node, because a pseudo-element can name its own fonts.
+    /// True when the first available font of `_families` needs a synthetic oblique for the
+    /// requested font style. Takes no node, because a pseudo-element can name its own fonts.
     fn synthetic_oblique(
         &self,
-        _cv: &style::properties::ComputedValues,
+        _families: &[wave_layout::style_extract::FontFamilyEntry],
         _weight: f32,
         _style: wave_text::fonts::FontStyle,
         _stretch: f32,
@@ -2373,7 +2374,7 @@ fn appearance(
 
 /// Whether a control shows the box of its native look, which a page replaces with any background
 /// or border of its own.
-fn draws_native_box(style: Option<&style::properties::ComputedValues>) -> bool {
+pub(crate) fn draws_native_box(style: Option<&style::properties::ComputedValues>) -> bool {
     use style::values::computed::Appearance;
     let has_author_box = style.is_some_and(|cv| {
         let borders = style_extract::computed_border_widths(cv);
@@ -2386,7 +2387,7 @@ fn draws_native_box(style: Option<&style::properties::ComputedValues>) -> bool {
     !has_author_box && !matches!(appearance(style), Appearance::None | Appearance::BaseSelect)
 }
 
-fn control_text_color(style: Option<&style::properties::ComputedValues>) -> Rgba8 {
+pub(crate) fn control_text_color(style: Option<&style::properties::ComputedValues>) -> Rgba8 {
     style.map_or(Rgba8::BLACK, |cv| {
         style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
     })

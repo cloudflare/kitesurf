@@ -689,7 +689,7 @@ impl<'a> InkWalk<'a> {
 
 /// How far an element makes the ink of all in it reach: with thick lines through text, or
 /// without a limit if it has a filter or another style for its first line.
-fn reach_into_content(styles: &ElementStyles) -> Option<f64> {
+pub(crate) fn reach_into_content(styles: &ElementStyles) -> Option<f64> {
     use ::style::values::generics::text::GenericTextDecorationLength::LengthPercentage;
     // The line starts at the offset that `LINES_BELOW` has.
     // A wavy one goes half its thickness to both sides of a straight one.

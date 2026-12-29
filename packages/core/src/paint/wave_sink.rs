@@ -169,13 +169,12 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
 
     fn synthetic_oblique(
         &self,
-        cv: &::style::properties::ComputedValues,
+        families: &[FontFamilyEntry],
         weight: f32,
         style: FontStyle,
         stretch: f32,
     ) -> bool {
-        let box_style = extract_box_style(cv);
-        let families = font_family_refs(&box_style.font_families);
+        let families = font_family_refs(families);
         self.doc
             .text
             .fonts

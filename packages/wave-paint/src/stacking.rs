@@ -580,7 +580,11 @@ const FACT_ABS_CLIP: u16 = 1 << 9;
 const PSEUDO_UNKNOWN: u32 = 0;
 const PSEUDO_NONE: u32 = 1;
 
-fn compute_style_facts(cv: &ComputedValues, positioned: bool, clips_overflow: bool) -> u16 {
+pub(crate) fn compute_style_facts(
+    cv: &ComputedValues,
+    positioned: bool,
+    clips_overflow: bool,
+) -> u16 {
     use style::values::specified::box_::{DisplayInside, DisplayOutside};
     let mut facts = FACT_FETCHED | FACT_STYLE_PRESENT;
     let effects = cv.get_effects();

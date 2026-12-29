@@ -1816,12 +1816,12 @@ pub fn is_collapsed_border_cell_style(cv: &ComputedValues) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct CollapsedEdge {
-    width: f32,
-    style: BorderStyleKind,
-    hidden: bool,
-    color: Rgba8,
-    side: u8,
+pub(crate) struct CollapsedEdge {
+    pub(crate) width: f32,
+    pub(crate) style: BorderStyleKind,
+    pub(crate) hidden: bool,
+    pub(crate) color: Rgba8,
+    pub(crate) side: u8,
 }
 
 impl CollapsedEdge {
@@ -1889,7 +1889,7 @@ fn collapsed_edge_from_side(
     }
 }
 
-fn border_edges_from_cv(cv: &ComputedValues) -> [CollapsedEdge; 4] {
+pub(crate) fn border_edges_from_cv(cv: &ComputedValues) -> [CollapsedEdge; 4] {
     let current = current_color(cv);
     let b = cv.get_border();
     let sides = [
