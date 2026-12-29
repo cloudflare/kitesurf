@@ -812,18 +812,17 @@ const ALIGN_COMPILE_KEYWORDS: &[(&str, AlignValue)] = &[
     ("self-start", AlignValue::SelfStart),
     ("self-end", AlignValue::SelfEnd),
     ("center", AlignValue::Center),
-    ("left", AlignValue::Left),
     ("right", AlignValue::Right),
     ("space-between", AlignValue::SpaceBetween),
     ("space-around", AlignValue::SpaceAround),
     ("space-evenly", AlignValue::SpaceEvenly),
 ];
-const ALIGN_CONTENT_MASK: u32 = 0x1c9fd;
-const JUSTIFY_CONTENT_MASK: u32 = 0x1f9f1;
-const ALIGN_ITEMS_MASK: u32 = 0xffd;
-const ALIGN_SELF_MASK: u32 = 0xfff;
-const JUSTIFY_ITEMS_MASK: u32 = 0x3ffd;
-const JUSTIFY_SELF_MASK: u32 = 0x3fff;
+const ALIGN_CONTENT_MASK: u32 = 0xe4fd;
+const JUSTIFY_CONTENT_MASK: u32 = 0xfcf9;
+const ALIGN_ITEMS_MASK: u32 = 0x7fd;
+const ALIGN_SELF_MASK: u32 = 0x7ff;
+const JUSTIFY_ITEMS_MASK: u32 = 0x1ffd;
+const JUSTIFY_SELF_MASK: u32 = 0x1fff;
 
 pub(crate) fn parse_align_compile(prop: PropertyId, v: &str) -> Option<AlignValue> {
     use PropertyId::*;
