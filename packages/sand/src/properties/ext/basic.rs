@@ -393,6 +393,22 @@ mod tests {
     }
 
     #[test]
+    fn border_spacing_components_inherit_from_the_parent() {
+        let (styles, _, child) = resolve_two(
+            ".parent { border-spacing: 4px 6px; } \
+             .child { border-spacing: 9px; -webkit-border-horizontal-spacing: inherit; }",
+        );
+        assert_eq!(
+            serialized(&styles, child, "-webkit-border-horizontal-spacing").as_deref(),
+            Some("4px")
+        );
+        assert_eq!(
+            serialized(&styles, child, "-webkit-border-vertical-spacing").as_deref(),
+            Some("9px")
+        );
+    }
+
+    #[test]
     fn resize_keeps_logical_keywords() {
         for (decl, expected) in [
             ("resize: block", "block"),

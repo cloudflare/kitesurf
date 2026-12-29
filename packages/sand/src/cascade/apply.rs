@@ -1035,6 +1035,13 @@ fn write_component(
         return false;
     };
     let mut items = items.to_vec();
+    while items.len() <= index {
+        if base == PropertyId::TransformOrigin && items.len() == 2 {
+            items.push(ext::ExtValue::Px(0.0));
+        } else {
+            return false;
+        }
+    }
     let Some(slot) = items.get_mut(index) else {
         return false;
     };
@@ -4229,6 +4236,33 @@ fn copy_property(
     } else {
         s.effective_zoom
     };
+    if let Some((base, index)) = component_slot(prop) {
+        if base == BorderSpacing {
+            let spacing = r.border_spacing;
+            let px = if index == 0 { spacing.0 } else { spacing.1 };
+            let mut next = s.rare_ref(pool).border_spacing;
+            if index == 0 {
+                next.0 = px;
+            } else {
+                next.1 = px;
+            }
+            if s.cold.rare.is_some() || next != s.rare_ref(pool).border_spacing {
+                s.rare_mut(pool).border_spacing = next;
+            }
+            return;
+        }
+        let value = pool
+            .ext_value(b.ext, base)
+            .cloned()
+            .or_else(|| ext::initial_value(pool, base));
+        if let Some(ext::ExtValue::List { items, .. }) = value {
+            if let Some(mut item) = items.get(index).cloned() {
+                scale_ext_value(&mut item, z);
+                write_component(s, base, index, item, pool);
+            }
+        }
+        return;
+    }
     if property_meta(prop).grammar == ValueGrammar::Ext {
         let mut value = pool.ext_value(b.ext, prop).cloned();
         if ext_zooms(prop) {
