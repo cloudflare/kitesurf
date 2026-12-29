@@ -205,8 +205,12 @@ fn emphasis_style(
 }
 static EMPHASIS_STYLE_SYNTAX: Syntax = Syntax::OneOf(&[NONE, STR, Syntax::Custom(emphasis_style)]);
 
-/// `baseline-shift` keywords.
-pub(crate) const BASELINE_SHIFTS: &[&str] = &["sub", "super", "top", "bottom"];
+/// `baseline-shift` keywords; `baseline` computes to the initial zero length.
+static BASELINE_SHIFT_KEYWORDS: &[(&str, ExtValue)] = &[
+    ("baseline", ExtValue::Px(0.0)),
+    ("sub", ExtValue::Keyword("sub")),
+    ("super", ExtValue::Keyword("super")),
+];
 static VERTICAL_ALIGN_KEYWORDS: &[&str] = &[
     "baseline",
     "sub",
@@ -272,8 +276,8 @@ fn parse_initial_letter(
 
 pub static ROWS: &[ExtRow] = rows! {
     BaselineShift => "0px", Syntax::OneOf(&[
-        Syntax::Keywords(BASELINE_SHIFTS),
-        LENGTH_PCT,
+        Syntax::MapTable(BASELINE_SHIFT_KEYWORDS),
+        super::svg::LENGTH_PCT_OR_NUMBER,
     ]);
     InitialLetter => "normal", INITIAL_LETTER;
     VerticalAlign => "baseline", Syntax::OneOf(&[
@@ -684,6 +688,14 @@ mod tests {
                 Some("plaintext"),
             ),
             (PropertyId::BaselineShift, "center", None),
+            (PropertyId::BaselineShift, "baseline", Some("0px")),
+            (PropertyId::BaselineShift, "sub", Some("sub")),
+            (PropertyId::BaselineShift, "super", Some("super")),
+            (PropertyId::BaselineShift, "top", None),
+            (PropertyId::BaselineShift, "1", Some("1px")),
+            (PropertyId::BaselineShift, "-1", Some("-1px")),
+            (PropertyId::BaselineShift, "calc(1 + 1)", Some("calc(2px)")),
+            (PropertyId::BaselineShift, "calc(1 + 1%)", None),
             (
                 PropertyId::UnicodeBidi,
                 "bidi-override",

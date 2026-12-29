@@ -5620,6 +5620,11 @@ mod tests {
                 "-webkit-perspective",
                 Some("56px"),
             ),
+            (
+                "-webkit-perspective: calc(1 + 1)",
+                "-webkit-perspective",
+                Some("2px"),
+            ),
             ("perspective: 1000", "perspective", Some("none")),
             (
                 "-webkit-transform: perspective(1000)",
