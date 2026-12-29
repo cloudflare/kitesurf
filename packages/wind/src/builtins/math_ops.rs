@@ -230,7 +230,7 @@ pub fn exp(x: f64) -> f64 {
     if x == f64::NEG_INFINITY {
         return 0.0;
     }
-    x.exp()
+    super::pow::exp(x)
 }
 
 #[cfg(feature = "local-math-cold")]

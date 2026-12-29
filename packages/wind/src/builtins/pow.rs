@@ -257,6 +257,14 @@ fn pow_special(x: f64, y: f64) -> f64 {
     pow_core(ix, y, iy, sign_bias)
 }
 
+#[cfg(feature = "local-math-cold")]
+pub(crate) fn exp(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    exp_inline(x, 0.0, 0)
+}
+
 pub(crate) fn pow(x: f64, y: f64) -> f64 {
     // The two most common exponents have an exact operation of their own, which rounds
     // once and so returns what the general way does. sqrt would keep the sign of -0.
@@ -281,6 +289,20 @@ pub(crate) fn pow(x: f64, y: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::pow;
+
+    #[test]
+    #[cfg(feature = "local-math-cold")]
+    fn exp_is_exact_at_one_and_keeps_the_special_values() {
+        use super::exp;
+        assert_eq!(exp(1.0), core::f64::consts::E);
+        assert_eq!(exp(-1.0), 1.0 / core::f64::consts::E);
+        assert_eq!((exp(0.0), exp(-0.0)), (1.0, 1.0));
+        assert_eq!(exp(f64::INFINITY), f64::INFINITY);
+        assert_eq!(exp(f64::NEG_INFINITY).to_bits(), 0);
+        assert!(exp(f64::NAN).is_nan());
+        assert_eq!((exp(710.0), exp(-746.0)), (f64::INFINITY, 0.0));
+        assert_eq!(exp(-745.0), f64::from_bits(1));
+    }
 
     #[test]
     fn chrome_bit_patterns() {
