@@ -4,12 +4,32 @@
 
 //! Dynamic `import(specifier, options)` import attribute extraction.
 
+use alloc::string::String;
+
 use crate::error::{ErrorKind, JsError};
+use crate::host::HostHooks;
 use crate::value::Value;
+use crate::vm::ops::to_string_value_with_host;
 use crate::vm::{Vm, get_property, own_enumerable_keys};
 
 type Res<T> = Result<T, JsError>;
+type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
+pub(crate) fn import_request(
+    vm: &mut Vm,
+    host: Host<'_>,
+    specifier: Value,
+    options: Value,
+) -> Res<(String, Option<String>)> {
+    let spec = to_string_value_with_host(vm, host, specifier)?;
+    let id = spec
+        .as_string()
+        .ok_or_else(|| JsError::new(ErrorKind::TypeError, "bad spec"))?;
+    let text = vm.heap.strings.to_rust_string_lossy(id);
+    Ok((text, module_options_type(vm, host, options)?))
+}
+
+fn module_options_type(vm: &mut Vm, host: Host<'_>, options: Value) -> Res<Option<String>> {
     if options.is_undefined() {
         return Ok(None);
     }
@@ -20,6 +40,7 @@ type Res<T> = Result<T, JsError>;
         ));
     }
     let with_atom = vm.atoms.intern("with");
+    let with = get_property(vm, host, options, with_atom)?;
     if with.is_undefined() {
         return Ok(None);
     }
@@ -29,6 +50,7 @@ type Res<T> = Result<T, JsError>;
             "import attributes must be an object",
         ));
     }
+    let keys = own_enumerable_keys(vm, host, with)?;
     let base = vm.enter_roots();
     vm.root_temp(with);
     // A getter on the attributes can collect, so root the keys before reading them.

@@ -4,6 +4,8 @@
 
 //! External host namespace modules: export discovery and live binding registration.
 
+use alloc::string::String;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::host::HostHooks;
@@ -53,5 +55,6 @@ pub(crate) fn register_live_exports(
     for (_, atom) in exports {
         let global = mangle_atom(vm, seed, id, *atom);
         vm.live_globals.insert(global, (ns_global, *atom));
+        vm.shadow_global(global);
     }
 }

@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use wind::builtins::promise::drain_microtasks;
+use wind::collections::FxHashMap;
 use wind::error::{ErrorKind, JsError};
 use wind::host::HostHooks;
 use wind::realm::Realm;
@@ -233,6 +234,7 @@ fn to_f64(value: Value) -> f64 {
 fn install_native(vm: &mut Vm, name: &str, func: NativeFnPtr) {
     let atom = vm.atoms.intern(name);
     let value = vm.register_native(atom, func);
+    vm.declare_hidden(atom, value);
 }
 
 /// Registers host natives and evaluates the `$262.agent` setup for one VM.

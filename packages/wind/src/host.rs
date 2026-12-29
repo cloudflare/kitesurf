@@ -5,8 +5,12 @@
 //! Host seam traits implemented by embedders and the Kitesurf V8 bridge.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
+use crate::builtins::promise::Job;
 use crate::error::{ErrorKind, JsError};
 use crate::hash::{seed, splitmix64};
 use crate::value::{ObjectId, Value};
@@ -217,6 +221,19 @@ pub trait HostHooks<V = ()> {
         None
     }
 
+    /// Calls the embedder's own `class.prototype[key]`, or its getter, on one of its objects.
+    /// `None` means the embedder has no such builtin, so the caller reports a bad receiver.
+    fn host_call_builtin(
+        &mut self,
+        _vm: &mut V,
+        _class: &str,
+        _key: &str,
+        _this: Value,
+        _args: &[Value],
+    ) -> Option<Result<Value, JsError>> {
+        None
+    }
+
     /// Evaluates `lhs instanceof host_ctor`; `None` falls back to prototype walk.
     fn host_instanceof(
         &mut self,
@@ -315,6 +332,12 @@ pub trait HostHooks<V = ()> {
         Ok(false)
     }
 
+    /// Reports whether a native host function is the `Array` of another realm. `map` and the
+    /// other methods that ask for `Symbol.species` then create an array of their own realm.
+    fn host_is_array_constructor(&mut self, _vm: &mut V, _h: HostHandle) -> bool {
+        false
+    }
+
     /// Runs before each collection, while every host object that is about to be freed still exists.
     fn before_gc(&mut self, _vm: &mut V) {}
 
@@ -390,6 +413,12 @@ pub trait HostHooks<V = ()> {
     fn random_f64(&mut self) -> f64 {
         next_default_random_f64()
     }
+
+    /// Writes one formatted line from `console.*` or global `print`.
+    /// Defaults to no output on wasm32 and stdout on generic hosts.
+    fn console_write(&mut self, line: &str) {
+        crate::platform::console_write_default(line);
+    }
     /// Whether `queue_microtask` may accept jobs. Hosts that always return `None`
     /// can return `false` so microtask draining skips the virtual call per enqueue.
     fn queues_microtasks(&self) -> bool {
@@ -397,6 +426,7 @@ pub trait HostHooks<V = ()> {
     }
 
     /// Schedules a microtask on the embedder's queue. `None` keeps the VM queue.
+    fn queue_microtask(&mut self, _vm: &mut V, _job: Job) -> Option<()> {
         None
     }
 

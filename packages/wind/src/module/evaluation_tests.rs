@@ -1,31 +1,261 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Dynamic import settlement: recorded errors, single evaluation, and host access.
+
+use alloc::format;
+use alloc::string::String;
+
 use super::runtime::{ImportProgress, ModuleRuntime};
 use super::runtime_tests::{Loader, TestHost, as_text, drive, realm, run_module};
+use crate::builtins::promise::drain_microtasks;
+use crate::counters::{Event, total};
 use crate::error::JsError;
+use crate::host::HostHooks;
+use crate::realm::Realm;
+use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property};
+
+/// Routes `import()` from scripts and microtasks to one runtime, as an embedder does.
+/// Every clock read advances one millisecond, so elapsed-time loops need no real clock.
+struct ImportHost {
+    runtime: Option<ModuleRuntime>,
+    loader: Loader,
     host: TestHost,
+}
+
+impl ImportHost {
+    fn new(sources: &[(&str, &str)]) -> Self {
         let mut loader = Loader::default();
+        for (url, text) in sources {
             loader.source(url, text);
         }
         Self {
             runtime: Some(ModuleRuntime::new()),
             loader,
             host: TestHost::new(),
+        }
+    }
+
+    fn load(&mut self, r: &mut Realm, url: &str) -> Result<Value, JsError> {
+        let mut runtime = self.runtime.take().expect("idle runtime");
+        let mut loader = std::mem::take(&mut self.loader);
         let result = run_module(&mut runtime, r, &mut loader, url, None, &mut self.host);
+        (self.runtime, self.loader) = (Some(runtime), loader);
+        result
+    }
+
+    fn run(&mut self, r: &mut Realm, source: &str) -> String {
+        r.eval_value(source, self).expect("script");
         let mut runtime = self.runtime.take().expect("idle runtime");
         let mut loader = std::mem::take(&mut self.loader);
         let result = drive(&mut runtime, r, &mut loader, &mut self.host);
         (self.runtime, self.loader) = (Some(runtime), loader);
         result.expect("job loop");
+        self.output(r)
+    }
+
+    fn output(&mut self, r: &mut Realm) -> String {
         let mut runtime = self.runtime.take().expect("idle runtime");
         let mut loader = std::mem::take(&mut self.loader);
         let result = drive(&mut runtime, r, &mut loader, &mut self.host);
         (self.runtime, self.loader) = (Some(runtime), loader);
         result.expect("job loop");
+        drain_microtasks(&mut r.vm, self, 4096).expect("drain");
+        let value = r.eval_value("out.join()", self).expect("output");
+        as_text(&r.vm, value)
+    }
+}
+
+impl HostHooks<Vm> for ImportHost {
+    fn host_import_dynamic(
+        &mut self,
+        vm: &mut Vm,
+        spec: Value,
         referrer: Option<&str>,
+        opts: Value,
+    ) -> Result<ObjectId, JsError> {
         self.host.host_import_dynamic(vm, spec, referrer, opts)
+    }
+
+    fn now_ms(&self) -> f64 {
         self.host.now_ms()
+    }
+}
+
+const TRY_EACH: &str = "globalThis.out = [];\
+    async function tryEach(names, expected) {\
+      for (const name of names) {\
+        try { await import('./' + name); out.push(name + ':fulfilled'); }\
+        catch (error) { out.push(error === globalThis[expected]); }\
+      }\
+    }";
+
+const FAILED_CYCLE: [(&str, &str); 5] = [
+    (
+        "root",
+        "import './left'; await 0; throw globalThis.boom = new RangeError('root failed');",
+    ),
+    ("left", "import './right'; await 0; export const left = 1;"),
+    ("right", "import './root'; await 0; export const right = 2;"),
+    ("side", "import './right'; await 0;"),
+    ("entry", "import './root'; import './side';"),
+];
+
+#[test]
+fn fulfilled_cycle_members_reject_with_the_error_of_their_root() {
+    let mut sources = FAILED_CYCLE.to_vec();
+    sources.push((
+        "late",
+        "import { left } from './left'; globalThis.ran = left;",
+    ));
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    let script = format!(
+        "{TRY_EACH} tryEach(['entry', 'left', 'right', 'root', 'side', 'late', 'left'], 'boom')\
+         .then(() => out.push(typeof ran));"
+    );
+    assert_eq!(
+        host.run(&mut r, &script),
+        "true,true,true,true,true,true,true,undefined"
+    );
+}
+
+#[test]
+fn deferred_cycle_member_throws_the_error_of_its_root() {
+    let mut sources = FAILED_CYCLE.to_vec();
+    sources.push((
+        "lazy",
+        "import defer * as ns from './left';\
+         try { out.push(ns.left); } catch (error) { out.push(error === boom); }",
+    ));
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    let script = format!("{TRY_EACH} tryEach(['entry', 'lazy'], 'boom');");
+    assert_eq!(host.run(&mut r, &script), "true,true,lazy:fulfilled");
+}
+
+#[test]
+fn self_importing_module_evaluates_once() {
+    let source = "globalThis.runs = (globalThis.runs || 0) + 1;\
+        globalThis.out = [];\
+        export const own = 5;\
+        Promise.all([import('./again'), import('./again')]).then(async ([a, b]) => {\
+          const c = await import('./again');\
+          const d = await import('./again');\
+          out.push(a === b && b === c && c === d, d.own, runs);\
+        }).catch((error) => out.push(String(error)));";
+    let (mut r, mut host) = (realm(), ImportHost::new(&[("again", source)]));
+    host.load(&mut r, "again").expect("module");
+    assert_eq!(host.output(&mut r), "true,5,1");
+    assert_eq!(host.loader.loads_of("again"), 1);
+    let (mut r, mut host) = (realm(), ImportHost::new(&[("again", source)]));
+    assert_eq!(host.run(&mut r, "import('./again');"), "true,5,1");
+}
+
+#[test]
+fn async_generators_settle_yielded_imports_in_order() {
+    for thrown in ["'plain text'", "{ tag: 1 }", "new Error('object')"] {
+        let bad = format!("throw globalThis.boom = {thrown};");
+        let sources = [("good", "export const n = 7;"), ("bad", bad.as_str())];
+        let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+        let script = "globalThis.out = [];\
+            async function* direct() { yield import('./good'); yield import('./bad'); }\
+            async function* awaited() {\
               await Promise.resolve(); yield import('./good');\
               await Promise.resolve(); yield import('./bad');\
+            }\
+            const steps = [direct(), awaited()].flatMap((g) => [g.next(), g.next(), g.next()]);\
+            (async () => {\
+              for (const step of steps) {\
+                try { const { value, done } = await step; out.push(done ? 'done' : value.n); }\
+                catch (error) { out.push(error === boom); }\
+              }\
+            })();";
+        assert_eq!(
+            host.run(&mut r, script),
+            "7,true,done,7,true,done",
+            "{thrown}"
+        );
+    }
+}
+
+#[test]
+fn equal_looking_errors_keep_their_own_identity() {
+    let sources = [
+        ("one", "throw globalThis.first = new Error('same');"),
+        ("two", "throw globalThis.second = new Error('same');"),
+        ("engine", "missing.name;"),
+        (
+            "entry",
+            "await tryEach(['one'], 'first'); await tryEach(['two'], 'second');\
+             await tryEach(['one'], 'first'); await tryEach(['two'], 'second');\
+             const caught = () => import('./engine').catch((error) => error);\
+             const error = await caught();\
+             out.push(error instanceof ReferenceError, error === await caught());",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    r.eval_value(TRY_EACH, &mut host).expect("helper");
+    host.load(&mut r, "entry").expect("entry");
+    assert_eq!(host.output(&mut r), "true,true,true,true,true,true");
+}
+
+#[test]
+fn nested_failures_stay_recorded_for_every_importer() {
+    let sources = [
+        ("bad", "throw globalThis.boom = new Error('nested');"),
+        ("wrap", "import './bad';"),
+        ("first", "await tryEach(['wrap'], 'boom');"),
+        (
+            "entry",
+            "await import('./first'); await tryEach(['bad', 'wrap'], 'boom');",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    r.eval_value(TRY_EACH, &mut host).expect("helper");
+    host.load(&mut r, "entry").expect("entry");
+    host.output(&mut r);
+    let script = "tryEach(['bad', 'wrap'], 'boom');";
+    assert_eq!(host.run(&mut r, script), "true,true,true,true,true");
+}
+
+#[test]
+fn async_siblings_finish_after_a_synchronous_failure() {
+    let sources = [
+        ("slow", "await 0; globalThis.log = 'slow';"),
+        (
+            "parent",
+            "import './slow'; log += '+parent'; export const n = 1;",
+        ),
+        ("bad", "throw globalThis.boom = new Error('sync');"),
+        ("entry", "import './parent'; import './bad';"),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    let script = format!(
+        "{TRY_EACH} tryEach(['entry'], 'boom').then(() => import('./parent'))\
+         .then((ns) => out.push(log, ns.n));"
+    );
+    assert_eq!(host.run(&mut r, &script), "true,slow+parent,1");
+}
+
+#[test]
+fn imported_modules_read_the_active_host_clock() {
+    let slow = "const start = Date.now(); let last = start;\
+        while (last - start < 20) last = Date.now();\
+        export const took = last - start;";
+    let entry = "globalThis.out = []; import('./slow').then((ns) => out.push(ns.took));";
+    let sources = [("slow", slow), ("entry", entry)];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    r.vm.reset_fuel(100_000);
+    host.load(&mut r, "entry").expect("entry");
+    r.vm.reset_fuel(u64::MAX);
+    assert_eq!(host.output(&mut r), "20");
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    r.vm.reset_fuel(100_000);
+    r.eval_value(entry, &mut host).expect("script");
+    r.vm.reset_fuel(u64::MAX);
+    assert_eq!(host.output(&mut r), "20");
+}
 
 fn eval_text_simple(r: &mut Realm, host: &mut dyn HostHooks<Vm>, source: &str) -> String {
     drain_microtasks(&mut r.vm, host, 4096).expect("drain");
@@ -69,6 +299,31 @@ fn dynamic_import_shares_one_evaluated_dependency() {
         eval_text_simple(&mut r, &mut host, "globalThis.sharedRuns"),
         "1"
     );
+}
+
+#[test]
+fn imports_inside_imported_modules_share_one_module_map() {
+    let sources = [
+        (
+            "shared.js",
+            "globalThis.runs = (globalThis.runs || 0) + 1; export const token = {};",
+        ),
+        ("middle.js", "export const found = import('./shared.js');"),
+        (
+            "left.js",
+            "export const found = import('./middle.js').then((middle) => middle.found);",
+        ),
+        ("right.js", "export const found = import('./shared.js');"),
+        (
+            "entry.js",
+            "const sides = await Promise.all([import('./left.js'), import('./right.js')]);\
+             const [a, b] = await Promise.all(sides.map((side) => side.found));\
+             globalThis.out = [a === b, a.token === b.token, runs].join();",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    host.load(&mut r, "entry.js").expect("entry");
+    assert_eq!(eval_text_simple(&mut r, &mut host, "out"), "true,true,1");
 }
 
 #[test]
@@ -293,4 +548,64 @@ fn host_later_resolved_promise_keeps_module_waiting() {
         eval_text_simple(&mut r, &mut host, "globalThis.log.join(',')"),
         "7"
     );
+}
+
+#[test]
+fn functions_resolve_the_variables_of_their_module_once() {
+    let sources = [
+        (
+            "counter.js",
+            "let own=0; export let sum=0; export function bump(){own=own+1; sum=sum+own;}",
+        ),
+        (
+            "entry.js",
+            "import {sum,bump} from './counter.js'; globalThis.run=()=>{for(let i=0;i<10;i++) bump(); return sum;}; run();",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    host.load(&mut r, "entry.js").expect("entry");
+    let before = total(Event::GlobalMiss);
+    assert_eq!(eval_text_simple(&mut r, &mut host, "run()"), "210");
+    assert_eq!(total(Event::GlobalMiss) - before, 1);
+}
+
+/// Every module waits until the ones before it have run, and a deferred one can wait for ever.
+/// Until then only the graph knows its code, and no collection sees the graph.
+#[test]
+fn modules_that_have_not_run_yet_keep_their_code() {
+    fn collect(
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        _this: Value,
+        _args: &[Value],
+    ) -> Result<Value, JsError> {
+        vm.collect_garbage(host);
+        Ok(Value::UNDEFINED)
+    }
+    let sources = [
+        (
+            "first",
+            "churn(); export let a = 1; export const read = () => a; a = await Promise.resolve(2); churn();",
+        ),
+        ("late", "churn(); export const c = (() => 5)();"),
+        (
+            "entry",
+            "import { a, read } from './first'; import defer * as late from './late'; churn();\
+             const own = () => a + read(); out.push(own()); churn(); out.push(late.c, own());",
+        ),
+        (
+            "next",
+            "import { read } from './first'; churn(); out.push(read());",
+        ),
+    ];
+    let (mut r, mut host) = (realm(), ImportHost::new(&sources));
+    let atom = r.vm.intern("collect");
+    let value = r.vm.register_native(atom, collect);
+    r.vm.declare_global(atom, value, true);
+    let churn = "globalThis.out = []; function churn() { collect(); \
+        for (let i = 0; i < 12; i++) new Function('return (() => {})()')(); collect() }";
+    r.eval_value(churn, &mut host).expect("helper");
+    host.load(&mut r, "entry").expect("entry");
+    assert_eq!(host.output(&mut r), "4,5,4");
+    assert_eq!(host.run(&mut r, "churn(); import('./next');"), "4,5,4,2");
 }

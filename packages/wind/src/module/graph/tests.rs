@@ -3,6 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use crate::parser::parse_module_with_proposals;
 type Src = (&'static str, Option<&'static str>, &'static str);
 fn info(src: &str, atoms: &mut AtomTable) -> ModuleStaticInfo {
@@ -32,6 +37,7 @@ fn setup(src: Vec<Src>, entry: &str) -> (ModuleGraph, L, ModuleId) {
 }
 struct H(Vec<ModuleId>, Vec<ModuleId>);
 impl ModuleHost for H {
+    fn execute(&mut self, _: &ModuleGraph, m: ModuleId) -> EvalRes<()> {
         self.0.push(m);
         Ok(())
     }
@@ -177,7 +183,180 @@ fn schedules_top_level_await_and_propagates_errors() {
         g.evaluate(e2, &mut h).unwrap(),
         ModuleStatus::EvaluatingAsync
     );
+    g.async_module_rejected(a2, internal("boom").into());
     assert!(g.evaluate(e2, &mut h).is_err());
+}
+
+#[test]
+fn await_using_marks_module_async_and_eager_under_defer() {
+    let mut atoms = AtomTable::new();
+    let tla = [
+        "await using r = null;",
+        "if (true) { await using r = null; }",
+        "for (await using r of []);",
+        "for (await using r = null; ; ) break;",
+    ];
+    for src in tla {
+        assert!(info(src, &mut atoms).has_tla, "{src}");
+    }
+    let sync = [
+        "using r = null;",
+        "async function f() { await using r = null; }",
+    ];
+    for src in sync {
+        assert!(!info(src, &mut atoms).has_tla, "{src}");
+    }
+    let (g, _, entry) = setup(
+        vec![
+            (
+                "entry",
+                None,
+                r#"import defer * as ns from "d";export{ns};"#,
+            ),
+            ("d", None, "await using r = null;"),
+        ],
+        "entry",
+    );
+    let d = g.lookup_module("d", None).unwrap();
+    g.link(entry).unwrap();
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(
+        g.evaluate(entry, &mut h).unwrap(),
+        ModuleStatus::EvaluatingAsync
+    );
+    assert_eq!(h.1, vec![d]);
+    assert!(h.0.is_empty());
+}
+
+#[test]
+fn class_computed_key_await_marks_module_async() {
+    let mut atoms = AtomTable::new();
+    let tla = [
+        "class C { [await 'k']() {} }",
+        "class C { static get [await 'k']() { return 1; } }",
+        "class C { set [await 'k'](v) {} }",
+        "class C { static [await 'k'] = 1; }",
+        "class C { accessor [await 'k'] = 1; }",
+        "export class C { [await 'k']; }",
+        "export default class { static async *[await 'k']() {} }",
+        "const C = class { [await 'k']() {} };",
+        "{ class C { [`${await 'k'}`]() {} } }",
+        "class C extends class { [await 'k']() {} } {}",
+        "class C { [class { static [await 'k'] = 1; }.name]() {} }",
+    ];
+    for src in tla {
+        assert!(info(src, &mut atoms).has_tla, "{src}");
+    }
+    let sync = [
+        "class C { ['k']() {} static #p = 1; }",
+        "class C { async m() { await 0; } }",
+        "class C { static async [Symbol.iterator]() { await 0; } }",
+        "class C { f = async () => await 0; }",
+        "class C { async m() { class D { [await 0]() {} } } }",
+        "class C { static f = async () => { class D { [await 0]() {} } }; }",
+        "class C { static { (async () => { await 0; })(); } }",
+        "class C { [async () => { await 0; }]() {} }",
+        "class C extends f(async () => { await 0; }) {}",
+    ];
+    for src in sync {
+        assert!(!info(src, &mut atoms).has_tla, "{src}");
+    }
+    let (g, _, entry) = setup(
+        vec![
+            (
+                "entry",
+                None,
+                r#"import defer * as ns from "d";export{ns};"#,
+            ),
+            ("d", None, "export class C { static [await 'k'] = 1; }"),
+        ],
+        "entry",
+    );
+    let d = g.lookup_module("d", None).unwrap();
+    g.link(entry).unwrap();
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(
+        g.evaluate(entry, &mut h).unwrap(),
+        ModuleStatus::EvaluatingAsync
+    );
+    assert_eq!(h.1, vec![d]);
+    assert!(h.0.is_empty());
+}
+
+#[test]
+fn object_key_and_pattern_await_marks_module_async() {
+    let mut atoms = AtomTable::new();
+    let tla = [
+        "({ [await 'k']: 1 });",
+        "export const o = { [await 'k']() {} };",
+        "({ get [await 'k']() { return 1; } });",
+        "({ set [await 'k'](v) {} });",
+        "export default { async *[await 'k']() {} };",
+        "const { [await 'k']: v } = {};",
+        "let [x = await 0] = [];",
+        "var { a = await 0 } = {};",
+        "export const { a: [b = await 0] } = { a: [] };",
+        "const [...[r = await 0]] = [];",
+        "try {} catch ({ [await 'k']: e }) {}",
+        "try {} catch ([e = await 0]) {}",
+        "for (const [x = await 0] of []);",
+        "for (let { [await 'k']: v } in {});",
+        "for (let { a = await 0 } = {}; ; ) break;",
+        "for (var [x = await 0] of []);",
+        "let a; ({ a = await 0 } = {});",
+        "let a; ({ [await 'k']: a } = {});",
+        "let a; for ({ a = await 0 } of []);",
+        "let a; for ({ [await 'k']: a } in {});",
+    ];
+    let missed: Vec<&str> = tla
+        .into_iter()
+        .filter(|src| !info(src, &mut atoms).has_tla)
+        .collect();
+    let sync = [
+        "const k = 'k', { [k]: v = 1, ...r } = {};",
+        "let [x = 0, , ...y] = [];",
+        "try {} catch ({ e = 0 }) {} try {} catch {}",
+        "for (const [x = 0] of []); for (let { [0]: y } in {});",
+        "let a; ({ a = 0, ['k']: a } = {});",
+        "({ async m() { await 0; } });",
+        "({ async [Symbol.iterator]() { const { a = await 0 } = {}; } });",
+        "({ m: async () => await 0, [(async () => await 0)()]: 1 });",
+        "const { a = async () => await 0 } = {};",
+        "const f = async () => { const [x = await 0] = []; };",
+        "async function g() { try {} catch ({ [await 'k']: e }) {} }",
+        "async function h() { for (const [x = await 0] of []); }",
+    ];
+    let flagged: Vec<&str> = sync
+        .into_iter()
+        .filter(|src| info(src, &mut atoms).has_tla)
+        .collect();
+    assert_eq!((missed, flagged), (vec![], vec![]));
+    let entry_src = concat!(
+        "import defer * as o from 'o';",
+        "import defer * as c from 'c';",
+        "import defer * as l from 'l';",
+        "import defer * as n from 'n';",
+    );
+    let (g, _, entry) = setup(
+        vec![
+            ("entry", None, entry_src),
+            ("o", None, "export const o = { [await 'k']: 1 };"),
+            ("c", None, "try { throw []; } catch ([e = await 0]) {}"),
+            ("l", None, "for (const { a = await 0 } of [{}]);"),
+            ("n", None, "const { [Symbol.iterator]: i = 0 } = [];"),
+        ],
+        "entry",
+    );
+    let id = |url| g.lookup_module(url, None).unwrap();
+    let (o, c, l) = (id("o"), id("c"), id("l"));
+    g.link(entry).unwrap();
+    let mut h = H(Vec::new(), Vec::new());
+    assert_eq!(
+        g.evaluate(entry, &mut h).unwrap(),
+        ModuleStatus::EvaluatingAsync
+    );
+    assert_eq!(h.1, vec![o, c, l]);
+    assert!(h.0.is_empty());
 }
 
 #[test]

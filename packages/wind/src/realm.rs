@@ -4,10 +4,14 @@
 
 //! Realm intrinsics, the prebuilt `RealmSnapshot`, and script evaluation.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::vec::Vec;
 
 use crate::builtins::install_bootstrap_realm;
 use crate::error::JsError;
 use crate::host::HostHooks;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::{HostClassIds, Vm};
 
 /// `TypedArrayData::kind` for `Int8Array`.
 pub const TYPED_INT8: u8 = 0;
@@ -36,13 +40,35 @@ pub const TYPED_BIGUINT64: u8 = 11;
 /// `TypedArrayData::kind` sentinel for `DataView` objects.
 pub const TYPED_DATA_VIEW: u8 = 255;
 
+/// The prototype of a kind of built-in iterator and the `next` method it started with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IteratorIds {
+    pub proto: Option<ObjectId>,
+    pub next: Option<ObjectId>,
+}
+
 /// Coupling constants between the VM and its bootstrap realm.
 /// The bootstrap installs core prototypes once; fresh realms clone the snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Intrinsics {
     pub object_proto: Option<ObjectId>,
+    pub object_ctor: Option<ObjectId>,
+    pub object_value_of: Option<ObjectId>,
+    pub object_to_string: Option<ObjectId>,
     pub function_proto: Option<ObjectId>,
+    pub function_call: Option<ObjectId>,
+    pub function_apply: Option<ObjectId>,
+    pub bound_template: Option<ObjectId>,
     pub array_proto: Option<ObjectId>,
+    pub array_ctor: Option<ObjectId>,
+    pub array_to_string: Option<ObjectId>,
+    pub array_join: Option<ObjectId>,
+    pub date_proto: Option<ObjectId>,
+    pub date_ctor: Option<ObjectId>,
+    pub date_to_json: Option<ObjectId>,
+    pub date_to_iso_string: Option<ObjectId>,
+    pub date_value_of: Option<ObjectId>,
+    pub date_to_primitive: Option<ObjectId>,
     pub string_proto: Option<ObjectId>,
     pub number_proto: Option<ObjectId>,
     pub symbol_proto: Option<ObjectId>,
@@ -62,6 +88,7 @@ pub struct Intrinsics {
     pub array_buffer_ctor: Option<ObjectId>,
     pub shared_array_buffer_ctor: Option<ObjectId>,
     pub typed_array_proto: Option<ObjectId>,
+    pub typed_array_length_getter: Option<ObjectId>,
     pub typed_array_protos: [Option<ObjectId>; 12],
     pub typed_array_ctors: [Option<ObjectId>; 12],
     /// `%TypedArray%.prototype[Symbol.iterator]`, which is `values`, not the array one.
@@ -71,12 +98,58 @@ pub struct Intrinsics {
     pub int32_array_proto: Option<ObjectId>,
     pub float64_array_proto: Option<ObjectId>,
     pub data_view_proto: Option<ObjectId>,
+    pub array_values: Option<ObjectId>,
+    pub array_iterator: IteratorIds,
     /// The shape of an array iterator that has only its three hidden fields.
     pub array_iterator_shape: Option<crate::value::ShapeId>,
+    pub map_proto: Option<ObjectId>,
     pub set_proto: Option<ObjectId>,
+    pub weak_map_proto: Option<ObjectId>,
+    pub weak_set_proto: Option<ObjectId>,
+    pub map_ctor: Option<ObjectId>,
+    pub set_ctor: Option<ObjectId>,
+    pub map_entries: Option<ObjectId>,
+    pub set_values: Option<ObjectId>,
+    pub map_iterator: IteratorIds,
+    pub set_iterator: IteratorIds,
+    pub regexp_iterator: IteratorIds,
+    pub generator: IteratorIds,
+    pub generator_return: Option<ObjectId>,
+    pub async_generator: IteratorIds,
+    /// `Iterator.prototype[Symbol.iterator]`, which only returns its receiver. Generators and
+    /// all other built-in iterators inherit it.
+    pub iterator_self: Option<ObjectId>,
+    pub async_iterator_self: Option<ObjectId>,
+    /// The shape of the objects that the `next` methods of built-in iterators return. Shapes are
+    /// never freed, so this needs no root.
+    pub iter_result_shape: Option<ShapeId>,
     pub error_ctor: Option<ObjectId>,
     pub error_stack_getter: Option<ObjectId>,
     pub error_stack_setter: Option<ObjectId>,
+    pub type_error_ctor: Option<ObjectId>,
+    pub error_stack_pair: Option<ObjectId>,
+    pub error_shape: Option<ShapeId>,
+    pub error_msg_shape: Option<ShapeId>,
+    pub error_ctor_shape: Option<ShapeId>,
+    pub error_stack_limit_offset: u16,
+    pub throw_type_error: Option<ObjectId>,
+    pub host_classes: HostClassIds,
+    pub promise: PromiseIntrinsics,
+    pub static_holders: [Option<ObjectId>; 6],
+}
+
+/// The originals that engine code uses whatever the page does to the globals, and that a
+/// promise is compared with to find out whether its protocol was changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PromiseIntrinsics {
+    pub ctor: Option<ObjectId>,
+    pub proto: Option<ObjectId>,
+    pub then: Option<ObjectId>,
+    pub resolve: Option<ObjectId>,
+    pub species: Option<ObjectId>,
+    pub aggregate_error_proto: Option<ObjectId>,
+    pub function_shape: Option<ShapeId>,
+    pub function_index: u32,
 }
 
 impl IteratorIds {
@@ -110,16 +183,53 @@ impl PromiseIntrinsics {
 }
 
 impl Intrinsics {
+    pub(crate) fn is_rooted_static(&self, id: ObjectId) -> bool {
+        self.object_ctor == Some(id)
+            || self.array_ctor == Some(id)
+            || self.promise.ctor == Some(id)
+            || self.static_holders.contains(&Some(id))
+    }
+
+    pub(crate) fn is_rooted_proto(&self, id: ObjectId) -> bool {
+        [
+            self.object_proto,
+            self.array_proto,
+            self.date_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.function_proto,
+            self.regexp_proto,
+            self.data_view_proto,
+            self.array_buffer_proto,
+            self.promise.proto,
+            self.generator.proto,
+        ]
+        .contains(&Some(id))
+    }
+
     /// Visits every intrinsic object id so that the collector keeps all of them alive.
     pub fn visit_roots(&self, visit: &mut impl FnMut(ObjectId)) {
         let Intrinsics {
             object_proto,
+            object_ctor,
+            object_value_of,
+            object_to_string,
             function_proto,
             function_call,
             function_apply,
             bound_template,
             array_proto,
             array_ctor,
+            array_to_string,
+            array_join,
+            date_proto,
+            date_ctor,
+            date_to_json,
+            date_to_iso_string,
+            date_value_of,
+            date_to_primitive,
             string_proto,
             number_proto,
             boolean_proto,
@@ -152,28 +262,55 @@ impl Intrinsics {
             array_iterator_shape: _,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            map_ctor,
+            set_ctor,
             map_entries,
+            set_values,
             map_iterator,
             set_iterator,
+            regexp_iterator,
             generator,
+            generator_return,
+            async_generator,
             iterator_self,
+            async_iterator_self,
             iter_result_shape: _,
             error_ctor,
             error_stack_getter,
             error_stack_setter,
+            type_error_ctor,
+            error_stack_pair,
+            error_shape: _,
+            error_msg_shape: _,
+            error_ctor_shape: _,
+            error_stack_limit_offset: _,
             throw_type_error,
             host_classes,
             promise,
             typed_array_length_getter,
+            static_holders,
         } = *self;
         for id in [
             object_proto,
+            object_ctor,
+            object_value_of,
+            object_to_string,
             function_proto,
             function_call,
             function_apply,
             bound_template,
             array_proto,
             array_ctor,
+            array_to_string,
+            array_join,
+            date_proto,
+            date_ctor,
+            date_to_json,
+            date_to_iso_string,
+            date_value_of,
+            date_to_primitive,
             string_proto,
             typed_array_length_getter,
             number_proto,
@@ -203,11 +340,20 @@ impl Intrinsics {
             array_values,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            map_ctor,
+            set_ctor,
             map_entries,
+            set_values,
             iterator_self,
+            async_iterator_self,
+            generator_return,
             error_ctor,
             error_stack_getter,
             error_stack_setter,
+            type_error_ctor,
+            error_stack_pair,
             throw_type_error,
         ]
         .into_iter()
@@ -228,14 +374,45 @@ impl Intrinsics {
         array_iterator.visit_roots(visit);
         map_iterator.visit_roots(visit);
         set_iterator.visit_roots(visit);
+        regexp_iterator.visit_roots(visit);
         generator.visit_roots(visit);
+        async_generator.visit_roots(visit);
         promise.visit_roots(visit);
+        for id in static_holders.into_iter().flatten() {
+            visit(id);
+        }
     }
 }
 
 struct BootstrapHost;
 
 impl HostHooks<Vm> for BootstrapHost {}
+
+static INTERPRETER_PRIMED: AtomicBool = AtomicBool::new(false);
+
+impl Vm {
+    /// Runs empty `run_u32` entries once per Wasm instance so V8 starts optimizing
+    /// the interpreter loop while bootstrap, host wiring, and parsing run.
+    pub fn prime_interpreter(&mut self) {
+        self.prime_interpreter_with(&INTERPRETER_PRIMED);
+    }
+
+    fn prime_interpreter_with(&mut self, primed: &AtomicBool) -> bool {
+        if !self.frames.is_empty() || primed.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let calls = crate::platform::PRIME_INTERPRETER_CALLS;
+        if calls != 0 {
+            crate::vm::slot::with_slot(self, |vm| {
+                let mut host = BootstrapHost;
+                for _ in 0..calls {
+                    core::hint::black_box(vm.run_bytecode(&mut host));
+                }
+            });
+        }
+        true
+    }
+}
 
 /// Options that control a realm's installed surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -272,6 +449,16 @@ impl Realm {
 
     /// Builds a fresh realm with the given options from a shared snapshot.
     pub fn with_options(options: RealmOptions) -> Result<Self, JsError> {
+        let seen = if options.proposals {
+            &PROPOSALS_REALM_SEEN
+        } else {
+            &DEFAULT_REALM_SEEN
+        };
+        if !seen.swap(true, Ordering::AcqRel) && snapshot_cell(options.proposals).get().is_none() {
+            let mut vm = Vm::new();
+            vm.prime_interpreter();
+            return Self::bootstrap(vm, options);
+        }
         Ok(RealmSnapshot::shared_with(options)?.instantiate_with(options))
     }
 
@@ -287,6 +474,9 @@ impl Realm {
 
     /// Builds a fresh realm directly with the given options.
     pub fn new_unshared_with_options(options: RealmOptions) -> Result<Self, JsError> {
+        Self::bootstrap(Vm::new(), options)
+    }
+
     /// Builds a realm for build-time pre-initialization with fixed atom seed 0.
     /// Call `rekey()` at runtime before executing page scripts.
     pub fn new_for_preinit() -> Result<Self, JsError> {
@@ -298,10 +488,12 @@ impl Realm {
         self.vm.rekey();
     }
 
+    fn bootstrap(mut vm: Vm, options: RealmOptions) -> Result<Self, JsError> {
         vm.proposals = options.proposals;
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
         vm.intrinsics = intrinsics;
+        shrink_snapshot(&mut vm);
         apply_lazy_options(&mut vm, options.lazy);
         Ok(Self { vm, intrinsics })
     }
@@ -323,6 +515,22 @@ pub struct RealmSnapshot {
     intrinsics: Intrinsics,
 }
 
+static SHARED_SNAPSHOT: crate::platform::OnceSlot<Result<RealmSnapshot, JsError>> =
+    crate::platform::OnceSlot::new();
+static SHARED_PROPOSALS_SNAPSHOT: crate::platform::OnceSlot<Result<RealmSnapshot, JsError>> =
+    crate::platform::OnceSlot::new();
+static DEFAULT_REALM_SEEN: AtomicBool = AtomicBool::new(false);
+static PROPOSALS_REALM_SEEN: AtomicBool = AtomicBool::new(false);
+
+fn snapshot_cell(
+    proposals: bool,
+) -> &'static crate::platform::OnceSlot<Result<RealmSnapshot, JsError>> {
+    if proposals {
+        &SHARED_PROPOSALS_SNAPSHOT
+    } else {
+        &SHARED_SNAPSHOT
+    }
+}
 
 impl RealmSnapshot {
     /// Builds a realm snapshot with the bootstrap builtins installed.
@@ -333,6 +541,7 @@ impl RealmSnapshot {
     /// Builds a realm snapshot with the given options.
     pub fn build_with(options: RealmOptions) -> Result<Self, JsError> {
         let mut vm = Vm::new();
+        vm.prime_interpreter();
         vm.proposals = options.proposals;
         let mut host = BootstrapHost;
         let intrinsics = install_bootstrap_realm(&mut vm, &mut host)?;
@@ -348,6 +557,7 @@ impl RealmSnapshot {
 
     /// Returns the cached snapshot for `options`.
     pub fn shared_with(options: RealmOptions) -> Result<&'static Self, JsError> {
+        let cell = snapshot_cell(options.proposals);
         match cell.get_or_init(|| Self::build_with(options)) {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => Err(error.clone()),
@@ -365,6 +575,7 @@ impl RealmSnapshot {
     /// Clones the initialized VM state and applies `options`.
     pub fn instantiate_with(&self, options: RealmOptions) -> Realm {
         let mut vm = self.vm.clone();
+        vm.prime_interpreter();
         vm.proposals = options.proposals;
         apply_lazy_options(&mut vm, options.lazy);
         Realm {
@@ -381,23 +592,33 @@ fn apply_lazy_options(vm: &mut Vm, lazy: crate::compiler::lazy_store::LazyPolicy
     let force = lazy.force;
     if force {
         vm.enable_lazy_compilation_forced();
+    } else if cfg!(feature = "preparse_all") {
+        vm.enable_lazy_compilation(1);
     } else if lazy.min_bytes > 0 {
         vm.enable_lazy_compilation(lazy.min_bytes);
     }
 }
 
 fn shrink_snapshot(vm: &mut Vm) {
+    vm.regs = Vec::new();
+    vm.regs_limit = 0;
     vm.heap.cells.shrink_to_fit();
     vm.heap.page_class.shrink_to_fit();
     vm.globals.shrink_to_fit();
     vm.global_index.shrink_to_fit();
     vm.natives.shrink_to_fit();
     vm.native_objects.shrink_to_fit();
+    vm.proto_cache.reset();
+    crate::vm::name_lists::clear_cached(vm);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "gc_zeal"))]
+    use alloc::format;
+    #[cfg(not(feature = "gc_zeal"))]
+    use alloc::string::{String, ToString};
 
     #[test]
     fn proposals_option_controls_proposal_builtins_and_syntax() {
@@ -486,6 +707,70 @@ mod tests {
             crate::eval_fresh(promises).expect("methods"),
             "false|false|false"
         );
+    }
+
+    #[test]
+    fn a_thread_that_cannot_block_refuses_to_wait() {
+        let mut realm = Realm::new().expect("realm");
+        let source = "(() => { const log = []; const cell = new Int32Array(new SharedArrayBuffer(4)); \
+            const attempt = (f) => { try { log.push(f()) } catch (e) { log.push(e.name) } }; \
+            attempt(() => Atomics.wait(cell, 0, 0, 0)); attempt(() => Atomics.wait(cell, 0, 1, 0)); \
+            attempt(() => Atomics.wait(cell, 9, 0, 0)); attempt(() => Atomics.notify(cell, 0)); \
+            attempt(() => Atomics.waitAsync(cell, 0, 1).value); return log.join() })()";
+        for (can_block, expected) in [
+            (true, "timed-out,not-equal,RangeError,0,not-equal"),
+            (false, "TypeError,TypeError,RangeError,0,not-equal"),
+        ] {
+            realm.vm.can_block = can_block;
+            let value = realm.eval_value(source, &mut crate::DefaultHost);
+            let text = value.expect("eval").as_string().expect("text");
+            let text = realm.vm.heap.strings.to_rust_string_lossy(text);
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn second_realm_is_isolated_from_first_and_snapshot_drops_proto_cache() {
+        let mut host = crate::DefaultHost;
+        let mut first = Realm::new().expect("first");
+        first
+            .eval_value(
+                "Object.prototype.leakedProp = 1; globalThis.leakedGlobal = 2;",
+                &mut host,
+            )
+            .expect("mutate first");
+        let mut second = Realm::new().expect("second");
+        let value = second
+            .eval_value(
+                "typeof Object.prototype.leakedProp + '|' + typeof globalThis.leakedGlobal",
+                &mut host,
+            )
+            .expect("eval second");
+        let text = value.as_string().expect("string");
+        assert_eq!(
+            second.vm.heap.strings.to_rust_string_lossy(text),
+            "undefined|undefined"
+        );
+        second
+            .eval_value(
+                "Object.prototype.secondLeak = 3; globalThis.secondGlobal = 4;",
+                &mut host,
+            )
+            .expect("mutate second");
+        let mut third = Realm::new().expect("third");
+        let value = third
+            .eval_value(
+                "typeof Object.prototype.secondLeak + '|' + typeof globalThis.secondGlobal",
+                &mut host,
+            )
+            .expect("eval third");
+        let text = value.as_string().expect("string");
+        assert_eq!(
+            third.vm.heap.strings.to_rust_string_lossy(text),
+            "undefined|undefined"
+        );
+        let snapshot = RealmSnapshot::build().expect("snapshot");
+        assert!(snapshot.vm.proto_cache.is_empty());
     }
 
     #[test]
@@ -606,6 +891,67 @@ mod tests {
             assert_eq!(got, expected, "boa.{name}");
         }
         assert_eq!(crate::eval_fresh("1 + 1").expect("negative control"), "2");
+    }
+
+    #[test]
+    fn prime_interpreter_leaves_vm_state_unchanged() {
+        let mut realm = Realm::new_unshared().expect("unshared realm");
+        let vm = &mut realm.vm;
+        vm.reset_fuel(10_000);
+        let before = (
+            vm.fuel,
+            vm.heap.gc_count(),
+            vm.tier_up.threshold,
+            vm.tier_up_yields,
+            vm.stack_weight,
+            vm.native_depth,
+            vm.heap.live_bytes(),
+        );
+        let primed = AtomicBool::new(false);
+        assert!(vm.prime_interpreter_with(&primed));
+        assert!(primed.load(Ordering::Relaxed));
+        assert_eq!(
+            (
+                vm.fuel,
+                vm.heap.gc_count(),
+                vm.tier_up.threshold,
+                vm.tier_up_yields,
+                vm.stack_weight,
+                vm.native_depth,
+                vm.heap.live_bytes(),
+            ),
+            before
+        );
+        assert!(!vm.prime_interpreter_with(&primed));
+    }
+
+    #[test]
+    fn prime_interpreter_skips_active_call_stack() {
+        static TEST_FLAG: AtomicBool = AtomicBool::new(false);
+        fn probe(
+            vm: &mut Vm,
+            _host: &mut dyn HostHooks<Vm>,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            assert!(!vm.frames.is_empty());
+            assert!(!vm.prime_interpreter_with(&TEST_FLAG));
+            assert!(!TEST_FLAG.load(Ordering::Relaxed));
+            Ok(Value::from_i32(42))
+        }
+
+        TEST_FLAG.store(false, Ordering::Relaxed);
+        let mut realm = Realm::new_unshared().expect("unshared realm");
+        let atom = realm.vm.atoms.intern("__probePrime");
+        let func = realm.vm.register_native(atom, probe);
+        realm.vm.declare_global(atom, func, true);
+        let value = realm
+            .eval_value("__probePrime()", &mut crate::DefaultHost)
+            .expect("eval");
+        assert_eq!(value.as_i32(), Some(42));
+        assert!(!TEST_FLAG.load(Ordering::Relaxed));
+        assert!(realm.vm.prime_interpreter_with(&TEST_FLAG));
+        assert!(TEST_FLAG.load(Ordering::Relaxed));
     }
 
     #[test]

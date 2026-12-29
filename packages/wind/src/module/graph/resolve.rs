@@ -4,6 +4,10 @@
 
 //! Iterative ResolveExport so long re-export chains do not recurse on the native stack.
 
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::*;
 
 enum Step {

@@ -4,6 +4,9 @@
 
 //! Public linear-memory, string, and construct ABI for zero-crossing embedders.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, Heap};
@@ -23,6 +26,9 @@ impl Heap {
     pub fn elements_i32_raw(&self, id: ElementsId) -> Option<(*const i32, usize)> {
         match self.elements.get(id)? {
             ElementsKind::PackedI32(vec) => Some((vec.as_ptr(), vec.len())),
+            ElementsKind::InlineI32 { len, data } => {
+                Some((data.as_ptr(), usize::from(*len).min(3)))
+            }
             _ => None,
         }
     }
@@ -40,6 +46,20 @@ impl Heap {
     #[inline]
     pub fn alloc_utf16(&mut self, units: &[u16]) -> StringId {
         self.strings.intern_utf16(units)
+    }
+
+    /// Interns UTF-8 text into the string arena without widening mostly-Latin-1 input to UTF-16.
+    /// Long non-ASCII strings stream into compact wide blocks via `StringArena::intern_str`.
+    #[inline]
+    pub fn alloc_str(&mut self, text: &str) -> StringId {
+        self.strings.intern_str(text)
+    }
+
+    /// Takes an owned UTF-8 `String` into the string arena without duplicating buffers >= 4 KiB.
+    /// Short texts keep their inline and static paths; long non-ASCII texts stream in place.
+    #[inline]
+    pub fn alloc_string(&mut self, text: String) -> StringId {
+        self.strings.intern_owned_string(text)
     }
 
     /// Returns the UTF-16 code-unit length of `id`.

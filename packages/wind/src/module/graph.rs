@@ -11,13 +11,21 @@ use crate::parser::ast::{
     AstArena, ExportDecl as Ed, ImportDecl, ImportSpecifier, ModuleExportName as Men,
     ModuleItem as Mi, PatId, PatKind as Pk, PatProp, Program, Range, StmtId, StmtKind as Sk, StrId,
 };
+use crate::value::Value;
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
+use core::cell::{Ref, RefCell};
+use alloc::collections::VecDeque;
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 mod resolve;
 
 type Res<T> = Result<T, JsError>;
 
+type EvalRes<T> = Result<T, EvaluationError>;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
@@ -47,6 +55,7 @@ pub type LocalExportEntry = (String, Atom);
 pub type IndirectExportEntry = (String, usize, ImportName);
 pub type ImportAttribute = (String, String);
 /// Resolved URL and import type, the module map key.
+pub(crate) type ModuleKey = (String, Option<String>);
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ImportName {
@@ -81,6 +90,23 @@ pub struct ResolvedBinding {
 
 pub type LiveBindingTable = HashMap<Atom, ResolvedBinding, FxBuildHasher>;
 
+/// The spec's [[EvaluationError]]: every later importer must reject with this same value.
+/// `thrown` stays empty for engine failures that never became a JavaScript value.
+#[derive(Clone, PartialEq, Debug)]
+pub struct EvaluationError {
+    pub error: JsError,
+    pub thrown: Option<Value>,
+}
+
+impl From<JsError> for EvaluationError {
+    fn from(error: JsError) -> Self {
+        Self {
+            error,
+            thrown: None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CyclicModuleRecord {
     pub id: ModuleId,
@@ -97,6 +123,7 @@ pub struct CyclicModuleRecord {
     pub async_eval_order: Option<u32>,
     pub pending_async_deps: u32,
     pub async_parent_modules: Vec<ModuleId>,
+    pub evaluation_error: Option<EvaluationError>,
 }
 
 pub trait ModuleLoader {
@@ -105,6 +132,7 @@ pub trait ModuleLoader {
 }
 
 pub trait ModuleHost {
+    fn execute(&mut self, g: &ModuleGraph, m: ModuleId) -> Result<(), EvaluationError>;
     fn execute_async(&mut self, g: &ModuleGraph, m: ModuleId);
 }
 
@@ -136,6 +164,7 @@ fn rb(module: ModuleId, binding: BindingName) -> ResolvedBinding {
 #[derive(Debug, Default)]
 struct GraphState {
     records: Vec<CyclicModuleRecord>,
+    cache: HashMap<ModuleKey, ModuleId, FxBuildHasher>,
     next_async_order: u32,
     #[cfg(test)]
     max_id: Option<u32>,
@@ -354,13 +383,17 @@ impl ModuleGraph {
     fn resolve_export_raw(&self, m: ModuleId, name: &str, seen: &mut Seen) -> RawRes {
         resolve::resolve_export_raw(self, m, name, seen)
     }
+    pub fn evaluate(&self, entry: ModuleId, host: &mut impl ModuleHost) -> EvalRes<ModuleStatus> {
         match self.record(entry).status {
             ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => {
+                return self.settled_status(entry);
             }
             ModuleStatus::Linked => {}
+            _ => return Err(internal("Module must be linked before evaluation").into()),
         }
         let mut stack = Vec::new();
         match self.inner_evaluate(entry, &mut stack, 0, host) {
+            Ok(_) => self.settled_status(entry),
             Err(error) => {
                 for id in stack {
                     self.mark_evaluated(id, Some(error.clone()));
@@ -369,16 +402,22 @@ impl ModuleGraph {
             }
         }
     }
+    pub fn ensure_deferred(&self, m: ModuleId, host: &mut impl ModuleHost) -> EvalRes<()> {
         let status = self.record(m).status;
         if status == ModuleStatus::Evaluated {
+            return self.settled_status(m).map(|_| ());
         }
         if status == ModuleStatus::Evaluating || status == ModuleStatus::EvaluatingAsync {
+            return Err(type_error("Cannot access deferred module while evaluating").into());
         }
         if status != ModuleStatus::Linked {
+            return Err(internal("Deferred module must be linked").into());
         }
         let mut seen = Vec::new();
         if !self.ready_for_sync(m, &mut seen) {
+            return Err(type_error("Module cannot be evaluated synchronously").into());
         }
+        self.evaluate(m, host).map(|_| ())
     }
     fn ready_for_sync(&self, m: ModuleId, seen: &mut Vec<ModuleId>) -> bool {
         let mut work = vec![m];
@@ -480,20 +519,30 @@ impl ModuleGraph {
             }
         }
     }
+    fn mark_evaluated(&self, m: ModuleId, error: Option<EvaluationError>) {
         let mut state = self.state.borrow_mut();
         let record = &mut state.records[m.0 as usize];
         record.status = ModuleStatus::Evaluated;
         record.async_module = false;
         record.evaluation_error = error;
     }
+    /// Reads the outcome from the cycle root: a member that finished before its root threw
+    /// has no error of its own, yet importing it must still fail.
+    pub(crate) fn settled_status(&self, m: ModuleId) -> EvalRes<ModuleStatus> {
+        let root = self.record(m).cycle_root.unwrap_or(m);
         let record = self.record(root);
+        match &record.evaluation_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(record.status),
         }
+    }
     fn inner_evaluate(
         &self,
         entry: ModuleId,
         stack: &mut Vec<ModuleId>,
         mut index: u32,
         host: &mut impl ModuleHost,
+    ) -> EvalRes<u32> {
         enum EvalTask {
             Call(ModuleId),
             Child(ModuleId, Vec<ModuleId>, usize),
@@ -577,6 +626,7 @@ impl ModuleGraph {
         }
         Ok(index)
     }
+    fn note_dependency(&self, m: ModuleId, required: ModuleId) -> EvalRes<()> {
         let mut state = self.state.borrow_mut();
         let (status, ancestor, async_module, root) = {
             let record = &state.records[required.0 as usize];
@@ -612,6 +662,7 @@ impl ModuleGraph {
                     state.records[root.0 as usize].async_parent_modules.push(m);
                 }
             }
+            _ => return Err(internal("Unexpected dependency status during evaluation").into()),
         }
         Ok(())
     }
@@ -701,6 +752,7 @@ impl ModuleGraph {
             }
         }
     }
+    pub fn async_module_rejected(&self, m: ModuleId, error: EvaluationError) {
         let mut work = vec![m];
         while let Some(id) = work.pop() {
             if self.record(id).status != ModuleStatus::EvaluatingAsync {

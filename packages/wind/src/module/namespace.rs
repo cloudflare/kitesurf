@@ -4,6 +4,11 @@
 
 //! Module namespace objects: native Rust eager and deferred proxies over live bindings.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, own_entry};
 use crate::builtins::proxy::same_value;
@@ -70,6 +75,7 @@ pub(crate) fn run_chunk(
     chunk: crate::value::ChunkId,
     host: &mut dyn HostHooks<Vm>,
 ) -> Res<Value> {
+    let id = crate::vm::make_closure_value(vm, chunk);
     vm.call_value(Value::from_object(id), Value::UNDEFINED, &[], host)
 }
 
@@ -632,6 +638,7 @@ fn build_namespace_proxy(
 
         let header = ObjHeader::new(ObjectKind::Ordinary);
         let object = vm.heap.alloc_object(SlabClass::Class0, header);
+        let raw = vm.heap.proxies.alloc_raw(ProxyData::new(target, handler));
         let mut patched = vm.heap.header(object);
         patched.kind = ObjectKind::Proxy;
         patched.shape = ShapeId::PROXY;

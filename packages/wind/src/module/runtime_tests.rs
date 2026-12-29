@@ -4,6 +4,10 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::runtime::{
     HOST_HANDLE_BIT, HOST_POOL, HOST_RANGES, HOST_STRIDE, HostPool, ImportProgress, ModuleId,
@@ -17,10 +21,12 @@ use crate::host::{HostHandle, HostHooks, RejectionOp};
 use crate::realm::Realm;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, get_property, set_property};
+use crate::collections::FxHashMap;
 
 type Res<T> = Result<T, JsError>;
 
 #[derive(Default)]
+pub(super) struct Loader {
     sources: FxHashMap<(String, Option<String>), ModuleSource>,
     loads: Vec<(String, Option<String>)>,
 }
@@ -30,11 +36,13 @@ impl Loader {
         self.sources
             .insert((spec.to_owned(), mt.map(str::to_owned)), source);
     }
+    pub(super) fn source(&mut self, spec: &str, text: &str) {
         self.add(spec, None, ModuleSource::Source(text.to_owned()));
     }
     fn typed(&mut self, spec: &str, mt: &str, source: ModuleSource) {
         self.add(spec, Some(mt), source);
     }
+    pub(super) fn loads_of(&self, spec: &str) -> usize {
         self.loads.iter().filter(|(url, _)| url == spec).count()
     }
 }
@@ -66,6 +74,7 @@ impl ModuleSourceLoader for Loader {
     }
 }
 
+pub(super) fn realm() -> Realm {
     Realm::with_proposals().expect("realm")
 }
 
@@ -426,6 +435,7 @@ fn call(vm: &mut Vm, function: Value) -> Value {
         .expect("call")
 }
 
+pub(super) fn as_text(vm: &Vm, value: Value) -> String {
     let id = value.as_string().expect("string value");
     vm.heap.strings.to_rust_string_lossy(id)
 }
@@ -477,6 +487,23 @@ fn typed_module_sources_cache_separately() {
 }
 
 #[test]
+fn import_conversions_keep_active_host() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "const spec = { toString: () => import.meta.resolve('./dep') };\
+        export const url = import.meta.resolve(spec);\
+        export const pending = import(spec);";
+    l.source("dir/main", src);
+    l.source("dir/dep", "export const value = 7;");
+    let ns = load_typed(&mut rt, &mut r, &mut l, "dir/main", None);
+    let url = get(&mut r.vm, ns, "url");
+    assert_eq!(as_text(&r.vm, url), "dir/dep");
+    let pending = get(&mut r.vm, ns, "pending");
+    let (state, dep) = r.vm.promise_state(pending).expect("promise");
+    assert_eq!(state, crate::heap::PromiseState::Fulfilled);
+    assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
+}
+
+#[test]
 fn urls_resolve_after_the_module_has_run() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
     let src = "const { resolve } = import.meta;\
@@ -523,6 +550,7 @@ fn functions_import_relative_to_their_module_after_it_has_run() {
     r.vm.native_objects.push(pending);
     assert_eq!(host.queue[0].referrer.as_deref(), Some("dir/main"));
     drive(&mut rt, &mut r, &mut l, &mut host).expect("the import settles");
+    let (_, dep) = r.vm.promise_state(pending).expect("promise");
     assert_eq!(get(&mut r.vm, dep, "value").as_i32(), Some(7));
 }
 
@@ -625,6 +653,76 @@ fn module_export_namespace_getter_wrapper() {
     assert_eq!(as_text(&r.vm, got), "static-ns");
 }
 
+fn eval_text(r: &mut Realm, source: &str) -> String {
+    let mut host = crate::DefaultHost;
+    crate::builtins::promise::drain_microtasks(&mut r.vm, &mut host, 4096).expect("drain");
+    let value = r.eval_value(source, &mut host).expect("eval");
+    as_text(&r.vm, value)
+}
+
+#[test]
+fn module_using_disposes_active_resources_on_throw() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let src = "globalThis.log = [];\
+        using a = { [Symbol.dispose]() { log.push('a'); } };\
+        using b = { [Symbol.dispose]() { log.push('b'); } };\
+        log.push('body');\
+        if (log.length) throw new RangeError('boom');\
+        using c = { [Symbol.dispose]() { log.push('c'); } };";
+    l.source("entry", src);
+    let error = rt
+        .load_and_evaluate_vm_with_host_typed(&mut r.vm, None, "entry", None, &mut l)
+        .expect_err("module throws");
+    assert_eq!(error.kind, ErrorKind::RangeError);
+    assert_eq!(error.message, "boom");
+    assert_eq!(eval_text(&mut r, "log.join()"), "body,b,a");
+}
+
+#[test]
+fn module_using_rejects_import_with_suppressed_disposal_error() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "sync",
+        "using a = { [Symbol.dispose]() { throw new Error('dispose'); } };\
+        throw new Error('body');",
+    );
+    l.source(
+        "async",
+        "await using a = { async [Symbol.asyncDispose]() { throw new Error('async dispose'); } };\
+        await Promise.reject(new Error('rejected'));",
+    );
+    l.source(
+        "entry",
+        "globalThis.out = {};\
+        const report = (key) => (e) => {\
+          out[key] = [e instanceof SuppressedError, e.error.message, e.suppressed.message].join();\
+        };\
+        import('./sync').then(() => { out.sync = 'fulfilled'; }, report('sync'));\
+        import('./async').then(() => { out.async = 'fulfilled'; }, report('async'));",
+    );
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(
+        eval_text(&mut r, "out.sync + '|' + out.async"),
+        "true,dispose,body|true,async dispose,rejected"
+    );
+}
+
+#[test]
+fn module_await_using_settles_disposal_before_importer_runs() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "dep",
+        "globalThis.log = [];\
+        await using n = null;\
+        await using a = { async [Symbol.asyncDispose]() { await null; log.push('async'); } };\
+        using s = { [Symbol.dispose]() { log.push('sync'); } };\
+        log.push('body');",
+    );
+    l.source("entry", "import './dep'; globalThis.seen = log.join();");
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(eval_text(&mut r, "seen"), "body,sync,async");
+}
+
 #[test]
 fn reclaim_atoms_preserves_live_global_namespace_keys() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
@@ -657,6 +755,7 @@ fn reclaim_atoms_preserves_live_global_namespace_keys() {
     let got = call(&mut r.vm, instance_fn);
     assert_eq!(as_text(&r.vm, got), "static-ns");
 }
+
 #[test]
 fn reclaim_atoms_keeps_module_binding_atoms() {
     let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
@@ -852,7 +951,236 @@ fn namespaces_do_not_use_functions_of_the_page() {
     }
 }
 
+#[test]
+fn module_class_computed_key_await_evaluates_eagerly_under_defer() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "dep",
+        "export class C { static [await Promise.resolve('k')]() { return 'v'; } }\
+        globalThis.order = (globalThis.order || '') + 'dep:' + C.k() + ';';",
+    );
+    l.source(
+        "entry",
+        "import defer * as ns from './dep';\
+        globalThis.order = (globalThis.order || '') + 'entry;';",
+    );
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(eval_text(&mut r, "order"), "dep:v;entry;");
+}
+
+#[test]
+fn module_object_key_and_pattern_await_evaluates_eagerly_under_defer() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    l.source(
+        "obj",
+        "const o = { [await Promise.resolve('k')]: 'v' };\
+        globalThis.order = (globalThis.order || '') + 'obj:' + o.k + ';';",
+    );
+    l.source(
+        "decl",
+        "const { [await 'k']: v, w = await Promise.resolve('d') } = { k: 'v' };\
+        globalThis.order = (globalThis.order || '') + 'decl:' + v + w + ';';",
+    );
+    l.source(
+        "catch",
+        "try { throw {}; } catch ({ e = await Promise.resolve('c') }) {\
+        globalThis.order = (globalThis.order || '') + 'catch:' + e + ';'; }",
+    );
+    l.source(
+        "loop",
+        "for (const [x = await Promise.resolve('l')] of [[]]) {\
+        globalThis.order = (globalThis.order || '') + 'loop:' + x + ';'; }",
+    );
+    l.source(
+        "plain",
+        "const { a = 'p' } = {}; globalThis.order = (globalThis.order || '') + a;",
+    );
+    l.source(
+        "entry",
+        "import defer * as a from './obj'; import defer * as b from './decl';\
+        import defer * as c from './catch'; import defer * as d from './loop';\
+        import defer * as e from './plain';\
+        globalThis.order = (globalThis.order || '') + 'entry;';",
+    );
+    load_typed(&mut rt, &mut r, &mut l, "entry", None);
+    assert_eq!(
+        eval_text(&mut r, "order"),
         "obj:v;catch:c;loop:l;decl:vd;entry;"
+    );
+}
+
+fn default_export(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    l: &mut Loader,
+    index: usize,
+    src: &str,
+    probe: &str,
+) -> String {
+    let url = format!("default{index}");
+    let text = format!(
+        "globalThis.out = 'not run'; export default {src};\n\
+        import('./{url}').then((ns) => {{ const d = ns.default; out = String({probe}); }},\
+        (e) => {{ out = 'error ' + e; }});"
+    );
+    l.source(&url, &text);
+    load_typed(rt, r, l, &url, None);
+    eval_text(r, "out")
+}
+
+#[test]
+fn anonymous_default_exports_are_named_default() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let cases = [
+        (
+            "class { valueOf() { return 45; } }",
+            "d.name + new d().valueOf()",
+            "default45",
+        ),
+        (
+            "(class { valueOf() { return 45; } })",
+            "d.name + new d().valueOf()",
+            "default45",
+        ),
+        (
+            "(function () { return 99; })",
+            "d.name + ':' + d()",
+            "default:99",
+        ),
+        (
+            "(function* () { return 24601; })",
+            "d.name + d().next().value",
+            "default24601",
+        ),
+        (
+            "(() => 1)",
+            "d.name + ':' + d() + ':' + typeof d",
+            "default:1:function",
+        ),
+        (
+            "(async function () {})",
+            "d.name + ':' + (d() instanceof Promise)",
+            "default:true",
+        ),
+        (
+            "class { static x = this.name; }",
+            "d.name + ':' + d.x",
+            "default:default",
+        ),
+        (
+            "(class { static x = this.name; })",
+            "d.name + ':' + d.x",
+            "default:default",
+        ),
+    ];
+    let mut got = Vec::new();
+    for (index, (src, probe, _)) in cases.iter().enumerate() {
+        got.push(default_export(&mut rt, &mut r, &mut l, index, src, probe));
+    }
+    let want: Vec<&str> = cases.iter().map(|case| case.2).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn default_exports_keep_explicit_and_static_names() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let cases = [
+        ("class cName {}", "cName"),
+        ("(class cName {})", "cName"),
+        ("(function fName() {})", "fName"),
+        ("(function* gName() {})", "gName"),
+        ("function fName() {}", "fName"),
+        ("class { static name() { return 'm'; } }", "m"),
+        ("(class { static name() { return 'm'; } })", "m"),
+        ("class { static ['name']() { return 'c'; } }", "c"),
+        ("(class { static ['name']() { return 'c'; } })", "c"),
+        ("(class cName { static name() { return 'm'; } })", "m"),
+        ("class { static name = 'f'; }", "f"),
+        ("(class { static name = 'f'; })", "f"),
+        ("(0, function () {})", ""),
+    ];
+    let probe = "typeof d.name === 'function' ? d.name() : d.name";
+    let mut got = Vec::new();
+    for (index, (src, _)) in cases.iter().enumerate() {
+        got.push(default_export(&mut rt, &mut r, &mut l, index, src, probe));
+    }
+    let want: Vec<&str> = cases.iter().map(|case| case.1).collect();
+    assert_eq!(got, want);
+}
+
+fn hoisted_default(
+    rt: &mut ModuleRuntime,
+    r: &mut Realm,
+    l: &mut Loader,
+    index: usize,
+    decl: &str,
+    probe: &str,
+) -> String {
+    let url = format!("hoisted{index}");
+    let text = format!(
+        "import d from './{url}'; globalThis.out = 'not run'; let early;\
+        try {{ early = String({probe}); }} catch (e) {{ early = 'error ' + e; }}\n\
+        export default {decl}\n\
+        import('./{url}').then((ns) => {{ out = early + '|' + (ns.default === d); }},\
+        (e) => {{ out = 'error ' + e; }});"
+    );
+    l.source(&url, &text);
+    load_typed(rt, r, l, &url, None);
+    eval_text(r, "out")
+}
+
+#[test]
+fn hoisted_default_functions_are_named_before_evaluation() {
+    let (mut r, mut l, mut rt) = (realm(), Loader::default(), ModuleRuntime::new());
+    let cases = [
+        (
+            "function () { return 7; }",
+            "d.name + ':' + d()",
+            "default:7|true",
+        ),
+        (
+            "function* () { yield 8; }",
+            "d.name + ':' + d().next().value",
+            "default:8|true",
+        ),
+        (
+            "async function () {}",
+            "d.name + ':' + (d() instanceof Promise)",
+            "default:true|true",
+        ),
+        (
+            "async function* () {}",
+            "d.name + ':' + typeof d().next",
+            "default:function|true",
+        ),
+        (
+            "function fName() { return 7; }",
+            "d.name + ':' + d()",
+            "fName:7|true",
+        ),
+        (
+            "function* gName() {}",
+            "d.name + ':' + typeof d",
+            "gName:function|true",
+        ),
+        (
+            "async function aName() {}",
+            "d.name + ':' + typeof d",
+            "aName:function|true",
+        ),
+        (
+            "async function* agName() {}",
+            "d.name + ':' + typeof d",
+            "agName:function|true",
+        ),
+    ];
+    let mut got = Vec::new();
+    for (index, (decl, probe, _)) in cases.iter().enumerate() {
+        got.push(hoisted_default(&mut rt, &mut r, &mut l, index, decl, probe));
+    }
+    let want: Vec<&str> = cases.iter().map(|case| case.2).collect();
+    assert_eq!(got, want);
+}
 
 #[test]
 fn module_link_uses_the_active_host_with_a_host_backed_global() {
@@ -893,7 +1221,9 @@ fn module_function_to_string_returns_source() {
     let class = get(&mut r.vm, ns, "default");
     let id = class
         .as_object()
+        .and_then(|id| crate::vm::upvalue::closure_chunk(r.vm.heap.header(id)))
         .expect("a class");
+    let text = r.vm.chunk_source_text(id);
     assert_eq!(text, Some("class { x = 1 }"));
 }
 
@@ -1092,6 +1422,7 @@ fn dropped_runtime_returns_its_range_to_the_pool() {
     let raw = rt.push_deferred_helper(ModuleId(0)).expect("helper");
     let slot = (raw & !HOST_HANDLE_BIT) / HOST_STRIDE;
     drop(rt);
+    assert!(HOST_POOL.with_mut(|pool| pool.free.contains(&slot)));
 }
 
 #[test]

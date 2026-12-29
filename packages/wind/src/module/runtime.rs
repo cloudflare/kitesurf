@@ -4,6 +4,8 @@
 
 //! ES module runtime: source, JSON, and text evaluation with live namespace
 //! objects, `import.meta`, and dynamic `import()` helpers.
+mod eval_host;
+use eval_host::{EvalHost, eval_hooks};
 
 use crate::atom::Atom;
 use crate::builtins::json_codec::json_parse_into_heap;
@@ -14,9 +16,12 @@ use crate::builtins::promise::{
 };
 use crate::builtins::sval;
 use crate::error::{ErrorKind, JsError};
+use crate::heap::{ObjHeader, ObjectKind, PromiseState, SlabClass};
+use crate::host::{HostHandle, HostHooks};
 use crate::shape::PropertyFlags;
 pub use crate::module::graph::ModuleId;
 use crate::module::graph::{
+    BindingName, EvaluationError, ModuleGraph, ModuleKey, ModuleLoader, ModuleRequest,
     ModuleStaticInfo, ModuleStatus,
 };
 use crate::module::host_namespace::{prepare_namespace, register_live_exports};
@@ -31,6 +36,12 @@ use crate::realm::{Intrinsics, Realm};
 use crate::value::{ChunkId, Value};
 use crate::SmallMap;
 use crate::vm::{Vm, get_property};
+use crate::collections::{FxHashMap, FxHashSet};
+use core::sync::atomic::{AtomicU32, Ordering};
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
 type Res<T> = Result<T, JsError>;
 
 pub(super) const HOST_STRIDE: u32 = 1 << 16;
@@ -67,14 +78,22 @@ impl HostPool {
     }
 }
 /// Tracks which handle ranges live runtimes own, so ranges never overlap and are reused.
+pub(super) static HOST_POOL: crate::platform::SharedSlot<HostPool> =
+    crate::platform::SharedSlot::new(HostPool {
+        free: Vec::new(),
+        next: 0,
+    });
 
 fn alloc_host_base() -> Res<u32> {
+    let slot = HOST_POOL
+        .with_mut(HostPool::alloc)
         .ok_or_else(|| internal("module host range pool exhausted"))?;
     Ok((slot * HOST_STRIDE) | HOST_HANDLE_BIT)
 }
 
 fn free_host_base(base: u32) {
     let slot = (base & !HOST_HANDLE_BIT) / HOST_STRIDE;
+    HOST_POOL.with_mut(|pool| pool.free.push(slot));
 }
 
 pub(super) fn deferred_helper_id(helpers: &[ModuleId], base: u32, raw: u32) -> Option<ModuleId> {
@@ -238,6 +257,7 @@ fn prepare_module(
         (ModuleSource::Json(text), _) => {
             let base = vm.enter_roots();
             let parsed = json_parse_into_heap(
+                &crate::names::from_text(&text),
                 &mut vm.heap,
                 &mut vm.atoms,
                 intrinsics.object_proto,
@@ -283,6 +303,7 @@ fn prepare_module(
     }
 }
 
+type Prepared = FxHashMap<ModuleKey, PreparedModule>;
 type Modules = FxHashMap<ModuleId, ModuleKind>;
 type Loader<'a> = &'a mut dyn ModuleSourceLoader;
 type ModulePlan = (FxHashMap<Atom, Atom>, Vec<(Atom, bool)>);
@@ -316,6 +337,15 @@ impl ModuleLoader for GraphLoader<'_, '_> {
     }
 }
 
+/// Hands the recorded value to the caller through the VM, which matches it by error.
+/// A `JsError` cannot carry it, and two modules may throw errors that compare equal.
+fn raise(vm: &mut Vm, failure: EvaluationError) -> JsError {
+    if let Some(value) = failure.thrown {
+        vm.record_thrown_value(failure.error.clone(), value);
+    }
+    failure.error
+}
+
 pub fn take_thrown_value(vm: &mut Vm, error: &JsError) -> Option<Value> {
     vm.take_thrown_value(error)
 }
@@ -345,9 +375,15 @@ fn promise_from_value(
 }
 
 fn settle_import(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, outcome: Res<Value>) -> Value {
+    match outcome {
         Ok(namespace) => promise_from_value(vm, host, namespace, true),
+        Err(error) => {
             let reason = error_value(vm, &error);
             promise_from_value(vm, host, reason, false)
+        }
+    }
+}
+
 fn unroot_promise(vm: &mut Vm, promise: Value) {
     if let Some(index) = vm
         .native_objects
@@ -455,7 +491,10 @@ impl ModuleRuntime {
     }
 
     pub fn start_import<'h>(
+        &mut self,
+        vm: &mut Vm,
         mut host: Option<&mut (dyn HostHooks<Vm> + 'h)>,
+        loader: &mut dyn ModuleSourceLoader,
         url: &str,
         module_type: Option<&str>,
     ) -> Res<ModuleId> {
@@ -547,10 +586,17 @@ impl ModuleRuntime {
                     ));
                     continue;
                 }
+                match vm.promise_state(promise) {
+                    Some((PromiseState::Fulfilled, _)) => {
                         self.pending_async.remove(index);
                         unroot_promise(vm, promise);
                         settled.push((module, Ok(())));
                     }
+                    Some((PromiseState::Rejected, reason)) => {
+                        let host_ref: &mut dyn HostHooks<Vm> = match host.as_deref_mut() {
+                            Some(host) => host,
+                            None => &mut crate::DefaultHost,
+                        };
                         let failure = rejection_failure(vm, host_ref, reason);
                         self.pending_async.remove(index);
                         unroot_promise(vm, promise);
@@ -602,6 +648,7 @@ impl ModuleRuntime {
                     .map(|&(_, promise)| promise)
                     .collect(),
             )),
+        }
     }
 
     fn load_and_wait<'h>(
