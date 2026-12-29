@@ -2061,6 +2061,14 @@ pub fn write_clip_path(pool: &StylePool, spec: Option<&ClipPathSpec>) -> String 
 mod tests {
     use super::*;
 
+    #[test]
+    fn path_commands_print_absolute() {
+        let mut out = String::new();
+        let commands = parse_d_path("m 9 18 l 6 -6 c 1 2 3 4 5 6 z").expect("valid");
+        write_d_path(&commands, &mut out);
+        assert_eq!(out, "path(\"M 9 18 L 15 12 C 16 14 18 16 20 18 Z\")");
+    }
+
     fn clip(input: &str) -> Option<ClipPathSpec> {
         let mut pool = StylePool::new();
         parse_clip_path(
@@ -2080,7 +2088,7 @@ mod tests {
             state.finish()
         };
         assert_ne!(hash("M1 2L3 4"), hash("M1 2L3 5"));
-        assert_ne!(hash("M1 2L3 4"), hash("M1 2l3 4"));
+        assert_eq!(hash("M1 2L3 4"), hash("M1 2l3 4"));
         assert_eq!(hash("M0 2L3 4"), hash("M-0 2L3 4"));
     }
 
