@@ -249,9 +249,9 @@ impl NodeLog {
         self.seen.contains(node)
     }
 
+    /// Drop every id and its storage, which a theme switch of a large page makes megabytes.
     pub(crate) fn clear(&mut self) {
-        self.order.clear();
-        self.seen.clear();
+        *self = Self::default();
     }
 }
 

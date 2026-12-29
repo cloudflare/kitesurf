@@ -728,16 +728,17 @@ fn clear_damaged_nodes(doc: &mut WaveDoc) {
 /// Where the page changed, if all that did is a restyle or repaint of nodes that are listed. Their
 /// lists have no limit, because one rect takes the place of any number of nodes.
 fn changed_area(doc: &mut WaveDoc, flags: Damage, is_list_complete: bool) -> DamageArea {
-    let restyled = doc.last_resolve_paint_nodes.iter();
-    let nodes: Vec<NodeId> = restyled.chain(&doc.repainted_nodes).copied().collect();
+    let restyled = &doc.last_resolve_paint_nodes;
+    let is_empty = restyled.is_empty() && doc.repainted_nodes.is_empty();
     // The ticks of an animation leave no flags, whatever they change.
     // Only the lists tell that there were any.
-    if flags.is_empty() && is_list_complete && nodes.is_empty() {
+    if flags.is_empty() && is_list_complete && is_empty {
         return DamageArea::Nothing;
     }
-    if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || nodes.is_empty() {
+    if flags | Damage::PAINT != Damage::PAINT || !is_list_complete || is_empty {
         return DamageArea::WholePage;
     }
+    let nodes: Vec<NodeId> = restyled.iter().chain(&doc.repainted_nodes).copied().collect();
     let (are_fields, has_evicted) = doc.layout.with_view(&doc.dom, |view| {
         (
             nodes.iter().all(|&node| view.has_field(node)),
