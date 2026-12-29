@@ -13,7 +13,7 @@ use crate::hash::TextMap;
 
 use crate::ascii::eq_ci;
 use crate::computed::types::canon_f32;
-use self::GridTrackBreadth::{Auto, Calc, Fr, MaxContent, MinContent, Pct, Px};
+use self::GridTrackBreadth::{Auto, Calc, Expr, Fr, MaxContent, MinContent, Pct, Px};
 use crate::limits::StyleLimits;
 use crate::syntax::tokenizer::with_tokens;
 use crate::syntax::{unescape_css, Token, TokenKind};
@@ -42,7 +42,7 @@ pub enum GridTrackBreadth {
 pub enum TrackLength {
     Px(f32),
     Pct(f32),
-    Calc(f32, f32),
+    Calc { px: f32, pct: f32 },
     Expr(Box<CalcNode>),
 }
 
