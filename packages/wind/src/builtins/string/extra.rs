@@ -396,6 +396,14 @@ fn split_multi_byte_latin1(
     }
     vm.charge_work(u64::from(input_len) + 1)?;
     let share = mark_split_seen(vm, input, sep, lim);
+    #[cfg(feature = "gc_zeal")]
+    let root_base = {
+        let base = vm.enter_roots();
+        vm.root_temp(sv(input));
+        vm.root_temp(sv(sep));
+        base
+    };
+    let holder = alloc_shared_owner_empty(vm);
     let target = (lim as usize).min(starts.len().saturating_add(1));
     let mut parts = string_ops::BudgetedArrayBuilder::with_capacity(target, lim as usize)?;
     let mut from = 0u32;
@@ -408,14 +416,6 @@ fn split_multi_byte_latin1(
     }
     let parts = parts.into_vec();
     vm.charge_work(parts.len() as u64)?;
-    #[cfg(feature = "gc_zeal")]
-    let root_base = {
-        let base = vm.enter_roots();
-        vm.root_temp(sv(input));
-        vm.root_temp(sv(sep));
-        base
-    };
-    let holder = alloc_shared_owner_empty(vm);
     let (array, shared) = finish_split_array(vm, holder, parts, share);
     if let Some((owner, elements)) = shared {
         insert_split(vm, input, sep, lim, owner, elements);
@@ -456,7 +456,6 @@ fn split_single_byte_inner(
     lim: u32,
 ) -> Value {
     let share = mark_split_seen(vm, input, sep, lim);
-    let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
     #[cfg(feature = "gc_zeal")]
     let root_base = {
         let base = vm.enter_roots();
@@ -465,6 +464,7 @@ fn split_single_byte_inner(
         base
     };
     let holder = alloc_shared_owner_empty(vm);
+    let parts = string_ops::split_flat_byte(&mut vm.heap, input, needle, lim as usize);
     let (array, shared) = finish_split_array(vm, holder, parts, share);
     if let Some((owner, elements)) = shared {
         insert_split(vm, input, sep, lim, owner, elements);
@@ -609,8 +609,8 @@ fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
         }
         vm.charge_work(u64::from(vm.heap.strings.len(input)))?;
         let share = cacheable && mark_split_seen(vm, input, separator_id, lim);
-        let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
         let holder = alloc_shared_owner_empty(vm);
+        let parts = string_ops::split_str(&mut vm.heap, input, Some(separator_id), lim as usize);
         vm.charge_work(parts.len() as u64)?;
         let (array, shared) = finish_split_array(vm, holder, parts, share);
         if let Some((owner, elements)) = shared {
