@@ -467,7 +467,8 @@ fn the_ticks_of_an_animation_have_an_area_although_they_leave_no_damage() {
     // With one of its own, it keeps one when the animation ends.
     let base = "#x{background:#0f0;transform:translate(0)}";
     for name in ["fade", "slide"] {
-        let rules = format!("{keyframes}{base}#x{{animation:{name} 2s linear}}");
+        // `page` runs on the real clock, and a slow machine must not reach the end in there.
+        let rules = format!("{keyframes}{base}#x{{animation:{name} 2000s linear}}");
         let dom = page(&rules, "<div id=x></div>");
         // Only the test moves the clock, or drawing a frame would do so too.
         // The resolves in `page` started the animation.
@@ -478,11 +479,11 @@ fn the_ticks_of_an_animation_have_an_area_although_they_leave_no_damage() {
             doc.resolve_layout(now);
         };
         let running = frames(&dom, 0, |_| {
-            tick(0.5);
-            tick(0.5);
+            tick(500.0);
+            tick(500.0);
         });
         assert_covers(name, &running, 0, 0.05);
-        let ended = frames(&dom, 0, |_| tick(2.0));
+        let ended = frames(&dom, 0, |_| tick(2000.0));
         assert_covers(&format!("the end of {name}"), &ended, 0, 0.05);
         let idle = frames(&dom, 0, |_| tick(1.0));
         assert_eq!(idle.area, serde_json::json!([]), "{name}");
