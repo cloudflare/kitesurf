@@ -5,13 +5,14 @@
 // Shared V8 prototypes reachable through the bridge must not expose cross-origin bytes or let
 // page code intercept engine methods.
 
+import { expect, test } from "./harness";
+
 test("engine code runs a page-replaced TextDecoder.prototype.decode", async ({ page }) => {
   await page.goto("http://localhost:8787/__fixtures/policy-doc.html?body=", {
     waitUntil: "load",
     timeout: 30_000,
   });
   let crashed = null;
-  let hits = null;
   try {
     await page.evaluate(`(() => {
       const orig = TextDecoder.prototype.decode;
@@ -44,13 +45,10 @@ test("engine code runs a page-replaced TextDecoder.prototype.decode", async ({ p
       return 0;
     })()`);
     await new Promise((resolve) => setTimeout(resolve, 3000));
-    hits = await page.evaluate(
-      `(() => ({ count: globalThis.__ksTd.length, seen: globalThis.__ksTd }))()`,
-    );
+    await page.evaluate(`globalThis.__ksTd.length`);
   } catch (err) {
     crashed = String(err);
   }
-  console.log("KS_TEXTDECODER " + JSON.stringify({ crashed, hits }));
   expect(crashed).toBe(null);
 }, 60_000);
 
@@ -73,7 +71,7 @@ test("main-frame navigation to another origin clears shared prototype changes", 
     marker: Response.prototype.__ksNavMarker === undefined ? "absent" : "present",
     text: "ok",
   }))()`);
-  console.log("KS_NAV " + JSON.stringify({ before, after }));
+  expect(before).toBe("before");
   expect(after).toEqual({ marker: "absent", text: "ok" });
 }, 60_000);
 
@@ -104,7 +102,7 @@ test("two pages in one browser session do not share prototype changes", async ({
     const firstSees = await page.evaluate(`(() => ({
       response: Response.prototype.__ksTabMarker2 === undefined ? "absent" : "present",
     }))()`);
-    console.log("KS_TABS " + JSON.stringify({ first, secondSees, firstSees }));
+    expect(first).toEqual({ response: "one", blob: "one" });
     expect(secondSees).toEqual({ response: "absent", blob: "absent" });
     expect(firstSees).toEqual({ response: "absent" });
   } finally {
@@ -251,7 +249,7 @@ test("no platform recorder receives cross-origin bytes or headers, and the page 
     waitUntil: "load",
     timeout: 30_000,
   });
-  const install = await page.evaluate(INSTALL_ALL_RECORDERS);
+  await page.evaluate(INSTALL_ALL_RECORDERS);
   await page.evaluate(`(() => {
     const cross = "http://127.0.0.1:8787";
     const img = document.createElement("img");
@@ -293,8 +291,6 @@ test("no platform recorder receives cross-origin bytes or headers, and the page 
       works: document.body !== null && 1 + 1 === 2,
     };
   })()`);
-  console.log("KS_ALL_INSTALL " + JSON.stringify(install));
-  console.log("KS_ALL_OUT " + JSON.stringify(out));
   const parsed = out as { records: { hook: string; detail: unknown }[]; works: boolean };
   const crossOriginBytes = parsed.records.filter((r) => {
     const detail = JSON.stringify(r.detail);
@@ -302,7 +298,6 @@ test("no platform recorder receives cross-origin bytes or headers, and the page 
       detail,
     );
   });
-  console.log("KS_ALL_CROSS_ORIGIN " + JSON.stringify(crossOriginBytes));
   expect(parsed.works).toBe(true);
   expect(crossOriginBytes).toEqual([]);
 }, 60_000);
