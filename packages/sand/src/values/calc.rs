@@ -110,6 +110,10 @@ pub enum LengthUnit {
     Ex,
     Ic,
     Cap,
+    Rex,
+    Rch,
+    Ric,
+    Rcap,
     Lh,
     Rlh,
     Cqw,
@@ -1002,6 +1006,10 @@ ci_lookup!(
         EX = "ex" => Ex,
         IC = "ic" => Ic,
         CAP = "cap" => Cap,
+        REX = "rex" => Rex,
+        RCH = "rch" => Rch,
+        RIC = "ric" => Ric,
+        RCAP = "rcap" => Rcap,
         LH = "lh" => Lh,
         RLH = "rlh" => Rlh,
         CQW = "cqw" => Cqw,
@@ -1025,6 +1033,11 @@ fn zoom_value(value: f64, ctx: &EvalContext) -> f64 {
     } else {
         value * f64::from(ctx.zoom)
     }
+}
+
+#[inline]
+fn root_ratio(ratio: f32, ctx: &EvalContext) -> f64 {
+    zoom_value(f64::from(ctx.root_font_size) * f64::from(ratio), ctx)
 }
 
 #[inline]
@@ -1066,6 +1079,10 @@ fn unit_px_relative(unit: LengthUnit, ctx: &EvalContext) -> f64 {
         Ex => font * f64::from(ctx.ex_ratio),
         Ic => font * f64::from(ctx.ic_ratio),
         Cap => font * f64::from(ctx.cap_ratio),
+        Rex => root_ratio(ctx.ex_ratio, ctx),
+        Rch => root_ratio(ctx.ch_ratio, ctx),
+        Ric => root_ratio(ctx.ic_ratio, ctx),
+        Rcap => root_ratio(ctx.cap_ratio, ctx),
         Lh => f64::from(ctx.line_height),
         Rlh => zoom_value(f64::from(ctx.root_line_height), ctx),
         Cqw => cqw,
@@ -3533,6 +3550,36 @@ mod tests {
             assert_eq!(parse_keyword_tok(input), None, "{input:?}");
             assert_eq!(AnchorSideKeyword::parse(input), None, "{input:?}");
             assert_eq!(AnchorSizeKeyword::parse(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn root_font_units_use_root_font_size_and_ratio() {
+        let limits = StyleLimits::default();
+        let ctx = EvalContext {
+            font_size: 20.0,
+            root_font_size: 40.0,
+            ch_ratio: 0.5,
+            ex_ratio: 0.4,
+            ic_ratio: 1.0,
+            cap_ratio: 0.7,
+            zoom: 2.0,
+            ..EvalContext::default()
+        };
+        for (input, px) in [
+            ("1rch", 40.0),
+            ("1rex", 32.0),
+            ("1ric", 80.0),
+            ("1rcap", 56.0),
+            ("2rch", 80.0),
+            ("1ch", 10.0),
+            ("1ex", 8.0),
+        ] {
+            assert_eq!(
+                parse_length_or_pct(input, &ctx, &limits),
+                Some(ResolvedLengthPct::Px(px)),
+                "{input}"
+            );
         }
     }
 
