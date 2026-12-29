@@ -245,8 +245,24 @@ impl LayoutCache {
         }
     }
 
+    /// Drop the layouts whose fragments are gone, checking only the boxes of the freed fragments.
+    /// Their ids belong to other boxes next, and a reuse would copy one of those.
+    pub(crate) fn forget_freed(&mut self, freed: &FxHashSet<FragmentId>, boxes: &[BoxId]) {
+        for &box_id in boxes {
+            let is_freed = self.last.get(box_id).is_some_and(|entry| {
+                #[cfg(test)]
+                crate::fragment_visits::visit_some(entry.prev_frag_id);
+                entry.prev_frag_id.is_some_and(|id| freed.contains(&id))
+            });
+            if is_freed {
+                self.last.remove(box_id);
+            }
+        }
+    }
+
     /// Drop the layouts whose fragments are gone. Their ids belong to other boxes next, and a reuse
     /// would copy one of those.
+    #[cfg(test)]
     pub(crate) fn forget_fragments(&mut self, freed: &FxHashSet<FragmentId>) {
         rename_fragments(&mut self.last, |id| (!freed.contains(&id)).then_some(id));
     }

@@ -12,12 +12,12 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{
-    follow, needs_stand_in, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
-    FragmentTree, LineBox, LineItem, SlotKind, PartialLines, NO_RARE,
+    follow, needs_stand_in, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentMark,
+    FragmentPayload, FragmentTree, LineBox, LineItem, SlotKind, PartialLines, NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
-use crate::{BoxId, FragmentId};
+use crate::{BoxId, DenseBits, FragmentId};
 
 type Replaced = FxHashMap<FragmentId, Option<FragmentId>>;
 
@@ -292,9 +292,16 @@ impl FragmentTree {
     /// Free the fragments that reshaping took out of the tree, and move the rest of the lines and
     /// cold fields together. Returns the freed ids. No `FragmentMark` stays valid.
     pub(crate) fn compact(&mut self, backup: &mut RoundBackup) -> FxHashSet<FragmentId> {
+        let mut move_lines = self.line_epoch != self.lines_epoch || self.has_dead_lines();
+        let mut moved_rare = self.rare_changed.is_some();
         let replaced = std::mem::take(&mut self.replaced);
+        let mut gone = DenseBits::default();
+        for &id in replaced.keys() {
+            gone.insert(id.index());
+        }
         self.line_epoch = self.line_epoch.wrapping_add(1);
         self.drop_undo_log();
+        self.freed_boxes.clear();
         let freed = if replaced.is_empty() {
             FxHashSet::default()
         } else {
@@ -305,19 +312,30 @@ impl FragmentTree {
             if let Some(index) = index.as_mut() {
                 index.forget(replaced.keys().copied());
             }
-            self.settle_lookups(&replaced);
+            self.settle_lookups(&replaced, &gone);
             for &id in replaced.keys() {
+                if let Some(fragment) = self.get(id) {
+                    move_lines |= matches!(fragment.payload(), FragmentPayload::LineRange { .. });
+                    moved_rare |= fragment.rare_idx != NO_RARE;
+                }
                 self.free_replaced(id);
                 backup.forget(id);
             }
-            self.alloc_order.retain(|id| !replaced.contains_key(id));
-            self.move_rare_together();
+            self.alloc_order.retain(|id| !gone.contains(id.index()));
+            if moved_rare {
+                self.move_rare_together();
+            }
             if let Some(index) = index {
                 self.child_index = std::cell::OnceCell::from(index);
             }
             replaced.into_keys().collect()
         };
-        self.move_lines_together(backup);
+        if move_lines {
+            self.move_lines_together(backup);
+        } else {
+            self.shrink_text();
+        }
+        self.lines_epoch = self.line_epoch;
         // Shrinking the whole tree rehashes every map, so only do it when many fragments went.
         if freed.len() * 4 >= self.alloc_order.len().max(1) {
             self.shrink_to_fit();
@@ -325,8 +343,40 @@ impl FragmentTree {
         freed
     }
 
-    fn settle_lookups(&mut self, replaced: &Replaced) {
+    /// The boxes of the fragments that the last compact freed, for the layout cache.
+    pub(crate) fn take_freed_boxes(&mut self) -> Vec<BoxId> {
+        std::mem::take(&mut self.freed_boxes)
+    }
+
+    /// Append to `out` the fragments with lines that `mark` did not cover, and `root` if it has any.
+    pub(crate) fn lined_fragments_since(
+        &self,
+        mark: &FragmentMark,
+        root: FragmentId,
+        out: &mut Vec<FragmentId>,
+    ) {
+        let start = mark.alloc_order.min(self.alloc_order.len());
+        let has_lines = |id: FragmentId| {
+            !self.replaced.contains_key(&id)
+                && self
+                    .get(id)
+                    .is_some_and(|f| matches!(f.payload(), FragmentPayload::LineRange { .. }))
+        };
+        let new = self.alloc_order[start..]
+            .iter()
+            .copied()
+            .filter(|&id| has_lines(id));
+        out.extend(new);
+        if has_lines(root) && !self.is_detached(root) {
+            out.push(root);
+        }
+    }
+
+    fn settle_lookups(&mut self, replaced: &Replaced, gone: &DenseBits) {
         let settle = |id: &mut FragmentId| {
+            if !gone.contains(id.index()) {
+                return true;
+            }
             let current = follow(replaced, *id);
             *id = current.unwrap_or(*id);
             current.is_some()
@@ -369,6 +419,9 @@ impl FragmentTree {
     /// The maps must not keep anything for the id, because another fragment gets it next.
     /// Reshaping already took the fragment out of the others.
     fn free_replaced(&mut self, id: FragmentId) {
+        if let Some(fragment) = self.get(id) {
+            self.freed_boxes.push(fragment.box_id);
+        }
         self.drop_extras(id);
         self.pending_oofs.remove(&id);
         self.left_floats.remove(&id);

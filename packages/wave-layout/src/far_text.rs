@@ -9,7 +9,7 @@ use rustc_hash::FxHashSet;
 
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::PhysicalPoint;
-use crate::{BandFrame, FragmentId, FrameWalk, LayoutEngine};
+use crate::{BandFrame, FragmentId, FrameWalk, LayoutEngine, TextView};
 
 /// Bytes of lines and glyphs that a page can have before those far from the screen go. This is
 /// about 40 screens of dense text, and what layout keeps around the screen is 5 of them.
@@ -42,7 +42,16 @@ impl LayoutEngine {
     }
 
     pub(crate) fn drop_far_lines(&mut self) {
-        let (far, blocks) = self.far_text();
+        let state = TextView {
+            scroll: self.scroll.clone(),
+            keep_extent: self.inline_keep_extent,
+            is_eviction_disabled: self.inline_eviction_disabled,
+        };
+        let (far, blocks) = if self.far_state.as_ref() != Some(&state) {
+            self.far_text(None)
+        } else {
+            self.far_text_shaped()
+        };
         // The scan lets a page keep some dead lines, and a few long ones can fill the budget.
         if far.is_empty()
             && blocks.is_empty()
@@ -51,6 +60,8 @@ impl LayoutEngine {
         {
             self.fragments.shrink_text();
             self.text_left = self.fragments.text_bytes();
+            self.shaped_text.clear();
+            self.far_state = Some(state);
             return;
         }
         self.shaped_view = None;
@@ -80,19 +91,50 @@ impl LayoutEngine {
             }
         }
         self.evicted_inlines = cache;
-        self.cache.forget_fragments(&freed);
+        let boxes = self.fragments.take_freed_boxes();
+        self.cache.forget_freed(&freed, &boxes);
         self.scroll.forget(&freed);
         self.text_left = self.fragments.text_bytes();
+        self.shaped_text.clear();
+        self.far_state = Some(TextView {
+            scroll: self.scroll.clone(),
+            keep_extent: self.inline_keep_extent,
+            is_eviction_disabled: self.inline_eviction_disabled,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_full_far_walk(&mut self) {
+        self.far_state = None;
+    }
+
+    /// The far text of the fragments that got lines since the last drop, and of thawed blocks.
+    fn far_text_shaped(&self) -> (Vec<(FragmentId, BandFrame, bool)>, Vec<FragmentId>) {
+        let mut allowed: FxHashSet<FragmentId> = FxHashSet::default();
+        let roots = self.fragments.thawed_blocks.keys().copied();
+        for id in roots.chain(self.shaped_text.iter().copied()) {
+            let parent = |&id: &FragmentId| self.fragments.get(id).and_then(|f| f.parent);
+            for step in std::iter::successors(Some(id), parent) {
+                if !allowed.insert(step) {
+                    break;
+                }
+            }
+        }
+        self.far_text(Some(&allowed))
     }
 
     /// The shaped text far from the screen, and the blocks there that a read laid out.
-    fn far_text(&self) -> (Vec<(FragmentId, BandFrame, bool)>, Vec<FragmentId>) {
+    fn far_text(
+        &self,
+        allowed: Option<&FxHashSet<FragmentId>>,
+    ) -> (Vec<(FragmentId, BandFrame, bool)>, Vec<FragmentId>) {
         let around_scrolled = self.around_scrolled();
         let mut walk = FarTextWalk {
             engine: self,
             around_scrolled: &around_scrolled,
             far: Vec::new(),
             blocks: Vec::new(),
+            allowed,
         };
         self.visit_frames_where(&mut walk);
         (walk.far, walk.blocks)
@@ -149,6 +191,8 @@ struct FarTextWalk<'a> {
     around_scrolled: &'a FxHashSet<FragmentId>,
     far: Vec<(FragmentId, BandFrame, bool)>,
     blocks: Vec<FragmentId>,
+    /// The fragments to visit, or None to visit the whole page.
+    allowed: Option<&'a FxHashSet<FragmentId>>,
 }
 
 impl FarTextWalk<'_> {
@@ -168,6 +212,8 @@ impl FrameWalk for FarTextWalk<'_> {
         frame: BandFrame,
         complex: bool,
     ) -> bool {
+        #[cfg(test)]
+        crate::lookup_steps::record();
         if self.engine.print_rows_unknown(id, fragment) {
             return false;
         }
@@ -188,7 +234,7 @@ impl FrameWalk for FarTextWalk<'_> {
         true
     }
 
-    fn descend(&mut self, _: FragmentId) -> bool {
-        true
+    fn descend(&mut self, id: FragmentId) -> bool {
+        self.allowed.is_none_or(|allowed| allowed.contains(&id))
     }
 }

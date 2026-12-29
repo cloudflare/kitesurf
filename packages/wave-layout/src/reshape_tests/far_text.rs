@@ -8,6 +8,7 @@
 use super::containers::{cases, describe_lines, evicted, first_difference, fragments, STYLE};
 use super::{Page, HEAD, PARAGRAPH};
 use crate::far_text::TEXT_BUDGET;
+use crate::lookup_steps::during;
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::{PhysicalPoint, PhysicalRect};
 use crate::query::absolute_border_rect;
@@ -380,4 +381,93 @@ fn an_inline_block_stays_scrolled_when_its_text_is_far_away() {
     page.engine.drop_far_lines();
     page.scroll_to(5000.0);
     assert_eq!(page.engine.scroll().get(place(&page)), scrolled);
+}
+
+fn tall_paragraphs(count: usize) -> String {
+    let words = "some words that fill a line ".repeat(5);
+    let paragraph = format!("<p style='height:150px'>{words}<span>more</span></p>");
+    format!("<div style='width:400px'>{}</div>", paragraph.repeat(count))
+}
+
+/// A drop that tests only the shaped text gives the same page as one that walks every fragment.
+#[test]
+fn drops_of_shaped_text_match_full_walks() {
+    let body = tall_paragraphs(80);
+    let (mut page, mut walked) = (Page::new(&body, true), Page::new(&body, true));
+    let nodes = page.select("p");
+    let spans = page.select("span");
+    let (walked_nodes, walked_spans) = (walked.select("p"), walked.select("span"));
+    for (round, chunk) in nodes.chunks(6).enumerate() {
+        for (offset, &node) in chunk.iter().enumerate() {
+            let shaped = page.shape(node);
+            assert_eq!(shaped, walked.shape(walked_nodes[round * 6 + offset]));
+        }
+        walked.engine.force_full_far_walk();
+        page.engine.drop_far_lines();
+        walked.engine.drop_far_lines();
+        let bytes = page.engine.fragments().text_bytes();
+        assert_eq!(bytes, walked.engine.fragments().text_bytes());
+        for (&node, &other) in nodes.iter().zip(&walked_nodes) {
+            assert_eq!(
+                page.engine.client_rects(node),
+                walked.engine.client_rects(other)
+            );
+            assert_eq!(
+                page.engine.fragments().fragments_for_node(node),
+                walked.engine.fragments().fragments_for_node(other)
+            );
+        }
+        for (&node, &other) in spans.iter().zip(&walked_spans) {
+            assert_eq!(
+                page.engine.client_rects(node),
+                walked.engine.client_rects(other)
+            );
+            assert_eq!(
+                page.engine.fragments().fragments_for_node(node),
+                walked.engine.fragments().fragments_for_node(other)
+            );
+        }
+    }
+}
+
+/// The fragments a second drop visits depend on what was read, not on the length of the page.
+#[test]
+fn a_second_drop_visits_only_what_was_read() {
+    let counts = [40usize, 160].map(|count| {
+        let body = tall_paragraphs(count);
+        let mut page = Page::new(&body, true);
+        let nodes = page.select("p");
+        for &node in nodes.iter().take(4) {
+            page.shape(node);
+        }
+        page.engine.drop_far_lines();
+        for &node in nodes.iter().skip(4).take(4) {
+            page.shape(node);
+        }
+        during(|| page.engine.drop_far_lines())
+    });
+    assert!(counts[0] > 0, "{counts:?}");
+    assert!(
+        counts[1] * 2 <= counts[0] * 3,
+        "4x the page visited {counts:?}"
+    );
+}
+
+/// A scroll moves the kept band, so a drop still evicts the text that the scroll left behind.
+#[test]
+fn a_drop_after_a_scroll_evicts_text_left_behind() {
+    let body = tall_paragraphs(PARAGRAPHS_PER_SCREEN * 30);
+    let mut page = Page::new(&body, true);
+    let nodes = page.select("p");
+    let left_behind = nodes[PARAGRAPHS_PER_SCREEN * 5];
+    page.scroll_to(5000.0 + SCREEN * 5.0);
+    assert!(!page.is_evicted(left_behind), "its lines are on screen");
+    page.engine.drop_far_lines();
+    assert!(!page.is_evicted(left_behind), "it is still on screen");
+    page.engine.set_page_scroll(0.0, 5000.0 + SCREEN * 20.0);
+    page.engine.drop_far_lines();
+    assert!(
+        page.is_evicted(left_behind),
+        "the scroll left its lines behind"
+    );
 }

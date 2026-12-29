@@ -1526,6 +1526,10 @@ pub struct FragmentTree {
     dead_lines: std::cell::Cell<bool>,
     /// Bumped by line payload changes that leave the line and fragment counts as they were.
     line_epoch: u32,
+    /// The epoch at which compact last moved the line storage to match the fragments.
+    lines_epoch: u32,
+    /// Boxes of the fragments that the last compact freed, for the layout cache to forget.
+    freed_boxes: Vec<BoxId>,
     /// Fragments whose insides changed since the screen was last painted. `None` means that any
     /// fragment may have changed.
     pub(crate) paint_stale: Option<Vec<FragmentId>>,

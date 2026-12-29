@@ -192,6 +192,10 @@ pub struct LayoutEngine {
     /// the tree drops it, so a later view only queries it and walks nothing.
     evicted_inlines: Option<EvictedInlines>,
     places: OnceCell<Places>,
+    /// Text fragments that got lines since the last drop or layout, so a drop tests only those.
+    shaped_text: Vec<FragmentId>,
+    /// Scroll and keep extent of the last drop; None makes the next drop walk the whole page.
+    far_state: Option<TextView>,
 }
 
 /// What besides the fragments decides which text is near the screen. The size of the screen is not
@@ -857,6 +861,8 @@ impl LayoutEngine {
         incremental: bool,
     ) -> &FragmentTree {
         let _calcs = self.calcs.enter();
+        self.far_state = None;
+        self.shaped_text.clear();
         const MAX_AUTO_PASSES: usize = 4;
         let mut converged = false;
         for _ in 0..MAX_AUTO_PASSES {
@@ -890,7 +896,8 @@ impl LayoutEngine {
         let before = self.fragments.text_bytes();
         self.places.take();
         let freed = self.fragments.compact(&mut self.round_backup);
-        self.cache.forget_fragments(&freed);
+        let boxes = self.fragments.take_freed_boxes();
+        self.cache.forget_freed(&freed, &boxes);
         self.scroll.forget(&freed);
         let freed_bytes = before.saturating_sub(self.fragments.text_bytes());
         self.text_left = self.text_left.saturating_sub(freed_bytes);
@@ -2092,7 +2099,8 @@ impl LayoutEngine {
         // and its spans stay right.
         if self.print_dead_text >= PRINT_COMPACT_BYTES {
             let replaced = self.fragments.compact(&mut self.round_backup);
-            self.cache.forget_fragments(&replaced);
+            let boxes = self.fragments.take_freed_boxes();
+            self.cache.forget_freed(&replaced, &boxes);
             self.scroll.forget(&replaced);
             self.print_dead_text = 0;
             self.text_left = self.fragments.text_bytes();
@@ -2925,6 +2933,11 @@ impl LayoutEngine {
         self.fragments.drop_stand_ins(&before);
         self.fragments.release();
         self.trim_giant_inline(old_id, abs_y, band, rect.height, writing_mode);
+        self.fragments
+            .lined_fragments_since(&before, old_id, &mut self.shaped_text);
+        if is_columns {
+            self.far_state = None;
+        }
         if let Some((border, padding)) = edges {
             self.fragments.set_border(old_id, border);
             self.fragments.set_padding(old_id, padding);
@@ -3147,6 +3160,8 @@ impl LayoutEngine {
         );
         self.fragments.remove_freed_block(block);
         self.fragments.replace_fragment_content(block, new_id);
+        self.fragments
+            .lined_fragments_since(&before, block, &mut self.shaped_text);
         if let Some((border, padding)) = edges {
             self.fragments.set_border(block, border);
             self.fragments.set_padding(block, padding);
