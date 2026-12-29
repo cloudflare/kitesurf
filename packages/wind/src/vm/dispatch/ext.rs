@@ -105,6 +105,68 @@ macro_rules! ext_arm {
                 $pc = $ipc.wrapping_offset(step as isize);
                 continue;
             }
+        } else if op_byte == ExtOp::GetArgumentsLength as u8 {
+            let arg0 = decode_bx($word);
+            let list_reg = (arg0 >> 8) as u8;
+            if (list_reg == 0 || $pin.reg(usize::from(list_reg)).is_undefined())
+                && let Some(frame) = $vm.frames.last()
+            {
+                let len = usize::from(frame.argc()).saturating_sub(payload as usize) as i32;
+                $pin.set_reg(usize::from(arg0 as u8), Value::from_i32(len));
+                $pc = $ipc.wrapping_add(2);
+                continue;
+            }
+        } else if op_byte == ExtOp::GetArgument as u8 {
+            let arg0 = decode_bx($word);
+            let list_reg = (arg0 >> 8) as u8;
+            if $pin.reg(usize::from(list_reg)).is_undefined()
+                && let Some(frame) = $vm.frames.last()
+            {
+                let key = if payload & crate::vm::arguments::ARG_INDEX_IMM != 0 {
+                    Value::from_i32((payload & 0xFFFF) as i32)
+                } else {
+                    $pin.reg(usize::from(payload as u8))
+                };
+                let leading = if payload & crate::vm::arguments::ARG_REST != 0 {
+                    ((payload >> 23) & 0xFF) as usize
+                } else {
+                    0
+                };
+                if let Some(index) = key.as_i32()
+                    && index >= 0
+                    && (index as usize) < usize::from(frame.argc()).saturating_sub(leading)
+                {
+                    $pin.set_reg(
+                        usize::from(arg0 as u8),
+                        $pin.reg(1 + leading + index as usize),
+                    );
+                    $pc = $ipc.wrapping_add(2);
+                    continue;
+                }
+            }
+        } else if op_byte == ExtOp::RestParams as u8 {
+            let arg0 = decode_bx($word);
+            let mode = (arg0 >> 8) as u8;
+            if mode != 0
+                && let Some(frame) = $vm.frames.last()
+            {
+                let dst = usize::from(arg0 as u8);
+                if mode == crate::compiler::bytecode::REST_LENGTH_ONLY {
+                    let len = usize::from(frame.argc()).saturating_sub(payload as usize) as i32;
+                    $pin.set_reg(dst, Value::from_i32(len));
+                    $pc = $ipc.wrapping_add(2);
+                    continue;
+                } else if mode == crate::compiler::bytecode::REST_MATERIALIZE {
+                    if !$pin.reg(dst).is_undefined() {
+                        $pc = $ipc.wrapping_add(2);
+                        continue;
+                    }
+                } else if frame.argc() <= u16::from(mode) {
+                    $pin.set_reg(dst, Value::UNDEFINED);
+                    $pc = $ipc.wrapping_add(2);
+                    continue;
+                }
+            }
         }
         let at = $pin.index($ipc);
         // A resume that stays in this frame carries a pc the frame has not stored, so the pin
