@@ -50,7 +50,6 @@ impl FragmentTree {
             last.next_sibling = None;
         }
         if let Some(parent) = self.get_mut(parent) {
-            parent.last_child = last;
             parent.first_child = parent.first_child.filter(|_| last.is_some());
         }
     }

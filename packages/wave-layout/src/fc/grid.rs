@@ -1736,6 +1736,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         (0.0, 0.0)
     };
     let (mut ink, mut max_x, mut max_y) = (root_rect, root_rect.width, root_rect.height);
+    let mut root_last: Option<FragmentId> = None;
     for child in &mut laid {
         if matches!(
             child.align_b,
@@ -1796,7 +1797,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
             child.border,
             margins.to_physical(mode, dir),
         );
-        ctx.fragments.append_child(root, child.id);
+        root_last = ctx.fragments.append_child_after(root, root_last, child.id);
         if let Some(fragment) = ctx.fragments.get(child.id) {
             let ink_overflow = fragment.ink_overflow(ctx.fragments);
             let margin = fragment.margin(ctx.fragments);

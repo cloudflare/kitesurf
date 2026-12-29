@@ -739,6 +739,7 @@ mod inner {
         let end_receiver = ask_end
             .then(|| crate::fc::text_box::receiver(ctx.boxes, doc, box_id, true))
             .flatten();
+        let last_child = ctx.fragments.last_child_of(fragment_id).flatten();
         let mut walker = Walker {
             marker: ctx.line_marker(box_id),
             trim_start: ask_start,
@@ -753,7 +754,7 @@ mod inner {
             logical_padding: own_padding,
             border_start: LogicalPoint { inline: edges.logical.border.inline_start, block: edges.logical.border.block_start },
             scroll_end, reverse_x, reverse_y,
-            container_frag: fragment_id, cursor: 0.0, pending, column_start: 0.0, column_ended: false,
+            container_frag: fragment_id, last_child, cursor: 0.0, pending, column_start: 0.0, column_ended: false,
             collapse_top_open: collapse_top, collapse_bottom_allowed: collapse_bottom, collapsed_top,
             stretch_collapses: (collapse_top, collapse_bottom),
             quirk_pct_block: explicit_content.or(definite_basis(space, node.kind)).is_none(),
@@ -1035,7 +1036,7 @@ mod inner {
         border_start: LogicalPoint,
         scroll_end: crate::fc::ScrollEnd, reverse_x: bool, reverse_y: bool,
         mode: WritingMode, dir: Direction,
-        container_frag: FragmentId, cursor: f32, pending: MarginStrut, column_start: f32, column_ended: bool,
+        container_frag: FragmentId, last_child: Option<FragmentId>, cursor: f32, pending: MarginStrut, column_start: f32, column_ended: bool,
         collapse_top_open: bool, collapse_bottom_allowed: bool, collapsed_top: MarginStrut,
         stretch_collapses: (bool, bool),
         quirk_pct_block: bool,
@@ -1133,6 +1134,12 @@ mod inner {
             if self.start_receiver == Some(child) && node.kind == BoxKind::AnonymousBlock {
                 self.raise_leading_floats(child);
             }
+        }
+
+        /// Link `fragment` at the end of this block's children, keeping the end for the next one.
+        fn link_child(&mut self, fragment: FragmentId) {
+            let last = self.last_child;
+            self.last_child = self.ctx.fragments.append_child_after(self.container_frag, last, fragment);
         }
 
         /// Move the floats before the first line up with that line when its start is trimmed. The
@@ -1418,7 +1425,7 @@ mod inner {
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, block_origin, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
-            self.ctx.fragments.append_child(self.container_frag, fragment);
+            self.link_child(fragment);
             if style.position == PositionKind::Sticky {
                 let cb_rect = container_padding_rect(self.ctx, self.container_frag);
                 let scroll = self.ctx.scroll_container_fragment(child);
@@ -1909,7 +1916,7 @@ mod inner {
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
             place_fragment(self.ctx, fragment, x, y);
-            if !self.ctx.is_linked(fragment) { self.ctx.fragments.append_child(self.container_frag, fragment); }
+            if !self.ctx.is_linked(fragment) { self.link_child(fragment); }
             if self.ctx.boxes.has_ruby() && !self_collapsing {
                 self.prev_border_bottom = Some(placed_border_top + child_block.max(0.0));
                 self.prev_gap = self.ctx.fragments.inline_bottom_gap(fragment).unwrap_or(0.0);

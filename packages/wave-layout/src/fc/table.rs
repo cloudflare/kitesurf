@@ -1727,8 +1727,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     } else {
         table_frag
     };
+    let mut grid_last: Option<FragmentId> = None;
     allocate_column_fragments(
-        run.ctx, boxes, &st, grid_frag, &widths, &col_x, &rows, grid_top, grid_origin, sy,
+        run.ctx, boxes, &st, grid_frag, &mut grid_last, &widths, &col_x, &rows, grid_top, grid_origin, sy,
         phys_table_size, table_mode, table_dir,
     );
     let inline_end = col_x.iter().zip(&widths).enumerate()
@@ -1745,9 +1746,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         mode: table_mode,
         dir: table_dir,
     });
-    let parts = allocate_part_fragments(run.ctx, boxes, &st, grid_frag, row_rects, group_rects, grid_origin);
+    let parts = allocate_part_fragments(run.ctx, boxes, &st, grid_frag, &mut grid_last, row_rects, group_rects, grid_origin);
     allocate_empty_group_fragments(
-        run.ctx, boxes, &st, grid_frag, grid_x, inline_end, grid_origin, grid_top, &block,
+        run.ctx, boxes, &st, grid_frag, &mut grid_last, grid_x, inline_end, grid_origin, grid_top, &block,
         phys_table_size, table_mode, table_dir,
     );
     let mut table_baseline: Option<f32> = None;
@@ -1763,6 +1764,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         for r in row_idx..end {
             let row_oof_mark = run.ctx.oof_candidates.len();
             let row_frag = parts.row_frags[r];
+            let mut row_last: Option<FragmentId> = None;
             let row_origin = parts.row_origins[r];
             let mut row_baseline = 0.0f32;
             let mut has_baseline = false;
@@ -1842,7 +1844,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                     row_baseline = row_baseline.max(baseline);
                     has_baseline = true;
                 }
-                run.ctx.fragments.append_child(row_frag.unwrap_or(grid_frag), frag);
+                let parent = row_frag.unwrap_or(grid_frag);
+                let tail = if row_frag.is_some() { &mut row_last } else { &mut grid_last };
+                *tail = run.ctx.fragments.append_child_after(parent, *tail, frag);
                 if visible {
                     accumulate_overflow(run.ctx, frag, cr.x - grid_origin.0, cr.y - grid_origin.1, &mut b_ink, &mut b_max_x, &mut b_max_y);
                 }
@@ -1904,8 +1908,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         row_idx = end;
     }
     attach_in_tree_order(run.ctx, table_frag, &claimed);
-    place_captions(run.ctx, table_frag, &top_caps, 0.0, phys_table_size, table_mode, table_dir);
-    place_captions(run.ctx, table_frag, &bottom_caps, grid_border_bottom, phys_table_size, table_mode, table_dir);
+    let mut captions_last = run.ctx.fragments.last_child_of(table_frag).flatten();
+    place_captions(run.ctx, table_frag, &top_caps, &mut captions_last, 0.0, phys_table_size, table_mode, table_dir);
+    place_captions(run.ctx, table_frag, &bottom_caps, &mut captions_last, grid_border_bottom, phys_table_size, table_mode, table_dir);
     let grid_local = rect(0.0, 0.0, grid_rect.width, grid_rect.height);
     let grid_ink = union_rect(grid_local, b_ink);
     let grid_scroll = size(b_max_x.max(grid_rect.width), b_max_y.max(grid_rect.height));
@@ -2313,6 +2318,7 @@ fn allocate_column_fragments(
     boxes: &BoxTree,
     st: &Structure,
     grid_frag: FragmentId,
+    grid_last: &mut Option<FragmentId>,
     widths: &[f32],
     col_x: &[f32],
     rows: &[f32],
@@ -2342,18 +2348,18 @@ fn allocate_column_fragments(
         let (Some(&x), Some(&last), Some(&last_w)) = (col_x.get(start), col_x.get(end - 1), widths.get(end - 1)) else { continue; };
         let width = (last + last_w - x).max(0.0);
         if width <= 0.0 { is_in_empty_group[start..end].fill(true); }
-        alloc_column_fragment(ctx, boxes, grid_frag, gid, local_rect(x, width, width <= 0.0));
+        alloc_column_fragment(ctx, boxes, grid_frag, grid_last, gid, local_rect(x, width, width <= 0.0));
     }
     let mut next = 0;
     for ids in st.col_ids[..st.col_ids.len().min(widths.len())].chunk_by(|a, b| a == b) {
         let (first, last) = (next, next + ids.len() - 1);
         next = last + 1;
         let (Some(id), Some(&x), Some(&last_x)) = (ids[0], col_x.get(first), col_x.get(last)) else { continue; };
-        alloc_column_fragment(ctx, boxes, grid_frag, id, local_rect(x, (last_x + widths[last] - x).max(0.0), is_in_empty_group[first]));
+        alloc_column_fragment(ctx, boxes, grid_frag, grid_last, id, local_rect(x, (last_x + widths[last] - x).max(0.0), is_in_empty_group[first]));
     }
 }
 #[rustfmt::skip]
-fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: FragmentId, id: BoxId, local: PhysicalRect) {
+fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: FragmentId, grid_last: &mut Option<FragmentId>, id: BoxId, local: PhysicalRect) {
     let (Some(node), Some(style)) = (boxes.get(id), style_of(boxes, id)) else { return; };
     let frag = ctx.fragments.alloc_fragment(
         FragmentInit::new(id, node.node_id, local)
@@ -2364,7 +2370,7 @@ fn alloc_column_fragment(ctx: &mut Ctx<'_>, boxes: &BoxTree, grid_frag: Fragment
     // CSS Transforms: table columns and column groups are not transformable.
     ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
     ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
-    ctx.fragments.append_child(grid_frag, frag);
+    *grid_last = ctx.fragments.append_child_after(grid_frag, *grid_last, frag);
 }
 fn resolve_deferred_style_transform(ctx: &Ctx<'_>, frag: FragmentId, style: &BoxStyle) {
     if let Some(fragment) = ctx.fragments.get(frag) {
@@ -2373,7 +2379,7 @@ fn resolve_deferred_style_transform(ctx: &Ctx<'_>, frag: FragmentId, style: &Box
 }
 #[rustfmt::skip]
 fn allocate_empty_group_fragments(
-    ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId,
+    ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId, grid_last: &mut Option<FragmentId>,
     x: f32, inline_end: f32, grid_origin: (f32, f32), grid_top: f32, block: &[(f32, f32)],
     phys_table_size: PhysicalSize, table_mode: WritingMode, table_dir: Direction,
 ) {
@@ -2401,11 +2407,11 @@ fn allocate_empty_group_fragments(
         ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
         ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
         ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
-        ctx.fragments.append_child(grid_frag, frag);
+        *grid_last = ctx.fragments.append_child_after(grid_frag, *grid_last, frag);
     }
 }
 #[rustfmt::skip]
-fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId, row_rects: Vec<PhysicalRect>, group_rects: Vec<PhysicalRect>, grid_origin: (f32, f32)) -> PartFrags {
+fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, grid_frag: FragmentId, grid_last: &mut Option<FragmentId>, row_rects: Vec<PhysicalRect>, group_rects: Vec<PhysicalRect>, grid_origin: (f32, f32)) -> PartFrags {
     let n = st.rows.len();
     let mut out = PartFrags { row_frags: vec![None; n], row_origins: vec![grid_origin; n], row_rects, group_for_row: vec![None; n], group_rects };
     let mut i = 0;
@@ -2425,9 +2431,12 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             ctx.fragments.set_perspective_transform(frag, style.transform_perspective(), style.transform_origin_pct());
             ctx.fragments.set_visibility_hidden(frag, style.visibility_hidden());
             ctx.fragments.set_pointer_events_none(frag, style.pointer_events_none());
-            ctx.fragments.append_child(grid_frag, frag);
             Some(frag)
         });
+        if let Some(frag) = group_frag {
+            *grid_last = ctx.fragments.append_child_after(grid_frag, *grid_last, frag);
+        }
+        let mut group_last: Option<FragmentId> = None;
         for r in i..end {
             let row_rect = out.row_rects[r];
             out.group_for_row[r] = group_frag;
@@ -2447,7 +2456,8 @@ fn allocate_part_fragments(ctx: &mut Ctx<'_>, boxes: &BoxTree, st: &Structure, g
             ctx.fragments.set_perspective_transform(frag, perspective, origin_pct);
             ctx.fragments.set_visibility_hidden(frag, vis);
             ctx.fragments.set_pointer_events_none(frag, pe);
-            ctx.fragments.append_child(parent, frag);
+            let tail = if group_frag.is_some() { &mut group_last } else { &mut *grid_last };
+            *tail = ctx.fragments.append_child_after(parent, *tail, frag);
             out.row_frags[r] = Some(frag);
         }
         i = end;
@@ -2479,7 +2489,7 @@ fn table_padding_rect(border: E4, width: f32, height: f32) -> PhysicalRect {
     rect(border[3], border[0], (width - border[1] - border[3]).max(0.0), (height - border[0] - border[2]).max(0.0))
 }
 #[rustfmt::skip]
-fn place_captions(ctx: &mut Ctx<'_>, parent: FragmentId, caps: &[CapPlan], block_offset: f32, table: PhysicalSize, mode: WritingMode, dir: Direction) {
+fn place_captions(ctx: &mut Ctx<'_>, parent: FragmentId, caps: &[CapPlan], last: &mut Option<FragmentId>, block_offset: f32, table: PhysicalSize, mode: WritingMode, dir: Direction) {
     let (inline_start, ..) = logical_slot_indices(mode, dir);
     for cap in caps {
         let Some(frag) = cap.frag else { continue };
@@ -2491,7 +2501,7 @@ fn place_captions(ctx: &mut Ctx<'_>, parent: FragmentId, caps: &[CapPlan], block
         placed.x += cap.offset.0;
         placed.y += cap.offset.1;
         crate::fc::flex::helpers::place_fragment(ctx, frag, placed, pe(cap.padding), pe(cap.border), pe(cap.margin));
-        ctx.fragments.append_child(parent, frag);
+        *last = ctx.fragments.append_child_after(parent, *last, frag);
     }
 }
 #[rustfmt::skip]

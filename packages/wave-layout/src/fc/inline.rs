@@ -1864,7 +1864,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         let lines_end = if retain_lines { 0.0 } else { content_end };
         ctx.fragments.keep_evicted_layout(fragment, space, lines_end);
     }
-    for &child in &s.children { ctx.fragments.append_child(fragment, child); }
+    ctx.fragments.set_children(fragment, &s.children);
     for &piece in &evicted_pieces {
         if let Some(piece_fragment) = ctx.fragments.get_mut(piece) {
             piece_fragment.parent = Some(fragment);

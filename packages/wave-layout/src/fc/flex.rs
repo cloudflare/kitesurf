@@ -685,6 +685,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let (mut min_x, mut min_y) = (0.0f32, 0.0f32);
     let (mut first_baseline, mut last_baseline): (Option<f32>, Option<f32>) = (None, None);
     let mut fallback_baseline: Option<f32> = None;
+    let mut container_last: Option<FragmentId> = None;
     for (line_index, line) in lines.iter().enumerate() {
         let gaps = main_gap * (line.end - line.start).saturating_sub(1) as f32;
         let used_main = (line.start..line.end).map(|i| items[i].border_main + margin_sum(items[i].main_margin)).sum::<f32>() + gaps;
@@ -749,7 +750,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let margins = LogicalEdges { inline_start: inline_m[0], inline_end: inline_m[1], block_start: block_m[0], block_end: block_m[1] }.to_physical(mode, dir);
             let Some(frag) = item.frag else { continue };
             place_fragment(ctx, frag, target, physical_edges(item.pad), physical_edges(item.border), margins);
-            ctx.fragments.append_child(container_frag, frag);
+            container_last = ctx.fragments.append_child_after(container_frag, container_last, frag);
             if ctx
                 .boxes
                 .style(item.box_id)

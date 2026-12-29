@@ -31,7 +31,7 @@ use crate::{BoxId, FragmentId};
 pub use layout_cache::LayoutCache;
 pub(crate) use look::Look;
 
-const _: () = assert!(std::mem::size_of::<Fragment>() == 64);
+const _: () = assert!(std::mem::size_of::<Fragment>() == 60);
 const _: () = assert!(std::mem::size_of::<Option<BoxId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<FragmentId>>() == 4);
 const _: () = assert!(std::mem::size_of::<Option<NodeId>>() == 4);
@@ -257,14 +257,13 @@ pub struct FragmentRare {
     pub z_index: Option<i32>,
 }
 
-/// Hot fragment data packed into an exact 64-byte single-cache-line record.
+/// Hot fragment data packed into an exact 60-byte record.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fragment {
     pub border_rect: PhysicalRect,
     pub box_id: BoxId,
     pub node_id: Option<NodeId>,
     pub first_child: Option<FragmentId>,
-    pub last_child: Option<FragmentId>,
     pub next_sibling: Option<FragmentId>,
     pub parent: Option<FragmentId>,
     first_baseline: f32,
@@ -282,7 +281,6 @@ impl Fragment {
             box_id,
             node_id,
             first_child: None,
-            last_child: None,
             next_sibling: None,
             parent: None,
             first_baseline: f32::NAN,
@@ -2090,6 +2088,7 @@ impl FragmentTree {
             let payload = self.get(self.text_fragment(id)?)?.payload();
             matches!(payload, FragmentPayload::EvictedInline { .. }).then_some(id)
         };
+        let mut last_children: FxHashMap<FragmentId, Option<FragmentId>> = FxHashMap::default();
         for &id in &self.alloc_order {
             #[cfg(test)]
             crate::fragment_visits::visit();
@@ -2099,8 +2098,13 @@ impl FragmentTree {
             let Some(text) = fragment.parent.and_then(evicted) else {
                 continue;
             };
-            let last_child = self.get(text).and_then(|text| text.last_child);
-            if fragment.next_sibling.is_none() && last_child != Some(id) {
+            if fragment.next_sibling.is_some() {
+                continue;
+            }
+            let last_child = *last_children
+                .entry(text)
+                .or_insert_with(|| self.last_child_of(text).flatten());
+            if last_child != Some(id) {
                 index.entry(text).or_default().pieces.push(id);
             }
         }
@@ -2197,7 +2201,6 @@ impl FragmentTree {
         fragment.parent = None;
         fragment.next_sibling = None;
         fragment.first_child = None;
-        fragment.last_child = None;
         fragment.rare_idx = NO_RARE;
         fragment.set_flag(FLAG_OWNS_RARE, false);
         fragment.set_payload(FragmentPayload::None);
@@ -2226,10 +2229,11 @@ impl FragmentTree {
             self.put_rare(new_id, rare);
         }
         let mut child = source.first_child;
+        let mut last = None;
         while let Some(child_id) = child {
             let next = src.get(child_id).and_then(|f| f.next_sibling);
             if let Some(new_child) = self.copy_node_from(src, child_id, mapping) {
-                self.append_child(new_id, new_child);
+                last = self.append_child_after(new_id, last, new_child);
             }
             child = next;
         }
@@ -2498,7 +2502,6 @@ impl FragmentTree {
         self.line_epoch = self.line_epoch.wrapping_add(1);
         if let Some(slot) = self.get_mut(old_id) {
             slot.first_child = new.first_child;
-            slot.last_child = new.last_child;
             slot.first_baseline = new.first_baseline;
             slot.last_baseline = new.last_baseline;
             slot.set_baseline_in_children(new.baseline_in_children());
@@ -2613,36 +2616,62 @@ impl FragmentTree {
         }
     }
 
-    pub fn append_child(&mut self, parent: FragmentId, child: FragmentId) {
-        let Some(last_child) = self.get(parent).map(|fragment| fragment.last_child) else {
-            return;
-        };
+    /// Link `child` after `last`, the last child of `parent`, or as its first child when `last`
+    /// is `None`. Returns the new last child of `parent`.
+    pub(crate) fn append_child_after(
+        &mut self,
+        parent: FragmentId,
+        last: Option<FragmentId>,
+        child: FragmentId,
+    ) -> Option<FragmentId> {
+        if self.get(parent).is_none() {
+            return last;
+        }
         let Some(fragment) = self.get_mut(child) else {
-            return;
+            return last;
         };
         fragment.parent = Some(parent);
         fragment.next_sibling = None;
-        if let Some(last) = last_child {
+        if let Some(last) = last {
             if let Some(sibling) = self.get_mut(last) {
                 sibling.next_sibling = Some(child);
             }
         }
-        if let Some(parent_fragment) = self.get_mut(parent) {
-            if last_child.is_none() {
+        if last.is_none() {
+            if let Some(parent_fragment) = self.get_mut(parent) {
                 parent_fragment.first_child = Some(child);
             }
-            parent_fragment.last_child = Some(child);
         }
+        Some(child)
+    }
+    /// Link `child` at the end of the children of `parent`. A caller that appends many children
+    /// of one parent keeps the end itself and calls `append_child_after`.
+    pub fn append_child(&mut self, parent: FragmentId, child: FragmentId) {
+        let Some(last) = self.last_child_of(parent) else {
+            return;
+        };
+        let _ = self.append_child_after(parent, last, child);
+    }
+    /// The last child of `parent`, or `None` when it has none or does not exist.
+    pub(crate) fn last_child_of(&self, parent: FragmentId) -> Option<Option<FragmentId>> {
+        let mut child = self.get(parent)?.first_child;
+        let mut last = None;
+        while let Some(id) = child {
+            last = Some(id);
+            child = self.get(id).and_then(|fragment| fragment.next_sibling);
+        }
+        Some(last)
     }
     /// Relink `parent` to exactly `children`, so a caller that merges fragments between its
     /// siblings pays one pass instead of a search through the list for each of them.
     pub fn set_children(&mut self, parent: FragmentId, children: &[FragmentId]) {
-        if let Some(fragment) = self.get_mut(parent) {
-            fragment.first_child = None;
-            fragment.last_child = None;
-        }
+        let Some(fragment) = self.get_mut(parent) else {
+            return;
+        };
+        fragment.first_child = None;
+        let mut last = None;
         for &child in children {
-            self.append_child(parent, child);
+            last = self.append_child_after(parent, last, child);
         }
     }
     pub fn prepend_child(&mut self, parent: FragmentId, child: FragmentId) {
@@ -3054,7 +3083,7 @@ mod tests {
         assert_eq!(size_of::<Option<BoxId>>(), 4);
         assert_eq!(size_of::<Option<FragmentId>>(), 4);
         assert_eq!(size_of::<Option<NodeId>>(), 4);
-        assert_eq!(size_of::<Fragment>(), 64);
+        assert_eq!(size_of::<Fragment>(), 60);
         assert_eq!(size_of::<LineBox>(), 40);
         assert_eq!(size_of::<FragmentGlyph>(), 20);
         assert_eq!(size_of::<FragmentPayload>(), 12);
@@ -3073,7 +3102,6 @@ mod tests {
         assert_eq!(tree.len(), 3);
         let root_fragment = tree.get(root).expect("root fragment");
         assert_eq!(root_fragment.first_child, Some(first));
-        assert_eq!(root_fragment.last_child, Some(second));
         assert_eq!(tree.get(first).and_then(|f| f.parent), Some(root));
         assert_eq!(tree.get(second).and_then(|f| f.parent), Some(root));
         assert_eq!(tree.get(first).and_then(|f| f.next_sibling), Some(second));
