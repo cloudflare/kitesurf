@@ -5,6 +5,7 @@
 //! Blocks far from the screen lose their children, and get the same layout back when read.
 
 use super::{LayoutEngine, FragmentId};
+use crate::fragment::FREE_VISITS;
 use crate::geometry::PhysicalRect;
 use crate::BoxId;
 use markup5ever::LocalName;
@@ -388,6 +389,33 @@ fn far_border_collapsed_cells_free_and_read_back_the_same() {
         .expect("valid selector")[0];
     page.materialize(paragraph);
     assert_eq!(page.rects(paragraph), kept.rects(kept_paragraph));
+    page.materialize_all();
+    page.assert_matches(&kept);
+}
+#[test]
+fn nested_freed_blocks_visit_each_node_twice() {
+    let body = "<div class='spacer'></div>\
+        <section id='far'><span>a</span>one\
+        <div><span>b</span>two\
+        <div><span>c</span>three\
+        <div><span>d</span>four\
+        <div><span>e</span>five</div></div></div></div></section>";
+    let kept = Page::new(body, false);
+    FREE_VISITS.with(|count| count.set(0));
+    let mut page = Page::new(body, true);
+    let far = page.node("far");
+    assert!(page.is_freed(far), "the outer block is far");
+    let mut stack = vec![far];
+    let mut nodes = 0usize;
+    while let Some(node) = stack.pop() {
+        nodes += 1;
+        wave_dom::flat_tree::for_each_flat_child(&page.doc, node, |child| stack.push(child));
+    }
+    let visits = FREE_VISITS.with(std::cell::Cell::get);
+    assert!(
+        visits as usize <= 2 * nodes,
+        "{visits} visits for {nodes} nodes"
+    );
     page.materialize_all();
     page.assert_matches(&kept);
 }

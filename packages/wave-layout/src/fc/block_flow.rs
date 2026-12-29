@@ -326,6 +326,12 @@ impl LayoutCtx<'_> {
         if self.suppress_cache || self.is_trying || self.is_rerun || self.in_place.is_some() {
             return;
         }
+        if space.keep_inline_extent.is_some()
+            || space.orthogonal
+            || space.fragmentainer_block_size.is_some()
+        {
+            return;
+        }
         // Columns cut the fragments in them after this, and an `auto` box skips its contents by
         // where it is, so neither would come back the same.
         if self.columns_depth > 0
@@ -337,13 +343,10 @@ impl LayoutCtx<'_> {
         if self.oof_candidates.len() != oof_mark {
             return;
         }
-        if space.keep_inline_extent.is_some() {
-            return;
-        }
         let Some(node) = self.boxes.get(box_id) else {
             return;
         };
-        if node.node_id.is_none() {
+        if node.node_id.is_none() || !matches!(node.kind, BoxKind::Block | BoxKind::TableCell) {
             return;
         }
         let style = self.boxes.style_by_id(node.style_id);
@@ -354,10 +357,7 @@ impl LayoutCtx<'_> {
             && style.display == DisplayMode::TableCell
             && style.vertical_align == VerticalAlign::Top
             && space.border_override.is_some();
-        let is_plain = (is_block || is_cell)
-            && style.position != PositionKind::Sticky
-            && !space.orthogonal
-            && space.fragmentainer_block_size.is_none();
+        let is_plain = (is_block || is_cell) && style.position != PositionKind::Sticky;
         if !is_plain || style.writing_mode.is_vertical() || style.is_multicol() {
             return;
         }
@@ -374,75 +374,95 @@ impl LayoutCtx<'_> {
             return;
         }
         let uses_anchors = self.boxes.uses_anchors();
+        let has_split_inlines = self.boxes.has_split_inlines();
         let may_have_first_line = self
             .doc
             .is_some_and(|doc| doc.may_have_pseudo_rules(&PseudoElement::FirstLine));
         let may_have_first_letter = self
             .doc
             .is_some_and(|doc| doc.may_have_pseudo_rules(&PseudoElement::FirstLetter));
-        let mut freed = Vec::new();
+        let has_special =
+            uses_anchors || has_split_inlines || may_have_first_line || may_have_first_letter;
+        let mut freed = self.fragments.take_freed_scratch();
+        freed.clear();
+        freed.extend(self.fragments.children(fragment));
         let mut freed_count = 0usize;
-        let mut stack: Vec<FragmentId> = self.fragments.children(fragment).collect();
-        while let Some(id) = stack.pop() {
+        let mut at = 0usize;
+        let mut can_free = true;
+        while at < freed.len() {
+            let id = freed[at];
+            at += 1;
             let Some(child) = self.fragments.get(id).copied() else {
                 continue;
             };
             if child.is_float() || matches!(child.payload(), FragmentPayload::Sticky(_)) {
-                return;
+                can_free = false;
+                break;
             }
             let Some(child_box) = self.boxes.get(child.box_id) else {
-                return;
+                can_free = false;
+                break;
             };
             if child_box.kind == BoxKind::Ruby {
-                return;
+                can_free = false;
+                break;
             }
-            if let Some(child_style) = self.boxes.style(child.box_id) {
-                if child_style.display.is_ruby_part()
-                    || child_style.display == DisplayMode::BlockRuby
-                    || child_style.position == PositionKind::Sticky
+            let child_style = self.boxes.style(child.box_id);
+            if let Some(style) = child_style {
+                if style.display.is_ruby_part()
+                    || style.display == DisplayMode::BlockRuby
+                    || style.position == PositionKind::Sticky
                 {
-                    return;
-                }
-                if uses_anchors && child_style.anchor_rare().is_some() {
-                    return;
+                    can_free = false;
+                    break;
                 }
             }
-            if self.boxes.split_block_node(child.box_id).is_some() {
-                return;
-            }
-            if child_box
-                .node_id
-                .is_some_and(|node| self.boxes.is_split_inline(node))
-            {
-                return;
-            }
-            if uses_anchors && (child.is_anchored() || self.fragments.anchor_link(id).is_some()) {
-                return;
-            }
-            if may_have_first_line
-                && (self.first_line_sources.contains_key(&child.box_id)
-                    || child_box
-                        .node_id
-                        .is_some_and(|node| self.boxes.first_line_box(node).is_some()))
-            {
-                return;
-            }
-            if may_have_first_letter
-                && self.boxes.made_by(child.box_id).is_some_and(|pseudo| {
-                    pseudo.is_first_letter() || pseudo == PseudoElement::FirstLine
-                })
-            {
-                return;
+            if has_special {
+                if uses_anchors
+                    && (child.is_anchored()
+                        || self.fragments.anchor_link(id).is_some()
+                        || child_style.is_some_and(|style| style.anchor_rare().is_some()))
+                {
+                    can_free = false;
+                    break;
+                }
+                if has_split_inlines
+                    && (self.boxes.split_block_node(child.box_id).is_some()
+                        || child_box
+                            .node_id
+                            .is_some_and(|node| self.boxes.is_split_inline(node)))
+                {
+                    can_free = false;
+                    break;
+                }
+                if may_have_first_line
+                    && (self.first_line_sources.contains_key(&child.box_id)
+                        || child_box
+                            .node_id
+                            .is_some_and(|node| self.boxes.first_line_box(node).is_some()))
+                {
+                    can_free = false;
+                    break;
+                }
+                if may_have_first_letter
+                    && self.boxes.made_by(child.box_id).is_some_and(|pseudo| {
+                        pseudo.is_first_letter() || pseudo == PseudoElement::FirstLine
+                    })
+                {
+                    can_free = false;
+                    break;
+                }
             }
             freed_count += 1 + self.fragments.freed_block(id).map_or(0, |r| r.child_count);
-            freed.push(id);
-            stack.extend(self.fragments.children(id));
+            freed.extend(self.fragments.children(id));
         }
-        if freed_count < 2 {
+        if !can_free || freed_count < 2 {
+            self.fragments.put_freed_scratch(freed);
             return;
         }
         self.fragments
-            .free_block_children(self.doc, fragment, &freed, space, &mut *self.cache);
+            .free_block_children(self.doc, fragment, &mut freed, space, &mut *self.cache);
+        self.fragments.put_freed_scratch(freed);
     }
 
     /// A child of the block that is laid out in place, or a box that waited for that, if it is

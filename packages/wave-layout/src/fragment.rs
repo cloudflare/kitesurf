@@ -12,6 +12,10 @@ mod compact;
 mod freed_blocks;
 mod layout_cache;
 mod look;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FREE_VISITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -28,7 +32,7 @@ use crate::fc::replay::{copy_pending, renumber_pending, LeftFloats};
 use crate::field_text::FieldText;
 use crate::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::sort::sort_keyed;
-use crate::{BoxId, FragmentId};
+use crate::{BoxId, DenseBits, FragmentId};
 
 pub use layout_cache::LayoutCache;
 pub(crate) use look::Look;
@@ -1507,6 +1511,10 @@ pub struct FragmentTree {
     /// The blocks that a read laid out again, with what lays them out once they are freed again.
     pub(crate) thawed_blocks: FxHashMap<FragmentId, FreedBlock>,
     freed_dirty: bool,
+    /// Reused scratch for freeing blocks: the ids to free, the nodes walked and their marks.
+    freed_scratch: Vec<FragmentId>,
+    walk_scratch: Vec<NodeId>,
+    stand_in_marks: DenseBits,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
@@ -1809,8 +1817,15 @@ impl FragmentTree {
 
     /// Drop the whole cold record of a fragment that left the tree, and its perspective flag.
     fn drop_extras(&mut self, id: FragmentId) {
-        self.inline_bottom_gaps.remove(id);
-        self.collapsed_margins.remove(id);
+        if !self.inline_bottom_gaps.is_empty() {
+            self.inline_bottom_gaps.remove(id);
+        }
+        if !self.collapsed_margins.is_empty() {
+            self.collapsed_margins.remove(id);
+        }
+        if self.extras.is_empty() {
+            return;
+        }
         let had_perspective = self
             .extras
             .remove(&id)

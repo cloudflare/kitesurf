@@ -4,17 +4,24 @@
 
 //! Blocks far from the screen lose their children until a reader asks for them again.
 
-use rustc_hash::FxHashSet;
-use smallvec::SmallVec;
 use wave_dom::{Document, NodeId};
 
-use super::{Fragment, FragmentId, FragmentTree, FreedBlock, LayoutCache, SlotKind};
+use super::{Fragment, FragmentId, FragmentPayload, FragmentTree, FreedBlock, LayoutCache, SlotKind};
 use crate::context::ConstraintSpace;
-use crate::DenseBits;
+use crate::{BoxId, DenseBits};
 
 impl FragmentTree {
     pub(crate) fn has_freed_blocks(&self) -> bool {
         !self.freed_blocks.is_empty()
+    }
+
+    pub(crate) fn take_freed_scratch(&mut self) -> Vec<FragmentId> {
+        std::mem::take(&mut self.freed_scratch)
+    }
+
+    pub(crate) fn put_freed_scratch(&mut self, mut freed: Vec<FragmentId>) {
+        freed.clear();
+        self.freed_scratch = freed;
     }
 
     #[inline]
@@ -54,18 +61,26 @@ impl FragmentTree {
         &mut self,
         doc: Option<&Document>,
         block: FragmentId,
-        freed: &[FragmentId],
+        freed: &mut Vec<FragmentId>,
         space: &ConstraintSpace,
         cache: &mut LayoutCache,
     ) {
         let Some(block_fragment) = self.get(block).copied() else {
             return;
         };
-        let mut ids: FxHashSet<FragmentId> = freed.iter().copied().collect();
-        let mut nodes = Vec::new();
+        let mut marks = std::mem::take(&mut self.stand_in_marks);
+        let mut nodes = std::mem::take(&mut self.walk_scratch);
+        nodes.clear();
         if let (Some(doc), Some(node)) = (doc, block_fragment.node_id) {
-            self.collect_stand_ins(doc, node, &mut ids, &mut nodes);
+            for &id in freed.iter() {
+                marks.insert(id.index());
+            }
+            self.collect_stand_ins(doc, node, freed, &mut marks, &mut nodes);
+            for &id in freed.iter() {
+                marks.remove(id.index());
+            }
         }
+        self.stand_in_marks = marks;
         let record = FreedBlock {
             space: self.spaces.share_without_place(space),
             offset: space.fragmentainer_offset,
@@ -73,45 +88,69 @@ impl FragmentTree {
             border_size: block_fragment.border_size(),
             first_baseline: block_fragment.first_baseline(),
             last_baseline: block_fragment.last_baseline(),
-            child_count: ids.len(),
+            child_count: freed.len(),
         };
-        let freed_ids: Vec<FragmentId> = ids.iter().copied().collect();
-        let mut freed_boxes = FxHashSet::default();
-        for &id in &freed_ids {
+        let has_rare_maps = !self.transforms.is_empty()
+            || !self.split_blocks.is_empty()
+            || !self.pending_oofs.is_empty()
+            || !self.left_floats.is_empty()
+            || !self.inline_bottom_gaps.is_empty()
+            || !self.collapsed_margins.is_empty()
+            || !self.extras.is_empty();
+        let has_letters = !self.letter_fragments.is_empty();
+        let has_extra = !self.inline_node_extra.is_empty();
+        let has_parts = !self.split_parts.is_empty();
+        let mut last_box: Option<BoxId> = None;
+        for &id in freed.iter() {
             let Some(fragment) = self.get(id).copied() else {
                 continue;
             };
-            freed_boxes.insert(fragment.box_id);
             self.unregister_node(fragment.node_id, id);
-            if let Some(node) = fragment.node_id {
-                self.remove_inline_entries_of(node, id);
+            let payload = fragment.payload();
+            if matches!(
+                payload,
+                FragmentPayload::LineRange { .. }
+                    | FragmentPayload::EvictedInline { .. }
+                    | FragmentPayload::Sticky(_)
+                    | FragmentPayload::Columns(_)
+            ) {
+                self.evicted_layouts.remove(id);
+                self.evicted_shifts.remove(&id);
+                self.partial_lines.remove(&id);
+                self.evicted_lines.remove(&id);
             }
-            self.transforms.remove(&id);
-            if !self.split_blocks.is_empty() {
-                self.split_blocks.remove(&id);
+            if matches!(payload, FragmentPayload::None) {
+                self.flows.remove(id);
             }
-            self.evicted_layouts.remove(id);
-            self.evicted_shifts.remove(&id);
-            self.partial_lines.remove(&id);
-            self.evicted_lines.remove(&id);
-            self.flows.remove(id);
-            if !self.pending_oofs.is_empty() {
-                self.pending_oofs.remove(&id);
+            if fragment.is_freed_block() {
+                self.freed_blocks.remove(&id);
             }
-            if !self.left_floats.is_empty() {
-                self.left_floats.remove(&id);
+            if has_rare_maps {
+                if !self.transforms.is_empty() {
+                    self.transforms.remove(&id);
+                }
+                if !self.split_blocks.is_empty() {
+                    self.split_blocks.remove(&id);
+                }
+                if !self.pending_oofs.is_empty() {
+                    self.pending_oofs.remove(&id);
+                }
+                if !self.left_floats.is_empty() {
+                    self.left_floats.remove(&id);
+                }
+                self.drop_extras(id);
             }
-            self.drop_extras(id);
-            self.freed_blocks.remove(&id);
-            cache.forget_current(fragment.box_id);
+            if last_box != Some(fragment.box_id) {
+                cache.drop_box_answers(fragment.box_id);
+                cache.forget_current(fragment.box_id);
+                last_box = Some(fragment.box_id);
+            }
             self.fragments.free(id.index());
         }
-        for box_id in freed_boxes {
-            cache.drop_box_answers(box_id);
+        for &node in &nodes {
+            self.remove_freed_entries_of(node, has_letters, has_extra, has_parts);
         }
-        for node in nodes {
-            self.remove_freed_entries_of(node, &ids);
-        }
+        self.walk_scratch = nodes;
         if let Some(fragment) = self.get_mut(block) {
             fragment.first_child = None;
             fragment.set_freed_block(true);
@@ -126,85 +165,83 @@ impl FragmentTree {
         &self,
         doc: &Document,
         node: NodeId,
-        ids: &mut FxHashSet<FragmentId>,
+        freed: &mut Vec<FragmentId>,
+        marks: &mut DenseBits,
         nodes: &mut Vec<NodeId>,
     ) {
-        let mut stack = vec![node];
-        while let Some(id) = stack.pop() {
-            nodes.push(id);
+        nodes.clear();
+        nodes.push(node);
+        let mut at = 0usize;
+        while at < nodes.len() {
+            let id = nodes[at];
+            at += 1;
+            #[cfg(test)]
+            crate::fragment::FREE_VISITS.with(|count| count.set(count.get() + 1));
+            let mut is_freed = false;
             for &frag in self.fragments_for_node(id) {
-                let orphan = self
-                    .get(frag)
-                    .is_some_and(|f| f.parent.is_some_and(|p| ids.contains(&p)));
-                if orphan && !ids.contains(&frag) {
-                    ids.insert(frag);
+                let Some(fragment) = self.get(frag) else {
+                    continue;
+                };
+                if fragment.is_freed_block() {
+                    is_freed = true;
+                }
+                let orphan = fragment
+                    .parent
+                    .is_some_and(|parent| marks.contains(parent.index()));
+                if orphan && marks.insert(frag.index()) {
+                    freed.push(frag);
                 }
             }
-            wave_dom::flat_tree::for_each_flat_child(doc, id, |child| stack.push(child));
+            if is_freed && id != node {
+                continue;
+            }
+            wave_dom::flat_tree::for_each_flat_child(doc, id, |child| nodes.push(child));
         }
     }
 
-    fn remove_inline_entries_of(&mut self, node: NodeId, id: FragmentId) {
-        if self.node_fragments.get(SlotKind::Inline, &node) == Some(&id) {
-            self.node_fragments.remove(SlotKind::Inline, &node);
-        }
-        if self.letter_fragments.get(&node) == Some(&id) {
-            self.letter_fragments.remove(&node);
-        }
-        self.inline_extra_seen.remove(&(node, id));
-        remove_id_from(&mut self.inline_node_extra, node, id);
-        remove_id_from(&mut self.split_parts, node, id);
-    }
-
-    fn remove_freed_entries_of(&mut self, node: NodeId, freed: &FxHashSet<FragmentId>) {
-        if self
+    fn remove_freed_entries_of(
+        &mut self,
+        node: NodeId,
+        has_letters: bool,
+        has_extra: bool,
+        has_parts: bool,
+    ) {
+        let fragments = &self.fragments;
+        let dead = |id: &FragmentId| fragments.get(id.index()).is_none();
+        let inline_dead = self
             .node_fragments
             .get(SlotKind::Inline, &node)
-            .is_some_and(|id| freed.contains(id))
-        {
+            .is_some_and(|id| dead(id));
+        if inline_dead {
             self.node_fragments.remove(SlotKind::Inline, &node);
         }
-        if self
-            .letter_fragments
-            .get(&node)
-            .is_some_and(|id| freed.contains(id))
-        {
+        if has_letters && self.letter_fragments.get(&node).is_some_and(|id| dead(id)) {
             self.letter_fragments.remove(&node);
         }
-        let seen = &mut self.inline_extra_seen;
-        let extra = &mut self.inline_node_extra;
-        if let Some(list) = extra.get_mut(&node) {
-            list.retain(|id| {
-                if freed.contains(id) {
-                    seen.remove(&(node, *id));
-                    return false;
+        if has_extra {
+            let seen = &mut self.inline_extra_seen;
+            let extra = &mut self.inline_node_extra;
+            if let Some(list) = extra.get_mut(&node) {
+                list.retain(|id| {
+                    if dead(id) {
+                        seen.remove(&(node, *id));
+                        return false;
+                    }
+                    true
+                });
+                if list.is_empty() {
+                    extra.remove(&node);
                 }
-                true
-            });
-            if list.is_empty() {
-                extra.remove(&node);
             }
         }
-        if let Some(list) = self.split_parts.get_mut(&node) {
-            list.retain(|id| !freed.contains(id));
-            if list.is_empty() {
-                self.split_parts.remove(&node);
+        if has_parts {
+            if let Some(list) = self.split_parts.get_mut(&node) {
+                list.retain(|id| fragments.get(id.index()).is_some());
+                if list.is_empty() {
+                    self.split_parts.remove(&node);
+                }
             }
         }
-    }
-}
-
-fn remove_id_from<const N: usize>(
-    map: &mut rustc_hash::FxHashMap<NodeId, SmallVec<[FragmentId; N]>>,
-    node: NodeId,
-    id: FragmentId,
-) {
-    let Some(list) = map.get_mut(&node) else {
-        return;
-    };
-    list.retain(|candidate| *candidate != id);
-    if list.is_empty() {
-        map.remove(&node);
     }
 }
 
