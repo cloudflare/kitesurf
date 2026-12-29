@@ -703,6 +703,7 @@ fn push_line_rects(
     let Some(transform) = fragment_to_viewport_for_rect(tree, frag_id, Some(scroll)) else {
         return;
     };
+    let own = own_line_scroll(tree, frag_id, scroll);
     for line in tree.lines_for(fragment) {
         for item in tree.line_items(line) {
             collect_line_item_rect(
@@ -711,6 +712,7 @@ fn push_line_rects(
                 frag_id,
                 scroll,
                 transform,
+                own,
                 line.rect.height,
                 item,
                 rects,
@@ -725,11 +727,11 @@ fn collect_line_item_rect(
     frag_id: FragmentId,
     scroll: &ScrollState,
     transform: RectTransform,
+    own: PhysicalPoint,
     line_height: f32,
     item: &LineItem,
     rects: &mut Vec<PhysicalRect>,
 ) {
-    let own = own_line_scroll(tree, frag_id, scroll);
     match item {
         LineItem::TextRun {
             node_id,

@@ -5,8 +5,9 @@
 //! The rect lists of `Element.getClientRects` and `Range.getClientRects`. A range is read in one
 //! call, since its nodes can be a whole page and each call from a page costs more than a rect.
 
-use std::collections::HashSet;
 use std::ops::Range;
+
+use rustc_hash::FxHashSet;
 
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeId, NodeKind};
@@ -78,7 +79,7 @@ fn node_after(doc: &Document, (node, offset): Boundary) -> Option<NodeId> {
     child.or_else(|| next_after(doc, node))
 }
 
-fn with_ancestors(doc: &Document, node: NodeId) -> HashSet<NodeId> {
+fn with_ancestors(doc: &Document, node: NodeId) -> FxHashSet<NodeId> {
     let parent = |&node: &NodeId| doc.links(node)?.parent;
     std::iter::successors(Some(node), parent).collect()
 }

@@ -5,8 +5,9 @@
 //! Element geometry: viewport, bounding, inline-aware, and intersection rects, and offset
 //! metrics.
 
-use std::collections::HashSet;
 use std::panic;
+
+use rustc_hash::FxHashSet;
 
 use kurbo::Affine;
 use serde::Serialize;
@@ -317,9 +318,10 @@ fn text_piece(view: LayoutView<'_>, piece: Piece) -> Piece {
 /// several, because blocks in an inline element split it.
 fn evicted_inline_fragments(doc: &Document, view: LayoutView<'_>, node: NodeId) -> Vec<FragmentId> {
     let mut current = Some(node);
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     while let Some(id) = current.filter(|&id| seen.insert(id)) {
         let mut evicted = Vec::new();
+        note_fragment_lookup();
         for piece in view.own_pieces(id).map(|piece| text_piece(view, piece)) {
             if view.is_evicted_inline(piece) {
                 evicted.push(FragmentId::from(piece));
@@ -338,16 +340,54 @@ fn evicted_inline_fragments(doc: &Document, view: LayoutView<'_>, node: NodeId) 
     Vec::new()
 }
 
-/// Whether `node` has a sized box of its own. What stands in for the lines of an inline element
+/// Whether the piece has a sized box of its own. What stands in for the lines of an inline element
 /// does not count, since only its text has all rects of a line and says which column it is in.
-fn has_sized_box(view: LayoutView<'_>, node: NodeId) -> bool {
-    let Some(piece) = view.own_pieces(node).next() else {
-        return false;
-    };
+fn has_sized_box_piece(view: LayoutView<'_>, piece: Piece) -> bool {
     let is_sized = view
         .border_box(piece)
         .is_some_and(|rect| rect.0.width > 0.0 && rect.0.height > 0.0);
     is_sized && !view.is_stand_in(piece)
+}
+
+/// Whether `node` has a sized box of its own.
+fn has_sized_box(view: LayoutView<'_>, node: NodeId) -> bool {
+    note_fragment_lookup();
+    view.own_pieces(node)
+        .next()
+        .is_some_and(|piece| has_sized_box_piece(view, piece))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAGMENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_fragment_lookup() {
+    FRAGMENT_LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_fragment_lookup() {}
+
+struct NodeShape {
+    first: Option<FragmentId>,
+    sized: bool,
+    live: bool,
+    has_evicted: bool,
+}
+
+fn node_shape_state(doc: &WaveDoc, node: NodeId) -> NodeShape {
+    note_fragment_lookup();
+    doc.layout.with_view(&doc.dom, |view| {
+        let (own, inline) = view.own_and_inline_first(node);
+        NodeShape {
+            first: own.or(inline).map(FragmentId::from),
+            sized: own.is_some_and(|piece| has_sized_box_piece(view, piece)),
+            live: own.is_some_and(|piece| !view.is_freed_block(piece)),
+            has_evicted: view.has_evicted(),
+        }
+    })
 }
 
 /// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
@@ -360,23 +400,35 @@ pub(crate) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
     // A script can read all of a long page between two frames. Callers read one node at a time, so
     // no text that this takes the lines from is still needed.
     doc.layout.evict_far_text();
-    {
-        let WaveDoc {
-            dom, layout, text, ..
-        } = &mut *doc;
-        layout.ensure_block_materialized(dom, text, node);
+    let mut state = node_shape_state(doc, node);
+    if !state.live && doc.layout.has_freed_blocks() {
+        {
+            let WaveDoc {
+                dom, layout, text, ..
+            } = &mut *doc;
+            layout.ensure_block_materialized(dom, text, node);
+        }
+        state = node_shape_state(doc, node);
     }
-    let nearest = node_fragment(doc, node);
+    if state.has_evicted {
+        if let Some(id) = state.first {
+            let WaveDoc {
+                dom, layout, text, ..
+            } = &mut *doc;
+            if layout.ensure_columns_shaped(dom, text, id) {
+                state = node_shape_state(doc, node);
+            }
+        }
+    }
+    if state.sized || !state.has_evicted {
+        return;
+    }
+    let evicted = doc.layout.with_view(&doc.dom, |view| {
+        evicted_inline_fragments(&doc.dom, view, node)
+    });
     let WaveDoc {
         dom, layout, text, ..
     } = doc;
-    if let Some(id) = nearest {
-        layout.ensure_columns_shaped(dom, text, id);
-    }
-    if layout.with_view(dom, |view| has_sized_box(view, node)) {
-        return;
-    }
-    let evicted = layout.with_view(dom, |view| evicted_inline_fragments(dom, view, node));
     for id in evicted {
         layout.ensure_inline_shaped(dom, text, id);
     }
@@ -424,7 +476,19 @@ pub(crate) fn bounding_rect_for_node_with_scroll(
     if links.kind != NodeKind::Element {
         return Rect::ZERO;
     }
-    if !has_rendered_box_chain(&doc.dom, node) {
+    let has_fragment = {
+        note_fragment_lookup();
+        doc.layout.with_view(&doc.dom, |view| {
+            let own = view.own_pieces(node).next();
+            let inline = if own.is_none() {
+                view.inline_pieces(node).next()
+            } else {
+                None
+            };
+            own.or(inline).is_some_and(|piece| view.contains(piece))
+        })
+    };
+    if !has_fragment && !has_rendered_box_chain(&doc.dom, node) {
         return Rect {
             x: 0.0,
             y: 0.0,
@@ -1157,7 +1221,7 @@ fn offset_parent_of(doc: &Document, node: NodeId, own_position: Position) -> Opt
     // Without shadow roots, each flat-tree ancestor is a DOM ancestor too.
     // Only slotted content needs the extra walk to exclude shadow-only parents.
     let has_shadow_roots = doc.has_shadow_roots();
-    let mut ancestors = HashSet::new();
+    let mut ancestors = FxHashSet::default();
     if has_shadow_roots {
         let mut cur = doc.links(node).and_then(|links| links.parent);
         for _ in 0..4096 {
@@ -1641,5 +1705,139 @@ impl DomHandle {
         }
         drop(doc);
         self.layout_dirty.set(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::client_rects::element_rects;
+
+    fn section(prefix: &str) -> String {
+        format!(
+            "<p class=narrow id={prefix}-p>some <b id={prefix}-b>nested \
+             <i id={prefix}-i>inline</i> text</b> and <a id={prefix}-a>a \
+             <span id={prefix}-s>link</span></a><br id={prefix}-br> after</p>\
+             <div id={prefix}-contents class=contents><span id={prefix}-cs>contents child</span></div>\
+             <table id={prefix}-table><tr><td id={prefix}-cell>cell \
+             <b id={prefix}-cb>bold</b></td></tr></table>\
+             <div id={prefix}-scroll class=scroll><p id={prefix}-sp>scrolled \
+             <span id={prefix}-ss>span</span> text that wraps</p></div>\
+             <p class=narrow id={prefix}-split>before <a id={prefix}-split-a>link \
+             <span id={prefix}-split-block style='display:block'>block</span> after</a></p>"
+        )
+    }
+
+    fn build(evict: bool) -> (DomHandle, Vec<u32>) {
+        let html = format!(
+            "<!DOCTYPE html><html><head><style>\
+             body{{margin:0;font:16px/20px serif}}p{{margin:0}}\
+             .narrow{{width:150px}}.contents{{display:contents}}\
+             .scroll{{width:120px;height:15px;overflow:auto}}#host{{width:80px;height:40px}}\
+             .spacer{{height:5000px}}</style></head><body>{}<div id=host></div>\
+             <div class=spacer></div>{}</body></html>",
+            section("near"),
+            section("far")
+        );
+        let dom = DomHandle::new(&html, "https://test.example/");
+        dom.set_viewport(800, 600);
+        dom.doc_for_test()
+            .borrow_mut()
+            .layout
+            .set_inline_eviction_enabled(evict);
+        let host = dom.query_selector("#host").unwrap() as u32;
+        let root = dom.attach_shadow(host, "open") as u32;
+        let shadow = dom.create_element("div");
+        assert!(dom.set_attribute(shadow, "style", "width:60px;height:30px"));
+        assert!(dom.append_child_node(root, shadow));
+        dom.resolve_layout();
+        let scroller = dom.query_selector("#near-scroll").unwrap() as u32;
+        let _ = dom.write_scroll_offset(scroller, 0.0, 20.0);
+        let mut ids: Vec<u32> = dom
+            .query_selector_all("*")
+            .unwrap()
+            .into_iter()
+            .filter_map(|id| (id != 0).then_some(id as u32))
+            .collect();
+        ids.push(shadow);
+        (dom, ids)
+    }
+
+    fn one(rect: &Rect) -> String {
+        let bits = (
+            rect.x.to_bits(),
+            rect.y.to_bits(),
+            rect.width.to_bits(),
+            rect.height.to_bits(),
+            rect.has_box,
+        );
+        format!("{bits:?}")
+    }
+
+    fn read_all(dom: &DomHandle, ids: &[u32]) -> Vec<String> {
+        ids.iter()
+            .map(|&node| {
+                let internal = dom.resolve_node_id(node).expect("live node");
+                dom.materialize_skipped_ancestors(Some(internal));
+                let mut doc = dom.doc_for_test().borrow_mut();
+                ensure_node_inline_shaped(&mut doc, internal);
+                let client: Vec<String> =
+                    element_rects(&mut doc, internal).iter().map(one).collect();
+                let contents: Vec<String> =
+                    content_rects(&mut doc, internal).iter().map(one).collect();
+                format!(
+                    "{}|{}|{}",
+                    one(&bounding_rect_for_node(&doc, internal)),
+                    client.join(","),
+                    contents.join(",")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn evicted_reads_match_full_layout_for_every_element() {
+        let (keep, ids) = build(false);
+        let (evict, evict_ids) = build(true);
+        assert_eq!(ids, evict_ids);
+        assert_eq!(read_all(&evict, &ids), read_all(&keep, &ids), "screen");
+        keep.set_page_scroll(0.0, 5000.0);
+        evict.set_page_scroll(0.0, 5000.0);
+        assert_eq!(read_all(&evict, &ids), read_all(&keep, &ids), "scrolled");
+    }
+
+    fn leaf_lookups(depth: usize) -> usize {
+        let open = "<div style='height:10px'>".repeat(depth);
+        let close = "</div>".repeat(depth);
+        let far = "<p>far text that is evicted</p>".repeat(16);
+        let html = format!(
+            "<!DOCTYPE html><body style='margin:0'>{open}\
+             <div id=leaf style='width:40px;height:10px'>leaf</div>{close}\
+             <div style='height:5000px'></div>{far}</body>"
+        );
+        let dom = DomHandle::new(&html, "https://test.example/");
+        dom.set_viewport(800, 600);
+        dom.doc_for_test()
+            .borrow_mut()
+            .layout
+            .set_inline_eviction_enabled(true);
+        dom.resolve_layout();
+        let leaf = dom.query_selector("#leaf").unwrap() as u32;
+        let internal = dom.resolve_node_id(leaf).unwrap();
+        dom.materialize_skipped_ancestors(Some(internal));
+        FRAGMENT_LOOKUPS.with(|count| count.set(0));
+        let mut doc = dom.doc_for_test().borrow_mut();
+        ensure_node_inline_shaped(&mut doc, internal);
+        let rect = bounding_rect_for_node(&doc, internal);
+        assert!(rect.width > 0.0 && rect.height > 0.0, "live box");
+        FRAGMENT_LOOKUPS.with(|count| count.replace(0))
+    }
+
+    #[test]
+    fn a_deep_live_box_looks_up_fragments_a_fixed_number_of_times() {
+        let shallow = leaf_lookups(10);
+        let deep = leaf_lookups(60);
+        assert_eq!(shallow, deep, "depth must not add lookups");
+        assert!(deep <= 4, "{deep} fragment lookups for one read");
     }
 }

@@ -373,6 +373,26 @@ impl<'a> LayoutView<'a> {
                 .map(|id| self.fragment_piece(id))
         })
     }
+    /// The node's own first piece and, only when it has none, the first inline piece.
+    #[inline]
+    pub fn own_and_inline_first(self, node: NodeId) -> (Option<Piece>, Option<Piece>) {
+        let own = self.own_pieces(node).next();
+        let inline = if own.is_none() {
+            self.fragments
+                .inline_fragment_for_node(node)
+                .map(|id| self.fragment_piece(id))
+        } else {
+            None
+        };
+        (own, inline)
+    }
+
+    /// Whether the piece is the fragment of a block whose children are freed.
+    #[inline]
+    pub fn is_freed_block(self, piece: Piece) -> bool {
+        self.fragment_id(piece)
+            .is_some_and(|id| self.fragments.is_freed_block(id))
+    }
 
     /// Whether the piece has a child to paint.
     #[inline]

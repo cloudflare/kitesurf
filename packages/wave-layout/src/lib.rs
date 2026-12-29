@@ -3004,6 +3004,21 @@ impl LayoutEngine {
         if !self.fragments.has_freed_blocks() {
             return false;
         }
+        let mut live = false;
+        for &id in self.fragments.fragments_for_node(node) {
+            let Some(fragment) = self.fragments.get(id) else {
+                live = false;
+                break;
+            };
+            if fragment.is_freed_block() {
+                live = false;
+                break;
+            }
+            live = true;
+        }
+        if live {
+            return false;
+        }
         let mut blocks = Vec::new();
         let mut current = Some(node);
         while let Some(id) = current {
