@@ -1,0 +1,482 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+_COMMON_SRCS = [
+    "bytecode_shim.rs",
+    "common.inc.rs",
+    "support.rs",
+    "//packages/wind:src/compiler/bytecode/body.rs",
+    "//packages/wind:src/compiler/bytecode/cache.rs",
+    "//packages/wind:src/compiler/bytecode/class_def.rs",
+    "//packages/wind:src/compiler/bytecode/cold.rs",
+    "//packages/wind:src/compiler/bytecode/const_array.rs",
+    "//packages/wind:src/compiler/bytecode/decode.rs",
+    "//packages/wind:src/compiler/bytecode/entry.rs",
+    "//packages/wind:src/compiler/bytecode/isa.rs",
+    "//packages/wind:src/compiler/bytecode/known_error.rs",
+    "//packages/wind:src/compiler/bytecode/layout.rs",
+    "//packages/wind:src/compiler/bytecode/number.rs",
+    "//packages/wind:src/compiler/bytecode/operands.rs",
+    "//packages/wind:src/compiler/bytecode/spans.rs",
+    "//packages/wind:src/error.rs",
+    "//packages/wind:src/tuning.rs",
+    "//packages/wind:src/value.rs",
+]
+
+# Prepare real verify.rs for inline inclusion with the tail-scan proof harnesses.
+# Only inner doc comments are stripped and const_arrays is inlined from the real file.
+genrule(
+    name = "verify_real_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_real.inc.rs",
+        "const_arrays_real.inc.rs",
+    ],
+    cmd = """
+v=$(location //packages/wind:src/compiler/verify.rs)
+c=$(location //packages/wind:src/compiler/verify/const_arrays.rs)
+grep -Fq 'Opcode::Invalid => return Err(invalid("invalid opcode")),' "$$v"
+sed -e '/^\\/\\/!/d' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    "$$v" > $(location verify_real.inc.rs)
+sed '/^\\/\\/!/d' "$$c" > $(location const_arrays_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+# Mutate verify.rs to accept Opcode::Invalid for the expected-failure mutant.
+# Grep guards on input and output fail the build if the mutation becomes a no-op.
+genrule(
+    name = "verify_mutant_invalid_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_invalid.inc.rs",
+        "const_arrays_mutant_invalid.inc.rs",
+    ],
+    cmd = """
+v=$(location //packages/wind:src/compiler/verify.rs)
+c=$(location //packages/wind:src/compiler/verify/const_arrays.rs)
+out=$(location verify_mutant_invalid.inc.rs)
+cout=$(location const_arrays_mutant_invalid.inc.rs)
+old='Opcode::Invalid => return Err(invalid("invalid opcode")),'
+new='Opcode::Invalid => return Ok(pc + 1),'
+grep -Fq "$$old" "$$v"
+sed -e '/^\\/\\/!/d' \
+    -e "s@$$old@$$new@" \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    "$$v" > "$$out"
+grep -Fq "$$new" "$$out"
+sed '/^\\/\\/!/d' "$$c" > "$$cout"
+""",
+    tags = ["manual"],
+)
+
+# Mutate verify.rs to skip the DefineClass heritage range check for a mutant target.
+# Grep guards on input and output fail the build if the mutation becomes a no-op.
+genrule(
+    name = "verify_mutant_define_class_heritage_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_define_class_heritage.inc.rs",
+        "const_arrays_mutant_define_class_heritage.inc.rs",
+    ],
+    cmd = """
+v=$(location //packages/wind:src/compiler/verify.rs)
+c=$(location //packages/wind:src/compiler/verify/const_arrays.rs)
+out=$(location verify_mutant_define_class_heritage.inc.rs)
+cout=$(location const_arrays_mutant_define_class_heritage.inc.rs)
+old='if heritage > u32::from(u8::MAX) {'
+new='if false \\&\\& heritage > u32::from(u8::MAX) {'
+grep -Fq "$$old" "$$v"
+sed -e '/^\\/\\/!/d' \
+    -e "s@$$old@$$new@" \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    "$$v" > "$$out"
+grep -Fq 'if false && heritage > u32::from(u8::MAX) {' "$$out"
+sed '/^\\/\\/!/d' "$$c" > "$$cout"
+""",
+    tags = ["manual"],
+)
+
+# Mutate verify.rs to skip cached scan-bit agreement for the expected-failure mutant.
+# Grep guards on input and output fail the build if the mutation becomes a no-op.
+genrule(
+    name = "verify_mutant_scan_valid_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_scan_valid.inc.rs",
+        "const_arrays_mutant_scan_valid.inc.rs",
+    ],
+    cmd = """
+v=$(location //packages/wind:src/compiler/verify.rs)
+c=$(location //packages/wind:src/compiler/verify/const_arrays.rs)
+out=$(location verify_mutant_scan_valid.inc.rs)
+cout=$(location const_arrays_mutant_scan_valid.inc.rs)
+old='if body.flags.has(ChunkFlags::SCAN_VALID) && '
+old="$$old"'((body.flags.0 >> 11) & 0b111) as u8 != scan_bits {'
+new='if false \\&\\& body.flags.has(ChunkFlags::SCAN_VALID) \\&\\& '
+new="$$new"'((body.flags.0 >> 11) \\& 0b111) as u8 != scan_bits {'
+grep -Fq "$$old" "$$v"
+sed -e '/^\\/\\/!/d' \
+    -e "s@$$old@$$new@" \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    "$$v" > "$$out"
+grep -Fq 'if false && body.flags.has(ChunkFlags::SCAN_VALID)' "$$out"
+sed '/^\\/\\/!/d' "$$c" > "$$cout"
+""",
+    tags = ["manual"],
+)
+
+# Mutate verify.rs to skip the IterStep lookback check for CALL_ITER_NEXT in a mutant.
+# Grep guards on input and output fail the build if the mutation becomes a no-op.
+genrule(
+    name = "verify_mutant_call_iter_next_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_call_iter_next.inc.rs",
+        "const_arrays_mutant_call_iter_next.inc.rs",
+    ],
+    cmd = """
+v=$(location //packages/wind:src/compiler/verify.rs)
+c=$(location //packages/wind:src/compiler/verify/const_arrays.rs)
+out=$(location verify_mutant_call_iter_next.inc.rs)
+cout=$(location const_arrays_mutant_call_iter_next.inc.rs)
+old='|| last_iter_step != pc - 4'
+new='|| false'
+grep -Fq "$$old" "$$v"
+sed -e '/^\\/\\/!/d' \
+    -e "s@$$old@$$new@" \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    "$$v" > "$$out"
+grep -Fq "$$new" "$$out"
+sed '/^\\/\\/!/d' "$$c" > "$$cout"
+""",
+    tags = ["manual"],
+)
+
+# Mutate const_arrays.rs to skip the empty-sentinel ordering check for a mutant target.
+# Grep guards on input and output fail the build if the mutation becomes a no-op.
+genrule(
+    name = "verify_mutant_pic_sentinel_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_mutant_pic_sentinel.inc.rs",
+        "const_arrays_mutant_pic_sentinel.inc.rs",
+    ],
+    cmd = """
+v=$(location //packages/wind:src/compiler/verify.rs)
+c=$(location //packages/wind:src/compiler/verify/const_arrays.rs)
+out=$(location verify_mutant_pic_sentinel.inc.rs)
+cout=$(location const_arrays_mutant_pic_sentinel.inc.rs)
+old='if empty {'
+new='if false \\&\\& empty {'
+grep -Fq "$$old" "$$c"
+sed -e '/^\\/\\/!/d' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    "$$v" > "$$out"
+sed -e '/^\\/\\/!/d' -e "s@$$old@$$new@" "$$c" > "$$cout"
+grep -Fq 'if false && empty {' "$$cout"
+""",
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t1_invalid_throw_iter",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t1_invalid_throw_iter.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t2a_closure_const_array",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t2_closure_const_class.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_ext_new_closure", "prove_ext_new_const_array"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t2b_define_class",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t2_closure_const_class.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_ext_define_class", "prove_define_class_defs"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t3_scan_valid",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t3_scan_valid.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t4a_call_iter_next_forged",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t4_call_iter_next.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_call_iter_next_forged_and_short_rejected"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t4b_call_iter_next_valid",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t4_call_iter_next.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_call_iter_next_valid_and_prefix_shape"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t4c_call_iter_next_nop",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t4_call_iter_next.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_call_iter_next_nop_prefix_shape"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t4d_call_iter_next_mov",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t4_call_iter_next.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_call_iter_next_mov_prefix_shape"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+test_suite(
+    name = "verify_t4_call_iter_next",
+    tests = [
+        ":verify_t4a_call_iter_next_forged",
+        ":verify_t4b_call_iter_next_valid",
+        ":verify_t4c_call_iter_next_nop",
+        ":verify_t4d_call_iter_next_mov",
+    ],
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_t5_pic_table",
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_PROOF_HARNESS": ":t5_pic_table.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_mutant_invalid_opcode_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_invalid.inc.rs",
+        "WIND_PROOF_HARNESS": ":t1_invalid_throw_iter.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_invalid.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_opcode_invalid_rejected"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_mutant_define_class_heritage_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_define_class_heritage.inc.rs",
+        "WIND_PROOF_HARNESS": ":t2_closure_const_class.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_define_class_heritage.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_ext_define_class"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_mutant_scan_valid_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_scan_valid.inc.rs",
+        "WIND_PROOF_HARNESS": ":t3_scan_valid.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_scan_valid.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_scan_valid_real_verify_ext"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_mutant_call_iter_next_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_call_iter_next.inc.rs",
+        "WIND_PROOF_HARNESS": ":t4_call_iter_next.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_call_iter_next.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_call_iter_next_forged_and_short_rejected"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_mutant_pic_sentinel_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_pic_sentinel.inc.rs",
+        "WIND_PROOF_HARNESS": ":t5_pic_table.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_pic_sentinel.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {
+        "smallvec": "smallvec_stub.rs",
+    },
+    harnesses = ["prove_verify_pic_table_full"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_tail_scan.rs",
+    srcs = _COMMON_SRCS,
+    tags = ["manual"],
+)
