@@ -163,10 +163,11 @@ fn a_late_family_named_only_by_a_pseudo_element_reshapes_it() {
         #s::before { content: "iiiiiiii"; font-family: "LateBefore"; }"#;
     assert_late_font_moves(body, css, "LateBefore", MONO);
 
+    // The wider face puts the second word on a line of its own.
     let css = r#"@font-face { font-family: "LateLine"; src: url("/l"); }
-        #s { display: inline-block; font: 20px serif; }
+        #s { display: inline-block; width: 60px; font: 20px serif; }
         #s::first-line { font-family: "LateLine"; }"#;
-    let body = "<p><span id='s'>iiiiiiii</span></p>";
+    let body = "<p><span id='s'>iii iii</span></p>";
     assert_late_font_moves(body, css, "LateLine", MONO);
 
     let css = r#"@font-face { font-family: "LateMarker"; src: url("/k"); }

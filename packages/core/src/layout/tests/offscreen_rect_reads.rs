@@ -7,7 +7,7 @@
 
 use super::inline_eviction::{is_evicted, page, setup_with};
 use crate::layout::client_rects::{element_rects, range_rects};
-use crate::layout::geometry::{content_rects, Rect};
+use crate::layout::geometry::{bounding_rect_for_node, content_rects, ensure_node_inline_shaped, Rect};
 use crate::test_support::{intersection, query_selector_id};
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
@@ -20,14 +20,18 @@ fn setup() -> (DomHandle, DomHandle) {
     (setup_with(&html, None), setup_with(&html, Some(2.0)))
 }
 
-/// Reads the rect the way IntersectionObserver does, which shapes evicted text on demand like
-/// `getBoundingClientRect`, whose own export needs a JS host to build its result.
+/// Reads the rect the way IntersectionObserver does and then the way `getBoundingClientRect`
+/// does, whose own export needs a JS host to build its result.
 fn read(dom: &DomHandle, id: &str) -> (f32, f32, f32, f32) {
     let node = dom.query_selector(&format!("#{id}"));
     let node = node.expect("selector parses") as u32;
     let read = intersection(dom, node, -1, [[0.0; 8]; 2]);
     assert!(read["target"]["width"] != 0.0, "{id} has no geometry");
-    dom.test_get_inline_aware_rect(node)
+    let node = dom.resolve_node_id(node).expect("live element");
+    let mut doc = dom.doc_for_test().borrow_mut();
+    ensure_node_inline_shaped(&mut doc, node);
+    let rect = bounding_rect_for_node(&doc, node);
+    (rect.x, rect.y, rect.width, rect.height)
 }
 
 fn assert_same_rect(keep: &DomHandle, evict: &DomHandle, id: &str) {
