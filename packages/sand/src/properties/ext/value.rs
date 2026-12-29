@@ -138,7 +138,9 @@ impl Hash for ExtValue {
                 args.hash(state);
             }
             Self::ShapeOutside(value) => shapes::hash_shape_outside(value, state),
-            Self::Shape(value) => value.hash_field(state),
+            Self::Shape(value) => {
+                value.hash_field(state);
+            }
             Self::OffsetPath(value) => shapes::hash_offset_path(value, state),
             Self::DPath(value) => shapes::hash_shape_commands(value, state),
             Self::Linear(stops) => {

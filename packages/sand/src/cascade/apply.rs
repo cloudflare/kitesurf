@@ -934,8 +934,8 @@ fn early_needs_custom(set: WinnerSet<'_, '_>, early_indices: &[u32]) -> bool {
     })
 }
 
-// One bit per property id: seven words hold all 385 ids in 56 bytes.
-const SEEN_WORD_COUNT: usize = 7;
+// One bit per property id: eight words hold every property id in 64 bytes.
+const SEEN_WORD_COUNT: usize = 8;
 const _: () = assert!(PROPERTY_ID_COUNT <= SEEN_WORD_COUNT * 64);
 const BORDER_IMAGE_SLOT: usize = (BORDER_IMAGE_RESETS[0] as usize) >> 6;
 const BORDER_IMAGE_MASK: u64 = {

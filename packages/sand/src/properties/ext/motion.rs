@@ -9,7 +9,6 @@ use super::value::{ExtValue, Sep};
 use super::{ExtRow, ANGLE, AUTO, LENGTH_PCT, NORMAL, NONE};
 use crate::computed::shapes::parse_offset_path_value;
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 
 static COORD_BOX: Syntax = Syntax::Keywords(&[
     "border-box",

@@ -3060,9 +3060,9 @@ fn grid_template_areas(
     push_decls(
         out,
         &[
-            (GridTemplateAreas, &areas),
             (GridTemplateRows, &rows),
             (GridTemplateColumns, &columns),
+            (GridTemplateAreas, &areas),
         ],
     );
     Some(())
@@ -3213,12 +3213,12 @@ fn grid_decls(
     push_decls(
         out,
         &[
-            (GridTemplateAreas, areas),
             (GridTemplateRows, rows),
             (GridTemplateColumns, columns),
+            (GridTemplateAreas, areas),
             (GridAutoFlow, auto_flow),
-            (GridAutoRows, auto_rows),
             (GridAutoColumns, auto_columns),
+            (GridAutoRows, auto_rows),
         ],
     );
 }
@@ -3316,24 +3316,24 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         out,
         &[
             (FontStyle, &style_text),
-            (FontVariantAlternates, "normal"),
             (FontVariantCaps, caps_text),
-            (FontVariantEastAsian, "normal"),
             (FontVariantLigatures, "normal"),
             (FontVariantNumeric, "normal"),
+            (FontVariantEastAsian, "normal"),
+            (FontVariantAlternates, "normal"),
+            (FontSizeAdjust, "none"),
+            (FontLanguageOverride, "normal"),
+            (FontKerning, "auto"),
+            (FontOpticalSizing, "auto"),
+            (FontFeatureSettings, "normal"),
+            (FontVariationSettings, "normal"),
             (FontVariantPosition, "normal"),
+            (FontVariantEmoji, "normal"),
             (FontWeight, weight.unwrap_or("normal")),
             (FontWidth, width.unwrap_or("normal")),
             (FontSize, size),
             (LineHeight, line_height),
             (FontFamily, &family_text),
-            (FontOpticalSizing, "auto"),
-            (FontVariationSettings, "normal"),
-            (FontKerning, "auto"),
-            (FontFeatureSettings, "normal"),
-            (FontLanguageOverride, "normal"),
-            (FontSizeAdjust, "none"),
-            (FontVariantEmoji, "normal"),
         ],
     );
     Some(())
@@ -4164,9 +4164,9 @@ mod tests {
         assert_eq!(
             decls,
             [
-                (GridTemplateAreas, "\"a b\"".to_owned()),
                 (GridTemplateRows, "min-content".to_owned()),
                 (GridTemplateColumns, "1fr 2fr".to_owned()),
+                (GridTemplateAreas, "\"a b\"".to_owned()),
             ]
         );
     }
@@ -4183,17 +4183,17 @@ mod tests {
         assert_eq!(
             decls("\"a b\"\"c c\"/auto 1fr"),
             [
-                (GridTemplateAreas, "\"a b\" \"c c\"".to_owned()),
                 (GridTemplateRows, "auto auto".to_owned()),
                 (GridTemplateColumns, "auto 1fr".to_owned()),
+                (GridTemplateAreas, "\"a b\" \"c c\"".to_owned()),
             ]
         );
         assert_eq!(
             decls("\"a\"40px\"b\"auto"),
             [
-                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
                 (GridTemplateRows, "40px auto".to_owned()),
                 (GridTemplateColumns, "none".to_owned()),
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
             ]
         );
         assert!(expand_grid_template("\"a b\"\"c c", &StyleLimits::default()).is_none());
@@ -4207,8 +4207,8 @@ mod tests {
             GridTemplateColumns,
             GridTemplateAreas,
             GridAutoFlow,
-            GridAutoRows,
             GridAutoColumns,
+            GridAutoRows,
         ];
         assert_eq!(props(Grid, "10px 10px / minmax(auto, 0px)"), grid_props);
         assert_eq!(
@@ -4224,11 +4224,11 @@ mod tests {
         );
         assert_eq!(
             values(Grid, "auto-flow dense 20px / 1fr 1fr"),
-            ["none", "none", "1fr 1fr", "row dense", "20px", "initial"]
+            ["none", "1fr 1fr", "none", "row dense", "initial", "20px"]
         );
         assert_eq!(
             values(Grid, "1fr / auto-flow dense 20px"),
-            ["none", "1fr", "none", "column dense", "initial", "20px"]
+            ["1fr", "none", "none", "column dense", "20px", "initial"]
         );
         let all_props = props(All, "initial");
         assert!(!all_props.contains(&Direction));
@@ -4423,8 +4423,15 @@ mod tests {
             ),
             [
                 "italic",
-                "normal",
                 "small-caps",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "none",
+                "normal",
+                "auto",
+                "auto",
                 "normal",
                 "normal",
                 "normal",
@@ -4434,13 +4441,6 @@ mod tests {
                 "larger",
                 "calc(120% + 1.2em)",
                 "monospace",
-                "auto",
-                "normal",
-                "auto",
-                "normal",
-                "normal",
-                "none",
-                "normal",
             ]
         );
         assert_eq!(
@@ -4592,17 +4592,17 @@ mod tests {
         assert_eq!(
             template("\"a\" 10px \"b\" 20px / 30px"),
             [
-                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
                 (GridTemplateRows, "10px 20px".to_owned()),
                 (GridTemplateColumns, "30px".to_owned()),
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
             ]
         );
         assert_eq!(
             template("\"a\" [a] \"b\" [a] / 0"),
             [
-                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
                 (GridTemplateRows, "auto [a] auto [a]".to_owned()),
                 (GridTemplateColumns, "0".to_owned()),
+                (GridTemplateAreas, "\"a\" \"b\"".to_owned()),
             ]
         );
         for (value, rows) in [
@@ -4615,7 +4615,7 @@ mod tests {
         ] {
             let decls = template(value);
             assert_eq!(
-                decls.get(1),
+                decls.first(),
                 Some(&(GridTemplateRows, rows.to_owned())),
                 "{value}"
             );
@@ -4645,7 +4645,7 @@ mod tests {
         );
         assert_eq!(
             values(Grid, "dense auto-flow 1fr / 100px"),
-            ["none", "none", "100px", "row dense", "1fr", "initial"]
+            ["none", "100px", "none", "row dense", "initial", "1fr"]
         );
         for value in [
             "10px",
@@ -4663,15 +4663,15 @@ mod tests {
         let auto_rows = format!("auto-flow {} / 1fr", vec!["0"; count].join(" "));
         let rows = values(Grid, &auto_rows);
         assert_eq!(rows.len(), 6);
-        assert_eq!(rows[4].split_ascii_whitespace().count(), count);
+        assert_eq!(rows[5].split_ascii_whitespace().count(), count);
         let auto_columns = format!("40px / auto-flow {}", vec!["0"; count].join(" "));
         let columns = values(Grid, &auto_columns);
         assert_eq!(columns.len(), 6);
-        assert_eq!(columns[5].split_ascii_whitespace().count(), count);
+        assert_eq!(columns[4].split_ascii_whitespace().count(), count);
         let areas = vec!["\"a\""; 40_000].join(" ");
         let template = values(GridTemplate, &areas);
         assert_eq!(template.len(), 3);
-        assert_eq!(template[0].matches("\"a\"").count(), 40_000);
+        assert_eq!(template[2].matches("\"a\"").count(), 40_000);
     }
 
     #[test]

@@ -14,7 +14,6 @@ use crate::computed::shapes::{
 };
 use crate::computed::types::ColorRef;
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 
 static SHAPE_BOX: Syntax =
     Syntax::Keywords(&["margin-box", "border-box", "padding-box", "content-box"]);
