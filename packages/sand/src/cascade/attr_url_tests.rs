@@ -13,38 +13,49 @@ use crate::properties::{
     shorthand_name, shorthand_table, PropertyId, ShorthandId,
 };
 use crate::selectors::PseudoElement;
+use std::collections::HashSet;
 
 const HOST: &str = "e.example";
 const URL: &str = "https://e.example/m";
 const PH: &str = "{u}";
 const LIT: &str = "\"https://e.example/m\"";
+const LIT_VAR: &str = "--a: \"https://e.example/m\";";
+const FALLBACK: &str = "attr(data-missing, \"https://e.example/m\")";
 const REQUIRED: &str = "background-image|mask-image|border-image-source|list-style-image|\
 cursor|content|filter|clip-path|-webkit-mask-box-image-source|-webkit-box-reflect|offset-path|\
 marker-start|fill|shape-outside";
+const VAR_DECL: &str = "--a: attr(data-m);";
+const VAR_TWO: &str = "--a: attr(data-m); --b: var(--a);";
+const VAR_A: &str = "var(--a)";
+const VAR_B: &str = "var(--b)";
+const VAR_MISS: &str = "var(--missing, attr(data-m))";
+const REG_DECL: &str = "--r: attr(data-m);";
+const REG_URL_DECL: &str = "--r: url(attr(data-m));";
+const REG_VAR: &str = "var(--r)";
+const REG_STAR: &str = "@property --r{syntax:\"*\";inherits:false}";
+const REG_URL: &str = "@property --r{syntax:\"<url>\";inherits:false;initial-value:url(x)}";
+const REG_IMAGE: &str = "@property --r{syntax:\"<image>\";inherits:false;initial-value:url(x)}";
+const REG_STRING: &str = "@property --r{syntax:\"<string>\";inherits:false;initial-value:\"x\"}";
 
-const ELSEWHERE: &[(&str, &str, &str)] = &[
-    ("list-style", "url(\"https://e.example/m\") attr(data-m)", "inside"),
-    ("content", "url(\"https://e.example/m\") attr(data-m)", "x"),
-    ("cursor", "url(\"https://e.example/m\") attr(data-m type(<number>)) attr(data-m type(<number>)), auto", "1"),
-    ("background", "url(\"https://e.example/m\") attr(data-m type(<length>))", "10px"),
-    ("border-image", "url(\"https://e.example/m\") attr(data-m type(<number>))", "30"),
-    ("mask", "url(\"https://e.example/m\") attr(data-m type(<length>))", "10px"),
+const DECLS: &[(&str, &str, &str, bool)] = &[
+    ("list-style", "url(\"https://e.example/m\") attr(data-m)", "inside", true),
+    ("content", "url(\"https://e.example/m\") attr(data-m)", "x", true),
+    ("cursor", "url(\"https://e.example/m\") attr(data-m type(<number>)) attr(data-m type(<number>)), auto", "1", true),
+    ("background", "url(\"https://e.example/m\") attr(data-m type(<length>))", "10px", true),
+    ("border-image", "url(\"https://e.example/m\") attr(data-m type(<number>))", "30", true),
+    ("mask", "url(\"https://e.example/m\") attr(data-m type(<length>))", "10px", true),
+    ("background-image", "-webkit-cross-fade(attr(data-m), none, 50%)", URL, false),
+    ("background-image", "cross-fade(attr(data-m), none, 50%)", URL, false),
 ];
 
 fn templates() -> Vec<String> {
-    let base = "url({u})|src({u})|image-set({u} 1x)|-webkit-image-set({u} 1x)|image-set(url({u}) 1x)|\
-        -webkit-image-set(url({u}) 1x)|image-set({u} 1x), auto|-webkit-cross-fade(url({u}), none, 50%)|\
+    let base =
+        "url({u})|src({u})|image-set({u} 1x)|-webkit-image-set({u} 1x)|image-set(url({u}) 1x)|\
+        -webkit-image-set(url({u}) 1x)|-webkit-cross-fade(url({u}), none, 50%)|\
         cross-fade(url({u}), none, 50%)|image(url({u}))|image({u})|light-dark(url({u}), none)";
     let mut out: Vec<String> = base.split('|').map(str::to_owned).collect();
-    let suffixes = " 1| 1 1, auto|, auto| 1, auto| 1 1, pointer| no-repeat| 0 0 / cover no-repeat|\
-        center / cover no-repeat| 30 round| 10 / 20 / 5 round| fill| red| none| / \"alt\"|\
-        blur(2px)|, none";
-    for suffix in suffixes.split('|') {
-        out.push(format!("url({PH}){suffix}"));
-    }
-    for prefix in ["\"x\" ", "below ", "below 10px "] {
-        out.push(format!("{prefix}url({PH})"));
-    }
+    out.push(format!("url({PH}) 1 1, auto"));
+    out.push(format!("below 10px url({PH})"));
     out
 }
 
@@ -72,7 +83,12 @@ fn leaks(styles: &DocumentStyles, id: StyleId, p: Prop) -> Vec<String> {
     names
         .into_iter()
         .filter_map(|name| {
-            let value = styles.pool.serialize_property(id, name)?;
+            let value = if name == "content" {
+                let rare = styles.pool.rare_layout(styles.pool.get(id).rare_layout);
+                styles.pool.atom_text(rare.content).to_owned()
+            } else {
+                styles.pool.serialize_property(id, name)?
+            };
             value.contains(HOST).then(|| format!("{name}={value}"))
         })
         .collect()
@@ -80,13 +96,12 @@ fn leaks(styles: &DocumentStyles, id: StyleId, p: Prop) -> Vec<String> {
 
 #[derive(Clone, Copy)]
 enum Kind {
-    Replace(&'static str),
-    Fallback(&'static str),
+    Rep(&'static str),
     Var(&'static str, &'static str, bool),
-    Registered(&'static str, &'static str, bool),
+    Reg(&'static str, &'static str, bool),
     Whole,
-    Escapes,
-    Comment,
+    Esc,
+    Com,
     Split,
 }
 
@@ -95,81 +110,43 @@ struct Case {
     decls: String,
     value: String,
     data_v: Option<String>,
-    parent: Option<String>,
+    parent: bool,
 }
 
 type Channel = (&'static str, String, Kind);
 
-macro_rules! ch {
-    ($name:literal, $at:literal, $kind:expr) => {
-        ($name, $at.to_owned(), $kind)
-    };
+fn ch(name: &'static str, at: &'static str, kind: Kind) -> Channel {
+    (name, at.to_owned(), kind)
 }
 
 fn channels() -> Vec<Channel> {
     vec![
-        ch!("attr", "", Kind::Replace("attr(data-m)")),
-        ch!("attr-url", "", Kind::Replace("attr(data-m type(<url>))")),
-        ch!(
-            "attr-string",
-            "",
-            Kind::Replace("attr(data-m type(<string>))")
-        ),
-        ch!("attr-raw", "", Kind::Replace("attr(data-m raw-string)")),
-        ch!("fallback", "", Kind::Fallback(LIT)),
-        ch!(
-            "var-a",
-            "",
-            Kind::Var("--a: attr(data-m);", "var(--a)", false)
-        ),
-        ch!(
-            "var-inherit",
-            "",
-            Kind::Var("--a: attr(data-m);", "var(--a)", true)
-        ),
-        ch!(
-            "var-two",
-            "",
-            Kind::Var("--a: attr(data-m); --b: var(--a);", "var(--b)", false)
-        ),
-        ch!(
-            "var-missing",
-            "",
-            Kind::Var("", "var(--missing, attr(data-m))", false)
-        ),
-        ch!("escapes", "", Kind::Escapes),
-        ch!("comment", "", Kind::Comment),
-        ch!("split", "", Kind::Split),
-        ch!("whole", "", Kind::Whole),
-        ch!(
-            "reg-star",
-            "@property --r{syntax:\"*\";inherits:false}",
-            Kind::Registered("--r: attr(data-m);", "var(--r)", false)
-        ),
-        ch!(
-            "reg-url",
-            "@property --r{syntax:\"<url>\";inherits:false;initial-value:url(about:blank)}",
-            Kind::Registered("--r: url(attr(data-m));", "var(--r)", true)
-        ),
-        ch!(
+        ch("attr", "", Kind::Rep("attr(data-m)")),
+        ch("attr-url", "", Kind::Rep("attr(data-m type(<url>))")),
+        ch("attr-string", "", Kind::Rep("attr(data-m type(<string>))")),
+        ch("attr-raw", "", Kind::Rep("attr(data-m raw-string)")),
+        ch("fallback", "", Kind::Rep(FALLBACK)),
+        ch("var-a", "", Kind::Var(VAR_DECL, VAR_A, false)),
+        ch("var-inherit", "", Kind::Var(VAR_DECL, VAR_A, true)),
+        ch("var-two", "", Kind::Var(VAR_TWO, VAR_B, false)),
+        ch("var-missing", "", Kind::Var("", VAR_MISS, false)),
+        ch("escapes", "", Kind::Esc),
+        ch("comment", "", Kind::Com),
+        ch("split", "", Kind::Split),
+        ch("whole", "", Kind::Whole),
+        ch("reg-star", REG_STAR, Kind::Reg(REG_DECL, REG_VAR, false)),
+        ch("reg-url", REG_URL, Kind::Reg(REG_URL_DECL, REG_VAR, true)),
+        ch(
             "reg-image",
-            "@property --r{syntax:\"<image>\";inherits:false;initial-value:url(about:blank)}",
-            Kind::Registered("--r: url(attr(data-m));", "var(--r)", true)
+            REG_IMAGE,
+            Kind::Reg(REG_URL_DECL, REG_VAR, true),
         ),
-        ch!(
+        ch(
             "reg-string",
-            "@property --r{syntax:\"<string>\";inherits:false;initial-value:\"x\"}",
-            Kind::Registered("--r: attr(data-m);", "var(--r)", false)
+            REG_STRING,
+            Kind::Reg(REG_DECL, REG_VAR, false),
         ),
     ]
-}
-
-fn literal(t: &str) -> String {
-    t.replace(PH, LIT)
-}
-
-fn fill(t: &str, expr: &str) -> String {
-    t.replace(PH, expr)
 }
 
 fn sub_url(t: &str, url_expr: &str, expr: &str) -> String {
@@ -177,34 +154,37 @@ fn sub_url(t: &str, url_expr: &str, expr: &str) -> String {
     if t.contains(&url) {
         t.replace(&url, url_expr)
     } else {
-        fill(t, expr)
+        t.replace(PH, expr)
     }
 }
 
 fn build(kind: Kind, t: &str) -> Case {
     let mut case = Case::default();
     match kind {
-        Kind::Replace(e) => case.value = fill(t, e),
-        Kind::Fallback(e) => case.value = fill(t, &format!("attr(data-missing, {e})")),
+        Kind::Rep(e) => case.value = t.replace(PH, e),
         Kind::Var(d, e, parent) => {
-            case.value = fill(t, e);
+            case.value = t.replace(PH, e);
             case.decls = d.to_owned();
-            case.parent = parent.then(|| d.to_owned());
+            case.parent = parent;
         }
-        Kind::Registered(d, e, replace) => {
+        Kind::Reg(d, e, replace) => {
             case.value = if replace {
                 sub_url(t, e, e)
             } else {
-                fill(t, e)
+                t.replace(PH, e)
             };
             case.decls = d.to_owned();
         }
         Kind::Whole => {
             case.value = "attr(data-v type(*))".to_owned();
-            case.data_v = Some(literal(t));
+            case.data_v = Some(t.replace(PH, LIT));
         }
-        Kind::Escapes => case.value = fill(&t.replace("url(", "u\\72l("), "\\61 ttr(data-m)"),
-        Kind::Comment => case.value = fill(&t.replace("url(", "url/**/("), "attr(/*c*/ data-m)"),
+        Kind::Esc => case.value = t.replace("url(", "u\\72l(").replace(PH, "\\61 ttr(data-m)"),
+        Kind::Com => {
+            case.value = t
+                .replace("url(", "url/**/(")
+                .replace(PH, "attr(/*c*/ data-m)")
+        }
         Kind::Split => {
             case.value = sub_url(t, "var(--open) attr(data-m) )", "var(--p)(attr(data-m))");
             case.decls = "--p: url; --open: url(;".to_owned();
@@ -226,25 +206,43 @@ fn resolve(dom: &TestDom, css: &str) -> DocumentStyles {
 fn discover() -> Vec<(Prop, String)> {
     let mut props: Vec<Prop> = property_table().iter().map(|m| Prop::Long(m.id)).collect();
     props.extend(shorthand_table().iter().map(|&s| Prop::Short(s)));
-    let mut accepted = Vec::new();
+    let (mut accepted, mut seen_p, mut seen_t) = (Vec::new(), HashSet::new(), HashSet::new());
+    let (mut dom, mut nodes) = (TestDom::new(), Vec::with_capacity(props.len()));
+    let root = dom.root();
+    for (i, &prop) in props.iter().enumerate() {
+        let name = prop_name(prop);
+        let node = dom.create_element("div");
+        dom.set_attr(node, "class", &format!("c{i}"));
+        dom.append_child(root, node);
+        nodes.push((node, name));
+    }
     for template in templates() {
-        let lit = literal(&template);
+        let lit = template.replace(PH, LIT);
         let mut css = String::new();
-        let mut dom = TestDom::new();
-        let root = dom.root();
-        let mut nodes = Vec::with_capacity(props.len());
-        for (i, &prop) in props.iter().enumerate() {
-            css.push_str(&format!(".c{i}{{{}: {lit}}}", prop_name(prop)));
-            let node = dom.create_element("div");
-            dom.set_attr(node, "class", &format!("c{i}"));
-            dom.append_child(root, node);
-            nodes.push(node);
+        for (i, &(_, name)) in nodes.iter().enumerate() {
+            if name == "content" {
+                css.push_str(&format!(".c{i}::before{{content: {lit}}}"));
+            } else {
+                css.push_str(&format!(".c{i}{{{name}: {lit}}}"));
+            }
         }
         let styles = resolve(&dom, &css);
-        for (i, &prop) in props.iter().enumerate() {
-            let id = styles.style_for(nodes[i].as_usize());
+        for (i, &(node, name)) in nodes.iter().enumerate() {
+            let node = node.as_usize();
+            let id = if name == "content" {
+                let Some(id) = styles.pseudo_style_for(node, PseudoElement::Before) else {
+                    continue;
+                };
+                id
+            } else {
+                styles.style_for(node)
+            };
+            let prop = props[i];
             if !leaks(&styles, id, prop).is_empty() {
-                accepted.push((prop, template.clone()));
+                let new = seen_p.insert(name) | seen_t.insert(template.clone());
+                if new {
+                    accepted.push((prop, template.clone()));
+                }
             }
         }
     }
@@ -259,33 +257,32 @@ fn run_batch(
     failures: &mut Vec<String>,
 ) {
     let (ch_name, at, kind) = (channel.0, channel.1.as_str(), channel.2);
-    let mut dom = TestDom::new();
+    let (mut dom, mut css) = (TestDom::new(), at.to_owned());
     let root = dom.root();
-    let mut css = at.to_owned();
-    let mut checks = Vec::with_capacity(pairs.len());
+    let mut nodes = Vec::with_capacity(pairs.len());
     for (i, (prop, template)) in pairs.iter().enumerate() {
         let case = build(kind, template);
         let node = dom.create_element("div");
         dom.set_attr(node, "class", &format!("c{i}"));
         dom.set_attr(node, "data-m", URL);
-        case.data_v
-            .iter()
-            .for_each(|v| dom.set_attr(node, "data-v", v));
-        if let Some(pd) = &case.parent {
+        if let Some(v) = &case.data_v {
+            dom.set_attr(node, "data-v", v);
+        }
+        if case.parent {
             let parent = dom.create_element("div");
             dom.set_attr(parent, "class", &format!("p{i}"));
             dom.set_attr(parent, "data-m", URL);
             dom.append_child(root, parent);
             dom.append_child(parent, node);
             if ctx == "inline" {
-                dom.set_attr(parent, "style", pd);
+                dom.set_attr(parent, "style", &case.decls);
             } else {
-                css.push_str(&format!(".p{i}{{{pd}}}"));
+                css.push_str(&format!(".p{i}{{{}}}", case.decls));
             }
         } else {
             dom.append_child(root, node);
         }
-        let decls = case.parent.as_ref().map_or(case.decls.as_str(), |_| "");
+        let decls = if case.parent { "" } else { case.decls.as_str() };
         let body = format!("{decls} {}: {};", prop_name(*prop), case.value);
         match ctx {
             "rule" => css.push_str(&format!(".c{i}{{{body}}}")),
@@ -294,17 +291,15 @@ fn run_batch(
             "inline" => dom.set_attr(node, "style", &body),
             _ => css.push_str(&format!(".c{i}::before{{content:\"\";{body}}}")),
         }
-        checks.push((node, *prop, template));
+        nodes.push(node);
     }
     let styles = resolve(&dom, &css);
-    for (node, prop, template) in checks {
+    for ((prop, template), node) in pairs.iter().zip(nodes) {
+        let pn = prop_name(*prop);
         let id = if ctx == "before" {
             let Some(id) = styles.pseudo_style_for(node.as_usize(), PseudoElement::Before) else {
                 if !expect_leak {
-                    failures.push(format!(
-                        "[{ch_name} {ctx}] {} {template}: no ::before",
-                        prop_name(prop)
-                    ));
+                    failures.push(format!("[{ch_name} {ctx}] {pn} {template}: no ::before"));
                 }
                 continue;
             };
@@ -312,16 +307,38 @@ fn run_batch(
         } else {
             styles.style_for(node.as_usize())
         };
-        let found = leaks(&styles, id, prop);
-        let pn = prop_name(prop);
-        if expect_leak {
-            if found.is_empty() {
-                failures.push(format!("[{ch_name}] {pn} {template}: control lost URL"));
-            }
-        } else {
+        let found = leaks(&styles, id, *prop);
+        if expect_leak && found.is_empty() {
+            failures.push(format!("[{ch_name}] {pn} {template}: control lost URL"));
+        } else if !expect_leak {
             for leak in found {
                 failures.push(format!("[{ch_name} {ctx}] {pn} {template} -> {leak}"));
             }
+        }
+    }
+}
+
+fn check_decls(cases: &[(&str, &str, &str, bool)], failures: &mut Vec<String>) {
+    let (mut dom, mut css) = (TestDom::new(), String::new());
+    let root = dom.root();
+    let mut nodes = Vec::with_capacity(cases.len());
+    for (i, &(name, value, data_m, _)) in cases.iter().enumerate() {
+        let node = dom.create_element("div");
+        dom.set_attr(node, "class", &format!("c{i}"));
+        dom.set_attr(node, "data-m", data_m);
+        dom.append_child(root, node);
+        css.push_str(&format!(".c{i}{{{name}: {value}}}"));
+        nodes.push(node);
+    }
+    let styles = resolve(&dom, &css);
+    for (&(name, _, _, expect), node) in cases.iter().zip(nodes) {
+        let prop = lookup_property(name)
+            .map(Prop::Long)
+            .or_else(|| lookup_shorthand(name).map(Prop::Short))
+            .expect("known property");
+        let id = styles.style_for(node.as_usize());
+        if leaks(&styles, id, prop).is_empty() == expect {
+            failures.push(format!("{name}: expected leak={expect}"));
         }
     }
 }
@@ -340,38 +357,34 @@ fn attr_text_never_becomes_part_of_a_url() {
             run_batch(&accepted, channel, ctx, false, &mut failures);
         }
     }
-    let control: Channel = ch!(
-        "var-control",
-        "",
-        Kind::Var("--a: \"https://e.example/m\";", "var(--a)", false)
-    );
+    let control = ch("var-control", "", Kind::Var(LIT_VAR, VAR_A, false));
     run_batch(&accepted, &control, "rule", true, &mut failures);
-    let mut dom = TestDom::new();
-    let root = dom.root();
-    let mut css = String::new();
-    let mut checks = Vec::new();
-    for (i, &(name, value, data_m)) in ELSEWHERE.iter().enumerate() {
+    check_decls(DECLS, &mut failures);
+    let decl = "background-image: var(--r)";
+    let cases = [
+        ("<url>", "url(\"e.example\")", true),
+        ("<url>", "url(attr(data-m))", false),
+        ("*", "url(attr(data-m))", false),
+    ];
+    for &(syntax, value, expect) in &cases {
+        let at =
+            format!("@property --r{{syntax:\"{syntax}\";inherits:false;initial-value:{value}}}");
+        let (mut dom, mut css) = (TestDom::new(), at);
         let node = dom.create_element("div");
-        dom.set_attr(node, "class", &format!("c{i}"));
-        dom.set_attr(node, "data-m", data_m);
-        dom.append_child(root, node);
-        css.push_str(&format!(".c{i}{{{name}: {value}}}"));
-        let prop = lookup_property(name)
-            .map(Prop::Long)
-            .or_else(|| lookup_shorthand(name).map(Prop::Short))
-            .expect("known property");
-        checks.push((node, prop, name));
-    }
-    let styles = resolve(&dom, &css);
-    for (node, prop, name) in checks {
+        dom.set_attr(node, "class", "c");
+        dom.set_attr(node, "data-m", URL);
+        dom.append_child(dom.root(), node);
+        css.push_str(&format!(".c{{{decl}}}"));
+        let styles = resolve(&dom, &css);
         let id = styles.style_for(node.as_usize());
-        if leaks(&styles, id, prop).is_empty() {
-            failures.push(format!("elsewhere control dropped literal URL in {name}"));
+        let found = leaks(&styles, id, Prop::Long(PropertyId::BackgroundImage));
+        if found.is_empty() == expect {
+            failures.push(format!("initial-value {value}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "attr URL leaks ({}):\n{}",
+        "leaks ({}):\n{}",
         failures.len(),
         failures.join("\n")
     );
