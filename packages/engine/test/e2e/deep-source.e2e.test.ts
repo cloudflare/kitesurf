@@ -5,6 +5,7 @@
 // Deep source must either compile or throw a SyntaxError/RangeError without killing the page.
 import type { Browser } from "@cloudflare/puppeteer";
 
+import { NESTED_CALLS, SHAPES } from "./deep-source-shapes";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 

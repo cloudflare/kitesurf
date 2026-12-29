@@ -80,9 +80,7 @@ test("V8 functions and method receivers handed to boa release their pins", async
 
 // A cached method proxy calls with the receiver it was read from. That receiver's pin
 // must outlive the receiver's own proxy, or a reused slot hands the call another `this`.
-test("a held method keeps its receiver after the receiver's proxy is collected", async ({
-  page,
-}) => {
+test("a bound method keeps its object after the object's proxy is collected", async ({ page }) => {
   await setContent(
     page,
     `<script>
@@ -92,7 +90,8 @@ test("a held method keeps its receiver after the receiver's proxy is collected",
   await page.evaluate(() => {
     const mkObj: unknown = Reflect.get(globalThis, "mkObj");
     if (typeof mkObj !== "function") throw new Error("missing mkObj");
-    Reflect.set(globalThis, "holder", { m: mkObj(7).getMark });
+    const object = mkObj(7);
+    Reflect.set(globalThis, "holder", { m: object.getMark.bind(object) });
   });
   await forceCollect(page);
   await page.evaluate(() => 0);

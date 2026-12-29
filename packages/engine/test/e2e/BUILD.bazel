@@ -57,6 +57,12 @@ js_library(
 )
 
 js_library(
+    name = "deep_source_shapes",
+    srcs = ["deep-source-shapes.ts"],
+    visibility = ["//tests/test262:__pkg__"],
+)
+
+js_library(
     name = "ts_srcs",
     srcs = glob(
         ["**/*.json", "**/*.ts"],

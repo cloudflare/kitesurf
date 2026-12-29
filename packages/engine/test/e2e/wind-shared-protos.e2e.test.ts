@@ -5,6 +5,8 @@
 // Shared V8 prototypes reachable through the bridge must not expose cross-origin bytes or let
 // page code intercept engine methods.
 
+import { expect, test } from "./harness";
+
 test("engine code runs a page-replaced TextDecoder.prototype.decode", async ({ page }) => {
   await page.goto("http://localhost:8787/__fixtures/policy-doc.html?body=", {
     waitUntil: "load",
@@ -43,6 +45,7 @@ test("engine code runs a page-replaced TextDecoder.prototype.decode", async ({ p
       return 0;
     })()`);
     await new Promise((resolve) => setTimeout(resolve, 3000));
+    await page.evaluate(`globalThis.__ksTd.length`);
   } catch (err) {
     crashed = String(err);
   }
@@ -68,6 +71,7 @@ test("main-frame navigation to another origin clears shared prototype changes", 
     marker: Response.prototype.__ksNavMarker === undefined ? "absent" : "present",
     text: "ok",
   }))()`);
+  expect(before).toBe("before");
   expect(after).toEqual({ marker: "absent", text: "ok" });
 }, 60_000);
 
@@ -98,6 +102,7 @@ test("two pages in one browser session do not share prototype changes", async ({
     const firstSees = await page.evaluate(`(() => ({
       response: Response.prototype.__ksTabMarker2 === undefined ? "absent" : "present",
     }))()`);
+    expect(first).toEqual({ response: "one", blob: "one" });
     expect(secondSees).toEqual({ response: "absent", blob: "absent" });
     expect(firstSees).toEqual({ response: "absent" });
   } finally {
@@ -244,6 +249,7 @@ test("no platform recorder receives cross-origin bytes or headers, and the page 
     waitUntil: "load",
     timeout: 30_000,
   });
+  await page.evaluate(INSTALL_ALL_RECORDERS);
   await page.evaluate(`(() => {
     const cross = "http://127.0.0.1:8787";
     const img = document.createElement("img");
