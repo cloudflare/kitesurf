@@ -422,7 +422,7 @@ fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
 }
 
 fn call_reference(text: &str) -> &str {
-    trim_trivia(unwrap_name(trim_trivia(text)))
+    trim_trivia(text)
 }
 
 fn skip_to_close(src: &str, start: usize) -> Option<usize> {
@@ -598,14 +598,6 @@ where
         let mut trimmed = start;
         while bytes.get(trimmed).is_some_and(u8::is_ascii_whitespace) {
             trimmed += 1;
-        }
-        if bytes.get(trimmed) == Some(&b'{') {
-            let next = skip_to_close(src, start).ok_or(VarError::Malformed)?;
-            let raw = src.get(start..next - 1).ok_or(VarError::Malformed)?;
-            let fallback = unwrap_braces(raw.trim_ascii());
-            let offset = fallback.as_ptr() as usize - src.as_ptr() as usize;
-            self.expand_until(src, offset, offset + fallback.len(), false, out)?;
-            return Ok(next);
         }
         self.expand_until(src, trimmed, bytes.len(), true, out)
     }
@@ -1120,49 +1112,7 @@ fn split_at_comma(inner: &str, comma: Option<usize>) -> Result<(&str, Option<&st
     };
     let name = inner.get(..at).ok_or(VarError::Malformed)?;
     let fallback = inner.get(at + 1..).ok_or(VarError::Malformed)?;
-    Ok((
-        call_reference(name),
-        Some(unwrap_braces(fallback.trim_ascii())),
-    ))
-}
-
-/// A `{}`-wrapped name is rare; a bare `--` name skips the unwrap entirely.
-#[inline]
-fn unwrap_name(name: &str) -> &str {
-    if name.starts_with("--") {
-        return name;
-    }
-    unwrap_braced_name(name)
-}
-
-/// Unwrap a `{}` block standing in for a name; only reached without the prefix.
-#[cold]
-#[inline(never)]
-fn unwrap_braced_name(name: &str) -> &str {
-    unwrap_braces(name)
-}
-
-/// CSS Values 5: an argument written as one `{}` block stands for the block's contents.
-fn unwrap_braces(text: &str) -> &str {
-    let Some(body) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) else {
-        return text;
-    };
-    let mut cursor = Cursor::new(body.as_bytes(), 0);
-    let mut depth = 0i32;
-    while let Some((_, c)) = cursor.step() {
-        if c == b'{' {
-            depth += 1;
-        } else if c == b'}' {
-            depth -= 1;
-            if depth < 0 {
-                return text;
-            }
-        }
-    }
-    if depth != 0 {
-        return text;
-    }
-    body.trim_ascii()
+    Ok((call_reference(name), Some(fallback.trim_ascii())))
 }
 
 fn validate_name(name: &str) -> Result<(), VarError> {
