@@ -546,8 +546,8 @@ fn construct_collection_fast(
     PackedResume::same_frame(vm, caller_base, resume_pc)
 }
 
-/// Constructs `new Date(ms | date | undefined)` inside the interpreter loop.
-/// Strings and non-Date objects fall back to `date_ctor` for parsing and `ToPrimitive`.
+/// Constructs `new Date(ms | date | undefined | cached-str)` inside the interpreter loop.
+/// Uncached strings and non-Date objects fall back to `date_ctor` for parsing and `ToPrimitive`.
 #[inline(never)]
 fn construct_date_arg_fast(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedResume {
     let Some(proto) = vm.intrinsics.date_proto else {
@@ -571,6 +571,11 @@ fn construct_date_arg_fast(vm: &mut Vm, a: u8, resume_pc: u32) -> PackedResume {
         && vm.heap.kind_of(id) == ObjectKind::Date
     {
         vm.heap.header(id).payload
+    } else if let Some(id) = arg0.as_string() {
+        let Some(bits) = vm.date_cache.get_parsed(id, vm.heap.gc_count() as u32) else {
+            return PackedResume::NONE;
+        };
+        bits
     } else {
         return PackedResume::NONE;
     };
