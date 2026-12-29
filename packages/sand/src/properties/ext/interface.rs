@@ -7,10 +7,7 @@
 use super::syntax::{
     comma_repeat, parse_part, rows, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input,
 };
-use super::{
-    ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, LENGTH_NON_NEGATIVE, NUMBER_ANY,
-    PERCENT_ANY, URL,
-};
+use super::{ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, NUMBER_ANY, PERCENT_ANY, URL};
 use crate::computed::bg_filters::{parse_background_images, BgImage};
 use crate::computed::shapes::{clip_tokens, function, split_tokens, Sep as ListSep};
 use crate::computed::StylePool;
@@ -116,8 +113,21 @@ static AUTO_OR_COLOR: Syntax = Syntax::OneOf(&[AUTO, COLOR]);
 
 const CLIP_MARGIN_BOX: Syntax = Syntax::Keywords(&["content-box", "padding-box", "border-box"]);
 
+/// `<length>` with a unit and no math, which is all Chrome takes here.
+fn clip_margin_length(
+    inp: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if inp.peek()?.kind() != ComponentKind::Dimension {
+        return None;
+    }
+    parse_part(&super::LENGTH_ANY, inp, pool, ctx)
+}
+
+static CLIP_MARGIN_LENGTH: Syntax = Syntax::Custom(clip_margin_length);
 static OVERFLOW_CLIP_MARGIN: Syntax = Syntax::Map(
-    &Syntax::AnyOrder(&[CLIP_MARGIN_BOX, LENGTH_NON_NEGATIVE]),
+    &Syntax::AnyOrder(&[CLIP_MARGIN_BOX, CLIP_MARGIN_LENGTH]),
     clip_margin,
 );
 
@@ -509,22 +519,15 @@ mod tests {
                 "padding-box 10px",
                 Some("10px"),
             ),
+            (PropertyId::OverflowClipMargin, "-5px", Some("-5px")),
             (
                 PropertyId::OverflowClipMargin,
-                "border-box calc(0.5em - 100px)",
-                Some("border-box"),
+                "content-box -5px",
+                Some("content-box -5px"),
             ),
-            (
-                PropertyId::OverflowClipMargin,
-                "calc(0.5em + 100px)",
-                Some("108px"),
-            ),
-            (
-                PropertyId::OverflowClipMargin,
-                "calc(100px - 150px)",
-                Some("0px"),
-            ),
-            (PropertyId::OverflowClipMargin, "-5px", None),
+            (PropertyId::OverflowClipMargin, "calc(0.5em + 100px)", None),
+            (PropertyId::OverflowClipMargin, "0", None),
+            (PropertyId::OverflowClipMargin, "10", None),
             (
                 PropertyId::OverflowClipMargin,
                 "content-box border-box",
