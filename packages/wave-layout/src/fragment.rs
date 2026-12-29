@@ -833,9 +833,9 @@ impl Iterator for FragmentChildren<'_> {
     }
 }
 
-/// Slots per dense node chunk. Chunks are allocated on first use, so growing never holds two
-/// copies of the table and unused node ids cost nothing.
-const NODE_CHUNK_SHIFT: u32 = 10;
+/// Slots per dense node chunk, one bit of a `u64` each. A chunk lives while a slot of it is in use:
+/// the nodes of freed blocks are next to each other, so most of a long page has no chunks.
+const NODE_CHUNK_SHIFT: u32 = 6;
 const NODE_CHUNK_LEN: usize = 1 << NODE_CHUNK_SHIFT;
 const NODE_CHUNK_MASK: usize = NODE_CHUNK_LEN - 1;
 
@@ -847,36 +847,37 @@ enum SlotKind {
     Inline,
 }
 
-/// One chunk of nodes: the fragment, generation and kind bit of each slot, all on the heap.
+/// One chunk of nodes: the fragment and generation of each slot, and bits for the slots in use and
+/// for their kind.
 #[derive(Debug)]
 struct NodeChunk {
-    fragments: Box<[Option<FragmentId>; NODE_CHUNK_LEN]>,
-    generations: Box<[u8; NODE_CHUNK_LEN]>,
-    kinds: Box<[u64; NODE_CHUNK_LEN / 64]>,
-    live: u16,
-}
-
-fn chunk_array<T: Clone + Default + std::fmt::Debug, const N: usize>() -> Box<[T; N]> {
-    vec![T::default(); N]
-        .try_into()
-        .expect("chunk array length")
+    fragments: [Option<FragmentId>; NODE_CHUNK_LEN],
+    generations: [u8; NODE_CHUNK_LEN],
+    kinds: u64,
+    used: u64,
 }
 
 impl NodeChunk {
     fn new() -> Box<Self> {
         Box::new(Self {
-            fragments: chunk_array(),
-            generations: chunk_array(),
-            kinds: chunk_array(),
-            live: 0,
+            fragments: [None; NODE_CHUNK_LEN],
+            generations: [0; NODE_CHUNK_LEN],
+            kinds: 0,
+            used: 0,
         })
     }
 
     fn kind(&self, slot: usize) -> SlotKind {
-        if self.kinds[slot >> 6] & (1u64 << (slot & 63)) == 0 {
+        if self.kinds & (1u64 << slot) == 0 {
             return SlotKind::First;
         }
         SlotKind::Inline
+    }
+
+    fn take(&mut self, slot: usize) -> Option<FragmentId> {
+        self.used &= !(1u64 << slot);
+        self.generations[slot] = 0;
+        self.fragments[slot].take()
     }
 }
 
@@ -941,7 +942,6 @@ impl DenseNodeFragments {
                 old = Some((fragment, old_generation, old_kind));
             }
             let (old, old_generation, old_kind) = old.unwrap_or((None, 0, SlotKind::First));
-            let was_empty = old.is_none();
             if old.is_none() || old_generation != generation {
                 // Free or another generation: the map gives up this kind and keeps the other.
                 let previous = if self.overflow.is_empty() {
@@ -962,16 +962,14 @@ impl DenseNodeFragments {
                 let Some(chunk) = self.chunks[chunk_index].as_deref_mut() else {
                     return previous;
                 };
-                chunk.generations[slot] = generation;
-                let bit = 1u64 << (slot & 63);
+                let bit = 1u64 << slot;
+                chunk.used |= bit;
                 if kind == SlotKind::Inline {
-                    chunk.kinds[slot >> 6] |= bit;
+                    chunk.kinds |= bit;
                 } else {
-                    chunk.kinds[slot >> 6] &= !bit;
+                    chunk.kinds &= !bit;
                 }
-                if was_empty {
-                    chunk.live += 1;
-                }
+                chunk.generations[slot] = generation;
                 chunk.fragments[slot] = Some(id);
                 return previous;
             }
@@ -987,16 +985,18 @@ impl DenseNodeFragments {
     fn remove(&mut self, kind: SlotKind, node: &NodeId) -> Option<FragmentId> {
         let index = node.index() as usize;
         if *node != NodeId::OVERFLOW {
-            let chunk = self.chunks.get_mut(index >> NODE_CHUNK_SHIFT);
-            if let Some(chunk) = chunk.and_then(|entry| entry.as_deref_mut()) {
+            if let Some(entry) = self.chunks.get_mut(index >> NODE_CHUNK_SHIFT) {
                 let slot = index & NODE_CHUNK_MASK;
-                if chunk.fragments[slot].is_some()
-                    && chunk.generations[slot] == node.generation()
-                    && chunk.kind(slot) == kind
-                {
-                    let removed = chunk.fragments[slot].take();
-                    chunk.generations[slot] = 0;
-                    chunk.live -= 1;
+                let chunk = entry.as_deref_mut().filter(|chunk| {
+                    chunk.fragments[slot].is_some()
+                        && chunk.generations[slot] == node.generation()
+                        && chunk.kind(slot) == kind
+                });
+                if let Some(chunk) = chunk {
+                    let removed = chunk.take(slot);
+                    if chunk.used == 0 {
+                        *entry = None;
+                    }
                     self.count -= 1;
                     return removed;
                 }
@@ -1048,32 +1048,21 @@ impl DenseNodeFragments {
             let Some(chunk) = entry.as_deref_mut() else {
                 continue;
             };
-            for word_index in 0..chunk.kinds.len() {
-                let word = chunk.kinds[word_index];
-                let mut candidates = match kind {
-                    SlotKind::Inline => word,
-                    SlotKind::First => !word,
-                };
-                while candidates != 0 {
-                    let bit = candidates.trailing_zeros() as usize;
-                    candidates &= candidates - 1;
-                    let slot = (word_index << 6) + bit;
-                    let Some(id) = chunk.fragments[slot].as_mut() else {
-                        continue;
-                    };
-                    if keep(id) {
-                        continue;
-                    }
-                    chunk.fragments[slot] = None;
-                    chunk.generations[slot] = 0;
-                    chunk.live -= 1;
+            let mut candidates = match kind {
+                SlotKind::Inline => chunk.used & chunk.kinds,
+                SlotKind::First => chunk.used & !chunk.kinds,
+            };
+            while candidates != 0 {
+                let slot = candidates.trailing_zeros() as usize;
+                candidates &= candidates - 1;
+                if !chunk.fragments[slot].as_mut().is_some_and(&mut keep) {
+                    chunk.take(slot);
                 }
             }
-            let live = chunk.live as usize;
-            if live == 0 {
+            count += chunk.used.count_ones() as usize;
+            if chunk.used == 0 {
                 *entry = None;
             }
-            count += live;
         }
         self.overflow
             .retain(|(entry_kind, _), (_, id)| *entry_kind != kind || keep(id));
@@ -4273,6 +4262,11 @@ mod tests {
         assert!(table.chunks[1].is_none() && table.chunks[2].is_some());
         assert_eq!((table.len(), table.iter(SlotKind::Inline).count()), (1, 0));
         assert_eq!(table.get(SlotKind::First, &mixed), Some(&fragment_id(2)));
+        table.insert(SlotKind::First, node(2 * chunk), fragment_id(4));
+        table.remove(SlotKind::First, &mixed);
+        assert!(table.chunks[2].is_some(), "another node is left");
+        table.remove(SlotKind::First, &node(2 * chunk));
+        assert!(table.chunks[2].is_none() && table.len() == 0);
     }
 
     #[test]
