@@ -2414,7 +2414,7 @@ impl Parser<'_> {
         while let Some(tok) = self.peek() {
             let (op, bp) = match tok {
                 Tok::Sym(op @ (b'+' | b'-')) if self.in_math && self.op_spaced() => (op, 1u8),
-                Tok::Sym(op @ (b'*' | b'/')) => (op, 2u8),
+                Tok::Sym(op @ (b'*' | b'/')) if self.in_math => (op, 2u8),
                 _ => break,
             };
             if bp < min_bp {
@@ -2463,7 +2463,7 @@ impl Parser<'_> {
                 }
                 neg(self.prefix(depth + 1)?)
             }
-            Tok::Sym(b'(') => {
+            Tok::Sym(b'(') if self.in_math => {
                 self.bump()?;
                 let value = self.parse_bp(0, depth + 1)?;
                 self.eat(b')')?;
@@ -2870,6 +2870,9 @@ mod tests {
         assert_eq!(eval_calc("calc(1px / 0)", &c, &l), px(MAX_LENGTH_PX));
         assert_eq!(eval_calc("calc(1px * 1px)", &c, &l), None);
         assert_eq!(eval_calc("calc(10px + 5)", &c, &l), None);
+        assert_eq!(eval_calc("20px * 2", &c, &l), None);
+        assert_eq!(eval_calc("100px / 2", &c, &l), None);
+        assert_eq!(eval_calc("(10px)", &c, &l), None);
     }
 
     fn sample(expr: &str, basis: f32) -> f32 {
