@@ -2116,7 +2116,7 @@ mod tests {
             assert!(parse_font_family(input).is_none(), "{input}");
         }
         assert!(!is_valid_counter_ident("revert-rule"));
-        assert!(is_valid_counter_ident("revert"));
+        assert!(!is_valid_counter_ident("revert"));
         assert!(is_valid_counter_ident("counter"));
     }
 
