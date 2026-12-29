@@ -5,6 +5,7 @@
 //! The attributes that style sheets read with `attr()`.
 
 use markup5ever::LocalName;
+use rustc_hash::FxHashSet;
 
 /// The most names kept; past this any attribute may be read, so every change rebuilds.
 const MAX_ATTR_NAMES: usize = 256;
@@ -14,7 +15,7 @@ const MAX_ATTR_NAMES: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub struct AttrReferences {
     /// Lower case, as HTML attribute names are compared.
-    names: Vec<Box<str>>,
+    names: FxHashSet<Box<str>>,
     /// Some reference is not a plain name, so it may read any attribute.
     any: bool,
 }
@@ -72,14 +73,8 @@ impl AttrReferences {
             self.names.clear();
             return;
         }
-        if self
-            .names
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(name))
-        {
-            return;
-        }
-        self.names.push(name.to_ascii_lowercase().into_boxed_str());
+        self.names
+            .insert(name.to_ascii_lowercase().into_boxed_str());
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
@@ -87,11 +82,7 @@ impl AttrReferences {
         if self.any {
             return;
         }
-        for name in other.names {
-            if !self.names.contains(&name) {
-                self.names.push(name);
-            }
-        }
+        self.names.extend(other.names);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -99,11 +90,10 @@ impl AttrReferences {
     }
 
     pub(crate) fn may_name(&self, attr: &LocalName) -> bool {
-        self.any
-            || self
-                .names
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(attr))
+        if self.any || self.names.contains(&**attr) {
+            return true;
+        }
+        self.names.contains(attr.to_ascii_lowercase().as_str())
     }
 }
 
@@ -185,5 +175,20 @@ mod tests {
                 "remove {attr}"
             );
         }
+    }
+
+    #[test]
+    fn extended_names_stay_found_and_deduplicated() {
+        let mut refs = AttrReferences::in_css("a::after{content:attr(beta) attr(alpha)}");
+        refs.extend(AttrReferences::in_css(
+            "a::after{content:attr(gamma) attr(ALPHA)}",
+        ));
+        assert_eq!(refs.names.len(), 3);
+        assert!(refs.may_name(&LocalName::from("alpha")));
+        assert!(refs.may_name(&LocalName::from("BETA")));
+        assert!(!refs.may_name(&LocalName::from("delta")));
+        let mut wild = AttrReferences::in_css("a::after{content:attr(alpha)}");
+        wild.extend(AttrReferences::in_css("a::after{content:attr(var(--x))}"));
+        assert!(wild.any && wild.may_name(&LocalName::from("delta")));
     }
 }
