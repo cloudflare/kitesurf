@@ -130,6 +130,8 @@ enum MatchResult {
     NoAncestors,
     /// No earlier sibling of the node matches the rest of the selector.
     NoSiblings,
+    /// The recursion guard ran out before an answer was found.
+    Exhausted,
 }
 
 /// Runs `f` under one more level of the recursion guard; `None` once the guard is spent.
@@ -187,7 +189,7 @@ pub fn matches_selector_with_has_cache<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     cache.begin_match(sel.flags.needs_memo);
-    matches_selector_inner(dom, node, sel, ctx, cache)
+    matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched
 }
 
 fn matches_selector_inner<D: DomView>(
@@ -196,8 +198,11 @@ fn matches_selector_inner<D: DomView>(
     sel: &Sel,
     ctx: &Ctx,
     cache: &mut MatchCache,
-) -> bool {
-    passes_doc_presence(sel, ctx) && matches_selector_ready(dom, node, sel, ctx, cache)
+) -> MatchResult {
+    if !passes_doc_presence(sel, ctx) {
+        return MatchResult::Failed;
+    }
+    matches_selector_ready(dom, node, sel, ctx, cache)
 }
 
 /// Matches `sel` for a caller that already rejected it with `passes_doc_presence`.
@@ -209,7 +214,7 @@ pub(crate) fn matches_selector_presence_checked<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     cache.begin_match(sel.flags.needs_memo);
-    matches_selector_ready(dom, node, sel, ctx, cache)
+    matches_selector_ready(dom, node, sel, ctx, cache) == MatchResult::Matched
 }
 
 /// False when the last compound of `sel` fails on `node` whatever the scope root is.
@@ -237,13 +242,16 @@ fn matches_selector_ready<D: DomView>(
     sel: &Sel,
     ctx: &Ctx,
     cache: &mut MatchCache,
-) -> bool {
+) -> MatchResult {
     // `::slotted(arg)` and unhandled pseudo-elements match nothing.
-    !matches!(
+    let unmatchable = matches!(
         sel.pseudo_element,
         Some(PseudoElement::Slotted | PseudoElement::Never)
-    ) && dom.is_element(node)
-        && match_ops_element(dom, node, &sel.ops, ctx, cache)
+    );
+    if unmatchable || !dom.is_element(node) {
+        return MatchResult::Failed;
+    }
+    match_ops_result(dom, node, &sel.ops, ctx, cache)
 }
 
 pub fn matches_selector_list<D: DomView>(
@@ -267,7 +275,7 @@ pub(crate) fn matches_selector_list_with_cache<D: DomView>(
     cache.begin_match(needs_memo);
     list.selectors
         .iter()
-        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache))
+        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched)
 }
 
 #[inline(always)]
@@ -295,6 +303,21 @@ fn is_combinator(op: &SelectorOp) -> bool {
 }
 
 /// Matching for a node the caller already knows is an element.
+fn match_ops_result<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    ops: &[SelectorOp],
+    ctx: &Ctx,
+    cache: &mut MatchCache,
+) -> MatchResult {
+    if dom.is_element(node) {
+        match_complex(dom, node, ops, ctx, cache)
+    } else {
+        MatchResult::Failed
+    }
+}
+
+#[inline]
 fn match_ops_element<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -302,7 +325,7 @@ fn match_ops_element<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    match_complex(dom, node, ops, ctx, cache) == MatchResult::Matched
+    match_ops_result(dom, node, ops, ctx, cache) == MatchResult::Matched
 }
 
 /// Matches a compound and the combinators after it, reporting how far a failure reaches.
@@ -350,12 +373,15 @@ fn match_complex<D: DomView>(
             with_depth(cache, |cache| {
                 match_chain(dom, node, rest, ctx, cache, step, siblings)
             })
-            .unwrap_or(MatchResult::NoAncestors)
+            .unwrap_or(MatchResult::Exhausted)
         };
         let next = match *comb {
             Combinator::Child => dom.parent(node),
             Combinator::Descendant => {
                 let result = chain(false, cache);
+                if result == MatchResult::Exhausted {
+                    return result;
+                }
                 if result == MatchResult::Matched || shadow_host_match(dom, node, rest, ctx, cache)
                 {
                     return MatchResult::Matched;
@@ -503,6 +529,9 @@ fn match_chain<D: DomView>(
             continue;
         }
         let hit = match_complex(dom, candidate, rest, ctx, cache);
+        if hit == MatchResult::Exhausted {
+            return hit;
+        }
         let matched_here = hit == MatchResult::Matched;
         cache.remember(candidate, tail, scope, matched_here);
         if matched_here {
@@ -578,7 +607,7 @@ fn match_op<D: DomView>(
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx, cache),
         SelectorOp::Part(part) => match_part(dom, node, part),
         SelectorOp::Is(list) => return match_is(dom, node, list, ctx, cache),
-        SelectorOp::Not(list) => match_not(dom, node, list, ctx, cache),
+        SelectorOp::Not(list) => return match_not(dom, node, list, ctx, cache),
         SelectorOp::Has(list) => match_has(dom, node, list, ctx, cache),
         SelectorOp::Anchor => ctx.scope_root == Some(node),
         SelectorOp::Combinator(_) => false,
@@ -777,7 +806,7 @@ fn match_is<D: DomView>(
     match &**list {
         [_] if !passes_ancestor_filter(&list.branch_masks, 0, ctx) => MatchResult::Failed,
         [one] => match_single_branch(dom, node, one, ctx, cache),
-        _ => result_of(matches_any(dom, node, list, &list.branch_masks, ctx, cache)),
+        _ => matches_any(dom, node, list, &list.branch_masks, ctx, cache),
     }
 }
 
@@ -790,13 +819,23 @@ fn match_not<D: DomView>(
     list: &[Sel],
     ctx: &Ctx,
     cache: &mut MatchCache,
-) -> bool {
+) -> MatchResult {
     match list {
         [one] => {
-            !(passes_doc_presence(one, ctx)
-                && match_single_branch(dom, node, one, ctx, cache) == MatchResult::Matched)
+            if !passes_doc_presence(one, ctx) {
+                return MatchResult::Matched;
+            }
+            match match_single_branch(dom, node, one, ctx, cache) {
+                MatchResult::Matched => MatchResult::Failed,
+                MatchResult::Exhausted => MatchResult::Exhausted,
+                _ => MatchResult::Matched,
+            }
         }
-        _ => !matches_any(dom, node, list, &[], ctx, cache),
+        _ => match matches_any(dom, node, list, &[], ctx, cache) {
+            MatchResult::Matched => MatchResult::Failed,
+            MatchResult::Exhausted => MatchResult::Exhausted,
+            _ => MatchResult::Matched,
+        },
     }
 }
 
@@ -813,7 +852,7 @@ fn match_single_branch<D: DomView>(
     with_depth(cache, |cache| {
         match_complex(dom, node, &sel.ops, ctx, cache)
     })
-    .unwrap_or(MatchResult::Failed)
+    .unwrap_or(MatchResult::Exhausted)
 }
 
 #[cold]
@@ -825,16 +864,24 @@ fn matches_any<D: DomView>(
     masks: &[[u64; 2]],
     ctx: &Ctx,
     cache: &mut MatchCache,
-) -> bool {
+) -> MatchResult {
     with_depth(cache, |cache| {
-        dom.is_element(node)
-            && list.iter().enumerate().any(|(branch, sel)| {
-                passes_doc_presence(sel, ctx)
-                    && passes_ancestor_filter(masks, branch, ctx)
-                    && match_ops_element(dom, node, &sel.ops, ctx, cache)
-            })
+        if !dom.is_element(node) {
+            return MatchResult::Failed;
+        }
+        for (branch, sel) in list.iter().enumerate() {
+            if !passes_doc_presence(sel, ctx) || !passes_ancestor_filter(masks, branch, ctx) {
+                continue;
+            }
+            match match_ops_result(dom, node, &sel.ops, ctx, cache) {
+                MatchResult::Matched => return MatchResult::Matched,
+                MatchResult::Exhausted => return MatchResult::Exhausted,
+                _ => {}
+            }
+        }
+        MatchResult::Failed
     })
-    .unwrap_or(false)
+    .unwrap_or(MatchResult::Exhausted)
 }
 
 /// The combinator linking a relative selector to its anchor, and where its inner ops end.
@@ -915,7 +962,7 @@ fn match_relative<D: DomView>(
         let Some(sibling) = element_sibling(dom, anchor, true) else {
             return false;
         };
-        return matches_selector_inner(dom, sibling, rel, &sub, cache);
+        return matches_selector_inner(dom, sibling, rel, &sub, cache) == MatchResult::Matched;
     }
     let fixed_next = comb == Combinator::NextSibling
         && inner_ops.iter().all(|op| {
@@ -934,7 +981,7 @@ fn match_relative<D: DomView>(
         let Some(node) = current else {
             return false;
         };
-        return matches_selector_inner(dom, node, rel, &sub, cache);
+        return matches_selector_inner(dom, node, rel, &sub, cache) == MatchResult::Matched;
     }
     let descends_inner = inner_ops.iter().any(|op| {
         matches!(
@@ -978,7 +1025,7 @@ fn match_relative<D: DomView>(
         if step_out(dom, comb, has_key, &mut wider, cache) {
             return false;
         }
-        if matches_selector_inner(dom, node, rel, &sub, cache) {
+        if matches_selector_inner(dom, node, rel, &sub, cache) == MatchResult::Matched {
             return true;
         }
         if descend && searched != Some((node, ctx.scope_root)) {
@@ -1062,7 +1109,7 @@ fn match_host<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     dom.shadow_host(node).is_some()
-        && list.is_none_or(|l| matches_any(dom, node, l, &[], ctx, cache))
+        && list.is_none_or(|l| matches_any(dom, node, l, &[], ctx, cache) == MatchResult::Matched)
 }
 
 #[inline(never)]
@@ -1145,7 +1192,7 @@ fn host_context_matches<D: DomView>(
     }
     let mut current = Some(node);
     while let Some(candidate) = current {
-        if matches_any(dom, candidate, list, &[], ctx, cache) {
+        if matches_any(dom, candidate, list, &[], ctx, cache) == MatchResult::Matched {
             return true;
         }
         current = tree_parent(dom, candidate);
@@ -1310,7 +1357,11 @@ fn match_of<D: DomView>(
     if let Some(known) = cache.attempt(node, key, scope) {
         return known;
     }
-    let matched = matches_any(dom, node, list, &[], ctx, cache);
+    let result = matches_any(dom, node, list, &[], ctx, cache);
+    if result == MatchResult::Exhausted {
+        return false;
+    }
+    let matched = result == MatchResult::Matched;
     cache.remember(node, key, scope, matched);
     matched
 }
