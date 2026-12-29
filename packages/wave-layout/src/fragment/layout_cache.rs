@@ -203,6 +203,12 @@ impl LayoutCache {
         self.current.take(box_id);
     }
 
+    /// Drop what the caches hold for a box whose fragment was freed, keeping its requests.
+    pub(crate) fn drop_box_answers(&mut self, box_id: BoxId) {
+        self.measures.drop_box(box_id);
+        self.prepared.forget(box_id);
+    }
+
     pub fn insert(&mut self, box_id: BoxId, entry: LayoutCacheEntry) {
         self.current.insert(box_id, entry);
         self.laid_out.push(box_id);

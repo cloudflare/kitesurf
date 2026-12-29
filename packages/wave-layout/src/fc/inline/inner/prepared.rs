@@ -1101,6 +1101,10 @@ impl PreparedInlines {
         self.kept.remove(root);
         self.recent.remove(root);
     }
+    #[cfg(test)]
+    pub(crate) fn has_box(&self, root: BoxId) -> bool {
+        self.kept.contents.contains_key(&root) || self.recent.contents.contains_key(&root)
+    }
 
     pub(crate) fn end_pass(&mut self) {
         self.computed_styles = [ComputedStyleSlot::default(); STYLE_SLOTS];

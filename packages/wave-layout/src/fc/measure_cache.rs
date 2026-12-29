@@ -29,7 +29,6 @@ pub(crate) struct MeasureCache {
     valid_from: Vec<u32>,
     intrinsic: StampMap<IntrinsicSizes>,
     probed: StampMap<u32>,
-    probed_counts: FxHashMap<BoxId, u16>,
     probed_values: ProbedPool,
     requests: Requests,
     open_trials: Marks, // Boxes that were as high as their content in a trial layout.
@@ -50,13 +49,14 @@ struct Stamped<T> {
 /// Measurements of one kind, keyed by box and constraint hash.
 #[derive(Clone, Debug, Default)]
 struct StampMap<T> {
-    entries: FxHashMap<(BoxId, u64), Stamped<T>>,
+    entries: FxHashMap<BoxId, SmallVec<[(u64, Stamped<T>); 1]>>,
 }
 
 impl<T: Copy> StampMap<T> {
     fn get(&mut self, box_id: BoxId, hash: u64, pass: u32, valid_from: &[u32]) -> Option<T> {
         let from = valid_from_at(valid_from, box_id);
-        let entry = self.entries.get_mut(&(box_id, hash))?;
+        let list = self.entries.get_mut(&box_id)?;
+        let (_, entry) = list.iter_mut().find(|(known, _)| *known == hash)?;
         if entry.measured < from {
             return None;
         }
@@ -70,29 +70,38 @@ impl<T: Copy> StampMap<T> {
             measured: pass,
             used: pass,
         };
-        match self.entries.entry((box_id, hash)) {
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                slot.insert(stamped);
-                false
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(stamped);
-                true
-            }
+        let list = self.entries.entry(box_id).or_default();
+        if let Some((_, entry)) = list.iter_mut().find(|(known, _)| *known == hash) {
+            *entry = stamped;
+            return false;
         }
+        list.push((hash, stamped));
+        true
     }
 
     fn take(&mut self, box_id: BoxId, hash: u64, valid_from: &[u32]) -> Option<T> {
-        let entry = self.entries.remove(&(box_id, hash))?;
+        let list = self.entries.get_mut(&box_id)?;
+        let at = list.iter().position(|(known, _)| *known == hash)?;
+        let (_, entry) = list.remove(at);
+        let is_empty = list.is_empty();
+        if is_empty {
+            self.entries.remove(&box_id);
+        }
         (entry.measured >= valid_from_at(valid_from, box_id)).then_some(entry.value)
     }
 
+    fn remove_box(&mut self, box_id: BoxId) {
+        self.entries.remove(&box_id);
+    }
+
     fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.values().map(SmallVec::len).sum()
     }
 
     fn values_mut(&mut self) -> impl Iterator<Item = &mut Stamped<T>> {
-        self.entries.values_mut()
+        self.entries
+            .values_mut()
+            .flat_map(|list| list.iter_mut().map(|(_, entry)| entry))
     }
 
     fn is_empty(&self) -> bool {
@@ -100,29 +109,45 @@ impl<T: Copy> StampMap<T> {
     }
 
     fn prune(&mut self, pass: u32, valid_from: &[u32]) {
-        self.entries.retain(|&(box_id, _), entry| {
-            entry.used + 1 >= pass && entry.measured >= valid_from_at(valid_from, box_id)
+        self.entries.retain(|&box_id, list| {
+            let from = valid_from_at(valid_from, box_id);
+            list.retain(|(_, entry)| entry.used + 1 >= pass && entry.measured >= from);
+            !list.is_empty()
         });
     }
 
     fn keep_boxes(&mut self, new_id: &impl Fn(BoxId) -> Option<BoxId>, valid_from: &[u32]) {
-        self.entries = std::mem::take(&mut self.entries)
-            .into_iter()
-            .filter_map(|((box_id, hash), entry)| {
-                let kept = new_id(box_id)
-                    .filter(|_| entry.measured >= valid_from_at(valid_from, box_id))?;
-                Some(((kept, hash), entry))
-            })
-            .collect();
+        let old = std::mem::take(&mut self.entries);
+        for (box_id, list) in old {
+            let Some(kept) = new_id(box_id) else {
+                continue;
+            };
+            let from = valid_from_at(valid_from, box_id);
+            let kept_list = self.entries.entry(kept).or_default();
+            for (hash, entry) in list {
+                if entry.measured >= from {
+                    kept_list.push((hash, entry));
+                }
+            }
+        }
+        self.entries.retain(|_, list| !list.is_empty());
     }
 
     /// Drop the entries whose box was invalidated since they were made, without copying the map.
     fn drop_stale(&mut self, valid_from: &[u32]) {
-        self.entries
-            .retain(|&(box_id, _), entry| entry.measured >= valid_from_at(valid_from, box_id));
+        self.entries.retain(|&box_id, list| {
+            let from = valid_from_at(valid_from, box_id);
+            list.retain(|(_, entry)| entry.measured >= from);
+            !list.is_empty()
+        });
     }
 
     fn shrink(&mut self) {
+        for list in self.entries.values_mut() {
+            if list.capacity() > 1 && list.capacity() > list.len() {
+                list.shrink_to_fit();
+            }
+        }
         shrink_map(&mut self.entries);
     }
 }
@@ -211,22 +236,20 @@ impl MeasureCache {
         if valid_from_at(&self.valid_from, box_id) > self.pass {
             return;
         }
-        let count = self.probed_counts.get(&box_id).copied().unwrap_or(0) as usize;
-        if count >= MAX_PROBE_ENTRIES_PER_BOX && !self.probed.entries.contains_key(&(box_id, hash))
-        {
+        let entries = self.probed.entries.get(&box_id);
+        let count = entries.map_or(0, |list| list.len());
+        let has = entries.is_some_and(|list| list.iter().any(|(known, _)| *known == hash));
+        if count >= MAX_PROBE_ENTRIES_PER_BOX && !has {
             return;
         }
         let at = self.probed_values.intern(value);
-        if self.probed.insert(box_id, hash, at, self.pass) {
-            *self.probed_counts.entry(box_id).or_default() += 1;
-        }
+        self.probed.insert(box_id, hash, at, self.pass);
     }
 
-    fn rebuild_probed_counts(&mut self) {
-        self.probed_counts.clear();
-        for &(box_id, _) in self.probed.entries.keys() {
-            *self.probed_counts.entry(box_id).or_default() += 1;
-        }
+    /// Drop the measurements and trial answers of a box whose fragments were freed.
+    pub(crate) fn drop_box(&mut self, box_id: BoxId) {
+        self.intrinsic.remove_box(box_id);
+        self.probed.remove_box(box_id);
     }
 
     /// Take out an answer, so that the next one is a new one. It can be gone, because answers that
@@ -269,6 +292,10 @@ impl MeasureCache {
     pub(crate) fn was_probed(&self, box_id: BoxId) -> bool {
         self.probed_boxes.is_set(box_id)
     }
+    #[cfg(test)]
+    pub(crate) fn has_box_answers(&self, box_id: BoxId) -> bool {
+        self.intrinsic.entries.contains_key(&box_id) || self.probed.entries.contains_key(&box_id)
+    }
 
     pub(crate) fn requests_of(&self, box_id: BoxId) -> Vec<Request> {
         self.requests.of(box_id)
@@ -290,7 +317,6 @@ impl MeasureCache {
         let valid_from = std::mem::take(&mut self.valid_from);
         self.intrinsic.drop_stale(&valid_from);
         self.probed.drop_stale(&valid_from);
-        self.rebuild_probed_counts();
         self.intrinsic.shrink();
         self.probed.shrink();
     }
@@ -303,7 +329,6 @@ impl MeasureCache {
         self.probed_boxes.keep_boxes(&new_id);
         self.intrinsic.keep_boxes(&new_id, &valid_from);
         self.probed.keep_boxes(&new_id, &valid_from);
-        self.rebuild_probed_counts();
     }
 
     pub(crate) fn pass(&self) -> u32 {
@@ -400,7 +425,6 @@ impl MeasureCache {
         let pass = self.pass;
         self.intrinsic.prune(pass, &self.valid_from);
         self.probed.prune(pass, &self.valid_from);
-        self.rebuild_probed_counts();
         self.kept = self.intrinsic.len() + self.probed.len();
     }
 }

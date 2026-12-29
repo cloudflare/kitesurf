@@ -6,6 +6,7 @@
 
 use super::{LayoutEngine, FragmentId};
 use crate::geometry::PhysicalRect;
+use crate::BoxId;
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
 use wave_dom::{Document, NodeId};
@@ -65,6 +66,18 @@ impl Page {
 
     fn fragment(&self, node: NodeId) -> FragmentId {
         self.engine.fragments().fragments_for_node(node)[0]
+    }
+
+    fn box_of(&self, node: NodeId) -> BoxId {
+        let boxes = self.engine.boxes();
+        let mut stack = vec![boxes.root().expect("root")];
+        while let Some(id) = stack.pop() {
+            if boxes.get(id).is_some_and(|b| b.node_id == Some(node)) {
+                return id;
+            }
+            stack.extend(boxes.children(id));
+        }
+        panic!("no box for {node:?}");
     }
 
     fn is_freed(&self, node: NodeId) -> bool {
@@ -229,4 +242,55 @@ fn reads_after_freeing_match_a_fresh_layout_with_reused_ids() {
     page.materialize(later);
     page.materialize_all();
     page.assert_matches(&kept);
+}
+
+#[test]
+fn freeing_table_blocks_drops_their_box_caches() {
+    let body = format!("{BODY}{}", MORE.repeat(12));
+    let mut page = Page::new(&body, true);
+    let table = page.node("table");
+    assert!(page.is_freed(table), "table section is far");
+    let cell = page.select("#table td")[0];
+    let box_id = page.box_of(cell);
+    assert!(!page.engine.cache.measures.has_box_answers(box_id));
+    assert!(!page.engine.cache.prepared.has_box(box_id));
+    let kept = Page::new(&body, false);
+    let kept_box = kept.box_of(cell);
+    assert!(kept.engine.cache.measures.has_box_answers(kept_box));
+    let cell = page.select("#table td")[0];
+    let _ = page.materialize(cell);
+    assert!(
+        !page.is_freed(page.node("table")),
+        "the block is laid out again"
+    );
+    for (node, kept_node) in page
+        .select("#table *")
+        .into_iter()
+        .zip(kept.select("#table *"))
+    {
+        assert_eq!(page.rects(node), kept.rects(kept_node), "{node:?}");
+    }
+}
+
+#[test]
+fn a_text_edit_in_a_freed_block_stays_in_place() {
+    let body = "<div class='spacer'></div><section id='far'>\
+                <p id='p' style='width:30px'>one</p></section>";
+    let mut page = Page::new(body, true);
+    let far = page.node("far");
+    assert!(page.is_freed(far));
+    let p = page.node("p");
+    let text = page
+        .doc
+        .links(p)
+        .and_then(|links| links.first_child())
+        .expect("text");
+    assert!(page.doc.set_text(text, "one two three"));
+    page.relayout();
+    assert!(!page.is_freed(far), "the block is laid out again");
+    page.assert_matches_fresh_layout();
+    assert!(page.doc.set_text(text, "one two three four five"));
+    page.relayout();
+    assert!(!page.is_freed(far), "the block stays laid out");
+    page.assert_matches_fresh_layout();
 }

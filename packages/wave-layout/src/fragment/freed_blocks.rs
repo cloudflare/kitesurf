@@ -60,10 +60,12 @@ impl FragmentTree {
             child_count: ids.len(),
         };
         let freed_ids: Vec<FragmentId> = ids.iter().copied().collect();
+        let mut freed_boxes = FxHashSet::default();
         for &id in &freed_ids {
             let Some(fragment) = self.get(id).copied() else {
                 continue;
             };
+            freed_boxes.insert(fragment.box_id);
             self.unregister_node(fragment.node_id, id);
             if let Some(node) = fragment.node_id {
                 self.remove_inline_entries_of(node, id);
@@ -85,6 +87,9 @@ impl FragmentTree {
             self.freed_blocks.remove(&id);
             cache.forget_current(fragment.box_id);
             self.fragments.free(id.index());
+        }
+        for box_id in freed_boxes {
+            cache.drop_box_answers(box_id);
         }
         for node in nodes {
             self.remove_freed_entries_of(node, &ids);
