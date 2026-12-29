@@ -15,6 +15,7 @@ mod look;
 #[cfg(test)]
 thread_local! {
     pub(crate) static FREE_VISITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static OVERFLOW_TAKES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 use std::hash::Hasher;
@@ -887,15 +888,19 @@ struct DenseNodeFragments {
 }
 
 impl DenseNodeFragments {
+    #[inline]
     fn get(&self, kind: SlotKind, node: &NodeId) -> Option<&FragmentId> {
-        let index = node.index() as usize;
         if *node != NodeId::OVERFLOW {
-            let chunk = self.chunks.get(index >> NODE_CHUNK_SHIFT);
-            if let Some(chunk) = chunk.and_then(|e| e.as_deref()) {
+            let index = node.index() as usize;
+            let chunk = self
+                .chunks
+                .get(index >> NODE_CHUNK_SHIFT)
+                .and_then(|entry| entry.as_deref());
+            if let Some(chunk) = chunk {
                 let slot = index & NODE_CHUNK_MASK;
-                if chunk.generations[slot] == node.generation()
+                if chunk.fragments[slot].is_some()
+                    && chunk.generations[slot] == node.generation()
                     && chunk.kind(slot) == kind
-                    && chunk.fragments[slot].is_some()
                 {
                     return chunk.fragments[slot].as_ref();
                 }
@@ -904,7 +909,13 @@ impl DenseNodeFragments {
         if self.overflow.is_empty() {
             return None;
         }
-        let (generation, id) = self.overflow.get(&(kind, index as u32))?;
+        self.overflow_get(kind, node)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_get(&self, kind: SlotKind, node: &NodeId) -> Option<&FragmentId> {
+        let (generation, id) = self.overflow.get(&(kind, node.index()))?;
         (*generation == node.generation()).then_some(id)
     }
 
@@ -917,16 +928,24 @@ impl DenseNodeFragments {
             if self.chunks.len() <= chunk_index {
                 self.chunks.resize_with(chunk_index + 1, || None);
             }
-            let chunk = self.chunks[chunk_index].get_or_insert_with(NodeChunk::new);
-            let old = chunk.fragments[slot];
-            let old_generation = chunk.generations[slot];
-            let old_kind = chunk.kind(slot);
-            if old.is_some() && old_generation == generation && old_kind == kind {
-                return chunk.fragments[slot].replace(id);
+            let mut old = None;
+            if let Some(chunk) = self.chunks[chunk_index].as_deref_mut() {
+                let fragment = chunk.fragments[slot];
+                let old_generation = chunk.generations[slot];
+                let old_kind = chunk.kind(slot);
+                if fragment.is_some() && old_generation == generation && old_kind == kind {
+                    return chunk.fragments[slot].replace(id);
+                }
+                old = Some((fragment, old_generation, old_kind));
             }
+            let (old, old_generation, old_kind) = old.unwrap_or((None, 0, SlotKind::First));
             if old.is_none() || old_generation != generation {
                 // Free or another generation: the map gives up this kind and keeps the other.
-                let previous = self.overflow_take(kind, node);
+                let previous = if self.overflow.is_empty() {
+                    None
+                } else {
+                    self.overflow_take(kind, node)
+                };
                 if old.is_none() || old_kind != kind {
                     self.count += 1;
                 }
@@ -934,7 +953,12 @@ impl DenseNodeFragments {
                     let key = (old_kind, index as u32);
                     self.overflow.insert(key, (old_generation, old));
                 }
-                let chunk = self.chunks[chunk_index].get_or_insert_with(NodeChunk::new);
+                if self.chunks[chunk_index].is_none() {
+                    self.chunks[chunk_index] = Some(NodeChunk::new());
+                }
+                let Some(chunk) = self.chunks[chunk_index].as_deref_mut() else {
+                    return previous;
+                };
                 chunk.generations[slot] = generation;
                 let bit = 1u64 << (slot & 63);
                 if kind == SlotKind::Inline {
@@ -971,6 +995,9 @@ impl DenseNodeFragments {
                 }
             }
         }
+        if self.overflow.is_empty() {
+            return None;
+        }
         let stored = self.overflow.get(&(kind, index as u32))?.0;
         if stored != node.generation() {
             return None;
@@ -979,6 +1006,8 @@ impl DenseNodeFragments {
     }
 
     fn overflow_take(&mut self, kind: SlotKind, node: NodeId) -> Option<FragmentId> {
+        #[cfg(test)]
+        OVERFLOW_TAKES.with(|count| count.set(count.get() + 1));
         let (generation, id) = self.overflow.remove(&(kind, node.index()))?;
         self.count -= 1;
         (generation == node.generation()).then_some(id)
@@ -1151,29 +1180,31 @@ struct RareEntry {
 
 /// Hash of a record's content, with `-0.0` hashing as `0.0` like `PartialEq` treats it.
 fn rare_hash(rare: &FragmentRare) -> u64 {
-    let mut hash = FxHasher::default();
-    let mut add = |value: f32| {
-        hash.write_u32(if value == 0.0 { 0 } else { value.to_bits() });
+    let pair = |a: f32, b: f32| {
+        let a = if a == 0.0 { 0 } else { a.to_bits() };
+        let b = if b == 0.0 { 0 } else { b.to_bits() };
+        (u64::from(a) << 32) | u64::from(b)
     };
-    for edges in [rare.padding, rare.border, rare.margin] {
-        for value in [edges.top, edges.right, edges.bottom, edges.left] {
-            add(value);
-        }
+    let words = [
+        pair(rare.padding.top, rare.padding.right),
+        pair(rare.padding.bottom, rare.padding.left),
+        pair(rare.border.top, rare.border.right),
+        pair(rare.border.bottom, rare.border.left),
+        pair(rare.margin.top, rare.margin.right),
+        pair(rare.margin.bottom, rare.margin.left),
+        pair(rare.ink_overflow.x, rare.ink_overflow.y),
+        pair(rare.ink_overflow.width, rare.ink_overflow.height),
+        pair(rare.scroll_overflow.width, rare.scroll_overflow.height),
+    ];
+    let mut hash = FxHasher::default();
+    for word in words {
+        hash.write_u64(word);
     }
-    let ink = rare.ink_overflow;
-    for value in [ink.x, ink.y, ink.width, ink.height] {
-        add(value);
-    }
-    add(rare.scroll_overflow.width);
-    add(rare.scroll_overflow.height);
-    drop(add);
-    match rare.z_index {
-        Some(z_index) => {
-            hash.write_u8(1);
-            hash.write_i32(z_index);
-        }
-        None => hash.write_u8(0),
-    }
+    let z_index = match rare.z_index {
+        Some(z_index) => (u64::from(z_index as u32) << 1) | 1,
+        None => 0,
+    };
+    hash.write_u64(z_index);
     hash.finish()
 }
 
@@ -1456,6 +1487,8 @@ pub struct FragmentTree {
     rare_index: FxHashMap<u64, RareEntry>,
     /// A slot whose owner may have changed its record since it was last indexed.
     rare_changed: Option<(u32, FragmentId)>,
+    /// The hash of the record stored last, which its neighbors usually share.
+    rare_last: Option<u64>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
     shaped_glyphs: Vec<FragmentGlyph>,
@@ -1641,15 +1674,26 @@ impl FragmentTree {
         if let Some((slot, owner)) = self.rare_changed.take() {
             self.index_rare(slot, owner);
         }
-        let hash = rare_hash(&rare);
-        let Some(entry) = self.rare_index.get(&hash).copied() else {
-            self.push_rare(id, rare);
-            return;
+        let cached = self
+            .rare_last
+            .and_then(|hash| self.rare_index.get(&hash).map(|entry| (hash, *entry)));
+        let (hash, entry) = match cached {
+            Some((hash, entry)) if self.rare.get(entry.slot as usize) == Some(&rare) => {
+                (hash, entry)
+            }
+            _ => {
+                let hash = rare_hash(&rare);
+                let Some(entry) = self.rare_index.get(&hash).copied() else {
+                    self.push_rare(id, rare, hash);
+                    return;
+                };
+                if self.rare.get(entry.slot as usize) != Some(&rare) {
+                    self.push_rare(id, rare, hash);
+                    return;
+                }
+                (hash, entry)
+            }
         };
-        if self.rare.get(entry.slot as usize) != Some(&rare) {
-            self.push_rare(id, rare);
-            return;
-        }
         if let Some(owner) = entry.owner.and_then(|owner| self.get_mut(owner)) {
             owner.set_flag(FLAG_OWNS_RARE, false);
         }
@@ -1659,6 +1703,7 @@ impl FragmentTree {
         if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = entry.slot;
         }
+        self.rare_last = Some(hash);
     }
     /// Index a slot whose owner may have changed it. Old entries stay, as a match compares records.
     fn index_rare(&mut self, slot: u32, id: FragmentId) {
@@ -1671,15 +1716,17 @@ impl FragmentTree {
         if fragment.flags & FLAG_OWNS_RARE == 0 || fragment.rare_idx != slot {
             return;
         }
+        let hash = rare_hash(&rare);
         self.rare_index.insert(
-            rare_hash(&rare),
+            hash,
             RareEntry {
                 slot,
                 owner: Some(id),
             },
         );
+        self.rare_last = Some(hash);
     }
-    fn push_rare(&mut self, id: FragmentId, rare: FragmentRare) {
+    fn push_rare(&mut self, id: FragmentId, rare: FragmentRare, hash: u64) {
         let Ok(slot) = u32::try_from(self.rare.len()) else {
             return;
         };
@@ -1688,8 +1735,8 @@ impl FragmentTree {
         }
         self.rare.push(rare);
         let owner = Some(id);
-        self.rare_index
-            .insert(rare_hash(&rare), RareEntry { slot, owner });
+        self.rare_index.insert(hash, RareEntry { slot, owner });
+        self.rare_last = Some(hash);
         if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = slot;
             fragment.set_flag(FLAG_OWNS_RARE, true);
@@ -1701,7 +1748,8 @@ impl FragmentTree {
         let fragment = self.get(id)?;
         if fragment.flags & FLAG_OWNS_RARE == 0 {
             let rare = fragment.rare(self).copied().unwrap_or_default();
-            self.push_rare(id, rare);
+            let hash = rare_hash(&rare);
+            self.push_rare(id, rare, hash);
         }
         let slot = self.get(id)?.rare_idx;
         if let Some((old_slot, old_id)) = self.rare_changed.take() {
@@ -1739,21 +1787,24 @@ impl FragmentTree {
     }
     fn unregister_node(&mut self, node_id: Option<NodeId>, id: FragmentId) {
         let Some(node) = node_id else { return };
-        let Some(list) = self.node_extra_fragments.get_mut(&node) else {
-            if self.node_fragments.get(SlotKind::First, &node) == Some(&id) {
-                self.node_fragments.remove(SlotKind::First, &node);
+        if !self.node_extra_fragments.is_empty() {
+            if let Some(list) = self.node_extra_fragments.get_mut(&node) {
+                // The list has the first fragment too, so what is left of it says which one is
+                // first now. A list of one goes, or a later removal of that one would bring an old
+                // fragment back.
+                list.retain(|candidate| *candidate != id);
+                let (first, is_single) = (list.first().copied(), list.len() < 2);
+                if is_single {
+                    self.node_extra_fragments.remove(&node);
+                }
+                if let Some(first) = first {
+                    self.node_fragments.insert(SlotKind::First, node, first);
+                }
+                return;
             }
-            return;
-        };
-        // The list has the first fragment too, so what is left of it says which one is first now.
-        // A list of one goes, or a later removal of that one would bring an old fragment back.
-        list.retain(|candidate| *candidate != id);
-        let (first, is_single) = (list.first().copied(), list.len() < 2);
-        if is_single {
-            self.node_extra_fragments.remove(&node);
         }
-        if let Some(first) = first {
-            self.node_fragments.insert(SlotKind::First, node, first);
+        if self.node_fragments.get(SlotKind::First, &node) == Some(&id) {
+            self.node_fragments.remove(SlotKind::First, &node);
         }
     }
     pub fn set_padding(&mut self, id: FragmentId, padding: PhysicalEdges) {
@@ -2043,6 +2094,9 @@ impl FragmentTree {
     }
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
+        if self.node_fragments.get(SlotKind::Inline, &node) == Some(&fragment) {
+            return;
+        }
         let before = self.node_fragments.insert(SlotKind::Inline, node, fragment);
         self.log_inline(InlineChange::Line(node, before));
     }
@@ -2066,7 +2120,9 @@ impl FragmentTree {
             lines_end,
         };
         self.evicted_layouts.insert(id, layout);
-        self.evicted_shifts.remove(&id);
+        if !self.evicted_shifts.is_empty() {
+            self.evicted_shifts.remove(&id);
+        }
         if !self.partial_lines.is_empty() || !self.evicted_lines.is_empty() {
             self.partial_lines.remove(&id);
             self.evicted_lines.remove(&id);
@@ -3568,7 +3624,7 @@ pub struct FragmentMark {
 mod tests {
     use super::{
         DetailedGridInfo, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree,
-        LineBox, LineItem, SlotKind, StickyConstraint,
+        LayoutCache, LineBox, LineItem, SlotKind, StickyConstraint,
     };
     use crate::geometry::{PhysicalEdges, PhysicalRect};
     use crate::{BoxId, FragmentId};
@@ -4074,5 +4130,172 @@ mod tests {
         }
         tree.rollback(mark);
         assert_eq!(tree.inline_fragment_for_node(node), Some(kept));
+    }
+
+    #[test]
+    fn node_lookups_match_for_one_two_and_nine_fragments() {
+        let node = NodeId::from_index(9).expect("node id");
+        for count in [1usize, 2, 9] {
+            let mut tree = FragmentTree::new();
+            let ids: Vec<FragmentId> = (0..count)
+                .map(|index| tree.alloc_fragment(empty_fragment(index as u32, Some(9))))
+                .collect();
+            assert_eq!(tree.fragments_for_node(node), ids.as_slice());
+            tree.register_inline_node(node, ids[0]);
+            assert_eq!(tree.inline_fragment_for_node(node), Some(ids[0]));
+            tree.register_inline_node(node, ids[count - 1]);
+            assert_eq!(tree.inline_fragment_for_node(node), Some(ids[count - 1]));
+            for &id in &ids {
+                tree.unregister_node(Some(node), id);
+                assert!(!tree.fragments_for_node(node).contains(&id));
+            }
+            assert!(tree.fragments_for_node(node).is_empty());
+        }
+    }
+
+    #[test]
+    fn dense_table_keeps_both_kinds_and_new_generations() {
+        let node = |index, generation| NodeId::from_parts(index, generation).expect("node id");
+        let frag = |index| FragmentId::from_index(index).expect("fragment id");
+        let mut table = super::DenseNodeFragments::default();
+        let old = node(4, 1);
+        let new = node(4, 2);
+        assert_eq!(table.insert(SlotKind::First, old, frag(1)), None);
+        assert_eq!(table.insert(SlotKind::Inline, old, frag(2)), None);
+        assert_eq!(table.get(SlotKind::Inline, &old), Some(&frag(2)));
+        assert_eq!(table.remove(SlotKind::Inline, &old), Some(frag(2)));
+        assert_eq!(table.get(SlotKind::First, &old), Some(&frag(1)));
+        assert_eq!(table.remove(SlotKind::First, &old), Some(frag(1)));
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.insert(SlotKind::First, old, frag(3)), None);
+        assert_eq!(table.insert(SlotKind::First, new, frag(4)), None);
+        assert_eq!(table.get(SlotKind::First, &old), None);
+        assert_eq!(table.get(SlotKind::First, &new), Some(&frag(4)));
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn single_kind_fragments_never_touch_the_overflow_map() {
+        let node = |index, generation| NodeId::from_parts(index, generation).expect("node id");
+        let frag = |index| FragmentId::from_index(index).expect("fragment id");
+        super::OVERFLOW_TAKES.with(|count| count.set(0));
+        let mut table = super::DenseNodeFragments::default();
+        for index in 0..9u32 {
+            for kind in [SlotKind::First, SlotKind::Inline] {
+                let id = node(index + u32::from(kind == SlotKind::Inline) * 9, 1);
+                assert_eq!(table.insert(kind, id, frag(index)), None);
+                assert_eq!(table.remove(kind, &id), Some(frag(index)));
+            }
+        }
+        assert_eq!(super::OVERFLOW_TAKES.with(|count| count.get()), 0);
+        assert_eq!(table.insert(SlotKind::First, node(20, 1), frag(30)), None);
+        assert_eq!(table.insert(SlotKind::Inline, node(20, 1), frag(31)), None);
+        assert_eq!(super::OVERFLOW_TAKES.with(|count| count.get()), 0);
+        assert_eq!(table.insert(SlotKind::First, node(20, 2), frag(32)), None);
+        assert_eq!(super::OVERFLOW_TAKES.with(|count| count.get()), 1);
+        assert_eq!(table.get(SlotKind::First, &node(20, 2)), Some(&frag(32)));
+        assert_eq!(table.remove(SlotKind::Inline, &node(20, 1)), Some(frag(31)));
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn registering_the_same_text_twice_keeps_the_log_and_follows_a_move() {
+        let mut tree = FragmentTree::new();
+        let node = NodeId::from_index(7).expect("node");
+        let first = tree.alloc_fragment(empty_fragment(1, None));
+        let second = tree.alloc_fragment(empty_fragment(2, None));
+        let mark = tree.mark();
+        tree.register_inline_node(node, first);
+        assert_eq!(tree.inline_log.len(), 1);
+        tree.register_inline_node(node, first);
+        assert_eq!(
+            tree.inline_log.len(),
+            1,
+            "the same text is not logged twice"
+        );
+        assert_eq!(tree.inline_fragment_for_node(node), Some(first));
+        tree.register_inline_node(node, second);
+        assert_eq!(tree.inline_log.len(), 2);
+        assert_eq!(tree.inline_fragment_for_node(node), Some(second));
+        tree.rollback(mark);
+        assert_eq!(tree.inline_fragment_for_node(node), None);
+    }
+
+    #[test]
+    fn rare_records_share_for_one_two_and_nine_fragments() {
+        let padding = edges(1.0, 2.0, 3.0, 4.0);
+        for count in [1usize, 2, 9] {
+            let mut tree = FragmentTree::new();
+            let ids: Vec<FragmentId> = (0..count)
+                .map(|index| {
+                    tree.alloc_fragment(empty_fragment(index as u32, None).padding(padding))
+                })
+                .collect();
+            assert_eq!(tree.rare.len(), 1, "{count} fragments share one record");
+            for &id in &ids {
+                assert_eq!(tree.get(id).expect("fragment").padding(&tree), padding);
+            }
+        }
+        let positive = super::FragmentRare {
+            padding: edges(0.0, -0.0, 1.0, 2.0),
+            ..Default::default()
+        };
+        let negative = super::FragmentRare {
+            padding: edges(-0.0, 0.0, 1.0, 2.0),
+            ..Default::default()
+        };
+        assert_eq!(super::rare_hash(&positive), super::rare_hash(&negative));
+        let changed = super::FragmentRare {
+            padding: edges(0.0, 0.0, 1.0, 2.5),
+            ..positive
+        };
+        assert_ne!(super::rare_hash(&positive), super::rare_hash(&changed));
+        let mut tree = FragmentTree::new();
+        let first = tree.alloc_fragment(empty_fragment(0, None).padding(padding));
+        let second = tree.alloc_fragment(empty_fragment(1, None).padding(padding));
+        assert_eq!(tree.rare.len(), 1);
+        tree.set_padding(first, edges(5.0, 5.0, 5.0, 5.0));
+        assert_eq!(tree.rare.len(), 2);
+        assert_eq!(
+            tree.get(first).expect("first").padding(&tree),
+            edges(5.0, 5.0, 5.0, 5.0)
+        );
+        assert_eq!(tree.get(second).expect("second").padding(&tree), padding);
+    }
+
+    #[test]
+    fn a_text_in_a_freed_block_lays_out_again_with_its_record() {
+        let mut tree = FragmentTree::new();
+        let space = crate::context::ConstraintSpace::default();
+        let block = tree.alloc_fragment(empty_fragment(0, Some(0)));
+        let text_node = NodeId::from_index(1).expect("node");
+        let text = tree.alloc_fragment(
+            FragmentInit::new(box_id(1), Some(text_node), rect(0.0, 0.0, 100.0, 20.0))
+                .payload(FragmentPayload::EvictedInline { line_count: 1 }),
+        );
+        tree.append_child(block, text);
+        tree.keep_evicted_layout(text, &space, 12.0);
+        tree.register_split_part(text_node, text);
+        let ends = tree.evicted_layout(text).map(|layout| layout.lines_end);
+        assert_eq!(ends, Some(12.0));
+        let mut cache = LayoutCache::new();
+        let mut freed = vec![text];
+        tree.free_block_children(None, block, &mut freed, &space, &mut cache);
+        assert!(tree.is_freed_block(block));
+        assert!(tree.get(text).is_none());
+        assert!(tree.evicted_layout(text).is_none());
+        assert!(tree.split_parts(text_node).is_empty());
+        assert_eq!(
+            tree.freed_block(block).map(|record| record.child_count),
+            Some(1)
+        );
+        let again = tree.alloc_fragment(
+            FragmentInit::new(box_id(1), Some(text_node), rect(0.0, 0.0, 100.0, 20.0))
+                .payload(FragmentPayload::EvictedInline { line_count: 1 }),
+        );
+        tree.keep_evicted_layout(again, &space, 12.0);
+        let ends = tree.evicted_layout(again).map(|layout| layout.lines_end);
+        assert_eq!(ends, Some(12.0));
+        assert_eq!(tree.fragments_for_node(text_node), &[again]);
     }
 }

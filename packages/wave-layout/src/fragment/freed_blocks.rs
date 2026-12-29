@@ -90,23 +90,26 @@ impl FragmentTree {
             last_baseline: block_fragment.last_baseline(),
             child_count: freed.len(),
         };
-        let has_rare_maps = !self.transforms.is_empty()
-            || !self.split_blocks.is_empty()
-            || !self.pending_oofs.is_empty()
-            || !self.left_floats.is_empty()
-            || !self.inline_bottom_gaps.is_empty()
-            || !self.collapsed_margins.is_empty()
-            || !self.extras.is_empty();
+        let has_transforms = !self.transforms.is_empty();
+        let has_split_blocks = !self.split_blocks.is_empty();
+        let has_oofs = !self.pending_oofs.is_empty();
+        let has_floats = !self.left_floats.is_empty();
+        let has_gaps = !self.inline_bottom_gaps.is_empty();
+        let has_margins = !self.collapsed_margins.is_empty();
+        let has_extras = !self.extras.is_empty();
         let has_letters = !self.letter_fragments.is_empty();
         let has_extra = !self.inline_node_extra.is_empty();
         let has_parts = !self.split_parts.is_empty();
         let mut last_box: Option<BoxId> = None;
         for &id in freed.iter() {
-            let Some(fragment) = self.get(id).copied() else {
+            let Some(fragment) = self.get(id) else {
                 continue;
             };
-            self.unregister_node(fragment.node_id, id);
+            let node_id = fragment.node_id;
+            let box_id = fragment.box_id;
             let payload = fragment.payload();
+            let is_freed_block = fragment.is_freed_block();
+            self.unregister_node(node_id, id);
             if matches!(
                 payload,
                 FragmentPayload::LineRange { .. }
@@ -115,40 +118,53 @@ impl FragmentTree {
                     | FragmentPayload::Columns(_)
             ) {
                 self.evicted_layouts.remove(id);
-                self.evicted_shifts.remove(&id);
-                self.partial_lines.remove(&id);
-                self.evicted_lines.remove(&id);
+                if !self.evicted_shifts.is_empty() {
+                    self.evicted_shifts.remove(&id);
+                }
+                if !self.partial_lines.is_empty() {
+                    self.partial_lines.remove(&id);
+                }
+                if !self.evicted_lines.is_empty() {
+                    self.evicted_lines.remove(&id);
+                }
             }
             if matches!(payload, FragmentPayload::None) {
                 self.flows.remove(id);
             }
-            if fragment.is_freed_block() {
+            if is_freed_block {
                 self.freed_blocks.remove(&id);
             }
-            if has_rare_maps {
-                if !self.transforms.is_empty() {
-                    self.transforms.remove(&id);
-                }
-                if !self.split_blocks.is_empty() {
-                    self.split_blocks.remove(&id);
-                }
-                if !self.pending_oofs.is_empty() {
-                    self.pending_oofs.remove(&id);
-                }
-                if !self.left_floats.is_empty() {
-                    self.left_floats.remove(&id);
-                }
+            if has_transforms {
+                self.transforms.remove(&id);
+            }
+            if has_split_blocks {
+                self.split_blocks.remove(&id);
+            }
+            if has_oofs {
+                self.pending_oofs.remove(&id);
+            }
+            if has_floats {
+                self.left_floats.remove(&id);
+            }
+            if has_gaps || has_margins || has_extras {
                 self.drop_extras(id);
             }
-            if last_box != Some(fragment.box_id) {
-                cache.drop_box_answers(fragment.box_id);
-                cache.forget_current(fragment.box_id);
-                last_box = Some(fragment.box_id);
+            if last_box != Some(box_id) {
+                cache.drop_box_answers(box_id);
+                cache.forget_current(box_id);
+                last_box = Some(box_id);
             }
             self.fragments.free(id.index());
         }
         for &node in &nodes {
-            self.remove_freed_entries_of(node, has_letters, has_extra, has_parts);
+            self.remove_freed_entries_of(node, has_letters, has_extra);
+        }
+        if has_parts {
+            let fragments = &self.fragments;
+            self.split_parts.retain(|_, list| {
+                list.retain(|id| fragments.get(id.index()).is_some());
+                !list.is_empty()
+            });
         }
         self.walk_scratch = nodes;
         if let Some(fragment) = self.get_mut(block) {
@@ -199,13 +215,7 @@ impl FragmentTree {
         }
     }
 
-    fn remove_freed_entries_of(
-        &mut self,
-        node: NodeId,
-        has_letters: bool,
-        has_extra: bool,
-        has_parts: bool,
-    ) {
+    fn remove_freed_entries_of(&mut self, node: NodeId, has_letters: bool, has_extra: bool) {
         let fragments = &self.fragments;
         let dead = |id: &FragmentId| fragments.get(id.index()).is_none();
         let inline_dead = self
@@ -231,14 +241,6 @@ impl FragmentTree {
                 });
                 if list.is_empty() {
                     extra.remove(&node);
-                }
-            }
-        }
-        if has_parts {
-            if let Some(list) = self.split_parts.get_mut(&node) {
-                list.retain(|id| fragments.get(id.index()).is_some());
-                if list.is_empty() {
-                    self.split_parts.remove(&node);
                 }
             }
         }
