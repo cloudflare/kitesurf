@@ -2363,18 +2363,26 @@ impl WaveDoc {
         self.svgs.outdate_text();
     }
 
-    /// Lay out again only the text whose computed font-family names one of `names`.
+    /// Lay out again only the text whose computed font-family names one of `names`, or the whole
+    /// page if most of it does.
     pub fn font_family_arrived(&mut self, names: &[String]) {
+        self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
+        let texts = match self.generated_text_falls_back_to(names) {
+            true => None,
+            false => self.texts_of_family(names),
+        };
+        let Some(texts) = texts else {
+            self.fonts_upgraded();
+            return;
+        };
         self.pending_font_invalidation = true;
         self.recheck_font_needs();
         self.svg_measurements.clear();
-        self.text.fonts = crate::resources::fonts::clone_wave_font_registry();
         self.text.release_scratch();
         self.svgs.outdate_text();
-        if self.generated_text_falls_back_to(names) {
-            self.dom.mark_damage(Damage::STYLE | Damage::CONSTRUCT_BOX);
+        for node in texts {
+            self.dom.mark_layout_dirty(node);
         }
-        self.mark_font_family_dirty(names);
         self.dom.mark_damage(Damage::LAYOUT | Damage::PAINT);
     }
 
@@ -2397,7 +2405,10 @@ impl WaveDoc {
             })
     }
 
-    fn mark_font_family_dirty(&mut self, names: &[String]) {
+    /// The nodes to lay out again for a face of `names`. None if a pseudo-element uses it, which
+    /// has no node to mark, or if most of the page does.
+    fn texts_of_family(&self, names: &[String]) -> Option<Vec<NodeId>> {
+        let most = self.dom.node_count() / 2;
         let mut marked = Vec::new();
         for (id, links) in self.dom.iter_nodes() {
             if links.kind != NodeKind::Element {
@@ -2427,9 +2438,15 @@ impl WaveDoc {
                 }
                 false
             }) == Some(true);
-            if matched || self.pseudo_names_family(id, names) {
+            if self.pseudo_names_family(id, names) {
+                return None;
+            }
+            if matched {
                 marked.push(id);
                 marked.extend(texts);
+                if marked.len() > most {
+                    return None;
+                }
             } else if let Some(style) = style {
                 for text in texts {
                     let Some(value) = self.dom.text(text) else {
@@ -2441,9 +2458,7 @@ impl WaveDoc {
                 }
             }
         }
-        for node in marked {
-            self.dom.mark_layout_dirty(node);
-        }
+        Some(marked)
     }
 
     /// Count of non-Latin text writes observed so far.
