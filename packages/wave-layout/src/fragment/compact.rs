@@ -389,6 +389,7 @@ impl FragmentTree {
         self.rare = rare;
         self.rare_index.clear();
         self.rare_index.shrink_to_fit();
+        self.rare_changed = None;
     }
 
     /// Few lines are left when this runs, so a copy of them is small, and the old lists give back

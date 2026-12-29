@@ -1373,6 +1373,8 @@ pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
     rare: Vec<FragmentRare>,
     rare_index: FxHashMap<u64, RareEntry>,
+    /// A slot whose owner may have changed its record since it was last indexed.
+    rare_changed: Option<(u32, FragmentId)>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
     shaped_glyphs: Vec<FragmentGlyph>,
@@ -1543,6 +1545,9 @@ impl FragmentTree {
     /// Give a new fragment its cold data. Boxes of one style mostly have the same, and then they
     /// share the record, which nothing may change from there on.
     fn put_rare(&mut self, id: FragmentId, rare: FragmentRare) {
+        if let Some((slot, owner)) = self.rare_changed.take() {
+            self.index_rare(slot, owner);
+        }
         let hash = rare_hash(&rare);
         let Some(entry) = self.rare_index.get(&hash).copied() else {
             self.push_rare(id, rare);
@@ -1561,6 +1566,25 @@ impl FragmentTree {
         if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = entry.slot;
         }
+    }
+    /// Index a slot whose owner may have changed it. Old entries stay, as a match compares records.
+    fn index_rare(&mut self, slot: u32, id: FragmentId) {
+        let Some(rare) = self.rare.get(slot as usize).copied() else {
+            return;
+        };
+        let Some(fragment) = self.get(id) else {
+            return;
+        };
+        if fragment.flags & FLAG_OWNS_RARE == 0 || fragment.rare_idx != slot {
+            return;
+        }
+        self.rare_index.insert(
+            rare_hash(&rare),
+            RareEntry {
+                slot,
+                owner: Some(id),
+            },
+        );
     }
     fn push_rare(&mut self, id: FragmentId, rare: FragmentRare) {
         let Ok(slot) = u32::try_from(self.rare.len()) else {
@@ -1587,6 +1611,12 @@ impl FragmentTree {
             self.push_rare(id, rare);
         }
         let slot = self.get(id)?.rare_idx;
+        if let Some((old_slot, old_id)) = self.rare_changed.take() {
+            if old_slot != slot {
+                self.index_rare(old_slot, old_id);
+            }
+        }
+        self.rare_changed = Some((slot, id));
         self.rare.get_mut(slot as usize)
     }
     fn push_fragment(&mut self, fragment: Fragment) -> FragmentId {
@@ -2268,6 +2298,9 @@ impl FragmentTree {
         self.rare.truncate(mark.rare);
         self.rare_index
             .retain(|_, entry| (entry.slot as usize) < mark.rare);
+        self.rare_changed = self
+            .rare_changed
+            .filter(|&(slot, _)| (slot as usize) < mark.rare);
         self.lines.truncate(mark.lines);
         self.line_items.truncate(mark.line_items);
         self.shaped_glyphs.truncate(mark.glyphs);
