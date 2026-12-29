@@ -1750,22 +1750,21 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut last_baseline = None;
     let mut visible_line_count = 0u32;
     let mut evicted_pieces: Vec<FragmentId> = Vec::new();
-    let has_inline_pieces = s.items.iter().any(|item| matches!(item, Item::Edge(index) if s.edges_pool.get(*index as usize).is_some_and(|edge| edge.node_id.is_some())));
-    if !retain_lines && !has_atomic_or_oof && !has_inline_pieces {
+    let (mut has_inline_edge, mut has_stand_in_edge) = (false, false);
+    for item in &s.items { if let Item::Edge(index) = item { if let Some(edge) = s.edges_pool.get(*index as usize) { if edge.node_id.is_some() { has_inline_edge = true; has_stand_in_edge |= edge.stand_in; } } } }
+    if !retain_lines && !has_atomic_or_oof {
         let (mut first_plan, mut last_plan) = (None, None);
         for plan in &s.plans {
-            if !plan.visible || plan.hidden {
-                continue;
-            }
+            if plan.hidden { continue; }
+            if plan.visible || has_inline_edge { extend_scroll_for_plan(&mut scroll, *plan, style, edges, container, plan.height); }
+            if !plan.visible { continue; }
             visible_line_count = visible_line_count.saturating_add(1);
-            if first_plan.is_none() {
-                first_plan = Some(*plan);
-            }
+            if first_plan.is_none() { first_plan = Some(*plan); }
             last_plan = Some(*plan);
-        }
-        for plan in &s.plans {
-            if plan.visible && !plan.hidden {
-                extend_scroll_for_plan(&mut scroll, *plan, style, edges, container, plan.height);
+            if has_inline_edge {
+                let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
+                let rect = logical_rect(edges.logical.inline_start + plan.band.0, edges.logical.block_start + plan.block + synthetic_offset.1, plan.band.1 - plan.band.0, plan.height, container, style.writing_mode, line_direction);
+                ink = union_rect(ink, rect);
             }
         }
         if let Some(first) = first_plan {
@@ -1778,6 +1777,30 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             } else {
                 plan_baseline(style, edges, last)
             });
+        }
+        let render = if has_stand_in_edge { stand_in_plans(&s) } else { Vec::new() };
+        note_plain_spans(&mut s, style.writing_mode, &render);
+        for pi in 0..s.plans.len() {
+            if !render.get(pi).copied().unwrap_or(false) { continue; }
+            let plan = s.plans[pi];
+            let line = render_line(
+                ctx,
+                &mut s,
+                LineRenderInput {
+                    plan,
+                    style,
+                    edges,
+                    container,
+                    height: plan.height,
+                    quirks: strut_quirks,
+                    retain_lines: false,
+                    offset: synthetic_offset,
+                },
+                &mut scroll,
+            );
+            if line.is_some() {
+                keep_inline_pieces(ctx, box_id, &s.line_items, &mut evicted_pieces);
+            }
         }
     } else {
         let plan_count = s.plans.len();
@@ -1989,6 +2012,56 @@ fn inline_needs_stand_in(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &B
     let is_auto = |value: crate::style_extract::BreakValue| value == crate::style_extract::BreakValue::Auto;
     let has_auto_breaks = is_auto(style.break_before()) && is_auto(style.break_after()) && is_auto(style.break_inside());
     !has_auto_breaks
+}
+/// Whether each plan holds an item of an element that keeps a stand-in, so only those lines render.
+fn stand_in_plans(s: &InlineScratch) -> Vec<bool> {
+    let (mut flags, mut open) = (vec![false; s.plans.len()], 0u32);
+    for (pi, plan) in s.plans.iter().enumerate() {
+        let mut flagged = open > 0;
+        for i in plan.start..plan.end {
+            let Some(Item::Edge(index)) = s.items.get(i).copied() else { continue };
+            let Some(edge) = s.edges_pool.get(index as usize).copied() else { continue };
+            if edge.node_id.is_none() || !edge.stand_in { continue; }
+            flagged = true;
+            if edge.start { open += 1; } else { open = open.saturating_sub(1); }
+        }
+        flags[pi] = flagged;
+    }
+    flags
+}
+/// Mark the edge nodes and wide spans of the lines `render_line` skips. Every span here is plain
+/// and needs no stand-in, so its rect on the line is never read; only its node and wide flag stay.
+#[inline(never)]
+fn note_plain_spans(s: &mut InlineScratch, mode: WritingMode, render: &[bool]) {
+    let InlineScratch { items, edges_pool, plans, wide_spans, seen_nodes, .. } = s;
+    let mut spans: Vec<ActiveSpan> = Vec::new();
+    for (pi, plan) in plans.iter().enumerate() {
+        let note = !render.get(pi).copied().unwrap_or(false);
+        for span in &mut spans { (span.top, span.bottom) = span_own_range(span, 0.0, 0.0, 0.0, mode); span.union_ok = true; }
+        for i in plan.start..plan.end {
+            let Some(Item::Edge(index)) = items.get(i).copied() else { continue };
+            let Some(edge) = edges_pool.get(index as usize).copied() else { continue };
+            if edge.start {
+                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: 0.0, max_x: 1.0, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: 0.0, cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, stand_in: edge.stand_in, counts_up: edge.counts_up, has_margin: edge.has_margin, union_ok: true, top: 0.0, bottom: 0.0 };
+                (span.top, span.bottom) = span_own_range(&span, 0.0, 0.0, 0.0, mode);
+                spans.push(span);
+            } else {
+                let is_own = |span: &ActiveSpan| span.node == edge.node_id && span.generated_by == edge.generated_by;
+                let Some(pos) = spans.iter().rposition(is_own) else { continue };
+                let span = spans.remove(pos);
+                let range = span_report_range(&mut *wide_spans, &span, 0.0, 0.0, 0.0, mode);
+                if note { if let Some(node) = span.node { if seen_nodes.last() != Some(&node) { seen_nodes.push(node); } } }
+                push_span_up(&mut spans, pos, &span, range);
+            }
+        }
+        if plan.start == plan.end { continue; }
+        for index in (0..spans.len()).rev() {
+            let span = spans[index];
+            let range = span_report_range(&mut *wide_spans, &span, 0.0, 0.0, 0.0, mode);
+            if note { if let Some(node) = span.node { if seen_nodes.last() != Some(&node) { seen_nodes.push(node); } } }
+            push_span_up(&mut spans, index, &span, range);
+        }
+    }
 }
 
 /// Whether a direct inline child element's border box joins its parent's rect on a line: it is an
@@ -5037,12 +5110,17 @@ fn plan_baseline(style: &BoxStyle, edges: Edges, plan: Plan) -> f32 {
     edges.logical.block_start + plan.block + block_baseline
 }
 
+#[cfg(test)]
+thread_local! { static RENDER_LINE_CALLS: std::cell::Cell<u32> = std::cell::Cell::new(0); }
+
 fn render_line(
     ctx: &mut LayoutCtx<'_>,
     s: &mut InlineScratch,
     input: LineRenderInput<'_>,
     scroll: &mut PhysicalSize,
 ) -> Option<LineBox> {
+    #[cfg(test)]
+    RENDER_LINE_CALLS.with(|count| count.set(count.get() + 1));
     let LineRenderInput { plan, style, edges, container, height, quirks, offset, .. } = input;
     let origin = edges.logical.inline_start + plan.band.0 + plan.indent + align(style, plan) + offset.0;
     let line_direction = if plan.base_rtl { Direction::Rtl } else { Direction::Ltr };
@@ -8128,6 +8206,52 @@ mod tests {
         let _ = qrect(&doc2, &engine2, "body");
         let (doc3, _t3, engine3) = evicted_page("<dialog id='open' open>shown</dialog>", 800.0, 600.0);
         assert!(qrect(&doc3, &engine3, "#open").height > 0.0);
+    }
+    #[test] fn evicted_mixed_inlines_match_full_layout() {
+        let mut body = String::from("<div style='height:3000px'></div>");
+        for i in 0..8 {
+            body.push_str(&format!("<p id='p{i}' style='width:150px'>plain <a id='a{i}' href='#'>link text wraps over lines</a> <b id='b{i}'><i id='i{i}'>nest</i></b><span id='e{i}'></span><br>tail</p>"));
+            body.push_str(&format!("<p id='q{i}' style='width:150px'>code <code id='c{i}' style='padding:2px;background:#eee'>x = y()</code> wraps over more lines here</p>"));
+        }
+        body.push_str("<p id='pi' style='width:150px'>img <a id='wi' href='#'><img id='m' width='20' height='40'> link</a> tail</p>");
+        let (doc, mut text, mut engine) = evicted_page(&body, 800.0, 720.0);
+        let fresh = qfresh(&doc);
+        let mut sels: Vec<String> = Vec::new();
+        let mut paras: Vec<String> = Vec::new();
+        for i in 0..8 {
+            for prefix in ["p", "a", "b", "i", "e", "q", "c"] { sels.push(format!("#{prefix}{i}")); }
+            paras.push(format!("#p{i}")); paras.push(format!("#q{i}"));
+        }
+        for sel in ["#pi", "#wi", "#m"] { sels.push(sel.to_string()); }
+        paras.push("#pi".to_string());
+        for sel in &paras {
+            let node = qnode(&doc, sel);
+            let (a, b) = (engine.fragments().fragments_for_node(node)[0], fresh.fragments().fragments_for_node(node)[0]);
+            let (fa, fb) = (engine.fragments().get(a).expect("frag"), fresh.fragments().get(b).expect("fresh frag"));
+            assert_eq!(fa.border_rect.height, fb.border_rect.height, "{sel} height");
+            assert_eq!(fa.first_baseline(), fb.first_baseline(), "{sel} first baseline");
+            assert_eq!(fa.last_baseline(), fb.last_baseline(), "{sel} last baseline");
+            assert_eq!(engine.scroll_metrics(node), fresh.scroll_metrics(node), "{sel} scroll");
+        }
+        for sel in &sels {
+            qshape(&doc, &mut engine, &mut text, qnode(&doc, sel));
+            assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}");
+        }
+    }
+    #[test] fn evicted_plain_links_skip_line_rendering() {
+        let mut body = String::from("<div style='height:3000px'></div>");
+        for i in 0..8 {
+            body.push_str(&format!("<p id='p{i}' style='width:150px'><a id='a{i}' href='#'>plain link text that wraps over lines</a> <em>em</em></p>"));
+        }
+        let mut doc = wave_dom::Document::from_html(&format!("<!doctype html><html><head><style>body,p{{margin:0}}</style></head><body>{body}</body></html>"));
+        doc.set_viewport(wave_dom::Viewport { width: 800.0, height: 720.0, hidpi_scale: 1.0 });
+        doc.resolve_styles();
+        let (mut text, mut engine) = (TextContext::new(), crate::LayoutEngine::new());
+        engine.set_inline_eviction_enabled(true);
+        RENDER_LINE_CALLS.with(|count| count.set(0));
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        assert!(qevicted(&engine, qnode(&doc, "#p7")));
+        assert_eq!(RENDER_LINE_CALLS.with(|count| count.get()), 0);
     }
 }
 }
