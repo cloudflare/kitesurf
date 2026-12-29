@@ -2093,7 +2093,8 @@ mod tests {
             state.finish()
         };
         assert_ne!(hash("M1 2L3 4"), hash("M1 2L3 5"));
-        assert_eq!(hash("M1 2L3 4"), hash("M1 2l3 4"));
+        assert_eq!(hash("M1 2L3 4"), hash("M1 2l2 2"));
+        assert_ne!(hash("M1 2L3 4"), hash("M1 2l3 4"));
         assert_eq!(hash("M0 2L3 4"), hash("M-0 2L3 4"));
     }
 
@@ -2237,7 +2238,7 @@ mod tests {
         let cases = [
             ("shape(from 0 0, line to 100% 100%)", "shape(from 0px 0px, line to 100% 100%)"),
             ("shape(evenodd from 20px 40px, move by 10px 5px, hline to left, vline to 5rem, curve to 50px 20px with 10px 30px from end / 12px 32px from start, smooth to center 20%, arc by 20px 20px of 10% 20% cw large rotate 0.52rad, close)", "shape(evenodd from 20px 40px, move by 10px 5px, hline to 0%, vline to 80px, curve to 50px 20px with 10px 30px from end / 12px 32px from start, smooth to 50% 20%, arc by 20px 20px of 10% 20% cw large rotate 29.7938deg, close)"),
-            ("path(nonzero, 'M20,20h60 v60 h-60z M30,30 h40 v40 h-40z')", "path(\"M 20 20 h 60 v 60 h -60 Z M 30 30 h 40 v 40 h -40 Z\")"),
+            ("path(nonzero, 'M20,20h60 v60 h-60z M30,30 h40 v40 h-40z')", "path(\"M 20 20 H 80 V 80 H 20 Z M 30 30 H 70 V 70 H 30 Z\")"),
         ];
         for (input, expected) in cases {
             let spec = parse_clip_path(input, &ctx, &limits, &mut pool).unwrap();

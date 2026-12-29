@@ -397,7 +397,7 @@ fn offset_path_matches_stylo_and_wpt() {
         ),
         (
             "path(\"m 10 20 l 20 30 Z l 50 60 Z\")",
-            "path(\"m 10 20 l 20 30 Z l 50 60 Z\")",
+            "path(\"M 10 20 L 30 50 Z L 60 80 Z\")",
         ),
         (
             "shape(from 0px 0px, line to 10px 10px)",
@@ -434,7 +434,7 @@ fn d_property_matches_stylo() {
         ("path('')", "path(\"\")"),
         (
             "path('m10,10h80v80h-80z')",
-            "path(\"m 10 10 h 80 v 80 h -80 Z\")",
+            "path(\"M 10 10 H 90 V 90 H 10 Z\")",
         ),
     ];
     for (input, expected) in cases {
