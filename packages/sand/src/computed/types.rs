@@ -944,6 +944,24 @@ impl FloatSide {
     }
 }
 
+impl AlignValue {
+    /// The position for layout, without the `safe` or `unsafe` keyword.
+    pub fn position(self) -> Self {
+        match self {
+            Self::SafeStart | Self::UnsafeStart => Self::Start,
+            Self::SafeEnd | Self::UnsafeEnd => Self::End,
+            Self::SafeFlexStart | Self::UnsafeFlexStart => Self::FlexStart,
+            Self::SafeFlexEnd | Self::UnsafeFlexEnd => Self::FlexEnd,
+            Self::SafeSelfStart | Self::UnsafeSelfStart => Self::SelfStart,
+            Self::SafeSelfEnd | Self::UnsafeSelfEnd => Self::SelfEnd,
+            Self::SafeLeft | Self::UnsafeLeft => Self::Left,
+            Self::SafeRight | Self::UnsafeRight => Self::Right,
+            Self::SafeCenter | Self::UnsafeCenter => Self::Center,
+            other => other,
+        }
+    }
+}
+
 impl ClearSide {
     /// Physical side for layout; logical keywords follow the direction.
     pub fn resolved(self, direction: Direction) -> Self {
