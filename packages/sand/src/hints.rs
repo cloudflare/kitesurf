@@ -416,8 +416,11 @@ fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 }
 
 fn validate_color(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
     let value = raw.trim_ascii();
-    if value.is_empty() {
+    if crate::ascii::eq_ci(value, "transparent") {
         return None;
     }
     let hashed = value.strip_prefix('#');
@@ -429,11 +432,80 @@ fn validate_color(raw: &str) -> Option<String> {
         out.extend(digits.bytes().map(|b| b.to_ascii_lowercase() as char));
         return Some(out);
     }
-    let eval = crate::values::calc::EvalContext::default();
-    let limits = crate::limits::StyleLimits::default();
-    let named = value.bytes().all(|b| b.is_ascii_alphabetic())
-        && crate::values::color::parse_specified_color(value, false, &eval, &limits).is_some();
-    named.then(|| value.to_ascii_lowercase())
+    let named = !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_alphabetic())
+        && !crate::ascii::eq_ci(value, "currentcolor");
+    if named {
+        let eval = crate::values::calc::EvalContext::default();
+        let limits = crate::limits::StyleLimits::default();
+        if crate::values::color::parse_specified_color(value, false, &eval, &limits).is_some() {
+            return Some(value.to_ascii_lowercase());
+        }
+    }
+    Some(legacy_color(value))
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// HTML's rules for parsing a legacy color value, returned as `#rrggbb`.
+fn legacy_color(value: &str) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if u32::from(ch) > 0xFFFF {
+            expanded.push_str("00");
+        } else {
+            expanded.push(ch);
+        }
+    }
+    let end = expanded
+        .char_indices()
+        .nth(128)
+        .map_or(expanded.len(), |(index, _)| index);
+    let mut chars = expanded[..end].chars().peekable();
+    if chars.peek() == Some(&'#') {
+        chars.next();
+    }
+    let mut digits = String::with_capacity(132);
+    for ch in chars {
+        if ch.is_ascii_hexdigit() {
+            digits.push(ch.to_ascii_lowercase());
+        } else {
+            digits.push('0');
+        }
+    }
+    while digits.len() % 3 != 0 {
+        digits.push('0');
+    }
+    let length = digits.len() / 3;
+    let bytes = digits.as_bytes();
+    let mut start = length.saturating_sub(8);
+    let mut width = length.min(8);
+    while width > 2 && (0..3).all(|part| bytes[part * length + start] == b'0') {
+        start += 1;
+        width -= 1;
+    }
+    let take = width.min(2);
+    let mut out = String::with_capacity(7);
+    out.push('#');
+    for part in 0..3 {
+        let base = part * length + start;
+        let mut value = 0u8;
+        for &byte in &bytes[base..base + take] {
+            value = value * 16 + hex_digit(byte);
+        }
+        out.push(HEX_DIGITS[(value >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(value & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_digit(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
 }
 
 #[inline(never)]
@@ -915,5 +987,21 @@ mod tests {
         check("input", &[("vspace", "1")], &[(MarginTop, "1px")]);
         let input = element(&mut dom, "input", &[("type", "image"), ("border", "2")]);
         assert_hint(&dom, input, BorderTopWidth, "2px");
+    }
+
+    #[test]
+    fn legacy_and_named_colors() {
+        check("td", &[("bgcolor", "fff")], &[(BackgroundColor, "#0f0f0f")]);
+        check("td", &[("bgcolor", "#fff")], &[(BackgroundColor, "#fff")]);
+        check(
+            "td",
+            &[("bgcolor", "#abcd")],
+            &[(BackgroundColor, "#abcd00")],
+        );
+        let mut dom = TestDom::new();
+        let cell = element(&mut dom, "td", &[("bgcolor", "transparent")]);
+        assert_eq!(hint(&dom, cell, BackgroundColor), None);
+        let spaced = element(&mut dom, "td", &[("bgcolor", "  ff0000 ")]);
+        assert_hint(&dom, spaced, BackgroundColor, "#ff0000");
     }
 }
