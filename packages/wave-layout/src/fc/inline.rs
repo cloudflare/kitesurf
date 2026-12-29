@@ -50,6 +50,16 @@ use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_in
 use crate::{BoxId, FragmentId};
 use wave_text::font_choice::FontChoices;
 pub(super) const FIT_SLACK: f32 = 1e-3;
+#[cfg(test)]
+thread_local! {
+    static SHORT_PATHS: std::cell::Cell<bool> = std::cell::Cell::new(true);
+    static FAST_PLAN_HITS: std::cell::Cell<u32> = std::cell::Cell::new(0);
+    static BIDI_SKIP_HITS: std::cell::Cell<u32> = std::cell::Cell::new(0);
+}
+#[cfg(test)]
+fn short_paths() -> bool { SHORT_PATHS.with(|value| value.get()) }
+#[cfg(not(test))]
+fn short_paths() -> bool { true }
 type NodeId = wave_dom::NodeId;
 
 /// `resolve_style_font_text` through the choices kept in the text context. `font_key` is the
@@ -143,6 +153,7 @@ pub struct InlineScratch {
     /// Whether the pass has any non-zero bidi level or any inline box edge.
     has_bidi: bool,
     has_inline_edges: bool,
+    has_stand_in_edge: bool,
     pub(super) floats: Vec<LineFloat>,
     pub(super) float_atoms: Vec<Atomic>,
     float_sizes: Vec<IntrinsicSizes>,
@@ -303,6 +314,7 @@ impl InlineScratch {
             || self.edges_pool.iter().any(|edge| edge.level != 0)
             || self.atomics_pool.iter().any(|atom| atom.level != 0);
         self.has_inline_edges = self.edges_pool.iter().any(|edge| edge.node_id.is_some());
+        self.has_stand_in_edge = self.edges_pool.iter().any(|edge| edge.node_id.is_some() && edge.stand_in);
     }
 
     /// Rebuild the item SoA from the items and their pools.
@@ -343,6 +355,7 @@ impl InlineScratch {
         self.probe_breaks.clear();
         self.has_bidi = false;
         self.has_inline_edges = false;
+        self.has_stand_in_edge = false;
         self.floats.clear();
         self.float_atoms.clear();
         self.float_sizes.clear();
@@ -769,6 +782,10 @@ fn item_width_soa(item: &Item, x: f32, pool: &[Part], atomics: &[Atomic], edges:
         advance
     } else if flag & ITEM_TEXT1 != 0 {
         (x + advance) - x
+    } else if let Item::Text(text) = item {
+        let mut cursor = x;
+        for part in text.parts(pool) { cursor += if part.tab.is_some() { part.width(cursor) } else { part.run.advance }; }
+        cursor - x
     } else {
         item.width(x, pool, atomics, edges)
     }
@@ -930,7 +947,7 @@ fn atomic_reads_room(ctx: &LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) ->
 
 /// Whether any box below `id` that the item loop does not visit can read the room.
 fn subtree_reads_room(boxes: &BoxTree, id: BoxId) -> bool {
-    let mut stack: Vec<BoxId> = boxes.children(id).collect();
+    let mut stack: SmallVec<[BoxId; 16]> = boxes.children(id).collect();
     while let Some(child) = stack.pop() {
         let Some(node) = boxes.get(child) else { continue };
         let style = boxes.style_by_id(node.style_id);
@@ -1443,10 +1460,16 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         prepare(ctx, box_id, &child_space, key, &mut s);
     }
     let (mut advance, mut advance_end) = (0.0f32, 0usize);
+    let mut has_atomic_or_oof = false;
     for idx in 0..s.items.len() {
-        let (id, owner, base, bidi_offset, (offset_x, offset_y), is_float) = match s.items[idx] {
-            Item::Pending(id, owner, base, bidi_offset, offset) => (id, owner, base, bidi_offset, offset, false),
-            Item::PendingFloat(id, x, y) => (id, None, BaselineShift::default(), 0, (x, y), true),
+        let item = s.items[idx];
+        if matches!(item, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)) {
+            has_atomic_or_oof = true;
+            continue;
+        }
+        let (id, owner, base, bidi_offset, (offset_x, offset_y), is_float) = match item {
+            Item::Pending(id, owner, base, bidi_offset, offset) => { has_atomic_or_oof = true; (id, owner, base, bidi_offset, offset, false) }
+            Item::PendingFloat(id, x, y) => { has_atomic_or_oof = true; (id, None, BaselineShift::default(), 0, (x, y), true) }
             _ => continue,
         };
         advance = see_tabs(&mut s, advance_end..idx, advance);
@@ -1593,10 +1616,6 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     }
     assign_edge_levels(&mut s.items, &mut s.edges_pool, &s.parts_pool, &s.atomics_pool);
     s.refresh_pass_flags(direction == Direction::Rtl);
-    let has_atomic_or_oof = s
-        .items
-        .iter()
-        .any(|item| matches!(item, Item::Atomic(_) | Item::Oof(..) | Item::OofBlock(..) | Item::Float(_)));
     let indent = first_line_indent(ctx.boxes, box_id, style, Some(inline));
     let strut_height = strut_line_height(style, &ctx.text.fonts);
     let first_line_style = s.first_line.as_ref().map(|line| {
@@ -1750,8 +1769,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut last_baseline = None;
     let mut visible_line_count = 0u32;
     let mut evicted_pieces: Vec<FragmentId> = Vec::new();
-    let (mut has_inline_edge, mut has_stand_in_edge) = (false, false);
-    for item in &s.items { if let Item::Edge(index) = item { if let Some(edge) = s.edges_pool.get(*index as usize) { if edge.node_id.is_some() { has_inline_edge = true; has_stand_in_edge |= edge.stand_in; } } } }
+    let (mut has_inline_edge, mut has_stand_in_edge) = (s.has_inline_edges, s.has_stand_in_edge);
     if !retain_lines && !has_atomic_or_oof {
         let (mut first_plan, mut last_plan) = (None, None);
         for plan in &s.plans {
@@ -2800,6 +2818,13 @@ fn resolve_paragraph_bidi(s: &mut InlineScratch, plaintext: bool, base_rtl: bool
 fn clip_bidi_runs(global: &[BidiRun], start: usize, end: usize, out: &mut Vec<BidiRun>) {
     out.clear();
     if start >= end { return; }
+    if let [run] = global {
+        let (rs, re) = (run.start as usize, run.end as usize);
+        if rs <= start && end <= re {
+            out.push(BidiRun { start: 0, end: u32::try_from(end - start).unwrap_or(u32::MAX), level: run.level });
+            return;
+        }
+    }
     // Runs are in text order and a text item overlaps few of them. Every item of a paragraph asks,
     // so starting from the first run would cost items times runs in mixed-direction text.
     let first = global.partition_point(|run| run.end as usize <= start);
@@ -3969,11 +3994,13 @@ fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
 }
 fn set_tab_space(parts: &mut [Part], index: usize) { if let Some(part) = parts.get_mut(index) { if let Some(tab) = part.tab.as_mut() { tab.space = part.run.advance; } } }
 fn previous_is_word_boundary(input: &ShapeInput<'_>, start: usize) -> bool {
-    input
-        .source
-        .get(..start)
-        .and_then(|prefix| prefix.chars().next_back())
-        .map_or(!input.continues_word, |ch| !ch.is_alphanumeric())
+    let bytes = input.source.as_bytes();
+    if start > bytes.len() { return !input.continues_word; }
+    match start.checked_sub(1).and_then(|at| bytes.get(at)) {
+        None => !input.continues_word,
+        Some(&byte) if byte < 0x80 => !byte.is_ascii_alphanumeric(),
+        Some(_) => input.source.get(..start).and_then(|prefix| prefix.chars().next_back()).is_some_and(|ch| !ch.is_alphanumeric()),
+    }
 }
 #[inline]
 fn transform_text_for_style(text: &str, style: &BoxStyle, word_start: bool) -> Option<(String, Option<Vec<(u32, u32)>>)> {
@@ -4684,10 +4711,86 @@ impl TailSpaces {
     }
 }
 
+fn single_line_plan(input: PlanInput<'_>, alignment: &mut Alignment, exclusions: &ExclusionSpace, plans: &mut Vec<Plan>) -> Option<f32> {
+    let PlanInput { items, parts_pool, atomics, edges, advances, flags, clone_start, clone_end, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, quirks, para_base, track_ruby, line_ends, trim_start, .. } = input;
+    if quirks || track_ruby || !line_ends.is_empty() || items.is_empty() { return None; }
+    let strut_style = first_line_style.unwrap_or(style);
+    let first_indent = if style.indented_lines().is_hanging() { 0.0 } else { indent };
+    let step = strut_height.max(FIT_SLACK);
+    let band = line_band(exclusions, block_origin, step, exclusion_inline_origin, inline);
+    let band_width = band.1 - band.0;
+    if band_width <= FIT_SLACK && inline > FIT_SLACK { return None; }
+    let limit = band_width - first_indent + FIT_SLACK;
+    let mut used = clone_start.first().copied().unwrap_or(0.0);
+    let (mut tail, mut tail_spaces, mut visible, base) = (0.0f32, TailSpaces::default(), false, line_base(fonts, strut_style, false));
+    let mut plan_height = base.line_height.max(0.0);
+    alignment.start_line(Some((base.ascent, base.descent)));
+    for (index, item) in items.iter().enumerate() {
+        let flag = flags.get(index).copied().unwrap_or(0);
+        if flag & (ITEM_BIDI | ITEM_BREAK_CHANCE) != 0 { return None; }
+        let width = item_width_soa(item, first_indent + used, parts_pool, atomics, edges, index, advances, flags);
+        used += width;
+        if used + clone_end.get(index + 1).copied().unwrap_or(0.0) > limit { return None; }
+        if flag & ITEM_VISIBLE != 0 { visible = true; }
+        match item {
+            Item::Text(text) => {
+                if text.mandatory || text.forced_break { return None; }
+                for part in text.parts(parts_pool) {
+                    if part.bidi_only { continue; }
+                    if !text.conditional_hyphen { plan_height = plan_height.max(part.line_height); }
+                    let (over, under) = if base.central { central_split(part.ascent, part.descent) } else { (part.ascent, part.descent) };
+                    let fits = part.line_height <= base.line_height + FIT_SLACK
+                        && (base.has_line_height || (over <= base.ascent + FIT_SLACK && under <= base.descent + FIT_SLACK));
+                    if !(part.base == BaselineShift::default() && fits) { alignment.add(part.base, over, under); }
+                }
+                tail_spaces.add(item, width, used, tail > 0.0);
+                tail = item.tail_after(width, tail);
+            }
+            Item::Atomic(index) => {
+                if let Some(atom) = atomics.get(*index as usize) {
+                    plan_height = plan_height.max(match &atom.ruby {
+                        Some(ruby) => ruby.line.0 + ruby.line.1,
+                        None => atom.margin_before + atom.block + atom.margin_after,
+                    });
+                    let (over, under) = atom.ruby.map_or_else(|| atom.over_under(style.writing_mode), |ruby| ruby.line);
+                    alignment.add(atom.shift(style.writing_mode), over, under);
+                }
+                tail_spaces.add(item, width, used, tail > 0.0);
+                tail = item.tail_after(width, tail);
+            }
+            Item::Edge(index) => {
+                if tail > 0.0 { tail_spaces.edge_since = true; }
+                if let Some(edge) = edges.get(*index as usize) {
+                    if edge.start { alignment.add(edge.base, edge.extents.over, edge.extents.under); }
+                }
+            }
+            _ => return None,
+        }
+    }
+    used += clone_end.get(items.len()).copied().unwrap_or(0.0);
+    let base_rtl = items.iter().find_map(|item| item_bidi_offset(item, parts_pool, atomics)).map_or(style.direction == Direction::Rtl, |offset| para_base_rtl(para_base, offset));
+    let (ascent, descent) = alignment.finish_line();
+    let extra = (plan_height - (ascent + descent)).max(0.0) * 0.5;
+    let (ascent, descent) = (ascent + extra, descent + extra);
+    let mut plan = Plan { start: 0, end: items.len(), block: 0.0, height: (ascent + descent).max(plan_height), ascent, descent, band, indent: first_indent, used, trailing: tail, tail_first_end: tail_spaces.first_end, start_pad: clone_start.first().copied().unwrap_or(0.0), visible, wrapped: false, truncated: false, hidden: false, tail_split: tail_spaces.split, base_rtl, bottom_gap: 0.0, own_extents: (ascent, descent) };
+    let mut line_end = plan.height.max(FIT_SLACK);
+    if visible && trim_start {
+        let trim = crate::fc::text_box::line_trim(fonts, strut_style, plan.ascent, plan.descent, true, true);
+        plan.block -= trim;
+        line_end -= trim;
+    }
+    plans.push(plan);
+    #[cfg(test)]
+    FAST_PLAN_HITS.with(|count| count.set(count.get() + 1));
+    Some(if visible { line_end } else { 0.0 })
+}
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
     let PlanInput { items, parts_pool, atomics, edges, advances, flags, clone_start, clone_end, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start } = input;
     plans.clear();
+    if short_paths() {
+        if let Some(block) = single_line_plan(input, alignment, exclusions, plans) { return block; }
+    }
     // From here on there are only the ends of boxes, floats and chances to break.
     let closing_start = items
         .iter()
@@ -4704,6 +4807,9 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
     let mut held_below = 0.0f32;
     let within = (exclusion_inline_origin, exclusion_inline_origin + inline);
     let first_line_strut = first_line_style.map(|line| strut_line_height(line, fonts));
+    let line_quirks = quirks && style.display != DisplayMode::ListItem;
+    let style_base = line_base(fonts, style, line_quirks);
+    let first_base = first_line_style.map(|line| line_base(fonts, line, line_quirks));
     let frame = FloatFrame { inline_origin: exclusion_inline_origin, block_origin, inline, direction: style.direction };
     // Floats that did not fit on their line, as a range of `items` that also covers other items.
     let mut waiting: Option<(usize, usize)> = None;
@@ -4904,7 +5010,8 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
         let visible = shown || forced;
         let base_rtl = items[start..index].iter().find_map(|item| item_bidi_offset(item, parts_pool, atomics)).map_or(style.direction == Direction::Rtl, |offset| para_base_rtl(para_base, offset));
         let mut plan = Plan { start, end: index, block, height: plan_height, ascent: 0.0, descent: 0.0, band, indent: first_indent, used, trailing: tail, tail_first_end: tail_spaces.first_end, start_pad: clone_start.get(start).copied().unwrap_or(0.0), visible, wrapped, truncated: false, hidden: false, tail_split: tail_spaces.split, base_rtl, bottom_gap: 0.0, own_extents: (0.0, 0.0) };
-        let (ascent, descent) = line_metrics(fonts, items, parts_pool, atomics, edges, alignment, plan, style, strut_style, plan_height, quirks);
+        let base = if count == 0 { first_base.unwrap_or(style_base) } else { style_base };
+        let (ascent, descent) = line_metrics(items, parts_pool, atomics, edges, alignment, plan, style, base, plan_height, line_quirks);
         plan.height = (ascent + descent).max(plan_height);
         plan.ascent = ascent;
         plan.descent = descent;
@@ -5131,7 +5238,9 @@ fn render_line(
         extend_scroll_for_plan(scroll, plan, style, edges, container, line_height);
     }
     if !s.alignment.groups().is_empty() {
-        line_metrics(&ctx.text.fonts, &s.items, &s.parts_pool, &s.atomics_pool, &s.edges_pool, &mut s.alignment, plan, style, style, height, quirks);
+        let line_quirks = quirks && style.display != DisplayMode::ListItem;
+        let base = line_base(&ctx.text.fonts, style, line_quirks);
+        line_metrics(&s.items, &s.parts_pool, &s.atomics_pool, &s.edges_pool, &mut s.alignment, plan, style, base, height, line_quirks);
         s.alignment.place(ascent, descent);
     }
     if ctx.boxes.has_ruby() { align_annotations(ctx, &s.items[plan.start..plan.end], &s.atomics_pool, style.writing_mode, plan.own_extents); }
@@ -5274,8 +5383,10 @@ fn emit_line_items(
     let ellipsis = if ellipsis_needed { shape_ellipsis(ctx, s, style) } else { None };
     let simple = !plan.base_rtl
         && !s.has_bidi
-        && !s.has_inline_edges
-        && style.writing_mode != WritingMode::SidewaysLr;
+        && style.writing_mode != WritingMode::SidewaysLr
+        && (!s.has_inline_edges || short_paths());
+    #[cfg(test)]
+    if simple && s.has_inline_edges { BIDI_SKIP_HITS.with(|count| count.set(count.get() + 1)); }
     if simple {
         s.order.clear();
     } else {
@@ -5425,6 +5536,7 @@ fn content_level(item: &Item, pool: &[Part], atomics: &[Atomic], first: bool) ->
     }
 }
 fn assign_edge_levels(items: &mut [Item], edges: &mut [Edge], pool: &[Part], atomics: &[Atomic]) {
+    if edges.is_empty() { return; }
     let mut stack: Vec<usize> = Vec::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for (index, item) in items.iter().enumerate() {
@@ -6659,36 +6771,33 @@ fn parent_metrics(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle) -> P
     ParentMetrics { ascent, descent, x_height: m.x_height, font_size: style.font_size }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[Part], atomics: &[Atomic], edges: &[Edge], alignment: &mut Alignment, plan: Plan, style: &BoxStyle, strut_style: &BoxStyle, height: f32, quirks: bool) -> (f32, f32) {
-    let quirks = quirks && style.display != DisplayMode::ListItem;
-    if quirks && plan.start == plan.end { return (0.0, 0.0); }
+#[derive(Clone, Copy)]
+struct LineBase { ascent: f32, descent: f32, line_height: f32, central: bool, has_line_height: bool }
+fn line_base(fonts: &wave_text::fonts::FontRegistry, strut_style: &BoxStyle, quirks: bool) -> LineBase {
+    let (mut ascent, mut descent, line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
     let central = strut_style.uses_central_baseline();
-    let (base_ascent, base_descent, base_line_height) = if quirks { (0.0, 0.0, 0.0) } else { style_metrics(fonts, strut_style) };
-    let has_line_height = strut_style.line_height.is_some();
-    let (base_ascent, base_descent) = if central {
-        central_split(base_ascent, base_descent)
-    } else {
-        (base_ascent, base_descent)
-    };
+    if central { (ascent, descent) = central_split(ascent, descent); }
+    LineBase { ascent, descent, line_height, central, has_line_height: strut_style.line_height.is_some() }
+}
+#[allow(clippy::too_many_arguments)]
+fn line_metrics(items: &[Item], pool: &[Part], atomics: &[Atomic], edges: &[Edge], alignment: &mut Alignment, plan: Plan, style: &BoxStyle, base: LineBase, height: f32, quirks: bool) -> (f32, f32) {
+    if quirks && plan.start == plan.end { return (0.0, 0.0); }
+    let central = base.central;
+    let (base_ascent, base_descent, base_line_height) = (base.ascent, base.descent, base.line_height);
+    let has_line_height = base.has_line_height;
     alignment.start_line((!quirks).then_some((base_ascent, base_descent)));
     let (mut has_visible, mut break_ascent, mut break_descent) = (false, 0.0f32, 0.0f32);
     let slice = items.get(plan.start..plan.end).unwrap_or(&[]);
-    let last_visible = slice.iter().rposition(|item| item.visible(edges));
+    let last_visible = if quirks { slice.iter().rposition(|item| item.visible(edges)) } else { None };
     for (offset, item) in slice.iter().enumerate() {
-        if item.visible(edges) { has_visible = true; }
+        if quirks && item.visible(edges) { has_visible = true; }
         match item {
             Item::Text(text) => {
-                if text.mandatory {
-                    break_ascent = break_ascent.max(text.break_metrics.0);
-                    break_descent = break_descent.max(text.break_metrics.1);
+                if quirks {
+                    if text.mandatory { break_ascent = break_ascent.max(text.break_metrics.0); break_descent = break_descent.max(text.break_metrics.1); }
+                    let interior_ws = !text.visible && last_visible.is_some_and(|last| offset < last) && text.parts(pool).iter().any(|part| !part.bidi_only && part.run.advance > 0.0);
+                    if !text.visible && !interior_ws { continue; }
                 }
-                let interior_ws = quirks
-                    && !text.visible
-                    && last_visible.is_some_and(|last| offset < last)
-                    && text.parts(pool).iter().any(|part| !part.bidi_only && part.run.advance > 0.0);
-                if quirks && !text.visible && !interior_ws { continue; }
                 for part in text.parts(pool) {
                     if part.bidi_only { continue; }
                     let (over, under) = if central {
@@ -6717,7 +6826,7 @@ fn line_metrics(fonts: &wave_text::fonts::FontRegistry, items: &[Item], pool: &[
             _ => {}
         }
     }
-    if quirks && style.display != DisplayMode::ListItem && !has_visible && (break_ascent > 0.0 || break_descent > 0.0) {
+    if quirks && !has_visible && (break_ascent > 0.0 || break_descent > 0.0) {
         return (break_ascent, break_descent);
     }
     let (ascent, descent) = alignment.finish_line();
@@ -8333,6 +8442,52 @@ mod tests {
         let _ = engine.layout_document_incremental(&mut doc, &mut text);
         assert!(qevicted(&engine, qnode(&doc, "#p7")));
         assert_eq!(RENDER_LINE_CALLS.with(|count| count.get()), 0);
+    }
+    fn snap(f: impl Fn() -> String) -> String {
+        let run = |on| { SHORT_PATHS.with(|v| v.set(on)); let out = f(); SHORT_PATHS.with(|v| v.set(true)); out };
+        let (on, off) = (run(true), run(false));
+        assert_eq!(on, off);
+        on
+    }
+    fn doc_snapshot(html: &str) -> String {
+        snap(|| {
+            let mut doc = wave_dom::Document::from_html(html);
+            doc.resolve_styles();
+            let mut engine = crate::LayoutEngine::new();
+            engine.layout_document(&doc, &mut TextContext::new());
+            let mut out = String::new();
+            for node in doc.query_selector_all(doc.root(), "*").expect("all") {
+                out.push_str(&format!("{:?}\n", engine.bounding_client_rect(node)));
+                for &id in engine.fragments().fragments_for_node(node) {
+                    let Some(fragment) = engine.fragments().get(id) else { continue };
+                    out.push_str(&format!("{:?}\n", fragment.border_rect));
+                    for line in engine.fragments().lines_for(fragment) { out.push_str(&format!("{:?} {:?}\n", line, engine.fragments().line_items(line))); }
+                }
+            }
+            format!("{out}{:?}\n", engine.fragments().glyphs())
+        })
+    }
+    #[test] fn single_line_fast_path_matches_general_path() {
+        let (mut doc, mut engine) = (wave_dom::Document::from_html("<!doctype html><div style='font-size:10px;line-height:12px'><span id='s'>hello</span></div>"), crate::LayoutEngine::new());
+        doc.resolve_styles();
+        engine.layout_document(&doc, &mut TextContext::new());
+        let width = engine.bounding_client_rect(query(&doc, "#s")).expect("span").width;
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:{width:?}px;font-size:10px;line-height:12px'>hello</div>"));
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:{:?}px;font-size:10px;line-height:12px'>hello</div>", width - 0.01));
+        let style = "font-size:10px;line-height:12px";
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style};white-space:pre-wrap'>hello   </div>")); for ws in ["pre", "nowrap"] { doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style};white-space:{ws}'>one two</div>")); }
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style};text-indent:20px'>hello</div>")); doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style}'>small<span style='font-size:20px;line-height:24px'>BIG</span></div>"));
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style}'>a<span style='vertical-align:super'>x</span></div>")); doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style}'>a<span style='padding:0 5px'>bc</span>d</div>"));
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style}'>ab\u{00AD}cd</div>")); doc_snapshot(&format!("<!doctype html><div id='r' style='width:10px;{style}'>ab\u{00AD}cd</div>")); doc_snapshot(&format!("<!doctype html><div id='r' dir='rtl' style='width:200px;{style}'>שלום עולם</div>"));
+        doc_snapshot(&format!("<!doctype html><div id='r' style='width:100px;{style}'><div style='float:left;width:60px;height:24px'></div>hi</div>")); doc_snapshot(&format!("<!doctype html><div id='r' style='width:200px;{style}'>hello<br>world</div>"));
+    }
+    #[test] fn short_paths_are_used_for_short_paragraphs() {
+        FAST_PLAN_HITS.with(|c| c.set(0));
+        BIDI_SKIP_HITS.with(|c| c.set(0));
+        let mut body = String::new();
+        for i in 0..8 { body.push_str(&format!("<p id='p{i}'><a href='#'>link</a> short text</p>")); }
+        let _ = doc_snapshot(&format!("<!doctype html><body>{body}</body>"));
+        assert!(FAST_PLAN_HITS.with(|c| c.get()) >= 8 && BIDI_SKIP_HITS.with(|c| c.get()) >= 8);
     }
 }
 }

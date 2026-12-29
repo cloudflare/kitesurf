@@ -681,6 +681,10 @@ pub fn reset_trailing_line_ws_levels(
     item_ranges: &[(usize, usize)],
     levels: &mut [u8],
 ) {
+    let base_level = u8::from(base_rtl);
+    if levels.iter().all(|&level| level == base_level) {
+        return;
+    }
     let count = levels.len().min(item_ranges.len());
     apply_l1_ranges(text, base_rtl, count, levels, |i| {
         item_ranges.get(i).copied()
