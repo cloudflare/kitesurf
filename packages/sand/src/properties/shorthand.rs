@@ -327,6 +327,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         TimelineTriggerActiveRange => Spec::Fn(expand_timeline_trigger_active_range),
         TextBox => Spec::Fn(expand_text_box),
         TextEmphasis => Spec::Fn(expand_text_emphasis),
+        Offset => Spec::Fn(expand_offset),
         TextDecoration => Spec::Fn(expand_text_decoration),
         WhiteSpace => Spec::Fn(expand_white_space),
         ListStyle => Spec::Fn(expand_list_style),
@@ -640,11 +641,11 @@ pub(crate) const ALL_BORDER_SIDES: [PropertyId; 12] = [
     BorderLeftColor,
 ];
 pub(crate) const BORDER_IMAGE_RESETS: [PropertyId; 5] = [
+    BorderImageSource,
+    BorderImageSlice,
+    BorderImageWidth,
     BorderImageOutset,
     BorderImageRepeat,
-    BorderImageSlice,
-    BorderImageSource,
-    BorderImageWidth,
 ];
 const SIMPLE_WS_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -1280,7 +1281,6 @@ fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'
         }
     }
     Some([
-        name.unwrap_or("none"),
         dur.unwrap_or("0s"),
         timing.unwrap_or("ease"),
         delay.unwrap_or("0s"),
@@ -1288,6 +1288,7 @@ fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'
         dir.unwrap_or("normal"),
         fill.unwrap_or("none"),
         state.unwrap_or("running"),
+        name.unwrap_or("none"),
     ])
 }
 
@@ -1298,7 +1299,6 @@ fn expand_animation(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let props = [
-        AnimationName,
         AnimationDuration,
         AnimationTimingFunction,
         AnimationDelay,
@@ -1306,6 +1306,7 @@ fn expand_animation(
         AnimationDirection,
         AnimationFillMode,
         AnimationPlayState,
+        AnimationName,
     ];
     expand_comma_layers(tokens, limits, props, parse_animation_layer, out)?;
     push_decls(
@@ -1695,6 +1696,115 @@ fn expand_text_emphasis(
     );
     Some(())
 }
+/// Split `/` out of tokens that hold no function call, so `10px/auto` parses.
+fn offset_tokens<'a>(tokens: &[&'a str]) -> Option<Vec<&'a str>> {
+    if !tokens.iter().any(|token| token.contains('/')) {
+        return Some(tokens.to_vec());
+    }
+    let mut out = Vec::with_capacity(tokens.len() + 2);
+    for &token in tokens {
+        if token.contains('(') || !token.contains('/') {
+            out.push(token);
+            continue;
+        }
+        for (index, part) in token.split('/').enumerate() {
+            if part.is_empty() {
+                return None;
+            }
+            if index > 0 {
+                out.push("/");
+            }
+            out.push(part);
+        }
+    }
+    Some(out)
+}
+/// Longest prefix of at most two tokens accepted by `property`.
+fn take_longhand(property: PropertyId, rest: &mut &[&str], limits: &StyleLimits) -> Option<String> {
+    for count in [2usize, 1] {
+        let slice = *rest;
+        let Some(prefix) = slice.get(..count) else {
+            continue;
+        };
+        let value = prefix.join(" ");
+        if longhand_accepts(property, &value, limits) {
+            *rest = slice.get(count..)?;
+            return Some(value);
+        }
+    }
+    None
+}
+/// One token accepted by `property`.
+fn take_one(property: PropertyId, rest: &mut &[&str], limits: &StyleLimits) -> Option<String> {
+    let slice = *rest;
+    let token = *slice.first()?;
+    if !longhand_accepts(property, token, limits) {
+        return None;
+    }
+    *rest = slice.get(1..)?;
+    Some(token.to_owned())
+}
+/// `offset` shorthand: position, path, distance and rotate in either order, `/` anchor.
+#[inline(never)]
+fn expand_offset(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    let tokens = offset_tokens(tokens)?;
+    let slash = tokens.iter().position(|token| *token == "/");
+    let (head, anchor) = match slash {
+        Some(index) => (&tokens[..index], tokens.get(index + 1..)?),
+        None => (&tokens[..], &tokens[tokens.len()..]),
+    };
+    let anchor = if slash.is_some() {
+        let value = anchor.join(" ");
+        longhand_accepts(OffsetAnchor, &value, limits).then_some(value)
+    } else {
+        None
+    };
+    if slash.is_some() && anchor.is_none() {
+        return None;
+    }
+    let mut rest = head;
+    let position = take_longhand(OffsetPosition, &mut rest, limits);
+    let path = match rest.first().copied() {
+        Some(token) if longhand_accepts(OffsetPath, token, limits) => {
+            rest = rest.get(1..)?;
+            Some(token.to_owned())
+        }
+        _ => None,
+    };
+    if position.is_none() && path.is_none() {
+        return None;
+    }
+    if path.is_none() && !rest.is_empty() {
+        return None;
+    }
+    let (mut distance, mut rotate) = (None, None);
+    while !rest.is_empty() {
+        if distance.is_none() {
+            if let Some(value) = take_one(OffsetDistance, &mut rest, limits) {
+                distance = Some(value);
+                continue;
+            }
+        }
+        if rotate.is_none() {
+            if let Some(value) = take_longhand(OffsetRotate, &mut rest, limits) {
+                rotate = Some(value);
+                continue;
+            }
+        }
+        return None;
+    }
+    push_decls(
+        out,
+        &[
+            (OffsetPosition, position.as_deref().unwrap_or("normal")),
+            (OffsetPath, path.as_deref().unwrap_or("none")),
+            (OffsetDistance, distance.as_deref().unwrap_or("0px")),
+            (OffsetRotate, rotate.as_deref().unwrap_or("auto")),
+            (OffsetAnchor, anchor.as_deref().unwrap_or("auto")),
+        ],
+    );
+    Some(())
+}
 #[cold]
 #[inline(never)]
 fn expand_webkit_perspective(
@@ -1844,11 +1954,11 @@ fn expand_border_image(
     push_decls(
         out,
         &[
+            (BorderImageSource, source_s),
+            (BorderImageSlice, &slice_s),
+            (BorderImageWidth, &width_s),
             (BorderImageOutset, &outset_s),
             (BorderImageRepeat, &repeat_s),
-            (BorderImageSlice, &slice_s),
-            (BorderImageSource, source_s),
-            (BorderImageWidth, &width_s),
         ],
     );
     Some(())
@@ -1864,7 +1974,7 @@ fn expand_marker(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDe
     }
     push_decls(
         out,
-        &[(MarkerStart, value), (MarkerEnd, value), (MarkerMid, value)],
+        &[(MarkerStart, value), (MarkerMid, value), (MarkerEnd, value)],
     );
     Some(())
 }
@@ -1987,26 +2097,25 @@ fn expand_font_synthesis(
     _limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    const KEYS: [(&str, usize, &str); 5] = [
+    const KEYS: [(&str, usize, &str); 4] = [
         ("weight", 0, "auto"),
         ("style", 1, "auto"),
         ("oblique-only", 1, "oblique-only"),
         ("small-caps", 2, "auto"),
-        ("position", 3, "auto"),
     ];
     let props = longhands_for(FontSynthesis);
     if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "none") {
-        out.reserve(4);
+        out.reserve(3);
         for &prop in props {
             push_decl(out, prop, "none");
         }
         return Some(());
     }
-    if tokens.is_empty() || tokens.len() > 4 {
+    if tokens.is_empty() || tokens.len() > 3 {
         return None;
     }
-    let mut values = ["none"; 4];
-    let mut seen = [false; 4];
+    let mut values = ["none"; 3];
+    let mut seen = [false; 3];
     for &tok in tokens {
         let (slot, value) = KEYS
             .iter()
@@ -2018,7 +2127,7 @@ fn expand_font_synthesis(
         seen[slot] = true;
         values[slot] = value;
     }
-    out.reserve(4);
+    out.reserve(3);
     for (i, &prop) in props.iter().enumerate() {
         push_decl(out, prop, values[i]);
     }
@@ -2038,7 +2147,7 @@ fn expand_font_variant(
     }
     if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "none") {
         let values = [
-            "normal", "normal", "normal", "none", "normal", "normal", "normal",
+            "none", "normal", "normal", "normal", "normal", "normal", "normal",
         ];
         out.reserve(7);
         for (i, &prop) in props.iter().enumerate() {
@@ -2091,11 +2200,11 @@ fn expand_font_variant(
         }
     }
     let values = [
-        joined[3].as_str(),
-        caps.unwrap_or("normal"),
-        joined[2].as_str(),
         joined[0].as_str(),
+        caps.unwrap_or("normal"),
         joined[1].as_str(),
+        joined[2].as_str(),
+        joined[3].as_str(),
         pos.unwrap_or("normal"),
         emoji.unwrap_or("normal"),
     ];
@@ -2380,15 +2489,15 @@ fn finish_mask_layer(parts: &LayerParts<'_>, limits: &StyleLimits) -> Option<[St
     let (pos_x, pos_y) = layer_position(parts, ("0%", "0%"), limits)?;
     let (origin, clip) = layer_boxes(parts, LayerKind::Mask);
     Some([
-        parts.mode.unwrap_or("match-source").to_owned(),
-        mask_joined(&parts.repeat, "repeat"),
-        clip.to_owned(),
-        origin.to_owned(),
-        parts.composite.unwrap_or("add").to_owned(),
+        parts.image.unwrap_or("none").to_owned(),
         pos_x,
         pos_y,
         mask_joined(&parts.size, "auto"),
-        parts.image.unwrap_or("none").to_owned(),
+        mask_joined(&parts.repeat, "repeat"),
+        origin.to_owned(),
+        clip.to_owned(),
+        parts.composite.unwrap_or("add").to_owned(),
+        parts.mode.unwrap_or("match-source").to_owned(),
     ])
 }
 
@@ -2429,15 +2538,15 @@ fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         out,
         &layers[..],
         [
-            MaskMode,
-            MaskRepeat,
-            MaskClip,
-            MaskOrigin,
-            MaskComposite,
+            MaskImage,
             MaskPositionX,
             MaskPositionY,
             MaskSize,
-            MaskImage,
+            MaskRepeat,
+            MaskOrigin,
+            MaskClip,
+            MaskComposite,
+            MaskMode,
         ],
     );
     Some(())
@@ -2741,8 +2850,8 @@ fn grid_tokens(
             out,
             &[
                 (GridAutoFlow, "row"),
-                (GridAutoRows, "initial"),
                 (GridAutoColumns, "initial"),
+                (GridAutoRows, "initial"),
             ],
         );
         return Some(());
@@ -3348,9 +3457,9 @@ fn expand_text_decoration(
         out,
         &[
             (TextDecorationLine, lines.as_deref().unwrap_or("initial")),
+            (TextDecorationThickness, thickness.unwrap_or("initial")),
             (TextDecorationStyle, style.unwrap_or("initial")),
             (TextDecorationColor, color.unwrap_or("initial")),
-            (TextDecorationThickness, thickness.unwrap_or("initial")),
         ],
     );
     Some(())
@@ -3386,7 +3495,7 @@ fn expand_white_space(
             .iter()
             .find(|(key, _, _)| crate::ascii::eq_ci(only, key))
         {
-            push_decls(out, &[(TextWrapMode, mode), (WhiteSpaceCollapse, collapse)]);
+            push_decls(out, &[(WhiteSpaceCollapse, collapse), (TextWrapMode, mode)]);
             return Some(());
         }
     }
@@ -3397,7 +3506,7 @@ fn expand_white_space(
         [a, b] if keyword_in(a, &["wrap", "nowrap"]) && is_collapse_keyword(b) => (*b, *a),
         _ => return None,
     };
-    push_decls(out, &[(TextWrapMode, mode), (WhiteSpaceCollapse, collapse)]);
+    push_decls(out, &[(WhiteSpaceCollapse, collapse), (TextWrapMode, mode)]);
     Some(())
 }
 #[cold]
@@ -3439,9 +3548,9 @@ fn expand_list_style(
     push_decls(
         out,
         &[
-            (ListStyleType, ty),
             (ListStylePosition, pos),
             (ListStyleImage, image),
+            (ListStyleType, ty),
         ],
     );
     Some(())
@@ -3597,16 +3706,61 @@ mod tests {
     fn text_wrap_and_white_space_shorthands() {
         assert_eq!(
             props(WhiteSpace, "pre-wrap"),
-            [TextWrapMode, WhiteSpaceCollapse]
+            [WhiteSpaceCollapse, TextWrapMode]
         );
-        assert_eq!(values(WhiteSpace, "pre-wrap"), ["wrap", "preserve"]);
-        assert_eq!(values(WhiteSpace, "nowrap"), ["nowrap", "collapse"]);
+        assert_eq!(values(WhiteSpace, "pre-wrap"), ["preserve", "wrap"]);
+        assert_eq!(values(WhiteSpace, "nowrap"), ["collapse", "nowrap"]);
         assert_eq!(values(WhiteSpace, "inherit"), ["inherit", "inherit"]);
         assert_eq!(props(TextWrap, "nowrap"), [TextWrapMode, TextWrapStyle]);
         assert_eq!(values(TextWrap, "nowrap"), ["nowrap", "initial"]);
         assert_eq!(values(TextWrap, "balance"), ["initial", "balance"]);
         assert!(expanded(WhiteSpace, "pre nowrap").is_empty());
         assert!(expanded(TextWrap, "nowrap balance extra").is_empty());
+    }
+
+    #[test]
+    fn offset_shorthand() {
+        assert_eq!(
+            props(Offset, "none"),
+            [
+                OffsetPosition,
+                OffsetPath,
+                OffsetDistance,
+                OffsetRotate,
+                OffsetAnchor
+            ]
+        );
+        assert_eq!(
+            values(Offset, "none"),
+            ["normal", "none", "0px", "auto", "auto"]
+        );
+        assert_eq!(
+            values(Offset, "10px"),
+            ["10px", "none", "0px", "auto", "auto"]
+        );
+        assert_eq!(
+            values(Offset, "auto"),
+            ["auto", "none", "0px", "auto", "auto"]
+        );
+        assert_eq!(
+            values(Offset, "path(\"M0 0\") 10px 45deg"),
+            ["normal", "path(\"M0 0\")", "10px", "45deg", "auto"]
+        );
+        assert_eq!(
+            values(Offset, "path(\"M0 0\") / 10px"),
+            ["normal", "path(\"M0 0\")", "0px", "auto", "10px"]
+        );
+        assert_eq!(
+            values(Offset, "10px/auto"),
+            ["10px", "none", "0px", "auto", "auto"]
+        );
+        assert_eq!(
+            values(Offset, "center / 10px 20%"),
+            ["center", "none", "0px", "auto", "10px 20%"]
+        );
+        assert!(expanded(Offset, "auto 45deg").is_empty());
+        assert!(expanded(Offset, "/ auto").is_empty());
+        assert!(expanded(Offset, "bogus").is_empty());
     }
 
     #[test]
@@ -3665,29 +3819,30 @@ mod tests {
         assert_eq!(values(FlexFlow, "wrap column"), ["column", "wrap"]);
         let font_props = [
             FontStyle,
-            FontVariantAlternates,
             FontVariantCaps,
-            FontVariantEastAsian,
             FontVariantLigatures,
             FontVariantNumeric,
+            FontVariantEastAsian,
+            FontVariantAlternates,
+            FontSizeAdjust,
+            FontLanguageOverride,
+            FontKerning,
+            FontOpticalSizing,
+            FontFeatureSettings,
+            FontVariationSettings,
             FontVariantPosition,
+            FontVariantEmoji,
             FontWeight,
             FontWidth,
             FontSize,
             LineHeight,
             FontFamily,
-            FontOpticalSizing,
-            FontVariationSettings,
-            FontKerning,
-            FontFeatureSettings,
-            FontLanguageOverride,
-            FontSizeAdjust,
-            FontVariantEmoji,
         ];
         assert_eq!(props(Font, "italic bold 12px/1.5 Arial"), font_props);
         let font_values = [
-            "italic", "normal", "normal", "normal", "normal", "normal", "normal", "bold", "normal",
-            "12px", "1.5", "Arial", "auto", "normal", "auto", "normal", "normal", "none", "normal",
+            "italic", "normal", "normal", "normal", "normal", "normal", "none", "normal", "auto",
+            "auto", "normal", "normal", "normal", "normal", "bold", "normal", "12px", "1.5",
+            "Arial",
         ];
         assert_eq!(values(Font, "italic bold 12px/1.5 Arial"), font_values);
         assert_eq!(values(Gap, "10px 20px"), ["10px", "20px"]);
@@ -3844,14 +3999,14 @@ mod tests {
         }
         assert!(expanded(Background, "red, url(a.png)").is_empty());
         assert!(expanded(Background, "url(a.png) border-box padding-box content-box").is_empty());
-        let decoration = ["underline", "solid", "red", "2px"];
+        let decoration = ["underline", "2px", "solid", "red"];
         assert_eq!(
             values(TextDecoration, "underline solid red 2px"),
             decoration
         );
         assert_eq!(
             values(ListStyle, "square inside"),
-            ["square", "inside", "initial"]
+            ["inside", "initial", "square"]
         );
         assert_eq!(values(Margin, "inherit"), ["inherit"; 4]);
         assert_eq!(expanded(Border, "unset").len(), 17);
@@ -4044,7 +4199,7 @@ mod tests {
             template,
             Some((
                 "grid-template",
-                &[GridTemplateAreas, GridTemplateRows, GridTemplateColumns][..]
+                &[GridTemplateRows, GridTemplateColumns, GridTemplateAreas][..]
             ))
         );
         assert!(shorthand_longhands("margin-top").is_none());
@@ -4188,8 +4343,15 @@ mod tests {
             values(Font, "small-caps medium/normal FB Armada"),
             [
                 "normal",
-                "normal",
                 "small-caps",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "none",
+                "normal",
+                "auto",
+                "auto",
                 "normal",
                 "normal",
                 "normal",
@@ -4199,13 +4361,6 @@ mod tests {
                 "medium",
                 "normal",
                 "FB Armada",
-                "auto",
-                "normal",
-                "auto",
-                "normal",
-                "normal",
-                "none",
-                "normal",
             ]
         );
         assert!(expanded(
@@ -4253,9 +4408,9 @@ mod tests {
         assert_eq!(
             values(Font, "italic 12px Arial"),
             [
-                "italic", "normal", "normal", "normal", "normal", "normal", "normal", "normal",
-                "normal", "12px", "normal", "Arial", "auto", "normal", "auto", "normal", "normal",
-                "none", "normal",
+                "italic", "normal", "normal", "normal", "normal", "normal", "none", "normal",
+                "auto", "auto", "normal", "normal", "normal", "normal", "normal", "normal", "12px",
+                "normal", "Arial",
             ]
         );
         assert_eq!(values(Font, "inherit"), ["inherit"; 19]);
@@ -4502,25 +4657,25 @@ mod tests {
         // WPT css-lists/parsing/list-style-valid.html and computed.sub.html.
         assert_eq!(
             values(ListStyle, "inside none disc"),
-            ["disc", "inside", "none"]
+            ["inside", "none", "disc"]
         );
         assert_eq!(
             values(ListStyle, "outside none square"),
-            ["square", "outside", "none"]
+            ["outside", "none", "square"]
         );
         assert_eq!(
             values(ListStyle, "inside symbols(\"a\")"),
-            ["symbols(\"a\")", "inside", "initial"]
+            ["inside", "initial", "symbols(\"a\")"]
         );
         assert_eq!(
             values(ListStyle, "square linear-gradient(red,blue) inside"),
-            ["square", "inside", "linear-gradient(red,blue)"]
+            ["inside", "linear-gradient(red,blue)", "square"]
         );
         assert_eq!(
             values(ListStyle, "outside outside"),
-            ["outside", "outside", "initial"]
+            ["outside", "initial", "outside"]
         );
-        assert_eq!(values(ListStyle, "none none"), ["none", "initial", "none"]);
+        assert_eq!(values(ListStyle, "none none"), ["initial", "none", "none"]);
         assert!(expanded(ListStyle, "none none none").is_empty());
         // WPT css-text-decor/parsing/text-decoration-valid.html and invalid.html.
         assert_eq!(
@@ -4528,14 +4683,14 @@ mod tests {
             [
                 "underline overline line-through blink",
                 "initial",
-                "red",
-                "initial"
+                "initial",
+                "red"
             ]
         );
         assert!(expanded(TextDecoration, "overline blue underline").is_empty());
         assert_eq!(
             values(TextDecoration, "from-font"),
-            ["initial", "initial", "initial", "from-font"]
+            ["initial", "from-font", "initial", "initial"]
         );
         // WPT css-ui/parsing/outline-valid.html.
         assert_eq!(values(Outline, "auto"), ["initial", "auto", "initial"]);
@@ -4658,8 +4813,8 @@ mod tests {
         assert_eq!(entries[0], (BorderTopWidth, "1px"));
         assert_eq!(entries[1], (BorderTopStyle, "solid"));
         assert_eq!(entries[2], (BorderTopColor, "#ccc"));
-        assert_eq!(entries[12], (BorderImageOutset, "initial"));
-        assert_eq!(entries[16], (BorderImageWidth, "initial"));
+        assert_eq!(entries[12], (BorderImageSource, "initial"));
+        assert_eq!(entries[16], (BorderImageRepeat, "initial"));
         assert!(std::ptr::eq(entries[0].1.as_ptr(), raw.as_ptr()));
         let missing = expand_borrowed(Border, "1px solid", &limits).expect("borrowed border");
         let missing: Vec<_> = borrowed_iter(&missing).collect();
@@ -4706,11 +4861,11 @@ mod tests {
     #[test]
     fn border_resets_border_image_only() {
         let resets = [
+            BorderImageSource,
+            BorderImageSlice,
+            BorderImageWidth,
             BorderImageOutset,
             BorderImageRepeat,
-            BorderImageSlice,
-            BorderImageSource,
-            BorderImageWidth,
         ];
         let border = expanded(Border, "1px solid red");
         assert_eq!(border.len(), 17);
@@ -4751,7 +4906,7 @@ mod tests {
     fn marker_and_page_break_shorthands() {
         assert_eq!(
             props(Marker, "url(m.svg)"),
-            [MarkerStart, MarkerEnd, MarkerMid]
+            [MarkerStart, MarkerMid, MarkerEnd]
         );
         assert_eq!(values(Marker, "url(m.svg)"), ["url(m.svg)"; 3]);
         assert_eq!(values(Marker, "inherit"), ["inherit"; 3]);

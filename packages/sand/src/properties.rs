@@ -268,6 +268,7 @@ properties! {
     BorderRightColor "border-right-color" false Color;
     BorderRightStyle "border-right-style" false Keyword;
     BorderRightWidth "border-right-width" false BorderWidth;
+    BorderShape "border-shape" false Ext;
     BorderSpacing "border-spacing" true LengthPct;
     BorderStartEndRadius "border-start-end-radius" false LengthPct;
     BorderStartStartRadius "border-start-start-radius" false LengthPct;
@@ -288,8 +289,11 @@ properties! {
     BreakAfter "break-after" false Ext;
     BreakBefore "break-before" false Ext;
     BreakInside "break-inside" false Ext;
+    BufferedRendering "buffered-rendering" false Ext;
     CaptionSide "caption-side" true Keyword;
+    CaretAnimation "caret-animation" true Ext;
     CaretColor "caret-color" true Ext;
+    CaretShape "caret-shape" true Ext;
     Clear "clear" false Keyword;
     Clip "clip" false Ext;
     ClipPath "clip-path" false Raw;
@@ -297,6 +301,7 @@ properties! {
     Color "color" true Color;
     ColorInterpolation "color-interpolation" true Ext;
     ColorInterpolationFilters "color-interpolation-filters" true Ext;
+    ColorRendering "color-rendering" true Ext;
     ColorScheme "color-scheme" true Keyword;
     ColumnCount "column-count" false Integer;
     ColumnFill "column-fill" false Ext;
@@ -341,6 +346,7 @@ properties! {
     Direction "direction" true Keyword;
     Display "display" false Keyword;
     DominantBaseline "dominant-baseline" true Ext;
+    DynamicRangeLimit "dynamic-range-limit" true Ext;
     EmptyCells "empty-cells" true Ext;
     FieldSizing "field-sizing" false Ext;
     Fill "fill" true Ext;
@@ -381,6 +387,7 @@ properties! {
     FontWeight "font-weight" true FontWeight;
     FontWidth "font-width" true Ext;
     ForcedColorAdjust "forced-color-adjust" true Ext;
+    FrameSizing "frame-sizing" false Ext;
     GridAutoColumns "grid-auto-columns" false Raw;
     GridAutoFlow "grid-auto-flow" false Keyword;
     GridAutoRows "grid-auto-rows" false Raw;
@@ -406,6 +413,7 @@ properties! {
     Interactivity "interactivity" true Ext;
     InterestDelayEnd "interest-delay-end" false Ext;
     InterestDelayStart "interest-delay-start" false Ext;
+    InterpolateSize "interpolate-size" true Ext;
     Isolation "isolation" false Ext;
     JustifyContent "justify-content" false Keyword;
     JustifyItems "justify-items" false Keyword;
@@ -426,6 +434,7 @@ properties! {
     MarginLeft "margin-left" false LengthPctAuto;
     MarginRight "margin-right" false LengthPctAuto;
     MarginTop "margin-top" false LengthPctAuto;
+    MarginTrim "margin-trim" false Ext;
     MarkerEnd "marker-end" true Ext;
     MarkerMid "marker-mid" true Ext;
     MarkerStart "marker-start" true Ext;
@@ -440,6 +449,7 @@ properties! {
     MaskSize "mask-size" false Ext;
     MaskType "mask-type" false Ext;
     MathDepth "math-depth" true Ext;
+    MathShift "math-shift" true Ext;
     MathStyle "math-style" true Ext;
     MaxBlockSize "max-block-size" false LengthPctAuto;
     MaxHeight "max-height" false LengthPctAuto;
@@ -452,7 +462,12 @@ properties! {
     MixBlendMode "mix-blend-mode" false Keyword;
     ObjectFit "object-fit" false Ext;
     ObjectPosition "object-position" false Ext;
+    ObjectViewBox "object-view-box" false Ext;
+    OffsetAnchor "offset-anchor" false Ext;
+    OffsetDistance "offset-distance" false Ext;
     OffsetPath "offset-path" false Ext;
+    OffsetPosition "offset-position" false Ext;
+    OffsetRotate "offset-rotate" false Ext;
     Opacity "opacity" false Number;
     Order "order" false Integer;
     Orphans "orphans" true Integer;
@@ -467,6 +482,7 @@ properties! {
     OverflowWrap "overflow-wrap" true Keyword;
     OverflowX "overflow-x" false Keyword;
     OverflowY "overflow-y" false Keyword;
+    Overlay "overlay" false Ext;
     OverscrollBehaviorBlock "overscroll-behavior-block" false Ext;
     OverscrollBehaviorInline "overscroll-behavior-inline" false Ext;
     OverscrollBehaviorX "overscroll-behavior-x" false Ext;
@@ -480,6 +496,7 @@ properties! {
     PaddingRight "padding-right" false LengthPct;
     PaddingTop "padding-top" false LengthPct;
     Page "page" false Ext;
+    PageMarginSafety "page-margin-safety" false Ext;
     PageOrientation "page-orientation" false Pending;
     PaintOrder "paint-order" true Ext;
     Perspective "perspective" false Ext;
@@ -549,6 +566,7 @@ properties! {
     ShapeOutside "shape-outside" false Ext;
     ShapeRendering "shape-rendering" true Ext;
     Size "size" false Pending;
+    Speak "speak" true Ext;
     StopColor "stop-color" false Ext;
     StopOpacity "stop-opacity" false Ext;
     Stroke "stroke" true Ext;
@@ -578,6 +596,7 @@ properties! {
     TextEmphasisColor "text-emphasis-color" true Ext;
     TextEmphasisPosition "text-emphasis-position" true Ext;
     TextEmphasisStyle "text-emphasis-style" true Ext;
+    TextFit "text-fit" true Ext;
     TextGroupAlign "text-group-align" true Ext;
     TextIndent "text-indent" true LengthPct;
     TextJustify "text-justify" true Ext;
@@ -626,6 +645,7 @@ properties! {
     Widows "widows" true Integer;
     Width "width" false LengthPctAuto;
     WillChange "will-change" false Ext;
+    WindowDrag "window-drag" true Ext;
     WordBreak "word-break" true Keyword;
     WordSpacing "word-spacing" true LengthPct;
     WritingMode "writing-mode" true Keyword;
@@ -1057,12 +1077,12 @@ shorthands! {
     WebkitPerspective "-webkit-perspective" => [Perspective];
     WebkitTransform "-webkit-transform" => [Transform];
     All "all" => [];
-    Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationTimeline, AnimationRangeStart, AnimationRangeEnd];
+    Animation "animation" => [AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationName, AnimationTimeline, AnimationRangeStart, AnimationRangeEnd];
     AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
     Background "background" => [BackgroundImage, BackgroundPositionX, BackgroundPositionY, BackgroundSize, BackgroundRepeat, BackgroundAttachment, BackgroundOrigin, BackgroundClip, BackgroundColor];
     BackgroundPosition "background-position" => [BackgroundPositionX, BackgroundPositionY];
     BlockStep "block-step" => [BlockStepSize, BlockStepInsert, BlockStepAlign, BlockStepRound];
-    Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, BorderImageOutset, BorderImageRepeat, BorderImageSlice, BorderImageSource, BorderImageWidth];
+    Border "border" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle, BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat];
     BorderBlock "border-block" => [BorderBlockStartWidth, BorderBlockEndWidth, BorderBlockStartStyle, BorderBlockEndStyle, BorderBlockStartColor, BorderBlockEndColor];
     BorderBlockColor "border-block-color" => [BorderBlockStartColor, BorderBlockEndColor];
     BorderBlockEnd "border-block-end" => [BorderBlockEndWidth, BorderBlockEndStyle, BorderBlockEndColor];
@@ -1074,7 +1094,7 @@ shorthands! {
     BorderBottom "border-bottom" => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
     BorderBottomRadius "border-bottom-radius" => [BorderBottomLeftRadius, BorderBottomRightRadius];
     BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
-    BorderImage "border-image" => [BorderImageOutset, BorderImageRepeat, BorderImageSlice, BorderImageSource, BorderImageWidth];
+    BorderImage "border-image" => [BorderImageSource, BorderImageSlice, BorderImageWidth, BorderImageOutset, BorderImageRepeat];
     BorderInline "border-inline" => [BorderInlineStartWidth, BorderInlineEndWidth, BorderInlineStartStyle, BorderInlineEndStyle, BorderInlineStartColor, BorderInlineEndColor];
     BorderInlineColor "border-inline-color" => [BorderInlineStartColor, BorderInlineEndColor];
     BorderInlineEnd "border-inline-end" => [BorderInlineEndWidth, BorderInlineEndStyle, BorderInlineEndColor];
@@ -1112,27 +1132,28 @@ shorthands! {
     CornerTopShape "corner-top-shape" => [CornerTopLeftShape, CornerTopRightShape];
     Flex "flex" => [FlexGrow, FlexShrink, FlexBasis];
     FlexFlow "flex-flow" => [FlexDirection, FlexWrap];
-    Font "font" => [FontStyle, FontVariantAlternates, FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric, FontVariantPosition, FontWeight, FontWidth, FontSize, LineHeight, FontFamily, FontOpticalSizing, FontVariationSettings, FontKerning, FontFeatureSettings, FontLanguageOverride, FontSizeAdjust, FontVariantEmoji];
-    FontSynthesis "font-synthesis" => [FontSynthesisWeight, FontSynthesisStyle, FontSynthesisSmallCaps, FontSynthesisPosition];
-    FontVariant "font-variant" => [FontVariantAlternates, FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric, FontVariantPosition, FontVariantEmoji];
+    Font "font" => [FontStyle, FontVariantCaps, FontVariantLigatures, FontVariantNumeric, FontVariantEastAsian, FontVariantAlternates, FontSizeAdjust, FontLanguageOverride, FontKerning, FontOpticalSizing, FontFeatureSettings, FontVariationSettings, FontVariantPosition, FontVariantEmoji, FontWeight, FontWidth, FontSize, LineHeight, FontFamily];
+    FontSynthesis "font-synthesis" => [FontSynthesisWeight, FontSynthesisStyle, FontSynthesisSmallCaps];
+    FontVariant "font-variant" => [FontVariantLigatures, FontVariantCaps, FontVariantNumeric, FontVariantEastAsian, FontVariantAlternates, FontVariantPosition, FontVariantEmoji];
     Gap "gap" => [RowGap, ColumnGap];
-    Grid "grid" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns, GridAutoFlow, GridAutoRows, GridAutoColumns];
+    Grid "grid" => [GridTemplateRows, GridTemplateColumns, GridTemplateAreas, GridAutoFlow, GridAutoColumns, GridAutoRows];
     GridArea "grid-area" => [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
     GridColumn "grid-column" => [GridColumnStart, GridColumnEnd];
     GridGap "grid-gap" => [RowGap, ColumnGap];
     GridRow "grid-row" => [GridRowStart, GridRowEnd];
-    GridTemplate "grid-template" => [GridTemplateAreas, GridTemplateRows, GridTemplateColumns];
+    GridTemplate "grid-template" => [GridTemplateRows, GridTemplateColumns, GridTemplateAreas];
     Inset "inset" => [Top, Right, Bottom, Left];
     InsetBlock "inset-block" => [InsetBlockStart, InsetBlockEnd];
     InsetInline "inset-inline" => [InsetInlineStart, InsetInlineEnd];
     InterestDelay "interest-delay" => [InterestDelayStart, InterestDelayEnd];
-    ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
+    ListStyle "list-style" => [ListStylePosition, ListStyleImage, ListStyleType];
     Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
     MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
     MarginInline "margin-inline" => [MarginInlineStart, MarginInlineEnd];
-    Marker "marker" => [MarkerStart, MarkerEnd, MarkerMid];
-    Mask "mask" => [MaskMode, MaskRepeat, MaskClip, MaskOrigin, MaskComposite, MaskPositionX, MaskPositionY, MaskSize, MaskImage];
+    Marker "marker" => [MarkerStart, MarkerMid, MarkerEnd];
+    Mask "mask" => [MaskImage, MaskPositionX, MaskPositionY, MaskSize, MaskRepeat, MaskOrigin, MaskClip, MaskComposite, MaskMode];
     MaskPosition "mask-position" => [MaskPositionX, MaskPositionY];
+    Offset "offset" => [OffsetPosition, OffsetPath, OffsetDistance, OffsetRotate, OffsetAnchor];
     Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
     Overflow "overflow" => [OverflowX, OverflowY];
     OverscrollBehavior "overscroll-behavior" => [OverscrollBehaviorX, OverscrollBehaviorY];
@@ -1171,7 +1192,7 @@ shorthands! {
     ScrollPaddingInline "scroll-padding-inline" => [ScrollPaddingInlineStart, ScrollPaddingInlineEnd];
     ScrollTimeline "scroll-timeline" => [ScrollTimelineName, ScrollTimelineAxis];
     TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
-    TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
+    TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationThickness, TextDecorationStyle, TextDecorationColor];
     TextEmphasis "text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     TimelineTrigger "timeline-trigger" => [TimelineTriggerName, TimelineTriggerSource, TimelineTriggerActivationRangeStart, TimelineTriggerActivationRangeEnd, TimelineTriggerActiveRangeStart, TimelineTriggerActiveRangeEnd];
@@ -1180,7 +1201,7 @@ shorthands! {
     Transition "transition" => [TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior];
     VerticalAlign "vertical-align" => [AlignmentBaseline, BaselineShift, BaselineSource];
     ViewTimeline "view-timeline" => [ViewTimelineName, ViewTimelineAxis, ViewTimelineInset];
-    WhiteSpace "white-space" => [TextWrapMode, WhiteSpaceCollapse];
+    WhiteSpace "white-space" => [WhiteSpaceCollapse, TextWrapMode];
 }
 
 /// Look up a shorthand property name.

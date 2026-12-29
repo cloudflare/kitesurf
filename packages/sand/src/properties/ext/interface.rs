@@ -207,22 +207,55 @@ fn clip_margin(value: ExtValue) -> Option<ExtValue> {
     }
 }
 
+static MARGIN_TRIM_PAIR: Syntax = Syntax::AnyOrder(&[
+    Syntax::Keywords(&["block-start"]),
+    Syntax::Keywords(&["block-end"]),
+]);
+static MARGIN_TRIM: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["none", "block"]),
+    Syntax::Map(&MARGIN_TRIM_PAIR, margin_trim_block),
+]);
+
+/// `block-start block-end` in either order computes to `block`.
+fn margin_trim_block(value: ExtValue) -> Option<ExtValue> {
+    match value {
+        ExtValue::List { items, .. } if items.len() == 2 => Some(ExtValue::Keyword("block")),
+        other => Some(other),
+    }
+}
+
 pub static ROWS: &[ExtRow] = rows! {
     AccentColor => "auto", AUTO_OR_COLOR;
     Appearance => "none", APPEARANCE;
+    CaretAnimation => "auto", Syntax::Keywords(&["auto", "manual"]);
     CaretColor => "auto", AUTO_OR_COLOR;
+    CaretShape => "auto", Syntax::Keywords(&["auto", "bar", "block", "underscore"]);
     Cursor => "auto", CURSOR;
+    DynamicRangeLimit => "no-limit", Syntax::Keywords(&["standard", "no-limit", "constrained"]);
     FieldSizing => "fixed", Syntax::Keywords(&["fixed", "content"]);
     ForcedColorAdjust => "auto", AUTO_NONE;
+    FrameSizing => "auto", Syntax::Keywords(&[
+        "auto", "content-width", "content-height", "content-block-size", "content-inline-size",
+    ]);
     Interactivity => "auto", Syntax::Keywords(&["auto", "inert"]);
+    InterpolateSize => "numeric-only", Syntax::Keywords(&["numeric-only", "allow-keywords"]);
+    MarginTrim => "none", MARGIN_TRIM;
+    MathShift => "normal", Syntax::Keywords(&["normal", "compact"]);
     OverflowClipMargin => "0px", OVERFLOW_CLIP_MARGIN;
+    Overlay => "none", Syntax::Keywords(&["none", "auto"]);
     OverscrollBehaviorX => "auto", OVERSCROLL_BEHAVIOR;
     OverscrollBehaviorY => "auto", OVERSCROLL_BEHAVIOR;
+    PageMarginSafety => "none", Syntax::Keywords(&["none", "clamp", "add"]);
     PointerEvents => "auto", POINTER_EVENTS;
     ScrollbarColor => "auto", SCROLLBAR_COLOR;
     ScrollbarGutter => "auto", SCROLLBAR_GUTTER;
     ScrollbarWidth => "auto", Syntax::Keywords(&["auto", "thin", "none"]);
+    Speak => "normal", Syntax::Keywords(&[
+        "none", "normal", "spell-out", "digits", "literal-punctuation", "no-punctuation",
+    ]);
+    TextFit => "none", Syntax::Keywords(&["none", "shrink", "grow"]);
     TouchAction => "auto", TOUCH_ACTION;
+    WindowDrag => "none", Syntax::Keywords(&["none", "move"]);
 };
 
 #[cfg(test)]
@@ -470,6 +503,67 @@ mod tests {
             (PropertyId::TouchAction, "auto pan-x", None),
             (PropertyId::TouchAction, "pan-x pan-x", None),
             (PropertyId::TouchAction, "manipulation pan-x", None),
+            (PropertyId::CaretAnimation, "auto", Some("auto")),
+            (PropertyId::CaretAnimation, "manual", Some("manual")),
+            (PropertyId::CaretAnimation, "none", None),
+            (PropertyId::CaretShape, "bar", Some("bar")),
+            (PropertyId::CaretShape, "UNDERSCORE", Some("underscore")),
+            (PropertyId::CaretShape, "none", None),
+            (PropertyId::DynamicRangeLimit, "no-limit", Some("no-limit")),
+            (
+                PropertyId::DynamicRangeLimit,
+                "constrained",
+                Some("constrained"),
+            ),
+            (PropertyId::DynamicRangeLimit, "constrained-high", None),
+            (PropertyId::FrameSizing, "auto", Some("auto")),
+            (
+                PropertyId::FrameSizing,
+                "content-inline-size",
+                Some("content-inline-size"),
+            ),
+            (PropertyId::FrameSizing, "none", None),
+            (
+                PropertyId::InterpolateSize,
+                "numeric-only",
+                Some("numeric-only"),
+            ),
+            (
+                PropertyId::InterpolateSize,
+                "allow-keywords",
+                Some("allow-keywords"),
+            ),
+            (PropertyId::InterpolateSize, "auto", None),
+            (PropertyId::MarginTrim, "block", Some("block")),
+            (PropertyId::MarginTrim, "block-start", Some("block-start")),
+            (
+                PropertyId::MarginTrim,
+                "block-end block-start",
+                Some("block"),
+            ),
+            (PropertyId::MarginTrim, "inline", None),
+            (PropertyId::MarginTrim, "block block-start", None),
+            (PropertyId::MathShift, "compact", Some("compact")),
+            (PropertyId::MathShift, "auto", None),
+            (PropertyId::Overlay, "none", Some("none")),
+            (PropertyId::Overlay, "auto", Some("auto")),
+            (PropertyId::Overlay, "top-layer", None),
+            (PropertyId::PageMarginSafety, "clamp", Some("clamp")),
+            (PropertyId::PageMarginSafety, "add", Some("add")),
+            (PropertyId::PageMarginSafety, "auto", None),
+            (PropertyId::Speak, "spell-out", Some("spell-out")),
+            (
+                PropertyId::Speak,
+                "literal-punctuation",
+                Some("literal-punctuation"),
+            ),
+            (PropertyId::Speak, "auto", None),
+            (PropertyId::TextFit, "none", Some("none")),
+            (PropertyId::TextFit, "shrink", Some("shrink")),
+            (PropertyId::TextFit, "grow", Some("grow")),
+            (PropertyId::TextFit, "auto", None),
+            (PropertyId::WindowDrag, "move", Some("move")),
+            (PropertyId::WindowDrag, "no-drag", None),
         ];
         check_id_cases(ROWS, cases);
     }

@@ -450,6 +450,65 @@ fn d_property_matches_stylo() {
 }
 
 #[test]
+fn offset_longhands_and_shape_properties_match_chrome() {
+    use crate::properties::PropertyId::*;
+    let cases: &[(crate::properties::PropertyId, &str, Option<&str>)] = &[
+        (OffsetAnchor, "auto", Some("auto")),
+        (OffsetAnchor, "center", Some("50% 50%")),
+        (OffsetAnchor, "10px 20%", Some("10px 20%")),
+        (OffsetAnchor, "normal", None),
+        (OffsetPosition, "normal", Some("normal")),
+        (OffsetPosition, "auto", Some("auto")),
+        (OffsetPosition, "0px", Some("0px 50%")),
+        (OffsetPosition, "bogus", None),
+        (OffsetDistance, "calc(10px + 5%)", Some("calc(5% + 10px)")),
+        (OffsetDistance, "-10px", Some("-10px")),
+        (OffsetDistance, "auto", None),
+        (OffsetRotate, "auto", Some("auto 0deg")),
+        (OffsetRotate, "45deg", Some("45deg")),
+        (OffsetRotate, "reverse", Some("auto 180deg")),
+        (OffsetRotate, "reverse -10deg", Some("auto 170deg")),
+        (OffsetRotate, "auto reverse", None),
+        (BorderShape, "none", Some("none")),
+        (BorderShape, "circle(50%)", Some("circle(50%)")),
+        (
+            BorderShape,
+            "circle(50%) border-box",
+            Some("circle(50%) border-box"),
+        ),
+        (
+            BorderShape,
+            "circle(50%) border-box circle(50%)",
+            Some("circle(50%) circle(50%)"),
+        ),
+        (
+            BorderShape,
+            "circle(50%) padding-box circle(50%)",
+            Some("circle(50%) padding-box"),
+        ),
+        (
+            BorderShape,
+            "xywh(0 0 10px 10px)",
+            Some("inset(0px calc(100% - 10px) calc(100% - 10px) 0px)"),
+        ),
+        (BorderShape, "border-box", None),
+        (BorderShape, "url(a)", None),
+        (BorderShape, "circle(50%) circle(50%) circle(50%)", None),
+        (ObjectViewBox, "none", Some("none")),
+        (ObjectViewBox, "inset(10px)", Some("inset(10px)")),
+        (ObjectViewBox, "circle(50%)", None),
+        (ObjectViewBox, "inset(10px) inset(20px)", None),
+    ];
+    for &(id, input, expected) in cases {
+        assert_eq!(
+            write_text(row_syntax(id), input).as_deref(),
+            expected,
+            "{id:?}: {input}"
+        );
+    }
+}
+
+#[test]
 fn logical_contain_intrinsic_sizes_use_physical_rows() {
     use crate::computed::{Direction, WritingMode};
     use crate::properties::PropertyId::*;

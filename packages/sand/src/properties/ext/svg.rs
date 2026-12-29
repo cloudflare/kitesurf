@@ -156,9 +156,11 @@ pub(crate) const ALIGNMENT_BASELINES: &[&str] = &[
 pub static ROWS: &[ExtRow] = rows! {
     AlignmentBaseline => "baseline", Syntax::Keywords(ALIGNMENT_BASELINES);
     BaselineSource => "auto", Syntax::Keywords(&["auto", "first", "last"]);
+    BufferedRendering => "auto", Syntax::Keywords(&["auto", "dynamic", "static"]);
     ClipRule => "nonzero", FILL_RULE;
     ColorInterpolation => "srgb", COLOR_INTERPOLATION;
     ColorInterpolationFilters => "linearrgb", COLOR_INTERPOLATION;
+    ColorRendering => "auto", Syntax::Keywords(&["auto", "optimizespeed", "optimizequality"]);
     Cx => "0px", LENGTH_PCT;
     D => "none", D_PATH;
     Cy => "0px", LENGTH_PCT;
@@ -449,6 +451,17 @@ mod tests {
             ("y", "-2%", Some("-2%")),
             ("y", "2", None),
             ("y", "none", None),
+            ("buffered-rendering", "auto", Some("auto")),
+            ("buffered-rendering", "static", Some("static")),
+            ("buffered-rendering", "none", None),
+            ("color-rendering", "auto", Some("auto")),
+            ("color-rendering", "optimizeSpeed", Some("optimizespeed")),
+            (
+                "color-rendering",
+                "optimizequality",
+                Some("optimizequality"),
+            ),
+            ("color-rendering", "bogus", None),
         ];
         check_cases(ROWS, cases);
     }

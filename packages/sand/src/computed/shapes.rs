@@ -453,7 +453,7 @@ keyword_enum! {
     GeometryBox {
         FillBox => "fill-box", StrokeBox => "stroke-box", ViewBox => "view-box",
         MarginBox => "margin-box", BorderBox => "border-box", PaddingBox => "padding-box",
-        ContentBox => "content-box",
+        ContentBox => "content-box", HalfBorderBox => "half-border-box",
     }
 }
 keyword_enum! {
@@ -665,7 +665,7 @@ fn match_keyword<T: Copy>(token: &str, words: &[(&str, T)]) -> Option<T> {
         .map(|(_, value)| *value)
 }
 pub fn parse_geometry_box(input: &str) -> Option<GeometryBox> {
-    GeometryBox::parse(input.trim_ascii())
+    GeometryBox::parse(input.trim_ascii()).filter(|box_| *box_ != GeometryBox::HalfBorderBox)
 }
 pub fn geometry_box_keyword(value: GeometryBox) -> &'static str {
     value.as_str()
@@ -811,6 +811,77 @@ fn parse_basic_shape_token_mode(
         .iter()
         .find(|(word, _)| crate::ascii::eq_ci(name, word))
         .and_then(|(_, parser)| parser(args, env, pool))
+}
+/// `border-shape`: one or two `<basic-shape> <geometry-box>?` groups, defaults stripped.
+#[inline(never)]
+pub fn parse_border_shape(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> Option<(ClipPathSpec, Option<ClipPathSpec>)> {
+    let env = Env(ctx, limits);
+    let mut shapes: Vec<(ClipPathSpec, Option<GeometryBox>)> = Vec::new();
+    for token in clip_tokens(input.trim_ascii(), limits)? {
+        let Some(shape) = parse_basic_shape_token(token, &env, pool) else {
+            let (Some(last), Some(box_)) = (shapes.last_mut(), parse_border_box(token)) else {
+                return None;
+            };
+            if last.1.replace(box_).is_some() {
+                return None;
+            }
+            continue;
+        };
+        if shapes.len() == 2 {
+            return None;
+        }
+        shapes.push((shape, None));
+    }
+    let mut shapes = shapes.into_iter();
+    let (mut outer, outer_box) = shapes.next()?;
+    let Some((mut inner, inner_box)) = shapes.next() else {
+        let box_ = outer_box.unwrap_or(GeometryBox::HalfBorderBox);
+        set_box(
+            &mut outer,
+            (box_ != GeometryBox::HalfBorderBox).then_some(box_),
+        );
+        return Some((outer, None));
+    };
+    let outer_box = outer_box.unwrap_or(GeometryBox::BorderBox);
+    let inner_box = inner_box.unwrap_or(GeometryBox::PaddingBox);
+    if inner == outer && inner_box == outer_box {
+        set_box(
+            &mut outer,
+            (outer_box != GeometryBox::HalfBorderBox).then_some(outer_box),
+        );
+        return Some((outer, None));
+    }
+    set_box(
+        &mut outer,
+        (outer_box != GeometryBox::BorderBox).then_some(outer_box),
+    );
+    set_box(
+        &mut inner,
+        (inner_box != GeometryBox::PaddingBox).then_some(inner_box),
+    );
+    Some((outer, Some(inner)))
+}
+fn parse_border_box(token: &str) -> Option<GeometryBox> {
+    if crate::ascii::eq_ci(token, "half-border-box") {
+        return Some(GeometryBox::HalfBorderBox);
+    }
+    parse_geometry_box(token)
+}
+/// `object-view-box`: only the inset-family basic shapes.
+#[inline(never)]
+pub fn parse_object_view_box(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> Option<ClipPathSpec> {
+    let shape = parse_basic_shape(input, ctx, limits, pool)?;
+    matches!(shape, ClipPathSpec::Inset { .. }).then_some(shape)
 }
 #[inline(never)]
 pub fn parse_shape_outside_shape(
@@ -1849,6 +1920,14 @@ pub fn write_basic_shape(pool: &StylePool, spec: &ClipPathSpec, out: &mut String
         _ => return false,
     }
     true
+}
+/// A basic shape with its optional geometry box, for border-shape and object-view-box.
+pub fn write_shape_value(pool: &StylePool, spec: &ClipPathSpec, out: &mut String) {
+    write_basic_shape(pool, spec, out);
+    if let Some(box_) = shape_box(spec) {
+        out.push(' ');
+        write_geometry_box(box_, out);
+    }
 }
 pub fn write_shape_outside(pool: &StylePool, value: &ShapeOutsideShape, out: &mut String) {
     write_basic_shape(pool, &value.shape, out);

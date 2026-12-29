@@ -1145,6 +1145,7 @@ pub(crate) fn scale_ext_value(value: &mut ext::ExtValue, zoom: f32) {
         ext::ExtValue::Func { args, .. } => scale_ext_value(args, zoom),
         ext::ExtValue::Image(image) => scale_image(image, zoom),
         ext::ExtValue::ShapeOutside(value) => scale_shape(&mut value.shape, zoom),
+        ext::ExtValue::Shape(value) => scale_shape(value, zoom),
         ext::ExtValue::OffsetPath(value) => scale_offset_path(value, zoom),
         _ => {}
     }
