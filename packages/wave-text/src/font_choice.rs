@@ -42,8 +42,8 @@ pub struct FontChoices {
     fonts: usize,
     /// Empty until the first lookup, then `SLOTS` long.
     slots: Vec<Slot>,
-    /// The answer given last, so a repeated piece skips the hash and the probe.
-    last: Slot,
+    /// Index of the slot that answered last, so a repeated piece skips the hash and the probe.
+    last: Option<usize>,
 }
 
 impl Default for FontChoices {
@@ -52,7 +52,7 @@ impl Default for FontChoices {
             generation: 0,
             fonts: 0,
             slots: Vec::new(),
-            last: EMPTY,
+            last: None,
         }
     }
 }
@@ -65,19 +65,17 @@ impl FontChoices {
             self.generation = fonts.generation();
             self.fonts = fonts.len();
             self.slots.clear();
-            self.last = EMPTY;
+            self.last = None;
         }
     }
 
-    /// Whether `self.last` holds the answer for this key and text.
+    /// Whether `slot` holds the answer for this key and text.
     #[inline]
-    fn is_last(&self, font_key: u64, text: &str, lang: &str, lens: u16) -> bool {
-        let last = &self.last;
-        last.key != 0
-            && last.font_key == font_key
-            && last.lens == lens
-            && &last.text[..text.len()] == text.as_bytes()
-            && &last.lang[..lang.len()] == lang.as_bytes()
+    fn matches(slot: &Slot, font_key: u64, text: &str, lang: &str, lens: u16) -> bool {
+        slot.font_key == font_key
+            && slot.lens == lens
+            && &slot.text[..text.len()] == text.as_bytes()
+            && &slot.lang[..lang.len()] == lang.as_bytes()
     }
 
     /// The font and weight for `text` in a style whose font selection hashes to `font_key`.
@@ -95,8 +93,11 @@ impl FontChoices {
             return resolve();
         }
         let lens = text.len() as u16 | ((lang.len() as u16) << 8);
-        if self.is_last(font_key, text, lang, lens) {
-            return FontId::from_index(self.last.font).map(|font| (font, self.last.weight));
+        if let Some(last) = self.last {
+            let slot = &self.slots[last];
+            if Self::matches(slot, font_key, text, lang, lens) {
+                return FontId::from_index(slot.font).map(|font| (font, slot.weight));
+            }
         }
         if self.slots.is_empty() {
             self.slots.resize(SLOTS, EMPTY);
@@ -104,13 +105,8 @@ impl FontChoices {
         // Zero marks an empty slot.
         let key = lookup_key(font_key, text, language) | 1;
         let index = (key >> 1) as usize & (SLOTS - 1);
-        let slot = self.slots[index];
-        if slot.key != key
-            || slot.font_key != font_key
-            || slot.lens != lens
-            || &slot.text[..text.len()] != text.as_bytes()
-            || &slot.lang[..lang.len()] != lang.as_bytes()
-        {
+        let slot = &self.slots[index];
+        if slot.key != key || !Self::matches(slot, font_key, text, lang, lens) {
             let found = resolve();
             let (font, weight) =
                 found.map_or((NO_FONT, 0.0), |(font, weight)| (font.index(), weight));
@@ -126,10 +122,11 @@ impl FontChoices {
             entry.text[..text.len()].copy_from_slice(text.as_bytes());
             entry.lang[..lang.len()].copy_from_slice(lang.as_bytes());
             self.slots[index] = entry;
-            self.last = entry;
+            self.last = Some(index);
             return found;
         }
-        self.last = slot;
+        self.last = Some(index);
+        let slot = &self.slots[index];
         FontId::from_index(slot.font).map(|font| (font, slot.weight))
     }
 }
