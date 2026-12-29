@@ -306,6 +306,173 @@ impl Heap {
     fn alloc_ordinary_empty_slow(&mut self, class: SlabClass, proto: Option<ObjectId>) -> ObjectId {
         self.alloc_ordinary_empty(class, proto)
     }
+    /// Allocates an ordinary cell with a final shape and its first two inline slots.
+    /// Callers keep `proto`, `v0`, and `v1` rooted because the cold fallback can grow pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_ordinary_pair_fast(
+        &mut self,
+        class: SlabClass,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        v0: Value,
+        v1: Value,
+    ) -> ObjectId {
+        let index = class.index();
+        let head = self.free_heads[index];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            let granules = class.granules_per_cell() as usize;
+            if let Some(cells) = self.cells.get_mut(start..start + granules) {
+                let proto_raw = proto.map_or(0, ObjectId::raw);
+                let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+                let word3 = u64::from(FLAG_EXTENSIBLE)
+                    | (u64::from(ObjectKind::Ordinary as u8) << 16)
+                    | (u64::from(class.inline_slots()) << 24);
+                let pair = [v0.0, v1.0];
+                let undef = [Value::UNDEFINED.to_bits(); 2];
+                match cells {
+                    [g0, g1, g2] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = pair;
+                    }
+                    [g0, g1, g2, g3] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = pair;
+                        *g3 = undef;
+                    }
+                    [g0, g1, g2, g3, g4] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = pair;
+                        *g3 = undef;
+                        *g4 = undef;
+                    }
+                    [g0, g1, g2, g3, g4, g5] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = pair;
+                        *g3 = undef;
+                        *g4 = undef;
+                        *g5 = undef;
+                    }
+                    _ => return self.alloc_ordinary_pair_slow(class, shape, proto, v0, v1),
+                }
+                self.live_bytes += class.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+                return id;
+            }
+        }
+        self.alloc_ordinary_pair_slow(class, shape, proto, v0, v1)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_ordinary_pair_slow(
+        &mut self,
+        class: SlabClass,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        v0: Value,
+        v1: Value,
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = shape;
+        header.proto = proto;
+        let vals = [
+            v0,
+            v1,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+            Value::UNDEFINED,
+        ];
+        self.alloc_object_inline_array(class, header, &vals)
+    }
+
+    /// Allocates an ordinary cell with a final shape and all inline slots from `vals`.
+    /// Callers keep `proto` and `vals` rooted because the cold fallback can grow pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_ordinary_flat_fast(
+        &mut self,
+        class: SlabClass,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        vals: &[Value; 8],
+    ) -> ObjectId {
+        let index = class.index();
+        let head = self.free_heads[index];
+        if let Some(id) = ObjectId::from_raw(head) {
+            let start = head as usize;
+            let granules = class.granules_per_cell() as usize;
+            if let Some(cells) = self.cells.get_mut(start..start + granules) {
+                let proto_raw = proto.map_or(0, ObjectId::raw);
+                let word0 = u64::from(shape.0) | (u64::from(proto_raw) << 32);
+                let word3 = u64::from(FLAG_EXTENSIBLE)
+                    | (u64::from(ObjectKind::Ordinary as u8) << 16)
+                    | (u64::from(class.inline_slots()) << 24);
+                match cells {
+                    [g0, g1, g2, g3] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = [vals[0].0, vals[1].0];
+                        *g3 = [vals[2].0, vals[3].0];
+                    }
+                    [g0, g1, g2, g3, g4] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = [vals[0].0, vals[1].0];
+                        *g3 = [vals[2].0, vals[3].0];
+                        *g4 = [vals[4].0, vals[5].0];
+                    }
+                    [g0, g1, g2, g3, g4, g5] => {
+                        self.free_heads[index] = g0[0] as u32;
+                        *g0 = [word0, 0];
+                        *g1 = [0, word3];
+                        *g2 = [vals[0].0, vals[1].0];
+                        *g3 = [vals[2].0, vals[3].0];
+                        *g4 = [vals[4].0, vals[5].0];
+                        *g5 = [vals[6].0, vals[7].0];
+                    }
+                    _ => return self.alloc_ordinary_flat_slow(class, shape, proto, vals),
+                }
+                self.live_bytes += class.cell_bytes() as usize;
+                self.alloc_count += 1;
+                self.allocs_since_gc[index] = self.allocs_since_gc[index].saturating_add(1);
+                return id;
+            }
+        }
+        self.alloc_ordinary_flat_slow(class, shape, proto, vals)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_ordinary_flat_slow(
+        &mut self,
+        class: SlabClass,
+        shape: ShapeId,
+        proto: Option<ObjectId>,
+        vals: &[Value; 8],
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = shape;
+        header.proto = proto;
+        self.alloc_object_inline_array(class, header, vals)
+    }
     /// Allocates an empty `Class0` cell from `free_heads[0]` without copying an `ObjHeader`.
     /// Callers must keep `proto` rooted because the cold fallback can grow slab pages.
     #[cfg(not(feature = "gc_zeal"))]
