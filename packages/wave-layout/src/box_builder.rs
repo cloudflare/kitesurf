@@ -4737,8 +4737,8 @@ mod tests {
         let doc = parse_resolved(
             "<!doctype html><style>body,p{margin:0;font:20px/30px monospace}\
              #x{width:400px}</style><p id=\"x\" style=\"direction:rtl\">\
-             <span id=\"a\">abc</span> <span id=\"b\"><span id=\"c\">def</span></span> \
-             <span id=\"d\">ghi</span></p>",
+             <span id=\"a\">אבג</span> <span id=\"b\"><span id=\"c\">דהו</span></span> \
+             <span id=\"d\">זחט</span></p>",
         );
         let mut text = wave_text::TextContext::new();
         let mut engine = crate::LayoutEngine::new();
@@ -4749,7 +4749,13 @@ mod tests {
             let rects = engine.text_rects(&doc, &text, node, 0..usize::MAX);
             rects.first().expect("text rect").x
         };
-        assert!(x_of("a") > x_of("c"), "abc right of def");
-        assert!(x_of("c") > x_of("d"), "def right of ghi");
+        assert!(
+            x_of("a") > x_of("c"),
+            "the first word is right of the second"
+        );
+        assert!(
+            x_of("c") > x_of("d"),
+            "the second word is right of the third"
+        );
     }
 }

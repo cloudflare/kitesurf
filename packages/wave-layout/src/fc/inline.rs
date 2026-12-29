@@ -5466,28 +5466,19 @@ fn compute_edge_ranges(items: &[Item], edges: &[Edge], ranges: &mut Vec<(usize, 
     {
         return;
     }
-    // Lines hold few distinct nodes, so a flat stack list beats a hash map per line.
-    let mut last_start: SmallVec<[(NodeId, usize); 8]> = SmallVec::new();
+    let mut last_start: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (idx, item) in items.iter().enumerate() {
         let Item::Edge(index) = item else { continue };
         let Some(edge) = edges.get(*index as usize) else { continue };
         let Some(node) = edge.node_id else { continue };
-        if edge.start {
-            if let Some(entry) = last_start.iter_mut().rev().find(|(n, _)| *n == node) { entry.1 = idx; } else { last_start.push((node, idx)); }
-        } else {
-            let start = last_start.iter().rev().find(|(n, _)| *n == node).map_or(0, |&(_, i)| i);
-            ranges[idx] = (start, idx);
-        }
+        if edge.start { last_start.insert(node, idx); } else { ranges[idx] = (last_start.get(&node).copied().unwrap_or(0), idx); }
     }
-    let mut next_end: SmallVec<[(NodeId, usize); 8]> = SmallVec::new();
+    let mut next_end: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (idx, item) in items.iter().enumerate().rev() {
         let Item::Edge(index) = item else { continue };
         let Some(edge) = edges.get(*index as usize) else { continue };
         let Some(node) = edge.node_id else { continue };
-        if edge.start {
-            let end = next_end.iter().rev().find(|(n, _)| *n == node).map_or(items.len(), |&(_, i)| i);
-            ranges[idx] = (idx, end);
-        } else if let Some(entry) = next_end.iter_mut().rev().find(|(n, _)| *n == node) { entry.1 = idx; } else { next_end.push((node, idx)); }
+        if edge.start { ranges[idx] = (idx, next_end.get(&node).copied().unwrap_or(items.len())); } else { next_end.insert(node, idx); }
     }
 }
 
