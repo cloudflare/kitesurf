@@ -125,6 +125,21 @@ pub enum NamespaceId {
 }
 
 impl NamespaceId {
+    /// The namespace with the number `bits`, as `NamespaceId as u8` gives it.
+    #[inline]
+    pub(crate) fn from_bits(bits: u8) -> Self {
+        match bits {
+            0 => Self::Html,
+            1 => Self::Svg,
+            2 => Self::MathMl,
+            3 => Self::XLink,
+            4 => Self::Xml,
+            5 => Self::Xmlns,
+            6 => Self::None,
+            _ => Self::Custom,
+        }
+    }
+
     /// Map a `markup5ever` namespace atom to its compact id.
     pub fn from_markup5ever(namespace: &Namespace) -> Self {
         if *namespace == ns!(html) {
@@ -214,6 +229,8 @@ pub struct AttrEntry {
 /// Flat per-document storage for element attributes, prefixes, and class tokens.
 #[derive(Debug, Default)]
 pub struct AttrPool {
+    /// The names of the elements and attributes of this document.
+    pub(crate) names: crate::names::NameTable,
     pub(crate) attrs: Vec<AttrEntry>,
     pub(crate) classes: Vec<AtomIdent>,
     pub(crate) prefixes: FxHashMap<u32, Prefix>,

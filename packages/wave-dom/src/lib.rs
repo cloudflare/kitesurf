@@ -18,6 +18,7 @@ mod inline_style;
 pub mod parse;
 mod linked_rules;
 mod media_flips;
+pub mod names;
 mod presentational_hints;
 #[cfg(test)]
 mod restyle_reads_tests;
