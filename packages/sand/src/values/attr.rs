@@ -8,8 +8,8 @@ use crate::cssom::property_reg::{parse_syntax_text, PropertyRegistry, PropertySy
 use crate::inline_vec::InlineVec;
 use crate::limits::StyleLimits;
 use crate::values::var::{
-    escaped_call_at, is_func_at, push_separated, trim_trivia, CallKind, Cursor, OutputLimit,
-    VarError,
+    call_kind_at, escaped_call_at, is_func_at, push_separated, trim_trivia, validate_env_reference,
+    validate_name, CallKind, Cursor, OutputLimit, VarError,
 };
 
 #[cfg(test)]
@@ -121,9 +121,9 @@ fn mark_comma(head: &mut (usize, usize, Option<usize>), index: usize) {
     }
 }
 
-/// Visit every valid attr() head in `text`; false when any call is malformed.
+/// Visit every valid attr() head; false when any var(), env() or attr() call is malformed.
 fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
-    if !contains_call(text) {
+    if !crate::values::var::contains_call(text) {
         return true;
     }
     let bytes = text.as_bytes();
@@ -131,18 +131,21 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
     let mut cursor = Cursor::new(bytes, 0);
     // One entry per open paren: the attr() head slot it belongs to, if any.
     let mut stack: InlineVec<(usize, Option<usize>), 8> = InlineVec::new();
-    // Head ranges in opening order: body start, close index, first comma.
-    let mut heads: InlineVec<(usize, usize, Option<usize>), 4> = InlineVec::new();
+    // Head ranges in opening order: body start, close index, first comma, kind.
+    let mut heads: InlineVec<(usize, usize, Option<usize>, CallKind), 4> = InlineVec::new();
     while let Some((index, c)) = cursor.step() {
         #[cfg(test)]
         SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
         if c == b'(' {
-            let is_attr = (index >= 4 && is_func_at(bytes, index - 4, b"attr("))
-                || (escaped
-                    && escaped_call_at(bytes, index)
-                        .is_some_and(|(kind, _)| matches!(kind, CallKind::Attr)));
-            let slot = if is_attr {
-                heads.push((index + 1, usize::MAX, None));
+            let kind = call_kind_at(bytes, index).or_else(|| {
+                if escaped {
+                    escaped_call_at(bytes, index)
+                } else {
+                    None
+                }
+            });
+            let slot = if let Some((kind, _)) = kind {
+                heads.push((index + 1, usize::MAX, None, kind));
                 Some(heads.len() - 1)
             } else {
                 None
@@ -172,21 +175,29 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
         }
     }
     let mut valid = stack.iter().all(|&(_, slot)| slot.is_none());
-    for &(start, end, comma) in heads.iter().take(cut) {
+    for &(start, end, comma, kind) in heads.iter().take(cut) {
         #[cfg(test)]
         crate::test_support::bump_work(1);
         let Some(head) = text.get(start..comma.unwrap_or(end)) else {
             return false;
         };
-        match parse_head(head) {
-            Some(parsed) => visit(&parsed),
-            None => valid = false,
-        }
+        let ok = match kind {
+            CallKind::Attr => match parse_head(head) {
+                Some(parsed) => {
+                    visit(&parsed);
+                    true
+                }
+                None => false,
+            },
+            CallKind::Var => validate_name(trim_trivia(head)).is_ok(),
+            CallKind::Env => validate_env_reference(trim_trivia(head)).is_ok(),
+        };
+        valid &= ok;
     }
     valid
 }
 
-/// True when every attr() call in `text` has a valid name and type.
+/// True when every var(), env() and attr() call in `text` has a valid grammar.
 pub fn validate_calls(text: &str) -> bool {
     scan_calls(text, &mut |_| {})
 }

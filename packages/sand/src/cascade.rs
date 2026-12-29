@@ -1568,10 +1568,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             base,
             &mut self.cache.decl_arena,
         );
-        custom.may_call_attr = index
+        custom.may_call = index
             .rule_meta
             .get(rule_idx)
-            .is_none_or(|meta| meta.reads_attr());
+            .is_none_or(|meta| meta.may_call());
         index.compile_lazy_decls(
             raw,
             self.limits,
@@ -3848,6 +3848,8 @@ struct DeclFuncs {
     /// sibling-index() or sibling-count().
     sibling: bool,
     attr: bool,
+    /// var(), env() or attr() call needing call grammar validation.
+    subst: bool,
     /// random().
     random: bool,
 }
@@ -3863,6 +3865,8 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
     const INDEX: &[u8] = b"sibling-index(";
     const COUNT: &[u8] = b"sibling-count(";
     const ATTR: &[u8] = b"attr(";
+    const VAR: &[u8] = b"var(";
+    const ENV: &[u8] = b"env(";
     const RANDOM: &[u8] = b"random(";
     let bytes = text.as_bytes();
     let mut found = DeclFuncs::default();
@@ -3873,7 +3877,13 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
         has_call = true;
         match bytes[paren - 1] | 0x20 {
             b'r' => {
-                found.attr |= bytes[paren + 1 - ATTR.len()..=paren].eq_ignore_ascii_case(ATTR);
+                let attr = bytes[paren + 1 - ATTR.len()..=paren].eq_ignore_ascii_case(ATTR);
+                let var = bytes[paren + 1 - VAR.len()..=paren].eq_ignore_ascii_case(VAR);
+                found.attr |= attr;
+                found.subst |= attr || var;
+            }
+            b'v' => {
+                found.subst |= bytes[paren + 1 - ENV.len()..=paren].eq_ignore_ascii_case(ENV);
             }
             b'm' if paren + 1 >= RANDOM.len() => {
                 let window = &bytes[paren + 1 - RANDOM.len()..=paren];
@@ -3905,6 +3915,8 @@ fn find_escaped_funcs(bytes: &[u8], found: &mut DeclFuncs) {
         };
         let name = crate::syntax::tokenizer::unescape_css(raw);
         found.attr |= name.eq_ignore_ascii_case("attr");
+        found.subst |=
+            found.attr || name.eq_ignore_ascii_case("var") || name.eq_ignore_ascii_case("env");
         found.random |= name.eq_ignore_ascii_case("random");
         found.sibling |= name.eq_ignore_ascii_case("sibling-index")
             || name.eq_ignore_ascii_case("sibling-count");
@@ -7922,6 +7934,53 @@ mod tests {
         assert_eq!(before(first), "\"x\"");
         assert_eq!(before(copy), "\"x\"");
         assert_eq!(before(valid), "\"7\"");
+    }
+
+    #[test]
+    fn malformed_substitution_calls_are_dropped_at_parse_time() {
+        let refused = [
+            "var()",
+            "var(a)",
+            "var(--)",
+            "var(--a b)",
+            "env()",
+            "env(1)",
+            "env(a b)",
+            "attr()",
+            "attr(1)",
+            "attr(a b c)",
+            "attr(,)",
+            "attr(a|b)",
+        ];
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[]);
+        for bad in refused {
+            let css = format!("div {{ width: 5px; width: {bad} }}");
+            let styles = resolve(&dom, "", &[&css]);
+            assert_eq!(
+                computed(&styles, div).width,
+                LengthPctAuto::Px(5.0),
+                "{bad}"
+            );
+            let css = format!("div {{ margin: 5px; margin: {bad} }}");
+            let styles = resolve(&dom, "", &[&css]);
+            assert_eq!(
+                computed(&styles, div).margin,
+                [LengthPctAuto::Px(5.0); 4],
+                "{bad}"
+            );
+            let css = format!("div {{ --x: 5px; --x: {bad}; width: var(--x) }}");
+            let styles = resolve(&dom, "", &[&css]);
+            assert_eq!(
+                computed(&styles, div).width,
+                LengthPctAuto::Px(5.0),
+                "{bad}"
+            );
+        }
+        let css = "div { width: 5px; width: var(--x, var(a)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, div).width, LengthPctAuto::Px(5.0));
     }
 
     #[test]

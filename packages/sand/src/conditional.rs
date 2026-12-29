@@ -1132,7 +1132,8 @@ fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
         let valid = name.len() > 2
             && crate::syntax::fast_scan::is_valid_decl_name(name.as_bytes(), 0, name.len());
         let value_ok = value.is_empty()
-            || crate::syntax::parser::strip_important_value(value, limits).is_some();
+            || (crate::syntax::parser::strip_important_value(value, limits).is_some()
+                && crate::values::attr::validate_calls(value));
         return valid && value_ok;
     }
     if name.is_empty() || value.is_empty() {
@@ -1142,6 +1143,11 @@ fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
         return false;
     };
     if value.is_empty() {
+        return false;
+    }
+    if crate::cascade::rule_index::contains_substitution(value)
+        && !crate::values::attr::validate_calls(value)
+    {
         return false;
     }
     if let Some(shorthand) = lookup_shorthand(name) {
@@ -1520,6 +1526,45 @@ mod tests {
         assert_eq!(parts, vec!["a", "b"]);
         assert_eq!(triple, vec!["a", ":b"]);
         assert_eq!(comma, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn supports_rejects_malformed_substitution_calls() {
+        let refused = [
+            "var()",
+            "var(a)",
+            "var(--)",
+            "var(--a b)",
+            "env()",
+            "env(1)",
+            "env(a b)",
+            "attr()",
+            "attr(1)",
+            "attr(a b c)",
+            "attr(,)",
+            "attr(a|b)",
+        ];
+        for bad in refused {
+            assert!(!sup(&format!("(width: {bad})")), "{bad}");
+        }
+        let accepted = [
+            "var(--a)",
+            "var(--a,)",
+            "var(--a, )",
+            "var(--a, x y)",
+            "env(a)",
+            "env(a, 1px)",
+            "env(a 1)",
+            "env(viewport-segment-width 0 0)",
+            "env(a 1, 2px)",
+            "attr(a)",
+            "attr(a, )",
+            "attr(a foo)",
+            "attr(a type(<length>))",
+        ];
+        for good in accepted {
+            assert!(sup(&format!("(width: {good})")), "{good}");
+        }
     }
 
     #[test]
