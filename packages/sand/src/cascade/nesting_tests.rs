@@ -143,7 +143,7 @@ fn unique_ops(selector: &CompiledSelector) -> usize {
 }
 
 #[test]
-fn deep_nesting_stays_linear() {
+fn deep_nesting_stays_linear_and_restyles_like_fresh() {
     let media = DefaultMediaEnv::default();
     let limits = StyleLimits::default();
     let small_css = deep_css(10);
@@ -157,6 +157,39 @@ fn deep_nesting_stays_linear() {
         large_ops <= small_ops * 4 + 8,
         "ops grew from {small_ops} to {large_ops}"
     );
+
+    let config = SandConfig::default();
+    let fonts = DefaultFontMetrics;
+    let sheets = [css.as_str()];
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let mut parent = root;
+    let mut chain = Vec::new();
+    for index in 0..41 {
+        let class = if index == 0 { "" } else { "a" };
+        let node = element(&mut dom, parent, "div", &[("class", class)]);
+        chain.push(node);
+        parent = node;
+    }
+    let ancestor = chain[0];
+    let target = *chain.last().unwrap();
+    let outsider = element(&mut dom, root, "span", &[("class", "a")]);
+    let mut styles = resolve_document(&dom, &media, &fonts, &config, &sheets);
+    let index = build_rule_index(&config.ua_stylesheet, &sheets, &media, &config.limits);
+    let env = resolve_env(&media, &fonts);
+    dom.set_attr(ancestor, "class", "a");
+    styles.restyle_for_class_change(&dom, &index, ancestor, "a", env, &config.limits);
+    let fresh = resolve_document(&dom, &media, &fonts, &config, &sheets);
+    assert_eq!(color_of(&styles, target), RED);
+    assert_eq!(color_of(&styles, outsider), BLACK);
+    for index in 0..dom.node_count() {
+        let node = NodeId(index as u32);
+        assert_eq!(
+            color_of(&styles, node),
+            color_of(&fresh, node),
+            "node {index}"
+        );
+    }
 }
 
 fn two_branch_css(depth: usize) -> String {

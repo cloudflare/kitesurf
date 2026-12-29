@@ -6242,6 +6242,74 @@ transform : translate ( 10px ) "]);
     }
 
     #[test]
+    fn restyle_reads_the_stored_substitution_bit() {
+        use crate::cascade::resolve_document_with_index;
+        use crate::cascade::restyle_subtree;
+        use crate::cascade::rule_index::{
+            build_rule_index, reset_substitution_scan_bytes, substitution_scan_bytes,
+        };
+        let media = DefaultMediaEnv::default();
+        let config = crate::limits::SandConfig::default();
+        let css = format!("div {{ color: {} var(--x) }}", "x".repeat(1 << 16));
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        for i in 0..100 {
+            let node = dom.create_element("div");
+            let style = format!("--k{i}: 1");
+            dom.set_attr(node, "style", style.as_str());
+            dom.append_child(root, node);
+        }
+        let index = build_rule_index(
+            &config.ua_stylesheet,
+            &[css.as_str()],
+            &media,
+            &config.limits,
+        );
+        let mut styles =
+            resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+        reset_substitution_scan_bytes();
+        restyle_subtree(
+            &dom,
+            root,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        // The lazy rule is expanded once per pass, not once per element.
+        assert!(
+            substitution_scan_bytes() <= css.len(),
+            "declaration text rescanned per element"
+        );
+        let css = "div { color: var(--c) } .r { --c: red }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = dom.create_element("div");
+        dom.set_attr(node, "class", "r");
+        dom.append_child(root, node);
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let mut styles =
+            resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+        reset_substitution_scan_bytes();
+        restyle_subtree(
+            &dom,
+            root,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        assert!(substitution_scan_bytes() <= css.len());
+        let id = styles.style_for(node.as_usize());
+        assert_eq!(
+            styles.pool.serialize_property(id, "color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+    }
+
+    #[test]
     fn large_content_and_ext_values_keep_their_result() {
         let limits = StyleLimits::default();
         let eval = EvalContext::default();

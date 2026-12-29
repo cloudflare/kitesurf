@@ -76,6 +76,29 @@ pub(crate) fn is_rtl<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) 
     rtl
 }
 
+/// The subtree whose directions a change below `root` can alter: the parent of the outermost
+/// ancestor that reads its direction from its text, so that its siblings restyle too.
+pub(crate) fn auto_direction_root<D: DomView>(dom: &D, root: NodeId) -> NodeId {
+    let mut widest = root;
+    let mut current = Some(root);
+    while let Some(node) = current {
+        let parent = tree_parent(dom, node);
+        if reads_own_text(dom, node) {
+            widest = parent.unwrap_or(node);
+        }
+        current = parent;
+    }
+    widest
+}
+
+fn reads_own_text<D: DomView>(dom: &D, node: NodeId) -> bool {
+    match dom.attr_value(node, "dir") {
+        Some(dir) if eq_ci_any(dir, &["ltr", "rtl"]) => false,
+        Some(dir) if eq_ci(dir, "auto") => true,
+        _ => dom.tag_name(node).is_some_and(|tag| eq_ci(tag, "bdi")),
+    }
+}
+
 /// The direction the element sets for itself, if any.
 fn own_direction<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) -> Option<bool> {
     if dom.namespace(node) != NamespaceId::Html {

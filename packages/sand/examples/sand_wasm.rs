@@ -6,8 +6,8 @@
 
 #![deny(unsafe_code)]
 
-use sand::cascade::{resolve_document, DocumentStyles};
-use sand::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
+use sand::cascade::{apply::ResolveEnv, resolve_document, rule_index::build_rule_index, DocumentStyles};
+use sand::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, NodeId, TestDom};
 use sand::ua_defaults::DEFAULT_HTML_UA_CSS;
 use sand::SandConfig;
 
@@ -75,19 +75,42 @@ fn checksum_styles(styles: &DocumentStyles, dom: &TestDom) -> u32 {
 
 #[allow(unsafe_code)]
 #[no_mangle]
-pub extern "C" fn sand_wasm_bench(elem_count: u32) -> u32 {
+pub extern "C" fn sand_wasm_bench(elem_count: u32, iters: u32) -> u32 {
     let mut dom = build_dom(elem_count);
     let media = DefaultMediaEnv::default();
     let config = SandConfig {
         ua_stylesheet: DEFAULT_HTML_UA_CSS.to_owned(),
         ..SandConfig::default()
     };
+    let index = build_rule_index(&config.ua_stylesheet, &[BENCH_CSS], &media, &config.limits);
+    let env = ResolveEnv {
+        viewport_width: media.width,
+        viewport_height: media.height,
+        sibling_index: 1,
+        sibling_count: 1,
+        dark_mode: false,
+        root_font_size: 16.0,
+        ch_ratio: 0.5,
+        ex_ratio: 0.5,
+        ic_ratio: 1.0,
+        cap_ratio: 0.7,
+        is_root: false,
+    };
     let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[BENCH_CSS]);
     if elem_count == 0 {
         styles.release_intern_tables();
         return 0;
     }
-    let checksum = checksum_styles(&styles, &dom);
+    let mut checksum = 0u32;
+    for iter in 0..iters {
+        let node = NodeId((iter + 1) % elem_count + 1);
+        let class = if (iter & 1) == 0 { "card open" } else { "card" };
+        dom.set_attr(node, "class", class);
+        let count =
+            styles.restyle_for_class_change(&dom, &index, node, "open", env, &config.limits);
+        checksum = checksum.wrapping_add(count as u32);
+    }
+    checksum = checksum.wrapping_add(checksum_styles(&styles, &dom));
     styles.release_intern_tables();
     checksum
 }

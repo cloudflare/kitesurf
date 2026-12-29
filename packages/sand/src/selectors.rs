@@ -8,6 +8,7 @@ use rustc_hash::FxHashSet;
 
 use crate::dom::{ElementState, NamespaceId, NodeId};
 
+pub mod invalidation;
 pub(crate) mod dependencies;
 pub(crate) mod directionality;
 pub(crate) mod matcher;
@@ -16,6 +17,7 @@ mod prefilter;
 #[cfg(test)]
 mod tests;
 
+pub use invalidation::{InvalidationScope, RuleFeatureSet};
 pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
 };

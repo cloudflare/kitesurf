@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 
 use crate::atom::{AtomId, AtomTable};
 use crate::hash::KeyedHasher;
+use crate::limits::RETAINED_POOL_GROWTH_BYTES;
 use crate::properties::ext::ExtValue;
 use crate::properties::{property_meta, PropertyId};
 use crate::values::calc::CalcNode;
@@ -38,6 +39,10 @@ const MAX_CHECKPOINT_ENTRIES: usize = 65_536;
 
 /// Deep-walk counter slots; heads at or past this id are never tracked.
 const MAX_DEEP_WALK_SLOTS: usize = MAX_CHECKPOINT_ENTRIES;
+
+/// Reset floor for a restyle pass; pools above it also need four times the last fresh size.
+const RETAINED_POOL_FLOOR: usize = 8 * 1024 * 1024;
+const RETAINED_POOL_GROWTH: usize = 4;
 
 trait PoolIndex: Copy {
     fn from_index(index: usize) -> Self;
@@ -563,6 +568,8 @@ pub struct StylePool {
     custom_prop_values: LazyAtomTable,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
+    retained_limit: usize,
+    retained_base: usize,
     pub(crate) root_line_height: f32,
     ext_initials: RefCell<FxHashMap<PropertyId, ExtValue>>,
     cold: Option<Box<ColdPools>>,
@@ -600,6 +607,8 @@ impl StylePool {
             custom_prop_values: LazyAtomTable::default(),
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
             custom_prop_view: CustomPropView::default(),
+            retained_limit: RETAINED_POOL_FLOOR,
+            retained_base: 0,
             root_line_height: INITIAL_ROOT_LINE_HEIGHT,
             ext_initials: RefCell::new(FxHashMap::default()),
             cold: None,
@@ -887,6 +896,37 @@ impl StylePool {
             bytes = bytes.saturating_add(cold.retained_bytes());
         }
         bytes
+    }
+
+    /// True when a restyle pass should replace this pool with a fresh one.
+    pub(crate) fn over_retained_limit(&self) -> bool {
+        let retained = self.retained_bytes();
+        retained > self.retained_limit && retained > self.retained_growth_threshold()
+    }
+
+    /// Retained bytes allowed past the fresh base: four times it, capped at 16 MiB more.
+    fn retained_growth_threshold(&self) -> usize {
+        let scaled = self.retained_base.saturating_mul(RETAINED_POOL_GROWTH);
+        let capped = self
+            .retained_base
+            .saturating_add(RETAINED_POOL_GROWTH_BYTES);
+        scaled.min(capped)
+    }
+
+    /// Remember a fresh pool's size so resets require real growth past it.
+    pub(crate) fn remember_retained_base(&mut self) {
+        self.retained_base = self.retained_bytes();
+    }
+
+    /// Copy the retained-byte floor onto a replacement pool.
+    pub(crate) fn copy_pass_limits_from(&mut self, other: &StylePool) {
+        self.retained_limit = other.retained_limit;
+    }
+
+    /// Set a small retained-byte floor for tests.
+    #[cfg(test)]
+    pub(crate) fn set_retained_limit(&mut self, limit: usize) {
+        self.retained_limit = limit;
     }
 
     /// Set a substituted custom property value.
@@ -1205,6 +1245,17 @@ mod tests {
             head = pool.set_custom_prop(head, accent, value);
         }
         assert_eq!(pool.get_custom_prop(head, accent), Some("blue"));
+    }
+
+    #[test]
+    fn retained_growth_threshold_is_capped_above_the_base() {
+        let mut pool = StylePool::new();
+        pool.retained_base = 32 * 1024 * 1024;
+        assert_eq!(pool.retained_growth_threshold(), 48 * 1024 * 1024);
+        pool.retained_base = 1024;
+        assert_eq!(pool.retained_growth_threshold(), 4096);
+        pool.retained_base = usize::MAX;
+        assert_eq!(pool.retained_growth_threshold(), usize::MAX);
     }
 
     #[test]

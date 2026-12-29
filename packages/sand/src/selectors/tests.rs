@@ -582,6 +582,54 @@ fn comments_inside_selectors() {
     assert_eq!(compile("div /* c */ .first").ops.len(), 3);
 }
 
+#[test]
+fn rule_feature_set_invalidation_scopes() {
+    let scope = |self_dirty, descendants, siblings| InvalidationScope {
+        self_dirty,
+        descendants,
+        next_siblings: 0,
+        siblings,
+        parent_children: false,
+        document: false,
+    };
+    let mut features = RuleFeatureSet::default();
+    features.collect_selectors([&compile(".self")]);
+    let set = features.invalidation_for_class("self").unwrap();
+    assert_eq!(set, scope(true, false, false));
+    features.collect_selectors([&compile(".anc .child")]);
+    let anc = features.invalidation_for_class("anc").unwrap();
+    assert_eq!(anc, scope(false, true, false));
+    let child = features.invalidation_for_class("child").unwrap();
+    assert_eq!(child, scope(true, false, false));
+    features.collect_selectors([&compile("#prev + .next")]);
+    let prev = features.invalidation_for_id("prev").unwrap();
+    assert_eq!(
+        prev,
+        InvalidationScope {
+            next_siblings: 1,
+            ..scope(false, false, false)
+        }
+    );
+    let next = features.invalidation_for_class("next").unwrap();
+    assert_eq!(next, scope(true, false, false));
+    features.collect_selectors([&compile(".a + .b .c")]);
+    let scope_of =
+        |features: &RuleFeatureSet, class: &str| features.invalidation_for_class(class).unwrap();
+    assert_eq!(
+        scope_of(&features, "a"),
+        InvalidationScope {
+            next_siblings: 1,
+            ..scope(false, false, false)
+        }
+    );
+    assert_eq!(scope_of(&features, "b"), scope(false, true, false));
+    assert_eq!(scope_of(&features, "c"), scope(true, false, false));
+    features.collect_selectors([&compile("[data-x] .y:hover")]);
+    let attr = features.invalidation_for_attr("data-x").unwrap();
+    assert_eq!(attr, scope(false, true, false));
+    assert!(features.invalidation_for_class("missing").is_none());
+}
+
 /// Cached matching must give the same answer as a plain search for every element, in any order.
 #[test]
 fn cached_ancestor_search_matches_plain_search() {

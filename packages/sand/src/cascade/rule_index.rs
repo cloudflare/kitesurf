@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -21,8 +21,8 @@ use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
 use crate::properties::{
-    expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
-    PropertyId, ShorthandId,
+    expand_shorthand_into, lookup_property, lookup_shorthand, parse_css_wide, property_meta,
+    shorthand_longhands, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId,
 };
 use crate::selectors::matcher::{eval_attr_matcher, ops_refer_to_scope};
 use crate::selectors::{
@@ -31,8 +31,9 @@ use crate::selectors::{
     parse_selector_list, parse_selector_list_nesting_into, parse_selector_list_with_namespaces,
     parse_selector_list_with_namespaces_into, set_mask_bit, visit_selector_ops, AncestorFilter,
     AttrOp, AttrSelector, Combinator, CommaSplitter, CompiledSelector, DocPresence,
-    FilteredSelector, MatchCache, MatchContext, NamespaceMap, NamespaceMatch, NestingParent,
-    NthKind, PseudoClass, PseudoElement, RightmostKeyRef, SelectorList, SelectorOp, Specificity,
+    FilteredSelector, InvalidationScope, MatchCache, MatchContext, NamespaceMap, NamespaceMatch,
+    NestingParent, NthKind, PseudoClass, PseudoElement, RightmostKeyRef, RuleFeatureSet,
+    SelectorList, SelectorOp, Specificity,
 };
 use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
@@ -705,6 +706,8 @@ pub struct RuleIndex {
     pub scopes: Vec<ScopeDef>,
     /// Scopes bucketed by their root selector's rightmost tag, class or id.
     pub scope_buckets: RuleBuckets,
+    feature_set: OnceCell<RuleFeatureSet>,
+    feature_set_enabled: bool,
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
     pub referenced_attrs: TextSet<String>,
@@ -729,9 +732,11 @@ pub struct RuleIndex {
     pub has_unscoped_nth_or_sib: bool,
     pub has_universal_pos_pseudo: bool,
     pub has_scope_rules: bool,
+    pub has_has_rules: bool,
     pub has_lang_rules: bool,
     pub has_dir_rules: bool,
     pub has_namespace_rules: bool,
+    pub has_non_inherited_inherit_keyword: bool,
     pub has_pseudo_rules: bool,
     pub pseudo_has_content: [bool; 3],
     pub(crate) has_lazy_rules: bool,
@@ -950,6 +955,52 @@ impl RuleIndex {
         matches_selector_list_with_cache(dom, node, &matcher.complex, &ctx, cache)
     }
 
+    /// Invalidation feature set, collected lazily on the first post-load mutation.
+    pub fn feature_set(&self) -> &RuleFeatureSet {
+        self.feature_set.get_or_init(|| self.collect_feature_set())
+    }
+
+    fn collect_feature_set(&self) -> RuleFeatureSet {
+        let mut set = RuleFeatureSet::default();
+        if !self.feature_set_enabled {
+            // Presence-filtered indexes keep no per-feature data; every change must restyle
+            // the whole document instead of returning an empty scope.
+            set.overflowed = true;
+            return set;
+        }
+        set.collect_selectors(self.rules.iter().map(|rule| &rule.selector));
+        for rule in &self.rules {
+            collect_nested_broad_features(&mut set, &rule.selector.ops);
+        }
+        for scope in &self.scopes {
+            collect_broad_list(&mut set, &scope.root, broad_scope());
+            if let Some(limit) = &scope.limit {
+                collect_broad_list(&mut set, limit, broad_scope());
+            }
+        }
+        let lang = InvalidationScope {
+            self_dirty: true,
+            descendants: true,
+            ..InvalidationScope::default()
+        };
+        set.add_attr_scope("lang", lang);
+        if self.has_dir_rules {
+            // A descendant's own `dir` decides which text an ancestor's `dir=auto` reads.
+            let document = InvalidationScope {
+                document: true,
+                ..InvalidationScope::default()
+            };
+            for name in ["dir", "value", "type"] {
+                set.add_attr_scope(name, document);
+            }
+        }
+        set
+    }
+
+    pub fn release_invalidation(&mut self) {
+        self.feature_set = OnceCell::from(RuleFeatureSet::default());
+    }
+
     pub fn compile_lazy_decls(
         &self,
         raw: (u16, u32, u32),
@@ -968,6 +1019,68 @@ impl RuleIndex {
         let mut tokens = self.decl_tokens.borrow_mut();
         parse_decl_block(slice, limits, &mut tokens, scratch, out, custom);
     }
+}
+
+fn broad_scope() -> InvalidationScope {
+    InvalidationScope {
+        document: true,
+        ..InvalidationScope::default()
+    }
+}
+
+fn nth_of_scope() -> InvalidationScope {
+    InvalidationScope {
+        parent_children: true,
+        ..InvalidationScope::default()
+    }
+}
+
+fn collect_broad_selector(
+    set: &mut RuleFeatureSet,
+    selector: &CompiledSelector,
+    scope: InvalidationScope,
+) {
+    visit_selector_ops(&selector.ops, &mut |op| {
+        visit_op_dependencies(op, &mut |dependency| match dependency {
+            Dependency::Class(name) => set.add_class_scope(name, scope),
+            Dependency::Id(name) => set.add_id_scope(name, scope),
+            Dependency::Attr(attr) => set.add_attr_scope(&attr.name, scope),
+            Dependency::Lang => set.add_attr_scope("lang", scope),
+            Dependency::Part => set.add_attr_scope("part", scope),
+            _ => {}
+        });
+    });
+}
+
+fn collect_broad_list(set: &mut RuleFeatureSet, list: &SelectorList, scope: InvalidationScope) {
+    for selector in &list.selectors {
+        collect_broad_selector(set, selector, scope);
+    }
+}
+
+fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
+    visit_selector_ops(ops, &mut |op| {
+        // Only the lists that widen invalidation wholesale; Is and Not are visited instead.
+        let (mut broad, mut nth) = (false, false);
+        visit_op_dependencies(op, &mut |dependency| match dependency {
+            Dependency::Descendants | Dependency::ShadowHost => broad = true,
+            Dependency::SiblingPosition => nth = true,
+            _ => {}
+        });
+        let scope = if broad {
+            broad_scope()
+        } else if nth {
+            nth_of_scope()
+        } else {
+            return;
+        };
+        let Some(list) = nested_selector_list(op) else {
+            return;
+        };
+        for selector in list {
+            collect_broad_selector(set, selector, scope);
+        }
+    });
 }
 
 const IMPORTANT: &str = "important";
@@ -1464,12 +1577,31 @@ fn substitution_at(bytes: &[u8], paren: usize) -> bool {
     name.eq_ignore_ascii_case(b"var") || name.eq_ignore_ascii_case(b"env")
 }
 
+#[cfg(test)]
+thread_local! {
+    static SUBSTITUTION_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes scanned by `contains_substitution` so far.
+#[cfg(test)]
+pub(crate) fn substitution_scan_bytes() -> usize {
+    SUBSTITUTION_SCAN_BYTES.with(|bytes| bytes.get())
+}
+
+/// Zero the substitution scan byte counter.
+#[cfg(test)]
+pub(crate) fn reset_substitution_scan_bytes() {
+    SUBSTITUTION_SCAN_BYTES.with(|bytes| bytes.set(0));
+}
+
 #[inline(never)]
 pub(crate) fn contains_substitution(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 4 {
         return false;
     }
+    #[cfg(test)]
+    SUBSTITUTION_SCAN_BYTES.with(|scanned| scanned.set(scanned.get() + bytes.len()));
     let mut pos = 3usize;
     let mut chunks = bytes[3..].chunks_exact(8);
     for chunk in &mut chunks {
@@ -2476,6 +2608,11 @@ impl Builder<'_> {
         };
         let root_bloom_mask = root_matcher.bloom_mask;
         let limit_bloom_mask = limit_matcher.as_ref().map_or([0; 2], |m| m.bloom_mask);
+        let has_has = root.selectors.iter().any(|s| s.flags.uses_has)
+            || limit
+                .as_ref()
+                .is_some_and(|list| list.selectors.iter().any(|s| s.flags.uses_has));
+        self.index.has_has_rules |= has_has;
         let limits = limit.iter().flat_map(|list| &list.selectors);
         for selector in root.selectors.iter().chain(limits) {
             self.classify_attr_sharing(&selector.ops);
@@ -2616,6 +2753,7 @@ impl Builder<'_> {
         let Some(filter) = self.index.rule_filters.get(idx as usize).copied() else {
             return;
         };
+        self.index.has_has_rules |= rule.selector.flags.uses_has;
         self.index.has_scope_rules |= meta.scope_id().is_some();
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
@@ -3121,6 +3259,9 @@ impl Builder<'_> {
             presence,
             mut layers,
             layer_roots,
+            limits,
+            mut decl_tokens,
+            mut scratch_shorthand,
             raw_decl_dedup,
             ..
         } = self;
@@ -3187,7 +3328,96 @@ impl Builder<'_> {
         index.author_rule_count = author_rule_count;
         index.track_ancestor_filter = track_ancestor_filter;
         index.doc_presence_filtered = presence.is_some();
+        index.feature_set_enabled = presence.is_none();
+        index.has_non_inherited_inherit_keyword =
+            scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
         index.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INHERIT_SCAN_DECLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn scan_non_inherited_inherit(
+    index: &RuleIndex,
+    limits: &StyleLimits,
+    tokens: &mut Vec<Token>,
+    scratch: &mut Vec<ExpandedDecl>,
+) -> bool {
+    // The rules of one selector list are adjacent and share a declaration range, so
+    // comparing with the previous rule checks each block once.
+    let mut last_raw = None;
+    let mut last_eager = None;
+    for meta in &index.rule_meta {
+        if meta.origin == Origin::UserAgent {
+            continue;
+        }
+        if let Some((_, start, end)) = meta.raw_decl() {
+            if last_raw.replace((start, end)) == Some((start, end)) {
+                continue;
+            }
+            let Some(text) = index.lazy_decl_arena.get(start as usize..end as usize) else {
+                continue;
+            };
+            if !contains_substitution(text)
+                && !text
+                    .as_bytes()
+                    .windows(7)
+                    .any(|window| window.eq_ignore_ascii_case(b"inherit"))
+            {
+                continue;
+            }
+            let mut names = Vec::new();
+            let mut arena = String::new();
+            let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
+            let mut out = Vec::new();
+            parse_decl_block(text, limits, tokens, scratch, &mut out, &mut custom);
+            #[cfg(test)]
+            INHERIT_SCAN_DECLS.with(|count| count.set(count.get() + out.len()));
+            if decls_parent_dependent(&out, &arena) {
+                return true;
+            }
+            continue;
+        }
+        let range = (meta.decl_start, meta.decl_len);
+        if last_eager.replace(range) == Some(range) {
+            continue;
+        }
+        let start = meta.decl_start as usize;
+        let end = start.saturating_add(meta.decl_len as usize);
+        let Some(decls) = index.decls.get(start..end) else {
+            continue;
+        };
+        if decls_parent_dependent(decls, &index.decl_arena) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decls_parent_dependent(decls: &[IndexedDecl], arena: &str) -> bool {
+    decls.iter().any(|decl| {
+        let value = decl.value.get(arena).unwrap_or("");
+        decl_is_parent_dependent(decl.property, decl.compiled, value)
+    })
+}
+
+pub(crate) fn decl_is_parent_dependent(
+    property: PropertyId,
+    compiled: CompiledValue,
+    value: &str,
+) -> bool {
+    if property_meta(property).inherited {
+        return false;
+    }
+    match compiled {
+        CompiledValue::Wide(CssWideKeyword::Inherit) => true,
+        CompiledValue::Raw | CompiledValue::RawNoVar => {
+            parse_css_wide(value) == Some(CssWideKeyword::Inherit) || contains_substitution(value)
+        }
+        _ => false,
     }
 }
 
@@ -4417,6 +4647,25 @@ mod tests {
     }
 
     #[test]
+    fn build_rule_index_collects_features() {
+        let css = ".open .panel { color: red }";
+        let mut index = build_rule_index(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+        );
+        let open = index.feature_set().scope_for_class("open");
+        assert!(open.descendants);
+        assert_eq!(
+            index.feature_set().scope_for_class("missing"),
+            crate::selectors::InvalidationScope::default()
+        );
+        index.release_invalidation();
+        assert!(!index.feature_set().scope_for_class("open").descendants);
+    }
+
+    #[test]
     fn class_shared_by_many_rules_does_not_collect_them() {
         let css: String = (0..50)
             .map(|i| format!(".dir.c{i} {{ top: {i}px }} .c{i}.dir::before {{ top: 0 }}"))
@@ -4768,6 +5017,29 @@ mod tests {
         let statement =
             index_for("@layer a, b; @layer b { p { color: red } } @layer a { p { color: red } }");
         assert!(statement.rule_meta[1].layer_rank < statement.rule_meta[0].layer_rank);
+    }
+
+    #[test]
+    fn shared_raw_blocks_are_inherit_scanned_once() {
+        let build_work = |n: usize| {
+            let selectors = vec!["a"; n].join(",");
+            let decls = "color:red;".repeat(n);
+            let css = format!("{selectors} {{ /* inherit */ {decls} }}");
+            INHERIT_SCAN_DECLS.with(|count| count.set(0));
+            let index = build_rule_index(
+                "",
+                &[css.as_str()],
+                &DefaultMediaEnv::default(),
+                &StyleLimits::default(),
+            );
+            assert!(!index.has_non_inherited_inherit_keyword);
+            INHERIT_SCAN_DECLS.with(|count| count.get())
+        };
+        let (w1, w2) = (build_work(256), build_work(512));
+        assert!(
+            w2 <= w1 * 2 + 512,
+            "inherit scan: n=256 -> {w1}, n=512 -> {w2}"
+        );
     }
 
     #[test]

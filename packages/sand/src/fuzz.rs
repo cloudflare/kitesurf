@@ -5,7 +5,9 @@
 //! Randomized tests of each parser and of the whole cascade, run from fixed seeds.
 
 use crate::atom::AtomId;
-use crate::cascade::{resolve_document, DocumentStyles};
+use crate::cascade::apply::ResolveEnv;
+use crate::cascade::rule_index::build_rule_index;
+use crate::cascade::{resolve_document, restyle_subtree, DocumentStyles};
 use crate::computed::{
     ComputedBox, CustomPropsId, EffectsStyleId, ExtId, FontFamilyId, PaintStyle, PaintStyleId,
     RareLayout, RareLayoutId, StyleId, StylePool,
@@ -81,6 +83,7 @@ const ATTR_VALUES: [&str; 3] = ["v", "vv", "v v"];
 
 struct BuiltDom {
     dom: TestDom,
+    elements: Vec<NodeId>,
 }
 
 fn random_classes(rng: &mut Rng) -> String {
@@ -123,7 +126,7 @@ fn random_dom(rng: &mut Rng, max_elements: usize) -> BuiltDom {
         }
         elements.push(element);
     }
-    BuiltDom { dom }
+    BuiltDom { dom, elements }
 }
 
 const COMBINATORS: [&str; 4] = [" ", " > ", " + ", " ~ "];
@@ -311,6 +314,125 @@ pub fn fuzz_calc_and_var(data: &[u8]) {
     fuzz_vars(&text);
 }
 
+const INLINE_STYLES: [&str; 4] = [
+    "color: green;",
+    "width: 20px; margin: 1px;",
+    "padding: 2px; background-color: #abcdef;",
+    "display: flex; order: 2;",
+];
+
+const RULE_TEMPLATES: [&str; 8] = [
+    "div { color: rgb(10, 20, 30); margin: 2px; }",
+    "p { font-size: 14px; padding: 3px 4px; }",
+    ".a { color: #112233; width: 50%; }",
+    ".b { background-color: rgba(1, 2, 3, 0.5); border: 2px solid; }",
+    ".c { display: flex; flex-direction: column; opacity: 0.5; }",
+    "span { margin-inline-start: 6px; border-width: 1px; border-style: solid; }",
+    "li { font-weight: 700; line-height: 24px; }",
+    ".a.b { color: red !important; }",
+];
+
+fn random_stylesheet(rng: &mut Rng) -> String {
+    let count = 3 + rng.below(5);
+    let mut css = String::new();
+    for _ in 0..count {
+        css.push_str(RULE_TEMPLATES[rng.below(RULE_TEMPLATES.len())]);
+        css.push('\n');
+    }
+    css
+}
+
+fn mutate_dom(rng: &mut Rng, dom: &mut TestDom, elements: &[NodeId]) {
+    if elements.is_empty() {
+        return;
+    }
+    let steps = 1 + rng.below(4);
+    for _ in 0..steps {
+        let node = elements[rng.below(elements.len())];
+        match rng.below(3) {
+            0 => dom.set_attr(node, "class", &random_classes(rng)),
+            1 => {
+                let states = [ElementState::EMPTY, ElementState::HOVER];
+                dom.set_state(node, states[rng.below(2)]);
+            }
+            _ => {
+                let style = INLINE_STYLES[rng.below(INLINE_STYLES.len())];
+                dom.set_attr(node, "style", style);
+            }
+        }
+    }
+}
+
+struct RestyleFixture<'a> {
+    media: DefaultMediaEnv,
+    fonts: DefaultFontMetrics,
+    config: SandConfig,
+    sheets: [&'a str; 1],
+}
+
+impl<'a> RestyleFixture<'a> {
+    fn new(css: &'a str) -> Self {
+        Self {
+            media: DefaultMediaEnv::default(),
+            fonts: DefaultFontMetrics,
+            config: SandConfig {
+                limits: FUZZ_LIMITS,
+                ..SandConfig::default()
+            },
+            sheets: [css],
+        }
+    }
+
+    fn resolve(&self, dom: &TestDom) -> DocumentStyles {
+        resolve_document(dom, &self.media, &self.fonts, &self.config, &self.sheets)
+    }
+}
+
+/// Resolve, mutate, and run an incremental restyle hook on a fixture.
+fn run_restyle(
+    dom: &mut TestDom,
+    css: &str,
+    mutate: impl FnOnce(&mut TestDom),
+    restyle: impl FnOnce(&TestDom, &mut DocumentStyles, &RestyleFixture<'_>),
+) -> (DocumentStyles, DocumentStyles) {
+    let fixture = RestyleFixture::new(css);
+    let mut styles = fixture.resolve(dom);
+    mutate(dom);
+    restyle(dom, &mut styles, &fixture);
+    let fresh = fixture.resolve(dom);
+    (styles, fresh)
+}
+
+pub fn fuzz_dynamic_restyle(data: &[u8]) {
+    let mut rng = Rng::from_bytes(data);
+    let BuiltDom { mut dom, elements } = random_dom(&mut rng, 10);
+    let css = random_stylesheet(&mut rng);
+    let (styles, fresh) = run_restyle(
+        &mut dom,
+        &css,
+        |dom| mutate_dom(&mut rng, dom, &elements),
+        |dom, styles, fixture| {
+            let index = build_rule_index(
+                &fixture.config.ua_stylesheet,
+                &fixture.sheets,
+                &fixture.media,
+                &fixture.config.limits,
+            );
+            restyle_subtree(
+                dom,
+                dom.root(),
+                styles,
+                &fixture.media,
+                &fixture.fonts,
+                &index,
+                &fixture.config,
+            );
+        },
+    );
+    let names = custom_names(&css);
+    assert_styles_equal(&dom, &styles, &fresh, &names);
+}
+
 fn custom_names(css: &str) -> Vec<String> {
     let mut out = Vec::new();
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
@@ -440,6 +562,92 @@ fn assert_styles_equal(
     }
 }
 
+const STRUCTURED_RULES: [&str; 8] = [
+    ".card { --gap: 4px; --pad: var(--gap) var(--gap); --tog: ; --a: var(--b); --b: var(--a); padding: var(--pad); width: var(--a, 10px); }",
+    ".card { width: calc(50% - min(10px, max(2px, 1em)) + clamp(1px, 2vw, 3rem)); height: round(nearest, 10px, 4px); }",
+    ".card { transform: translateX(sin(45deg) * 10px) rotate(calc(1turn / 8)); color: hsl(120 40% 50% / 0.8); background: rgb(10 20 30 / 40%); }",
+    ".card { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 0 3px red; text-shadow: 1px 1px 2px blue; }",
+    ".card { display: grid; gap: 2px 4px; }",
+    ".card { display: flex; flex-flow: row wrap; place-items: center start; }",
+    ".card { & > .title { color: hsl(200 50% 40%); } &:hover { opacity: 0.5; } }",
+    ".card::before { content: \"x\"; color: rgb(1 2 3 / 50%); } .card::after { content: \"y\"; inset: 0; } .btn:hover { background: hsl(120deg 50% 50%); }",
+];
+
+const STRUCTURED_WRAPPERS: [(&str, &str); 4] = [
+    ("@layer base {", "}"),
+    ("@scope (.card) to (.btn) {", "}"),
+    ("@media (min-width: 10px) {", "}"),
+    ("@supports (display: grid) {", "}"),
+];
+
+fn structured_dom() -> (TestDom, Vec<NodeId>) {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let card = dom.create_element("div");
+    dom.set_attr(card, "class", "card");
+    dom.append_child(root, card);
+    let mut elements = vec![card];
+    for (tag, class) in [("h1", "title"), ("button", "btn"), ("p", "item")] {
+        let node = dom.create_element(tag);
+        dom.set_attr(node, "class", class);
+        dom.append_child(card, node);
+        elements.push(node);
+    }
+    (dom, elements)
+}
+
+/// Runs one grammar-guided structured CSS scenario for a deterministic seed.
+pub fn structured_css_fuzz(seed: u64) {
+    let mut rng = Rng::new(seed);
+    let mut css = String::new();
+    for _ in 0..2 + rng.below(4) {
+        let rule = STRUCTURED_RULES[rng.below(STRUCTURED_RULES.len())];
+        let mut open = String::new();
+        let mut close = String::new();
+        for _ in 0..rng.below(3) {
+            let (prefix, suffix) = STRUCTURED_WRAPPERS[rng.below(STRUCTURED_WRAPPERS.len())];
+            open.push_str(prefix);
+            open.push(' ');
+            close.insert_str(0, suffix);
+            close.push(' ');
+        }
+        css.push_str(&format!("{open}{rule} {close}\n"));
+    }
+    let (mut dom, elements) = structured_dom();
+    let changed = elements[rng.below(elements.len())];
+    let _ = run_restyle(
+        &mut dom,
+        &css,
+        |dom| dom.set_attr(changed, "class", "card open"),
+        |dom, styles, fixture| {
+            let index = build_rule_index(
+                &fixture.config.ua_stylesheet,
+                &fixture.sheets,
+                &fixture.media,
+                &fixture.config.limits,
+            );
+            let env = ResolveEnv {
+                is_root: false,
+                viewport_width: 1280.0,
+                viewport_height: 720.0,
+                sibling_index: 1,
+                sibling_count: 1,
+                dark_mode: false,
+                root_font_size: 16.0,
+                ch_ratio: 0.5,
+                ex_ratio: 0.5,
+                ic_ratio: 1.0,
+                cap_ratio: 0.7,
+            };
+            let limits = &fixture.config.limits;
+            let count = styles.restyle_for_class_change(dom, &index, changed, "open", env, limits);
+            assert!(count <= dom.node_count(), "restyle count out of bounds");
+            assert_eq!(styles.node_styles.len(), dom.node_count(), "style count");
+            assert!(styles.pseudo_styles.len() <= dom.node_count() * 8, "pseudo");
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +666,7 @@ mod tests {
         fuzz_css_parser(data);
         fuzz_selector_match(data);
         fuzz_calc_and_var(data);
+        fuzz_dynamic_restyle(data);
     }
 
     #[test]
@@ -498,6 +707,13 @@ mod tests {
         }
         for data in &cases {
             run_all(data);
+        }
+    }
+
+    #[test]
+    fn structured_css_fuzz_covers_thousand_seeds() {
+        for seed in 1..=1000u64 {
+            structured_css_fuzz(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         }
     }
 

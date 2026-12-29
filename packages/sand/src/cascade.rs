@@ -23,23 +23,25 @@ use crate::cascade::apply::{
 };
 pub use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::rule_index::{
-    build_rule_index_with_presence, expand_raw_decl_into, with_ascii_lower, AttrTests, CascadeKey,
-    CustomNameSink, CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter,
-    RuleIndex, RuleMeta, ScopeDef, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG,
-    ATOM_FLAG_REFERENCED_ID, ATOM_FLAG_STRUCTURAL_ATTR,
+    build_rule_index_with_presence, decl_is_parent_dependent, expand_raw_decl_into,
+    with_ascii_lower, AttrTests, CascadeKey, CustomNameSink, CustomNames, IndexedDecl, IndexedRule,
+    Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta, ScopeDef, TextSpan,
+    ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
+    ATOM_FLAG_STRUCTURAL_ATTR,
 };
-use crate::computed::{ComputedBox, DisplayMode, StyleId, StylePool};
+use crate::computed::{ComputedBox, DisplayMode, ExtId, StyleId, StylePool};
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::limits::{SandConfig, StyleLimits};
-use crate::properties::{ExpandedDecl};
+use crate::properties::{property_meta, ExpandedDecl};
 use crate::selectors::matcher::{
     matches_selector_presence_checked, ops_refer_to_scope, subject_can_match,
 };
-use crate::selectors::directionality::is_rtl;
+use crate::selectors::directionality::{auto_direction_root, is_rtl};
 use crate::selectors::{matches_selector_list_with_cache, MatchCache};
 use crate::selectors::{
-    scan_doc_presence, AncestorFilter, Combinator, CompiledSelector, DocPresence, MatchContext,
-    PseudoClass, PseudoElement, SelectorList, SelectorOp, Specificity,
+    scan_doc_presence, AncestorFilter, Combinator, CompiledSelector, DocPresence,
+    InvalidationScope, MatchContext, PseudoClass, PseudoElement, SelectorList, SelectorOp,
+    Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -76,6 +78,23 @@ struct RestyleCache {
     scope_disabled: Vec<u32>,
     scope_candidates: Vec<u32>,
     node_path: Vec<NodeId>,
+    ancestor_parent: Option<NodeId>,
+    ancestor_chain: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct RestyleSlot(Option<Box<RestyleCache>>);
+
+impl Clone for RestyleSlot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl std::fmt::Debug for RestyleSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestyleSlot")
+    }
 }
 
 fn reset_cache_slots<T: Copy>(slots: &mut Box<[T]>, len: usize, empty: T) {
@@ -154,6 +173,8 @@ impl RestyleCache {
         self.scope_disabled.clear();
         self.scope_candidates.clear();
         self.node_path.clear();
+        self.ancestor_parent = None;
+        self.ancestor_chain.clear();
     }
 }
 
@@ -163,9 +184,19 @@ pub struct DocumentStyles {
     pub pool: StylePool,
     pub node_styles: Vec<StyleId>,
     pub pseudo_styles: FxHashMap<(u32, PseudoElement), StyleId>,
+    pseudo_sweep_at: usize,
+    parent_dependent_non_inherited: bool,
+    restyle_cache: RestyleSlot,
+    poisoned: bool,
+    generation: u64,
 }
 
 impl DocumentStyles {
+    /// Full pool reset counter; every StyleId is valid for one generation only.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn style_for(&self, node_idx: usize) -> StyleId {
         self.node_styles
             .get(node_idx)
@@ -180,7 +211,184 @@ impl DocumentStyles {
     /// Drop interning lookup tables once the document enters read-only layout/paint.
     pub fn release_intern_tables(&mut self) {
         self.pool.release_lookup_tables();
+        self.restyle_cache.0 = None;
         self.pseudo_styles.shrink_to_fit();
+    }
+
+    pub fn restyle_for_class_change<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        class_name: &str,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> usize {
+        let features = index.feature_set();
+        let mut scope = features.scope_for_class(class_name);
+        scope.merge(features.scope_for_attr("class"));
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    pub fn restyle_for_id_change<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        id_name: &str,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> usize {
+        let features = index.feature_set();
+        let mut scope = features.scope_for_id(id_name);
+        scope.merge(features.scope_for_attr("id"));
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    /// Restyles after an attribute mutation. `class` and `id` changes carry no old value
+    /// to diff, so they restyle the document scope; `style` restyles the element and its
+    /// descendants; any other attribute uses the rules and hints that read it.
+    pub fn restyle_for_attr_change<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        attr_name: &str,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> usize {
+        let features = index.feature_set();
+        let scope =
+            if attr_name.eq_ignore_ascii_case("class") || attr_name.eq_ignore_ascii_case("id") {
+                InvalidationScope {
+                    document: true,
+                    ..InvalidationScope::default()
+                }
+            } else if attr_name.eq_ignore_ascii_case("style") {
+                InvalidationScope {
+                    self_dirty: true,
+                    descendants: true,
+                    ..InvalidationScope::default()
+                }
+            } else {
+                features.scope_for_attr(attr_name)
+            };
+        self.restyle_by_scope(dom, index, changed, env, limits, scope)
+    }
+
+    fn restyle_by_scope<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        changed: NodeId,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+        scope: InvalidationScope,
+    ) -> usize {
+        if self.poisoned {
+            let visited = self.full_restyle_fresh(dom, index, limits, env);
+            self.pseudo_sweep_at = self.pseudo_styles.len();
+            return visited;
+        }
+        if !scope.self_dirty
+            && !scope.descendants
+            && scope.next_siblings == 0
+            && !scope.siblings
+            && !scope.parent_children
+            && !scope.document
+        {
+            return 0;
+        }
+        self.poisoned = true;
+        let cache = {
+            let slot = &mut self.restyle_cache.0;
+            let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+            let index_id = boxed.index_id;
+            let mut cache = std::mem::take(&mut **boxed);
+            cache.index_id = index_id;
+            cache
+        };
+        let mut resolver = if scope.document {
+            Resolver::new_with_presence_cached(
+                dom,
+                index,
+                limits,
+                env,
+                dom.is_quirks_mode(),
+                scan_doc_presence(dom),
+                cache,
+            )
+        } else {
+            Resolver::new_incremental_cached(
+                dom,
+                index,
+                limits,
+                env,
+                dom.is_quirks_mode(),
+                Some(cache),
+            )
+        };
+        let count = if scope.document {
+            resolver.restyle_from(dom.root(), self)
+        } else if scope.parent_children {
+            resolver.restyle_from(dom.parent(changed).unwrap_or(changed), self)
+        } else {
+            let known = resolver
+                .saw_sibling_value
+                .then(|| sibling_index_and_count(dom, changed));
+            resolver.restyle_siblings_with(
+                changed,
+                self,
+                known,
+                scope.siblings,
+                scope.next_siblings,
+                !scope.descendants,
+            )
+        };
+        let slot = &mut self.restyle_cache.0;
+        let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+        **boxed = resolver.into_restyle_cache();
+        self.poisoned = false;
+        if self.pool.over_retained_limit() {
+            let visited = self.full_restyle_fresh(dom, index, limits, env);
+            self.pseudo_sweep_at = self.pseudo_styles.len();
+            return visited;
+        }
+        sweep_pseudo_styles_if_needed(dom, self);
+        count
+    }
+
+    fn full_restyle_fresh<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        limits: &StyleLimits,
+        env: ResolveEnv,
+    ) -> usize {
+        self.poisoned = true;
+        let generation = self.generation.wrapping_add(1);
+        let mut fresh = DocumentStyles {
+            node_styles: vec![StyleId::INITIAL; dom.node_count()],
+            poisoned: true,
+            ..DocumentStyles::default()
+        };
+        fresh.pool.copy_pass_limits_from(&self.pool);
+        self.pool = StylePool::new();
+        self.restyle_cache.0 = None;
+        let mut resolver = Resolver::new_with_presence(
+            dom,
+            index,
+            limits,
+            env,
+            dom.is_quirks_mode(),
+            scan_doc_presence(dom),
+        );
+        let visited = resolver.restyle_from(dom.root(), &mut fresh);
+        fresh.pool.remember_retained_base();
+        fresh.generation = generation;
+        fresh.poisoned = false;
+        *self = fresh;
+        visited
     }
 }
 
@@ -298,6 +506,60 @@ pub fn resolve_document_with_index<D: DomView, M: MediaEnv, F: FontMetrics>(
     resolver.resolve_whole_document(dom.node_count(), dom.root())
 }
 
+pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
+    dom: &D,
+    root: NodeId,
+    styles: &mut DocumentStyles,
+    media: &M,
+    fonts: &F,
+    index: &RuleIndex,
+    config: &SandConfig,
+) {
+    let env = resolve_env(media, fonts);
+    if styles.poisoned {
+        styles.full_restyle_fresh(dom, index, &config.limits, env);
+        styles.pseudo_sweep_at = styles.pseudo_styles.len();
+        return;
+    }
+    styles.poisoned = true;
+    let root = if index.has_has_rules {
+        dom.root()
+    } else if index.has_dir_rules {
+        auto_direction_root(dom, root)
+    } else {
+        root
+    };
+    let cache = {
+        let slot = &mut styles.restyle_cache.0;
+        let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+        let index_id = boxed.index_id;
+        let mut cache = std::mem::take(&mut **boxed);
+        cache.index_id = index_id;
+        cache
+    };
+    let presence = (root == dom.root()).then(|| scan_doc_presence(dom));
+    let mut resolver = Resolver::new_inner(
+        dom,
+        index,
+        &config.limits,
+        env,
+        dom.is_quirks_mode(),
+        presence,
+        Some(cache),
+    );
+    resolver.restyle_from(root, styles);
+    let slot = &mut styles.restyle_cache.0;
+    let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+    **boxed = resolver.into_restyle_cache();
+    styles.poisoned = false;
+    if styles.pool.over_retained_limit() {
+        styles.full_restyle_fresh(dom, index, &config.limits, env);
+        styles.pseudo_sweep_at = styles.pseudo_styles.len();
+        return;
+    }
+    sweep_pseudo_styles_if_needed(dom, styles);
+}
+
 pub(crate) fn line_height_or_fallback(boxed: &ComputedBox, zoom: f32) -> f32 {
     boxed
         .line_height_px(zoom)
@@ -311,6 +573,51 @@ fn unzoom_root(value: f32, zoom: f32) -> f32 {
     } else {
         value / zoom
     }
+}
+
+/// True when every inherited CSS property is identical between two styles.
+pub fn inherited_eq(pool: &StylePool, a: StyleId, b: StyleId) -> bool {
+    if a == b {
+        return true;
+    }
+    let left = pool.get(a);
+    let right = pool.get(b);
+    let flags = crate::computed::types::INHERITED_FLAGS;
+    left.display == right.display
+        && left.writing_mode == right.writing_mode
+        && left.text_orientation == right.text_orientation
+        && left.direction == right.direction
+        && (left.flags & flags) == (right.flags & flags)
+        && left.font_size.to_bits() == right.font_size.to_bits()
+        && left.line_height == right.line_height
+        && left.font_family == right.font_family
+        && left.generic_family == right.generic_family
+        && left.font_weight.to_bits() == right.font_weight.to_bits()
+        && left.font_style == right.font_style
+        && left.text_align == right.text_align
+        && left.white_space == right.white_space
+        && left.text_wrap == right.text_wrap
+        && left.word_break == right.word_break
+        && left.overflow_wrap == right.overflow_wrap
+        && left.line_break == right.line_break
+        && left.custom_props == right.custom_props
+        && pool.rare_layout(left.rare_layout).inherited_projection()
+            == pool.rare_layout(right.rare_layout).inherited_projection()
+        && pool.paint(left.paint).inherited_projection()
+            == pool.paint(right.paint).inherited_projection()
+        && pool.effects(pool.paint(left.paint).effects).text_shadows
+            == pool.effects(pool.paint(right.paint).effects).text_shadows
+        && inherited_ext_eq(pool, left.ext, right.ext)
+}
+
+fn inherited_ext_eq(pool: &StylePool, a: ExtId, b: ExtId) -> bool {
+    let inherited = |id| {
+        pool.ext_style(id)
+            .0
+            .iter()
+            .filter(|entry| property_meta(entry.0).inherited)
+    };
+    a == b || inherited(a).eq(inherited(b))
 }
 
 fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv {
@@ -674,6 +981,37 @@ fn push_frame(
     ));
 }
 
+/// Bloom of the element siblings that precede `node`.
+fn preceding_sibling_bloom<D: DomView>(dom: &D, node: NodeId) -> AncestorFilter {
+    let mut bloom = AncestorFilter::new();
+    let mut prev = dom.prev_sibling(node);
+    while let Some(sibling) = prev {
+        prev = dom.prev_sibling(sibling);
+        if !dom.is_element(sibling) {
+            continue;
+        }
+        if let Some(tag) = dom.tag_name(sibling) {
+            bloom.push_str(tag);
+        }
+        if let Some(id) = dom.id_str(sibling) {
+            bloom.push_str(id);
+        }
+        dom.for_each_class(sibling, &mut |class| bloom.push_str(class));
+    }
+    bloom
+}
+
+/// Ancestor context of a restyle root: parent style, filter and structural flags.
+struct RestyleRoot {
+    parent_style: StyleId,
+    parent_flex_grid: bool,
+    filter: AncestorFilter,
+    depth: u32,
+    anc_structural: bool,
+    parent_structural: bool,
+    in_shadow_tree: bool,
+}
+
 /// A contents box passes its parent's flex/grid flag down instead of starting a new one.
 #[inline]
 fn flex_grid_for_child(pool: &StylePool, style: StyleId, parent_flex_grid: bool) -> bool {
@@ -696,6 +1034,8 @@ struct Resolver<'a, D: DomView> {
     attr_memo: AttrMemo<'a>,
     share_mask: usize,
     match_cache: MatchCache,
+    is_restyle: bool,
+    parent_dependent_non_inherited: bool,
     next_equiv: u32,
     doc_state_mask: ElementState,
     doc_bloom: Option<AncestorFilter>,
@@ -716,7 +1056,30 @@ impl<'a, D: DomView> Resolver<'a, D> {
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
-        Self::new_inner(dom, index, limits, env, quirks, Some(presence))
+        Self::new_inner(dom, index, limits, env, quirks, Some(presence), None)
+    }
+
+    fn new_with_presence_cached(
+        dom: &'a D,
+        index: &'a RuleIndex,
+        limits: &'a StyleLimits,
+        env: ResolveEnv,
+        quirks: bool,
+        presence: DocPresence,
+        cache: RestyleCache,
+    ) -> Self {
+        Self::new_inner(dom, index, limits, env, quirks, Some(presence), Some(cache))
+    }
+
+    fn new_incremental_cached(
+        dom: &'a D,
+        index: &'a RuleIndex,
+        limits: &'a StyleLimits,
+        env: ResolveEnv,
+        quirks: bool,
+        cache: Option<RestyleCache>,
+    ) -> Self {
+        Self::new_inner(dom, index, limits, env, quirks, None, cache)
     }
 
     fn new_inner(
@@ -726,6 +1089,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         env: ResolveEnv,
         quirks: bool,
         presence: Option<DocPresence>,
+        cache: Option<RestyleCache>,
     ) -> Self {
         let (doc_state_mask, doc_bloom, cache_node_hint) = match presence {
             Some(p) => (p.state_mask, p.bloom, dom.node_count()),
@@ -736,7 +1100,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             index.author_rule_count as usize,
             index.has_pseudo_rules,
         );
-        let mut cache = RestyleCache::default();
+        let mut cache = cache.unwrap_or_default();
         cache.prepare(index, &caps);
         let saw_sibling_value = cache.index_sibling_values;
         Self {
@@ -750,6 +1114,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             attr_memo: AttrMemo::default(),
             share_mask: caps.share - 1,
             match_cache: MatchCache::default(),
+            is_restyle: false,
+            parent_dependent_non_inherited: false,
             next_equiv: 2,
             doc_state_mask,
             doc_bloom,
@@ -759,6 +1125,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             track_ancestor_filter: index.track_ancestor_filter,
             saw_sibling_value,
         }
+    }
+
+    fn into_restyle_cache(self) -> RestyleCache {
+        self.cache
     }
 
     fn env_with_siblings(&self, node: NodeId, known_siblings: Option<(u32, u32)>) -> ResolveEnv {
@@ -889,6 +1259,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ..DocumentStyles::default()
         };
         self.walk_subtree(Frame::new(root), &mut styles);
+        styles.parent_dependent_non_inherited = self.parent_dependent_non_inherited;
+        styles.pool.remember_retained_base();
+        styles.pseudo_sweep_at = styles.pseudo_styles.len();
         styles
     }
 
@@ -934,6 +1307,254 @@ impl<'a, D: DomView> Resolver<'a, D> {
     fn walk_subtree(&mut self, start: Frame, styles: &mut DocumentStyles) -> usize {
         let mut stack = vec![start];
         self.walk_stack(&mut stack, styles)
+    }
+
+    fn restyle_from(&mut self, root: NodeId, styles: &mut DocumentStyles) -> usize {
+        self.restyle_from_with(root, styles, None, false)
+    }
+
+    /// Walks a restyle root's parent chain once; cold, one call per restyle entry.
+    #[cold]
+    #[inline(never)]
+    fn prepare_restyle_root(&mut self, root: NodeId, styles: &mut DocumentStyles) -> RestyleRoot {
+        let dom = self.dom;
+        let parent_node = dom.parent(root);
+        let mut chain = std::mem::take(&mut self.cache.ancestor_chain);
+        if self.cache.ancestor_parent != parent_node {
+            chain.clear();
+            let mut current = parent_node;
+            while let Some(node) = current {
+                chain.push(node);
+                current = dom.parent(node);
+            }
+            self.cache.ancestor_parent = parent_node;
+        }
+        // A shadow root has no style of its own: its children inherit from the host.
+        let parent_style = chain
+            .iter()
+            .find(|&&node| dom.is_element(node))
+            .map_or(StyleId::INITIAL, |node| styles.style_for(node.as_usize()));
+        if let Some(&node) = chain.iter().rev().find(|&&node| dom.is_element(node)) {
+            let id = styles.style_for(node.as_usize());
+            let boxed = styles.pool.get(id);
+            let zoom = styles.pool.effective_zoom(id);
+            let (font_size, line_height) = (boxed.font_size, line_height_or_fallback(boxed, zoom));
+            self.env.root_font_size = unzoom_root(font_size, zoom);
+            styles.pool.root_line_height = unzoom_root(line_height, zoom);
+        } else {
+            styles.pool.root_line_height = crate::computed::INITIAL_ROOT_LINE_HEIGHT;
+        }
+        let parent_flex_grid = chain
+            .iter()
+            .filter(|&&node| dom.is_element(node))
+            .find_map(|&node| {
+                let display = styles.pool.get(styles.style_for(node.as_usize())).display;
+                (display != DisplayMode::Contents).then_some(is_flex_grid(display))
+            })
+            .unwrap_or(false);
+        let mut filter = AncestorFilter::new();
+        let mut lower = String::new();
+        let mut chain_structural = false;
+        let mut parent_structural = false;
+        let mut chain_in_shadow = false;
+        for (index, &node) in chain.iter().rev().enumerate() {
+            let depth = index as u32 + 1;
+            let is_element = dom.is_element(node);
+            let is_shadow_root = !is_element && dom.parent(node).is_some_and(|p| dom.is_element(p));
+            chain_in_shadow |= is_shadow_root;
+            if is_element {
+                if self.has_scopes {
+                    self.set_path_node(node, depth);
+                    self.enter_scopes(node, depth, filter, chain_in_shadow);
+                }
+                let scan = self.scan_node_classes(node, filter, AncestorFilter::new(), false);
+                chain_structural |= scan.triggers_anc_structural;
+                if index + 1 == chain.len() {
+                    parent_structural = scan.triggers_parent_structural;
+                }
+                push_ancestor_keys(dom, node, &mut filter, &mut lower);
+            } else if is_shadow_root {
+                filter = AncestorFilter::new();
+                chain_structural = false;
+                if self.has_scopes {
+                    self.clear_scopes();
+                }
+            }
+        }
+        let anc_structural = chain_structural
+            || (!self.index.structural_ancestor_masks.is_empty()
+                && self.ancestor_triggers_structural(filter));
+        let depth = chain.len() as u32 + 1;
+        self.cache.ancestor_chain = chain;
+        RestyleRoot {
+            parent_style,
+            parent_flex_grid,
+            filter,
+            depth,
+            anc_structural,
+            parent_structural,
+            in_shadow_tree: chain_in_shadow,
+        }
+    }
+
+    fn restyle_from_with(
+        &mut self,
+        root: NodeId,
+        styles: &mut DocumentStyles,
+        known_siblings: Option<(u32, u32)>,
+        prune_descendants: bool,
+    ) -> usize {
+        let scope_base = self.cache.scope_undo.len();
+        let prepared = self.prepare_restyle_root(root, styles);
+        // One element gains nothing from sharing, so its preceding siblings are not scanned.
+        let sibling_bloom = if self.index.has_sibling_cond {
+            AncestorFilter::saturated()
+        } else {
+            AncestorFilter::new()
+        };
+        let (visited, _) = self.restyle_prepared(
+            &prepared,
+            root,
+            styles,
+            known_siblings,
+            prune_descendants,
+            sibling_bloom,
+        );
+        self.pop_scopes_to(scope_base);
+        visited
+    }
+
+    /// Restyles `changed` and the following element siblings its scope reaches.
+    #[allow(clippy::too_many_arguments)]
+    fn restyle_siblings_with(
+        &mut self,
+        changed: NodeId,
+        styles: &mut DocumentStyles,
+        known_siblings: Option<(u32, u32)>,
+        restyle_following: bool,
+        restyle_next: u16,
+        prune_descendants: bool,
+    ) -> usize {
+        let scope_base = self.cache.scope_undo.len();
+        let prepared = self.prepare_restyle_root(changed, styles);
+        let track_bloom = self.index.has_sibling_cond;
+        let mut sib_bloom = match (track_bloom, restyle_following) {
+            (true, true) => preceding_sibling_bloom(self.dom, changed),
+            (true, false) => AncestorFilter::saturated(),
+            (false, _) => AncestorFilter::new(),
+        };
+        let (mut count, bloom) = self.restyle_prepared(
+            &prepared,
+            changed,
+            styles,
+            known_siblings,
+            prune_descendants,
+            sib_bloom,
+        );
+        if track_bloom {
+            sib_bloom = sib_bloom.union(bloom);
+        }
+        let mut known = known_siblings;
+        let mut left = restyle_next;
+        if restyle_following || left > 0 {
+            let dom = self.dom;
+            let mut next = dom.next_sibling(changed);
+            while let Some(sibling) = next {
+                next = dom.next_sibling(sibling);
+                if !dom.is_element(sibling) {
+                    continue;
+                }
+                let pair = match known {
+                    Some((index, total)) => {
+                        let pair = (index.saturating_add(1), total);
+                        known = Some(pair);
+                        Some(pair)
+                    }
+                    None if self.saw_sibling_value => {
+                        let pair = sibling_index_and_count(dom, sibling);
+                        known = Some(pair);
+                        Some(pair)
+                    }
+                    None => None,
+                };
+                let (visited, bloom) =
+                    self.restyle_prepared(&prepared, sibling, styles, pair, false, sib_bloom);
+                count += visited;
+                if track_bloom {
+                    sib_bloom = sib_bloom.union(bloom);
+                }
+                if !restyle_following {
+                    left -= 1;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.pop_scopes_to(scope_base);
+        count
+    }
+
+    fn restyle_prepared(
+        &mut self,
+        prepared: &RestyleRoot,
+        root: NodeId,
+        styles: &mut DocumentStyles,
+        known_siblings: Option<(u32, u32)>,
+        prune_descendants: bool,
+        sib_bloom: AncestorFilter,
+    ) -> (usize, AncestorFilter) {
+        self.is_restyle = true;
+        let dom = self.dom;
+        let old_root = styles.node_styles.get(root.as_usize()).copied();
+        let all_old = styles.node_styles.len() >= dom.node_count();
+        styles
+            .node_styles
+            .resize(dom.node_count(), StyleId::INITIAL);
+        let scope_base = self.cache.scope_undo.len();
+        let root_pushed = self.has_scopes
+            && self.enter_scopes(
+                root,
+                prepared.depth,
+                prepared.filter,
+                prepared.in_shadow_tree,
+            );
+        let mut stack = vec![Frame::child_of(
+            prepared.parent_style,
+            1,
+            prepared.parent_flex_grid,
+            prepared.filter,
+            None,
+            prepared.depth,
+            scope_base,
+            prepared.anc_structural,
+            prepared.parent_structural,
+            0,
+            prepared.in_shadow_tree,
+        )];
+        let bloom = self.visit_node(
+            root,
+            &mut stack,
+            styles,
+            root_pushed,
+            sib_bloom,
+            known_siblings,
+        );
+        let prune = prune_descendants
+            && all_old
+            && !self.index.has_non_inherited_inherit_keyword
+            && !styles.parent_dependent_non_inherited
+            && !self.parent_dependent_non_inherited
+            && old_root.is_some_and(|old| {
+                let new = styles.style_for(root.as_usize());
+                inherited_eq(&styles.pool, old, new)
+            });
+        if prune {
+            stack.truncate(1);
+        }
+        let visited = 1 + self.walk_stack(&mut stack, styles);
+        styles.parent_dependent_non_inherited |= self.parent_dependent_non_inherited;
+        (visited, bloom)
     }
 
     #[inline(never)]
@@ -1089,6 +1710,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
             *slot = StyleId::INITIAL;
         }
+        drop_all_pseudo_styles(styles, node, self.is_restyle);
         if let Some(child) = self.dom.first_child(node) {
             let enters_shadow = self
                 .dom
@@ -1228,6 +1850,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 known_siblings,
                 key.ctx.pos_bits & POS_SHADOW_BIT != 0,
             );
+        } else {
+            drop_all_pseudo_styles(styles, node, self.is_restyle);
         }
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
@@ -1453,7 +2077,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     || entry.marker != NO_STYLE
                     || !styles.pseudo_styles.is_empty();
                 if has_pseudos {
-                    apply_shared_pseudos(styles, node, entry);
+                    apply_shared_pseudos(styles, node, entry, self.is_restyle);
                 }
                 return u64::from(entry.style.0) | (u64::from(entry.equiv_id) << 32);
             }
@@ -2048,6 +2672,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy_arena: &self.cache.decl_arena,
             inline_arena,
         };
+        if !PSEUDO
+            && !self.parent_dependent_non_inherited
+            && !index.has_non_inherited_inherit_keyword
+        {
+            let dependent = self.cache.winners.iter().any(|&entry| {
+                let value = sources.decl(entry).map_or("", |decl| decl.value);
+                decl_is_parent_dependent(entry.property, entry.compiled, value)
+            });
+            self.parent_dependent_non_inherited = dependent;
+        }
         let resolved = apply_declarations_with_scratch(
             parent_style,
             parent_flex_grid,
@@ -2228,6 +2862,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         for (slot, pseudo) in pseudos.into_iter().enumerate() {
             let require_content = slot != 2 || !list_item;
             if slot != 2 && !self.index.pseudo_has_content[slot] {
+                drop_pseudo_style(styles, node, pseudo, self.is_restyle);
                 continue;
             }
             self.resolve_pseudo_style(
@@ -2265,6 +2900,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let index = self.index;
         let buckets = &index.pseudo_buckets[slot];
         if buckets.is_empty() {
+            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
         self.cache.candidates.clear();
@@ -2306,10 +2942,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .is_some_and(|rule| rule_passes_presence_with(rule, doc_states, doc_bloom))
         });
         if !viable {
+            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
         self.match_rules::<true>(node, node_state, filter, require_content, in_shadow_tree);
         if self.cache.matched.is_empty() {
+            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
         let pseudo_slot = pseudo as u8;
@@ -2342,6 +2980,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut styles.pool,
             known_siblings,
         ) else {
+            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         };
         styles
@@ -2673,7 +3312,12 @@ fn inline_decls<'c>(
 }
 
 #[inline(never)]
-fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &ShareEntry) {
+fn apply_shared_pseudos(
+    styles: &mut DocumentStyles,
+    node: NodeId,
+    entry: &ShareEntry,
+    is_restyle: bool,
+) {
     if entry.before == NO_STYLE
         && entry.after == NO_STYLE
         && entry.marker == NO_STYLE
@@ -2687,11 +3331,73 @@ fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &Share
         (PseudoElement::Marker, entry.marker),
     ];
     for (pseudo, style) in pseudos {
-        if style != NO_STYLE {
-            styles
-                .pseudo_styles
-                .insert((node.as_usize() as u32, pseudo), style);
+        let key = (node.as_usize() as u32, pseudo);
+        if style == NO_STYLE {
+            drop_pseudo_style(styles, node, pseudo, is_restyle);
+        } else {
+            styles.pseudo_styles.insert(key, style);
         }
+    }
+}
+
+/// Removes a pseudo style left over from an earlier pass when a restyle no longer matches it.
+#[inline]
+fn drop_pseudo_style(
+    styles: &mut DocumentStyles,
+    node: NodeId,
+    pseudo: PseudoElement,
+    is_restyle: bool,
+) {
+    if is_restyle {
+        styles
+            .pseudo_styles
+            .remove(&(node.as_usize() as u32, pseudo));
+    }
+}
+
+const PSEUDO_SWEEP_FLOOR: usize = 16;
+
+/// Drops pseudo styles of nodes no longer reachable from the document root.
+fn sweep_pseudo_styles_if_needed<D: DomView>(dom: &D, styles: &mut DocumentStyles) {
+    let floor = PSEUDO_SWEEP_FLOOR.max(dom.node_count() / 8);
+    let threshold = styles.pseudo_sweep_at.saturating_mul(2).max(floor);
+    let spare = styles.pseudo_styles.len().saturating_mul(4).max(32);
+    if styles.pseudo_styles.len() <= threshold && styles.pseudo_styles.capacity() <= spare {
+        return;
+    }
+    let mut live = vec![false; dom.node_count()];
+    let mut stack = vec![dom.root()];
+    while let Some(node) = stack.pop() {
+        if let Some(slot) = live.get_mut(node.as_usize()) {
+            *slot = true;
+        }
+        if let Some(sibling) = dom.next_sibling(node) {
+            stack.push(sibling);
+        }
+        if let Some(child) = dom.first_child(node) {
+            stack.push(child);
+        }
+    }
+    styles
+        .pseudo_styles
+        .retain(|&(idx, _), _| live.get(idx as usize).copied().unwrap_or(false));
+    if styles.pseudo_styles.capacity() > styles.pseudo_styles.len().saturating_mul(4).max(32) {
+        styles.pseudo_styles.shrink_to_fit();
+    }
+    styles.pseudo_sweep_at = styles.pseudo_styles.len();
+}
+
+fn drop_all_pseudo_styles(styles: &mut DocumentStyles, node: NodeId, is_restyle: bool) {
+    if !is_restyle || styles.pseudo_styles.is_empty() {
+        return;
+    }
+    let idx = node.as_usize() as u32;
+    for pseudo in [
+        PseudoElement::Before,
+        PseudoElement::After,
+        PseudoElement::Marker,
+    ] {
+        styles.pseudo_styles.remove(&(idx, pseudo));
     }
 }
 
@@ -3138,6 +3844,28 @@ fn selectors_use_scope(selectors: &[CompiledSelector]) -> bool {
         .any(|selector| selector.flags.refers_to_scope)
 }
 
+fn push_ancestor_keys<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    filter: &mut AncestorFilter,
+    lower: &mut String,
+) {
+    if let Some(tag) = dom.tag_name(node) {
+        if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower.clear();
+            lower.push_str(tag);
+            lower.make_ascii_lowercase();
+            filter.push_str(lower);
+        } else {
+            filter.push_str(tag);
+        }
+    }
+    if let Some(id) = dom.id_str(node) {
+        filter.push_str(id);
+    }
+    dom.for_each_class(node, &mut |class| filter.push_str(class));
+}
+
 fn is_ancestor_class(index: &RuleIndex, class: &str) -> bool {
     index
         .atoms
@@ -3360,6 +4088,9 @@ fn fnv_pair(name: &str, value: &str) -> u64 {
     let hash = fnv_bytes(hash, b"\xff");
     fnv_bytes(hash, value.as_bytes())
 }
+
+#[cfg(test)]
+mod restyle_tests;
 
 #[cfg(test)]
 mod nesting_tests;
@@ -3677,6 +4408,37 @@ mod tests {
         let styles = resolve(&dom, "", &[structural]);
         assert_eq!(color_of(&styles, first), Rgba8::rgba(9, 9, 9, 255));
         assert_eq!(color_of(&styles, second), Rgba8::BLACK);
+        let container = element(&mut dom, root, "div", &[("class", "box")]);
+        let a = element(&mut dom, container, "span", &[("class", "a")]);
+        let b = element(&mut dom, container, "span", &[("class", "b")]);
+        let sheets = [".box { color: rgb(10, 20, 30); } .a { display: flex; } \
+                       .b { display: grid; } span { width: 10px; }"];
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &sheets);
+        dom.set_attr(a, "class", "b");
+        dom.set_attr(b, "style", "display: block");
+        let index = build_rule_index(&config.ua_stylesheet, &sheets, &media, &config.limits);
+        restyle_subtree(
+            &dom,
+            container,
+            &mut styles,
+            &media,
+            &fonts,
+            &index,
+            &config,
+        );
+        let fresh = resolve_document(&dom, &media, &fonts, &config, &sheets);
+        for index in 0..dom.node_count() {
+            let left = computed(&styles, NodeId(index as u32));
+            let right = computed(&fresh, NodeId(index as u32));
+            assert_eq!(left.display, right.display, "node {index} display");
+            assert_eq!(left.width, right.width, "node {index} width");
+            let left_color = styles.pool.color_rgba8(styles.pool.paint(left.paint).color);
+            let right_color = fresh.pool.color_rgba8(fresh.pool.paint(right.paint).color);
+            assert_eq!(left_color, right_color, "node {index} color");
+        }
     }
 
     #[test]
@@ -3883,6 +4645,108 @@ mod tests {
     }
 
     #[test]
+    fn targeted_restyle_skips_unused_class_and_unrelated_trees() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let toggle = element(&mut dom, root, "div", &[("class", "toggle")]);
+        let panel = element(&mut dom, toggle, "div", &[("class", "panel")]);
+        let other = element(&mut dom, root, "div", &[("class", "other")]);
+        let leaf = element(&mut dom, other, "span", &[]);
+        let css = ".panel { display: flex; } .open .panel { display: block; }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        let mut styles = resolve(&dom, "", &[css]);
+        let leaf_style = styles.style_for(leaf.as_usize());
+        assert_eq!(computed(&styles, panel).display, DisplayMode::Flex);
+        let env = resolve_env(&media, &fonts);
+        let unused = styles.restyle_for_class_change(&dom, &index, toggle, "unused", env, &limits);
+        assert_eq!(unused, 0);
+        dom.set_attr(toggle, "class", "toggle open");
+        let count = styles.restyle_for_class_change(&dom, &index, toggle, "open", env, &limits);
+        assert_eq!(count, 2);
+        assert_eq!(computed(&styles, panel).display, DisplayMode::Block);
+        assert_eq!(styles.style_for(leaf.as_usize()), leaf_style);
+    }
+
+    #[test]
+    fn non_inherited_class_change_prunes_descendants() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(&mut dom, card, "div", &[("class", "child")]);
+        let css = ".card.open { background-color: rgb(30, 41, 59); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        let mut styles = resolve(&dom, "", &[css]);
+        let child_style = styles.style_for(child.as_usize());
+        dom.set_attr(card, "class", "card open");
+        let env = resolve_env(&media, &fonts);
+        let count = styles.restyle_for_class_change(&dom, &index, card, "open", env, &limits);
+        assert_eq!(count, 1);
+        assert_eq!(styles.style_for(child.as_usize()), child_style);
+    }
+
+    #[test]
+    fn inherit_keyword_and_inline_inherit_block_pruning() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(
+            &mut dom,
+            card,
+            "div",
+            &[("style", "background-color: inherit")],
+        );
+        let css = ".card.open { background-color: rgb(10, 20, 30); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        assert!(index_of(".child { background-color: inherit }").has_non_inherited_inherit_keyword);
+        let mut styles = resolve(&dom, "", &[css]);
+        dom.set_attr(card, "class", "card open");
+        let env = resolve_env(&media, &fonts);
+        let count = styles.restyle_for_class_change(&dom, &index, card, "open", env, &limits);
+        assert!(count > 1);
+        let paint = styles.pool.paint(computed(&styles, child).paint);
+        assert_eq!(
+            styles.pool.color_rgba8(paint.background_color),
+            Rgba8([10, 20, 30, 255])
+        );
+    }
+
+    #[test]
+    fn pass_counters_reset_between_restyles() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[]);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[]);
+        let css1 = "div { --base: 1234; --x: var(--base) var(--base) }";
+        let index = build_rule_index(&config.ua_stylesheet, &[css1], &media, &config.limits);
+        restyle_subtree(&dom, root, &mut styles, &media, &fonts, &index, &config);
+        let Some(atom) = styles.pool.lookup_atom("--x") else {
+            panic!("atom");
+        };
+        let value = |styles: &DocumentStyles| {
+            let id = styles.style_for(node.as_usize());
+            let custom = styles.pool.get(id).custom_props;
+            styles.pool.get_custom_prop(custom, atom).map(str::to_owned)
+        };
+        assert_eq!(value(&styles).as_deref(), Some("1234 1234"));
+        let css2 = "div { --base: 5678; --x: var(--base) var(--base) }";
+        let index = build_rule_index(&config.ua_stylesheet, &[css2], &media, &config.limits);
+        restyle_subtree(&dom, root, &mut styles, &media, &fonts, &index, &config);
+        assert_eq!(value(&styles).as_deref(), Some("5678 5678"));
+    }
+
+    #[test]
     fn document_index_resolve_matches_unfiltered_index() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -3917,6 +4781,65 @@ mod tests {
     }
 
     #[test]
+    fn restyle_subtree_reuses_index_media_queries() {
+        struct CountMedia {
+            inner: DefaultMediaEnv,
+            width_calls: Cell<usize>,
+        }
+        impl MediaEnv for CountMedia {
+            fn viewport_width(&self) -> f32 {
+                self.width_calls.set(self.width_calls.get() + 1);
+                self.inner.viewport_width()
+            }
+            fn viewport_height(&self) -> f32 {
+                self.inner.viewport_height()
+            }
+        }
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[("class", "a")]);
+        let css: String = (0..50)
+            .map(|i| format!("@media (min-width: {}px) {{ .a {{ color: red }} }}", i + 1))
+            .collect();
+        let config = SandConfig::default();
+        let media = CountMedia {
+            inner: DefaultMediaEnv::default(),
+            width_calls: Cell::new(0),
+        };
+        let index = build_rule_index(
+            &config.ua_stylesheet,
+            &[css.as_str()],
+            &media,
+            &config.limits,
+        );
+        let mut styles =
+            resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+        dom.set_attr(div, "class", "b");
+        restyle_subtree(
+            &dom,
+            dom.root(),
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        let after_first = media.width_calls.get();
+        restyle_subtree(
+            &dom,
+            dom.root(),
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        // Each restyle reads the viewport twice in resolve_env; the preludes stay in the index.
+        let extra = media.width_calls.get() - after_first;
+        assert!(extra <= 2, "restyle re-evaluated {extra} media preludes");
+    }
+
+    #[test]
     fn long_adjacent_var_values_resolve_for_every_element() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -3939,7 +4862,8 @@ mod tests {
         let fonts = DefaultFontMetrics;
         let config = SandConfig::default();
         let index = build_rule_index("", &[css.as_str()], &media, &config.limits);
-        let styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        restyle_subtree(&dom, host, &mut styles, &media, &fonts, &index, &config);
         let resolved = kids
             .iter()
             .filter(|&&kid| computed(&styles, kid).font_family != FontFamilyId(0))
@@ -3956,7 +4880,9 @@ mod tests {
         let fonts = DefaultFontMetrics;
         let config = SandConfig::default();
         let css1 = ".a { color: rgba(0, 0, 0, 0.293); }";
-        let styles = resolve_document(&dom, &media, &fonts, &config, &[css1]);
+        let css2 = ".a { color: rgba(0, 0, 0, 0.293); background-color: red; }";
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css1]);
+        let index = build_rule_index(&config.ua_stylesheet, &[css2], &media, &config.limits);
         let id = styles.style_for(node.as_usize());
         let before = styles.pool.paint(computed(&styles, node).paint).color;
         assert!(before.is_full());
@@ -3964,6 +4890,21 @@ mod tests {
         assert_eq!(
             styles.pool.serialize_property(id, "color").as_deref(),
             expected
+        );
+        restyle_subtree(&dom, root, &mut styles, &media, &fonts, &index, &config);
+        let id = styles.style_for(node.as_usize());
+        let after = styles.pool.paint(computed(&styles, node).paint).color;
+        assert_eq!(after, before);
+        assert_eq!(
+            styles.pool.serialize_property(id, "color").as_deref(),
+            expected
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "background-color")
+                .as_deref(),
+            Some("rgb(255, 0, 0)")
         );
     }
 
@@ -4746,6 +5687,40 @@ mod tests {
     }
 
     #[test]
+    fn restyle_from_non_first_sibling_keeps_sibling_index() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let lead = dom.create_text("lead");
+        dom.append_child(parent, lead);
+        element(&mut dom, parent, "span", &[]);
+        let second = element(&mut dom, parent, "span", &[("class", "target")]);
+        let tail = dom.create_text("tail");
+        dom.append_child(parent, tail);
+        element(&mut dom, parent, "span", &[]);
+        let css = "span { width: calc(10px * sibling-index()); \
+                   height: calc(10px * sibling-count()); } \
+                   span:nth-child(2) { color: rgb(7, 7, 7); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        restyle_subtree(&dom, second, &mut styles, &media, &fonts, &index, &config);
+        let fresh = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        assert_eq!(computed(&styles, second).width, LengthPctAuto::Px(20.0));
+        assert_eq!(computed(&styles, second).height, LengthPctAuto::Px(30.0));
+        assert_eq!(
+            computed(&styles, second).width,
+            computed(&fresh, second).width
+        );
+        assert_eq!(
+            computed(&styles, second).height,
+            computed(&fresh, second).height
+        );
+    }
+
+    #[test]
     fn atom_bucket_caches_hit_and_match_string_lookup() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -4981,6 +5956,8 @@ mod tests {
         parents: Cell<usize>,
         class_scans: Cell<usize>,
         has_class_calls: Cell<usize>,
+        panic_target: Option<NodeId>,
+        armed: Cell<bool>,
     }
 
     impl CountDom {
@@ -4990,6 +5967,8 @@ mod tests {
                 parents: Cell::new(0),
                 class_scans: Cell::new(0),
                 has_class_calls: Cell::new(0),
+                panic_target: None,
+                armed: Cell::new(false),
             }
         }
     }
@@ -5000,6 +5979,9 @@ mod tests {
             self.inner.parent(n)
         }
         fn is_element(&self, n: NodeId) -> bool {
+            if self.armed.get() && self.panic_target == Some(n) {
+                panic!("injected mid-restyle panic");
+            }
             self.inner.is_element(n)
         }
         fn has_class(&self, n: NodeId, c: &str, ci: bool) -> bool {
@@ -5011,6 +5993,29 @@ mod tests {
             self.inner.for_each_class(n, f);
         }
         forward_dom! { node_count() -> usize; root() -> NodeId; first_child(n: NodeId) -> Option<NodeId>; last_child(n: NodeId) -> Option<NodeId>; prev_sibling(n: NodeId) -> Option<NodeId>; next_sibling(n: NodeId) -> Option<NodeId>; is_text(n: NodeId) -> bool; is_empty_for_pseudo(n: NodeId) -> bool; tag_name(n: NodeId) -> Option<&str>; namespace(n: NodeId) -> NamespaceId; id_str(n: NodeId) -> Option<&str>; attr_value(n: NodeId, a: &str) -> Option<&str>; element_state(n: NodeId) -> ElementState; inline_style(n: NodeId) -> Option<&str>; }
+    }
+
+    #[test]
+    fn pool_text_stays_bounded_across_restyles() {
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let env = resolve_env(&media, &fonts);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[]);
+        let css = "div { --b: var(--a) var(--a) var(--a) var(--a); \
+                   --c: var(--b) var(--b) var(--b) var(--b); }";
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        styles.pool.set_retained_limit(4096);
+        let generation = styles.generation();
+        for i in 1..=200 {
+            dom.set_attr(node, "style", &format!("--a: {i}px; width: {i}px"));
+            styles.restyle_for_attr_change(&dom, &index, node, "style", env, &config.limits);
+        }
+        assert!(styles.generation() > generation);
+        assert!(!styles.pool.over_retained_limit());
     }
 
     #[test]
@@ -5203,6 +6208,175 @@ mod tests {
     }
 
     #[test]
+    fn sibling_restyle_shares_ancestor_walk() {
+        let measure = |h: usize, k: usize| -> usize {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let mut cur = root;
+            for _ in 0..h {
+                cur = element(&mut dom, cur, "div", &[]);
+            }
+            let first = element(&mut dom, cur, "span", &[]);
+            for _ in 1..k {
+                element(&mut dom, cur, "span", &[("class", "b")]);
+            }
+            let media = DefaultMediaEnv::default();
+            let config = SandConfig::default();
+            let css = ".a + .b { color: red }";
+            let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+            let index = build_rule_index("", &[css], &media, &config.limits);
+            dom.set_attr(first, "class", "a");
+            let view = CountDom::new(dom);
+            let env = resolve_env(&media, &DefaultFontMetrics);
+            styles.restyle_for_class_change(&view, &index, first, "a", env, &config.limits);
+            view.parents.get()
+        };
+        let p1 = measure(200, 200);
+        let p2 = measure(400, 400);
+        assert!(p2 * 10 <= p1 * 23, "p1={p1}, p2={p2}");
+    }
+
+    #[test]
+    fn pseudo_style_cleared_when_rule_removed() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let div = element(&mut dom, root, "div", &[("class", "a")]);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let css1 = ".a::before { content: \"secret\"; color: red; }";
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css1]);
+        assert!(styles
+            .pseudo_style_for(div.as_usize(), PseudoElement::Before)
+            .is_some());
+        let index = build_rule_index(
+            &config.ua_stylesheet,
+            &[".a { color: blue; }"],
+            &media,
+            &config.limits,
+        );
+        restyle_subtree(&dom, root, &mut styles, &media, &fonts, &index, &config);
+        assert_eq!(
+            styles.pseudo_style_for(div.as_usize(), PseudoElement::Before),
+            None
+        );
+    }
+
+    #[test]
+    fn bucket_cache_bounded_with_unrelated_atoms() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[("class", "a")]);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let css = ".a { color: red; } .b { color: blue; }";
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let env = resolve_env(&media, &fonts);
+        let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        for i in 0..20_000 {
+            dom.set_attr(node, "data-k", &format!("v{i}"));
+        }
+        dom.set_attr(node, "class", "b");
+        styles.restyle_for_class_change(&dom, &index, node, "b", env, &config.limits);
+        assert!(styles.restyle_cache.0.is_some());
+        assert_eq!(color_of(&styles, node), Rgba8::rgba(0, 0, 255, 255));
+        let big = format!("--k: {};", "x".repeat(256 * 1024));
+        dom.set_attr(node, "style", &big);
+        styles.restyle_for_class_change(&dom, &index, node, "b", env, &config.limits);
+        let cache = styles.restyle_cache.0.as_ref().expect("restyle cache");
+        assert!(cache.class_bucket_cache.len() <= 4096);
+        assert!(cache.decl_arena.capacity() <= INLINE_ARENA_CAP);
+    }
+
+    #[test]
+    fn restyle_subtree_leaf_uses_cached_incremental_path() {
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let index = build_rule_index(
+            "",
+            &[".a { color: rgb(255, 0, 0) }"],
+            &media,
+            &config.limits,
+        );
+        let measure = |n: usize| -> (usize, bool) {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let ul = element(&mut dom, root, "ul", &[]);
+            let mut last = ul;
+            for _ in 0..n {
+                last = element(&mut dom, ul, "li", &[]);
+            }
+            let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+            dom.set_attr(last, "class", "a");
+            let view = CountDom::new(dom);
+            restyle_subtree(&view, last, &mut styles, &media, &fonts, &index, &config);
+            let red = color_of(&styles, last) == Rgba8::rgba(255, 0, 0, 255);
+            (view.class_scans.get(), red)
+        };
+        let (s1, red1) = measure(200);
+        let (s2, red2) = measure(800);
+        assert!(
+            s2 <= s1 * 2 && s2 < 50 && red1 && red2,
+            "200 -> {s1}, 800 -> {s2}"
+        );
+    }
+
+    #[test]
+    fn panic_mid_restyle_poisons_until_full_pass() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let child = element(&mut dom, parent, "span", &[]);
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let css = ".a { color: red; }";
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let mut styles =
+            resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+        dom.set_attr(parent, "class", "a");
+        let mut view = CountDom::new(dom);
+        view.panic_target = Some(child);
+        view.armed.set(true);
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            styles.restyle_for_class_change(&view, &index, parent, "a", env, &config.limits);
+        }));
+        assert!(res.is_err());
+        assert!(styles.poisoned);
+        view.armed.set(false);
+        styles.restyle_for_class_change(&view, &index, parent, "a", env, &config.limits);
+        assert_eq!(color_of(&styles, parent), color_of(&styles, child));
+    }
+
+    #[test]
+    fn unwind_during_pool_reset_leaves_styles_poisoned() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let child = element(&mut dom, parent, "span", &[]);
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let index = build_rule_index("", &[".a { color: red }"], &media, &config.limits);
+        let mut styles =
+            resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+        let mut view = CountDom::new(dom);
+        view.panic_target = Some(child);
+        view.armed.set(true);
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            styles.full_restyle_fresh(&view, &index, &config.limits, env);
+        }));
+        assert!(res.is_err() && styles.poisoned);
+        view.armed.set(false);
+        styles.restyle_for_attr_change(&view, &index, parent, "class", env, &config.limits);
+        assert!(!styles.poisoned);
+    }
+
+    #[test]
     fn visited_state_does_not_change_rule_work() {
         let css: String = (0..100)
             .map(|i| format!(".c:visited {{ width: {i}px }}"))
@@ -5255,6 +6429,209 @@ mod tests {
     }
 
     #[test]
+    fn retained_pool_bytes_stay_bounded_across_restyles() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[]);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let css = "div { color: blue }";
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        styles.pool.set_retained_limit(4096);
+        let name = "a".repeat(1024);
+        let mut bytes = [0usize; 2];
+        let mut ids = [0u32; 2];
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        for (phase, (out_bytes, out_id)) in bytes.iter_mut().zip(ids.iter_mut()).enumerate() {
+            for i in phase * 20..phase * 20 + 20 {
+                dom.set_attr(
+                    node,
+                    "style",
+                    &format!("--{name}{i}: red; width: {}px", i + 1),
+                );
+                restyle_subtree(&dom, root, &mut styles, &media, &fonts, &index, &config);
+            }
+            *out_bytes = styles.pool.retained_bytes();
+            *out_id = styles.style_for(node.as_usize()).0;
+        }
+        assert!(
+            bytes[1] <= 16_384,
+            "pool retained {} B after 40 restyles ({} B after 20)",
+            bytes[1],
+            bytes[0]
+        );
+        assert!(
+            ids[1] <= 32,
+            "StylePool.boxes reached id {} ({} after 20)",
+            ids[1],
+            ids[0]
+        );
+    }
+
+    #[test]
+    fn pool_generation_tracks_full_resets() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[("class", "a")]);
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let css = ".a { color: red } .b { color: blue }";
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let env = resolve_env(&media, &fonts);
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        let generation = styles.generation();
+        dom.set_attr(node, "class", "b");
+        styles.restyle_for_class_change(&dom, &index, node, "b", env, &config.limits);
+        assert_eq!(styles.generation(), generation);
+        assert_eq!(color_of(&styles, node), Rgba8::rgba(0, 0, 255, 255));
+        styles.pool.set_retained_limit(4096);
+        let restyle_index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        for i in 0..20 {
+            dom.set_attr(node, "style", &format!("--v: {}", "x".repeat(4000 + i)));
+            restyle_subtree(
+                &dom,
+                root,
+                &mut styles,
+                &media,
+                &fonts,
+                &restyle_index,
+                &config,
+            );
+        }
+        assert!(styles.generation() > generation);
+    }
+
+    #[test]
+    fn sibling_restyle_scans_ancestors_once() {
+        let measure = |h: usize, k: usize| -> usize {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let mut cur = root;
+            for _ in 0..h {
+                cur = element(&mut dom, cur, "div", &[]);
+            }
+            let first = element(&mut dom, cur, "span", &[]);
+            for _ in 1..k {
+                element(&mut dom, cur, "span", &[("class", "b")]);
+            }
+            let media = DefaultMediaEnv::default();
+            let config = SandConfig::default();
+            let css = ".a + .b { color: red }";
+            let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+            let index = build_rule_index("", &[css], &media, &config.limits);
+            dom.set_attr(first, "class", "a");
+            let view = CountDom::new(dom);
+            let env = resolve_env(&media, &DefaultFontMetrics);
+            styles.restyle_for_class_change(&view, &index, first, "a", env, &config.limits);
+            view.class_scans.get()
+        };
+        let c1 = measure(200, 200);
+        let c2 = measure(400, 400);
+        assert!(c2 * 10 <= c1 * 23, "c1={c1}, c2={c2}");
+    }
+
+    #[test]
+    fn sibling_restyle_shares_style_only_when_matching() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let first = element(&mut dom, parent, "span", &[]);
+        let second = element(&mut dom, parent, "span", &[("class", "b")]);
+        let _middle = element(&mut dom, parent, "span", &[]);
+        let third = element(&mut dom, parent, "span", &[("class", "b")]);
+        let css = ".a + .b { color: rgb(255, 0, 0) }";
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        dom.set_attr(first, "class", "a");
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        styles.restyle_for_class_change(&dom, &index, first, "a", env, &config.limits);
+        let fresh = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        assert_eq!(color_of(&styles, second), red);
+        assert_eq!(color_of(&styles, third), color_of(&fresh, third));
+        assert_ne!(color_of(&styles, third), red);
+    }
+
+    #[test]
+    fn inherited_text_shadow_reaches_descendants_after_class_change() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(&mut dom, card, "div", &[("class", "child")]);
+        let css = ".card.open { text-shadow: 1px 1px 1px rgb(1, 2, 3) }";
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        dom.set_attr(card, "class", "card open");
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        styles.restyle_for_class_change(&dom, &index, card, "open", env, &config.limits);
+        let fresh = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let shadows = |styles: &DocumentStyles, node: NodeId| -> usize {
+            let boxed = computed(styles, node);
+            styles
+                .pool
+                .effects(styles.pool.paint(boxed.paint).effects)
+                .text_shadows
+                .len()
+        };
+        assert_eq!(shadows(&fresh, child), 1);
+        assert_eq!(shadows(&styles, child), shadows(&fresh, child));
+    }
+
+    #[test]
+    fn class_and_id_changes_invalidate_attribute_selectors() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let class_el = element(&mut dom, root, "div", &[]);
+        let id_el = element(&mut dom, root, "div", &[]);
+        let css = "[class] { color: rgb(255, 0, 0) } [id] { color: rgb(0, 255, 0) }";
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        dom.set_attr(class_el, "class", "x");
+        let count =
+            styles.restyle_for_class_change(&dom, &index, class_el, "x", env, &config.limits);
+        assert!(count > 0, "class change restyled nothing");
+        dom.set_attr(id_el, "id", "y");
+        let count = styles.restyle_for_id_change(&dom, &index, id_el, "y", env, &config.limits);
+        assert!(count > 0, "id change restyled nothing");
+        let fresh = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        assert_eq!(color_of(&styles, class_el), color_of(&fresh, class_el));
+        assert_eq!(color_of(&styles, class_el), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(color_of(&styles, id_el), color_of(&fresh, id_el));
+        assert_eq!(color_of(&styles, id_el), Rgba8::rgba(0, 255, 0, 255));
+    }
+
+    #[test]
+    fn presence_filtered_index_restyles_as_document_change() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[("data-x", "y")]);
+        let child = element(&mut dom, parent, "span", &[("class", "b")]);
+        let css = "[data-x=y] .b { color: rgb(255, 0, 0) }";
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let presence = scan_doc_presence(&dom);
+        let index =
+            build_rule_index_with_presence("", &[css], &media, &config.limits, Some(&presence));
+        let mut styles =
+            resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+        assert_eq!(color_of(&styles, child), Rgba8::rgba(255, 0, 0, 255));
+        dom.set_attr(parent, "data-x", "n");
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        styles.restyle_for_attr_change(&dom, &index, parent, "data-x", env, &config.limits);
+        let fresh = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        assert_eq!(color_of(&styles, child), color_of(&fresh, child));
+    }
+
+    #[test]
     fn long_lazy_rule_keeps_every_declaration() {
         let limits = StyleLimits::default();
         let css = format!("a{{{}}}", "border:0;".repeat(16_385));
@@ -5270,6 +6647,87 @@ mod tests {
         assert_eq!(resolver.cache.lazy_decls.len(), 16_385 * 12);
         let first = resolver.cache.lazy_decls.first().map(|decl| decl.property);
         assert_eq!(first, Some(PropertyId::BorderTopWidth));
+    }
+
+    #[test]
+    fn retained_bytes_counts_font_family_heap() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "div", &[]);
+        let fonts = DefaultFontMetrics;
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let css = "div { color: blue }";
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        styles.pool.set_retained_limit(4096);
+        let generation = styles.generation();
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        for i in 0..40 {
+            let style = format!("font-family: \"f{i}{}\"", "x".repeat(1000));
+            dom.set_attr(node, "style", &style);
+            restyle_subtree(&dom, root, &mut styles, &media, &fonts, &index, &config);
+        }
+        let heap: usize = (1..=1024u32)
+            .map(|id| styles.pool.font_families(FontFamilyId(id)))
+            .take_while(|names| !names.is_empty())
+            .flat_map(|names| names.iter().map(|name| name.len()))
+            .sum();
+        let estimate = styles.pool.retained_bytes();
+        assert!(
+            styles.generation() > generation,
+            "estimate {estimate} hides {heap}"
+        );
+        assert!(heap <= 16_384, "font-family heap {heap} B");
+    }
+
+    #[test]
+    fn restyle_does_not_scan_preceding_siblings_without_a_matching_sibling_rule() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        (0..99).for_each(|_| {
+            element(&mut dom, parent, "span", &[]);
+        });
+        let last = element(&mut dom, parent, "span", &[("class", "z")]);
+        let css = ".a ~ .b { color: rgb(255, 0, 0) } .z { width: 1px }";
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let view = CountDom::new(dom);
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        let mut styles =
+            resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+        let before = view.class_scans.get();
+        for _ in 0..100 {
+            styles.restyle_for_class_change(&view, &index, last, "z", env, &config.limits);
+        }
+        assert!(view.class_scans.get() - before <= 400);
+    }
+
+    #[test]
+    fn attr_change_path_invalidates_class_id_and_style() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let class_el = element(&mut dom, root, "div", &[]);
+        let id_el = element(&mut dom, root, "div", &[]);
+        let styled = element(&mut dom, root, "div", &[]);
+        let child = element(&mut dom, styled, "span", &[]);
+        let css = ".x { color: rgb(255, 0, 0) } #y { color: rgb(0, 255, 0) }";
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        dom.set_attr(class_el, "class", "x");
+        dom.set_attr(id_el, "id", "y");
+        dom.set_attr(styled, "style", "color: rgb(0, 0, 255)");
+        for (node, attr) in [(class_el, "CLASS"), (id_el, "id"), (styled, "STYLE")] {
+            let n = styles.restyle_for_attr_change(&dom, &index, node, attr, env, &config.limits);
+            assert!(n > 0, "{attr} restyled nothing");
+        }
+        assert_eq!(color_of(&styles, class_el), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(color_of(&styles, id_el), Rgba8::rgba(0, 255, 0, 255));
+        assert_eq!(color_of(&styles, child), Rgba8::rgba(0, 0, 255, 255));
     }
 
     struct ShadowDom {
@@ -5396,6 +6854,19 @@ mod tests {
         )
     }
 
+    fn assert_same_styles(left: &DocumentStyles, right: &DocumentStyles, dom: &ShadowDom) {
+        for index in 0..dom.node_count() {
+            let node = NodeId(index as u32);
+            let (a, b) = (computed(left, node), computed(right, node));
+            assert_eq!(a.width, b.width, "node {index} width");
+            assert_eq!(a.height, b.height, "node {index} height");
+            assert_eq!(a.display, b.display, "node {index} display");
+            let lc = left.pool.color_rgba8(left.pool.paint(a.paint).color);
+            let rc = right.pool.color_rgba8(right.pool.paint(b.paint).color);
+            assert_eq!(lc, rc, "node {index} color");
+        }
+    }
+
     #[test]
     fn shadow_tree_skips_author_rules_but_keeps_ua_inline_and_inheritance() {
         let mut view = shadow_view(true);
@@ -5490,6 +6961,54 @@ mod tests {
     }
 
     #[test]
+    fn restyle_in_shadow_tree_and_of_host_matches_fresh() {
+        let mut view = shadow_view(true);
+        let css = ".host { width: 50px; color: rgb(1, 2, 3) } \
+                   .host.open { display: flex; width: 60px; color: rgb(4, 5, 6) } \
+                   .secret { color: rgb(7, 8, 9) } .secret.open { color: rgb(10, 11, 12) }";
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let mut styles = resolve_document(&view, &media, &fonts, &config, &[css]);
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let env = resolve_env(&media, &fonts);
+        view.inner
+            .set_attr(view.shadow_child, "class", "secret open");
+        styles.restyle_for_class_change(
+            &view,
+            &index,
+            view.shadow_child,
+            "open",
+            env,
+            &config.limits,
+        );
+        let fresh = resolve_document(&view, &media, &fonts, &config, &[css]);
+        assert_same_styles(&styles, &fresh, &view);
+        view.inner.set_attr(view.host, "class", "host open");
+        restyle_subtree(
+            &view,
+            view.host,
+            &mut styles,
+            &media,
+            &fonts,
+            &index,
+            &config,
+        );
+        let fresh = resolve_document(&view, &media, &fonts, &config, &[css]);
+        assert_same_styles(&styles, &fresh, &view);
+        restyle_subtree(
+            &view,
+            view.shadow_child,
+            &mut styles,
+            &media,
+            &fonts,
+            &index,
+            &config,
+        );
+        assert_same_styles(&styles, &fresh, &view);
+    }
+
+    #[test]
     fn ua_scope_does_not_cross_shadow_root() {
         let mut inner = TestDom::new();
         let root = inner.root();
@@ -5500,7 +7019,7 @@ mod tests {
         let shadow_child = inner.create_element("span");
         inner.append_child(shadow_root, shadow_child);
         let light_child = element(&mut inner, outer, "span", &[]);
-        let view = ShadowDom {
+        let mut view = ShadowDom {
             inner,
             host,
             shadow_root,
@@ -5514,6 +7033,18 @@ mod tests {
             computed(&styles, light_child).width,
             LengthPctAuto::Px(50.0)
         );
+        let config = SandConfig {
+            ua_stylesheet: ua.to_owned(),
+            ..SandConfig::default()
+        };
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let index = build_rule_index(&config.ua_stylesheet, &[], &media, &config.limits);
+        let env = resolve_env(&media, &fonts);
+        view.inner.set_attr(shadow_child, "style", "height: 20px");
+        let mut styles = resolve_shadow(&view, ua, &[]);
+        styles.restyle_for_attr_change(&view, &index, shadow_child, "style", env, &config.limits);
+        assert_eq!(computed(&styles, shadow_child).width, LengthPctAuto::Auto);
     }
 
     #[test]
@@ -5599,21 +7130,383 @@ mod tests {
     #[test]
     fn shadow_subtree_ignores_outer_tree_in_full_pass_and_restyle() {
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
-        let a = shadow_under_outer("ul", "li");
-        let b = shadow_under_outer("div", "p");
+        let mut a = shadow_under_outer("ul", "li");
+        let mut b = shadow_under_outer("div", "p");
         let media = DefaultMediaEnv::default();
         let config = SandConfig {
             ua_stylesheet: ua.to_owned(),
             ..SandConfig::default()
         };
-        let sa = resolve_document(&a, &media, &DefaultFontMetrics, &config, &[]);
-        let sb = resolve_document(&b, &media, &DefaultFontMetrics, &config, &[]);
+        let index = build_rule_index(&config.ua_stylesheet, &[], &media, &config.limits);
+        let mut sa = resolve_document(&a, &media, &DefaultFontMetrics, &config, &[]);
+        let mut sb = resolve_document(&b, &media, &DefaultFontMetrics, &config, &[]);
         let (na, nb) = (a.shadow_child, b.shadow_child);
         let (la, lb) = (a.light_child, b.light_child);
         for (x, y) in [(na, nb), (la, lb)] {
             assert_shadow_same(&sa, &sb, x, y);
         }
         assert_eq!(computed(&sa, na).margin[0], LengthPctAuto::Px(16.0));
+        for (view, styles) in [(&mut a, &mut sa), (&mut b, &mut sb)] {
+            view.inner.set_attr(view.shadow_child, "class", "s open");
+            restyle_subtree(
+                view,
+                view.shadow_child,
+                styles,
+                &media,
+                &DefaultFontMetrics,
+                &index,
+                &config,
+            );
+        }
+        for (x, y) in [(na, nb), (la, lb)] {
+            assert_shadow_same(&sa, &sb, x, y);
+        }
+        assert_eq!(computed(&sa, na).margin[0], LengthPctAuto::Px(16.0));
+    }
+
+    fn restyle_fixture(dom: &TestDom, css: &str) -> (RuleIndex, DocumentStyles, ResolveEnv) {
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let styles = resolve_document_with_index(dom, &index, &media, &DefaultFontMetrics, &config);
+        (index, styles, resolve_env(&media, &DefaultFontMetrics))
+    }
+
+    #[test]
+    fn unread_attribute_restyles_nothing() {
+        let media = DefaultMediaEnv::default();
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[], &media, &limits);
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(&mut dom, root, "div", &[("data-x", "1")]);
+        let mut styles = resolve(&dom, "", &[]);
+        let count = styles.restyle_for_attr_change(&dom, &index, el, "data-x", env, &limits);
+        assert_eq!(count, 0, "unread attribute restyled {count} nodes");
+    }
+
+    #[test]
+    fn document_scope_keeps_cache_and_nth_of_stays_local() {
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let measure = |css: &str, n: usize, toggles: usize| -> (usize, bool) {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let parent = element(&mut dom, root, "div", &[("class", "p")]);
+            let target = element(&mut dom, parent, "span", &[]);
+            for _ in 0..n {
+                element(&mut dom, root, "div", &[]);
+            }
+            let index = build_rule_index("", &[css], &media, &config.limits);
+            let mut styles =
+                resolve_document_with_index(&dom, &index, &media, &DefaultFontMetrics, &config);
+            let env = resolve_env(&media, &DefaultFontMetrics);
+            let mut total = 0usize;
+            for step in 0..toggles {
+                dom.set_attr(target, "class", if step % 2 == 0 { "a" } else { "" });
+                total +=
+                    styles.restyle_for_class_change(&dom, &index, target, "a", env, &config.limits);
+            }
+            (total, styles.restyle_cache.0.is_some())
+        };
+        let (has, cached) = measure(".p:has(.a) { color: rgb(255, 0, 0) }", 200, 200);
+        assert!(cached, "document-scope restyle dropped the restyle cache");
+        assert_eq!(has, 200 * 203, "document scope must restyle every node");
+        let css = ":nth-child(2 of .a) { color: rgb(255, 0, 0) }";
+        let (nth1, cached) = measure(css, 200, 200);
+        let (nth2, _) = measure(css, 400, 400);
+        assert!(cached, "nth-of restyle dropped the restyle cache");
+        assert_eq!(nth1, 400, "restyled outside the parent subtree");
+        assert!(nth2 * 10 <= nth1 * 23, "nth1={nth1}, nth2={nth2}");
+        let index = build_rule_index(
+            "",
+            &[".p:has(.a) { color: red } .b { width: 1px }"],
+            &media,
+            &config.limits,
+        );
+        let scope = index.feature_set().scope_for_class("b");
+        assert!(scope.self_dirty && !scope.document && !scope.parent_children);
+    }
+
+    #[test]
+    fn sibling_combinators_restyle_only_their_reach_and_keep_sharing() {
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let measure = |k: usize, r: usize| -> usize {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let parent = element(&mut dom, root, "div", &[]);
+            let first = element(&mut dom, parent, "div", &[("class", "a")]);
+            for _ in 1..k {
+                element(&mut dom, parent, "div", &[("class", "b")]);
+            }
+            let mut css = String::from(".a + .b { color: rgb(255, 0, 0) }");
+            for i in 0..r {
+                css.push_str(&format!("div.b {{ width: {}px }}", i + 1));
+            }
+            let index = build_rule_index("", &[css.as_str()], &media, &config.limits);
+            let view = CountDom::new(dom);
+            let mut styles =
+                resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+            let env = resolve_env(&media, &DefaultFontMetrics);
+            let before = view.has_class_calls.get();
+            styles.restyle_for_class_change(&view, &index, first, "a", env, &config.limits);
+            view.has_class_calls.get() - before
+        };
+        let (c1, c2) = (measure(100, 100), measure(200, 200));
+        assert!(c2 * 10 <= c1 * 23, "c1={c1}, c2={c2}");
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let first = element(&mut dom, parent, "div", &[("class", "a")]);
+        let _second = element(&mut dom, parent, "div", &[("class", "b")]);
+        let third = element(&mut dom, parent, "div", &[("class", "b")]);
+        let fourth = element(&mut dom, parent, "div", &[("class", "b")]);
+        let (index, mut styles, env) =
+            restyle_fixture(&dom, ".a + .b + .b { color: rgb(255, 0, 0) }");
+        let count = styles.restyle_for_class_change(&dom, &index, first, "a", env, &config.limits);
+        assert_eq!(count, 3, "chained + restyled {count} nodes");
+        assert_eq!(color_of(&styles, third), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(color_of(&styles, fourth), Rgba8::BLACK);
+        let wide = build_rule_index("", &[".a + .b ~ .c { color: red }"], &media, &config.limits);
+        assert!(wide.feature_set().scope_for_class("a").siblings);
+    }
+
+    #[test]
+    fn subtree_restyle_updates_ancestor_has_and_stays_local_without_it() {
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "g")]);
+        let inner = element(&mut dom, outer, "div", &[]);
+        let index = build_rule_index(
+            "",
+            &[".g:has(.x) { color: rgb(255, 0, 0) }"],
+            &media,
+            &config.limits,
+        );
+        let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        element(&mut dom, inner, "span", &[("class", "x")]);
+        restyle_subtree(&dom, inner, &mut styles, &media, &fonts, &index, &config);
+        let fresh = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        assert_eq!(color_of(&styles, outer), color_of(&fresh, outer));
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "g")]);
+        let inner = element(&mut dom, outer, "div", &[]);
+        let index = build_rule_index(
+            "",
+            &[".g { color: rgb(0, 0, 255) } .x { width: 2px }"],
+            &media,
+            &config.limits,
+        );
+        let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        let added = element(&mut dom, inner, "span", &[("class", "x")]);
+        styles.node_styles[outer.as_usize()] = StyleId::INITIAL;
+        restyle_subtree(&dom, inner, &mut styles, &media, &fonts, &index, &config);
+        assert_eq!(computed(&styles, added).width, LengthPctAuto::Px(2.0));
+        assert_eq!(
+            styles.style_for(outer.as_usize()),
+            StyleId::INITIAL,
+            "ancestor restyled"
+        );
+    }
+
+    #[test]
+    fn root_rlh_matches_fresh_after_a_restyle() {
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        for (line, expected) in [("40px", 40.0f32), ("2rlh", 38.4)] {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let html = element(&mut dom, root, "html", &[]);
+            let base = format!("html {{ line-height: {line} }}");
+            let sheets = [format!("{base} .w {{ width: 1rlh }}")];
+            let mut styles = resolve_document(&dom, &media, &fonts, &config, &[&base]);
+            dom.set_attr(html, "class", "w");
+            let index =
+                build_rule_index(&config.ua_stylesheet, &[&sheets[0]], &media, &config.limits);
+            let env = resolve_env(&media, &fonts);
+            styles.restyle_for_class_change(&dom, &index, html, "w", env, &config.limits);
+            let fresh = resolve_document(&dom, &media, &fonts, &config, &[&sheets[0]]);
+            let width = computed(&fresh, html).width;
+            assert_eq!(computed(&styles, html).width, width);
+            match width {
+                LengthPctAuto::Px(v) => assert!((v - expected).abs() < 0.01, "{line}: {v}"),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+    }
+
+    struct DetachedDom {
+        inner: TestDom,
+        hidden: Vec<NodeId>,
+    }
+
+    impl DetachedDom {
+        fn skip(&self, mut node: Option<NodeId>) -> Option<NodeId> {
+            while let Some(n) = node {
+                if self.hidden.contains(&n) {
+                    node = self.inner.next_sibling(n);
+                } else {
+                    return Some(n);
+                }
+            }
+            None
+        }
+    }
+
+    impl DomView for DetachedDom {
+        fn first_child(&self, n: NodeId) -> Option<NodeId> {
+            self.skip(self.inner.first_child(n))
+        }
+        fn next_sibling(&self, n: NodeId) -> Option<NodeId> {
+            self.skip(self.inner.next_sibling(n))
+        }
+        forward_dom! { node_count() -> usize; root() -> NodeId; parent(n: NodeId) -> Option<NodeId>; last_child(n: NodeId) -> Option<NodeId>; prev_sibling(n: NodeId) -> Option<NodeId>; is_element(n: NodeId) -> bool; is_text(n: NodeId) -> bool; is_empty_for_pseudo(n: NodeId) -> bool; tag_name(n: NodeId) -> Option<&str>; namespace(n: NodeId) -> NamespaceId; id_str(n: NodeId) -> Option<&str>; has_class(n: NodeId, c: &str, ci: bool) -> bool; for_each_class(n: NodeId, f: &mut dyn FnMut(&str)) -> (); attr_value(n: NodeId, a: &str) -> Option<&str>; element_state(n: NodeId) -> ElementState; inline_style(n: NodeId) -> Option<&str>; }
+    }
+
+    #[test]
+    fn pseudo_styles_of_detached_nodes_are_pruned() {
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let css = "span::before { content: \"x\" }";
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host = element(&mut inner, root, "div", &[]);
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let mut view = DetachedDom {
+            inner,
+            hidden: Vec::new(),
+        };
+        let mut styles = resolve_document(&view, &media, &DefaultFontMetrics, &config, &[css]);
+        let mut n = 0usize;
+        let mut live = Vec::new();
+        for round in 0..4 {
+            live = (0..10)
+                .map(|_| element(&mut view.inner, host, "span", &[]))
+                .collect();
+            restyle_subtree(
+                &view,
+                host,
+                &mut styles,
+                &media,
+                &DefaultFontMetrics,
+                &index,
+                &config,
+            );
+            view.hidden.extend(live.iter().copied());
+            if round == 1 {
+                n = styles.pseudo_styles.len();
+            }
+        }
+        let two_n = styles.pseudo_styles.len();
+        assert!(
+            two_n <= 10 && two_n <= n,
+            "pseudo_styles {n} -> {two_n} for 10 live spans"
+        );
+        assert!(styles
+            .pseudo_style_for(live[0].as_usize(), PseudoElement::Before)
+            .is_some());
+    }
+
+    #[test]
+    fn pseudo_styles_shrink_after_a_restyle_removes_them() {
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let css = ".p::before { content: \"x\" }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let host = element(&mut dom, root, "div", &[]);
+        let spans: Vec<_> = (0..512)
+            .map(|_| element(&mut dom, host, "span", &[("class", "p")]))
+            .collect();
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
+        assert_eq!(styles.pseudo_styles.len(), 512);
+        for &span in &spans {
+            dom.set_attr(span, "class", "");
+        }
+        restyle_subtree(
+            &dom,
+            host,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        assert!(styles.pseudo_styles.is_empty());
+        assert!(
+            styles.pseudo_styles.capacity() <= 32,
+            "kept {} slots",
+            styles.pseudo_styles.capacity()
+        );
+        dom.set_attr(spans[0], "class", "p");
+        restyle_subtree(
+            &dom,
+            host,
+            &mut styles,
+            &media,
+            &DefaultFontMetrics,
+            &index,
+            &config,
+        );
+        assert!(styles
+            .pseudo_style_for(spans[0].as_usize(), PseudoElement::Before)
+            .is_some());
+    }
+
+    #[test]
+    fn pseudo_sweep_threshold_scales_with_document_size() {
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let css = ".p::before { content: \"x\" }";
+        let index = build_rule_index("", &[css], &media, &config.limits);
+        let run = |n: usize| -> usize {
+            let mut inner = TestDom::new();
+            let root = inner.root();
+            let host = element(&mut inner, root, "div", &[]);
+            for _ in 0..n {
+                element(&mut inner, root, "div", &[]);
+            }
+            let mut view = DetachedDom {
+                inner,
+                hidden: Vec::new(),
+            };
+            let mut styles =
+                resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+            let (mut added, mut sweeps) = (0usize, 0usize);
+            for _ in 0..40 {
+                let before = styles.pseudo_styles.len();
+                let batch: Vec<NodeId> = (0..10)
+                    .map(|_| element(&mut view.inner, host, "span", &[("class", "p")]))
+                    .collect();
+                restyle_subtree(
+                    &view,
+                    host,
+                    &mut styles,
+                    &media,
+                    &DefaultFontMetrics,
+                    &index,
+                    &config,
+                );
+                let after = styles.pseudo_styles.len();
+                if added == 0 {
+                    added = after;
+                } else if after < before + added {
+                    sweeps += 1;
+                }
+                view.hidden.extend(batch);
+            }
+            sweeps
+        };
+        let (small, large) = (run(800), run(1600));
+        assert!(large > 0 && small >= 2 * large, "sweeps {small} vs {large}");
     }
 
     #[test]
@@ -5690,5 +7583,85 @@ mod tests {
             m1 && m2 && c2 <= c1 * 3,
             "quadratic @scope matching: n=64 -> {c1}, n=128 -> {c2}"
         );
+    }
+    #[test]
+    fn single_element_restyles_skip_sibling_scans_without_sibling_values() {
+        struct SibCountDom {
+            inner: TestDom,
+            sibs: Cell<usize>,
+        }
+        impl DomView for SibCountDom {
+            fn prev_sibling(&self, n: NodeId) -> Option<NodeId> {
+                self.sibs.set(self.sibs.get() + 1);
+                self.inner.prev_sibling(n)
+            }
+            fn next_sibling(&self, n: NodeId) -> Option<NodeId> {
+                self.sibs.set(self.sibs.get() + 1);
+                self.inner.next_sibling(n)
+            }
+            fn for_each_class(&self, n: NodeId, f: &mut dyn FnMut(&str)) {
+                self.inner.for_each_class(n, f);
+            }
+            forward_dom! { node_count() -> usize; root() -> NodeId; parent(n: NodeId) -> Option<NodeId>; first_child(n: NodeId) -> Option<NodeId>; last_child(n: NodeId) -> Option<NodeId>; is_element(n: NodeId) -> bool; is_text(n: NodeId) -> bool; is_empty_for_pseudo(n: NodeId) -> bool; tag_name(n: NodeId) -> Option<&str>; namespace(n: NodeId) -> NamespaceId; id_str(n: NodeId) -> Option<&str>; has_class(n: NodeId, c: &str, ci: bool) -> bool; attr_value(n: NodeId, a: &str) -> Option<&str>; element_state(n: NodeId) -> ElementState; inline_style(n: NodeId) -> Option<&str>; }
+        }
+        let media = DefaultMediaEnv::default();
+        let config = SandConfig::default();
+        let env = resolve_env(&media, &DefaultFontMetrics);
+        let index = build_rule_index(
+            "",
+            &[".on { color: rgb(255, 0, 0); }"],
+            &media,
+            &config.limits,
+        );
+        let work = |n: usize| -> (usize, bool) {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let ul = element(&mut dom, root, "ul", &[]);
+            let items: Vec<_> = (0..n).map(|_| element(&mut dom, ul, "li", &[])).collect();
+            let mut view = SibCountDom {
+                inner: dom,
+                sibs: Cell::new(0),
+            };
+            let mut styles =
+                resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+            view.sibs.set(0);
+            for &li in &items {
+                view.inner.set_attr(li, "class", "on");
+                styles.restyle_for_class_change(&view, &index, li, "on", env, &config.limits);
+            }
+            (
+                view.sibs.get(),
+                color_of(&styles, items[0]) == Rgba8::rgba(255, 0, 0, 255),
+            )
+        };
+        let (s1, m1) = work(200);
+        let (s2, m2) = work(400);
+        assert!(
+            m1 && m2 && s2 <= s1 * 3,
+            "quadratic sibling scans across restyles: n=200 -> {s1}, n=400 -> {s2}"
+        );
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        for _ in 0..2 {
+            element(&mut dom, parent, "span", &[]);
+        }
+        let styled = element(
+            &mut dom,
+            parent,
+            "span",
+            &[
+                ("class", "on"),
+                ("style", "width: calc(10px * sibling-index())"),
+            ],
+        );
+        let view = SibCountDom {
+            inner: dom,
+            sibs: Cell::new(0),
+        };
+        let mut styles =
+            resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
+        styles.restyle_for_class_change(&view, &index, styled, "on", env, &config.limits);
+        assert_eq!(computed(&styles, styled).width, LengthPctAuto::Px(30.0));
     }
 }

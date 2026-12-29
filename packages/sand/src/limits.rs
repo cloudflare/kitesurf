@@ -42,6 +42,9 @@ impl StyleLimits {
     }
 }
 
+/// Extra retained bytes allowed above a fresh pool base before a reset.
+pub(crate) const RETAINED_POOL_GROWTH_BYTES: usize = 16 * 1024 * 1024;
+
 /// Host-injected configuration for a Sand style engine instance.
 #[derive(Clone, Debug, Default)]
 pub struct SandConfig {
