@@ -7691,7 +7691,7 @@ mod tests {
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(
             content_of(&styles, el, PseudoElement::Before),
-            "\"\" url(a.png)"
+            "\"\" url(\"a.png\")"
         );
         let odd = element(&mut dom, root, "a", &[("data-label", "a\"b\\c\nd")]);
         let css = "a::before { content: attr(data-label) }";
