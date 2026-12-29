@@ -77,7 +77,7 @@ use style::thread_state::{self, ThreadState};
 use style::traversal::{recalc_style_at, resolve_style, DomTraversal};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
-use style::values::computed::{ContainerType, CSSPixelLength, Length};
+use style::values::computed::{ContainerType, Content, CSSPixelLength, Image, Length};
 use style::values::specified::font::QueryFontMetricsFlags;
 use style::values::{AtomIdent, AtomString};
 use style::Atom;
@@ -449,16 +449,31 @@ fn generated_styles(styles: &ElementStyles) -> [Option<&ServoArc<ComputedValues>
 }
 
 /// Whether a reader of `replaced_styles` can see a difference between the old and new styles.
-fn replaced_styles_differ(old: &ElementStyles, new: &ElementStyles) -> bool {
+fn replaced_styles_differ(old: &ElementStyles, new: &ElementStyles, has_parts: bool) -> bool {
     let (old_primary, new_primary) = match (old.get_primary(), new.get_primary()) {
         (None, None) => return false,
         (Some(old), Some(new)) => (old, new),
         _ => return true,
     };
-    !same_style_structs(old_primary, new_primary)
+    if ServoArc::ptr_eq(old_primary, new_primary) {
+        return !same_pseudo_styles(old, new);
+    }
+    has_parts
+        || !same_style_structs(old_primary, new_primary)
         || old_primary.effective_zoom != new_primary.effective_zoom
         || old_primary.custom_properties() != new_primary.custom_properties()
         || !same_pseudo_styles(old, new)
+        || names_image(new_primary)
+}
+
+/// Whether a style names an image. A new style asks again for one that failed, even an equal one.
+fn names_image(style: &ComputedValues) -> bool {
+    let is_url = |image: &Image| matches!(image, Image::Url(_));
+    style.get_background().background_image.0.iter().any(is_url)
+        || style.get_svg().mask_image.0.iter().any(is_url)
+        || is_url(&style.get_border().border_image_source)
+        || is_url(&style.get_list().list_style_image)
+        || matches!(style.get_content(), Content::Items(_))
 }
 
 macro_rules! same_style_structs {
@@ -2624,7 +2639,11 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
                 .any(|(old, new)| fragment_state_changed(old, new))
         };
         let paint_changed = bits != 0 || !had_style || fixed_bg_changed || first_line_changed;
-        let visible_change = replaced_styles_differ(&old_styles, &data.styles);
+        // The parts of these controls have no stored style that could tell what changed.
+        let has_parts = [local_name!("select"), local_name!("input")]
+            .iter()
+            .any(|tag| element.doc().is_html_tag(node_id, tag));
+        let visible_change = replaced_styles_differ(&old_styles, &data.styles, has_parts);
         data.clear_restyle_flags_and_damage();
         drop(data);
         RESTYLE_REPORT.with(|report| {
