@@ -1152,7 +1152,15 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         seen[slot] |= bit;
     }
     for &(entry, physical) in specials.iter().rev() {
-        if ctx.apply_cold(&entry, physical, 0) {
+        // A compiled value has no text for the cold path.
+        let applied = apply_compiled::<ZOOMED>(
+            &mut *ctx.state,
+            physical,
+            entry.compiled,
+            &ctx.env,
+            &mut *ctx.pool,
+        );
+        if applied || ctx.apply_cold(&entry, physical, 0) {
             let index = physical as usize;
             seen[index >> 6] |= 1u64 << (index & 63);
         }

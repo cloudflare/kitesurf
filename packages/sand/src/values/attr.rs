@@ -114,13 +114,6 @@ pub fn parse_head(reference: &str) -> Option<AttrHead<'_>> {
     Some(AttrHead { name, ty })
 }
 
-/// Record the first top-level comma of an attr() head range.
-fn mark_comma(head: &mut (usize, usize, Option<usize>), index: usize) {
-    if head.1 == usize::MAX && head.2.is_none() {
-        head.2 = Some(index);
-    }
-}
-
 /// Visit every valid attr() head; false when any var(), env() or attr() call is malformed.
 fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
     if !crate::values::var::contains_call(text) {
@@ -162,8 +155,9 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
             let Some(&(_, Some(slot))) = stack.last() else {
                 continue;
             };
+            // Only the first top-level comma ends the head.
             if let Some(head) = heads.get_mut(slot) {
-                mark_comma(head, index);
+                head.2.get_or_insert(index);
             }
         }
     }
