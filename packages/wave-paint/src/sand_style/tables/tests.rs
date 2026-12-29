@@ -80,7 +80,7 @@ fn border_edges_match_stylo() {
         let html = format!("<div style=\"{css}\"></div>");
         let (styles, style, cv) = styled(&html, "div");
         let actual = border_edges_from_cv(&styles.pool, style);
-        let expected = bs::border_edges_from_cv(&cv);
+        let expected = bs::table_borders::border_edges_from_cv(&cv);
         for (index, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
             let label = format!("{css} side {index}");
             assert_eq!(a.side, e.side, "{label}");

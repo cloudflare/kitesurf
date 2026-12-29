@@ -921,8 +921,13 @@ fn canvas_position_box_follows_html_border_box() {
     tree.append_child(root, html_frag);
     tree.set_root(root);
     let view = wave_layout::view::LayoutView::for_paint(&tree);
-    let position =
-        super::canvas_position_box(&doc, view, html, viewport, PhysicalPoint { x: 0.0, y: 0.0 });
+    let position = crate::canvas::canvas_position_box(
+        &doc,
+        view,
+        html,
+        viewport,
+        PhysicalPoint { x: 0.0, y: 0.0 },
+    );
     assert_eq!(position.border_rect, html_rect);
 }
 

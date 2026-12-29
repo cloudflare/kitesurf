@@ -80,10 +80,14 @@ fn inline_style_reads_match_stylo() {
         let (pool, style, doc, node, cv) = styled(html, "div");
         assert_eq!(
             has_effects_filter(&pool, style),
-            bt::has_effects_filter(&cv),
+            bt::stylo::has_effects_filter(&cv),
             "{html}"
         );
-        assert_eq!(box_opacity(&pool, style), bt::box_opacity(&cv), "{html}");
+        assert_eq!(
+            box_opacity(&pool, style),
+            bt::stylo::box_opacity(&cv),
+            "{html}"
+        );
         assert_eq!(
             inline_element_has_effects(&pool, style),
             bt::inline_element_has_effects(&cv),
@@ -91,47 +95,51 @@ fn inline_style_reads_match_stylo() {
         );
         assert_eq!(
             is_inline_level_style(&pool, style),
-            bt::is_inline_level_style(&cv),
+            bt::stylo::is_inline_level_style(&cv),
             "{html}"
         );
         assert_eq!(
             is_item_container(&pool, style),
-            bt::is_item_container(&cv),
+            bt::stylo::is_item_container(&cv),
             "{html}"
         );
         assert_eq!(
             outline_may_paint(&pool, style),
-            bt::outline_may_paint(&cv),
+            bt::stylo::outline_may_paint(&cv),
             "{html}"
         );
         assert_eq!(
             inline_has_background_image(&pool, style),
-            bt::inline_has_background_image(&cv),
+            bt::stylo::inline_has_background_image(&cv),
             "{html}"
         );
-        assert_eq!(inline_axis(&pool, style), bt::inline_axis(&cv), "{html}");
+        assert_eq!(
+            inline_axis(&pool, style),
+            bt::stylo::inline_axis(&cv),
+            "{html}"
+        );
         assert_eq!(
             generated_text_fill(&pool, style),
-            bt::generated_text_fill(&cv),
+            bt::stylo::generated_text_fill(&cv),
             "{html}"
         );
         assert_eq!(
             is_decoration_boundary(&pool, style, &doc, node),
-            bt::is_decoration_boundary(&cv, &doc, node),
+            bt::stylo::is_decoration_boundary(&cv, &doc, node),
             "{html}"
         );
         assert_eq!(
             text_decoration_run(&pool, style, 16.0),
-            bt::text_decoration_run(&cv, 16.0),
+            bt::stylo::text_decoration_run(&cv, 16.0),
             "{html}"
         );
         assert_eq!(
             inline_background_area(&pool, style, rect, 5.0, total),
-            bt::inline_background_area(&cv, rect, 5.0, total),
+            bt::stylo::inline_background_area(&cv, rect, 5.0, total),
             "{html}"
         );
         let edges = inline_piece_edges(&pool, style, rect, piece, border);
-        let expected_edges = bt::inline_piece_edges(&cv, rect, piece, border);
+        let expected_edges = bt::stylo::inline_piece_edges(&cv, rect, piece, border);
         assert_eq!(edges.cut, expected_edges.cut, "{html}");
         assert_eq!(edges.border, expected_edges.border, "{html}");
         assert_eq!(edges.radii, expected_edges.radii, "{html}");
@@ -185,12 +193,12 @@ fn inline_style_reads_match_stylo() {
         );
         assert_eq!(shadows, st::extract_text_shadows(&cv), "{html}");
         let step = resolve_run_step(&pool, style, 16.0, true, &doc, node);
-        assert_eq!(step.0, bt::box_opacity(&cv), "{html}");
+        assert_eq!(step.0, bt::stylo::box_opacity(&cv), "{html}");
         assert_eq!(
             step.1,
-            bt::is_decoration_boundary(&cv, &doc, node),
+            bt::stylo::is_decoration_boundary(&cv, &doc, node),
             "{html}"
         );
-        assert_eq!(step.2, bt::text_decoration_run(&cv, 16.0), "{html}");
+        assert_eq!(step.2, bt::stylo::text_decoration_run(&cv, 16.0), "{html}");
     }
 }

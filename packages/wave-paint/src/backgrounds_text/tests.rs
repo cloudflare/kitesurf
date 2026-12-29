@@ -1,11 +1,10 @@
-use super::{
-    linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes,
-    paint_line_boxes_with_context, rect,
-};
+use super::line_box::paint_line_boxes_with_context;
+use super::{linear_gradient_endpoints, paint_backgrounds, paint_form_control, paint_line_boxes};
 use super::{
     BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext,
     TextDecorationFlags, TextDecorationSpec,
 };
+use crate::rect;
 use crate::selected_text::SelectedTexts;
 use crate::borders_shadows::CornerRadius;
 use crate::{
@@ -439,7 +438,7 @@ fn round_half_away_matches_f32_round() {
         -1.0e-30,
     ];
     for v in values {
-        let (got, want) = (super::round_half_away(v), v.round());
+        let (got, want) = (super::text_run::round_half_away(v), v.round());
         assert!(
             got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
             "round_half_away({v}) = {got}, f32::round = {want}"
@@ -449,11 +448,11 @@ fn round_half_away_matches_f32_round() {
 
 #[test]
 fn snap_glyph_x_never_returns_a_non_finite_position() {
-    assert_eq!(super::snap_glyph_x(f32::NAN), 0.0);
-    assert_eq!(super::snap_glyph_x(f32::INFINITY), 0.0);
-    assert_eq!(super::snap_glyph_x(f32::NEG_INFINITY), 0.0);
-    assert_close(super::snap_glyph_x(1.13), 1.25);
-    assert_close(super::snap_glyph_x(-1.13), -1.25);
+    assert_eq!(super::text_run::snap_glyph_x(f32::NAN), 0.0);
+    assert_eq!(super::text_run::snap_glyph_x(f32::INFINITY), 0.0);
+    assert_eq!(super::text_run::snap_glyph_x(f32::NEG_INFINITY), 0.0);
+    assert_close(super::text_run::snap_glyph_x(1.13), 1.25);
+    assert_close(super::text_run::snap_glyph_x(-1.13), -1.25);
 }
 
 #[test]
@@ -503,10 +502,10 @@ fn culled_long_run_keeps_the_glyphs_of_the_uncut_run() {
             inline_piece_totals: InlinePieceTotals::default(),
             selection: None,
         };
-        let style = super::ResolvedTextRunStyle {
+        let style = super::text_run::ResolvedTextRunStyle {
             color: Rgba8::new(0, 0, 0, 255),
             opacity: 1.0,
-            decorations: super::DecorationList::new(),
+            decorations: super::decorations::DecorationList::new(),
             shadows: Vec::new(),
             glyph_style: crate::GlyphRunStyle::default(),
             rtl_override: false,
@@ -517,7 +516,7 @@ fn culled_long_run_keeps_the_glyphs_of_the_uncut_run() {
         };
         let mut scratch = Vec::new();
         let decorations: rustc_hash::FxHashMap<NodeId, PhysicalRect> = Default::default();
-        super::paint_text_run(
+        super::text_run::paint_text_run(
             &mut sink,
             view,
             frag,
@@ -616,10 +615,17 @@ fn run_extent_keeps_the_float_minimum_rules() {
         vec![],
     ];
     for (i, glyphs) in cases.iter().enumerate() {
-        assert_eq!(super::run_extent(glyphs), reference(glyphs), "case {i}");
+        assert_eq!(
+            super::line_box::run_extent(glyphs),
+            reference(glyphs),
+            "case {i}"
+        );
     }
     let mixed = [glyph(2.0, f32::NAN, 0.0), glyph(3.0, 1.0, f32::NAN)];
-    assert_eq!(super::run_extent(&mixed), Some((5.0, 1.0, 1.0, 0.0, 0.0)));
+    assert_eq!(
+        super::line_box::run_extent(&mixed),
+        Some((5.0, 1.0, 1.0, 0.0, 0.0))
+    );
 }
 
 #[test]
@@ -870,11 +876,12 @@ fn generated_text_inherits_the_line_owners_glyph_style() {
         inline_piece_totals: InlinePieceTotals::default(),
         selection: None,
     };
-    let style = super::resolve_text_run_style(&ctx, None, &run).expect("visible generated text");
+    let style =
+        super::stylo::resolve_text_run_style(&ctx, None, &run).expect("visible generated text");
     assert_close(style.glyph_style.weight, 700.0);
     assert!(style.glyph_style.italic);
     ctx.fragment_hidden = true;
-    assert!(super::resolve_text_run_style(&ctx, None, &run).is_none());
+    assert!(super::stylo::resolve_text_run_style(&ctx, None, &run).is_none());
     ctx.fragment_hidden = false;
     let own_box = BoxId::from_index(0).expect("box id");
     let provider = PseudoProvider(
@@ -888,8 +895,8 @@ fn generated_text_inherits_the_line_owners_glyph_style() {
     ctx.provider = Some(&provider);
     ctx.frag_node = None;
     let mut last = None;
-    let marker = super::generated_text_for(&ctx, Some(own_box), &run, &mut last);
-    let style = super::resolve_text_run_style(&ctx, marker, &run).expect("visible marker");
+    let marker = super::stylo::generated_text_for(&ctx, Some(own_box), &run, &mut last);
+    let style = super::stylo::resolve_text_run_style(&ctx, marker, &run).expect("visible marker");
     assert_close(style.glyph_style.weight, 700.0);
     assert_eq!(style.color, Rgba8::new(0, 128, 0, 255));
     assert!(style.decorations.is_empty());
@@ -899,7 +906,7 @@ fn generated_style(
     css: &str,
     pseudo: PseudoElement,
     in_line_of_owner: bool,
-) -> Option<super::ResolvedTextRunStyle> {
+) -> Option<super::text_run::ResolvedTextRunStyle> {
     let html = format!("<!doctype html><style>p{{color:blue;font-weight:400;text-decoration:underline}}{css}</style><p>x</p>");
     let (doc, owner) = styled_doc(&html, "p");
     let mut run = text_run(0, 0, 1, 1, false);
@@ -937,8 +944,8 @@ fn generated_style(
     };
     let mut last = None;
     let line_box = BoxId::from_index(0).expect("box id");
-    let generated = super::generated_text_for(&ctx, Some(line_box), &run, &mut last);
-    super::resolve_text_run_style(&ctx, generated, &run)
+    let generated = super::stylo::generated_text_for(&ctx, Some(line_box), &run, &mut last);
+    super::stylo::resolve_text_run_style(&ctx, generated, &run)
 }
 
 #[test]

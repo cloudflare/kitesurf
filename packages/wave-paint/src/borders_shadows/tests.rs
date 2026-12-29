@@ -1,9 +1,12 @@
-use super::{
-    build_contour_path, paint_borders, paint_box_shadows, paint_collapsed_edges, paint_outline,
-    rect, BorderSpec, BorderStyleKind, CollapsedCandidate, CollapsedEdge, CornerRadius,
-    CornerShape,
+use super::shadows::spread_shadow_radii;
+use super::table_borders::{
+    paint_collapsed_edges, snapped_collapsed_band, CollapsedCandidate, EMPTY_COLLAPSED_CANDIDATE,
 };
-use crate::{BoxShadowParams, ClipShape, PaintPartKind, PaintSink, Rgba8};
+use super::{
+    build_contour_path, paint_borders, paint_box_shadows, paint_outline, BorderSpec,
+    BorderStyleKind, CollapsedEdge, CornerRadius, CornerShape,
+};
+use crate::{rect, BoxShadowParams, ClipShape, PaintPartKind, PaintSink, Rgba8};
 use wave_dom::NodeId;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect};
 use kurbo::{BezPath, PathEl, Point, Shape};
@@ -455,22 +458,22 @@ fn outset_shadow_clip_can_be_skipped_for_opaque_backgrounds() {
 #[test]
 fn spread_radii_clamp_overlapping_border_radii_first() {
     let bounds = rect(0.0, 0.0, 100.0, 50.0);
-    let spread = super::spread_shadow_radii([CornerRadius::new(80.0, 40.0); 4], bounds, 10.0);
+    let spread = spread_shadow_radii([CornerRadius::new(80.0, 40.0); 4], bounds, 10.0);
     assert_close(spread[0].rx, 60.0);
     assert_close(spread[0].ry, 35.0);
 }
 #[test]
 fn collapsed_bands_split_odd_widths_toward_the_lower_pixel() {
     assert_eq!(
-        super::snapped_collapsed_band(8.5, 0.0, 25.0, 10.0),
+        snapped_collapsed_band(8.5, 0.0, 25.0, 10.0),
         rect(8.0, 0.0, 25.0, 10.0)
     );
     assert_eq!(
-        super::snapped_collapsed_band(9.0, 0.5, 24.0, 5.0),
+        snapped_collapsed_band(9.0, 0.5, 24.0, 5.0),
         rect(9.0, 0.0, 24.0, 5.0)
     );
     assert_eq!(
-        super::snapped_collapsed_band(19.656, 0.0, 3.0, 9.4),
+        snapped_collapsed_band(19.656, 0.0, 3.0, 9.4),
         rect(20.0, 0.0, 3.0, 9.0)
     );
 }
@@ -513,8 +516,8 @@ fn collapsed_border_corners_follow_width_then_side_order() {
     let gray = Rgba8::new(128, 128, 128, 255);
     let olive = Rgba8::new(128, 128, 0, 255);
     let maroon = Rgba8::new(128, 0, 0, 255);
-    let mut h = vec![super::EMPTY_COLLAPSED_CANDIDATE; 6];
-    let mut v = vec![super::EMPTY_COLLAPSED_CANDIDATE; 6];
+    let mut h = vec![EMPTY_COLLAPSED_CANDIDATE; 6];
+    let mut v = vec![EMPTY_COLLAPSED_CANDIDATE; 6];
     h[0] = collapsed_edge(20.0, blue, 0);
     h[1] = collapsed_edge(20.0, yellow, 0);
     h[2] = collapsed_edge(20.0, purple, 2);

@@ -72,14 +72,15 @@ fn style_reads_and_clip_match_stylo() {
         let (doc, styles, style, node, cv) = styled(html, "div");
         let pool = &styles.pool;
         let ctx = context(Some(&doc));
-        let inline_level = cv.get_box().display.is_contents() || bt::is_inline_level_style(&cv);
+        let inline_level =
+            cv.get_box().display.is_contents() || bt::stylo::is_inline_level_style(&cv);
         assert_eq!(inline_chain_style(pool, style).0, inline_level, "{html}");
-        let mut cache = bt::LineCullCache::default();
-        let filter = bt::inline_chain_has_filter(&ctx, &doc, node, &mut cache).unwrap();
+        let mut cache = bt::line_box::LineCullCache::default();
+        let filter = bt::stylo::inline_chain_has_filter(&ctx, &doc, node, &mut cache).unwrap();
         assert_eq!(inline_chain_style(pool, style).1, filter, "{html}");
         assert_eq!(
             rtl_override(pool, style),
-            bt::text_run_rtl_override(&ctx, Some(node)),
+            bt::stylo::text_run_rtl_override(&ctx, Some(node)),
             "{html}"
         );
         let expected_boxes = bt::TextClipBoxes::of_inline(target, &cv);
@@ -87,7 +88,7 @@ fn style_reads_and_clip_match_stylo() {
         assert_eq!(boxes.border_rect, expected_boxes.border_rect, "{html}");
         assert_eq!(boxes.border, expected_boxes.border, "{html}");
         assert_eq!(boxes.padding, expected_boxes.padding, "{html}");
-        let expected = bt::text_clip_layers(&ctx, &cv, node, &expected_boxes);
+        let expected = bt::stylo::text_clip_layers(&ctx, &cv, node, &expected_boxes);
         let actual = text_clip_layers(&ctx, pool, style, node, &boxes);
         assert_clip(actual, expected, html);
     }
@@ -136,14 +137,14 @@ fn text_clip_background_matches_stylo() {
             is_first_line: false,
             owns_fragment: false,
         };
-        let stylo = bt::GeneratedText {
+        let stylo = bt::stylo::GeneratedText {
             origin: node,
             style: stylo_style,
             is_marker: false,
             is_first_line: false,
             owns_fragment: false,
         };
-        let expected = bt::text_clip_background(
+        let expected = bt::stylo::text_clip_background(
             &ctx,
             view,
             piece,
