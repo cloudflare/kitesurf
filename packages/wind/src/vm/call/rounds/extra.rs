@@ -137,6 +137,9 @@ pub(in crate::vm::call) fn step_fast(
     if ret_dst & 1 != 0 {
         return step_special(vm, reg_base, value);
     }
+    if ret_dst & 2 != 0 {
+        return super::step_action(vm, reg_base, value);
+    }
     super::step_dense(vm, reg_base, value)
 }
 

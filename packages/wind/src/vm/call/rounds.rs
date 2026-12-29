@@ -153,7 +153,6 @@ const FLAG_HAS_ACTION: u64 = 1 << 51;
 const FLAG_CHECK_BOOL: u64 = 1 << 52;
 const FLAG_READS_HOLES: u64 = 1 << 53;
 const FLAG_EXPECT_TRUE: u64 = 1 << 54;
-const FLAG_ANY_BOOL: u64 = 1 << 55;
 const FLAG_ENTRIES: u64 = 1 << 56;
 const FLAG_ARRAY_FROM: u64 = 1 << 57;
 const FLAG_MAP_ENTRY: u64 = 1 << 58;
@@ -190,9 +189,6 @@ fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> V
     if method == Method::EVERY {
         bits |= FLAG_EXPECT_TRUE;
     }
-    if method == Method::FILTER {
-        bits |= FLAG_ANY_BOOL;
-    }
     if method.visits_entries() {
         bits |= FLAG_ENTRIES;
     }
@@ -215,6 +211,29 @@ fn end_of(packed: u64) -> u32 {
 #[inline(always)]
 fn write_argc_of(packed: u64) -> usize {
     ((packed >> WRITE_ARGC_SHIFT) & 0x7) as usize
+}
+const ELEM_ID_MASK: u32 = (1 << 24) - 1;
+
+#[inline(always)]
+fn pack_elems(result_raw: u32, src_raw: u32) -> Value {
+    let result = if result_raw <= ELEM_ID_MASK {
+        result_raw
+    } else {
+        0
+    };
+    let src = if src_raw <= ELEM_ID_MASK { src_raw } else { 0 };
+    Value::from_bits(u64::from(result) | (u64::from(src) << 24))
+}
+
+#[inline(always)]
+fn pack_params_epoch(params: usize, detach_epoch: u32) -> Value {
+    let clamped = params.min(usize::from(u16::MAX)) as u16;
+    Value::from_bits(u64::from(clamped) | (u64::from(detach_epoch) << 16))
+}
+
+#[inline(always)]
+fn params_of(end_word: Value) -> usize {
+    usize::from(end_word.to_bits() as u16)
 }
 /// The registers of a built-in while it runs. They start with those of its call, which nobody
 /// else needs until that ends, and belong to the caller. So an exception leaves nothing behind.
@@ -291,33 +310,36 @@ pub(super) fn start(
         params.min(max_argc)
     };
     let param_word = Value::from_i32(params.min(usize::from(u16::MAX)) as i32);
-    let (packed, position, result, element) = if method.visits_entries() {
+    let (packed, position, end_word, result, element) = if method.visits_entries() {
         match extra::start_entries(vm, method, object, write_argc, params > max_argc) {
             extra::EntryStart::Empty => return Value::UNDEFINED.to_bits(),
             extra::EntryStart::Fallback => return Value::EMPTY.to_bits(),
             extra::EntryStart::Run(packed, position, result, element) => {
-                (packed, position, result, element)
+                (packed, position, param_word, result, element)
             }
         }
     } else {
         let Some(length) = dense_length(vm, object) else {
             return Value::EMPTY.to_bits();
         };
-        let (result, position) = match method {
+        let (result, result_raw) = match method {
             Method::MAP => match new_round_list(vm, source, length) {
-                Some(list) => (list, Value::from_bits(0)),
+                Some(list) => (list, 0),
                 None => return Value::EMPTY.to_bits(),
             },
             Method::FILTER => match new_round_list(vm, source, 0) {
-                Some(list) => (list, Value::from_bits(0)),
+                Some(list) => (list, 0),
                 None => return Value::EMPTY.to_bits(),
             },
-            Method::REDUCE => (extra.unwrap_or(Value::EMPTY), Value::UNDEFINED),
-            _ => (Value::UNDEFINED, Value::UNDEFINED),
+            Method::REDUCE => (extra.unwrap_or(Value::EMPTY), 0),
+            _ => (Value::UNDEFINED, 0),
         };
+        let src_raw = vm.heap.elements_of(object).map_or(0, ElementsId::raw);
+        let end_word = pack_params_epoch(params, vm.heap.elements.detach_epoch());
         (
             pack_state(method, length, write_argc, params > max_argc),
-            position,
+            pack_elems(result_raw, src_raw),
+            end_word,
             result,
             Value::UNDEFINED,
         )
@@ -327,7 +349,7 @@ pub(super) fn start(
         caller.set_pc(resume_pc);
     }
     *state(vm, window) = [
-        packed, source, callback, this, position, param_word, result, element,
+        packed, source, callback, this, position, end_word, result, element,
     ];
     let outcome = match next(vm, host, window, &mut false) {
         Ok(None) => CallOutcome::Pushed,
@@ -382,17 +404,6 @@ pub(crate) fn finish_round(
     Some(go_on(vm, host, reg_base, has_cold, value))
 }
 #[inline(always)]
-fn continues_fast_bits(packed: u64, value: Value) -> bool {
-    if packed & FLAG_CHECK_BOOL == 0 {
-        return true;
-    }
-    if packed & FLAG_ANY_BOOL != 0 {
-        return value.is_bool();
-    }
-    let want = Value::FALSE.to_bits() | ((packed >> 54) & 1);
-    value.to_bits() == want
-}
-#[inline(always)]
 fn charge_round(fuel: &mut u64, remainder: &mut u64, packed: u64) -> bool {
     if *fuel == u64::MAX {
         return true;
@@ -434,14 +445,38 @@ fn write_args(args: &mut [Value], write_argc: usize, elem: Value, key: Value, so
         }
     }
 }
+/// Writes dense-array callback arguments lazily so single-arg callbacks skip index boxing.
+/// Defers loading the source register until three arguments are actually requested.
+#[inline(always)]
+fn write_indexed_args(st: &State, args: &mut [Value], write_argc: usize, elem: Value, pos: u32) {
+    if write_argc == 1 {
+        if let Some([_, a1]) = args.first_chunk_mut::<2>() {
+            *a1 = elem;
+        }
+        return;
+    }
+    if write_argc == 2
+        && let Some([_, a1, a2]) = args.first_chunk_mut::<3>()
+    {
+        *a1 = elem;
+        *a2 = Value::from_i32(pos as i32);
+    } else if write_argc >= 3
+        && let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>()
+    {
+        *a1 = elem;
+        *a2 = Value::from_i32(pos as i32);
+        *a3 = st[SOURCE];
+    }
+}
+
 #[inline(always)]
 fn write_reduce_args(
+    st: &State,
     args: &mut [Value],
     write_argc: usize,
     acc: Value,
     elem: Value,
     pos: u32,
-    source: Value,
 ) {
     if write_argc == 2 {
         if let Some([_, a1, a2]) = args.first_chunk_mut::<3>() {
@@ -450,35 +485,30 @@ fn write_reduce_args(
         }
         return;
     }
-    match write_argc {
-        0 => {}
-        1 => {
-            if let Some([_, a1]) = args.first_chunk_mut::<2>() {
-                *a1 = acc;
-            }
-        }
-        3 => {
-            if let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>() {
-                *a1 = acc;
-                *a2 = elem;
-                *a3 = Value::from_i32(pos as i32);
-            }
-        }
-        _ => {
-            if let Some([_, a1, a2, a3, a4]) = args.first_chunk_mut::<5>() {
-                *a1 = acc;
-                *a2 = elem;
-                *a3 = Value::from_i32(pos as i32);
-                *a4 = source;
-            }
-        }
+    if write_argc == 3
+        && let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>()
+    {
+        *a1 = acc;
+        *a2 = elem;
+        *a3 = Value::from_i32(pos as i32);
+    } else if write_argc >= 4
+        && let Some([_, a1, a2, a3, a4]) = args.first_chunk_mut::<5>()
+    {
+        *a1 = acc;
+        *a2 = elem;
+        *a3 = Value::from_i32(pos as i32);
+        *a4 = st[SOURCE];
+    } else if write_argc == 1
+        && let Some([_, a1]) = args.first_chunk_mut::<2>()
+    {
+        *a1 = acc;
     }
 }
 #[inline(always)]
 fn finish_step_test(vm: &mut Vm, window: usize, write_argc: usize) {
     #[cfg(test)]
     {
-        let params = state(vm, window)[END].as_i32_unchecked() as usize;
+        let params = params_of(state(vm, window)[END]);
         rewind_known(vm, write_argc, params);
     }
     let _ = (vm, window, write_argc);
@@ -492,10 +522,18 @@ crate::vm::slot::slot_dispatch!(
     ) -> bool
 );
 
+crate::vm::slot::slot_dispatch!(
+    pub(super) fn step_action -> (step_action_slot, step_action_slow, step_action_body)(
+        vm: &mut Vm,
+        reg_base: u32,
+        value: Value,
+    ) -> bool
+);
+
 pub(super) use extra::step_fast;
 
-/// Steps a dense-array round without popping or reloading the top frame.
-/// Returns `false` without mutating state for any cold, terminating, or non-dense case.
+/// Steps actionless dense-array rounds (`forEach`, `find`, `findIndex`, `some`, `every`) in place.
+/// Dispatched via `ret_dst` so action methods never enter this function or add register spills.
 #[inline(always)]
 fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
@@ -511,7 +549,62 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         return false;
     };
     let packed = st[METHOD].to_bits();
-    if packed & FLAG_SLOW_ONLY != 0 || !continues_fast_bits(packed, value) {
+    if packed & FLAG_SLOW_ONLY != 0 {
+        return false;
+    }
+    if packed & FLAG_CHECK_BOOL != 0 {
+        let want = Value::FALSE.to_bits() | ((packed >> 54) & 1);
+        if value.to_bits() != want {
+            return false;
+        }
+    }
+    let next_pos = next_pos_of(packed);
+    if next_pos >= end_of(packed) {
+        return false;
+    }
+    let write_argc = write_argc_of(packed);
+    if args.len() <= write_argc || vm.open_upvals_top > reg_base {
+        return false;
+    }
+    let saved_epoch = (st[END].to_bits() >> 16) as u32;
+    if vm.heap.elements.detach_epoch() != saved_epoch {
+        return false;
+    }
+    let src_elems = ((st[POSITION].to_bits() >> 24) as u32) & ELEM_ID_MASK;
+    let Some(elem) = vm.heap.elements.get_dense_elem_raw(src_elems, next_pos) else {
+        return false;
+    };
+    if !charge_round(&mut vm.fuel, &mut vm.work_remainder, packed) {
+        return false;
+    }
+    vm.tier_up.rounds = rounds;
+    st[METHOD] = Value::from_bits(packed + 1);
+    if packed & FLAG_NEEDS_ELEM != 0 {
+        st[ELEMENT] = elem;
+    }
+    write_indexed_args(st, args, write_argc, elem, next_pos);
+    finish_step_test(vm, window, write_argc);
+    true
+}
+
+/// Steps dense-array rounds that accumulate or collect results (`reduce`, `map`, `filter`).
+/// Keeping them separate avoids spilling registers onto the actionless round fast path.
+#[inline(always)]
+fn step_action_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
+    let Some(window) = (reg_base as usize).checked_sub(STATE) else {
+        return false;
+    };
+    let Some(rounds) = enter_fast_round(vm) else {
+        return false;
+    };
+    let Some(tail) = vm.regs.get_mut(window..) else {
+        return false;
+    };
+    let Some((st, args)) = tail.split_first_chunk_mut::<STATE>() else {
+        return false;
+    };
+    let packed = st[METHOD].to_bits();
+    if packed & FLAG_SLOW_ONLY != 0 || (packed & FLAG_CHECK_BOOL != 0 && !value.is_bool()) {
         return false;
     }
     let next_pos = next_pos_of(packed);
@@ -522,11 +615,12 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if args.len() <= write_argc || vm.open_upvals_top > reg_base {
         return false;
     }
-    let source = st[SOURCE];
-    let Some(elem) = source
-        .as_object()
-        .and_then(|id| dense_element(&vm.heap, id, next_pos))
-    else {
+    let saved_epoch = (st[END].to_bits() >> 16) as u32;
+    if vm.heap.elements.detach_epoch() != saved_epoch {
+        return false;
+    }
+    let src_elems = ((st[POSITION].to_bits() >> 24) as u32) & ELEM_ID_MASK;
+    let Some(elem) = vm.heap.elements.get_dense_elem_raw(src_elems, next_pos) else {
         return false;
     };
     if !charge_round(&mut vm.fuel, &mut vm.work_remainder, packed) {
@@ -534,24 +628,10 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     }
     vm.tier_up.rounds = rounds;
     st[METHOD] = Value::from_bits(packed + 1);
-    if packed & FLAG_HAS_ACTION == 0 {
-        if packed & FLAG_NEEDS_ELEM != 0 {
-            st[ELEMENT] = elem;
-        }
-        write_args(
-            args,
-            write_argc,
-            elem,
-            Value::from_i32(next_pos as i32),
-            source,
-        );
-        finish_step_test(vm, window, write_argc);
-        return true;
-    }
     let method = extra::method_of_round(packed);
     if method == Method::REDUCE {
         st[RESULT] = value;
-        write_reduce_args(args, write_argc, value, elem, next_pos, source);
+        write_reduce_args(st, args, write_argc, value, elem, next_pos);
         finish_step_test(vm, window, write_argc);
         return true;
     }
@@ -560,14 +640,8 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if !is_map {
         st[ELEMENT] = elem;
     }
-    write_args(
-        args,
-        write_argc,
-        elem,
-        Value::from_i32(next_pos as i32),
-        source,
-    );
-    let result_elems = st[POSITION].to_bits() as u32;
+    write_indexed_args(st, args, write_argc, elem, next_pos);
+    let result_elems = (st[POSITION].to_bits() as u32) & ELEM_ID_MASK;
     finish_step_test(vm, window, write_argc);
     let (item, expect_len) = if is_map {
         (value, next_pos - 1)
@@ -605,7 +679,7 @@ fn go_on(
     let packed = regs[METHOD].to_bits();
     let method = extra::method_of_round(packed);
     let write_argc = write_argc_of(packed);
-    let params = regs[END].as_i32_unchecked() as usize;
+    let params = params_of(regs[END]);
     if method.visits_entries() {
         return go_on_slow(vm, host, window, true);
     }
@@ -616,7 +690,16 @@ fn go_on(
     if method == Method::REDUCE {
         regs[RESULT] = value;
     }
-    if let Some(done) = judge_fast(vm, window, method, pos, end_of(packed), value, result, element) {
+    if let Some(done) = judge_fast(
+        vm,
+        window,
+        method,
+        pos,
+        end_of(packed),
+        value,
+        result,
+        element,
+    ) {
         return finish_early(vm, window, done);
     }
     let next_pos = next_pos_of(packed);
@@ -629,23 +712,37 @@ fn go_on(
     if let Err(error) = charge_work(vm, NATIVE_WORK_PER_STEP + method.element_work()) {
         return fail_running(vm, error);
     }
-    let regs = state(vm, window);
-    regs[METHOD] = Value::from_bits(packed + 1);
-    if method.needs_element() {
-        regs[ELEMENT] = elem;
-    }
-    let base = window + STATE;
-    let args = vm.regs.get_mut(base..).unwrap_or_default();
-    if method == Method::REDUCE {
-        write_reduce_args(args, write_argc, value, elem, next_pos, source);
-    } else {
-        write_args(
-            args,
-            write_argc,
-            elem,
-            Value::from_i32(next_pos as i32),
-            source,
-        );
+    if packed & FLAG_ARRAY_FROM == 0 {
+        let src_raw = source
+            .as_object()
+            .and_then(|id| vm.heap.elements_of(id))
+            .map_or(0, ElementsId::raw);
+        let detach_epoch = vm.heap.elements.detach_epoch();
+        if let Some((regs, args)) = vm
+            .regs
+            .get_mut(window..)
+            .and_then(|tail| tail.split_first_chunk_mut::<STATE>())
+        {
+            regs[METHOD] = Value::from_bits(packed + 1);
+            if method.needs_element() {
+                regs[ELEMENT] = elem;
+            }
+            let result_raw = (regs[POSITION].to_bits() as u32) & ELEM_ID_MASK;
+            regs[POSITION] = pack_elems(result_raw, src_raw);
+            regs[END] = pack_params_epoch(params, detach_epoch);
+            if method == Method::REDUCE {
+                write_reduce_args(regs, args, write_argc, value, elem, next_pos);
+            } else {
+                write_indexed_args(regs, args, write_argc, elem, next_pos);
+            }
+        }
+    } else if let Some((regs, args)) = vm
+        .regs
+        .get_mut(window..)
+        .and_then(|tail| tail.split_first_chunk_mut::<STATE>())
+    {
+        regs[METHOD] = Value::from_bits(packed + 1);
+        write_indexed_args(regs, args, write_argc, elem, next_pos);
     }
     rewind_known(vm, write_argc, params);
     count_round(vm, host)
@@ -669,7 +766,7 @@ fn judge_fast(
         Method::SOME => is_truthy(vm, value).then_some(Value::TRUE),
         Method::EVERY => (!is_truthy(vm, value)).then_some(Value::FALSE),
         Method::MAP => {
-            let result_raw = state(vm, window)[POSITION].to_bits() as u32;
+            let result_raw = (state(vm, window)[POSITION].to_bits() as u32) & ELEM_ID_MASK;
             let index = pos as u32;
             if !vm.heap.elements.push_round_i32(result_raw, index, value)
                 && !vm.heap.elements.store_round_other(result_raw, index, value)
@@ -684,7 +781,7 @@ fn judge_fast(
         }
         Method::FILTER => {
             if is_truthy(vm, value) {
-                let result_raw = state(vm, window)[POSITION].to_bits() as u32;
+                let result_raw = (state(vm, window)[POSITION].to_bits() as u32) & ELEM_ID_MASK;
                 if !vm
                     .heap
                     .elements
@@ -770,7 +867,16 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
         regs[RESULT] = value;
     }
     if !method.visits_entries()
-        && let Some(done) = judge_fast(vm, window, method, pos, end_of(packed), value, result, element)
+        && let Some(done) = judge_fast(
+            vm,
+            window,
+            method,
+            pos,
+            end_of(packed),
+            value,
+            result,
+            element,
+        )
     {
         complete(vm, window, done);
         return ReturnOutcome::Resumed;
@@ -841,6 +947,13 @@ fn end_unusual(vm: &mut Vm, frame: CallFrame, value: Value) -> Value {
     }
 }
 
+#[inline(always)]
+fn set_result_elem_raw(vm: &mut Vm, window: usize, elem_raw: u32) {
+    let regs = state(vm, window);
+    let src_raw = ((regs[POSITION].to_bits() >> 24) as u32) & ELEM_ID_MASK;
+    regs[POSITION] = pack_elems(elem_raw, src_raw);
+}
+
 /// Handles non-`i32`, inline, and first-element round stores via the cached `ElementsId`.
 /// Avoids `#[cold]` placement and `Heap::cells` lookups for string/object map and filter loops.
 #[inline(never)]
@@ -848,7 +961,7 @@ fn finish_round_store(vm: &mut Vm, reg_base: u32, item: Value) -> bool {
     let window = reg_base as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
-    let result_raw = regs[POSITION].to_bits() as u32;
+    let result_raw = (regs[POSITION].to_bits() as u32) & ELEM_ID_MASK;
     let result = regs[RESULT];
     let method = extra::method_of_round(packed);
     if method == Method::MAP {
@@ -939,7 +1052,7 @@ fn store_map_slow(vm: &mut Vm, window: usize, list: Value, index: u32, end: u32,
     let mut header = vm.heap.header(id);
     header.elements = Some(elements);
     vm.heap.set_header(id, &header);
-    state(vm, window)[POSITION] = Value::from_bits(u64::from(elements.raw()));
+    set_result_elem_raw(vm, window, elements.raw());
 }
 
 #[cold]
@@ -1098,7 +1211,7 @@ fn append_filter_slow(vm: &mut Vm, window: usize, list: Value, pos: u32, end: u3
     let mut header = vm.heap.header(id);
     header.elements = Some(elements);
     vm.heap.set_header(id, &header);
-    state(vm, window)[POSITION] = Value::from_bits(u64::from(elements.raw()));
+    set_result_elem_raw(vm, window, elements.raw());
 }
 
 fn drop_empty_elements(vm: &mut Vm, id: ObjectId, elements: ElementsId) {
@@ -1291,7 +1404,7 @@ fn next(
     let packed = regs[METHOD].to_bits();
     let method = extra::method_of_round(packed);
     let write_argc = write_argc_of(packed);
-    let params = regs[END].as_i32_unchecked() as usize;
+    let params = params_of(regs[END]);
     let (source, this) = (regs[SOURCE], regs[THIS]);
     let (value, key, work) = loop {
         let item = if method.visits_entries() {
@@ -1315,13 +1428,19 @@ fn next(
     // a function that catches it could otherwise keep adding to the set it is called for.
     charge_work(vm, NATIVE_WORK_PER_STEP + work)?;
     let base = window + STATE;
-    let special = method.to_index() >= 8;
+    let ret_dst = if method.to_index() >= 8 {
+        NO_RESULT | 1
+    } else if packed & FLAG_HAS_ACTION != 0 {
+        NO_RESULT | 2
+    } else {
+        NO_RESULT
+    };
     let args = if method == Method::REDUCE {
         let so_far = state(vm, window)[RESULT];
-        call(vm, window, *running, write_argc, params, special)?;
+        call(vm, window, *running, write_argc, params, ret_dst)?;
         [so_far, value, key, source]
     } else {
-        call(vm, window, *running, write_argc, params, special)?;
+        call(vm, window, *running, write_argc, params, ret_dst)?;
         [value, key, source, Value::UNDEFINED]
     };
     if let Some((receiver, rest)) = vm.regs.get_mut(base..).and_then(|r| r.split_first_mut()) {
@@ -1342,7 +1461,7 @@ fn call(
     running: bool,
     argc: usize,
     params: usize,
-    special: bool,
+    ret_dst: u16,
 ) -> Result<(), JsError> {
     if running {
         rewind_known(vm, argc, params);
@@ -1355,7 +1474,6 @@ fn call(
     let Some(target) = target else {
         return Err(missing_code(vm, callee));
     };
-    let ret_dst = if special { NO_RESULT | 1 } else { NO_RESULT };
     let place = Place {
         ret_dst,
         flags: FRAME_IS_ROUND,
