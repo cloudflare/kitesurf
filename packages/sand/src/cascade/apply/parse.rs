@@ -564,9 +564,6 @@ pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
     parse_clear_physical(trimmed)
 }
 const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
-    ("-webkit-center", TextAlign::Center),
-    ("-webkit-left", TextAlign::Left),
-    ("-webkit-right", TextAlign::Right),
     ("-webkit-auto", TextAlign::Start),
     ("justify-all", TextAlign::Justify),
 ];
@@ -577,6 +574,9 @@ const TEXT_ALIGN_KEYWORDS: &[(&str, TextAlign)] = &[
     ("right", TextAlign::Right),
     ("center", TextAlign::Center),
     ("justify", TextAlign::Justify),
+    ("-webkit-center", TextAlign::WebkitCenter),
+    ("-webkit-left", TextAlign::WebkitLeft),
+    ("-webkit-right", TextAlign::WebkitRight),
 ];
 pub(crate) fn parse_text_align_keyword(v: &str) -> Option<TextAlign> {
     find_str(TEXT_ALIGN_KEYWORDS, v.trim_ascii())
@@ -2097,6 +2097,22 @@ mod tests {
         assert_eq!(parse_justify_items("unsafe stretch"), None);
         assert_eq!(parse_justify_items("safe center"), Some(AlignValue::Center));
         assert_eq!(parse_text_align("-moz-center"), None);
+        assert_eq!(
+            parse_text_align("-webkit-center"),
+            Some(TextAlign::WebkitCenter)
+        );
+        assert_eq!(
+            parse_text_align("-webkit-left"),
+            Some(TextAlign::WebkitLeft)
+        );
+        assert_eq!(
+            parse_text_align("-webkit-right"),
+            Some(TextAlign::WebkitRight)
+        );
+        assert_eq!(
+            parse_text_align_keyword("-webkit-center"),
+            Some(TextAlign::WebkitCenter)
+        );
         assert!(is_match_parent("-webkit-match-parent"));
         let mut pool = StylePool::new();
         assert_eq!(

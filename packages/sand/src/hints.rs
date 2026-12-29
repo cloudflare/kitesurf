@@ -203,11 +203,11 @@ const ALIGN_OPTIONS: &[&str] = &[
     "justify",
 ];
 const ALIGN_TEXT: &[(&str, &str)] = &[
-    ("left", "left"),
-    ("right", "right"),
-    ("center", "center"),
-    ("middle", "center"),
-    ("absmiddle", "center"),
+    ("left", "-webkit-left"),
+    ("right", "-webkit-right"),
+    ("center", "-webkit-center"),
+    ("middle", "-webkit-center"),
+    ("absmiddle", "-webkit-center"),
     ("justify", "justify"),
 ];
 const REPLACED_FLOAT: &[&str] = &["left", "right"];
@@ -1063,7 +1063,11 @@ mod tests {
         check("body", &[("rightmargin", "2")], &[(MarginRight, "2px")]);
         check("body", &[("topmargin", "3")], &[(MarginTop, "3px")]);
         check("body", &[("bottommargin", "4")], &[(MarginBottom, "4px")]);
-        check("center", &[("align", "center")], &[(TextAlign, "center")]);
+        check(
+            "center",
+            &[("align", "center")],
+            &[(TextAlign, "-webkit-center")],
+        );
         check("col", &[("bgcolor", "#abc")], &[(BackgroundColor, "#abc")]);
         check("tr", &[("height", "30")], &[(Height, "30px")]);
         let mut dom = TestDom::new();

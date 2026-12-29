@@ -885,7 +885,7 @@ keyword_enum! {
     TextOrientation default Mixed { Mixed => "mixed", Upright => "upright", Sideways => "sideways" };
     Direction default Ltr { Ltr => "ltr", Rtl => "rtl" };
     OverflowMode default Visible { Visible => "visible", Hidden => "hidden", Clip => "clip", Scroll => "scroll", Auto => "auto" };
-    TextAlign default Start { Start => "start", End => "end", Left => "left", Right => "right", Center => "center", Justify => "justify" };
+    TextAlign default Start { Start => "start", End => "end", Left => "left", Right => "right", Center => "center", Justify => "justify", WebkitCenter => "-webkit-center", WebkitLeft => "-webkit-left", WebkitRight => "-webkit-right" };
     WhiteSpaceMode default Normal { Normal => "normal", Nowrap => "nowrap", Pre => "pre", PreWrap => "pre-wrap", PreLine => "pre-line", BreakSpaces => "break-spaces" };
     WhiteSpaceCollapse default Collapse { Collapse => "collapse", Preserve => "preserve", PreserveBreaks => "preserve-breaks", BreakSpaces => "break-spaces", PreserveSpaces => "preserve-spaces" };
     TextWrapMode default Wrap { Wrap => "wrap", Nowrap => "nowrap" };
