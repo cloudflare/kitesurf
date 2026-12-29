@@ -2819,11 +2819,18 @@ impl Builder<'_> {
     #[cold]
     #[inline(never)]
     fn resolve_scope(&mut self, prelude: &str, inherited: Option<u32>) -> Option<u32> {
+        let stripped = crate::conditional::strip_comments(prelude);
+        let prelude = trim_css(&stripped);
         if prelude.is_empty() {
             return inherited;
         }
-        let (root_text, rest) = take_paren_group(prelude)?;
-        let root = match self.parse_scope_list(root_text) {
+        let (root_text, rest) = if prelude.starts_with('(') {
+            let (root_text, rest) = take_paren_group(prelude)?;
+            (Some(root_text), rest)
+        } else {
+            (None, prelude)
+        };
+        let root = match self.parse_scope_list(root_text.unwrap_or(":root")) {
             ParsedScopeList::Parsed(list) => list,
             _ => return None,
         };
@@ -2875,14 +2882,18 @@ impl Builder<'_> {
 
     #[cold]
     fn parse_scope_limit(&mut self, text: &str) -> ParsedScopeList {
-        let trimmed = trim_css_start(text);
-        if matches!(
-            trimmed.as_bytes().first().copied(),
-            Some(b'>' | b'+' | b'~')
-        ) {
-            return self.parse_scope_list(&format!(":scope {trimmed}"));
+        let mut prepared = String::new();
+        for part in CommaSplitter::new(text) {
+            let part = trim_css(part);
+            if !prepared.is_empty() {
+                prepared.push_str(", ");
+            }
+            if matches!(part.as_bytes().first().copied(), Some(b'>' | b'+' | b'~')) {
+                prepared.push_str(":scope ");
+            }
+            prepared.push_str(part);
         }
-        self.parse_scope_list(text)
+        self.parse_scope_list(&prepared)
     }
 
     #[cold]
@@ -4786,6 +4797,16 @@ mod tests {
         assert!(decl_block_may_have_content("content/*c*/: \"hi\""));
         assert!(decl_block_may_have_content("c\\6f ntent: \"hi\""));
         assert!(decl_block_may_have_content("\x0ccontent: \"hi\""));
+    }
+
+    #[test]
+    fn scope_comments_relative_limits_and_implicit_root() {
+        let index = index_for(
+            "@scope (.w)/**/to (.b, > .c) { p { color: red } } @scope to (.stop) { p { color: red } }",
+        );
+        assert_eq!(index.scopes.len(), 2);
+        assert!(index.scopes[0].limit.is_some());
+        assert!(index.scopes[1].limit.is_some());
     }
 
     #[test]

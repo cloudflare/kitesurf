@@ -1025,6 +1025,11 @@ impl Scanner<'_> {
                 let scan = scan_declaration(self.bytes, pos, hi, true);
                 if !scan.has_block {
                     let end = scan.end.max(pos + 1);
+                    let decl_end = scan.end.min(hi);
+                    emit(FastRule::LeafStyle {
+                        selector: Span::new(pos as u32, pos as u32),
+                        decls: Span::new(pos as u32, decl_end as u32),
+                    });
                     pos = end + usize::from(self.bytes.get(end) == Some(&b';'));
                     continue;
                 }
@@ -1436,9 +1441,10 @@ mod tests {
         let rules = scan(src);
         let (name, _, _, nested) = at(&rules[0]);
         assert_eq!(name.slice(src), "scope");
-        assert_eq!(nested.len(), 1);
+        assert_eq!(nested.len(), 2);
+        assert!(matches!(&nested[0], FastRule::LeafStyle { selector, .. } if selector.is_empty()));
         assert!(
-            matches!(&nested[0], FastRule::LeafStyle { selector, .. } if selector.slice(src) == ".child")
+            matches!(&nested[1], FastRule::LeafStyle { selector, .. } if selector.slice(src) == ".child")
         );
     }
 
