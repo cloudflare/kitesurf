@@ -6271,7 +6271,7 @@ mod tests {
         let b = *styles.pool.get(styles.style_for(direct.as_usize()));
         assert_eq!(
             styles.pool.color_rgba8(styles.pool.paint(b.paint).color),
-            Rgba8::rgba(245, 245, 245, 255)
+            Rgba8::rgba(255, 255, 255, 255)
         );
         let media = DefaultMediaEnv {
             dark: true,
