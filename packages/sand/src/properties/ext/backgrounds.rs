@@ -27,6 +27,13 @@ static SIZE_ITEM: Syntax = Syntax::Map(
 );
 static SIZE_LIST: Syntax = comma_repeat(&SIZE_ITEM, usize::MAX);
 static SIZE: Syntax = Syntax::Map(&SIZE_LIST, collapse_single);
+static WEBKIT_SIZE_ITEM: Syntax = Syntax::OneOf(&[
+    Syntax::Seq(Sep::Space, &[SIZE_SIDE, Syntax::Opt(&SIZE_SIDE)]),
+    COVER_CONTAIN,
+]);
+static WEBKIT_SIZE_LIST: Syntax = comma_repeat(&WEBKIT_SIZE_ITEM, usize::MAX);
+pub(crate) static WEBKIT_BACKGROUND_SIZE: Syntax =
+    Syntax::Map(&WEBKIT_SIZE_LIST, webkit_size_value);
 
 static REPEAT_KEYWORD: Syntax = Syntax::Keywords(&["repeat", "space", "round", "no-repeat"]);
 static REPEAT_FIRST: Syntax = Syntax::Keywords(&[
@@ -208,6 +215,48 @@ pub static ROWS: &[ExtRow] = rows! {
     ObjectFit => "fill", OBJECT_FIT;
     ObjectPosition => "50% 50%", OBJECT_POSITION;
 };
+
+/// Legacy `-webkit-background-size` list: only the last layer duplicates a
+/// single length or percentage; other single layers keep an auto height.
+fn webkit_size_value(value: ExtValue) -> Option<ExtValue> {
+    let ExtValue::List {
+        sep: Sep::Comma,
+        items,
+    } = value
+    else {
+        return None;
+    };
+    let last = items.len().checked_sub(1)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let layer = if index == last {
+            webkit_last_layer(item.clone())?
+        } else {
+            size_value(item.clone())?
+        };
+        out.push(layer);
+    }
+    collapse_single(ExtValue::List {
+        sep: Sep::Comma,
+        items: out.into_boxed_slice(),
+    })
+}
+
+fn webkit_last_layer(value: ExtValue) -> Option<ExtValue> {
+    match value {
+        ExtValue::List { sep, items } => {
+            if items.len() != 1 {
+                return size_value(ExtValue::List { sep, items });
+            }
+            let width = items.first()?.clone();
+            if width == ExtValue::Keyword("auto") {
+                return size_value(ExtValue::List { sep, items });
+            }
+            Some(space_list(vec![width.clone(), width]))
+        }
+        other => Some(other),
+    }
+}
 
 /// Canonical `background-size` layer: `auto auto` collapses to `auto`.
 fn size_value(value: ExtValue) -> Option<ExtValue> {

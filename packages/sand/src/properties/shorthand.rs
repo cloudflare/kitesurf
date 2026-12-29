@@ -2408,7 +2408,9 @@ fn is_layer_box(kind: LayerKind, tok: &str) -> bool {
 
 fn is_clip_only(kind: LayerKind, tok: &str) -> bool {
     match kind {
-        LayerKind::Background => crate::ascii::eq_ci(tok, "text"),
+        LayerKind::Background => {
+            crate::ascii::eq_ci(tok, "text") || crate::ascii::eq_ci(tok, "border-area")
+        }
         LayerKind::Mask => crate::ascii::eq_ci(tok, "no-clip") || crate::ascii::eq_ci(tok, "text"),
     }
 }
@@ -4110,6 +4112,39 @@ mod tests {
                 "initial"
             ]
         );
+    }
+
+    #[test]
+    fn background_accepts_border_area_clip() {
+        assert_eq!(
+            values(Background, "url(a.png) border-area"),
+            [
+                "url(a.png)",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "border-area",
+                "initial",
+            ]
+        );
+        assert_eq!(
+            values(Background, "border-area border-box"),
+            [
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "initial",
+                "border-box",
+                "border-area",
+                "initial",
+            ]
+        );
+        assert!(expanded(Background, "border-area text").is_empty());
     }
 
     #[test]

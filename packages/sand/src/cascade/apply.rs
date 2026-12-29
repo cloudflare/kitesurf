@@ -4571,6 +4571,7 @@ fn apply_one(
         let component = component_slot(prop);
         if component.is_none()
             && prop != WebkitBoxReflect
+            && prop != AppRegion
             && ext::row(prop).is_some_and(|row| row.initial == v)
         {
             s.clear_ext(prop, pool);
@@ -8988,5 +8989,41 @@ mod tests {
         assert_eq!(styles.pool.get(id).width, LengthPctAuto::Px(33_554_400.0));
         let (styles, id, _) = style("div { --x: 1e30px }");
         assert_eq!(custom_prop(&styles, id, "--x"), Some("1e30px"));
+    }
+
+    #[test]
+    fn app_region_none_computes_no_drag() {
+        let (styles, id, _) = style("div { app-region: none }");
+        assert_eq!(serialized(&styles, id, "app-region"), "no-drag");
+        let (styles, id, _) = style("div { -webkit-app-region: none }");
+        assert_eq!(serialized(&styles, id, "app-region"), "no-drag");
+        let (styles, id, _) = style("div { app-region: drag }");
+        assert_eq!(serialized(&styles, id, "app-region"), "drag");
+        let (styles, id, _) = style("div {}");
+        assert_eq!(serialized(&styles, id, "app-region"), "none");
+    }
+
+    #[test]
+    fn webkit_background_size_duplicates_single_value() {
+        let cases = [
+            ("-webkit-background-size: 10px", "10px 10px"),
+            ("-webkit-background-size: 5%", "5% 5%"),
+            (
+                "-webkit-background-size: calc(1px + 5%)",
+                "calc(5% + 1px) calc(5% + 1px)",
+            ),
+            ("-webkit-background-size: auto", "auto"),
+            ("-webkit-background-size: 10px auto", "10px auto"),
+            ("-webkit-background-size: 10px, 5%", "10px auto, 5% 5%"),
+            ("background-size: 10px", "10px auto"),
+        ];
+        for (decl, expected) in cases {
+            let (styles, id, _) = style(&format!("div {{ {decl} }}"));
+            assert_eq!(
+                serialized(&styles, id, "background-size"),
+                expected,
+                "{decl}"
+            );
+        }
     }
 }
