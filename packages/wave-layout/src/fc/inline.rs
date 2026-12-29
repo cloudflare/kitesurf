@@ -826,7 +826,7 @@ struct Joins<'a> {
     next: Option<(RawText, &'a BoxStyle, Option<&'a str>)>,
     carry: Cell<Option<JoinSpan>>,
 }
-struct ShapeInput<'a> {
+struct ShapeInput<'a, 'm> {
     source: &'a str,
     node_id: Option<NodeId>,
     style: &'a BoxStyle,
@@ -834,11 +834,12 @@ struct ShapeInput<'a> {
     font_key: u64,
     level: u8,
     trim: usize,
-    fonts: &'a wave_text::fonts::FontRegistry,
+    fonts: &'m wave_text::fonts::FontRegistry,
     font_choices: &'a mut FontChoices,
     font_generation: u32,
     is_vertical: bool,
     metrics_memo: &'a mut FontMetricsMemo,
+    font_data_memo: &'a mut FontDataMemo<'m>,
     shaper: &'a mut wave_text::shape::Shaper,
     out: &'a mut ShapedBuffer,
     parts_pool: &'a mut Vec<Part>,
@@ -2978,24 +2979,22 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let mut open_inset = 0.0f32;
     let mut markers = false;
     s.open_edges.clear();
+    let raw_len = s.raw.len();
     s.next_break_text.clear();
-    s.next_break_text.resize(s.raw.len(), u32::MAX);
-    let mut next = u32::MAX;
-    for index in (0..s.raw.len()).rev() {
-        s.next_break_text[index] = next;
-        if takes_part_in_breaking(&s.raw[index]) {
-            next = u32::try_from(index).unwrap_or(u32::MAX);
-        }
-    }
+    s.next_break_text.resize(raw_len, u32::MAX);
     s.prev_break_text.clear();
-    s.prev_break_text.resize(s.raw.len(), u32::MAX);
-    let mut prev = u32::MAX;
-    for index in 0..s.raw.len() {
+    s.prev_break_text.resize(raw_len, u32::MAX);
+    let (mut prev, mut gap_start) = (u32::MAX, 0usize);
+    for index in 0..raw_len {
         s.prev_break_text[index] = prev;
         if takes_part_in_breaking(&s.raw[index]) {
-            prev = u32::try_from(index).unwrap_or(u32::MAX);
+            let at = u32::try_from(index).unwrap_or(u32::MAX);
+            s.next_break_text[gap_start..index].fill(at);
+            gap_start = index;
+            prev = at;
         }
     }
+    let mut metrics_memo: FontMetricsMemo = None;
     for ri in 0..s.raw.len() {
         let Some(raw) = s.raw.get(ri).copied() else { continue };
         match raw {
@@ -3031,7 +3030,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 });
                 next_language = next.map(|(_, language)| language);
                 let room = available.map(|a| (a - open_inset).max(0.0));
-                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, room, open_inset, ja_zh_locale, language, boundary_break, carried, next);
+                carried = shape_text(text, style, boxes, fonts, choices, shaper, s, advance_only, room, open_inset, ja_zh_locale, language, boundary_break, carried, next, &mut metrics_memo);
             }
             Raw::Bidi { start, len, style_id } => {
                 let is_vertical = style_by_id(boxes, &s.dom_styles, style_id).writing_mode.is_vertical();
@@ -3263,7 +3262,7 @@ fn shapes_alike(a: &BoxStyle, b: &BoxStyle) -> bool {
         && a.font_feature_settings() == b.font_feature_settings()
 }
 fn joins_across(ch: char) -> bool { !ch.is_whitespace() && !is_bidi_control_char(ch) && ch != '\u{00AD}' }
-fn piece_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, font: Option<FontId>) -> ShapeContext<'a> {
+fn piece_context<'a>(input: &mut ShapeInput<'a, '_>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, font: Option<FontId>) -> ShapeContext<'a> {
     let start = params.source_offset as usize;
     let face = (font, params.options.weight.to_bits(), input.level);
     let before = joins.before
@@ -3275,7 +3274,7 @@ fn piece_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: S
 }
 /// The next item's first grapheme, if it interacts with the last one here. The cached verdict
 /// comes first, so a pair that does not interact needs no font resolution or bidi search.
-fn next_context<'a>(input: &mut ShapeInput<'a>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, face: JoinFace) -> Option<&'a str> {
+fn next_context<'a>(input: &mut ShapeInput<'a, '_>, joins: &'a Joins<'a>, params: ShapeRunParams<'_>, face: JoinFace) -> Option<&'a str> {
     let (next, style, language) = joins.next?;
     let own = edge_grapheme(input.source, false);
     let next_start = next.start as usize;
@@ -3601,6 +3600,7 @@ fn shape_text(
     boundary_break: bool,
     before: Option<JoinSpan>,
     next: Option<(RawText, Option<&str>)>,
+    metrics_memo: &mut FontMetricsMemo,
 ) -> Option<JoinSpan> {
     let source_start = text.start as usize;
     let source_end = source_start + text.len as usize;
@@ -3610,7 +3610,7 @@ fn shape_text(
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
     let source_offset = s.source_offset(text.start);
     let features = shape_features_for(style);
-    let mut metrics_memo: FontMetricsMemo = None;
+    let mut font_data_memo: FontDataMemo<'_> = None;
     let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, item_advances, item_flags, dom_styles, size_use, breakable, .. } = s;
     let source = collapsed_buf.get(source_start..source_end).unwrap_or("");
     clip_bidi_runs(para_bidi.as_slice(), source_start, source_end, bidi);
@@ -3628,7 +3628,7 @@ fn shape_text(
         ja_zh_locale,
     };
     line_break_opportunities_configured(source, text.is_ascii, cfg, breaks);
-    if style.hyphens_none() {
+    if style.hyphens_none() && !text.is_ascii {
         breaks.retain(|found| !found.soft_hyphen);
     }
     let final_mandatory = source.as_bytes().last().is_some_and(|&b| b == b'\n')
@@ -3693,7 +3693,8 @@ fn shape_text(
                     font_choices: &mut *choices,
                     font_generation,
                     is_vertical,
-                    metrics_memo: &mut metrics_memo,
+                    metrics_memo: &mut *metrics_memo,
+                    font_data_memo: &mut font_data_memo,
                     shaper: &mut *shaper,
                     out: &mut *shaped,
                     parts_pool: &mut *parts_pool,
@@ -3735,7 +3736,7 @@ fn shape_text(
             }
         }
         let mut segment = head.get(start..visible_end).unwrap_or("");
-        let segment_chars = segment.chars().count();
+        let segment_chars = if style.overflow_wrap == OverflowWrap::Normal { 0 } else { segment.chars().count() };
         let produced = parts_pool.get(part_start as usize..).unwrap_or(&[]);
         let total_advance: f32 = produced.iter().map(|part| part.run.advance).sum();
         // A collapsible space at the end of a line takes no advance, so the word before it is
@@ -3897,7 +3898,7 @@ fn shape_text(
                     options: shape_options(style, weight),
                 };
                 let run = shaper.shape_hyphen_with_features(params, &features, shaped);
-                let (ascent, descent, line_height) = part_metrics_memo(fonts, Some(font), style, &mut metrics_memo);
+                let (ascent, descent, line_height) = part_metrics_memo(fonts, Some(font), style, metrics_memo);
                 parts_pool.push(Part {
                     run,
                     node_id: text.node_id,
@@ -3970,25 +3971,29 @@ fn part_metrics(
     let BoxExtents { over, under, line_height } = leading_extents(&rounded_metrics(fonts, font, style.font_size), style);
     (over, under, line_height)
 }
-/// The font and size of the last metrics asked for in one call of `shape_text`, with the
-/// extents they give the call's style.
-type FontMetricsMemo = Option<(u32, u32, f32, f32, f32)>;
+/// The font, size and line height of the last metrics asked for in one `shape_items` call,
+/// with the extents they give that style.
+type FontMetricsMemo = Option<(u32, u32, u32, f32, f32, f32)>;
+/// The font the last piece of one `shape_text` call shaped with, as the font fields of its
+/// shaping parameters.
+type FontDataMemo<'a> = Option<(Option<FontId>, ShapeRunParams<'a>)>;
 /// `part_metrics` of a word, with the font metrics remembered for the rest of the call.
+#[inline]
 fn part_metrics_memo(
     fonts: &wave_text::fonts::FontRegistry,
     font: Option<FontId>,
     style: &BoxStyle,
     memo: &mut FontMetricsMemo,
 ) -> (f32, f32, f32) {
-    let key = (font.map_or(u32::MAX, FontId::index), style.font_size.to_bits());
-    if let Some((id, size, over, under, line_height)) = *memo {
-        if (id, size) == key {
+    let key = (font.map_or(u32::MAX, FontId::index), style.font_size.to_bits(), style.line_height.map_or(u32::MAX, f32::to_bits));
+    if let Some((id, size, height, over, under, line_height)) = *memo {
+        if (id, size, height) == key {
             return (over, under, line_height);
         }
     }
     let metrics = rounded_metrics(fonts, font, style.font_size);
     let BoxExtents { over, under, line_height } = leading_extents(&metrics, style);
-    *memo = Some((key.0, key.1, over, under, line_height));
+    *memo = Some((key.0, key.1, key.2, over, under, line_height));
     (over, under, line_height)
 }
 pub(crate) fn leading_extents(metrics: &wave_text::fonts::FontMetrics, style: &BoxStyle) -> BoxExtents {
@@ -4007,7 +4012,7 @@ fn is_collapsible_space(c: char) -> bool {
 fn trim_end_ws_len(s: &str) -> usize {
     s.trim_end_matches(is_collapsible_space).len()
 }
-fn shape_range_with_bidi(input: &mut ShapeInput<'_>, start: usize, end: usize) {
+fn shape_range_with_bidi(input: &mut ShapeInput<'_, '_>, start: usize, end: usize) {
     let has_control = input
         .source
         .get(start..end)
@@ -4051,7 +4056,7 @@ fn shape_range_with_bidi(input: &mut ShapeInput<'_>, start: usize, end: usize) {
     }
 }
 
-fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
+fn shape_range(input: &mut ShapeInput<'_, '_>, start: usize, end: usize) {
     if input.style.white_space.collapses_spaces() {
         shape_piece(input, start, end, None);
         return;
@@ -4088,7 +4093,7 @@ fn shape_range(input: &mut ShapeInput<'_>, start: usize, end: usize) {
     }
 }
 fn set_tab_space(parts: &mut [Part], index: usize) { if let Some(part) = parts.get_mut(index) { if let Some(tab) = part.tab.as_mut() { tab.space = part.run.advance; } } }
-fn previous_is_word_boundary(input: &ShapeInput<'_>, start: usize) -> bool {
+fn previous_is_word_boundary(input: &ShapeInput<'_, '_>, start: usize) -> bool {
     let bytes = input.source.as_bytes();
     if start > bytes.len() { return !input.continues_word; }
     match start.checked_sub(1).and_then(|at| bytes.get(at)) {
@@ -4162,7 +4167,7 @@ fn remap_glyph_clusters(glyphs: &mut [ShapedGlyph], source_offset: u32, map: &[(
     }
 }
 fn resolve_piece_font(
-    input: &mut ShapeInput<'_>,
+    input: &mut ShapeInput<'_, '_>,
     text: &str,
     word_start: bool,
 ) -> (Option<FontId>, f32) {
@@ -4175,7 +4180,7 @@ fn resolve_piece_font(
     )
 }
 #[inline]
-fn shape_piece(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option<Tab>) {
+fn shape_piece(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Option<Tab>) {
     let source = input.source;
     let is_ascii = source.get(start..end).is_some_and(str::is_ascii);
     if tab.is_some() || input.fonts.is_empty() || input.fonts.len() == 1 || is_ascii {
@@ -4276,7 +4281,7 @@ fn trailing_glyph_metrics(glyphs: &[ShapedGlyph], is_vertical: bool, trim: usize
     }
     (start, len, width)
 }
-fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option<Tab>, font: Option<FontId>, weight: f32, word_start: bool) {
+fn shape_piece_with_font(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Option<Tab>, font: Option<FontId>, weight: f32, word_start: bool) {
     let style = input.style;
     let level = input.level;
     let source = input.source;
@@ -4291,20 +4296,19 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         Some((text, map)) => (std::borrow::Cow::Owned(text), map),
         None => (std::borrow::Cow::Borrowed(value), None),
     };
-    let font_blob = font.and_then(|id| input.fonts.font_blob(id)).map(|(blob, _)| blob);
-    let (font_id, bytes, face) = if input.fonts.is_empty() {
-        (0, &[][..], 0)
-    } else {
-        let fid = font.map_or(0, FontId::index);
-        let (b, f) = font.and_then(|id| input.fonts.font_data(id)).unwrap_or((&[], 0));
-        (fid, b, f)
+    let base = match *input.font_data_memo {
+        Some((id, params)) if id == font => params,
+        _ => {
+            let font_id = if input.fonts.is_empty() { 0 } else { font.map_or(0, FontId::index) };
+            let (bytes, face) = font.and_then(|id| input.fonts.font_data(id)).unwrap_or((&[], 0));
+            let font_blob = font.and_then(|id| input.fonts.font_blob(id)).map(|(blob, _)| blob);
+            let params = ShapeRunParams { font_id, font_generation: input.font_generation, font_bytes: bytes, font_blob, face_index: face, font_size_px: 0.0, text: "", source_offset: 0, is_rtl: false, is_vertical: false, letter_spacing: 0.0, word_spacing: 0.0, options: shape_options(style, weight) };
+            *input.font_data_memo = Some((font, params));
+            params
+        }
     };
+    let font_id = base.font_id;
     let params = ShapeRunParams {
-        font_id,
-        font_generation: input.font_generation,
-        font_bytes: bytes,
-        font_blob,
-        face_index: face,
         font_size_px: style.font_size,
         text: shaped_text.as_ref(),
         source_offset: offset,
@@ -4313,6 +4317,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         letter_spacing: style.letter_spacing(),
         word_spacing: style.word_spacing(),
         options: shape_options(style, weight),
+        ..base
     };
     let context = match input.joins {
         Some(joins) => piece_context(input, joins, params, font),
