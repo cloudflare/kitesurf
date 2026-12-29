@@ -3189,7 +3189,7 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     let mut line_height = "normal";
     if tokens.get(i) == Some(&"/") {
         let v = *tokens.get(i + 1)?;
-        if v.contains('(') || !longhand_accepts(LineHeight, v, limits) {
+        if !longhand_accepts(LineHeight, v, limits) {
             return None;
         }
         line_height = v;
@@ -4320,7 +4320,10 @@ mod tests {
     fn font_shorthand_rules_from_font_parsing() {
         // Stylo shorthands.rs font: order of style/weight/small-caps/stretch/normal.
         assert_eq!(
-            values(Font, "normal normal italic small-caps larger/1.2 monospace"),
+            values(
+                Font,
+                "normal normal italic small-caps larger/calc(120% + 1.2em) monospace"
+            ),
             [
                 "italic",
                 "normal",
@@ -4332,7 +4335,7 @@ mod tests {
                 "normal",
                 "normal",
                 "larger",
-                "1.2",
+                "calc(120% + 1.2em)",
                 "monospace",
                 "auto",
                 "normal",
@@ -4380,7 +4383,7 @@ mod tests {
     fn font_shorthand_expands_all_sub_properties() {
         // WPT css-fonts/parsing/font-computed.html and font-valid.html.
         let full = "italic small-caps ultra-condensed bold \
-            calc(30% - 40px)/1.2 Non-Generic Example Family Name";
+            calc(30% - 40px)/calc(120% + 1.2em) Non-Generic Example Family Name";
         let got = expanded(Font, full);
         let find = |prop: PropertyId| {
             got.iter()
@@ -4393,8 +4396,15 @@ mod tests {
         assert_eq!(find(FontWeight), Some("bold"));
         assert_eq!(find(FontWidth), Some("ultra-condensed"));
         assert_eq!(find(FontSize), Some("calc(30% - 40px)"));
-        assert_eq!(find(LineHeight), Some("1.2"));
-        assert!(expanded(Font, "16px/calc(120% + 1.2em) serif").is_empty());
+        assert_eq!(find(LineHeight), Some("calc(120% + 1.2em)"));
+        for value in [
+            "16px/calc(2) serif",
+            "16px/calc(1px + 2px) serif",
+            "16px/min(1,2) serif",
+            "larger/calc(120% + 1.2em) monospace",
+        ] {
+            assert!(!expanded(Font, value).is_empty(), "{value}");
+        }
         assert_eq!(find(FontFamily), Some("Non-Generic Example Family Name"));
         assert_eq!(find(FontVariantEmoji), Some("normal"));
         let oblique = expanded(Font, "oblique 10deg 12px Arial");
