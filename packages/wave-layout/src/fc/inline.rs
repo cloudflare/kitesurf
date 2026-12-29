@@ -4807,8 +4807,8 @@ impl TailSpaces {
 }
 
 fn single_line_plan(input: PlanInput<'_>, alignment: &mut Alignment, exclusions: &ExclusionSpace, plans: &mut Vec<Plan>) -> Option<f32> {
-    let PlanInput { items, parts_pool, atomics, edges, advances, flags, clone_start, clone_end, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, quirks, para_base, track_ruby, line_ends, trim_start, .. } = input;
-    if quirks || track_ruby || !line_ends.is_empty() || items.is_empty() { return None; }
+    let PlanInput { items, parts_pool, atomics, edges, advances, flags, clone_start, clone_end, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, quirks, para_base, annotation_space, track_ruby, line_ends, trim_start, .. } = input;
+    if quirks || (track_ruby && atomics.iter().any(|atom| atom.ruby.is_some())) || !line_ends.is_empty() || items.is_empty() { return None; }
     let strut_style = first_line_style.unwrap_or(style);
     let first_indent = if style.indented_lines().is_hanging() { 0.0 } else { indent };
     let step = strut_height.max(FIT_SLACK);
@@ -4867,7 +4867,14 @@ fn single_line_plan(input: PlanInput<'_>, alignment: &mut Alignment, exclusions:
     let (ascent, descent) = alignment.finish_line();
     let extra = (plan_height - (ascent + descent)).max(0.0) * 0.5;
     let (ascent, descent) = (ascent + extra, descent + extra);
-    let mut plan = Plan { start: 0, end: items.len(), block: 0.0, height: (ascent + descent).max(plan_height), ascent, descent, band, indent: first_indent, used, trailing: tail, tail_first_end: tail_spaces.first_end, start_pad: clone_start.first().copied().unwrap_or(0.0), visible, wrapped: false, truncated: false, hidden: false, tail_split: tail_spaces.split, base_rtl, bottom_gap: 0.0, own_extents: (ascent, descent) };
+    let own_extents = (ascent, descent);
+    let (mut ascent, mut descent, mut bottom_gap) = (ascent, descent, 0.0);
+    if track_ruby {
+        alignment.place(ascent, descent);
+        let (over, under, gap) = ruby_line_extents(fonts, items, parts_pool, atomics, alignment, style, (ascent, descent), annotation_space, false);
+        (ascent, descent, bottom_gap) = (over, under, gap);
+    }
+    let mut plan = Plan { start: 0, end: items.len(), block: 0.0, height: (ascent + descent).max(plan_height), ascent, descent, band, indent: first_indent, used, trailing: tail, tail_first_end: tail_spaces.first_end, start_pad: clone_start.first().copied().unwrap_or(0.0), visible, wrapped: false, truncated: false, hidden: false, tail_split: tail_spaces.split, base_rtl, bottom_gap, own_extents };
     let mut line_end = plan.height.max(FIT_SLACK);
     if visible && trim_start {
         let trim = crate::fc::text_box::line_trim(fonts, strut_style, plan.ascent, plan.descent, true, true);
@@ -5121,7 +5128,7 @@ fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [Lin
             } else {
                 previous_gap
             };
-            let (over, under, gap) = ruby_line_extents(fonts, &items[plan.start..plan.end], parts_pool, atomics, alignment, style, (ascent, descent), space_before);
+            let (over, under, gap) = ruby_line_extents(fonts, &items[plan.start..plan.end], parts_pool, atomics, alignment, style, (ascent, descent), space_before, true);
             plan.ascent = over;
             plan.descent = under;
             plan.height = (over + under).max(plan_height);
@@ -5170,8 +5177,8 @@ fn lines_end(plans: &[Plan], padding: f32) -> f32 {
 /// Grow a line so its ruby annotations fit, and report the empty space at its end, or how far its
 /// annotations reach past that end as a negative number. `ascent` and `descent` are those of the
 /// line without annotations. A negative `space_before` belongs to annotations of the line before.
-fn ruby_line_extents(fonts: &wave_text::fonts::FontRegistry, items: &[Item], parts_pool: &[Part], atomics: &[Atomic], alignment: &Alignment, style: &BoxStyle, (ascent, descent): (f32, f32), space_before: f32) -> (f32, f32, f32) {
-    let levels = ruby_levels(items, atomics, (ascent, descent));
+fn ruby_line_extents(fonts: &wave_text::fonts::FontRegistry, items: &[Item], parts_pool: &[Part], atomics: &[Atomic], alignment: &Alignment, style: &BoxStyle, (ascent, descent): (f32, f32), space_before: f32, has_ruby: bool) -> (f32, f32, f32) {
+    let levels = if has_ruby { ruby_levels(items, atomics, (ascent, descent)) } else { crate::fc::ruby::Levels::new((ascent, descent)) };
     let filled = if levels.has_ruby() { levels.filled() } else { (0.0, 0.0) };
     let (mut highest, mut lowest) = (filled.0.max(0.0), filled.1.max(0.0));
     for item in items {
@@ -8586,6 +8593,7 @@ mod tests {
         assert!(FAST_PLAN_HITS.with(|c| c.get()) >= 8 && BIDI_SKIP_HITS.with(|c| c.get()) >= 8);
     }
 }
+#[cfg(test)] mod inline_ruby_tests;
 }
 pub(crate) use inner::PreparedInlines;
 #[cfg(test)]
