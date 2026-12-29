@@ -5698,6 +5698,38 @@ mod tests {
     }
 
     #[test]
+    fn origin_component_longhands_have_no_computed_value() {
+        let (styles, id, _) = style(
+            "div { -webkit-transform-origin-x: 10px; -webkit-transform-origin-y: 20px; \
+             -webkit-transform-origin-z: 30px; -webkit-perspective-origin-x: 10px; \
+             -webkit-perspective-origin-y: 20px; }",
+        );
+        for prop in [
+            "-webkit-transform-origin-x",
+            "-webkit-transform-origin-y",
+            "-webkit-transform-origin-z",
+            "-webkit-perspective-origin-x",
+            "-webkit-perspective-origin-y",
+        ] {
+            assert_eq!(styles.pool.serialize_property(id, prop), None, "{prop}");
+        }
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "transform-origin")
+                .as_deref(),
+            Some("10px 20px 30px")
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "perspective-origin")
+                .as_deref(),
+            Some("10px 20px")
+        );
+    }
+
+    #[test]
     fn webkit_border_image_reads_the_border_image_longhands() {
         let value = |css: &str| {
             let (styles, id, _) = style(&format!("div {{ {css} }}"));

@@ -57,6 +57,17 @@ impl StylePool {
             None => prop,
         };
         if let Some((_, physical)) = prop_id {
+            // The legacy origin component longhands have no computed value.
+            if matches!(
+                physical,
+                PropertyId::TransformOriginXAxis
+                    | PropertyId::TransformOriginYAxis
+                    | PropertyId::TransformOriginZAxis
+                    | PropertyId::PerspectiveOriginXAxis
+                    | PropertyId::PerspectiveOriginYAxis
+            ) {
+                return None;
+            }
             if matches!(
                 physical,
                 PropertyId::WebkitBorderHorizontalSpacing | PropertyId::WebkitBorderVerticalSpacing
