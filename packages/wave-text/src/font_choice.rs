@@ -10,7 +10,8 @@ const SLOTS: usize = 256;
 const NO_FONT: u32 = u32::MAX;
 
 const INLINE_TEXT_BYTES: usize = 24;
-const INLINE_LANG_BYTES: usize = 8;
+/// Room for a tag with a script and a region, such as `zh-Hans-CN`.
+const INLINE_LANG_BYTES: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -127,6 +128,17 @@ pub fn fnv1a(hash: u64, bytes: impl Iterator<Item = u8>) -> u64 {
 mod tests {
     use super::{lookup_key, FontChoices, EMPTY, SLOTS};
     use crate::fonts::FontId;
+
+    #[test]
+    fn choice_for_a_tag_with_script_and_region_is_kept() {
+        let mut choices = FontChoices::default();
+        let found = Some((FontId::from_index(0).expect("id"), 400.0));
+        choices.get_or_resolve(1, "a", Some("zh-Hans-CN"), || found);
+        let again = choices.get_or_resolve(1, "a", Some("zh-Hans-CN"), || panic!("not kept"));
+        assert_eq!(again.map(|(font, _)| font.index()), Some(0));
+        let other = choices.get_or_resolve(1, "a", Some("zh-Hant-TW"), || None);
+        assert!(other.is_none());
+    }
 
     #[test]
     fn colliding_key_does_not_reuse_another_text() {
