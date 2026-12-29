@@ -722,6 +722,28 @@ describe("interleaved defer and module runtime order", () => {
     });
   });
 
+  it("does not call an existing global getter when seeding a defer-declared name", async () => {
+    const globals = await bootBundleAndCollectGlobals(
+      [
+        classic(
+          `globalThis.__getterCalls = 0;
+          Object.defineProperty(globalThis, "lazy", {
+            configurable: true,
+            get() { globalThis.__getterCalls++; return "got"; },
+          });`,
+          { injected: true },
+        ),
+        classic("globalThis.__seenCalls = globalThis.__getterCalls;"),
+        module_("globalThis.__m = 1;"),
+        classic("", { src: "/d.js", defer: true, prefetchedSource: 'let lazy = "page";' }),
+      ],
+      ["__seenCalls", "lazy", "__pushedExceptions"],
+    );
+    expect(globals.__pushedExceptions).toEqual({ kind: "undefined" });
+    expect(globals.__seenCalls).toEqual({ kind: "number", value: 0 });
+    expect(globals.lazy).toEqual({ kind: "string", value: "page" });
+  });
+
   it("settles run() and later steps when a classic body returns early", async () => {
     const globals = await bootBundleAndCollectGlobals(
       [

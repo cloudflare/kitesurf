@@ -23,9 +23,6 @@ const BLOCKED_BINDING_NAMES = new Set(["module", "exports", "require"]);
 // let/const/class only through the global object. A getter/setter pair on globalThis that
 // reads and writes the run() binding keeps one binding for handlers, later scripts and globals.
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
-// With `seed`, each binding first takes the value of an existing own global property, so a
-// value written before the accessor goes in (or a host global) is not replaced by undefined.
-// `seed` needs `__ks_has_own` (Object.prototype.hasOwnProperty) in scope.
 function lexicalGlobalAccessorSource(
   names: Iterable<string>,
   options: { seed?: boolean } = {},
@@ -34,9 +31,13 @@ function lexicalGlobalAccessorSource(
   for (const name of new Set(names)) {
     if (BLOCKED_BINDING_NAMES.has(name)) continue;
     const key = JSON.stringify(name);
+    // `seed` copies an existing own data property into the binding first, so an earlier write
+    // or host global is not hidden behind undefined. Getters are not called. Needs
+    // `__ks_get_own_desc` (Object.getOwnPropertyDescriptor) in scope.
     if (options.seed) {
       lines.push(
-        `try { if (__ks_has_own.call(globalThis, ${key})) ${name} = globalThis[${key}]; } catch (e) {}`,
+        `try { var __ks_seed = __ks_get_own_desc(globalThis, ${key}); ` +
+          `if (__ks_seed && "value" in __ks_seed) ${name} = __ks_seed.value; } catch (e) {}`,
       );
     }
     lines.push(
@@ -795,7 +796,7 @@ ${debugExitSnippet()}
       regularAcc.parts.reduce((sum, part) => sum + part.length, 0);
     emit("Object.assign(module.exports, (function () {\n");
     emit("var __ks_Promise = Promise;\n");
-    emit("var __ks_has_own = Object.prototype.hasOwnProperty;\n");
+    emit("var __ks_get_own_desc = Object.getOwnPropertyDescriptor;\n");
     emit("var __ks_step_resolve = null;\n");
     emit("var __ks_step_reject = null;\n");
     emit("var __ks_resume = null;\n");
