@@ -658,8 +658,12 @@ impl Builder<'_> {
                 display == DisplayMode::Contents,
             )
         };
-        if display == DisplayMode::None {
-            return ElementCounterState::default();
+        // An element without a box has no effect on counters.
+        if display == DisplayMode::None || is_contents {
+            return ElementCounterState {
+                is_contents,
+                ..ElementCounterState::default()
+            };
         }
         let (mut resets, increments, sets) = partition_counter_ops(style_counter_ops(doc, node));
         let is_list_item_reset =
@@ -1794,7 +1798,10 @@ impl Builder<'_> {
         }
         self.saw_ruby_text |= style.display == DisplayMode::RubyText;
         let is_list_item = style.display == DisplayMode::ListItem || style.is_inline_list_item();
-        let ops = self.pseudo_counter_ops(node, pseudo);
+        let mut ops = self.pseudo_counter_ops(node, pseudo);
+        if style.display == DisplayMode::Contents {
+            ops.clear();
+        }
         let ordinal = if is_list_item {
             self.note_number();
             self.has_loose_items |= self.ordinals.are_loose();

@@ -82,6 +82,27 @@ fn counter_scopes_drop_on_element_exit() {
     assert_eq!(bracketed_texts(&dom), ["10", "20", "10"]);
 }
 
+/// Expected values are those of Chrome 159.
+#[test]
+fn counters_of_elements_without_a_box_have_no_effect() {
+    let dom = setup(
+        r#"<!DOCTYPE html><html><head><style>
+          body { counter-reset: n 7; }
+          .c, .p::before { display: contents; }
+          .p::before { content: "p"; counter-increment: n 5; }
+          .x::after { content: "[" counter(n) "]"; }
+        </style></head><body>
+          <span class=c style="counter-reset:n 666"></span>
+          <span class=c style="counter-increment:n"></span>
+          <span class=c style="counter-set:n 666"></span>
+          <span class=p></span><span class=x></span>
+          <span class=c style="counter-reset:n 3"><span class=x style="counter-increment:n"></span></span>
+          <span class=x></span>
+        </body></html>"#,
+    );
+    assert_eq!(bracketed_texts(&dom), ["7", "8", "8"]);
+}
+
 #[test]
 fn reversed_auto_start_scans_only_the_list_subtree() {
     let dom = setup(
