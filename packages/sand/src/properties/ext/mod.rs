@@ -21,6 +21,7 @@ pub mod text;
 pub mod timelines;
 pub mod transforms;
 pub mod value;
+pub mod webkit;
 
 #[cfg(test)]
 mod tests;
@@ -113,6 +114,7 @@ pub static FAMILIES: &[&[ExtRow]] = &[
     text::ROWS,
     timelines::ROWS,
     transforms::ROWS,
+    webkit::ROWS,
 ];
 
 /// Row per property id: family index in the high byte, offset in the low byte.

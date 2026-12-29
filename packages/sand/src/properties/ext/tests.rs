@@ -509,6 +509,121 @@ fn offset_longhands_and_shape_properties_match_chrome() {
 }
 
 #[test]
+fn webkit_legacy_properties_match_chrome() {
+    use crate::properties::PropertyId::*;
+    let cases = [
+        (WebkitBoxAlign, "center", Some("center")),
+        (WebkitBoxAlign, "auto", None),
+        (WebkitBoxDirection, "reverse", Some("reverse")),
+        (WebkitBoxFlex, "2.5", Some("2.5")),
+        (WebkitBoxFlex, "50%", None),
+        (WebkitBoxOrdinalGroup, "2", Some("2")),
+        (WebkitBoxOrdinalGroup, "0", None),
+        (WebkitBoxPack, "justify", Some("justify")),
+        (WebkitBoxReflect, "below", Some("below 0px none")),
+        (
+            WebkitBoxReflect,
+            "below 10px url(x.png)",
+            Some("below 10px url(\"x.png\") 0 fill / auto / 0 stretch"),
+        ),
+        (
+            WebkitBoxReflect,
+            "below 10px url(x.png) 5 fill / 2",
+            Some("below 10px url(\"x.png\") 5 fill / 2 / 0 stretch"),
+        ),
+        (WebkitBoxReflect, "below 10px 0", Some("below 10px none")),
+        (WebkitBoxReflect, "bogus", None),
+        (WebkitBorderHorizontalSpacing, "2px", Some("2px")),
+        (WebkitBorderHorizontalSpacing, "-1px", None),
+        (WebkitFontSmoothing, "antialiased", Some("antialiased")),
+        (WebkitLocale, "auto", Some("auto")),
+        (WebkitLocale, "en", None),
+        (WebkitMaskBoxImageSlice, "10 fill", Some("10 fill")),
+        (WebkitMaskBoxImageSlice, "10.5", Some("10.5")),
+        (WebkitMaskBoxImageWidth, "auto", Some("auto")),
+        (WebkitMaskBoxImageOutset, "10%", None),
+        (
+            WebkitMaskBoxImageRepeat,
+            "repeat round",
+            Some("repeat round"),
+        ),
+        (WebkitRtlOrdering, "visual", Some("visual")),
+        (WebkitTapHighlightColor, "red", Some("rgb(255, 0, 0)")),
+        (WebkitTextCombine, "horizontal", Some("horizontal")),
+        (WebkitTextCombine, "all", None),
+        (
+            WebkitTextDecorationsInEffect,
+            "underline overline",
+            Some("none"),
+        ),
+        (
+            WebkitTextDecorationsInEffect,
+            "spelling-error underline",
+            None,
+        ),
+        (WebkitTextStrokeWidth, "thin", Some("0.333333px")),
+        (WebkitTextStrokeWidth, "2px", Some("2px")),
+        (WebkitTextStrokeWidth, "-1px", None),
+        (WebkitTextStrokeColor, "red", Some("rgb(255, 0, 0)")),
+        (WebkitUserDrag, "element", Some("element")),
+        (WebkitUserModify, "read-write", Some("read-write")),
+        (AppRegion, "drag", Some("drag")),
+        (PrintColorAdjust, "exact", Some("exact")),
+        (TextSizeAdjust, "none", Some("100%")),
+        (TextSizeAdjust, "50%", Some("50%")),
+        (TextSizeAdjust, "-10%", None),
+    ];
+    for (id, input, expected) in cases {
+        assert_eq!(
+            write_text(row_syntax(id), input).as_deref(),
+            expected,
+            "{id:?}: {input}"
+        );
+    }
+    use crate::properties::{expand_shorthand, ShorthandId::*};
+    let stroke = expand_shorthand(WebkitTextStroke, "red 1px", &StyleLimits::default()).unwrap();
+    assert_eq!(
+        stroke
+            .iter()
+            .map(|d| (d.property, d.value.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (WebkitTextStrokeWidth, "1px"),
+            (WebkitTextStrokeColor, "red"),
+        ]
+    );
+    let image = expand_shorthand(
+        WebkitMaskBoxImage,
+        "url(x.png) 10 / 20 / 5 round",
+        &StyleLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        image
+            .iter()
+            .find(|d| d.property == WebkitMaskBoxImageSlice)
+            .map(|d| d.value.as_str()),
+        Some("10 fill")
+    );
+    assert_eq!(
+        image
+            .iter()
+            .find(|d| d.property == WebkitMaskBoxImageWidth)
+            .map(|d| d.value.as_str()),
+        Some("20")
+    );
+    assert!(
+        expand_shorthand(WebkitColumnBreakAfter, "always", &StyleLimits::default())
+            .unwrap()
+            .iter()
+            .any(|d| d.property == BreakAfter && d.value == "column")
+    );
+    assert!(expand_shorthand(WebkitColumnBreakAfter, "left", &StyleLimits::default()).is_none());
+    assert!(expand_shorthand(WebkitTransformOriginX, "top", &StyleLimits::default()).is_none());
+    assert!(expand_shorthand(WebkitTransformOriginX, "10px", &StyleLimits::default()).is_some());
+}
+
+#[test]
 fn logical_contain_intrinsic_sizes_use_physical_rows() {
     use crate::computed::{Direction, WritingMode};
     use crate::properties::PropertyId::*;

@@ -289,8 +289,18 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         Font => Spec::Fn(expand_font),
         Flex => Spec::Fn(expand_flex),
         FlexFlow => Spec::Fn(expand_flex_flow),
+        WebkitColumnBreakAfter => Spec::Fn(expand_webkit_column_break_after),
+        WebkitColumnBreakBefore => Spec::Fn(expand_webkit_column_break_before),
+        WebkitColumnBreakInside => Spec::Fn(expand_webkit_column_break_inside),
+        WebkitMaskBoxImage => Spec::Fn(expand_mask_box_image),
         WebkitPerspective => Spec::Fn(expand_webkit_perspective),
+        WebkitPerspectiveOriginX => Spec::Fn(webkit_origin_px),
+        WebkitPerspectiveOriginY => Spec::Fn(webkit_origin_py),
+        WebkitTextStroke => Spec::Fn(expand_webkit_text_stroke),
         WebkitTransform => Spec::Fn(expand_webkit_transform),
+        WebkitTransformOriginX => Spec::Fn(webkit_origin_tx),
+        WebkitTransformOriginY => Spec::Fn(webkit_origin_ty),
+        WebkitTransformOriginZ => Spec::Fn(expand_webkit_transform_origin_z),
         BorderRadius => Spec::Fn(expand_radius),
         BackgroundPosition => Spec::Fn(expand_background_position),
         MaskPosition => Spec::Fn(expand_mask_position),
@@ -1837,6 +1847,37 @@ fn expand_border_image(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
+    let ids = [
+        BorderImageOutset,
+        BorderImageRepeat,
+        BorderImageSlice,
+        BorderImageSource,
+        BorderImageWidth,
+    ];
+    expand_nine_piece(tokens, limits, out, &ids, "100%", "1")
+}
+fn expand_mask_box_image(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ids = [
+        WebkitMaskBoxImageOutset,
+        WebkitMaskBoxImageRepeat,
+        WebkitMaskBoxImageSlice,
+        WebkitMaskBoxImageSource,
+        WebkitMaskBoxImageWidth,
+    ];
+    expand_nine_piece(tokens, limits, out, &ids, "0 fill", "auto")
+}
+fn expand_nine_piece(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+    ids: &[PropertyId; 5],
+    slice_default: &str,
+    width_default: &str,
+) -> Option<()> {
     if tokens.is_empty() {
         return None;
     }
@@ -1858,8 +1899,7 @@ fn expand_border_image(
             continue;
         }
         if source.is_none()
-            && (crate::ascii::eq_ci(tok, "none")
-                || longhand_accepts(BorderImageSource, tok, limits))
+            && (crate::ascii::eq_ci(tok, "none") || longhand_accepts(ids[3], tok, limits))
         {
             source = Some(tok);
             i += 1;
@@ -1888,12 +1928,12 @@ fn expand_border_image(
         }
     }
     let slice_s = if slice.is_empty() {
-        "100%".to_owned()
+        slice_default.to_owned()
     } else {
         slice.join(" ")
     };
     let width_s = if width.is_empty() {
-        "1".to_owned()
+        width_default.to_owned()
     } else {
         width.join(" ")
     };
@@ -1908,21 +1948,21 @@ fn expand_border_image(
         repeat.join(" ")
     };
     let source_s = source.unwrap_or("none");
-    if !longhand_accepts(BorderImageSlice, &slice_s, limits)
-        || !longhand_accepts(BorderImageWidth, &width_s, limits)
-        || !longhand_accepts(BorderImageOutset, &outset_s, limits)
-        || !longhand_accepts(BorderImageRepeat, &repeat_s, limits)
+    if !longhand_accepts(ids[2], &slice_s, limits)
+        || !longhand_accepts(ids[4], &width_s, limits)
+        || !longhand_accepts(ids[0], &outset_s, limits)
+        || !longhand_accepts(ids[1], &repeat_s, limits)
     {
         return None;
     }
     push_decls(
         out,
         &[
-            (BorderImageSource, source_s),
-            (BorderImageSlice, &slice_s),
-            (BorderImageWidth, &width_s),
-            (BorderImageOutset, &outset_s),
-            (BorderImageRepeat, &repeat_s),
+            (ids[3], source_s),
+            (ids[2], &slice_s),
+            (ids[4], &width_s),
+            (ids[0], &outset_s),
+            (ids[1], &repeat_s),
         ],
     );
     Some(())
@@ -1997,6 +2037,104 @@ fn expand_page_break_inside(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     page_break_decl(tokens, BreakInside, &PAGE_BREAK_INSIDE, out)
+}
+const WEBKIT_COLUMN_BREAK_BETWEEN: [(&str, &str); 3] =
+    [("auto", "auto"), ("always", "column"), ("avoid", "avoid")];
+const WEBKIT_COLUMN_BREAK_INSIDE: [(&str, &str); 2] = [("auto", "auto"), ("avoid", "avoid")];
+fn expand_webkit_column_break_before(
+    tokens: &[&str],
+    _limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    page_break_decl(tokens, BreakBefore, &WEBKIT_COLUMN_BREAK_BETWEEN, out)
+}
+fn expand_webkit_column_break_after(
+    tokens: &[&str],
+    _limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    page_break_decl(tokens, BreakAfter, &WEBKIT_COLUMN_BREAK_BETWEEN, out)
+}
+fn expand_webkit_column_break_inside(
+    tokens: &[&str],
+    _limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    page_break_decl(tokens, BreakInside, &WEBKIT_COLUMN_BREAK_INSIDE, out)
+}
+fn expand_webkit_text_stroke(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let (mut width, mut color) = (None, None);
+    for &token in tokens {
+        if width.is_none() && longhand_accepts(WebkitTextStrokeWidth, token, limits) {
+            width = Some(token);
+        } else if color.is_none() && longhand_accepts(WebkitTextStrokeColor, token, limits) {
+            color = Some(token);
+        } else {
+            return None;
+        }
+    }
+    push_decls(
+        out,
+        &[
+            (WebkitTextStrokeWidth, width.unwrap_or("initial")),
+            (WebkitTextStrokeColor, color.unwrap_or("initial")),
+        ],
+    );
+    Some(())
+}
+fn webkit_origin_axis(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+    property: PropertyId,
+    reject: &[&str],
+) -> Option<()> {
+    let [token] = tokens else {
+        return None;
+    };
+    if keyword_in(token, reject) || !longhand_accepts(property, token, limits) {
+        return None;
+    }
+    push_decl(out, property, token);
+    Some(())
+}
+macro_rules! origin_axis_shorthand {
+    ($name:ident, $property:ident, $reject:expr) => {
+        fn $name(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+            webkit_origin_axis(tokens, limits, out, $property, $reject)
+        }
+    };
+}
+origin_axis_shorthand!(webkit_origin_px, PerspectiveOrigin, &["top", "bottom"]);
+origin_axis_shorthand!(webkit_origin_py, PerspectiveOrigin, &["left", "right"]);
+origin_axis_shorthand!(webkit_origin_tx, TransformOrigin, &["top", "bottom"]);
+origin_axis_shorthand!(webkit_origin_ty, TransformOrigin, &["left", "right"]);
+fn expand_webkit_transform_origin_z(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let [token] = tokens else {
+        return None;
+    };
+    let numeric = token
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.'))
+        || token.contains('(');
+    if token.contains('%') || !numeric || !longhand_accepts(TransformOrigin, token, limits) {
+        return None;
+    }
+    let value = format!("50% 50% {token}");
+    push_decl(out, TransformOrigin, &value);
+    Some(())
 }
 fn expand_slots(
     shorthand: ShorthandId,

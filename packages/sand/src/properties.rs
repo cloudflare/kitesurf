@@ -192,10 +192,33 @@ macro_rules! properties {
 }
 
 properties! {
+    WebkitBorderHorizontalSpacing "-webkit-border-horizontal-spacing" true Ext;
+    WebkitBorderVerticalSpacing "-webkit-border-vertical-spacing" true Ext;
+    WebkitBoxAlign "-webkit-box-align" false Ext;
+    WebkitBoxDirection "-webkit-box-direction" false Ext;
+    WebkitBoxFlex "-webkit-box-flex" false Ext;
+    WebkitBoxOrdinalGroup "-webkit-box-ordinal-group" false Ext;
     BoxOrient "-webkit-box-orient" false Keyword;
+    WebkitBoxPack "-webkit-box-pack" false Ext;
+    WebkitBoxReflect "-webkit-box-reflect" false Ext;
+    WebkitFontSmoothing "-webkit-font-smoothing" true Ext;
     LineClamp "-webkit-line-clamp" false Integer;
+    WebkitLocale "-webkit-locale" true Ext;
+    WebkitMaskBoxImageOutset "-webkit-mask-box-image-outset" false Ext;
+    WebkitMaskBoxImageRepeat "-webkit-mask-box-image-repeat" false Ext;
+    WebkitMaskBoxImageSlice "-webkit-mask-box-image-slice" false Ext;
+    WebkitMaskBoxImageSource "-webkit-mask-box-image-source" false Ext;
+    WebkitMaskBoxImageWidth "-webkit-mask-box-image-width" false Ext;
+    WebkitRtlOrdering "-webkit-rtl-ordering" true Ext;
+    WebkitTapHighlightColor "-webkit-tap-highlight-color" true Ext;
+    WebkitTextCombine "-webkit-text-combine" true Ext;
+    WebkitTextDecorationsInEffect "-webkit-text-decorations-in-effect" true Ext;
     WebkitTextFillColor "-webkit-text-fill-color" true Ext;
     WebkitTextSecurity "-webkit-text-security" true Ext;
+    WebkitTextStrokeColor "-webkit-text-stroke-color" true Ext;
+    WebkitTextStrokeWidth "-webkit-text-stroke-width" true Ext;
+    WebkitUserDrag "-webkit-user-drag" false Ext;
+    WebkitUserModify "-webkit-user-modify" true Ext;
     AccentColor "accent-color" true Ext;
     AlignContent "align-content" false Keyword;
     AlignItems "align-items" false Keyword;
@@ -216,6 +239,7 @@ properties! {
     AnimationTimeline "animation-timeline" false Ext;
     AnimationTimingFunction "animation-timing-function" false Ext;
     AnimationTrigger "animation-trigger" false Ext;
+    AppRegion "app-region" true Ext;
     Appearance "appearance" false Ext;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackdropFilter "backdrop-filter" false Ext;
@@ -508,6 +532,7 @@ properties! {
     PositionTryFallbacks "position-try-fallbacks" false Ext;
     PositionTryOrder "position-try-order" false Ext;
     PositionVisibility "position-visibility" false Ext;
+    PrintColorAdjust "print-color-adjust" true Ext;
     Quotes "quotes" true Ext;
     R "r" false Ext;
     ReadingFlow "reading-flow" false Ext;
@@ -604,6 +629,7 @@ properties! {
     TextOverflow "text-overflow" false Ext;
     TextRendering "text-rendering" true Ext;
     TextShadow "text-shadow" true Shadow;
+    TextSizeAdjust "text-size-adjust" true Ext;
     TextSpacingTrim "text-spacing-trim" true Ext;
     TextTransform "text-transform" true Ext;
     TextUnderlineOffset "text-underline-offset" true Ext;
@@ -850,7 +876,7 @@ packed_names!(
     "align-content", "align-items", "align-self", "animation",
     "animation-delay", "animation-direction", "animation-duration",
     "animation-fill-mode", "animation-iteration-count", "animation-name",
-    "animation-play-state", "animation-timing-function", "appearance",
+    "animation-play-state", "animation-timing-function", "app-region", "appearance",
     "backface-visibility", "background-clip", "background-origin",
     "background-size", "border-after", "border-after-color",
     "border-after-style", "border-after-width", "border-before",
@@ -872,10 +898,11 @@ packed_names!(
     "mask-repeat", "mask-size", "max-logical-height", "max-logical-width",
     "min-logical-height", "min-logical-width", "opacity", "order",
     "padding-after", "padding-before", "padding-end", "padding-start",
-    "perspective", "perspective-origin", "shape-image-threshold",
-    "shape-margin", "shape-outside", "text-combine-upright", "text-emphasis",
-    "text-emphasis-color", "text-emphasis-position", "text-emphasis-style",
-    "text-orientation", "transform",
+    "perspective", "perspective-origin", "print-color-adjust",
+    "shape-image-threshold", "shape-margin", "shape-outside",
+    "text-combine-upright", "text-emphasis", "text-emphasis-color",
+    "text-emphasis-position", "text-emphasis-style", "text-orientation",
+    "text-size-adjust", "transform",
     "transform-origin", "transform-style", "transition", "transition-delay",
     "transition-duration", "transition-property",
     "transition-timing-function", "user-select", "writing-mode",
@@ -950,10 +977,33 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         return property_id_for_lower(target).filter(|id| is_known(*id));
     }
     let id = match lower {
+        "-webkit-border-horizontal-spacing" => WebkitBorderHorizontalSpacing,
+        "-webkit-border-vertical-spacing" => WebkitBorderVerticalSpacing,
+        "-webkit-box-align" => WebkitBoxAlign,
+        "-webkit-box-direction" => WebkitBoxDirection,
+        "-webkit-box-flex" => WebkitBoxFlex,
+        "-webkit-box-ordinal-group" => WebkitBoxOrdinalGroup,
         "-webkit-box-orient" => BoxOrient,
+        "-webkit-box-pack" => WebkitBoxPack,
+        "-webkit-box-reflect" => WebkitBoxReflect,
+        "-webkit-font-smoothing" => WebkitFontSmoothing,
         "-webkit-line-clamp" => LineClamp,
+        "-webkit-locale" => WebkitLocale,
+        "-webkit-mask-box-image-outset" => WebkitMaskBoxImageOutset,
+        "-webkit-mask-box-image-repeat" => WebkitMaskBoxImageRepeat,
+        "-webkit-mask-box-image-slice" => WebkitMaskBoxImageSlice,
+        "-webkit-mask-box-image-source" => WebkitMaskBoxImageSource,
+        "-webkit-mask-box-image-width" => WebkitMaskBoxImageWidth,
+        "-webkit-rtl-ordering" => WebkitRtlOrdering,
+        "-webkit-tap-highlight-color" => WebkitTapHighlightColor,
+        "-webkit-text-combine" => WebkitTextCombine,
+        "-webkit-text-decorations-in-effect" => WebkitTextDecorationsInEffect,
         "-webkit-text-fill-color" => WebkitTextFillColor,
         "-webkit-text-security" => WebkitTextSecurity,
+        "-webkit-text-stroke-color" => WebkitTextStrokeColor,
+        "-webkit-text-stroke-width" => WebkitTextStrokeWidth,
+        "-webkit-user-drag" => WebkitUserDrag,
+        "-webkit-user-modify" => WebkitUserModify,
         _ => return None,
     };
     Some(id).filter(|id| is_known(*id))
@@ -1015,9 +1065,19 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
 
 fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
     match lower {
+        "-webkit-column-break-after" => return Some(ShorthandId::WebkitColumnBreakAfter),
+        "-webkit-column-break-before" => return Some(ShorthandId::WebkitColumnBreakBefore),
+        "-webkit-column-break-inside" => return Some(ShorthandId::WebkitColumnBreakInside),
+        "-webkit-mask-box-image" => return Some(ShorthandId::WebkitMaskBoxImage),
         "-webkit-mask-position" => return Some(ShorthandId::WebkitMaskPosition),
         "-webkit-perspective" => return Some(ShorthandId::WebkitPerspective),
+        "-webkit-perspective-origin-x" => return Some(ShorthandId::WebkitPerspectiveOriginX),
+        "-webkit-perspective-origin-y" => return Some(ShorthandId::WebkitPerspectiveOriginY),
+        "-webkit-text-stroke" => return Some(ShorthandId::WebkitTextStroke),
         "-webkit-transform" => return Some(ShorthandId::WebkitTransform),
+        "-webkit-transform-origin-x" => return Some(ShorthandId::WebkitTransformOriginX),
+        "-webkit-transform-origin-y" => return Some(ShorthandId::WebkitTransformOriginY),
+        "-webkit-transform-origin-z" => return Some(ShorthandId::WebkitTransformOriginZ),
         _ => {}
     }
     let base = prefixed_alias_base(
@@ -1074,9 +1134,19 @@ macro_rules! shorthands {
 }
 
 shorthands! {
+    WebkitColumnBreakAfter "-webkit-column-break-after" => [BreakAfter];
+    WebkitColumnBreakBefore "-webkit-column-break-before" => [BreakBefore];
+    WebkitColumnBreakInside "-webkit-column-break-inside" => [BreakInside];
+    WebkitMaskBoxImage "-webkit-mask-box-image" => [WebkitMaskBoxImageSource, WebkitMaskBoxImageSlice, WebkitMaskBoxImageWidth, WebkitMaskBoxImageOutset, WebkitMaskBoxImageRepeat];
     WebkitMaskPosition "-webkit-mask-position" => [MaskPositionX, MaskPositionY];
     WebkitPerspective "-webkit-perspective" => [Perspective];
+    WebkitPerspectiveOriginX "-webkit-perspective-origin-x" => [PerspectiveOrigin];
+    WebkitPerspectiveOriginY "-webkit-perspective-origin-y" => [PerspectiveOrigin];
+    WebkitTextStroke "-webkit-text-stroke" => [WebkitTextStrokeWidth, WebkitTextStrokeColor];
     WebkitTransform "-webkit-transform" => [Transform];
+    WebkitTransformOriginX "-webkit-transform-origin-x" => [TransformOrigin];
+    WebkitTransformOriginY "-webkit-transform-origin-y" => [TransformOrigin];
+    WebkitTransformOriginZ "-webkit-transform-origin-z" => [TransformOrigin];
     All "all" => [];
     Animation "animation" => [AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationName, AnimationTimeline, AnimationRangeStart, AnimationRangeEnd];
     AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];

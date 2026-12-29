@@ -150,7 +150,7 @@ static FILL: Syntax = Syntax::Keywords(&["fill"]);
 static LENGTH_OR_NUMBER: Syntax = Syntax::OneOf(&[NUMBER_NON_NEGATIVE, LENGTH_NON_NEGATIVE]);
 static NUMBER_OR_PERCENT: Syntax = Syntax::OneOf(&[PERCENT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]);
 static WIDTH_SIDE: Syntax = Syntax::OneOf(&[NUMBER_NON_NEGATIVE, LENGTH_PCT_NON_NEGATIVE, AUTO]);
-static BORDER_IMAGE_SLICE: Syntax = Syntax::Map(
+pub(super) static BORDER_IMAGE_SLICE: Syntax = Syntax::Map(
     &Syntax::Seq(
         Sep::Space,
         &[
@@ -161,11 +161,11 @@ static BORDER_IMAGE_SLICE: Syntax = Syntax::Map(
     ),
     slice_value,
 );
-static BORDER_IMAGE_WIDTH: Syntax = Syntax::Rect(&WIDTH_SIDE);
-static BORDER_IMAGE_OUTSET: Syntax = Syntax::Rect(&LENGTH_OR_NUMBER);
+pub(super) static BORDER_IMAGE_WIDTH: Syntax = Syntax::Rect(&WIDTH_SIDE);
+pub(super) static BORDER_IMAGE_OUTSET: Syntax = Syntax::Rect(&LENGTH_OR_NUMBER);
 static BORDER_IMAGE_REPEAT_KEYWORD: Syntax =
     Syntax::Keywords(&["stretch", "repeat", "round", "space"]);
-static BORDER_IMAGE_REPEAT: Syntax = Syntax::PairDedup(&BORDER_IMAGE_REPEAT_KEYWORD);
+pub(super) static BORDER_IMAGE_REPEAT: Syntax = Syntax::PairDedup(&BORDER_IMAGE_REPEAT_KEYWORD);
 
 static BOX_DECORATION_BREAK: Syntax = Syntax::Keywords(&["slice", "clone"]);
 /// Canonical object-fit keywords for each matched flag bit mask.
