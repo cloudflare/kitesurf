@@ -73,7 +73,7 @@ fn skip_plain<const N: usize>(bytes: &[u8], mut i: usize, stops: [u8; N]) -> usi
     i
 }
 
-/// Advances `i` over 8-byte chunks with no control byte, paren, quote or escape.
+/// Advances `i` over 8-byte chunks with no control byte, paren, quote, escape or hash.
 #[inline]
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     for chunk in bytes.get(i..).unwrap_or(&[]).chunks_exact(8) {
@@ -85,7 +85,8 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
             | has_byte(w, b')')
             | has_byte(w, b'"')
             | has_byte(w, b'\'')
-            | has_byte(w, b'\\');
+            | has_byte(w, b'\\')
+            | has_byte(w, b'#');
         if (has_byte_le(w, 0x21) | nested) != 0 {
             break;
         }
@@ -148,6 +149,9 @@ fn split_flat<'a, const COMMA: bool>(
         if needs_nested(byte) {
             return Some(true);
         }
+        if !COMMA && byte == b'#' && start.is_some() {
+            return Some(true);
+        }
         if is_sep::<COMMA>(byte) {
             emit(input, start.take(), i, keep_empty, out);
             i += 1;
@@ -166,6 +170,9 @@ fn split_flat<'a, const COMMA: bool>(
                 if needs_nested(byte) {
                     return Some(true);
                 }
+                if !COMMA && byte == b'#' {
+                    return Some(true);
+                }
                 if is_sep::<COMMA>(byte) {
                     break;
                 }
@@ -176,6 +183,15 @@ fn split_flat<'a, const COMMA: bool>(
     }
     emit(input, start, len, keep_empty, out);
     Some(false)
+}
+
+/// True when the byte at `i` opens a token of its own; `,` and `/` stay with the part.
+#[inline]
+fn next_starts_token(bytes: &[u8], i: usize) -> bool {
+    let Some(&next) = bytes.get(i) else {
+        return false;
+    };
+    !next.is_ascii_whitespace() && !matches!(next, b',' | b'/')
 }
 
 /// Depth-aware split; only reached when the input holds a paren, quote or escape.
@@ -205,8 +221,26 @@ fn split_nested<'a, const COMMA: bool>(
             depth = depth.checked_sub(1)?;
             start.get_or_insert(i);
             i += 1;
+            if depth == 0 && !COMMA && next_starts_token(bytes, i) {
+                emit(input, start.take(), i, keep_empty, out);
+            }
         } else if depth == 0 && is_sep::<COMMA>(byte) {
             emit(input, start.take(), i, keep_empty, out);
+            i += 1;
+        } else if !COMMA && depth == 0 && matches!(byte, b'"' | b'\'') {
+            if let Some(begin) = start.take() {
+                out.extend(input.get(begin..i));
+            }
+            let begin = i;
+            i = skip_quoted(bytes, i);
+            if next_starts_token(bytes, i) {
+                out.extend(input.get(begin..i));
+            } else {
+                start = Some(begin);
+            }
+        } else if !COMMA && depth == 0 && start.is_some() && byte == b'#' {
+            emit(input, start.take(), i, keep_empty, out);
+            start = Some(i);
             i += 1;
         } else {
             start.get_or_insert(i);
@@ -1963,6 +1997,36 @@ mod tests {
         assert_eq!(hash("M0 2L3 4"), hash("M-0 2L3 4"));
     }
 
+    fn ws_split(input: &str) -> Option<Vec<&str>> {
+        let limits = StyleLimits::default();
+        let parts = split_tokens(input, Sep::Whitespace, &limits, false)?;
+        Some(parts.as_slice().to_vec())
+    }
+
+    #[test]
+    fn splits_adjacent_tokens_without_whitespace() {
+        let cases: [(&str, &[&str]); 12] = [
+            ("blur(5px)contrast(1.5)", &["blur(5px)", "contrast(1.5)"]),
+            ("grayscale()invert()", &["grayscale()", "invert()"]),
+            ("1px solid#000", &["1px", "solid", "#000"]),
+            ("0 2px 4px#000", &["0", "2px", "4px", "#000"]),
+            ("#fff", &["#fff"]),
+            ("url(a.png)no-repeat", &["url(a.png)", "no-repeat"]),
+            (
+                "12px/1.5\"Helvetica Neue\",sans-serif",
+                &["12px/1.5", "\"Helvetica Neue\",sans-serif"],
+            ),
+            ("1px-2px", &["1px-2px"]),
+            ("10px-webkit-x", &["10px-webkit-x"]),
+            ("url(a#b)", &["url(a#b)"]),
+            ("\\#x", &["\\#x"]),
+            ("U+26-ff", &["U+26-ff"]),
+        ];
+        for (input, want) in cases {
+            assert_eq!(ws_split(input).as_deref(), Some(want), "{input}");
+        }
+    }
+
     #[test]
     fn parses_clip_path_shapes() {
         assert_eq!(clip("none"), Some(ClipPathSpec::None));
@@ -2177,35 +2241,66 @@ mod tests {
         limits: &StyleLimits,
         keep_empty: bool,
     ) -> Option<Vec<&'a str>> {
-        let (mut out, mut depth, mut start) = (Vec::new(), 0usize, None);
+        let bytes = input.as_bytes();
         let max_depth = usize::from(limits.max_nesting_depth);
-        for (index, byte) in input.bytes().enumerate() {
-            depth = match byte {
-                b'(' => depth + 1,
-                b')' => depth.checked_sub(1)?,
-                _ => depth,
-            };
-            if depth > max_depth {
-                return None;
+        let ws = matches!(sep, Sep::Whitespace);
+        let (mut out, mut depth, mut start, mut i) = (Vec::new(), 0usize, None, 0usize);
+        let push = |out: &mut Vec<&'a str>, begin: Option<usize>, end: usize| {
+            if let Some(b) = begin {
+                out.extend(input.get(b..end));
+            } else if keep_empty {
+                out.extend(Some(""));
             }
-            if depth == 0 && sep.hit(byte) {
-                if let Some(begin) = start.take() {
-                    out.extend(input.get(begin..index));
-                } else if keep_empty {
-                    out.extend(Some(""));
+        };
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte == b'(' {
+                depth += 1;
+                if depth > max_depth {
+                    return None;
                 }
-                continue;
+                start.get_or_insert(i);
+                i += 1;
+            } else if byte == b')' {
+                depth = depth.checked_sub(1)?;
+                start.get_or_insert(i);
+                i += 1;
+                if ws && depth == 0 && next_starts_token(bytes, i) {
+                    push(&mut out, start.take(), i);
+                }
+            } else if depth == 0 && sep.hit(byte) {
+                push(&mut out, start.take(), i);
+                i += 1;
+            } else if ws && depth == 0 && matches!(byte, b'"' | b'\'') {
+                if let Some(begin) = start.take() {
+                    out.extend(input.get(begin..i));
+                }
+                let begin = i;
+                i = skip_quoted(bytes, i);
+                if next_starts_token(bytes, i) {
+                    out.extend(input.get(begin..i));
+                } else {
+                    start = Some(begin);
+                }
+            } else if ws && depth == 0 && start.is_some() && byte == b'#' {
+                push(&mut out, start.take(), i);
+                start = Some(i);
+                i += 1;
+            } else {
+                start.get_or_insert(i);
+                i = if matches!(byte, b'"' | b'\'' | b'\\') {
+                    skip_quoted(bytes, i)
+                } else if depth > 0 {
+                    skip_plain(bytes, i, *b"()\"'\\").max(i + 1)
+                } else {
+                    i + 1
+                };
             }
-            start.get_or_insert(index);
         }
         if depth != 0 {
             return None;
         }
-        if let Some(begin) = start {
-            out.extend(input.get(begin..));
-        } else if keep_empty {
-            out.extend(Some(""));
-        }
+        push(&mut out, start, bytes.len());
         Some(out)
     }
 
@@ -2275,7 +2370,8 @@ mod tests {
             Some(vec![r#"f("aaaaaaaaaaaaaaaaaa)", "\")")"#, "b"])
         );
         let alphabet = [
-            "a", "b", ",", " ", "(", ")", "\t", "\n", "\r", "\x0b", "é", "/",
+            "a", "b", "1", "e", ",", " ", "(", ")", "\t", "\n", "\r", "\x0b", "é", "/", "#", "+",
+            ".", "\"", "'", "\\",
         ];
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         let mut buf = String::new();

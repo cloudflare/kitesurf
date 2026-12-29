@@ -643,6 +643,7 @@ const SIMPLE_WS_CLASS: [u8; 256] = {
     table[b',' as usize] = 2;
     table[b'[' as usize] = 2;
     table[b']' as usize] = 2;
+    table[b'#' as usize] = 3;
     table
 };
 fn try_split_simple_ws<'a>(raw: &'a str, buf: &mut [&'a str; 8]) -> Option<usize> {
@@ -662,6 +663,9 @@ fn try_split_simple_ws<'a>(raw: &'a str, buf: &mut [&'a str; 8]) -> Option<usize
         i += 1;
         while i < len {
             class = SIMPLE_WS_CLASS[bytes[i] as usize];
+            if class == 3 {
+                return None;
+            }
             if class != 0 {
                 break;
             }
@@ -3531,6 +3535,37 @@ mod tests {
                 .collect();
             assert_eq!(fast_pairs, slow_pairs, "{raw}");
         }
+    }
+
+    #[test]
+    fn minified_values_split_at_token_boundaries() {
+        assert_eq!(
+            values(Border, "1px solid#000"),
+            values(Border, "1px solid #000")
+        );
+        assert_eq!(
+            values(Margin, "calc(10px)calc(20px)"),
+            ["calc(10px)", "calc(20px)", "calc(10px)", "calc(20px)"]
+        );
+        assert_eq!(
+            values(
+                Transition,
+                "opacity .2s ease,color .3s cubic-bezier(.4,0,.2,1)0s"
+            ),
+            [
+                "opacity, color",
+                ".2s, .3s",
+                "ease, cubic-bezier(.4,0,.2,1)",
+                "0s, 0s",
+                "normal, normal",
+            ]
+        );
+        assert_eq!(
+            values(Background, "#fff url(a.png)no-repeat"),
+            ["#fff", "url(a.png)"]
+        );
+        assert!(expanded(Border, "1px solidred").is_empty());
+        assert!(expanded(Margin, "calc(10px)foo").is_empty());
     }
 
     #[test]
