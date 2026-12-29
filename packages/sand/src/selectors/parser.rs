@@ -1218,7 +1218,16 @@ fn note_pseudo_element(out: &mut ParsedSelector, element: PseudoElement) -> R<()
         if !pseudo_element_allowed_after(previous, element) {
             return Err(UnexpectedToken);
         }
-        out.pseudo_chain = true;
+        // `::part()` keeps its own op; a following supported pseudo-element is the
+        // pseudo-element Sand styles, so it is not a chain that matches nothing.
+        if previous != PseudoElement::Part
+            || !matches!(
+                element,
+                PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+            )
+        {
+            out.pseudo_chain = true;
+        }
     }
     out.pseudo_element = Some(element);
     out.specificity = out.specificity.add(Specificity::new(0, 0, 1));

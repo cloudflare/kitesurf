@@ -2824,6 +2824,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             pool,
             false,
             in_shadow_tree,
+            None,
         );
         let reads_attr = self.matched_reads_attr();
         self.saw_attr |= reads_attr;
@@ -2897,6 +2898,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         pool: &mut StylePool,
         require_content: bool,
         in_shadow_tree: bool,
+        pseudo: Option<PseudoElement>,
     ) {
         let index = self.index;
         let rules = &index.rules;
@@ -2921,8 +2923,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .get(idx as usize)
                     .is_none_or(|m| m.origin != Origin::Author)
             });
-            if !PSEUDO {
-                candidates.extend_from_slice(&self.cache.part_rules);
+            let want = if PSEUDO {
+                pseudo
+            } else {
+                Some(PseudoElement::Part)
+            };
+            for &idx in &self.cache.part_rules {
+                if rules
+                    .get(idx as usize)
+                    .is_some_and(|rule| rule.selector.pseudo_element == want)
+                {
+                    candidates.push(idx);
+                }
             }
         }
         for &idx in candidates.iter() {
@@ -3403,7 +3415,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let slot = pseudo as usize;
         let index = self.index;
         let buckets = &index.pseudo_buckets[slot];
-        if buckets.is_empty() {
+        let part_pseudo = in_shadow_tree
+            && self.cache.part_rules.iter().any(|&idx| {
+                index
+                    .rules
+                    .get(idx as usize)
+                    .is_some_and(|rule| rule.selector.pseudo_element == Some(pseudo))
+            });
+        if buckets.is_empty() && !part_pseudo {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
@@ -3428,6 +3447,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             None,
             None,
         );
+        if part_pseudo {
+            for &idx in &self.cache.part_rules {
+                if index
+                    .rules
+                    .get(idx as usize)
+                    .is_some_and(|rule| rule.selector.pseudo_element == Some(pseudo))
+                {
+                    self.cache.candidates.push(idx);
+                }
+            }
+        }
         // Most nodes have candidates but none that can generate a box, so rule that out before
         // matching any selector.
         let (doc_states, doc_bloom) = (self.doc_state_mask, self.doc_bloom);
@@ -3457,6 +3487,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut styles.pool,
             require_content,
             in_shadow_tree,
+            Some(pseudo),
         );
         if self.cache.matched.is_empty() {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
@@ -8935,6 +8966,47 @@ mod tests {
         assert_eq!(computed(&styles, part).width, LengthPctAuto::Auto);
         assert_eq!(computed(&styles, part).height, LengthPctAuto::Auto);
         assert_ne!(color_of(&styles, deep), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn exportparts_exposes_nested_parts_and_pseudo_elements() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host = element(&mut inner, root, "x-card", &[]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let mid_host = inner.create_element("x-mid");
+        inner.set_attr(mid_host, "exportparts", "mid: inner");
+        inner.append_child(shadow_root, mid_host);
+        let mid_root = inner.create_element("shadow-root");
+        inner.append_child(mid_host, mid_root);
+        let inner_host = inner.create_element("x-inner");
+        inner.set_attr(inner_host, "exportparts", "deep: mid");
+        inner.append_child(mid_root, inner_host);
+        let inner_root = inner.create_element("shadow-root");
+        inner.append_child(inner_host, inner_root);
+        let deep = inner.create_element("span");
+        inner.set_attr(deep, "part", "deep");
+        inner.append_child(inner_root, deep);
+        inner.set_state(deep, ElementState::HOVER);
+        let view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child: deep,
+            light_child: NodeId(0),
+        };
+        let css = "x-card::part(inner) { color: rgb(255, 0, 0) } \
+                   x-card::part(inner)::before { content: \"x\" } \
+                   x-card::part(inner):hover { width: 40px } \
+                   x-card::part(deep) { height: 7px } \
+                   ::part(inner) { padding-left: 9px }";
+        let styles = resolve_shadow(&view, "", &[css]);
+        assert_eq!(color_of(&styles, deep), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(computed(&styles, deep).width, LengthPctAuto::Px(40.0));
+        assert_eq!(computed(&styles, deep).padding[3], LengthPct::Px(9.0));
+        assert_eq!(computed(&styles, deep).height, LengthPctAuto::Auto);
+        assert_eq!(content_of(&styles, deep, PseudoElement::Before), "\"x\"");
     }
 
     #[test]
