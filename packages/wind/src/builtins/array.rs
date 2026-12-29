@@ -472,6 +472,7 @@ pub(super) fn write_length(
             let mut header = vm.heap.header(id);
             header.elements = Some(holes);
             vm.heap.set_header(id, &header);
+            vm.heap.elements.bump_detach_epoch();
         }
         let header = vm.heap.header(id);
         if header.shape == ShapeId::DICT
@@ -861,6 +862,24 @@ pub(super) fn array_reverse(
     })
 }
 
+/// Packs large full-range numeric fills into unboxed storage with exact `has_values` tracking.
+/// Kept cold and out of line so short fills preserve `array_fill`'s compact in-place fast path.
+#[cold]
+#[inline(never)]
+fn fill_dense_large(vm: &mut Vm, elements: ElementsId, start: u32, end: u32, value: Value) -> bool {
+    let count = end - start;
+    if count >= 16384 && value.is_number() {
+        let bytes = (count as usize).saturating_mul(core::mem::size_of::<f64>());
+        vm.heap.ensure_room_below(bytes);
+    }
+    vm.heap
+        .elements
+        .with_mut(elements, |kind| {
+            array_ops::fill_dense_pack(kind, start, end, value)
+        })
+        .unwrap_or(false)
+}
+
 fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {
@@ -878,8 +897,13 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
             && let Some(id) = charged_dense_range(vm, this, end - start, 0..0)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
-            && array_ops::fill_dense(&mut kind, start32, end32, value)
+            && if end32 - start32 >= array_ops::PACK_FILL_MIN_LEN as u32 {
+                fill_dense_large(vm, elements, start32, end32, value)
+            } else if let Some(mut kind) = vm.heap.elements.get_mut(elements) {
+                array_ops::fill_dense(&mut kind, start32, end32, value)
+            } else {
+                false
+            }
         {
             return Ok(this);
         }
