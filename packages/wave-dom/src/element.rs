@@ -536,7 +536,6 @@ pub struct RareElementData {
     pub extra_state: u64,
     pub attr_len_overflow: u16,
     pub class_len_overflow: u16,
-    pub id_value: Option<InternedStr>,
 }
 
 /// Compact element data backed by [`AttrPool`] and cold [`RareElementData`].
@@ -762,32 +761,22 @@ impl ElementData {
         pool.classes(self)
     }
 
-    /// The interned `id` attribute value cached on this element.
+    /// The interned `id` attribute value. The flag spares elements without one the search.
     #[inline]
-    pub(crate) fn id_value(&self) -> Option<InternedStr> {
-        self.rare().and_then(|rare| rare.id_value)
-    }
-
-    /// Store or clear the cached `id` attribute value.
-    #[inline]
-    pub(crate) fn set_id_value(&mut self, value: Option<InternedStr>) {
-        match value {
-            Some(id) => self.ensure_rare().id_value = Some(id),
-            None => {
-                if let Some(rare) = self.rare.get_mut().map(|rare| &mut **rare) {
-                    rare.id_value = None;
-                }
-            }
+    pub(crate) fn id_value(&self, pool: &AttrPool) -> Option<InternedStr> {
+        if self.flags & EL_HAS_ID == 0 {
+            return None;
         }
+        let mut attrs = pool.attrs(self).iter();
+        attrs
+            .find(|attr| is_id_attr(pool.names.name(attr.name), attr.name.ns()))
+            .map(|attr| attr.value)
     }
 
     /// Return the non-empty `id` attribute value resolved through `strings`.
     #[inline]
-    pub fn id_str<'a>(&self, _pool: &'a AttrPool, strings: &'a StringInterner) -> Option<&'a str> {
-        if self.flags & EL_HAS_ID == 0 {
-            return None;
-        }
-        let id = self.id_value()?;
+    pub fn id_str<'a>(&self, pool: &'a AttrPool, strings: &'a StringInterner) -> Option<&'a str> {
+        let id = self.id_value(pool)?;
         let text = strings.get(id);
         (!text.is_empty()).then_some(text)
     }
@@ -892,10 +881,8 @@ impl ElementData {
         if affects_id {
             if value.is_empty() {
                 self.flags &= !EL_HAS_ID;
-                self.set_id_value(None);
             } else {
                 self.flags |= EL_HAS_ID;
-                self.set_id_value(Some(interned));
             }
         } else if affects_class && unchanged.is_none() {
             pool.push_classes(self, value);
@@ -945,7 +932,6 @@ impl ElementData {
         }
         if affects_id && !value.is_empty() {
             self.flags |= EL_HAS_ID;
-            self.set_id_value(Some(interned));
         } else if affects_class && self.class_len() == 0 {
             pool.push_classes(self, value);
         }
@@ -1094,15 +1080,9 @@ impl ElementData {
             }
         }
         if affects_id {
-            let remaining = pool
-                .attrs(self)
-                .iter()
-                .find(|attr| is_id_attr(pool.names.name(attr.name), attr.name.ns()))
-                .map(|attr| attr.value);
-            if remaining.is_none() {
+            if self.id_value(pool).is_none() {
                 self.flags &= !EL_HAS_ID;
             }
-            self.set_id_value(remaining);
         }
         if affects_class {
             self.set_class_len(0);

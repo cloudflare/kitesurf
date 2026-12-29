@@ -54,7 +54,7 @@ pub use element::{
     ShadowRootData, ShadowRootMode, ShadowRootOptions, SvgSnapshot,
 };
 use element::{
-    is_id_attr, AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_EXPORTPARTS, EL_HAS_ID,
+    AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_EXPORTPARTS, EL_HAS_ID,
     EL_HAS_PART, EL_HAS_PRES_HINTS, EL_HAS_STYLESHEET, EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
@@ -7998,12 +7998,10 @@ impl Document {
             let attr_len = el.attr_len() as usize;
             if attr_len == 0 {
                 el.attr_start = 0;
-                el.set_id_value(None);
             } else {
                 let old_start = el.attr_start as usize;
                 let new_start =
                     u32::try_from(new_pool.attrs.len()).unwrap_or(element::ATTR_SLOT_OVERFLOW);
-                let mut new_id = None;
                 for rel in 0..attr_len {
                     let old_slot = (old_start + rel) as u32;
                     let old_entry = &old_pool.attrs[old_start + rel];
@@ -8013,9 +8011,6 @@ impl Document {
                         name: old_entry.name,
                         value: interned,
                     });
-                    if is_id_attr(old_pool.names.name(old_entry.name), old_entry.name.ns()) {
-                        new_id = Some(interned);
-                    }
                     if let Some(prefix) = old_pool.prefixes.get(&old_slot) {
                         new_pool.prefixes.insert(new_slot, prefix.clone());
                     }
@@ -8024,7 +8019,6 @@ impl Document {
                     }
                 }
                 el.attr_start = new_start;
-                el.set_id_value(new_id);
             }
             let class_len = el.class_len() as usize;
             if class_len == 0 {
@@ -8814,7 +8808,6 @@ impl Document {
             custom_ns,
             inline_style,
             is_value,
-            id_value,
             id_val,
             anchor_name,
         ) = {
@@ -8842,7 +8835,6 @@ impl Document {
                 el.custom_namespace().cloned(),
                 el.inline_style().cloned(),
                 el.is_value().map(Box::<str>::from),
-                el.id_value(),
                 id_val,
                 anchor_name,
             )
@@ -8863,7 +8855,6 @@ impl Document {
             el_data.set_class_len(class_len);
         }
         el_data.flags = flags;
-        el_data.set_id_value(id_value);
         let mut state = ElementState::DEFINED | ElementState::READONLY;
         if flags & EL_IS_LINK != 0 {
             state.insert(ElementState::UNVISITED);

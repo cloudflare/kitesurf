@@ -85,8 +85,8 @@ use stylo_dom::ElementState;
 
 use crate::child_lists::LastIndex;
 use crate::element::{
-    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_ID, EL_HAS_PART,
-    EL_HAS_PRES_HINTS, EL_HAS_STYLE_ATTR, EL_IS_LINK,
+    ElementData, FormControlState, NamespaceId, EL_HAS_EXPORTPARTS, EL_HAS_PART, EL_HAS_PRES_HINTS,
+    EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
 use crate::text_buf::{bytes_eq, bytes_eq_ignore_ascii_case};
@@ -1812,10 +1812,7 @@ impl<'a> selectors::Element for WaveNode<'a> {
     fn has_id(&self, id: &AtomIdent, case_sensitivity: CaseSensitivity) -> bool {
         let doc = self.doc();
         let Some(el) = doc.element(self.id) else { return false; };
-        if el.flags & EL_HAS_ID == 0 {
-            return false;
-        }
-        let Some(interned) = el.id_value() else {
+        let Some(interned) = el.id_value(&doc.attr_pool) else {
             return false;
         };
         let el_id = doc.strings.get(interned);
