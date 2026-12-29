@@ -305,7 +305,10 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         BorderImage => Spec::Fn(expand_border_image),
         ContainIntrinsicSize => Spec::Fn(expand_contain_intrinsic_size),
         PositionTry => Spec::Fn(expand_position_try),
+        Transition => Spec::Fn(expand_transition),
+        Animation => Spec::Fn(expand_animation),
         Columns => Spec::Fn(expand_columns),
+        AnimationRange => Spec::Fn(expand_animation_range),
         TextBox => Spec::Fn(expand_text_box),
         TextEmphasis => Spec::Fn(expand_text_emphasis),
         TextDecoration => Spec::Fn(expand_text_decoration),
@@ -1123,6 +1126,74 @@ fn expand_position_try(
     );
     Some(())
 }
+#[cold]
+#[inline(never)]
+fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'a str; 5]> {
+    let toks = ws_tokens(layer, limits)?;
+    if toks.is_empty() || toks.len() > 5 {
+        return None;
+    }
+    let (mut prop, mut dur, mut timing, mut delay, mut behavior) = (None, None, None, None, None);
+    for tok in toks {
+        if parse_css_wide(tok).is_some() {
+            return None;
+        }
+        if dur.is_none() && longhand_accepts(TransitionDuration, tok, limits) {
+            dur = Some(tok);
+        } else if delay.is_none() && longhand_accepts(TransitionDelay, tok, limits) {
+            delay = Some(tok);
+        } else if behavior.is_none() && keyword_in(tok, &["normal", "allow-discrete"]) {
+            behavior = Some(tok);
+        } else if timing.is_none() && longhand_accepts(TransitionTimingFunction, tok, limits) {
+            timing = Some(tok);
+        } else if prop.is_none() && longhand_accepts(TransitionProperty, tok, limits) {
+            prop = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some([
+        prop.unwrap_or("all"),
+        dur.unwrap_or("0s"),
+        timing.unwrap_or("ease"),
+        delay.unwrap_or("0s"),
+        behavior.unwrap_or("normal"),
+    ])
+}
+
+/// Split tokens into comma layers, parse each into an N-tuple, and push per-property layers.
+#[inline(never)]
+fn expand_comma_layers<const N: usize>(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    props: [PropertyId; N],
+    parse: impl for<'b> Fn(&'b str, &StyleLimits) -> Option<[&'b str; N]>,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = comma_layers(&joined, limits)?;
+    let mut layers: Vec<[&str; N]> = Vec::new();
+    for raw in raw_layers {
+        layers.push(parse(raw, limits)?);
+    }
+    push_layers(out, &layers[..], props);
+    Some(())
+}
+#[inline(never)]
+fn expand_transition(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let props = [
+        TransitionProperty,
+        TransitionDuration,
+        TransitionTimingFunction,
+        TransitionDelay,
+        TransitionBehavior,
+    ];
+    expand_comma_layers(tokens, limits, props, parse_transition_layer, out)
+}
 
 fn is_bi_repeat(tok: &str) -> bool {
     keyword_in(tok, &["stretch", "repeat", "round", "space"])
@@ -1229,6 +1300,147 @@ fn expand_columns(
             (ColumnCount, count.unwrap_or("auto")),
             (ColumnHeight, height),
             (ColumnWrap, wrap.unwrap_or("auto")),
+        ],
+    );
+    Some(())
+}
+#[cold]
+#[inline(never)]
+fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'a str; 8]> {
+    let toks = ws_tokens(layer, limits)?;
+    if toks.is_empty() || toks.len() > 8 {
+        return None;
+    }
+    let (mut name, mut dur, mut timing, mut delay) = (None, None, None, None);
+    let (mut iter, mut dir, mut fill, mut state) = (None, None, None, None);
+    for tok in toks {
+        if parse_css_wide(tok).is_some() {
+            return None;
+        }
+        if dur.is_none() && longhand_accepts(AnimationDuration, tok, limits) {
+            dur = Some(tok);
+        } else if delay.is_none() && longhand_accepts(AnimationDelay, tok, limits) {
+            delay = Some(tok);
+        } else if dir.is_none()
+            && keyword_in(
+                tok,
+                &["normal", "reverse", "alternate", "alternate-reverse"],
+            )
+        {
+            dir = Some(tok);
+        } else if fill.is_none() && keyword_in(tok, &["none", "forwards", "backwards", "both"]) {
+            fill = Some(tok);
+        } else if state.is_none() && keyword_in(tok, &["running", "paused"]) {
+            state = Some(tok);
+        } else if timing.is_none() && longhand_accepts(AnimationTimingFunction, tok, limits) {
+            timing = Some(tok);
+        } else if iter.is_none() && longhand_accepts(AnimationIterationCount, tok, limits) {
+            iter = Some(tok);
+        } else if name.is_none() && longhand_accepts(AnimationName, tok, limits) {
+            name = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some([
+        name.unwrap_or("none"),
+        dur.unwrap_or("0s"),
+        timing.unwrap_or("ease"),
+        delay.unwrap_or("0s"),
+        iter.unwrap_or("1"),
+        dir.unwrap_or("normal"),
+        fill.unwrap_or("none"),
+        state.unwrap_or("running"),
+    ])
+}
+
+#[inline(never)]
+fn expand_animation(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let props = [
+        AnimationName,
+        AnimationDuration,
+        AnimationTimingFunction,
+        AnimationDelay,
+        AnimationIterationCount,
+        AnimationDirection,
+        AnimationFillMode,
+        AnimationPlayState,
+    ];
+    expand_comma_layers(tokens, limits, props, parse_animation_layer, out)?;
+    push_decls(
+        out,
+        &[
+            (AnimationRangeStart, "normal"),
+            (AnimationRangeEnd, "normal"),
+        ],
+    );
+    Some(())
+}
+
+const ANIMATION_RANGE_NAMES: &[&str] = &[
+    "normal",
+    "cover",
+    "contain",
+    "entry",
+    "exit",
+    "entry-crossing",
+    "exit-crossing",
+];
+
+fn animation_range_end_default(start: &str) -> &str {
+    let first = start.split_ascii_whitespace().next().unwrap_or("");
+    if keyword_in(first, ANIMATION_RANGE_NAMES) && !crate::ascii::eq_ci(first, "normal") {
+        first
+    } else {
+        "normal"
+    }
+}
+
+fn parse_range_layer(tokens: &[&str], limits: &StyleLimits) -> Option<(String, String)> {
+    let start_all = tokens.join(" ");
+    if longhand_accepts(AnimationRangeStart, &start_all, limits) {
+        let end = animation_range_end_default(&start_all).to_owned();
+        return longhand_accepts(AnimationRangeEnd, &end, limits).then_some((start_all, end));
+    }
+    (1..tokens.len()).rev().find_map(|split| {
+        let start = tokens[..split].join(" ");
+        let end = tokens[split..].join(" ");
+        (longhand_accepts(AnimationRangeStart, &start, limits)
+            && longhand_accepts(AnimationRangeEnd, &end, limits))
+        .then_some((start, end))
+    })
+}
+
+#[inline(never)]
+fn expand_animation_range(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let layers = comma_layers(&joined, limits)?;
+    let mut starts = Vec::with_capacity(layers.len());
+    let mut ends = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let layer_tokens = ws_tokens(layer, limits)?;
+        if layer_tokens.is_empty() || layer_tokens.len() > 4 {
+            return None;
+        }
+        let (start, end) = parse_range_layer(&layer_tokens, limits)?;
+        starts.push(start);
+        ends.push(end);
+    }
+    let start_value = starts.join(", ");
+    let end_value = ends.join(", ");
+    push_decls(
+        out,
+        &[
+            (AnimationRangeStart, start_value.as_str()),
+            (AnimationRangeEnd, end_value.as_str()),
         ],
     );
     Some(())
@@ -3070,6 +3282,10 @@ mod tests {
         );
         assert_eq!(values(CornerLeftShape, "round scoop"), ["round", "scoop"]);
         assert!(expanded(CornerLeftShape, "round scoop bevel").is_empty());
+        assert!(expanded(Transition, "initial 1s").is_empty());
+        assert!(expanded(Animation, "initial 1s").is_empty());
+        assert_eq!(values(Transition, "initial"), ["initial"; 5]);
+        assert_eq!(values(Animation, "initial"), ["initial"; 10]);
     }
 
     #[test]
@@ -3662,6 +3878,41 @@ mod tests {
     }
 
     #[test]
+    fn animation_shorthand_resets_range_longhands() {
+        let decls = expanded(Animation, "fade 1s");
+        assert!(decls.contains(&(AnimationRangeStart, "normal".to_owned())));
+        assert!(decls.contains(&(AnimationRangeEnd, "normal".to_owned())));
+        let wide = expanded(Animation, "inherit");
+        assert!(wide.contains(&(AnimationRangeStart, "inherit".to_owned())));
+        assert!(wide.contains(&(AnimationRangeEnd, "inherit".to_owned())));
+    }
+
+    #[test]
+    fn animation_range_shorthand_defaults() {
+        assert_eq!(values(AnimationRange, "entry"), ["entry", "entry"]);
+        assert_eq!(values(AnimationRange, "entry 10%"), ["entry 10%", "entry"]);
+        assert_eq!(values(AnimationRange, "20%"), ["20%", "normal"]);
+        assert_eq!(
+            values(AnimationRange, "normal normal"),
+            ["normal", "normal"]
+        );
+        assert_eq!(
+            values(AnimationRange, "entry 0% exit 0%"),
+            ["entry 0%", "exit 0%"]
+        );
+        assert_eq!(
+            values(AnimationRange, "entry, exit"),
+            ["entry, exit", "entry, exit"]
+        );
+        assert_eq!(
+            values(AnimationRange, "entry calc(10% + 10px) exit 20px"),
+            ["entry calc(10% + 10px)", "exit 20px"]
+        );
+        assert!(expanded(AnimationRange, "thing").is_empty());
+        assert!(expanded(AnimationRange, "entry 10% extra").is_empty());
+    }
+
+    #[test]
     fn vertical_align_sets_the_baseline_longhands() {
         // WPT css-inline/parsing/vertical-align-{valid,invalid}.html.
         for (value, expected) in [
@@ -3843,8 +4094,13 @@ mod tests {
 
     #[test]
     fn comma_list_shorthands_keep_many_layers() {
-        let cases: &[(ShorthandId, &str, usize)] =
-            &[(BackgroundPosition, "1px", 2), (MaskPosition, "1px", 2)];
+        let cases: &[(ShorthandId, &str, usize)] = &[
+            (Transition, "a", 5),
+            (Animation, "a", 10),
+            (AnimationRange, "normal", 2),
+            (BackgroundPosition, "1px", 2),
+            (MaskPosition, "1px", 2),
+        ];
         let count = 1025;
         for &(shorthand, layer, longhands) in cases {
             let over = vec![layer; count].join(",");
@@ -3858,5 +4114,6 @@ mod tests {
                 "{shorthand:?} dropped layers"
             );
         }
+        assert_eq!(values(Transition, "opacity 1s, transform 2s").len(), 5);
     }
 }

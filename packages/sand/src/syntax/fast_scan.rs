@@ -79,8 +79,10 @@ const OPAQUE_STARTS: [u8; 256] = make_stop_table(b"\"'/\\");
 const GROUP_STOPS: [u8; 256] = make_stop_table(b",()[\"'/\\");
 const SQUOTE_STOPS: [u8; 256] = make_stop_table(b"'\\\n\r\x0c");
 
-const DECL_AT: [&str; 6] = [
+const DECL_AT: [&str; 8] = [
     "property",
+    "keyframes",
+    "-webkit-keyframes",
     "font-face",
     "page",
     "counter-style",

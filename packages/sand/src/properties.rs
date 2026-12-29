@@ -203,6 +203,18 @@ properties! {
     AlignmentBaseline "alignment-baseline" false Ext;
     AnchorName "anchor-name" false Ext;
     AnchorScope "anchor-scope" false Ext;
+    AnimationComposition "animation-composition" false Ext;
+    AnimationDelay "animation-delay" false Ext;
+    AnimationDirection "animation-direction" false Ext;
+    AnimationDuration "animation-duration" false Ext;
+    AnimationFillMode "animation-fill-mode" false Ext;
+    AnimationIterationCount "animation-iteration-count" false Ext;
+    AnimationName "animation-name" false Ext;
+    AnimationPlayState "animation-play-state" false Ext;
+    AnimationRangeEnd "animation-range-end" false Ext;
+    AnimationRangeStart "animation-range-start" false Ext;
+    AnimationTimeline "animation-timeline" false Pending;
+    AnimationTimingFunction "animation-timing-function" false Ext;
     Appearance "appearance" false Ext;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackdropFilter "backdrop-filter" false Ext;
@@ -506,13 +518,21 @@ properties! {
     TransformBox "transform-box" false Ext;
     TransformOrigin "transform-origin" false Ext;
     TransformStyle "transform-style" false Ext;
+    TransitionBehavior "transition-behavior" false Ext;
+    TransitionDelay "transition-delay" false Ext;
+    TransitionDuration "transition-duration" false Ext;
+    TransitionProperty "transition-property" false Ext;
+    TransitionTimingFunction "transition-timing-function" false Ext;
     Translate "translate" false Ext;
     UnicodeBidi "unicode-bidi" false Ext;
     UserSelect "user-select" false Ext;
+    ViewTransitionClass "view-transition-class" false Ext;
+    ViewTransitionName "view-transition-name" false Ext;
     Visibility "visibility" true Keyword;
     WhiteSpaceCollapse "white-space-collapse" true Keyword;
     Widows "widows" true Integer;
     Width "width" false LengthPctAuto;
+    WillChange "will-change" false Ext;
     WordBreak "word-break" true Keyword;
     WordSpacing "word-spacing" true LengthPct;
     WritingMode "writing-mode" true Keyword;
@@ -706,7 +726,10 @@ fn property_buckets() -> &'static [(usize, usize); 26] {
 
 packed_names!(
     WEBKIT_ALIAS_NAMES, WEBKIT_ALIAS_OFFSETS, WEBKIT_ALIAS_LENS;
-    "align-content", "align-items", "align-self", "appearance", "backface-visibility",
+    "align-content", "align-items", "align-self", "animation", "animation-delay",
+    "animation-direction", "animation-duration", "animation-fill-mode",
+    "animation-iteration-count", "animation-name", "animation-play-state",
+    "animation-timing-function", "appearance", "backface-visibility",
     "background-clip", "background-origin", "background-size",
     "border-bottom-left-radius", "border-bottom-right-radius", "border-image",
     "border-radius", "border-top-left-radius", "border-top-right-radius",
@@ -715,14 +738,21 @@ packed_names!(
     "font-feature-settings", "justify-content", "mask", "mask-clip",
     "mask-composite", "mask-image", "mask-origin", "mask-position",
     "mask-position-x", "mask-position-y", "mask-repeat", "mask-size", "order",
-    "perspective-origin", "transform-origin", "transform-style", "user-select",
+    "perspective-origin", "transform-origin", "transform-style", "transition",
+    "transition-delay", "transition-duration", "transition-property",
+    "transition-timing-function", "user-select",
 );
 
 packed_names!(
     MOZ_ALIAS_NAMES, MOZ_ALIAS_OFFSETS, MOZ_ALIAS_LENS;
-    "appearance", "backface-visibility", "border-image", "box-sizing", "font-feature-settings",
+    "animation", "animation-delay", "animation-direction", "animation-duration",
+    "animation-fill-mode", "animation-iteration-count", "animation-name",
+    "animation-play-state", "animation-timing-function", "appearance",
+    "backface-visibility", "border-image", "box-sizing", "font-feature-settings",
     "font-language-override", "hyphens", "perspective", "perspective-origin",
-    "transform", "transform-origin", "transform-style", "user-select",
+    "transform", "transform-origin", "transform-style", "transition",
+    "transition-delay", "transition-duration", "transition-property",
+    "transition-timing-function", "user-select",
 );
 
 #[inline]
@@ -903,6 +933,8 @@ shorthands! {
     WebkitPerspective "-webkit-perspective" => [Perspective];
     WebkitTransform "-webkit-transform" => [Transform];
     All "all" => [];
+    Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationRangeStart, AnimationRangeEnd];
+    AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
     Background "background" => [BackgroundColor, BackgroundImage];
     BackgroundPosition "background-position" => [BackgroundPositionX, BackgroundPositionY];
     BlockStep "block-step" => [BlockStepSize, BlockStepInsert, BlockStepAlign, BlockStepRound];
@@ -986,6 +1018,7 @@ shorthands! {
     TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
     TextEmphasis "text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
+    Transition "transition" => [TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior];
     VerticalAlign "vertical-align" => [AlignmentBaseline, BaselineShift, BaselineSource];
     WhiteSpace "white-space" => [TextWrapMode, WhiteSpaceCollapse];
 }

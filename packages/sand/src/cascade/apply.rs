@@ -5299,6 +5299,10 @@ mod tests {
             value("transform: translateX(10px)", "-webkit-transform").as_deref(),
             Some("translateX(10px)")
         );
+        assert_eq!(
+            value("transition: -webkit-transform 1s", "transition-property").as_deref(),
+            Some("transform")
+        );
         let (styles, id, _) = style("@supports (-webkit-transform: none) { div { width: 10px } }");
         assert_eq!(
             styles.pool.serialize_property(id, "width").as_deref(),

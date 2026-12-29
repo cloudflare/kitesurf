@@ -5,6 +5,7 @@
 //! Value engine for `Ext` longhands: typed computed values and static syntax.
 
 pub mod anchors;
+pub mod animations;
 pub mod backgrounds;
 pub mod basic;
 pub mod containment;
@@ -95,6 +96,7 @@ pub(crate) fn space_list(mut items: Vec<ExtValue>) -> ExtValue {
 /// Every family's rows; family files append their own `ROWS`.
 pub static FAMILIES: &[&[ExtRow]] = &[
     basic::ROWS,
+    animations::ROWS,
     anchors::ROWS,
     backgrounds::ROWS,
     containment::ROWS,

@@ -726,6 +726,15 @@ pub(crate) fn eval_number_at_depth(
     eval_math_number_at_depth(trimmed, ctx, limits, depth).map(normalize_number)
 }
 
+/// Value of a math function that yields a number, before NaN becomes 0 and range clamping.
+pub(crate) fn eval_math_number(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<f64> {
+    eval_math_number_at_depth(input, ctx, limits, 0)
+}
+
 fn eval_math_number_at_depth(
     input: &str,
     ctx: &EvalContext,

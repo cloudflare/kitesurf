@@ -280,11 +280,20 @@ fn gradient_lists(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn font_faces(n: usize) -> (String, TestDom) {
+fn transition_lists(n: usize) -> (String, TestDom) {
+    let transitions = vec!["opacity 1s"; n].join(", ");
+    let animations = vec!["a 1s"; n].join(", ");
+    one(format!(
+        ".a {{ transition: {transitions}; animation: {animations}; }}"
+    ))
+}
+
+fn font_keyframes(n: usize) -> (String, TestDom) {
     let mut css = String::new();
     for i in 0..n {
         css.push_str(&format!(
-            "@font-face {{ font-family: f{i}; src: local(f{i}); }}"
+            "@font-face {{ font-family: f{i}; src: local(f{i}); }} \
+             @keyframes k{i} {{ from {{ opacity: 0 }} to {{ opacity: 1 }} }}"
         ));
     }
     one(css)
@@ -299,7 +308,7 @@ fn media_supports(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn work_rows() -> [Row; 17] {
+fn work_rows() -> [Row; 18] {
     [
         Row {
             name: "many rules",
@@ -379,9 +388,14 @@ fn work_rows() -> [Row; 17] {
             build: gradient_lists,
         },
         Row {
-            name: "many @font-face",
+            name: "long transition and animation lists",
             known_quadratic: false,
-            build: font_faces,
+            build: transition_lists,
+        },
+        Row {
+            name: "many @font-face and @keyframes",
+            known_quadratic: false,
+            build: font_keyframes,
         },
         Row {
             name: "@supports and @media with many conditions",

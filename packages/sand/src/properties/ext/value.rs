@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, InterpMethod, StopPos};
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
 use crate::computed::shapes::{self, OffsetPathValue, ShapeOutsideShape};
-use crate::computed::types::{canon_f32, ColorRef, FieldOps, LengthPct};
+use crate::computed::types::{canon_f32, finite, ColorRef, FieldOps, LengthPct};
 use crate::computed::StylePool;
 
 /// Separator between items of a list value.
@@ -46,6 +46,8 @@ pub enum ExtValue {
     },
     ShapeOutside(Box<ShapeOutsideShape>),
     OffsetPath(Box<OffsetPathValue>),
+    /// `linear()` stops as `(output, input)` pairs.
+    Linear(Box<[(f32, f32)]>),
 }
 
 impl PartialEq for ExtValue {
@@ -89,6 +91,12 @@ impl PartialEq for ExtValue {
             }
             (Self::ShapeOutside(a), Self::ShapeOutside(b)) => a == b,
             (Self::OffsetPath(a), Self::OffsetPath(b)) => a == b,
+            (Self::Linear(a), Self::Linear(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(&(ay, ax), &(by, bx))| f32_eq(ay, by) && f32_eq(ax, bx))
+            }
             _ => false,
         }
     }
@@ -127,6 +135,13 @@ impl Hash for ExtValue {
             }
             Self::ShapeOutside(value) => shapes::hash_shape_outside(value, state),
             Self::OffsetPath(value) => shapes::hash_offset_path(value, state),
+            Self::Linear(stops) => {
+                stops.len().hash(state);
+                for &(y, x) in stops.iter() {
+                    y.hash_field(state);
+                    x.hash_field(state);
+                }
+            }
         }
     }
 }
@@ -404,6 +419,39 @@ impl ExtValue {
             }
             Self::ShapeOutside(value) => shapes::write_shape_outside(pool, value, out),
             Self::OffsetPath(value) => shapes::write_offset_path(pool, value, out),
+            Self::Linear(stops) => {
+                out.push_str("linear(");
+                for (index, &(y, x)) in stops.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&fmt_num(finite(y)));
+                    out.push(' ');
+                    out.push_str(&fmt_num(finite(x * 100.0)));
+                    out.push('%');
+                }
+                out.push(')');
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::properties::ext::{render_text, row};
+    use crate::properties::PropertyId;
+
+    #[test]
+    fn linear_percentages_stay_finite() {
+        let row = row(PropertyId::AnimationTimingFunction).unwrap();
+        let text = render_text(row, "linear(0, 1 3.4028234e38%)").unwrap();
+        assert!(
+            !text.contains("infinity") && !text.contains("NaN"),
+            "{text}"
+        );
+        assert_eq!(
+            render_text(row, "linear(0, 1 50%)").as_deref(),
+            Some("linear(0 0%, 1 50%)")
+        );
     }
 }
