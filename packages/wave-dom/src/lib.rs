@@ -20,6 +20,7 @@ mod linked_rules;
 mod media_flips;
 pub mod names;
 mod presentational_hints;
+pub mod range_pool;
 #[cfg(test)]
 mod restyle_reads_tests;
 mod rule_change;
