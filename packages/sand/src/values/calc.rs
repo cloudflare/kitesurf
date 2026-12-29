@@ -1258,7 +1258,6 @@ ci_lookup!(
         TO_ZERO = "to-zero" => Tok::Kw("to-zero"),
         AUTO = "auto" => Tok::Kw("auto"),
         FIXED = "fixed" => Tok::Kw("fixed"),
-        ELEMENT_SCOPED = "element-scoped" => Tok::Kw("element-scoped"),
         ANY = "any" => Tok::Kw("any"),
         SIZE = "size" => Tok::Kw("size"),
         CONTENT = "content" => Tok::Kw("content"),
@@ -1289,6 +1288,7 @@ ci_lookup!(
                 "self-start",
                 "self-block",
                 "self-inline",
+                "element-scoped",
             ],
         )
         .map(Tok::Kw)
@@ -3987,6 +3987,7 @@ mod tests {
             "self-start",
             "self-block",
             "self-inline",
+            "element-scoped",
         ] {
             for input in ci_variants(name) {
                 assert_eq!(parse_keyword_tok(&input), Some(Tok::Kw(name)), "{input}");
