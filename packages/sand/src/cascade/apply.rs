@@ -2783,8 +2783,7 @@ fn apply_custom_pass<'a>(
     let current = if has_substitution {
         apply_custom_graph(
             &chosen,
-            base_custom,
-            parent_custom,
+            (base_custom, parent_custom),
             limits,
             pool,
             atoms,
@@ -2886,14 +2885,14 @@ fn seed_cyclic<'a>(
 #[inline(never)]
 fn apply_custom_graph<'a>(
     chosen: &[CustomChoice<'a, '_>],
-    base_custom: CustomPropsId,
-    parent_custom: CustomPropsId,
+    bases: (CustomPropsId, CustomPropsId),
     limits: &StyleLimits,
     pool: &mut StylePool,
     atoms: &mut CustomAtoms,
     ctx: Option<&EvalContext>,
     sources: &WinnerSources<'_>,
 ) -> CustomPropsId {
+    let (base_custom, parent_custom) = bases;
     let (name_to_node, edges) = build_custom_graph(chosen, sources);
     let cyclic = find_cyclic_components(&edges);
     let n = chosen.len();
