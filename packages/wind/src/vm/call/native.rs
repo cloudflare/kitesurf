@@ -657,7 +657,6 @@ fn answer(
             weak::weak_map_store(vm, map, first, second);
             this
         }
-        Shortcut::DATE_SET_TIME if count == 1 => date_string::date_set_time(vm, this, first),
         Shortcut::DATE_GET_FULL_YEAR
         | Shortcut::DATE_GET_MONTH
         | Shortcut::DATE_GET_DATE
@@ -666,16 +665,7 @@ fn answer(
         | Shortcut::DATE_GET_MINUTES
         | Shortcut::DATE_GET_SECONDS
         | Shortcut::DATE_GET_MILLISECONDS => {
-            let field = match shortcut {
-                Shortcut::DATE_GET_FULL_YEAR => 0,
-                Shortcut::DATE_GET_MONTH => 1,
-                Shortcut::DATE_GET_DATE => 2,
-                Shortcut::DATE_GET_DAY => 3,
-                Shortcut::DATE_GET_HOURS => 4,
-                Shortcut::DATE_GET_MINUTES => 5,
-                Shortcut::DATE_GET_SECONDS => 6,
-                _ => 7,
-            };
+            let field = (shortcut.0 - Shortcut::DATE_GET_FULL_YEAR.0) as u8;
             date_string::date_part(vm, host, field, this)
         }
         Shortcut::STRING_CALL => string_call_shortcut(vm, count, first),

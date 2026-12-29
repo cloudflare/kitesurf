@@ -153,7 +153,6 @@ pub(super) fn date_time(vm: &Vm, this: Value) -> Option<f64> {
     (header.kind == ObjectKind::Date).then(|| f64::from_bits(header.payload))
 }
 
-#[cold]
 #[inline(never)]
 pub(super) fn date_set_time(vm: &mut Vm, this: Value, time: Value) -> Value {
     let Some(id) = this.as_object() else {
@@ -167,13 +166,15 @@ pub(super) fn date_set_time(vm: &mut Vm, this: Value, time: Value) -> Value {
     };
     let clipped = date_math::time_clip(time);
     let mut header = vm.heap.header(id);
+    let old_bits = header.payload;
     header.payload = clipped.to_bits();
     vm.heap.set_header(id, &header);
+    vm.date_cache.evict(old_bits);
     number(clipped)
 }
 
 #[inline(never)]
-pub(super) fn date_part(vm: &Vm, host: &dyn HostHooks<Vm>, field: u8, this: Value) -> Value {
+pub(super) fn date_part(vm: &mut Vm, host: &dyn HostHooks<Vm>, field: u8, this: Value) -> Value {
     let Some(t) = date_time(vm, this) else {
         return Value::EMPTY;
     };
@@ -185,17 +186,9 @@ pub(super) fn date_part(vm: &Vm, host: &dyn HostHooks<Vm>, field: u8, this: Valu
         return Value::from_f64(f64::NAN);
     }
     let parts = date_cache::parts(local as i64);
-    let value = match field {
-        0 => parts.year,
-        1 => i32::from(parts.month),
-        2 => i32::from(parts.date),
-        3 => i32::from(parts.week_day),
-        4 => i32::from(parts.hours),
-        5 => i32::from(parts.minutes),
-        6 => i32::from(parts.seconds),
-        _ => i32::from(parts.millis),
-    };
-    Value::from_i32(value)
+    let fields = parts.to_array();
+    vm.date_cache.store(t.to_bits(), fields);
+    Value::from_i32(fields[usize::from(field & 7)])
 }
 
 /// Formats primitive numbers with small integer digit counts without a full

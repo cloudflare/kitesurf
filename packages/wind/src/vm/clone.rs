@@ -99,6 +99,7 @@ impl Clone for Vm {
             constructor_shapes: self.constructor_shapes.clone(),
             type_names: self.type_names,
             to_string_tags: self.to_string_tags,
+            date_cache: crate::builtins::date::cache::DatePartsCache::empty(),
             private_names: self.private_names.clone(),
             proposals: self.proposals,
             can_block: self.can_block,

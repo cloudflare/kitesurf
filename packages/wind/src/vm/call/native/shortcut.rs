@@ -62,15 +62,6 @@ impl Shortcut {
     pub(in crate::vm::call) const TO_FIXED: Self = Self(35);
     pub(in crate::vm::call) const DV_GET_F64: Self = Self(36);
     pub(in crate::vm::call) const DV_SET_F64: Self = Self(37);
-    pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(39);
-    pub(in crate::vm::call) const DATE_GET_FULL_YEAR: Self = Self(40);
-    pub(in crate::vm::call) const DATE_GET_MONTH: Self = Self(41);
-    pub(in crate::vm::call) const DATE_GET_DATE: Self = Self(42);
-    pub(in crate::vm::call) const DATE_GET_DAY: Self = Self(43);
-    pub(in crate::vm::call) const DATE_GET_HOURS: Self = Self(44);
-    pub(in crate::vm::call) const DATE_GET_MINUTES: Self = Self(45);
-    pub(in crate::vm::call) const DATE_GET_SECONDS: Self = Self(46);
-    pub(in crate::vm::call) const DATE_GET_MILLISECONDS: Self = Self(47);
     pub(in crate::vm::call) const STRING_CALL: Self = Self(48);
     pub(in crate::vm::call) const TO_LOWER_CASE: Self = Self(49);
     pub(in crate::vm::call) const TO_UPPER_CASE: Self = Self(50);
@@ -165,6 +156,14 @@ impl Shortcut {
     pub(in crate::vm::call) const IS_ARRAY: Self = Self(0x91);
     pub(in crate::vm::call) const OBJECT_VALUE_OF: Self = Self(0x92);
     pub(in crate::vm::call) const FROM_CHAR_CODE: Self = Self(0x93);
+    pub(in crate::vm::call) const DATE_GET_FULL_YEAR: Self = Self(0x94);
+    pub(in crate::vm::call) const DATE_GET_MONTH: Self = Self(0x95);
+    pub(in crate::vm::call) const DATE_GET_DATE: Self = Self(0x96);
+    pub(in crate::vm::call) const DATE_GET_DAY: Self = Self(0x97);
+    pub(in crate::vm::call) const DATE_GET_HOURS: Self = Self(0x98);
+    pub(in crate::vm::call) const DATE_GET_MINUTES: Self = Self(0x99);
+    pub(in crate::vm::call) const DATE_GET_SECONDS: Self = Self(0x9A);
+    pub(in crate::vm::call) const DATE_GET_MILLISECONDS: Self = Self(0x9B);
 
     pub(in crate::vm::call) const MAP_GET: Self = Self(0xC0);
     pub(in crate::vm::call) const MAP_HAS: Self = Self(0xC1);
@@ -185,6 +184,7 @@ impl Shortcut {
     pub(in crate::vm::call) const ARRAY_SLICE: Self = Self(0xD0);
     pub(in crate::vm::call) const ARRAY_CONCAT: Self = Self(0xD1);
     pub(in crate::vm::call) const JSON_PARSE: Self = Self(0xD2);
+    pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(0xD3);
 
     #[inline(always)]
     pub(in crate::vm::call) const fn is_leaf(id: u32) -> bool {
