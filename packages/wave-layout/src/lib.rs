@@ -806,6 +806,15 @@ fn reshape_band_for(
     }
 }
 
+/// Resolve the face for `ch` in a box style, as inline layout does.
+pub fn resolve_style_font(
+    fonts: &wave_text::fonts::FontRegistry,
+    style: &crate::style_extract::BoxStyle,
+    ch: char,
+) -> Option<wave_text::fonts::FontId> {
+    crate::fc::inline::resolve_style_font(fonts, style, Some(ch)).map(|resolved| resolved.id)
+}
+
 impl LayoutEngine {
     /// Create an empty layout engine.
     pub fn new() -> Self {
@@ -1167,8 +1176,12 @@ impl LayoutEngine {
         let style_epoch = doc.style_epoch();
         let style_epoch_changed = self.has_laid_out && style_epoch != self.last_style_epoch;
         let font_generation = text.fonts.generation();
-        let font_generation_changed =
-            self.has_laid_out && font_generation != self.last_font_generation;
+        let font_generation_changed = self.has_laid_out
+            && font_generation != self.last_font_generation
+            && !text
+                .fonts
+                .named_families_since(self.last_font_generation)
+                .is_some_and(|names| !names.is_empty());
         let auto_changed = self.auto_pending;
         // A scroll that only flips which `auto` boxes skip their contents needs no new boxes:
         // their styles change in place, and layout reuses every cached subtree around them.
