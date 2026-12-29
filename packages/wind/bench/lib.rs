@@ -1,0 +1,133 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Wind alone in Wasm, for benchmarks: one realm that runs the scripts of a workload in order.
+
+use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
+
+use wasm_bindgen::prelude::*;
+use wind::error::JsError as WindError;
+use wind::host::HostHooks;
+use wind::value::Value;
+use wind::vm::{NativeFnPtr, Vm};
+
+#[path = "../../core/src/small_alloc.rs"]
+#[path = "../../core/src/swap_alloc.rs"]
+#[path = "../../core/src/talc_heap.rs"]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn now() -> f64;
+    #[wasm_bindgen(js_namespace = Date, js_name = now)]
+    fn date_now() -> f64;
+    #[wasm_bindgen(js_namespace = benchHost)]
+    fn print(text: &str);
+    #[wasm_bindgen(js_namespace = benchHost)]
+    fn read_text(path: &str) -> String;
+    #[wasm_bindgen(js_namespace = benchHost)]
+    fn read_bytes(path: &str) -> Vec<u8>;
+}
+
+struct Host;
+
+thread_local! {
+    static RANDOM_STATE: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) };
+}
+
+impl HostHooks<Vm> for Host {
+    fn queues_microtasks(&self) -> bool {
+        false
+    }
+
+    fn now_ms(&self) -> f64 {
+        date_now()
+    }
+
+    /// xorshift64 from a fixed seed, so that every run of a workload does the same work.
+    fn random_f64(&mut self) -> f64 {
+        let mut state = RANDOM_STATE.get();
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        RANDOM_STATE.set(state);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+type Native = Result<Value, WindError>;
+
+const BENCH_SEED: u64 = 0x57_49_4e_44_42_45_4e_43;
+
+fn text(vm: &Vm, value: Option<&Value>) -> String {
+    let id = value.and_then(|value| value.as_string());
+    id.map(|id| String::from_utf16_lossy(&vm.heap.string_code_units(id)))
+        .unwrap_or_default()
+}
+
+fn native_print(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    print(&text(vm, args.first()));
+    Ok(Value::UNDEFINED)
+}
+
+fn native_now(_: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> Native {
+    Ok(Value::from_number(now()))
+}
+
+fn native_read_text(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    Ok(Value::from_string(id))
+}
+
+/// One character per byte, which the workload turns into a typed array.
+fn native_read_bytes(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    let content = read_bytes(&text(vm, args.first()));
+    Ok(Value::from_string(vm.heap.alloc_latin1(&content)))
+}
+
+#[wasm_bindgen]
+pub struct Session {
+    engine: AssertUnwindSafe<wind::Engine>,
+}
+
+#[wasm_bindgen]
+impl Session {
+    #[allow(clippy::new_without_default)]
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        // A fixed seed keeps runs comparable; pages draw theirs from the platform CSPRNG.
+        wind::set_seed_source(|| BENCH_SEED);
+        let mut engine = wind::Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let natives: [(&str, NativeFnPtr); 4] = [
+            ("__print", native_print),
+            ("__now", native_now),
+            ("__readText", native_read_text),
+            ("__readBytes", native_read_bytes),
+        ];
+        for (name, function) in natives {
+            let atom = vm.atoms.intern(name);
+            let function = vm.register_native(atom, function);
+            vm.declare_global(atom, function, true);
+        }
+        // Pages run with a finite budget, which adds work to every loop back edge. Without
+        // one the benchmark would report a speed that no page gets.
+        vm.reset_fuel(1 << 60);
+        Self {
+            engine: AssertUnwindSafe(engine),
+        }
+    }
+
+    /// Runs a script and its promise jobs. Returns the error of an uncaught exception.
+        let vm = &mut self.engine.realm_mut().vm;
+        let result = vm
+            .and_then(|value| wind::finish_job(vm, &mut Host, value, usize::MAX));
+        let error = result.err()?;
+        let stack = error.stack.as_deref().unwrap_or("").to_owned();
+        Some(format!("{error}\n{stack}"))
+    }
+
+    pub fn collections(&mut self) -> f64 {
+        self.engine.realm_mut().vm.heap.gc_count() as f64
+    }
+}
