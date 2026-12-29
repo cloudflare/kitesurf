@@ -338,5 +338,27 @@ impl<D: DomView> PseudoResolver<'_, D> {
     }
 }
 
+/// The Sand twin of `PseudoSource`: the element, its pseudo-element and what it inherits from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SandPseudoSource {
+    pub origin: NodeId,
+    pub pseudo: PseudoElement,
+    pub parent: Option<(NodeId, Option<PseudoElement>)>,
+}
+
+impl<D: DomView> PseudoResolver<'_, D> {
+    /// The style of `source`, the twin of `PseudoSource::style`.
+    pub fn source_style(&mut self, source: &SandPseudoSource) -> Option<StyleId> {
+        let parent = source.parent.and_then(|(node, pseudo)| match pseudo {
+            Some(pseudo) => self.probe(node, pseudo),
+            None => Some(self.styles.style_for(node.index() as usize)),
+        });
+        match parent {
+            Some(parent) => self.probe_with_parent(source.origin, source.pseudo, parent),
+            None => self.probe(source.origin, source.pseudo),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

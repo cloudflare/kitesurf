@@ -269,3 +269,40 @@ fn pseudos_match_stylo() {
         );
     }
 }
+
+#[test]
+fn pseudo_source_style_matches_stylo() {
+    let css = "#a::before{content:'x'} #c::first-letter{color:blue}";
+    let html = format!("<style>{css}</style><div id='a'>a</div><div id='c'>c</div>");
+    let (doc, mut styles) = styled_by_both(&html);
+    let (dom, limits) = (SandDom::new(&doc), StyleLimits::default());
+    let index = build_rule_index(wave_dom::ua_css::HTML_UA_CSS, &[css], &dom, &limits);
+    let (a, c) = (find(&doc, "#a"), find(&doc, "#c"));
+    let before = style::selector_parser::PseudoElement::Before;
+    let letter = style::selector_parser::PseudoElement::FirstLetter;
+    let cases = [
+        (a, PseudoElement::Before, None, before, None),
+        (c, PseudoElement::FirstLetter, Some(a), letter, Some(a)),
+    ];
+    let mut resolver = PseudoResolver {
+        styles: &mut styles,
+        dom: &dom,
+        index: &index,
+        env: test_env(),
+        limits: &limits,
+    };
+    for (origin, pseudo, parent, sp, sparent) in cases {
+        let stylo = crate::box_tree::PseudoSource {
+            origin,
+            pseudo: sp,
+            parent: sparent.map(|node| (node, None)),
+        };
+        let sand = SandPseudoSource {
+            origin,
+            pseudo,
+            parent: parent.map(|node| (node, None)),
+        };
+        let actual = resolver.source_style(&sand).is_some();
+        assert_eq!(actual, stylo.style(&doc).is_some(), "{pseudo:?}");
+    }
+}
