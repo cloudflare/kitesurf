@@ -1,0 +1,679 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Transform, filter and box-shadow longhands.
+
+use super::syntax::{
+    comma_repeat, keyword_part, length_pct_part, parse_pos_pair, parse_pos_part, parse_side,
+    position_value, rows, space_repeat, try_part, ComponentKind, ExtCtx, Input, PosPart, Syntax,
+};
+use super::value::{ExtValue, Sep};
+use super::{
+    ExtRow, ANGLE, CENTER, COLOR, LENGTH_ANY, LENGTH_NON_NEGATIVE, NONE, NORMAL, NUMBER_ANY,
+    NUMBER_NON_NEGATIVE, PERCENT_NON_NEGATIVE, PERCENT_UNBOUNDED, URL,
+};
+use crate::computed::types::{clamp_zoom, ColorRef, LengthPct};
+use crate::computed::StylePool;
+use crate::syntax::tokenizer::unescape_css;
+
+pub static ROWS: &[ExtRow] = rows! {
+    Perspective => "none", PERSPECTIVE;
+    PerspectiveOrigin => "50% 50%", POSITION;
+    Rotate => "none", ROTATE;
+    Scale => "none", SCALE;
+    Translate => "none", TRANSLATE;
+    TransformOrigin => "50% 50%", TRANSFORM_ORIGIN;
+    Zoom => "1", ZOOM;
+    ImageOrientation => "from-image", IMAGE_ORIENTATION;
+    BackdropFilter => "none", BACKDROP_FILTER;
+    BoxShadowBlur => "0px", BOX_SHADOW_BLUR;
+    BoxShadowColor => "currentcolor", BOX_SHADOW_COLOR;
+    BoxShadowOffset => "none", BOX_SHADOW_OFFSET;
+    BoxShadowPosition => "outset", BOX_SHADOW_POSITION;
+    BoxShadowSpread => "0px", BOX_SHADOW_SPREAD;
+};
+
+static AXIS: Syntax = Syntax::Keywords(&["x", "y", "z"]);
+static IMAGE_ORIENTATION: Syntax = Syntax::Keywords(&["from-image", "none"]);
+static SHADOW_POSITION: Syntax = Syntax::Keywords(&["inset", "outset"]);
+
+static PERSPECTIVE: Syntax = Syntax::OneOf(&[NONE, LENGTH_NON_NEGATIVE]);
+static POSITION: Syntax = Syntax::Custom(parse_position_value);
+static ROTATE: Syntax = Syntax::Custom(parse_rotate_value);
+static SCALE: Syntax = Syntax::Custom(parse_scale_value);
+static TRANSLATE: Syntax = Syntax::Custom(parse_translate_value);
+static TRANSFORM_ORIGIN: Syntax = Syntax::Custom(parse_transform_origin_value);
+static ZOOM_INPUT: Syntax = Syntax::OneOf(&[NORMAL, PERCENT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]);
+static ZOOM: Syntax = Syntax::Map(&ZOOM_INPUT, zoom_number);
+static FILTER_ITEM: Syntax = Syntax::Custom(parse_filter);
+static BACKDROP_FILTER: Syntax = Syntax::OneOf(&[NONE, space_repeat(&FILTER_ITEM, usize::MAX)]);
+static OFFSET_ITEM: Syntax = Syntax::Custom(parse_box_shadow_offset);
+static BOX_SHADOW_OFFSET: Syntax = comma_repeat(&OFFSET_ITEM, usize::MAX);
+static BOX_SHADOW_BLUR: Syntax = comma_repeat(&LENGTH_NON_NEGATIVE, usize::MAX);
+static BOX_SHADOW_COLOR: Syntax = comma_repeat(&COLOR, usize::MAX);
+static BOX_SHADOW_POSITION: Syntax = comma_repeat(&SHADOW_POSITION, usize::MAX);
+static BOX_SHADOW_SPREAD: Syntax = comma_repeat(&LENGTH_ANY, usize::MAX);
+
+/// Read one `<length>` as computed pixels.
+fn next_px(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
+    match try_part(&LENGTH_ANY, input, pool, ctx)? {
+        ExtValue::Px(px) => Some(px),
+        _ => None,
+    }
+}
+
+/// Read an optional `<length>` as computed pixels, zero when absent.
+fn next_depth(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> f32 {
+    next_px(input, pool, ctx).unwrap_or(0.0)
+}
+
+/// Read one `<number>`.
+fn next_number(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
+    match try_part(&NUMBER_ANY, input, pool, ctx)? {
+        ExtValue::Number(number) => Some(number),
+        _ => None,
+    }
+}
+
+/// Read one `<angle>` in degrees.
+fn next_angle(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
+    match try_part(&ANGLE, input, pool, ctx)? {
+        ExtValue::Angle(degrees) => Some(degrees),
+        _ => None,
+    }
+}
+
+/// `<number> | <percentage>` as a number; percentages divide by 100 (ScaleFactor).
+fn next_scale_factor(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
+    if let Some(ExtValue::Number(number)) = try_part(&NUMBER_ANY, input, pool, ctx) {
+        return Some(number);
+    }
+    match try_part(&PERCENT_UNBOUNDED, input, pool, ctx) {
+        Some(ExtValue::Percent(percent)) => Some(percent / 100.0),
+        _ => None,
+    }
+}
+
+/// A space-separated value list, as Stylo writes most space-separated values.
+fn list(items: Vec<ExtValue>) -> ExtValue {
+    ExtValue::List {
+        sep: Sep::Space,
+        items: items.into_boxed_slice(),
+    }
+}
+
+/// `zoom` computes to a number; `normal` and zero are 1 (computed/box.rs Zoom).
+fn zoom_number(value: ExtValue) -> Option<ExtValue> {
+    let number = match value {
+        ExtValue::Keyword("normal") => 1.0,
+        ExtValue::Percent(percent) => percent / 100.0,
+        ExtValue::Number(number) => number,
+        _ => return None,
+    };
+    let number = if number == 0.0 { 1.0 } else { number };
+    (number.is_finite() && number > 0.0).then(|| ExtValue::Number(clamp_zoom(number)))
+}
+
+/// `perspective-origin`: the computed positions, after the three-value part check.
+fn parse_position_value(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let (x, y) = parse_pos_pair(input, pool, ctx)?;
+    let x = position_value(x, pool);
+    let y = position_value(y, pool);
+    Some(list(vec![ExtValue::LengthPct(x), ExtValue::LengthPct(y)]))
+}
+
+/// `TransformOrigin::parse`: two components and an optional depth.
+#[inline(never)]
+fn parse_origin_triple(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<(PosPart, PosPart, f32)> {
+    if let Some(x) = parse_pos_part(true, false, input, pool, ctx) {
+        if let Some(y) = parse_pos_part(false, false, input, pool, ctx) {
+            return Some((x, y, next_depth(input, pool, ctx)));
+        }
+        if matches!(x, PosPart::Center) {
+            if let Some(x) = parse_side(true, false, input, pool, ctx) {
+                let depth = next_depth(input, pool, ctx);
+                return Some((x, PosPart::Center, depth));
+            }
+        }
+        return Some((x, PosPart::Center, 0.0));
+    }
+    let y = parse_side(false, false, input, pool, ctx)?;
+    let x = match parse_side(true, false, input, pool, ctx) {
+        Some(x) => x,
+        None if keyword_part(&CENTER, input, pool, ctx).is_some() => PosPart::Center,
+        None => return Some((PosPart::Center, y, 0.0)),
+    };
+    Some((x, y, next_depth(input, pool, ctx)))
+}
+
+/// `transform-origin`: horizontal, vertical, then the depth in pixels.
+fn parse_transform_origin_value(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let (x, y, depth) = parse_origin_triple(input, pool, ctx)?;
+    let x = position_value(x, pool);
+    let y = position_value(y, pool);
+    let mut items = vec![ExtValue::LengthPct(x), ExtValue::LengthPct(y)];
+    if depth != 0.0 {
+        items.push(ExtValue::Px(depth));
+    }
+    Some(list(items))
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// `IsParallelTo`: the cross product with the axis is zero within euclid's 1e-6.
+fn parallel(x: f32, y: f32, z: f32, axis: Axis) -> bool {
+    let square = match axis {
+        Axis::X => y * y + z * z,
+        Axis::Y => x * x + z * z,
+        Axis::Z => x * x + y * y,
+    };
+    square <= 1e-6
+}
+
+/// Four rotation numbers, outlined because the zero-vector case is rare.
+#[inline(never)]
+fn rotate_numbers(x: f32, y: f32, z: f32, angle: f32) -> ExtValue {
+    list(vec![
+        ExtValue::Number(x),
+        ExtValue::Number(y),
+        ExtValue::Number(z),
+        ExtValue::Angle(angle),
+    ])
+}
+
+/// `Rotate::to_css`: axis keywords, a plain angle for the z axis, else three numbers.
+#[inline(never)]
+fn rotate_3d(x: f32, y: f32, z: f32, angle: f32) -> ExtValue {
+    if x == 0.0 && y == 0.0 && z == 0.0 {
+        return rotate_numbers(x, y, z, angle);
+    }
+    let keyword_angle = |sign: f32| if sign < 0.0 { -angle } else { angle };
+    if parallel(x, y, z, Axis::X) {
+        return list(vec![
+            ExtValue::Keyword("x"),
+            ExtValue::Angle(keyword_angle(x)),
+        ]);
+    }
+    if parallel(x, y, z, Axis::Y) {
+        return list(vec![
+            ExtValue::Keyword("y"),
+            ExtValue::Angle(keyword_angle(y)),
+        ]);
+    }
+    if parallel(x, y, z, Axis::Z) {
+        return ExtValue::Angle(keyword_angle(z));
+    }
+    rotate_numbers(x, y, z, angle)
+}
+
+/// The axis of `rotate`, either a keyword or three numbers.
+#[inline(never)]
+fn parse_rotate_axis(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<(f32, f32, f32)> {
+    let mark = input.save();
+    if let Some(ExtValue::Keyword(word)) = try_part(&AXIS, input, pool, ctx) {
+        let axis = match word {
+            "x" => (1.0, 0.0, 0.0),
+            "y" => (0.0, 1.0, 0.0),
+            _ => (0.0, 0.0, 1.0),
+        };
+        return Some(axis);
+    }
+    let x = next_number(input, pool, ctx);
+    let y = next_number(input, pool, ctx);
+    let z = next_number(input, pool, ctx);
+    match (x, y, z) {
+        (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+        _ => {
+            input.restore(mark);
+            None
+        }
+    }
+}
+
+/// `Rotate::parse`: `none`, `<angle>`, or an axis and an angle in either order.
+fn parse_rotate_value(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if try_part(&NONE, input, pool, ctx).is_some() {
+        return Some(ExtValue::Keyword("none"));
+    }
+    let angle = next_angle(input, pool, ctx);
+    let axis = parse_rotate_axis(input, pool, ctx);
+    let angle = angle.or_else(|| next_angle(input, pool, ctx))?;
+    let Some((x, y, z)) = axis else {
+        return Some(ExtValue::Angle(angle));
+    };
+    Some(rotate_3d(x, y, z, angle))
+}
+
+/// `Scale::parse` and its serialization (values/generics/transform.rs).
+fn parse_scale_value(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if try_part(&NONE, input, pool, ctx).is_some() {
+        return Some(ExtValue::Keyword("none"));
+    }
+    let x = next_scale_factor(input, pool, ctx)?;
+    let (y, z) = match next_scale_factor(input, pool, ctx) {
+        Some(y) => (y, next_scale_factor(input, pool, ctx).unwrap_or(1.0)),
+        None => (x, 1.0),
+    };
+    let mut items = vec![ExtValue::Number(x)];
+    if z != 1.0 || x != y {
+        items.push(ExtValue::Number(y));
+    }
+    if z != 1.0 {
+        items.push(ExtValue::Number(z));
+    }
+    Some(list(items))
+}
+
+/// `Translate::parse` and its serialization (values/generics/transform.rs).
+fn parse_translate_value(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if try_part(&NONE, input, pool, ctx).is_some() {
+        return Some(ExtValue::Keyword("none"));
+    }
+    let tx = length_pct_part(input, pool, ctx)?;
+    let ty = length_pct_part(input, pool, ctx);
+    let tz = ty.and_then(|_| next_px(input, pool, ctx)).unwrap_or(0.0);
+    let ty = ty.unwrap_or(LengthPct::Px(0.0));
+    let ty_is_zero = matches!(ty, LengthPct::Px(px) if px == 0.0);
+    let mut items = vec![ExtValue::LengthPct(tx)];
+    if !(ty_is_zero && tz == 0.0) {
+        items.push(ExtValue::LengthPct(ty));
+        if tz != 0.0 {
+            items.push(ExtValue::Px(tz));
+        }
+    }
+    Some(list(items))
+}
+
+/// Canonical filter function names (values/specified/effects.rs Filter::parse).
+fn filter_name(name: &str) -> Option<&'static str> {
+    const NAMES: &str =
+        "blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia";
+    NAMES.split(' ').find(|k| crate::ascii::eq_ci(k, name))
+}
+
+/// A filter factor: `NonNegativeFactor`, or `ZeroToOneFactor` when clamped.
+#[inline(never)]
+fn filter_factor(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    clamp_one: bool,
+) -> Option<ExtValue> {
+    let number = match try_part(&NUMBER_NON_NEGATIVE, input, pool, ctx) {
+        Some(ExtValue::Number(number)) => number,
+        _ => match try_part(&PERCENT_NON_NEGATIVE, input, pool, ctx)? {
+            ExtValue::Percent(percent) => percent / 100.0,
+            _ => return None,
+        },
+    };
+    let number = if clamp_one { number.min(1.0) } else { number };
+    Some(ExtValue::Number(number))
+}
+
+/// `hue-rotate`'s angle, which also accepts a unitless zero (Angle::parse_with_unitless).
+#[inline(never)]
+fn filter_angle(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let mark = input.save();
+    if let Some(ExtValue::Number(number)) = try_part(&NUMBER_ANY, input, pool, ctx) {
+        if number == 0.0 {
+            return Some(ExtValue::Angle(0.0));
+        }
+    }
+    input.restore(mark);
+    try_part(&ANGLE, input, pool, ctx)
+}
+
+/// `drop-shadow(<color>? <length> <length> <length>?)` (SimpleShadow::parse).
+#[inline(never)]
+fn drop_shadow(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let color = try_part(&COLOR, input, pool, ctx);
+    let horizontal = try_part(&LENGTH_ANY, input, pool, ctx)?;
+    let vertical = try_part(&LENGTH_ANY, input, pool, ctx)?;
+    let blur = try_part(&LENGTH_NON_NEGATIVE, input, pool, ctx).unwrap_or(ExtValue::Px(0.0));
+    let color = color.or_else(|| try_part(&COLOR, input, pool, ctx));
+    let color = color.unwrap_or(ExtValue::Color(ColorRef::CURRENT));
+    Some(list(vec![color, horizontal, vertical, blur]))
+}
+
+/// One filter function, or a `url()` reference (Filter::parse).
+#[inline(never)]
+fn parse_filter(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    if let Some(url) = try_part(&URL, input, pool, ctx) {
+        return Some(url);
+    }
+    let component = input.next_component()?;
+    if component.kind() != ComponentKind::Function {
+        return None;
+    }
+    let name = filter_name(&unescape_css(component.name()))?;
+    let mut inner = input.enter(component)?;
+    let args = match name {
+        "blur" => {
+            try_part(&LENGTH_NON_NEGATIVE, &mut inner, pool, ctx).unwrap_or(ExtValue::Px(0.0))
+        }
+        "brightness" | "contrast" | "saturate" => {
+            filter_factor(&mut inner, pool, ctx, false).unwrap_or(ExtValue::Number(1.0))
+        }
+        "grayscale" | "invert" | "opacity" | "sepia" => {
+            filter_factor(&mut inner, pool, ctx, true).unwrap_or(ExtValue::Number(1.0))
+        }
+        "hue-rotate" => filter_angle(&mut inner, pool, ctx).unwrap_or(ExtValue::Angle(0.0)),
+        "drop-shadow" => drop_shadow(&mut inner, pool, ctx)?,
+        _ => return None,
+    };
+    if inner.peek().is_some() {
+        return None;
+    }
+    Some(ExtValue::Func {
+        name,
+        args: Box::new(args),
+    })
+}
+
+/// `BoxShadowOffset`: `none`, or a `Size2D<Length>` that drops an equal second value.
+fn parse_box_shadow_offset(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if try_part(&NONE, input, pool, ctx).is_some() {
+        return Some(ExtValue::Keyword("none"));
+    }
+    let width = next_px(input, pool, ctx)?;
+    let height = next_px(input, pool, ctx).unwrap_or(width);
+    let mut items = vec![ExtValue::Px(width)];
+    if height != width {
+        items.push(ExtValue::Px(height));
+    }
+    Some(list(items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ROWS;
+    use crate::properties::ext::check_cases;
+
+    #[test]
+    fn computed_values_match_stylo() {
+        // Expected texts are Stylo's computed values; refused values come from the
+        // matching WPT *-invalid.html files.
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("perspective", "none", Some("none")),
+            ("perspective", "10px", Some("10px")),
+            ("perspective", "10em", Some("160px")),
+            ("perspective", "calc(-10px)", Some("0px")),
+            ("perspective", "80%", None),
+            ("perspective", "-1px", None),
+            ("perspective", "1000", None),
+            ("perspective-origin", "center", Some("50% 50%")),
+            ("perspective-origin", "10%", Some("10% 50%")),
+            ("perspective-origin", "right 40%", Some("100% 40%")),
+            (
+                "perspective-origin",
+                "right 30% top -60px",
+                Some("70% -60px"),
+            ),
+            ("perspective-origin", "left 10px", Some("0% 10px")),
+            ("perspective-origin", "bottom right", Some("100% 100%")),
+            ("perspective-origin", "auto", None),
+            ("perspective-origin", "1px 2px 3px", None),
+            ("perspective-origin", "left right", None),
+            ("perspective-origin", "left 4px top", None),
+            ("rotate", "none", Some("none")),
+            ("rotate", "0deg", Some("0deg")),
+            ("rotate", "100 200 300 400grad", Some("100 200 300 360deg")),
+            ("rotate", "400grad 100 200 300", Some("100 200 300 360deg")),
+            ("rotate", "x 400grad", Some("x 360deg")),
+            ("rotate", "-0.5 0 0 400grad", Some("x -360deg")),
+            ("rotate", "0 0 -0.5 400grad", Some("-360deg")),
+            ("rotate", "0 0 0 400grad", Some("0 0 0 360deg")),
+            ("rotate", "100px", None),
+            ("rotate", "100 200 400deg", None),
+            ("rotate", "x y 45deg", None),
+            ("rotate", "45deg x y", None),
+            ("rotate", "1 2 3", None),
+            ("scale", "none", Some("none")),
+            ("scale", "1", Some("1")),
+            ("scale", "1%", Some("0.01")),
+            ("scale", "100% 200%", Some("1 2")),
+            ("scale", "100 100 2", Some("100 100 2")),
+            ("scale", "100 200 1", Some("100 200")),
+            ("scale", "calc(200%)", Some("2")),
+            ("scale", "-100 -100 1", Some("-100")),
+            ("scale", "100px", None),
+            ("scale", "100 200 300 400", None),
+            ("scale", "1 junk", None),
+            ("scale", "calc(100px)", None),
+            ("translate", "none", Some("none")),
+            ("translate", "0", Some("0px")),
+            ("translate", "0px", Some("0px")),
+            ("translate", "100%", Some("100%")),
+            ("translate", "100px 0px", Some("100px")),
+            ("translate", "100px 0%", Some("100px 0%")),
+            ("translate", "100px 0px 300px", Some("100px 0px 300px")),
+            ("translate", "100px 200px 0px", Some("100px 200px")),
+            ("translate", "0em 0em 100px", Some("0px 0px 100px")),
+            ("translate", "100deg", None),
+            ("translate", "100px 200px 300%", None),
+            ("translate", "100px junk", None),
+            ("transform-origin", "10%", Some("10% 50%")),
+            ("transform-origin", "center left 6px", Some("0% 50% 6px")),
+            ("transform-origin", "-1px bottom 5px", Some("-1px 100% 5px")),
+            ("transform-origin", "calc(2em + 3ex)", Some("56px 50%")),
+            ("transform-origin", "-1px -2px -3px", Some("-1px -2px -3px")),
+            ("transform-origin", "left center", Some("0% 50%")),
+            ("transform-origin", "10px 20px 0px", Some("10px 20px")),
+            ("transform-origin", "10px 20px 5px", Some("10px 20px 5px")),
+            ("transform-origin", "1px 2px 3%", None),
+            ("transform-origin", "top 1px", None),
+            ("transform-origin", "1px left", None),
+            ("transform-origin", "right left", None),
+            ("zoom", "normal", Some("1")),
+            ("zoom", "1.5", Some("1.5")),
+            ("zoom", "150%", Some("1.5")),
+            ("zoom", "0", Some("1")),
+            ("zoom", "0%", Some("1")),
+            ("zoom", "calc(100% - 50%)", Some("0.5")),
+            ("zoom", "-1", None),
+            ("zoom", "50px", None),
+            ("zoom", "0.5 0.5", None),
+            ("image-orientation", "from-image", Some("from-image")),
+            ("image-orientation", "none", Some("none")),
+            ("image-orientation", "NONE", Some("none")),
+            ("image-orientation", "0deg", None),
+            ("image-orientation", "flip", None),
+            ("image-orientation", "auto", None),
+            ("backdrop-filter", "none", Some("none")),
+            ("backdrop-filter", "blur(100px)", Some("blur(100px)")),
+            ("backdrop-filter", "blur()", Some("blur(0px)")),
+            ("backdrop-filter", "blur(0)", Some("blur(0px)")),
+            ("backdrop-filter", "brightness(300%)", Some("brightness(3)")),
+            ("backdrop-filter", "brightness()", Some("brightness(1)")),
+            ("backdrop-filter", "grayscale(50%)", Some("grayscale(0.5)")),
+            ("backdrop-filter", "grayscale(200%)", Some("grayscale(1)")),
+            (
+                "backdrop-filter",
+                "hue-rotate(0.5turn)",
+                Some("hue-rotate(180deg)"),
+            ),
+            ("backdrop-filter", "hue-rotate(0)", Some("hue-rotate(0deg)")),
+            ("backdrop-filter", "hue-rotate()", Some("hue-rotate(0deg)")),
+            (
+                "backdrop-filter",
+                "drop-shadow(red 1px 2px 3px)",
+                Some("drop-shadow(rgb(255, 0, 0) 1px 2px 3px)"),
+            ),
+            (
+                "backdrop-filter",
+                "drop-shadow(#abc 0 0 0)",
+                Some("drop-shadow(rgb(170, 187, 204) 0px 0px 0px)"),
+            ),
+            ("backdrop-filter", "url('#a')", Some("url(\"#a\")")),
+            (
+                "backdrop-filter",
+                "blur(2px) brightness(200%)",
+                Some("blur(2px) brightness(2)"),
+            ),
+            (
+                "backdrop-filter",
+                "grayscale(50%) sepia(25%) saturate(75%) invert(20%)",
+                Some("grayscale(0.5) sepia(0.25) saturate(0.75) invert(0.2)"),
+            ),
+            (
+                "backdrop-filter",
+                "opacity(90%) brightness(60%) contrast(30%)",
+                Some("opacity(0.9) brightness(0.6) contrast(0.3)"),
+            ),
+            ("backdrop-filter", "blur(1px 1px)", None),
+            ("backdrop-filter", "blur(10%)", None),
+            ("backdrop-filter", "brightness(-20)", None),
+            ("backdrop-filter", "grayscale(30px)", None),
+            ("backdrop-filter", "hue-rotate(10)", None),
+            ("backdrop-filter", "none blur(1px)", None),
+            ("backdrop-filter", "drop-shadow(1px 2px -1px)", None),
+            ("backdrop-filter", "drop-shadow(red 1px)", None),
+            ("backdrop-filter", "unknown(1)", None),
+            ("box-shadow-blur", "0px", Some("0px")),
+            ("box-shadow-blur", "1px", Some("1px")),
+            ("box-shadow-blur", "1em", Some("16px")),
+            ("box-shadow-blur", "1px, 2px", Some("1px, 2px")),
+            ("box-shadow-blur", "calc(1em + 2px)", Some("18px")),
+            ("box-shadow-blur", "-1px", None),
+            ("box-shadow-blur", "10%", None),
+            ("box-shadow-blur", "none", None),
+            ("box-shadow-blur", "1px,", None),
+            ("box-shadow-color", "red", Some("rgb(255, 0, 0)")),
+            ("box-shadow-color", "transparent", Some("rgba(0, 0, 0, 0)")),
+            ("box-shadow-color", "#234", Some("rgb(34, 51, 68)")),
+            ("box-shadow-color", "rgb(2, 3, 4)", Some("rgb(2, 3, 4)")),
+            (
+                "box-shadow-color",
+                "rgba(2, 3, 4, 0.5)",
+                Some("rgba(2, 3, 4, 0.5)"),
+            ),
+            (
+                "box-shadow-color",
+                "red, blue",
+                Some("rgb(255, 0, 0), rgb(0, 0, 255)"),
+            ),
+            ("box-shadow-color", "auto", None),
+            ("box-shadow-color", "123", None),
+            ("box-shadow-color", "#12", None),
+            ("box-shadow-offset", "none", Some("none")),
+            ("box-shadow-offset", "0", Some("0px")),
+            ("box-shadow-offset", "0 0", Some("0px")),
+            ("box-shadow-offset", "10px 0", Some("10px 0px")),
+            (
+                "box-shadow-offset",
+                "10px 20px, 30px 40px",
+                Some("10px 20px, 30px 40px"),
+            ),
+            (
+                "box-shadow-offset",
+                "calc(1em + 1px) calc(-1em + 1px)",
+                Some("17px -15px"),
+            ),
+            ("box-shadow-offset", "auto", None),
+            ("box-shadow-offset", "1px 2px 3px", None),
+            ("box-shadow-offset", "1px,", None),
+            ("box-shadow-position", "inset", Some("inset")),
+            ("box-shadow-position", "outset", Some("outset")),
+            (
+                "box-shadow-position",
+                "inset, outset",
+                Some("inset, outset"),
+            ),
+            (
+                "box-shadow-position",
+                "outset, inset",
+                Some("outset, inset"),
+            ),
+            ("box-shadow-position", "none", None),
+            ("box-shadow-position", "inset outset", None),
+            ("box-shadow-position", "inset,", None),
+            ("box-shadow-spread", "0px", Some("0px")),
+            ("box-shadow-spread", "1em", Some("16px")),
+            ("box-shadow-spread", "-1px", Some("-1px")),
+            ("box-shadow-spread", "calc(1em + 2px)", Some("18px")),
+            ("box-shadow-spread", "1px, 2px", Some("1px, 2px")),
+            ("box-shadow-spread", "10%", None),
+            ("box-shadow-spread", "none", None),
+            ("box-shadow-spread", "1px,", None),
+        ];
+        check_cases(ROWS, cases);
+    }
+
+    #[test]
+    fn ext_shadow_lists_keep_items_and_zoom_clamps_extremes() {
+        use crate::computed::types::MIN_ZOOM;
+        use crate::computed::{ExtId, StylePool, WritingMode};
+        use crate::limits::StyleLimits;
+        use crate::properties::ext::{self, ExtCtx, ExtValue};
+        use crate::properties::PropertyId;
+        use crate::values::calc::EvalContext;
+
+        let ctx = EvalContext::default();
+        let limits = StyleLimits::default();
+        let mut pool = StylePool::new();
+        let ext_ctx = ExtCtx {
+            eval: &ctx,
+            dark_mode: false,
+            limits: &limits,
+            writing_mode: WritingMode::HorizontalTb,
+            parent_ext: ExtId(0),
+        };
+        let row = ext::row(PropertyId::BoxShadowBlur).unwrap();
+        let count = 16_385;
+        let over = vec!["0"; count].join(",");
+        let value = ext::parse(row.syntax, &over, &mut pool, &ext_ctx).expect("many shadow blurs");
+        let ExtValue::List { items, .. } = value else {
+            panic!("expected list");
+        };
+        assert_eq!(items.len(), count);
+        let zoom_row = ext::row(PropertyId::Zoom).unwrap();
+        let ordinary = ext::parse(zoom_row.syntax, "1.5", &mut pool, &ext_ctx);
+        assert_eq!(
+            ordinary,
+            Some(crate::properties::ext::ExtValue::Number(1.5))
+        );
+        let tiny = ext::parse(zoom_row.syntax, "1e-40", &mut pool, &ext_ctx);
+        assert_eq!(
+            tiny,
+            Some(crate::properties::ext::ExtValue::Number(MIN_ZOOM))
+        );
+    }
+}
