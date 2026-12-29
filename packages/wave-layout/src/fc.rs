@@ -950,6 +950,9 @@ impl<'a> LayoutCtx<'a> {
                 FragmentPayload::Sticky(_) => flags |= SubtreeFlags::CONTAINS_STICKY,
                 _ => {}
             }
+            if fragment.is_freed_block() {
+                flags |= CACHE_FLAG_EVICTED;
+            }
             for child_id in self.fragments.children(id) {
                 self.flag_scratch.push(child_id);
             }
@@ -1471,6 +1474,13 @@ fn has_evicted_in_band(prev: &FragmentTree, root: FragmentId, space: &Constraint
             && space.keeps_inline_block(y, fragment.border_rect.height)
         {
             return true;
+        }
+        if fragment.is_freed_block() {
+            let ink = fragment.ink_overflow(prev);
+            let height = ink.height.max(fragment.border_rect.height);
+            if space.keeps_inline_block(y + ink.y, height) {
+                return true;
+            }
         }
         stack.extend(
             prev.children(id)

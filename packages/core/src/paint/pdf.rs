@@ -58,12 +58,14 @@ pub(crate) fn record_doc_pdf_scenes(
     };
     // Auto content keeps all rows shaped and plans at once; others shape one band at a time.
     if doc.layout.inline_keep_extent().is_some() {
+        doc.lay_out_freed_blocks();
         let pages = plan_pages(doc, &sizes);
         let total = pages.len() as f64;
         for (index, page) in pages.iter().enumerate() {
             writer.record(doc, page, (index + 1) as f64, total);
         }
     } else {
+        doc.lay_out_freed_blocks();
         let mut planner = BandPlanner::new(doc, sizes);
         let total_height = planner.total_height();
         while let Some(page) = planner.next_page(doc) {

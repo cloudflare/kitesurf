@@ -424,6 +424,7 @@ impl DomHandle {
         }
         self.resolve_until_images_settle();
         let mut doc = self.doc.try_borrow_mut().ok()?;
+        doc.lay_out_freed_blocks();
         let pages = if banded {
             let mut planner = BandPlanner::new(&doc, sizes);
             let mut pages = Vec::new();

@@ -19,6 +19,7 @@ use wave_layout::query;
 use wave_layout::view::{LayoutView, Piece, Rounded};
 use wave_layout::FragmentId;
 
+use crate::layout::geometry::ensure_node_inline_shaped;
 use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 
@@ -585,9 +586,10 @@ impl DomHandle {
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return vec![0.0, 0.0];
         };
-        let Ok(doc) = self.doc.try_borrow() else {
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return vec![0.0, 0.0];
         };
+        ensure_node_inline_shaped(&mut doc, node_id);
         let shift = crate::layout::sticky::sticky_shift_for_node(&doc, node_id);
         vec![shift.x, shift.y]
     }
@@ -636,7 +638,8 @@ impl DomHandle {
     pub(crate) fn read_scroll_info(&self, node_id: u32) -> Option<ScrollInfo> {
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.doc.try_borrow().ok()?;
+        let mut doc = self.doc.try_borrow_mut().ok()?;
+        ensure_node_inline_shaped(&mut doc, internal_id);
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             scroll_info_for(&doc, internal_id)
         }));
@@ -658,6 +661,7 @@ impl DomHandle {
     pub(crate) fn write_scroll_offset(&self, node_id: u32, x: f64, y: f64) -> Option<ScrollOffset> {
         let node_id = self.resolve_node_id(node_id)?;
         let mut doc = self.doc.try_borrow_mut().ok()?;
+        ensure_node_inline_shaped(&mut doc, node_id);
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let (frag_id, _, max_x, max_y) = scroll_target(&doc, node_id)?;
             let clamped_x = if x.is_finite() {

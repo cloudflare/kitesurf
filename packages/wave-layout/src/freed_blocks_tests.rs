@@ -1,0 +1,183 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Blocks far from the screen lose their children, and get the same layout back when read.
+
+use super::{LayoutEngine, FragmentId};
+use crate::geometry::PhysicalRect;
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
+use wave_dom::{Document, NodeId};
+use wave_text::TextContext;
+
+const HEAD: &str = "<!doctype html><html><head><style>\
+    body { margin: 0; } .spacer { height: 6000px; } section { margin: 0; }\
+    ol { margin: 0; padding-left: 20px; } .f { float: left; width: 40px; height: 40px; }\
+    .abs { position: absolute; top: 0; left: 0; width: 10px; height: 10px; }\
+    #cnt { counter-reset: x 3; } #cnt span { counter-increment: x; }\
+    #cnt p::before { content: counter(x); }\
+    </style></head><body>";
+
+const BODY: &str = "<div class='spacer'></div>\
+    <section id='lists'><ol start='5' reversed><li>one<ul><li>a</li><li>b</li></ul></li><li>two</li></ol></section>\
+    <section id='cnt'><span>a</span><p>read</p></section>\
+    <section id='table'><table><tr><td>a</td><td>b</td></tr></table></section>\
+    <section id='float'><div class='f'></div><p>beside</p></section>\
+    <section id='abs'><div class='abs'></div><p>around</p></section>\
+    <section id='margin' style='margin-top:12px'><p style='margin:20px 0'>collapse</p></section>\
+    <section id='ruby'><ruby>kan<rt>kan</rt></ruby></section>\
+    <section id='later'><div><p>later block</p></div><div><p>second</p></div></section>";
+
+const MORE: &str = "<section><div><p>more block</p></div><div><p>second</p></div></section>";
+
+struct Page {
+    doc: Document,
+    text: TextContext,
+    engine: LayoutEngine,
+}
+
+impl Page {
+    fn new(body: &str, evict: bool) -> Self {
+        let mut doc = Document::from_html(&format!("{HEAD}{body}</body></html>"));
+        doc.resolve_styles();
+        let (mut text, mut engine) = (TextContext::new(), LayoutEngine::new());
+        engine.set_inline_eviction_enabled(evict);
+        let _ = engine.layout_document_incremental(&mut doc, &mut text);
+        Self { doc, text, engine }
+    }
+
+    fn relayout(&mut self) {
+        self.doc.resolve_styles();
+        let Self { doc, text, engine } = self;
+        let _ = engine.layout_document_incremental(doc, text);
+    }
+
+    fn select(&self, selector: &str) -> Vec<NodeId> {
+        self.doc
+            .query_selector_all(self.doc.root(), selector)
+            .expect("valid selector")
+    }
+
+    fn node(&self, id: &str) -> NodeId {
+        self.select(&format!("#{id}"))[0]
+    }
+
+    fn fragment(&self, node: NodeId) -> FragmentId {
+        self.engine.fragments().fragments_for_node(node)[0]
+    }
+
+    fn is_freed(&self, node: NodeId) -> bool {
+        self.engine.fragments().is_freed_block(self.fragment(node))
+    }
+
+    fn materialize(&mut self, node: NodeId) -> bool {
+        let Self { doc, text, engine } = self;
+        engine.ensure_block_materialized(doc, text, node)
+    }
+
+    fn materialize_all(&mut self) {
+        for node in self.select("*") {
+            self.materialize(node);
+        }
+    }
+
+    fn rects(&self, node: NodeId) -> Vec<PhysicalRect> {
+        self.engine.client_rects(node)
+    }
+
+    fn assert_matches(&self, fresh: &Self) {
+        let nodes = self.select("*");
+        let fresh_nodes = fresh.select("*");
+        assert_eq!(nodes.len(), fresh_nodes.len());
+        for (node, fresh_node) in nodes.into_iter().zip(fresh_nodes) {
+            assert_eq!(self.rects(node), fresh.rects(fresh_node), "{node:?}");
+            let text = self.doc.links(node).and_then(|links| links.first_child());
+            let fresh_text = fresh
+                .doc
+                .links(fresh_node)
+                .and_then(|links| links.first_child());
+            if let (Some(text), Some(fresh_text)) = (text, fresh_text) {
+                assert_eq!(self.rects(text), fresh.rects(fresh_text), "{node:?}");
+            }
+        }
+    }
+
+    fn assert_matches_fresh_layout(&self) {
+        let mut text = TextContext::new();
+        let mut fresh = LayoutEngine::new();
+        fresh.set_inline_eviction_enabled(false);
+        let _ = fresh.layout_document(&self.doc, &mut text);
+        for node in self.select("*") {
+            let fresh_rects = fresh.client_rects(node);
+            assert_eq!(self.rects(node), fresh_rects, "{node:?}");
+        }
+    }
+}
+
+#[test]
+fn freed_blocks_keep_layout_and_free_fragments() {
+    let body = format!("{BODY}{}", MORE.repeat(12));
+    let mut page = Page::new(&body, true);
+    let kept = Page::new(&body, false);
+    assert!(page.is_freed(page.node("lists")), "lists is far");
+    assert!(page.is_freed(page.node("cnt")), "counters is far");
+    assert!(page.is_freed(page.node("table")), "table section is far");
+    assert!(
+        !page.is_freed(page.node("float")),
+        "a float keeps its block"
+    );
+    assert!(
+        !page.is_freed(page.node("abs")),
+        "an out-of-flow keeps its block"
+    );
+    let (freed, all) = (page.engine.fragments().len(), kept.engine.fragments().len());
+    assert!(freed * 3 < all, "live fragments {freed} of {all}");
+    page.materialize_all();
+    page.assert_matches(&kept);
+}
+
+#[test]
+fn edits_inside_a_freed_block_match_a_fresh_layout() {
+    let body = format!(
+        "<div class='spacer'></div><section id='far'>\
+         <div id='one'><p>first</p></div><div id='two'><p>second</p></div></section>"
+    );
+    let mut page = Page::new(&body, true);
+    let far = page.node("far");
+    assert!(page.is_freed(far));
+    let child = page
+        .doc
+        .create_element(LocalName::from("div"), NamespaceId::Html, None);
+    let text = page.doc.create_text("new");
+    assert!(page.doc.append_child(child, text));
+    assert!(page.doc.append_child(far, child));
+    page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+    let two = page.node("two");
+    page.doc.remove_node(two);
+    page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+    let one = page.node("one");
+    let style = LocalName::from("style");
+    assert!(page
+        .doc
+        .set_attr(one, style, NamespaceId::None, None, "height:120px"));
+    page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+}
+
+#[test]
+fn reads_after_freeing_match_a_fresh_layout_with_reused_ids() {
+    let mut page = Page::new(BODY, true);
+    let kept = Page::new(BODY, false);
+    let first = page.node("lists");
+    assert!(page.materialize(first));
+    let later = page.node("later");
+    page.materialize(later);
+    page.materialize_all();
+    page.assert_matches(&kept);
+}

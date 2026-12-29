@@ -974,7 +974,9 @@ mod inner {
         if is_resumable && !ask_end {
             ctx.keep_flow(box_id, fragment_id, space, flow_ends);
         }
-        ctx.last_block_is_solid = has_solid_child;
+        if !ask_end && exclusions.ends_above(bfc_block_offset) {
+            ctx.free_far_block_children(box_id, fragment_id, space, oof_mark);
+        }
         fragment_id
     }
 

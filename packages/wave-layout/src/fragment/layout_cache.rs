@@ -198,6 +198,11 @@ impl LayoutCache {
         self.last.remove(box_id);
     }
 
+    /// Drop the layout of this pass for a box whose fragment was freed.
+    pub(crate) fn forget_current(&mut self, box_id: BoxId) {
+        self.current.take(box_id);
+    }
+
     pub fn insert(&mut self, box_id: BoxId, entry: LayoutCacheEntry) {
         self.current.insert(box_id, entry);
         self.laid_out.push(box_id);

@@ -352,13 +352,20 @@ fn has_sized_box(view: LayoutView<'_>, node: NodeId) -> bool {
 
 /// Shape the evicted text that a rect read of `node` needs. A node with a sized box of its own
 /// needs none, so reading every paragraph of a page leaves the offscreen ones evicted.
-pub(super) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
-    if !doc.layout.with_view(&doc.dom, |view| view.has_evicted()) {
+pub(crate) fn ensure_node_inline_shaped(doc: &mut WaveDoc, node: NodeId) {
+    let has_evicted = doc.layout.with_view(&doc.dom, |view| view.has_evicted());
+    if !has_evicted && !doc.layout.has_freed_blocks() {
         return;
     }
     // A script can read all of a long page between two frames. Callers read one node at a time, so
     // no text that this takes the lines from is still needed.
     doc.layout.evict_far_text();
+    {
+        let WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        layout.ensure_block_materialized(dom, text, node);
+    }
     let nearest = node_fragment(doc, node);
     let WaveDoc {
         dom, layout, text, ..
@@ -1342,9 +1349,10 @@ impl DomHandle {
         if resolve {
             self.materialize_skipped_ancestors(Some(internal_id));
         }
-        let Ok(doc) = self.doc.try_borrow() else {
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
             return Vec::new();
         };
+        ensure_node_inline_shaped(&mut doc, internal_id);
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let links = doc.links(internal_id)?;
             if !matches!(links.kind, NodeKind::Element | NodeKind::Document) {

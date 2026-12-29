@@ -2340,6 +2340,13 @@ impl WaveDoc {
         self.pending_font_invalidation
     }
 
+    /// Lay out the blocks far from the screen that lost their children. Pages break at the lines
+    /// of every block, so printing needs them all.
+    pub(crate) fn lay_out_freed_blocks(&mut self) {
+        self.layout
+            .ensure_all_blocks_materialized(&self.dom, &mut self.text);
+    }
+
     /// Lay the page out again with other fonts. A style only depends on them through lengths such
     /// as `ch`, for which the next flush restyles the page if any style ever used one.
     pub fn fonts_upgraded(&mut self) {

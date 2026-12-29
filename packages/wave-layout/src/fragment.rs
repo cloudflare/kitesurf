@@ -9,6 +9,7 @@
 mod cold_data_tests;
 mod block_flows;
 mod compact;
+mod freed_blocks;
 mod layout_cache;
 mod look;
 
@@ -229,6 +230,8 @@ const FLAG_CUT_OFF: u32 = 1 << 22;
 const FLAG_ANCHORED: u32 = 1 << 23;
 /// Cut by a column, so the rest of its content is in another fragment.
 const FLAG_SLICED: u32 = 1 << 24;
+/// A plain block whose children were freed and can be laid out again in its space.
+const FLAG_FREED_BLOCK: u32 = 1 << 25;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -499,6 +502,17 @@ impl Fragment {
     #[inline]
     pub fn is_anchored(&self) -> bool {
         self.flags & FLAG_ANCHORED != 0
+    }
+
+    /// Whether this is a block whose children were freed.
+    #[inline]
+    pub fn is_freed_block(&self) -> bool {
+        self.flags & FLAG_FREED_BLOCK != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_freed_block(&mut self, value: bool) {
+        self.set_flag(FLAG_FREED_BLOCK, value);
     }
 
     /// Record the axes whose auto insets and margins resolve to zero: bit 0 horizontal.
@@ -1111,6 +1125,18 @@ pub(crate) struct EvictedLayout {
     pub(crate) lines_end: f32,
 }
 
+/// What a block needs to lay its children out again after they were freed.
+#[derive(Clone, Debug)]
+pub(crate) struct FreedBlock {
+    pub(crate) space: Rc<ConstraintSpace>,
+    pub(crate) offset: f32,
+    pub(crate) top_strut: crate::context::MarginStrut,
+    pub(crate) border_size: PhysicalSize,
+    pub(crate) first_baseline: Option<f32>,
+    pub(crate) last_baseline: Option<f32>,
+    pub(crate) child_count: usize,
+}
+
 /// The latest record of cold data for one hash of it. Its owner may still change it, until another
 /// fragment shares it. A stale entry is harmless, as a match is confirmed by comparing records.
 #[derive(Clone, Copy, Debug)]
@@ -1475,6 +1501,8 @@ pub struct FragmentTree {
     /// The collapsed margins of boxes that collapse through, which many blocks have. Kept apart
     /// from `extras` so that the large cold record is only made for the rare rest.
     collapsed_margins: ChunkedMap<(MarginStrut, MarginStrut)>,
+    pub(crate) freed_blocks: FxHashMap<FragmentId, FreedBlock>,
+    freed_dirty: bool,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their
     /// static positions count from fragments in it, so they stay right wherever it goes.
@@ -2351,6 +2379,7 @@ impl FragmentTree {
                 self.evicted_layouts.remove(id);
                 self.evicted_shifts.remove(&id);
                 self.partial_lines.remove(&id);
+                self.freed_blocks.remove(&id);
                 self.flows.remove(id);
                 self.pending_oofs.remove(&id);
                 self.left_floats.remove(&id);
@@ -2648,6 +2677,10 @@ impl FragmentTree {
         fragment.set_flag(FLAG_OWNS_RARE, false);
         fragment.set_payload(FragmentPayload::None);
         let new_id = self.push_fragment(fragment);
+        if let Some(record) = src.freed_blocks.get(&src_id) {
+            self.freed_blocks.insert(new_id, record.clone());
+            self.freed_dirty = true;
+        }
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
         }

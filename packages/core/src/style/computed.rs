@@ -38,6 +38,7 @@ fn borrow_for_read(doc: &RefCell<WaveDoc>, node: Option<NodeId>) -> Option<Ref<'
     };
     if let Ok(mut inner) = doc.try_borrow_mut() {
         inner.ensure_subtree_styled(node);
+        crate::layout::geometry::ensure_node_inline_shaped(&mut inner, node);
     }
     doc.try_borrow().ok()
 }

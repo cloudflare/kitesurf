@@ -1536,6 +1536,22 @@ impl DomHandle {
             dom, layout, text, ..
         } = &mut *doc;
         layout.ensure_skipped_descendant_laid_out(dom, text, node);
+        layout.ensure_block_materialized(dom, text, node);
+    }
+
+    /// Lay out freed blocks whose box meets the visible band, so paint and hit tests see them.
+    pub(crate) fn materialize_visible_blocks(&self) {
+        if self.layout_mode.get() == LayoutMode::Off {
+            return;
+        }
+        self.ensure_layout();
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        let crate::wave_doc::WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        layout.ensure_visible_inline_shaped(dom, text);
     }
 
     fn ensure_layout(&self) {

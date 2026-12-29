@@ -139,6 +139,7 @@ impl DomHandle {
         let unit = Unit::from_name(unit)?;
         self.ensure_layout();
         let mut doc = self.doc.try_borrow_mut().ok()?;
+        crate::layout::geometry::ensure_node_inline_shaped(&mut doc, node);
         let point = viewport_point(&doc, x, y);
         let WaveDoc {
             dom, layout, text, ..
@@ -167,6 +168,7 @@ impl DomHandle {
         };
         self.ensure_layout();
         let mut doc = self.doc.try_borrow_mut().ok()?;
+        crate::layout::geometry::ensure_node_inline_shaped(&mut doc, node);
         let WaveDoc {
             dom, layout, text, ..
         } = &mut *doc;

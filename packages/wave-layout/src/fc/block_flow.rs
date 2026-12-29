@@ -7,6 +7,8 @@
 
 use std::rc::Rc;
 
+use style::selector_parser::PseudoElement;
+
 use super::replaced_oof::PlacedOof;
 use super::waiting::{PlacedBefore, PlacedBox, Waiting};
 use super::{
@@ -15,7 +17,7 @@ use super::{
 };
 use crate::box_tree::{BoxKind, BoxNode, StyleId};
 use crate::context::{ConstraintSpace, MarginStrut};
-use crate::fragment::{FragmentTree, SubtreeFlags};
+use crate::fragment::{FragmentPayload, FragmentTree, SubtreeFlags};
 use crate::geometry::PhysicalRect;
 use crate::style_extract::{BoxStyle, DisplayMode, LengthPctAuto, PositionKind};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
@@ -310,6 +312,123 @@ impl LayoutCtx<'_> {
         if is_plain && self.cache_enabled && !self.suppress_cache && !self.boxes.has_ruby() {
             self.fragments.keep_flow(fragment, space, ends);
         }
+    }
+
+    /// Free the children of a plain block that is far from the band, keeping what lays them out
+    /// again. Any doubt keeps them.
+    pub(super) fn free_far_block_children(
+        &mut self,
+        box_id: BoxId,
+        fragment: FragmentId,
+        space: &ConstraintSpace,
+        oof_mark: usize,
+    ) {
+        if self.suppress_cache || self.is_trying || self.is_rerun || self.in_place.is_some() {
+            return;
+        }
+        if self.oof_candidates.len() != oof_mark {
+            return;
+        }
+        if space.keep_inline_extent.is_some() {
+            return;
+        }
+        let Some(node) = self.boxes.get(box_id) else {
+            return;
+        };
+        if node.node_id.is_none() {
+            return;
+        }
+        let style = self.boxes.style_by_id(node.style_id);
+        let is_plain = node.kind == BoxKind::Block
+            && style.display != DisplayMode::ListItem
+            && style.position != PositionKind::Sticky
+            && !space.orthogonal
+            && space.fragmentainer_block_size.is_none();
+        if !is_plain || style.writing_mode.is_vertical() {
+            return;
+        }
+        let Some(block) = self.fragments.get(fragment).copied() else {
+            return;
+        };
+        let abs_y = space.abs_block_y;
+        let height = block.border_rect.height;
+        if space.keeps_inline_block(abs_y, height) {
+            return;
+        }
+        let ink = block.ink_overflow(self.fragments);
+        if space.keeps_inline_block(abs_y + ink.y, ink.height.max(height)) {
+            return;
+        }
+        let uses_anchors = self.boxes.uses_anchors();
+        let may_have_first_line = self
+            .doc
+            .is_some_and(|doc| doc.may_have_pseudo_rules(&PseudoElement::FirstLine));
+        let may_have_first_letter = self
+            .doc
+            .is_some_and(|doc| doc.may_have_pseudo_rules(&PseudoElement::FirstLetter));
+        let mut freed = Vec::new();
+        let mut freed_count = 0usize;
+        let mut stack: Vec<FragmentId> = self.fragments.children(fragment).collect();
+        while let Some(id) = stack.pop() {
+            let Some(child) = self.fragments.get(id).copied() else {
+                continue;
+            };
+            if child.is_float() || matches!(child.payload(), FragmentPayload::Sticky(_)) {
+                return;
+            }
+            let Some(child_box) = self.boxes.get(child.box_id) else {
+                return;
+            };
+            if child_box.kind == BoxKind::Ruby {
+                return;
+            }
+            if let Some(child_style) = self.boxes.style(child.box_id) {
+                if child_style.display.is_ruby_part()
+                    || child_style.display == DisplayMode::BlockRuby
+                    || child_style.position == PositionKind::Sticky
+                {
+                    return;
+                }
+                if uses_anchors && child_style.anchor_rare().is_some() {
+                    return;
+                }
+            }
+            if self.boxes.split_block_node(child.box_id).is_some() {
+                return;
+            }
+            if child_box
+                .node_id
+                .is_some_and(|node| self.boxes.is_split_inline(node))
+            {
+                return;
+            }
+            if uses_anchors && (child.is_anchored() || self.fragments.anchor_link(id).is_some()) {
+                return;
+            }
+            if may_have_first_line
+                && (self.first_line_sources.contains_key(&child.box_id)
+                    || child_box
+                        .node_id
+                        .is_some_and(|node| self.boxes.first_line_box(node).is_some()))
+            {
+                return;
+            }
+            if may_have_first_letter
+                && self.boxes.made_by(child.box_id).is_some_and(|pseudo| {
+                    pseudo.is_first_letter() || pseudo == PseudoElement::FirstLine
+                })
+            {
+                return;
+            }
+            freed_count += 1 + self.fragments.freed_block(id).map_or(0, |r| r.child_count);
+            freed.push(id);
+            stack.extend(self.fragments.children(id));
+        }
+        if freed_count < 2 {
+            return;
+        }
+        self.fragments
+            .free_block_children(self.doc, fragment, &freed, space, &mut *self.cache);
     }
 
     /// A child of the block that is laid out in place, or a box that waited for that, if it is

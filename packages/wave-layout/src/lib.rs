@@ -27,6 +27,8 @@ pub mod marker_chars;
 pub mod query;
 mod query_ext;
 #[cfg(test)]
+mod freed_blocks_tests;
+#[cfg(test)]
 mod reshape_tests;
 pub mod restyle;
 pub mod round_grid;
@@ -1325,6 +1327,7 @@ impl LayoutEngine {
         }
         text.shaper.release_spare();
         self.fragments.drop_undo_log();
+        self.fragments.prune_after_pass();
         self.fragments.set_root(root_frag);
         self.fragments.set_viewport(PhysicalSize {
             width: viewport.width,
@@ -1843,6 +1846,7 @@ impl LayoutEngine {
         if self.shaped_view.as_ref() == Some(&view) {
             return 0;
         }
+        self.materialize_freed_in_band(doc, text);
         let cached = self.evicted_inlines.take();
         let mut reuse = None;
         let mut total_reshaped = 0usize;
@@ -2924,6 +2928,226 @@ impl LayoutEngine {
         self.forget_places_around(old_id);
         self.release_prepared_inlines();
         text.shaper.release_spare();
+        true
+    }
+
+    /// The outermost freed block that holds `node`, if any.
+    fn freed_ancestor(&self, doc: &Document, node: NodeId) -> Option<FragmentId> {
+        let mut found = None;
+        let mut current = Some(node);
+        let mut steps = 0usize;
+        while let Some(id) = current {
+            steps += 1;
+            if steps > 512 {
+                break;
+            }
+            let block = self
+                .fragments
+                .fragments_for_node(id)
+                .iter()
+                .copied()
+                .find(|&frag| self.fragments.is_freed_block(frag));
+            if block.is_some() {
+                found = block;
+            }
+            current = wave_dom::flat_tree::flat_parent(doc, id);
+        }
+        found
+    }
+
+    /// Whether a dirty node or a changed child list is inside a freed block, which in-place layout
+    /// cannot lay out around.
+    fn edits_touch_freed(
+        &self,
+        doc: &Document,
+        dirty: &DirtyNodes<'_>,
+        changes: &[wave_dom::child_changes::ChildChange],
+    ) -> bool {
+        let touches = |node: NodeId| self.freed_ancestor(doc, node).is_some();
+        if dirty.nodes().iter().any(|&node| touches(node)) {
+            return true;
+        }
+        changes.iter().any(|change| touches(change.parent))
+    }
+
+    /// Lay out the freed blocks that hold `node`, outermost first, and those below it.
+    pub fn ensure_block_materialized(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        node: NodeId,
+    ) -> bool {
+        if !self.fragments.has_freed_blocks() {
+            return false;
+        }
+        let mut blocks = Vec::new();
+        let mut current = Some(node);
+        while let Some(id) = current {
+            self.push_freed_blocks_at(id, &mut blocks);
+            current = wave_dom::flat_tree::flat_parent(doc, id);
+        }
+        blocks.reverse();
+        let mut stack = vec![node];
+        while let Some(id) = stack.pop() {
+            self.push_freed_blocks_at(id, &mut blocks);
+            wave_dom::flat_tree::for_each_flat_child(doc, id, |child| stack.push(child));
+        }
+        let mut changed = false;
+        for block in blocks {
+            if self.fragments.is_freed_block(block) {
+                changed |= self.materialize_freed_block(doc, text, block);
+            }
+        }
+        changed
+    }
+
+    fn push_freed_blocks_at(&self, node: NodeId, out: &mut Vec<FragmentId>) {
+        for &id in self.fragments.fragments_for_node(node) {
+            if self.fragments.is_freed_block(id) {
+                out.push(id);
+            }
+        }
+    }
+
+    pub fn has_freed_blocks(&self) -> bool {
+        self.fragments.has_freed_blocks()
+    }
+
+    /// Lay out every freed block on the page, for reads that walk the whole fragment tree.
+    pub fn ensure_all_blocks_materialized(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+    ) -> bool {
+        if !self.fragments.has_freed_blocks() {
+            return false;
+        }
+        let blocks: Vec<FragmentId> = self.fragments.freed_blocks.keys().copied().collect();
+        let mut changed = false;
+        for block in blocks {
+            if self.fragments.is_freed_block(block) {
+                changed |= self.materialize_freed_block(doc, text, block);
+            }
+        }
+        changed
+    }
+
+    /// Lay out every freed block whose box meets the band that this view keeps.
+    fn materialize_freed_in_band(&mut self, doc: &Document, text: &mut TextContext) -> bool {
+        if self.fragments.freed_blocks.is_empty() {
+            return false;
+        }
+        struct NearFreed<'a> {
+            engine: &'a LayoutEngine,
+            near: Vec<FragmentId>,
+        }
+        impl FrameWalk for NearFreed<'_> {
+            fn visit(
+                &mut self,
+                id: FragmentId,
+                fragment: &Fragment,
+                frame: BandFrame,
+                _: bool,
+            ) -> bool {
+                if !fragment.is_freed_block() {
+                    return true;
+                }
+                let ink = fragment.ink_overflow(&self.engine.fragments);
+                let height = ink.height.max(fragment.border_rect.height);
+                let engine = self.engine;
+                if engine.is_near_at(frame.y + ink.y, height, frame.scroll, frame.band) {
+                    self.near.push(id);
+                }
+                true
+            }
+
+            fn descend(&mut self, _: FragmentId) -> bool {
+                true
+            }
+        }
+        let mut walk = NearFreed {
+            engine: self,
+            near: Vec::new(),
+        };
+        self.visit_frames_where(&mut walk);
+        let mut changed = false;
+        for id in walk.near {
+            changed |= self.materialize_freed_block(doc, text, id);
+        }
+        changed
+    }
+
+    /// Lay out the children of a freed block in the space it had, and move them into its fragment.
+    fn materialize_freed_block(
+        &mut self,
+        doc: &Document,
+        text: &mut TextContext,
+        block: FragmentId,
+    ) -> bool {
+        let Some(record) = self.fragments.freed_block(block).cloned() else {
+            return false;
+        };
+        let Some(old) = self.fragments.get(block).copied() else {
+            return false;
+        };
+        let box_id = old.box_id;
+        let abs_y = self.cumulative_origins(block).1;
+        let backup = &self.round_backup;
+        let rect = backup
+            .unrounded_rect(&self.fragments, block)
+            .unwrap_or(old.border_rect);
+        let edges = backup.unrounded_edges(block);
+        let parent_origin = old.parent.map_or((0.0, 0.0, 0.0, 0.0), |parent| {
+            self.cumulative_origins(parent)
+        });
+        let mut space = ConstraintSpace {
+            top_strut: record.top_strut,
+            abs_block_y: abs_y,
+            ..ConstraintSpace::clone(&record.space)
+        };
+        space.set_fragmentainer_offset(record.offset);
+        let band = space.keep_inline_band;
+        space.keep_inline_band = (
+            band.0.min(abs_y - 1.0),
+            band.1.max(abs_y + rect.height + 1.0),
+        );
+        let before = self.fragments.mark();
+        let (new_id, is_complete) = self.lay_out_alone(doc, text, box_id, &space);
+        if !is_complete || self.fragments.get(new_id).is_none() {
+            self.fragments.rollback(before);
+            return false;
+        }
+        debug_assert_eq!(
+            self.fragments.get(new_id).map(Fragment::border_size),
+            Some(record.border_size)
+        );
+        debug_assert_eq!(
+            self.fragments
+                .get(new_id)
+                .and_then(Fragment::first_baseline),
+            record.first_baseline
+        );
+        debug_assert_eq!(
+            self.fragments.get(new_id).and_then(Fragment::last_baseline),
+            record.last_baseline
+        );
+        self.fragments.remove_freed_block(block);
+        self.fragments.replace_fragment_content(block, new_id);
+        if let Some((border, padding)) = edges {
+            self.fragments.set_border(block, border);
+            self.fragments.set_padding(block, padding);
+        }
+        round_grid::round_subtree(
+            &mut self.fragments,
+            &self.boxes,
+            self.round_grid.unwrap_or(round_grid::LAYOUT_UNIT),
+            &mut self.round_backup,
+            block,
+            rect,
+            parent_origin,
+        );
+        self.cache.forget_layout(box_id);
+        self.places.take();
         true
     }
 

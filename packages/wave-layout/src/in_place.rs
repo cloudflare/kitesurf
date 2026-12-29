@@ -51,6 +51,9 @@ impl LayoutEngine {
         changes: &[ChildChange],
     ) -> bool {
         self.in_place_changed = false;
+        if self.fragments.has_freed_blocks() && self.edits_touch_freed(doc, dirty, changes) {
+            return false;
+        }
         let is_plain_page =
             self.round_grid.is_none() && !self.boxes.uses_anchors() && !doc.has_unplaced_change();
         if !is_plain_page {

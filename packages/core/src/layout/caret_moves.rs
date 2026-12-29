@@ -15,6 +15,7 @@ use crate::wave_doc::WaveDoc;
 use crate::DomHandle;
 
 pub(crate) fn caret_rect(doc: &mut WaveDoc, (node, offset): Caret) -> Option<Rect> {
+    ensure_node_inline_shaped(doc, node);
     let WaveDoc {
         dom, layout, text, ..
     } = &mut *doc;

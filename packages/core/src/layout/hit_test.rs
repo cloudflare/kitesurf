@@ -648,7 +648,7 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
-        self.ensure_layout();
+        self.materialize_visible_blocks();
         let doc = self.doc.try_borrow().ok()?;
         let read = panic::AssertUnwindSafe(|| read(self, &*doc));
         panic::catch_unwind(read).ok()
