@@ -905,7 +905,7 @@ keyword_enum! {
     BorderCollapse default Separate { Separate => "separate", Collapse => "collapse" };
     CaptionSide default Top { Top => "top", Bottom => "bottom" };
     ListStyleType default Disc { None => "none", Disc => "disc", Circle => "circle", Square => "square", Decimal => "decimal", DecimalLeadingZero => "decimal-leading-zero", LowerRoman => "lower-roman", UpperRoman => "upper-roman", LowerAlpha => "lower-alpha", UpperAlpha => "upper-alpha", LowerGreek => "lower-greek", Armenian => "armenian", Georgian => "georgian", DisclosureOpen => "disclosure-open", DisclosureClosed => "disclosure-closed", Other => "other" };
-    BlendMode default Normal { Normal => "normal", Multiply => "multiply", Screen => "screen", Overlay => "overlay", Darken => "darken", Lighten => "lighten", ColorDodge => "color-dodge", ColorBurn => "color-burn", HardLight => "hard-light", SoftLight => "soft-light", Difference => "difference", Exclusion => "exclusion", Hue => "hue", Saturation => "saturation", Color => "color", Luminosity => "luminosity" };
+    BlendMode default Normal { Normal => "normal", Multiply => "multiply", Screen => "screen", Overlay => "overlay", Darken => "darken", Lighten => "lighten", ColorDodge => "color-dodge", ColorBurn => "color-burn", HardLight => "hard-light", SoftLight => "soft-light", Difference => "difference", Exclusion => "exclusion", Hue => "hue", Saturation => "saturation", Color => "color", Luminosity => "luminosity", PlusLighter => "plus-lighter" };
 }
 
 identity_ops!(

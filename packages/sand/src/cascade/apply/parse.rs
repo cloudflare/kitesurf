@@ -98,7 +98,7 @@ enum_parsers!(
     (parse_table_layout, TableLayoutMode, [Auto, Fixed]);
     (parse_border_collapse, BorderCollapse, [Separate, Collapse]);
     (parse_caption_side, CaptionSide, [Top, Bottom]);
-    (parse_blend_mode, BlendMode, [Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity]);
+    (parse_blend_mode, BlendMode, [Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity, PlusLighter]);
 );
 
 const OVERFLOW_KEYWORDS: &[(&str, OverflowMode)] = &[
