@@ -24,7 +24,7 @@ use crate::properties::{
     CONTAINER_TYPE_INLINE_SIZE, CONTAINER_TYPE_SIZE,
 };
 use crate::cascade::apply::parse::{CONTAINER_TYPE_ANCHORED, CONTAINER_TYPE_SCROLL_STATE};
-use crate::values::calc::{AnchorSide, CalcNode};
+use crate::values::calc::{AnchorSide, CalcCall, CalcNode};
 use crate::values::color::serialize::push_i32;
 
 impl StylePool {
@@ -468,7 +468,31 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
         CalcNode::NonNegative(child) => write_calc_node_mode(child, out, sub_neg),
         CalcNode::Abs(child) => {
             out.push_str("abs(");
-            write_calc_node_mode(child, out, sub_neg);
+            write_calc_arg(child, out, sub_neg);
+            out.push(')');
+        }
+        CalcNode::Call { kind, operands } => {
+            let (head, sep) = match kind {
+                CalcCall::Mul => ("calc(", " * "),
+                CalcCall::Sign => ("sign(", ", "),
+                CalcCall::Mod => ("mod(", ", "),
+                CalcCall::Rem => ("rem(", ", "),
+                CalcCall::Hypot => ("hypot(", ", "),
+            };
+            out.push_str(head);
+            for (i, item) in operands.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(sep);
+                }
+                let parens = matches!(kind, CalcCall::Mul) && matches!(item, CalcNode::Sum(_));
+                if parens {
+                    out.push('(');
+                }
+                write_calc_arg(item, out, sub_neg);
+                if parens {
+                    out.push(')');
+                }
+            }
             out.push(')');
         }
         CalcNode::Min(items) | CalcNode::Max(items) => {
@@ -557,6 +581,14 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
             }
             out.push(')');
         }
+    }
+}
+
+fn write_calc_arg(node: &CalcNode, out: &mut String, sub_neg: bool) {
+    match node {
+        CalcNode::Linear { px, pct } => write_calc_linear(*px, *pct, out),
+        CalcNode::Sum(items) => write_sum_items(items, out, sub_neg),
+        _ => write_calc_node_mode(node, out, sub_neg),
     }
 }
 

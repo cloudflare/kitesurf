@@ -338,6 +338,16 @@ pub enum CalcSizeBasis {
     Node(Box<CalcNode>),
 }
 
+/// A math function kept until its operands resolve against the percentage basis.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CalcCall {
+    Sign,
+    Mod,
+    Rem,
+    Hypot,
+    Mul,
+}
+
 /// A basis-dependent length expression for min()/max()/clamp() over px and percentages.
 #[derive(Clone, Debug)]
 pub enum CalcNode {
@@ -362,6 +372,11 @@ pub enum CalcNode {
     CalcSize {
         basis: CalcSizeBasis,
         expr: Box<CalcNode>,
+    },
+    /// A function applied to operands that are only known against the percentage basis.
+    Call {
+        kind: CalcCall,
+        operands: Vec<CalcNode>,
     },
 }
 
@@ -399,6 +414,16 @@ impl PartialEq for CalcNode {
                     expr: be,
                 },
             ) => ab == bb && ae == be,
+            (
+                Self::Call {
+                    kind: ak,
+                    operands: ao,
+                },
+                Self::Call {
+                    kind: bk,
+                    operands: bo,
+                },
+            ) => ak == bk && ao == bo,
             _ => false,
         }
     }
@@ -451,6 +476,11 @@ impl Hash for CalcNode {
                 basis.hash(state);
                 expr.hash(state);
             }
+            Self::Call { kind, operands } => {
+                state.write_usize(1);
+                kind.hash(state);
+                operands.hash(state);
+            }
         }
     }
 }
@@ -489,6 +519,7 @@ impl CalcNode {
                 };
                 expr.resolve_raw(basis_px, size)
             }
+            Self::Call { kind, operands } => resolve_call(*kind, operands, basis_px, size_px),
             Self::Anchor(a) => a
                 .fallback
                 .as_ref()
@@ -497,6 +528,16 @@ impl CalcNode {
                 .fallback
                 .as_ref()
                 .map_or(0.0, |f| f.resolve_raw(basis_px, size_px)),
+        }
+    }
+
+    fn is_number_expr(&self) -> bool {
+        match self {
+            Self::Call {
+                kind: CalcCall::Sign,
+                ..
+            } => true,
+            _ => false,
         }
     }
 
@@ -520,6 +561,9 @@ impl CalcNode {
                 CalcNode::Min(items) | CalcNode::Max(items) | CalcNode::Sum(items) => {
                     items.iter().all(|child| walk(child, depth + 1, max_depth))
                 }
+                CalcNode::Call { operands, .. } => operands
+                    .iter()
+                    .all(|child| walk(child, depth + 1, max_depth)),
                 CalcNode::Scale { child, .. } => walk(child, depth + 1, max_depth),
                 CalcNode::CalcSize {
                     basis: CalcSizeBasis::Keyword(_),
@@ -552,6 +596,7 @@ impl CalcNode {
             Self::Min(items) | Self::Max(items) | Self::Sum(items) => {
                 1 + items.iter().map(Self::height).max().unwrap_or(0)
             }
+            Self::Call { operands, .. } => 1 + operands.iter().map(Self::height).max().unwrap_or(0),
             Self::Scale { child, .. } | Self::NonNegative(child) | Self::Abs(child) => {
                 1 + child.height()
             }
@@ -565,6 +610,27 @@ impl CalcNode {
                 1 + basis.max(expr.height())
             }
         }
+    }
+}
+
+fn resolve_call(kind: CalcCall, operands: &[CalcNode], basis_px: f32, size_px: f32) -> f32 {
+    let at = |i: usize| {
+        operands
+            .get(i)
+            .map_or(f32::NAN, |node| node.resolve_raw(basis_px, size_px))
+    };
+    match kind {
+        CalcCall::Sign => css_sign(f64::from(at(0))) as f32,
+        CalcCall::Mod => css_mod(f64::from(at(0)), f64::from(at(1))) as f32,
+        CalcCall::Rem => css_rem(f64::from(at(0)), f64::from(at(1))) as f32,
+        CalcCall::Hypot => {
+            let sum = operands.iter().fold(0.0, |acc, node| {
+                let value = f64::from(node.resolve_raw(basis_px, size_px));
+                acc + value * value
+            });
+            sum.sqrt() as f32
+        }
+        CalcCall::Mul => at(0) * at(1),
     }
 }
 
@@ -1665,7 +1731,13 @@ fn linear_node(px: f64, pct: f64) -> Option<CalcNode> {
 fn to_node(q: Quantity) -> Option<CalcNode> {
     match q {
         Quantity::Len { px, pct, .. } => linear_node(px, pct),
-        Quantity::Expr(node) => Some(*node),
+        Quantity::Expr(node) => {
+            if node.is_number_expr() {
+                None
+            } else {
+                Some(*node)
+            }
+        }
         Quantity::Scalar(..) => None,
     }
 }
@@ -1929,6 +2001,17 @@ fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
         (b'*', Quantity::Expr(node), Quantity::Scalar(Dim::Num, n))
         | (b'*', Quantity::Scalar(Dim::Num, n), Quantity::Expr(node)) => scale_node(*node, n),
         (b'/', Quantity::Expr(node), Quantity::Scalar(Dim::Num, y)) => scale_node(*node, 1.0 / y),
+        (b'*', Quantity::Len { px, pct, .. }, Quantity::Expr(node))
+        | (b'*', Quantity::Expr(node), Quantity::Len { px, pct, .. })
+            if node.is_number_expr() =>
+        {
+            let len = linear_node(px, pct)?;
+            let operands = vec![len, *node];
+            Some(Quantity::Expr(Box::new(CalcNode::Call {
+                kind: CalcCall::Mul,
+                operands,
+            })))
+        }
         _ => None,
     }
 }
@@ -2117,93 +2200,159 @@ fn binary_map(a: &Quantity, b: &Quantity, f: impl Fn(f64, f64) -> Option<f64>) -
     }
 }
 
-fn binary_quantity(args: &[Quantity], f: fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
-    let [a, b] = args else {
-        return None;
-    };
-    binary_map(a, b, f)
+fn is_length_like(q: &Quantity) -> bool {
+    match q {
+        Quantity::Len { .. } => true,
+        Quantity::Expr(node) => !node.is_number_expr(),
+        _ => false,
+    }
 }
 
-fn hypot_quantity(args: &[Quantity]) -> Option<Quantity> {
-    match args.first()? {
-        Quantity::Scalar(dim, _) => {
-            let sum = args.iter().try_fold(0.0, |acc, q| match q {
-                Quantity::Scalar(other, v) if other == dim => Some(acc + v * v),
-                _ => None,
-            })?;
-            scalar(*dim, sum.sqrt())
+fn deferred_call(kind: FuncKind, a: Quantity, b: Quantity) -> Option<Quantity> {
+    let kind = match kind {
+        FuncKind::Mod => CalcCall::Mod,
+        FuncKind::Rem => CalcCall::Rem,
+        _ => return None,
+    };
+    for q in [&a, &b] {
+        if let Quantity::Len { px, pct, .. } = q {
+            if px.is_nan() || pct.is_nan() {
+                return finite_len(f64::NAN, 0.0);
+            }
         }
-        Quantity::Len { .. } => {
-            let all_px = args
-                .iter()
-                .all(|q| matches!(q, Quantity::Len { pct: 0.0, .. }));
-            let all_pct = args
-                .iter()
-                .all(|q| matches!(q, Quantity::Len { px: 0.0, .. }));
-            if !all_px && !all_pct {
+    }
+    let operands = vec![to_node(a)?, to_node(b)?];
+    Some(Quantity::Expr(Box::new(CalcNode::Call { kind, operands })))
+}
+
+fn binary_quantity(
+    args: Vec<Quantity>,
+    kind: FuncKind,
+    f: fn(f64, f64) -> Option<f64>,
+) -> Option<Quantity> {
+    let [a, b]: [Quantity; 2] = args.try_into().ok()?;
+    if let Some(value) = binary_map(&a, &b, f) {
+        return Some(value);
+    }
+    if is_length_like(&a) && is_length_like(&b) {
+        return deferred_call(kind, a, b);
+    }
+    None
+}
+
+fn hypot_quantity(args: Vec<Quantity>) -> Option<Quantity> {
+    if let Some(Quantity::Scalar(dim, _)) = args.first() {
+        let dim = *dim;
+        let sum = args.iter().try_fold(0.0, |acc, q| match q {
+            Quantity::Scalar(other, v) if *other == dim => Some(acc + v * v),
+            _ => None,
+        })?;
+        return scalar(dim, sum.sqrt());
+    }
+    if args.is_empty() || !args.iter().all(is_length_like) {
+        return None;
+    }
+    let all_px = args
+        .iter()
+        .all(|q| matches!(q, Quantity::Len { pct: 0.0, .. }));
+    let all_pct = args
+        .iter()
+        .all(|q| matches!(q, Quantity::Len { px: 0.0, .. }));
+    if all_px || all_pct {
+        let mut prov = Provenance(0);
+        let sum = args.iter().try_fold(0.0, |acc, q| match q {
+            Quantity::Len { px, pct, prov: p } => {
+                let value = if all_px { *px } else { *pct };
+                prov = prov.union(*p);
+                Some(acc + value * value)
+            }
+            _ => None,
+        })?;
+        return if all_px {
+            len_with(sum.sqrt(), 0.0, prov)
+        } else {
+            len_with(0.0, sum.sqrt(), prov)
+        };
+    }
+    let mut operands = Vec::with_capacity(args.len());
+    for q in args {
+        if let Quantity::Len { px, pct, .. } = &q {
+            if px.is_nan() || pct.is_nan() {
+                return finite_len(f64::NAN, 0.0);
+            }
+        }
+        operands.push(to_node(q)?);
+    }
+    Some(Quantity::Expr(Box::new(CalcNode::Call {
+        kind: CalcCall::Hypot,
+        operands,
+    })))
+}
+
+fn eval_abs(args: Vec<Quantity>) -> Option<Quantity> {
+    let mut args = args.into_iter();
+    let q = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    match q {
+        Quantity::Scalar(dim, v) => scalar(dim, v.abs()),
+        Quantity::Len { px, pct, prov } if pct == 0.0 => len_with(px.abs(), 0.0, prov),
+        Quantity::Len { px, pct, prov } if px == 0.0 => len_with(0.0, pct.abs(), prov),
+        Quantity::Len { px, pct, .. } if px.is_nan() || pct.is_nan() => finite_len(f64::NAN, 0.0),
+        Quantity::Len { px, pct, .. } => {
+            let node = linear_node(px, pct)?;
+            Some(Quantity::Expr(Box::new(CalcNode::Abs(Box::new(node)))))
+        }
+        Quantity::Expr(node) => {
+            if node.is_number_expr() {
                 return None;
             }
-            let mut prov = Provenance(0);
-            let sum = args.iter().try_fold(0.0, |acc, q| match q {
-                Quantity::Len { px, pct, prov: p } => {
-                    let value = if all_px { *px } else { *pct };
-                    prov = prov.union(*p);
-                    Some(acc + value * value)
-                }
-                _ => None,
-            })?;
-            if all_px {
-                len_with(sum.sqrt(), 0.0, prov)
-            } else {
-                len_with(0.0, sum.sqrt(), prov)
-            }
+            #[cfg(test)]
+            crate::test_support::bump_work(1);
+            Some(Quantity::Expr(Box::new(CalcNode::Abs(node))))
         }
-        Quantity::Expr(_) => None,
+    }
+}
+
+fn eval_sign(args: Vec<Quantity>) -> Option<Quantity> {
+    let mut args = args.into_iter();
+    let q = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    match q {
+        Quantity::Scalar(_, v) => finite_num(css_sign(v)),
+        Quantity::Len { px, pct, .. } if pct == 0.0 => finite_num(css_sign(px)),
+        Quantity::Len { px, pct, .. } if px == 0.0 => finite_num(css_sign(pct)),
+        Quantity::Len { px, pct, .. } if px.is_nan() || pct.is_nan() => finite_num(f64::NAN),
+        Quantity::Len { px, pct, .. } => {
+            let node = linear_node(px, pct)?;
+            Some(Quantity::Expr(Box::new(CalcNode::Call {
+                kind: CalcCall::Sign,
+                operands: vec![node],
+            })))
+        }
+        Quantity::Expr(node) => {
+            if node.is_number_expr() {
+                return None;
+            }
+            Some(Quantity::Expr(Box::new(CalcNode::Call {
+                kind: CalcCall::Sign,
+                operands: vec![*node],
+            })))
+        }
     }
 }
 
 #[inline(never)]
-fn eval_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
+fn eval_call(kind: FuncKind, args: Vec<Quantity>) -> Option<Quantity> {
     match kind {
-        FuncKind::Min => minmax(args, true),
-        FuncKind::Max => minmax(args, false),
-        FuncKind::Abs => match args {
-            [Quantity::Scalar(dim, v)] => scalar(*dim, v.abs()),
-            [Quantity::Len { px, pct, prov }] if *pct == 0.0 => len_with(px.abs(), 0.0, *prov),
-            [Quantity::Len { px, pct, prov }] if *px == 0.0 => len_with(0.0, pct.abs(), *prov),
-            [Quantity::Len { px, pct, .. }] if px.is_nan() || pct.is_nan() => {
-                finite_len(f64::NAN, 0.0)
-            }
-            [Quantity::Len { px, pct, .. }] => {
-                let node = linear_node(*px, *pct)?;
-                #[cfg(test)]
-                crate::test_support::bump_work(1);
-                let negated = neg_node(node.clone())?;
-                Some(Quantity::Expr(Box::new(CalcNode::Max(vec![node, negated]))))
-            }
-            [Quantity::Expr(node)] => {
-                #[cfg(test)]
-                crate::test_support::bump_work(1);
-                Some(Quantity::Expr(Box::new(CalcNode::Abs(node.clone()))))
-            }
-            _ => None,
-        },
-        FuncKind::Sign => {
-            let [q] = args else {
-                return None;
-            };
-            let v = match q {
-                Quantity::Scalar(_, v) => *v,
-                Quantity::Len { px, pct, .. } if *pct == 0.0 => *px,
-                Quantity::Len { px, pct, .. } if *px == 0.0 => *pct,
-                _ => return None,
-            };
-            if v.is_nan() {
-                return finite_num(f64::NAN);
-            }
-            finite_num((v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64)
-        }
-        FuncKind::Atan2 => atan2_quantity(args),
+        FuncKind::Min => minmax(&args, true),
+        FuncKind::Max => minmax(&args, false),
+        FuncKind::Abs => eval_abs(args),
+        FuncKind::Sign => eval_sign(args),
+        FuncKind::Atan2 => atan2_quantity(&args),
         _ => eval_rare_call(kind, args),
     }
 }
@@ -2304,13 +2453,25 @@ enum MathOp {
     Hypot,
     Log,
 }
+fn css_mod(x: f64, y: f64) -> f64 {
+    x - y * (x / y).floor()
+}
+
+fn css_rem(x: f64, y: f64) -> f64 {
+    x % y
+}
+
+fn css_sign(v: f64) -> f64 {
+    if v.is_nan() {
+        return f64::NAN;
+    }
+    (v > 0.0) as u8 as f64 - (v < 0.0) as u8 as f64
+}
+
 type MathFnSpec = (FuncKind, MathOp);
 const MATH_FNS: &[MathFnSpec] = &[
-    (
-        FuncKind::Mod,
-        MathOp::Binary(|x, y| Some(x - y * (x / y).floor())),
-    ),
-    (FuncKind::Rem, MathOp::Binary(|x, y| Some(x % y))),
+    (FuncKind::Mod, MathOp::Binary(|x, y| Some(css_mod(x, y)))),
+    (FuncKind::Rem, MathOp::Binary(|x, y| Some(css_rem(x, y)))),
     (FuncKind::Sin, MathOp::Angle(css_sin)),
     (FuncKind::Cos, MathOp::Angle(css_cos)),
     (FuncKind::Tan, MathOp::Angle(css_tan)),
@@ -2325,21 +2486,21 @@ const MATH_FNS: &[MathFnSpec] = &[
 ];
 #[cold]
 #[inline(never)]
-fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
+fn eval_rare_call(kind: FuncKind, args: Vec<Quantity>) -> Option<Quantity> {
     let op = MATH_FNS.iter().find(|(k, _)| *k == kind)?.1;
     match op {
-        MathOp::Unary(f) => unary_num(args, f),
-        MathOp::Inverse(f) => unary_inverse_angle(args, f),
-        MathOp::Angle(f) => unary_angle_num(args, f),
-        MathOp::Binary(f) => binary_quantity(args, f),
+        MathOp::Unary(f) => unary_num(&args, f),
+        MathOp::Inverse(f) => unary_inverse_angle(&args, f),
+        MathOp::Angle(f) => unary_angle_num(&args, f),
+        MathOp::Binary(f) => binary_quantity(args, kind, f),
         MathOp::BinaryNum(f) => {
-            let [a, b] = args else {
+            let [a, b] = args.as_slice() else {
                 return None;
             };
             finite_num(f(num_arg(a)?, num_arg(b)?)?)
         }
         MathOp::Hypot => hypot_quantity(args),
-        MathOp::Log => match args {
+        MathOp::Log => match args.as_slice() {
             [Quantity::Scalar(Dim::Num, x)] => finite_num(x.ln()),
             [Quantity::Scalar(Dim::Num, x), Quantity::Scalar(Dim::Num, b)] => finite_num(x.log(*b)),
             _ => None,
@@ -2378,7 +2539,13 @@ fn into_calc_length(value: Quantity) -> Option<CalcLength> {
             }
             Some(CalcLength::Calc { px, pct })
         }
-        Quantity::Expr(node) => Some(CalcLength::Expr(*node)),
+        Quantity::Expr(node) => {
+            if node.is_number_expr() {
+                None
+            } else {
+                Some(CalcLength::Expr(*node))
+            }
+        }
     }
 }
 
@@ -2736,12 +2903,12 @@ impl Parser<'_> {
                 let parsed = self.parse_args(depth, &mut args);
                 self.pct_allowed = pct_allowed;
                 parsed?;
-                eval_call(kind, &args)
+                eval_call(kind, args)
             }
             _ => {
                 let mut args: Vec<Quantity> = Vec::new();
                 self.parse_args(depth, &mut args)?;
-                eval_call(kind, &args)
+                eval_call(kind, args)
             }
         }
     }
@@ -2991,6 +3158,28 @@ mod tests {
         assert_eq!(sample("max(10px, 50%)", 100.0), 50.0);
         assert_eq!(sample("clamp(100px, 50%, 300px)", 0.0), 100.0);
         assert_eq!(sample("clamp(100px, 50%, 300px)", 1000.0), 300.0);
+    }
+
+    #[test]
+    fn mixed_math_functions_keep_their_own_nodes() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        let fmt = |input: &str| match parse_length_or_pct_tree(input, &c, &l) {
+            Some(CalcLength::Expr(node)) => crate::computed::serialize::fmt_calc(&node),
+            _ => panic!("not an expression: {input}"),
+        };
+        assert_eq!(fmt("abs(50% - 10px)"), "abs(50% - 10px)");
+        assert_eq!(fmt("mod(50%, 10px)"), "mod(50%, 10px)");
+        assert_eq!(fmt("rem(50%, 10px)"), "rem(50%, 10px)");
+        assert_eq!(fmt("hypot(3px, 4%)"), "hypot(3px, 4%)");
+        assert_eq!(
+            fmt("calc(1px * sign(50% - 10px))"),
+            "calc(1px * sign(50% - 10px))"
+        );
+        assert_eq!(sample("abs(50% - 10px)", 784.0), 382.0);
+        assert_eq!(sample("mod(50%, 10px)", 784.0), 2.0);
+        assert_eq!(sample("rem(50%, 10px)", 784.0), 2.0);
+        assert_eq!(sample("calc(1px * sign(50% - 10px))", 784.0), 1.0);
+        assert_eq!(parse_length_or_pct("sign(50% - 10px)", &c, &l), None);
     }
 
     #[test]
