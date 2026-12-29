@@ -379,6 +379,93 @@ fn selector_name_walkers_reach_nested_lists() {
 }
 
 #[test]
+fn unknown_chrome_pseudos_parse_and_never_match() {
+    let f = fixture();
+    assert!(matches(&f.dom, f.p1, ":not(:playing)"));
+    assert!(!matches(&f.dom, f.p1, ":playing"));
+    assert!(!matches(&f.dom, f.p1, ":active-view-transition"));
+    assert!(!matches(&f.dom, f.p1, ":state(custom)"));
+    assert!(!matches(&f.dom, f.p1, ":active-view-transition-type(a)"));
+    assert_eq!(compile(":playing").specificity, Specificity::new(0, 1, 0));
+    assert!(!matches(&f.dom, f.p1, "::-webkit-foo"));
+    assert!(!matches(&f.dom, f.p1, "::-webkit-foo:hover"));
+    assert_eq!(
+        compile("::-webkit-foo").pseudo_element,
+        Some(PseudoElement::Never)
+    );
+    assert!(matches(&f.dom, f.p1, ":-webkit-any(.first, .second)"));
+    assert!(matches(&f.dom, f.div, ":-webkit-any(#main, .nope)"));
+    assert_eq!(
+        compile(":-webkit-any(#main, .first)").specificity,
+        Specificity::new(0, 1, 0)
+    );
+    let list = parse(
+        ".a, video::cue(b), input::-webkit-search-cancel-button, \
+         li::before::marker, ::view-transition-group-children(x)",
+    );
+    assert_eq!(list.selectors.len(), 5);
+    for bad in [
+        "::-moz-foo",
+        ":-moz-foo",
+        "::-webkit-foo(bar)",
+        ":-webkit-any(.first, :bogus)",
+        "::part(l)::part(x)",
+        "::marker::before",
+        "::cue()",
+    ] {
+        assert!(
+            parse_selector_list(bad, &StyleLimits::default()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn top_level_ampersand_matches_scope() {
+    let mut f = fixture();
+    f.dom.set_attr(f.p1, "class", "first card");
+    assert!(matches(&f.dom, f.html, "&"));
+    assert!(!matches(&f.dom, f.p1, "&"));
+    assert!(matches(&f.dom, f.p1, "& .card"));
+    assert!(!matches(&f.dom, f.p1, "&.card"));
+    assert_eq!(compile("&").specificity, Specificity::ZERO);
+    assert_eq!(compile("& .card").specificity, Specificity::new(0, 1, 0));
+}
+
+#[test]
+fn nth_integers_clamp() {
+    let list = parse("div, li:nth-child(9999999999)");
+    assert_eq!(list.selectors.len(), 2);
+    let positive = compile("li:nth-child(9999999999)");
+    let SelectorOp::Pseudo(PseudoClass::Nth(nth)) = positive.ops.first().expect("op") else {
+        panic!("expected nth");
+    };
+    assert_eq!(nth.anb.b, i32::MAX);
+    let negative = compile("li:nth-child(-9999999999)");
+    let SelectorOp::Pseudo(PseudoClass::Nth(nth)) = negative.ops.first().expect("op") else {
+        panic!("expected nth");
+    };
+    assert_eq!(nth.anb.b, i32::MIN);
+}
+
+#[test]
+fn namespaced_attribute_names() {
+    let mut namespaces = NamespaceMap::default();
+    namespaces.declare("xlink url(http://www.w3.org/1999/xlink)");
+    let parse_ns = |input: &str| {
+        parse_selector_list_with_namespaces(input, &StyleLimits::default(), &namespaces)
+    };
+    for good in ["[*|lang]", "[xlink|href]", "[|attr]"] {
+        assert!(parse_ns(good).is_ok(), "{good}");
+    }
+    assert!(parse_ns("[other|href]").is_err());
+    let mut f = fixture();
+    f.dom.set_attr(f.p1, "lang", "en");
+    assert!(matches(&f.dom, f.p1, "[*|lang]"));
+    assert!(matches(&f.dom, f.p1, "[|lang]"));
+}
+
+#[test]
 fn pseudo_element_must_be_in_last_compound() {
     for input in [
         ".a::after *",

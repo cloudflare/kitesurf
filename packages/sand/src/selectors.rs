@@ -94,6 +94,8 @@ pub enum PseudoElement {
     Highlight,
     Checkmark,
     PickerIcon,
+    /// A pseudo-element Sand cannot evaluate, or a chain of pseudo-elements; matches nothing.
+    Never,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

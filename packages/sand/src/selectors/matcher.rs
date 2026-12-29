@@ -236,9 +236,11 @@ fn matches_selector_ready<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> bool {
-    // `::slotted(arg)` is parsed without matching its argument, so it must match nothing.
-    sel.pseudo_element != Some(PseudoElement::Slotted)
-        && dom.is_element(node)
+    // `::slotted(arg)` and unhandled pseudo-elements match nothing.
+    !matches!(
+        sel.pseudo_element,
+        Some(PseudoElement::Slotted | PseudoElement::Never)
+    ) && dom.is_element(node)
         && match_ops_element(dom, node, &sel.ops, ctx, cache)
 }
 

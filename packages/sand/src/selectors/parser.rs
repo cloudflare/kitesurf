@@ -19,6 +19,8 @@ struct ParsedSelector {
     ops: Vec<SelectorOp>,
     specificity: Specificity,
     pseudo_element: Option<PseudoElement>,
+    /// A second pseudo-element followed the first; the chain matches nothing.
+    pseudo_chain: bool,
 }
 
 impl ParsedSelector {
@@ -27,6 +29,7 @@ impl ParsedSelector {
             ops: Vec::new(),
             specificity: Specificity::ZERO,
             pseudo_element: None,
+            pseudo_chain: false,
         }
     }
 }
@@ -267,9 +270,7 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedSelect
     *local += 1;
     let double = bytes.get(*local) == Some(&b':');
     *local += usize::from(double);
-    let raw = scan_simple_ident(compound, local)?;
-    let mut buffer = [0u8; PSEUDO_NAME_MAX];
-    let name = lower_pseudo_name(raw, &mut buffer);
+    let name = scan_simple_ident(compound, local)?;
     let element = packed_find_ci(
         SIMPLE_PSEUDO_ELEMENT_NAMES,
         &SIMPLE_PSEUDO_ELEMENT_OFFSETS,
@@ -338,7 +339,13 @@ fn finish_selector(parsed: ParsedSelector, nesting: Option<&NestingParent>) -> C
         mut ops,
         specificity,
         pseudo_element,
+        pseudo_chain,
     } = parsed;
+    let pseudo_element = if pseudo_chain {
+        Some(PseudoElement::Never)
+    } else {
+        pseudo_element
+    };
     into_match_order(&mut ops);
     let mut walk = Walk::new(nesting);
     walk.want_ancestor = false;
@@ -592,11 +599,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_attr_name(&mut self) -> R<AttrName> {
-        let ident = self.parse_ident_cow()?;
-        if ident.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            return Ok(AttrName::from(ident.to_ascii_lowercase()));
+        Ok(attr_name(self.parse_ident_cow()?))
+    }
+
+    /// `[ns|attr]`, `[*|attr]` and `[|attr]`; an undeclared prefix is invalid.
+    fn parse_attr_selector_name(&mut self) -> R<AttrName> {
+        if self.peek() == Some(b'*') && self.peek_at(1) == Some(b'|') {
+            self.pos += 2;
+            return self.parse_attr_name();
         }
-        Ok(AttrName::from(ident))
+        if self.peek() == Some(b'|') {
+            self.pos += 1;
+            return self.parse_attr_name();
+        }
+        let ident = self.parse_ident_cow()?;
+        if self.peek() != Some(b'|') || self.peek_at(1) == Some(b'=') {
+            return Ok(attr_name(ident));
+        }
+        self.pos += 1;
+        if self.namespaces.resolve_prefix(&ident).is_none() {
+            return Err(UnexpectedToken);
+        }
+        self.parse_attr_name()
     }
 
     fn scan_ident(&mut self) -> R<bool> {
@@ -677,7 +701,7 @@ impl<'a> Parser<'a> {
     fn parse_attr(&mut self) -> R<AttrSelector> {
         self.pos += 1;
         self.skip_ws();
-        let name = self.parse_attr_name()?;
+        let name = self.parse_attr_selector_name()?;
         self.skip_ws();
         let mut attr = AttrSelector {
             name,
@@ -812,15 +836,23 @@ impl<'a> Parser<'a> {
                 b':' => self.parse_pseudo(out)?,
                 b'*' | b'|' if start => self.parse_type(out)?,
                 b'&' if !pseudo => {
-                    let Some(parent) = self.nesting else {
-                        break;
-                    };
                     self.pos += 1;
                     if self.peek().is_some_and(is_ident_start_byte) {
                         return Err(UnexpectedToken);
                     }
-                    let op = SelectorOp::Is(Arc::clone(&parent.list));
-                    self.push_op(out, op, parent.specificity)?;
+                    match self.nesting {
+                        Some(parent) => {
+                            let op = SelectorOp::Is(Arc::clone(&parent.list));
+                            self.push_op(out, op, parent.specificity)?;
+                        }
+                        None => {
+                            self.push_op(
+                                out,
+                                SelectorOp::Pseudo(PseudoClass::Scope),
+                                Specificity::ZERO,
+                            )?;
+                        }
+                    }
                 }
                 _ if start && is_ident_start_byte(byte) => self.parse_type(out)?,
                 _ => break,
@@ -839,8 +871,7 @@ impl<'a> Parser<'a> {
             self.pos = skip_comments(self.src, self.pos);
         }
         let ident = self.parse_ident_cow()?;
-        let mut buffer = [0u8; PSEUDO_NAME_MAX];
-        let name = lower_pseudo_name(&ident, &mut buffer);
+        let name: &str = &ident;
         if double
             || packed_find_ci(
                 LEGACY_PSEUDO_ELEMENT_NAMES,
@@ -851,9 +882,6 @@ impl<'a> Parser<'a> {
             .is_some()
         {
             if !self.allow_pseudo_element {
-                return Err(UnexpectedToken);
-            }
-            if out.pseudo_element.is_some() && out.pseudo_element != Some(PseudoElement::Slotted) {
                 return Err(UnexpectedToken);
             }
             return self.parse_pseudo_element(name, out);
@@ -871,15 +899,25 @@ impl<'a> Parser<'a> {
             if part.is_empty() {
                 return Err(UnexpectedToken);
             }
-            self.push_op(
-                out,
-                SelectorOp::Part(part.into()),
-                Specificity::new(0, 0, 1),
-            )?;
-            out.pseudo_element = Some(PseudoElement::Part);
+            note_pseudo_element(out, PseudoElement::Part)?;
+            self.push_op(out, SelectorOp::Part(part.into()), Specificity::ZERO)?;
+            return Ok(());
+        }
+        if crate::ascii::eq_ci(name, "cue") {
+            if self.peek() == Some(b'(') && self.take_paren()?.trim_ascii().is_empty() {
+                return Err(UnexpectedToken);
+            }
+            note_pseudo_element(out, PseudoElement::Cue)?;
             return Ok(());
         }
         let Some((element, functional)) = find_pseudo_element(name) else {
+            if is_webkit_pseudo_element(name)
+                && self.peek() != Some(b'(')
+                && !is_known_pseudo_class_name(name)
+            {
+                note_pseudo_element(out, PseudoElement::Never)?;
+                return Ok(());
+            }
             return Err(UnknownPseudoElement);
         };
         if functional {
@@ -889,11 +927,7 @@ impl<'a> Parser<'a> {
         } else if self.peek() == Some(b'(') {
             return Err(UnknownPseudoElement);
         }
-        // A part of a slotted element stays slotted, which matches nothing.
-        if out.pseudo_element != Some(PseudoElement::Slotted) {
-            out.pseudo_element = Some(element);
-        }
-        out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
+        note_pseudo_element(out, element)?;
         Ok(())
     }
 
@@ -924,7 +958,27 @@ impl<'a> Parser<'a> {
             FunctionalPseudo::Host | FunctionalPseudo::HostContext => {
                 self.parse_pseudo_host(kind, one)
             }
+            FunctionalPseudo::Any => self.parse_pseudo_any(),
+            FunctionalPseudo::Never => self.parse_pseudo_never(),
         }
+    }
+
+    /// `:-webkit-any()` matches like `:is()` but is strict and has class specificity.
+    #[cold]
+    #[inline(never)]
+    fn parse_pseudo_any(&mut self) -> R<(SelectorOp, Specificity)> {
+        let list = self.parse_nested(false)?;
+        let op = SelectorOp::Is(Arc::new(IsList::new(list.into_boxed_slice())));
+        Ok((op, Specificity::new(0, 1, 0)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_pseudo_never(&mut self) -> R<(SelectorOp, Specificity)> {
+        if self.take_paren()?.trim_ascii().is_empty() {
+            return Err(UnexpectedToken);
+        }
+        Ok((SelectorOp::Pseudo(NEVER_MATCHES), Specificity::new(0, 1, 0)))
     }
 
     #[cold]
@@ -1159,6 +1213,72 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn note_pseudo_element(out: &mut ParsedSelector, element: PseudoElement) -> R<()> {
+    if let Some(previous) = out.pseudo_element {
+        if !pseudo_element_allowed_after(previous, element) {
+            return Err(UnexpectedToken);
+        }
+        out.pseudo_chain = true;
+    }
+    out.pseudo_element = Some(element);
+    out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
+    Ok(())
+}
+
+/// Follows `IsSimpleSelectorValidAfterPseudoElement` for chained pseudo-elements.
+fn pseudo_element_allowed_after(previous: PseudoElement, next: PseudoElement) -> bool {
+    match previous {
+        PseudoElement::Part | PseudoElement::DetailsContent | PseudoElement::Never => {
+            !matches!(next, PseudoElement::Part | PseudoElement::Slotted)
+        }
+        PseudoElement::Slotted => matches!(
+            next,
+            PseudoElement::Before
+                | PseudoElement::After
+                | PseudoElement::Marker
+                | PseudoElement::Placeholder
+                | PseudoElement::FileSelectorButton
+                | PseudoElement::Backdrop
+                | PseudoElement::ViewTransition
+                | PseudoElement::Checkmark
+                | PseudoElement::PickerIcon
+                | PseudoElement::DetailsContent
+                | PseudoElement::Never
+        ),
+        PseudoElement::Before | PseudoElement::After => next == PseudoElement::Marker,
+        _ => false,
+    }
+}
+
+fn attr_name(ident: Cow<'_, str>) -> AttrName {
+    if ident.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return AttrName::from(ident.to_ascii_lowercase());
+    }
+    AttrName::from(ident)
+}
+
+fn is_webkit_pseudo_element(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|head| crate::ascii::eq_ci(head, "-webkit-"))
+}
+
+fn is_known_pseudo_class_name(name: &str) -> bool {
+    packed_find_ci(
+        SIMPLE_PSEUDO_NAMES,
+        &SIMPLE_PSEUDO_OFFSETS,
+        &SIMPLE_PSEUDO_LENS,
+        name,
+    )
+    .is_some()
+        || packed_find_ci(
+            FUNCTIONAL_PSEUDO_NAMES,
+            &FUNCTIONAL_PSEUDO_OFFSETS,
+            &FUNCTIONAL_PSEUDO_LENS,
+            name,
+        )
+        .is_some()
+}
+
 fn has_bare_amp(src: &str) -> bool {
     let bytes = src.as_bytes();
     let mut index = 0usize;
@@ -1175,20 +1295,6 @@ fn has_bare_amp(src: &str) -> bool {
     false
 }
 
-// The longest pseudo name in the tables below is "view-transition-image-pair".
-const PSEUDO_NAME_MAX: usize = 26;
-
-fn lower_pseudo_name<'b>(ident: &str, buffer: &'b mut [u8; PSEUDO_NAME_MAX]) -> &'b str {
-    let bytes = ident.as_bytes();
-    let Some(slot) = buffer.get_mut(..bytes.len()) else {
-        return "";
-    };
-    for (out, &byte) in slot.iter_mut().zip(bytes) {
-        *out = byte.to_ascii_lowercase();
-    }
-    std::str::from_utf8(slot).unwrap_or("")
-}
-
 const ATTR_OPS: &[(u8, AttrOp)] = &[
     (b'~', AttrOp::Includes),
     (b'|', AttrOp::DashMatch),
@@ -1196,6 +1302,10 @@ const ATTR_OPS: &[(u8, AttrOp)] = &[
     (b'$', AttrOp::Suffix),
     (b'*', AttrOp::Substring),
 ];
+
+/// Pseudo-classes Chrome accepts but Sand cannot evaluate match nothing; an unknown
+/// `:dir()` direction is such an op.
+const NEVER_MATCHES: PseudoClass = PseudoClass::Dir(None);
 
 const COMBINATORS: &[(u8, Combinator)] = &[
     (b'>', Combinator::Child),
@@ -1217,7 +1327,11 @@ packed_names!(
     "target-text", "search-text", "grammar-error", "spelling-error",
     "view-transition", "checkmark", "picker-icon", "slotted", "highlight",
     "view-transition-group", "view-transition-image-pair", "view-transition-old",
-    "view-transition-new",
+    "view-transition-new", "expand-icon", "interest-button", "-webkit-resizer",
+    "-webkit-scrollbar", "-webkit-scrollbar-button", "-webkit-scrollbar-corner",
+    "-webkit-scrollbar-thumb", "-webkit-scrollbar-track", "-webkit-scrollbar-track-piece",
+    "scroll-marker", "scroll-marker-group", "scroll-button", "column", "picker",
+    "select-listbox", "permission-icon", "view-transition-group-children",
 );
 
 const PSEUDO_ELEMENT_VALUES: [PseudoElement; PSEUDO_ELEMENT_LENS.len()] = [
@@ -1245,11 +1359,29 @@ const PSEUDO_ELEMENT_VALUES: [PseudoElement; PSEUDO_ELEMENT_LENS.len()] = [
     PseudoElement::ViewTransition,
     PseudoElement::ViewTransition,
     PseudoElement::ViewTransition,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::Never,
+    PseudoElement::ViewTransition,
 ];
 
 const PSEUDO_ELEMENT_FUNCTIONAL: [bool; PSEUDO_ELEMENT_LENS.len()] = [
     false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, true, true, true, true, true, true,
+    false, false, false, false, false, true, true, true, true, true, true, false, false, false,
+    false, false, false, false, false, false, false, false, true, false, true, false, false, true,
 ];
 
 packed_names!(
@@ -1324,6 +1456,46 @@ packed_values!(
     "only-of-type" => PseudoClass::OnlyOfType,
     "scope" => PseudoClass::Scope,
     "any-link" => PseudoClass::AnyLink,
+    "-webkit-any-link" => PseudoClass::AnyLink,
+    "-webkit-autofill" => PseudoClass::State(ElementState::AUTOFILL),
+    "-webkit-full-screen" => PseudoClass::State(ElementState::FULLSCREEN),
+    "-webkit-full-screen-ancestor" => NEVER_MATCHES,
+    "-webkit-drag" => NEVER_MATCHES,
+    "-webkit-full-page-media" => NEVER_MATCHES,
+    "active-view-transition" => NEVER_MATCHES,
+    "buffering" => NEVER_MATCHES,
+    "corner-present" => NEVER_MATCHES,
+    "current" => NEVER_MATCHES,
+    "decrement" => NEVER_MATCHES,
+    "double-button" => NEVER_MATCHES,
+    "end" => NEVER_MATCHES,
+    "future" => NEVER_MATCHES,
+    "granted" => NEVER_MATCHES,
+    "horizontal" => NEVER_MATCHES,
+    "increment" => NEVER_MATCHES,
+    "interest-source" => NEVER_MATCHES,
+    "interest-target" => NEVER_MATCHES,
+    "muted" => NEVER_MATCHES,
+    "navigation-source" => NEVER_MATCHES,
+    "no-button" => NEVER_MATCHES,
+    "past" => NEVER_MATCHES,
+    "paused" => NEVER_MATCHES,
+    "picture-in-picture" => NEVER_MATCHES,
+    "playing" => NEVER_MATCHES,
+    "seeking" => NEVER_MATCHES,
+    "single-button" => NEVER_MATCHES,
+    "stalled" => NEVER_MATCHES,
+    "start" => NEVER_MATCHES,
+    "target-after" => NEVER_MATCHES,
+    "target-before" => NEVER_MATCHES,
+    "target-current" => NEVER_MATCHES,
+    "tool-form-active" => NEVER_MATCHES,
+    "tool-submit-active" => NEVER_MATCHES,
+    "unbounded" => NEVER_MATCHES,
+    "vertical" => NEVER_MATCHES,
+    "volume-locked" => NEVER_MATCHES,
+    "window-inactive" => NEVER_MATCHES,
+    "xr-overlay" => NEVER_MATCHES,
 );
 
 /// The nine simple pseudo-classes the fast path admits.
@@ -1352,6 +1524,8 @@ enum FunctionalPseudo {
     Dir,
     Host,
     HostContext,
+    Any,
+    Never,
     Nth(NthKind, bool),
 }
 
@@ -1368,6 +1542,9 @@ packed_values!(
     "dir" => FunctionalPseudo::Dir,
     "host" => FunctionalPseudo::Host,
     "host-context" => FunctionalPseudo::HostContext,
+    "-webkit-any" => FunctionalPseudo::Any,
+    "state" => FunctionalPseudo::Never,
+    "active-view-transition-type" => FunctionalPseudo::Never,
     "nth-child" => FunctionalPseudo::Nth(NthKind::Child, true),
     "nth-last-child" => FunctionalPseudo::Nth(NthKind::LastChild, true),
     "nth-of-type" => FunctionalPseudo::Nth(NthKind::OfType, false),
@@ -1438,8 +1615,14 @@ fn skip_ws_comments(src: &str, mut pos: usize) -> usize {
 
 fn parse_nth_int(src: &str, start: usize, end: usize, sign: i32) -> R<i32> {
     let digits = src.get(start..end).ok_or(InvalidNth)?;
-    let value: i64 = digits.parse().map_err(|_| InvalidNth)?;
-    i32::try_from(value * i64::from(sign)).map_err(|_| InvalidNth)
+    let mut value: i64 = 0;
+    for byte in digits.bytes() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte.wrapping_sub(b'0')));
+    }
+    let signed = value.saturating_mul(i64::from(sign));
+    Ok(signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
 fn nth_ident_boundary(bytes: &[u8], pos: usize) -> bool {
