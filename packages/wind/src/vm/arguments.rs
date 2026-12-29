@@ -441,6 +441,105 @@ mod tests {
     }
 
     #[test]
+    fn tier1_virtual_arguments_and_keep_paths() {
+        check(
+            "(() => {
+                function sumLoop() {
+                    let t = 0;
+                    for (let i = 0; i < arguments.length; i++) t += arguments[i];
+                    return t;
+                }
+                function readImm() {
+                    return arguments[0] + arguments[2];
+                }
+                function readEdge() {
+                    const k = arguments[0];
+                    return [String(arguments[k]), arguments.length].join(':');
+                }
+                function matFallback() {
+                    const a = arguments[0];
+                    const b = arguments[-1];
+                    const c = arguments[1];
+                    return [a, String(b), c, arguments.length].join(':');
+                }
+                function onlyLen() {
+                    return arguments.length;
+                }
+                function forward() {
+                    return sumLoop.apply(null, arguments);
+                }
+                const many = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                return [
+                    sumLoop(),
+                    sumLoop(1, 2, 3),
+                    sumLoop(...many),
+                    readImm(10, 20, 30),
+                    readEdge(-1, 7),
+                    readEdge(5, 7),
+                    readEdge(1.5, 7),
+                    readEdge('1', 7),
+                    readEdge('length', 7),
+                    matFallback(10, 20),
+                    onlyLen(),
+                    onlyLen(1, 2, 3, 4),
+                    forward(4, 5, 6),
+                    forward(...many),
+                ].join('|');
+            })()",
+            "0|6|136|40|undefined:2|undefined:2|undefined:2|7:2|2:2|10:undefined:20:2|0|4|15|136",
+        );
+    }
+
+    #[test]
+    fn tier1_rest_params_fast_and_fallback_paths() {
+        check(
+            "(() => {
+                const lenOnly = (...a) => a.length;
+                const lenLead = (x, y, ...a) => a.length;
+                const restRead = (x, ...a) => [x, String(a[0]), String(a[1]), a.length].join(':');
+                const restDyn = (x, ...a) => {
+                    let s = 0;
+                    for (let i = 0; i < a.length; i++) s += a[i];
+                    return x + s;
+                };
+                const restEdge = (k, ...a) => [String(a[k]), a.length].join(':');
+                const restMat = (flag, ...a) => {
+                    const first = a[0];
+                    if (flag) {
+                        a.push(99);
+                        a[0] = 42;
+                    }
+                    return [String(first), String(a[0]), a.length].join(':');
+                };
+                const restForward = (...a) => lenOnly(...a);
+                const many = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+                return [
+                    lenOnly(),
+                    lenOnly(1, 2, 3),
+                    lenOnly(...many),
+                    lenLead(),
+                    lenLead(1),
+                    lenLead(1, 2),
+                    lenLead(1, 2, 3, 4),
+                    restRead(5),
+                    restRead(5, 6, 7),
+                    restDyn(100, 1, 2, 3),
+                    restDyn(100, ...many),
+                    restEdge(-1, 8),
+                    restEdge(5, 8),
+                    restEdge('0', 8),
+                    restMat(false, 10, 20),
+                    restMat(true, 10, 20),
+                    restForward(),
+                    restForward(1, 2),
+                    restForward(...many),
+                ].join('|');
+            })()",
+            "0|3|16|0|0|0|2|5:undefined:undefined:0|5:6:7:2|106|236|undefined:1|undefined:1|8:1|10:10:2|10:42:3|0|2|16",
+        );
+    }
+
+    #[test]
     fn a_page_cannot_change_how_arguments_iterate() {
         check(
             "const original = Array.prototype.values;
