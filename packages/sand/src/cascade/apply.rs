@@ -22,6 +22,7 @@ use crate::cascade::rule_index::IndexedDecl;
 use crate::computed::bg_filters::{
     parse_background_images, parse_filter_list, BgImage, GradientStop, StopPos,
 };
+use crate::computed::legacy_gradients::Legacy;
 use crate::computed::shapes::{
     parse_clip_path, ClipPathSpec, OffsetPathValue, ShapeCommand, ShapeControl, ShapeRadius,
 };
@@ -1326,9 +1327,26 @@ fn scale_offset_path(value: &mut OffsetPathValue, zoom: f32) {
 }
 fn scale_image(image: &mut BgImage, zoom: f32) {
     let stops = match image {
-        BgImage::LinearGradient { stops, .. }
-        | BgImage::RadialGradient { stops, .. }
-        | BgImage::ConicGradient { stops, .. } => stops,
+        BgImage::LinearGradient { stops, legacy, .. }
+        | BgImage::RadialGradient { stops, legacy, .. } => {
+            if let Some(Legacy::Points { start, end, radii }) = legacy {
+                start
+                    .iter_mut()
+                    .chain(end.iter_mut())
+                    .for_each(|lp| *lp = scale_lp(*lp, zoom));
+                if let Some(radii) = radii {
+                    radii.iter_mut().for_each(|r| *r = zoomed(*r, zoom));
+                }
+            }
+            stops
+        }
+        BgImage::ConicGradient { stops, .. } => stops,
+        BgImage::ImageSet(items) => {
+            items
+                .iter_mut()
+                .for_each(|item| scale_image(&mut item.image, zoom));
+            return;
+        }
         _ => return,
     };
     for stop in stops {
@@ -7609,13 +7627,18 @@ mod tests {
         let (styles, id) =
             resolve_chain(&["zoom:2;box-shadow:10px 0 0 red;text-shadow:10px 0 0 red;\
              transform:translate(10px);filter:blur(10px);\
-             grid-template-columns:10px 1fr"]);
+             grid-template-columns:10px 1fr;\
+             background-image:-webkit-gradient(radial,10 20,5,30 40,50,from(red),to(blue))"]);
         let cases = [
             ("box-shadow", "rgb(255, 0, 0) 10px 0px 0px 0px"),
             ("text-shadow", "rgb(255, 0, 0) 10px 0px 0px"),
             ("transform", "translate(10px)"),
             ("filter", "blur(10px)"),
             ("grid-template-columns", "10px 1fr"),
+            (
+                "background-image",
+                "-webkit-gradient(radial, 10 20, 5, 30 40, 50, from(rgb(255, 0, 0)), to(rgb(0, 0, 255)))",
+            ),
         ];
         for (prop, expected) in cases {
             assert_eq!(serialized(&styles, id, prop), expected, "{prop}");

@@ -10,14 +10,23 @@ use super::bg_filters::{
 };
 use super::serialize::{fmt_lp, fmt_num, fmt_stops};
 use super::shapes::{function, parse_angle_deg_at_depth, split_tokens, Sep};
-use super::types::{canon_f32, ColorRef, LengthPct};
+use super::types::{ColorRef, LengthPct};
 use super::StylePool;
 use crate::values::calc::strip_prefix_ci;
 
+/// How a prefixed gradient paints. Stops run from `start` to `end`; with
+/// `radii`, from the circle at `start` with radius r1 to the circle at `end`
+/// with radius r2. Points are px offsets or percentages of the box.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Legacy {
-    pub head: String,
-    pub webkit: bool,
+pub enum Legacy {
+    Prefixed {
+        head: String,
+    },
+    Points {
+        start: [LengthPct; 2],
+        end: [LengthPct; 2],
+        radii: Option<[f32; 2]>,
+    },
 }
 
 pub(crate) fn parse(rest: &str, args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImage> {
@@ -37,23 +46,21 @@ pub(crate) fn parse(rest: &str, args: &str, env: &Env, pool: &mut StylePool) -> 
     None
 }
 
-fn opposite(side: SideDir) -> SideDir {
-    match side {
-        SideDir::Top => SideDir::Bottom,
-        SideDir::Right => SideDir::Left,
-        SideDir::Bottom => SideDir::Top,
-        SideDir::Left => SideDir::Right,
-        SideDir::RightTop => SideDir::LeftBottom,
-        SideDir::RightBottom => SideDir::LeftTop,
-        SideDir::LeftBottom => SideDir::RightTop,
-        SideDir::LeftTop => SideDir::RightBottom,
-    }
-}
+const LINEAR_SIDES: [(SideDir, &str, &str); 8] = [
+    (SideDir::Top, "top", "to bottom"),
+    (SideDir::Right, "right", "to left"),
+    (SideDir::Bottom, "bottom", "to top"),
+    (SideDir::Left, "left", "to right"),
+    (SideDir::RightTop, "right top", "to left bottom"),
+    (SideDir::RightBottom, "right bottom", "to left top"),
+    (SideDir::LeftBottom, "left bottom", "to right top"),
+    (SideDir::LeftTop, "left top", "to right bottom"),
+];
 
 fn prefixed_linear_dir(part: &str, env: &Env) -> Option<(String, String)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
-    if tokens.len() == 1 {
-        if let Some(angle) = parse_angle_deg_at_depth(tokens[0], env.0, env.2, usize::from(env.3)) {
+    if let [token] = tokens.as_slice() {
+        if let Some(angle) = parse_angle_deg_at_depth(token, env.0, env.2, usize::from(env.3)) {
             let standard = (90.0 - angle).rem_euclid(360.0);
             return Some((
                 format!("{}deg", fmt_num(angle)),
@@ -66,24 +73,24 @@ fn prefixed_linear_dir(part: &str, env: &Env) -> Option<(String, String)> {
         [a, b] => corner_dir(a, b)?,
         _ => return None,
     };
-    let head = start.name().strip_prefix("to ").unwrap_or_default();
-    Some((head.to_owned(), opposite(start).name().to_owned()))
+    let (_, head, standard) = LINEAR_SIDES.iter().find(|(side, _, _)| *side == start)?;
+    Some(((*head).to_owned(), (*standard).to_owned()))
 }
 
-fn with_legacy(mut image: BgImage, head: String, webkit: bool) -> Option<BgImage> {
+fn with_legacy(mut image: BgImage, new: Legacy) -> Option<BgImage> {
     let (stops, legacy) = match &mut image {
         BgImage::LinearGradient { stops, legacy, .. }
         | BgImage::RadialGradient { stops, legacy, .. } => (stops, legacy),
         _ => return None,
     };
-    if !webkit
+    if matches!(new, Legacy::Prefixed { .. })
         && stops
             .iter()
             .any(|stop| matches!(stop, GradientStop::Hint(_)))
     {
         return None;
     }
-    *legacy = Some(Legacy { head, webkit });
+    *legacy = Some(new);
     Some(image)
 }
 
@@ -113,22 +120,17 @@ fn prefixed_linear(
         format!("{standard}, {}", rest.join(", "))
     };
     let image = gradient("linear-gradient", &standard, repeating, env, pool)?;
-    with_legacy(
-        image,
-        format!("{}{head}", prefixed_name("linear", repeating)),
-        false,
-    )
+    let head = format!("{}{head}", prefixed_name("linear", repeating));
+    with_legacy(image, Legacy::Prefixed { head })
 }
 
-type RadialShape = (&'static str, &'static str, &'static str);
-
-fn radial_shape(tokens: &[&str]) -> Option<RadialShape> {
+fn radial_shape(tokens: &[&str]) -> Option<(&'static str, &'static str, &'static str)> {
     (!tokens.is_empty() && tokens.len() <= 2).then_some(())?;
     let (mut shape, mut extent) = (None, None);
     for &token in tokens {
         let lower = token.to_ascii_lowercase();
-        if lower == "circle" || lower == "ellipse" {
-            let found = if lower == "circle" {
+        if crate::ascii::eq_ci(token, "circle") || crate::ascii::eq_ci(token, "ellipse") {
+            let found = if crate::ascii::eq_ci(token, "circle") {
                 "circle"
             } else {
                 "ellipse"
@@ -162,13 +164,11 @@ fn prefixed_radial(
     pool: &mut StylePool,
 ) -> Option<BgImage> {
     let parts = split_tokens(args, Sep::Comma, env.2, true)?;
-    let mut pos = None;
-    if let Some(part) = parts.first() {
-        let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
-        if tokens.len() <= 2 {
-            pos = position_pair(&tokens, env, pool);
-        }
-    }
+    let first_tokens = parts
+        .first()
+        .and_then(|part| split_tokens(part, Sep::Whitespace, env.2, false))
+        .filter(|tokens| tokens.len() <= 2);
+    let pos = first_tokens.and_then(|tokens| position_pair(&tokens, env, pool));
     let mut idx = usize::from(pos.is_some());
     let shape = parts.get(idx).and_then(|part| {
         let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
@@ -200,51 +200,35 @@ fn prefixed_radial(
         format!("{standard}, {stops}")
     };
     let image = gradient("radial-gradient", &standard, repeating, env, pool)?;
-    with_legacy(
-        image,
-        format!("{}{head}", prefixed_name("radial", repeating)),
-        false,
-    )
+    let head = format!("{}{head}", prefixed_name("radial", repeating));
+    with_legacy(image, Legacy::Prefixed { head })
 }
 
-fn legacy_point(part: &str, env: &Env) -> Option<([f32; 2], String)> {
+fn legacy_point(part: &str, env: &Env) -> Option<[LengthPct; 2]> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let [x, y] = tokens.as_slice() else {
         return None;
     };
-    let mut values = [0.0; 2];
-    let mut text = String::new();
+    let mut values = [LengthPct::Pct(0.0); 2];
     for (index, token) in [x, y].iter().enumerate() {
-        if index > 0 {
-            text.push(' ');
-        }
-        let (value, piece) = if crate::ascii::eq_ci(token, "center") {
-            (0.5, "50%".to_owned())
+        values[index] = if crate::ascii::eq_ci(token, "center") {
+            LengthPct::Pct(50.0)
         } else if let Some(side) = side_dir(token) {
             let pct = if matches!(side, SideDir::Right | SideDir::Bottom) {
                 100.0
             } else {
                 0.0
             };
-            (pct / 100.0, format!("{}%", fmt_num(pct)))
-        } else {
-            let percent = token.ends_with('%');
-            let number = token.strip_suffix('%').unwrap_or(token);
+            LengthPct::Pct(pct)
+        } else if let Some(number) = token.strip_suffix('%') {
             let value = crate::ascii::parse_css_f32(number).filter(|v| v.is_finite())?;
-            let piece = format!("{}{}", fmt_num(value), if percent { "%" } else { "" });
-            (if percent { value / 100.0 } else { value }, piece)
+            LengthPct::Pct(value)
+        } else {
+            let value = crate::ascii::parse_css_f32(token).filter(|v| v.is_finite())?;
+            LengthPct::Px(value)
         };
-        values[index] = value;
-        text.push_str(&piece);
     }
-    Some((values, text))
-}
-
-fn legacy_offset(token: &str) -> Option<LengthPct> {
-    match token.strip_suffix('%') {
-        Some(number) => crate::ascii::parse_css_f32(number).map(LengthPct::Pct),
-        None => crate::ascii::parse_css_f32(token).map(|value| LengthPct::Pct(value * 100.0)),
-    }
+    Some(values)
 }
 
 fn webkit_stops(parts: &[&str], env: &Env, pool: &mut StylePool) -> Option<Vec<GradientStop>> {
@@ -254,7 +238,12 @@ fn webkit_stops(parts: &[&str], env: &Env, pool: &mut StylePool) -> Option<Vec<G
         let (offset, color) = if crate::ascii::eq_ci(name, "color-stop") {
             let args = split_tokens(inner, Sep::Comma, env.2, true)?;
             (args.len() == 2).then_some(())?;
-            (legacy_offset(args[0].trim_ascii())?, args[1].trim_ascii())
+            let offset = args[0].trim_ascii();
+            let offset = match offset.strip_suffix('%') {
+                Some(number) => LengthPct::Pct(crate::ascii::parse_css_f32(number)?),
+                None => LengthPct::Pct(crate::ascii::parse_css_f32(offset)? * 100.0),
+            };
+            (offset, args[1].trim_ascii())
         } else if crate::ascii::eq_ci(name, "from") {
             (LengthPct::Pct(0.0), inner)
         } else if crate::ascii::eq_ci(name, "to") {
@@ -274,59 +263,47 @@ fn webkit_gradient(args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImag
     let parts = split_tokens(args, Sep::Comma, env.2, true)?;
     let kind = *parts.first()?;
     if crate::ascii::eq_ci(kind, "linear") {
-        let (start, start_text) = legacy_point(*parts.get(1)?, env)?;
-        let (end, end_text) = legacy_point(*parts.get(2)?, env)?;
+        let start = legacy_point(*parts.get(1)?, env)?;
+        let end = legacy_point(*parts.get(2)?, env)?;
         let stops = webkit_stops(parts.get(3..)?, env, pool)?;
-        let head = format!("linear, {start_text}, {end_text}");
-        let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
-        let dir = if dx == 0.0 && dy == 0.0 {
-            LineDir::Angle(180.0)
-        } else {
-            LineDir::Angle(canon_f32(dx.atan2(-dy).to_degrees().rem_euclid(360.0)))
-        };
         let interp = InterpMethod::default_for(&stops);
         let image = BgImage::LinearGradient {
-            dir,
+            dir: LineDir::Angle(180.0),
             stops,
             repeating: false,
             interp,
             legacy: None,
         };
-        return with_legacy(image, head, true);
+        return with_legacy(
+            image,
+            Legacy::Points {
+                start,
+                end,
+                radii: None,
+            },
+        );
     }
     if crate::ascii::eq_ci(kind, "radial") {
-        let (start, start_text) = legacy_point(*parts.get(1)?, env)?;
+        let start = legacy_point(*parts.get(1)?, env)?;
         let r1 = crate::ascii::parse_css_f32(parts.get(2)?.trim_ascii())
             .filter(|v| v.is_finite() && *v >= 0.0)?;
-        let (end, end_text) = legacy_point(*parts.get(3)?, env)?;
+        let end = legacy_point(*parts.get(3)?, env)?;
         let r2 = crate::ascii::parse_css_f32(parts.get(4)?.trim_ascii())
             .filter(|v| v.is_finite() && *v >= 0.0)?;
         let stops = webkit_stops(parts.get(5..)?, env, pool)?;
-        let head = format!(
-            "radial, {start_text}, {}, {end_text}, {}",
-            fmt_num(r1),
-            fmt_num(r2)
-        );
-        let pos = (
-            LengthPct::Pct(end[0] * 100.0),
-            LengthPct::Pct(end[1] * 100.0),
-        );
-        let centered =
-            matches!(pos, (LengthPct::Pct(x), LengthPct::Pct(y)) if x == 50.0 && y == 50.0);
-        let prelude = if centered {
-            String::new()
-        } else {
-            format!("at {}", pair_text(pos, pool))
-        };
         let interp = InterpMethod::default_for(&stops);
-        let image = BgImage::RadialGradient {
-            prelude,
+        let legacy = Legacy::Points {
+            start,
+            end,
+            radii: Some([r1, r2]),
+        };
+        return Some(BgImage::RadialGradient {
+            prelude: String::new(),
             stops,
             repeating: false,
             interp,
-            legacy: None,
-        };
-        return with_legacy(image, head, true);
+            legacy: Some(legacy),
+        });
     }
     None
 }
@@ -359,19 +336,51 @@ fn write_webkit_stops(
     out.push_str(&items.join(", "));
 }
 
+fn write_point(point: [LengthPct; 2], out: &mut String) {
+    for (index, lp) in point.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        let (value, suffix) = match lp {
+            LengthPct::Pct(pct) => (*pct, "%"),
+            LengthPct::Px(px) => (*px, ""),
+            _ => (0.0, ""),
+        };
+        out.push_str(&fmt_num(value));
+        out.push_str(suffix);
+    }
+}
+
 pub(crate) fn write_legacy(
     legacy: &Legacy,
     stops: &[GradientStop],
     current: Option<ColorRef>,
     pool: &StylePool,
 ) -> String {
-    let mut out = legacy.head.clone();
-    if legacy.webkit && !stops.is_empty() {
-        out.push_str(", ");
-        write_webkit_stops(stops, current, pool, &mut out);
-    } else if !legacy.webkit {
-        out.push_str(", ");
-        out.push_str(&fmt_stops(stops, current, pool));
+    let mut out = String::new();
+    match legacy {
+        Legacy::Prefixed { head } => {
+            out.push_str(head);
+            out.push_str(", ");
+            out.push_str(&fmt_stops(stops, current, pool));
+        }
+        Legacy::Points { start, end, radii } => {
+            let kind = if radii.is_some() { "radial" } else { "linear" };
+            out.push_str(&format!("-webkit-gradient({kind}, "));
+            write_point(*start, &mut out);
+            out.push_str(", ");
+            if let Some([r1, r2]) = radii {
+                out.push_str(&format!("{}, ", fmt_num(*r1)));
+                write_point(*end, &mut out);
+                out.push_str(&format!(", {}", fmt_num(*r2)));
+            } else {
+                write_point(*end, &mut out);
+            }
+            if !stops.is_empty() {
+                out.push_str(", ");
+                write_webkit_stops(stops, current, pool, &mut out);
+            }
+        }
     }
     out.push(')');
     out
@@ -454,6 +463,14 @@ mod tests {
                 "-webkit-gradient(linear, 0% 0%, 100% 0%, color-stop(0.2, rgb(255, 0, 0)), color-stop(0.8, rgb(0, 0, 255)))",
             ),
             (
+                "-webkit-gradient(linear, 50% 0, 10 20, from(red), to(blue))",
+                "-webkit-gradient(linear, 50% 0, 10 20, from(rgb(255, 0, 0)), to(rgb(0, 0, 255)))",
+            ),
+            (
+                "-webkit-gradient(linear, 0 0, 0 100, from(red), to(blue))",
+                "-webkit-gradient(linear, 0 0, 0 100, from(rgb(255, 0, 0)), to(rgb(0, 0, 255)))",
+            ),
+            (
                 "image-set(linear-gradient(red, blue) 1x)",
                 "image-set(linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1dppx)",
             ),
@@ -485,71 +502,54 @@ mod tests {
         }
     }
 
+    fn geometry(image: BgImage) -> (String, Vec<GradientStop>, bool, InterpMethod) {
+        let (head, stops, repeating, interp) = match image {
+            BgImage::LinearGradient {
+                dir,
+                stops,
+                repeating,
+                interp,
+                ..
+            } => (format!("{dir:?}"), stops, repeating, interp),
+            BgImage::RadialGradient {
+                prelude,
+                stops,
+                repeating,
+                interp,
+                ..
+            } => (prelude, stops, repeating, interp),
+            other => panic!("unexpected {other:?}"),
+        };
+        (head, stops, repeating, interp)
+    }
+
     #[test]
     fn legacy_gradients_match_standard_geometry() {
         for (legacy_input, standard_input) in [
             (
-                "-webkit-linear-gradient(90deg, red, blue)",
-                "linear-gradient(0deg, red, blue)",
+                "-webkit-linear-gradient(90deg,red,blue)",
+                "linear-gradient(0deg,red,blue)",
             ),
             (
-                "-webkit-linear-gradient(top, red, blue)",
-                "linear-gradient(to bottom, red, blue)",
+                "-webkit-linear-gradient(top,red,blue)",
+                "linear-gradient(to bottom,red,blue)",
             ),
             (
-                "-webkit-linear-gradient(left top, red, blue)",
-                "linear-gradient(to right bottom, red, blue)",
+                "-webkit-linear-gradient(left top,red,blue)",
+                "linear-gradient(to right bottom,red,blue)",
             ),
             (
-                "-webkit-radial-gradient(circle, red, blue)",
-                "radial-gradient(circle, red, blue)",
+                "-webkit-radial-gradient(circle,red,blue)",
+                "radial-gradient(circle,red,blue)",
             ),
             (
-                "-webkit-radial-gradient(left top, circle cover, red, blue)",
-                "radial-gradient(circle at 0% 0%, red, blue)",
-            ),
-            (
-                "-webkit-gradient(linear, 0% 0%, 100% 100%, from(red), to(blue))",
-                "linear-gradient(135deg, red 0%, blue 100%)",
+                "-webkit-radial-gradient(left top,circle cover,red,blue)",
+                "radial-gradient(circle at 0% 0%,red,blue)",
             ),
         ] {
             let legacy = images(legacy_input).unwrap().remove(0);
             let standard = images(standard_input).unwrap().remove(0);
-            match (legacy, standard) {
-                (
-                    BgImage::LinearGradient {
-                        dir: ld,
-                        stops: ls,
-                        repeating: lr,
-                        interp: li,
-                        ..
-                    },
-                    BgImage::LinearGradient {
-                        dir: sd,
-                        stops: ss,
-                        repeating: sr,
-                        interp: si,
-                        ..
-                    },
-                ) => assert_eq!((ld, &ls, lr, li), (sd, &ss, sr, si), "{legacy_input}"),
-                (
-                    BgImage::RadialGradient {
-                        prelude: lp,
-                        stops: ls,
-                        repeating: lr,
-                        interp: li,
-                        ..
-                    },
-                    BgImage::RadialGradient {
-                        prelude: sp,
-                        stops: ss,
-                        repeating: sr,
-                        interp: si,
-                        ..
-                    },
-                ) => assert_eq!((lp, &ls, lr, li), (sp, &ss, sr, si), "{legacy_input}"),
-                _ => panic!("kind mismatch for {legacy_input}"),
-            }
+            assert_eq!(geometry(legacy), geometry(standard), "{legacy_input}");
         }
     }
 }

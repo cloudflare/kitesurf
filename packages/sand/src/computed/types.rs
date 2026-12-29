@@ -778,7 +778,10 @@ field_hash!(FilterOp;
     FilterOp::DropShadow { offset_x, offset_y, blur, color } => [offset_x, offset_y, blur, color],
     FilterOp::Url(url) => [url],
 );
-field_hash!(struct Legacy; Legacy { head, webkit } => [head, webkit]);
+field_hash!(Legacy;
+    Legacy::Prefixed { head } => [head],
+    Legacy::Points { start, end, radii } => [start, end, radii],
+);
 field_hash!(struct ImageSetItem;
     ImageSetItem { image, resolution, type_fn } => [image, resolution, type_fn]);
 field_hash!(BgImage;
