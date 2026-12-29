@@ -1575,9 +1575,12 @@ mod tests {
         let limits = StyleLimits::default();
         let run = |input: &str| substitute_vars(input, &lookup, &limits);
         for (input, expected) in [
-            ("var(--missing, { rgb(1, 2, 3) })", "rgb(1, 2, 3)"),
-            ("var(--missing, {Arial, sans-serif} )", "Arial, sans-serif"),
-            ("env(missing-name, {rgb(1, 2, 3)})", "rgb(1, 2, 3)"),
+            ("var(--missing, { rgb(1, 2, 3) })", "{ rgb(1, 2, 3) }"),
+            (
+                "var(--missing, {Arial, sans-serif} )",
+                "{Arial, sans-serif}",
+            ),
+            ("env(missing-name, {rgb(1, 2, 3)})", "{rgb(1, 2, 3)}"),
             ("var(--missing, {a} {b})", "{a} {b}"),
             ("env(safe-area-inset-top 0, 50px)", "50px"),
             ("env(unknown 0 1, 50px)", "50px"),

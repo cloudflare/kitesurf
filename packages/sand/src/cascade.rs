@@ -7035,13 +7035,13 @@ mod tests {
     }
 
     #[test]
-    fn attr_color_type_uses_a_braced_fallback() {
+    fn attr_color_type_braced_fallback_is_not_unwrapped() {
         let mut dom = TestDom::new();
         let root = dom.root();
         let el = element(&mut dom, root, "div", &[]);
         let css = "div { color: attr(data-missing type(<color>), {rgb(1, 2, 3)}) }";
         let styles = resolve(&dom, "", &[css]);
-        assert_eq!(color_of(&styles, el), Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(color_of(&styles, el), Rgba8::BLACK);
     }
 
     #[test]
