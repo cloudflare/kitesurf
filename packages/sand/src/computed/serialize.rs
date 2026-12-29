@@ -825,35 +825,65 @@ fn fmt_track(track: &TrackSize, _pool: &StylePool) -> String {
 
 #[inline(never)]
 fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut tracks = 0usize;
     for item in items {
         match item {
-            TrackListItem::Track(size) => out.push(fmt_track(size, pool)),
+            TrackListItem::Track(size) => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&fmt_track(size, pool));
+                tracks += 1;
+            }
             TrackListItem::Repeat(TrackRepeatCount::Count(n), sizes) => {
-                let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
-                let room = MAX_EXPANDED_TRACKS.saturating_sub(out.len());
-                let count = (*n as usize).min(room / unit.len().max(1));
-                for _ in 0..count {
-                    out.extend(unit.iter().cloned());
+                let expanded = (*n as usize).saturating_mul(sizes.len().max(1));
+                if tracks.saturating_add(expanded) >= MAX_EXPANDED_TRACKS {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    write_repeat(&mut out, &n.to_string(), sizes, pool);
+                    tracks = MAX_EXPANDED_TRACKS;
+                } else {
+                    let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
+                    for _ in 0..*n {
+                        for part in &unit {
+                            if !out.is_empty() {
+                                out.push(' ');
+                            }
+                            out.push_str(part);
+                        }
+                        tracks += unit.len();
+                    }
                 }
             }
             TrackListItem::Repeat(kind, sizes) => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
                 let keyword = pick_str(
                     matches!(kind, TrackRepeatCount::AutoFill),
                     "auto-fill",
                     "auto-fit",
                 );
-                let inner: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
-                let mut item = String::from("repeat(");
-                item.push_str(keyword);
-                item.push_str(", ");
-                item.push_str(&inner.join(" "));
-                item.push(')');
-                out.push(item);
+                write_repeat(&mut out, keyword, sizes, pool);
             }
         }
     }
-    out.join(" ")
+    out
+}
+
+fn write_repeat(out: &mut String, prefix: &str, sizes: &[TrackSize], pool: &StylePool) {
+    out.push_str("repeat(");
+    out.push_str(prefix);
+    out.push_str(", ");
+    for (index, size) in sizes.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(&fmt_track(size, pool));
+    }
+    out.push(')');
 }
 
 pub(crate) fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList) -> String {
@@ -1939,5 +1969,15 @@ mod tests {
             assert_ne!(ser, initial, "{prop}: {input}");
             assert_eq!(serialize(prop, &ser), ser, "{prop}: {input} -> {ser}");
         }
+    }
+
+    #[test]
+    fn huge_grid_repeat_serializes_compact() {
+        let pool = crate::computed::StylePool::new();
+        let list = GridTrackList::Tracks(vec![TrackListItem::Repeat(
+            TrackRepeatCount::Count(10_000_000),
+            vec![TrackSize::Single(GridTrackBreadth::Px(10.0))],
+        )]);
+        assert_eq!(fmt_grid_tracks(&pool, &list), "repeat(10000000, 10px)");
     }
 }
