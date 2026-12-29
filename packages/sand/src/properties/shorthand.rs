@@ -3247,9 +3247,59 @@ fn is_font_stretch(tok: &str) -> bool {
         ],
     )
 }
+/// System font keywords; each expands to the platform default font.
+fn is_system_font(word: &str) -> bool {
+    crate::ascii::eq_ci_any(
+        word,
+        &[
+            "caption",
+            "icon",
+            "menu",
+            "message-box",
+            "small-caption",
+            "status-bar",
+        ],
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn expand_system_font(out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    push_decls(
+        out,
+        &[
+            (FontStyle, "normal"),
+            (FontVariantCaps, "normal"),
+            (FontVariantLigatures, "normal"),
+            (FontVariantNumeric, "normal"),
+            (FontVariantEastAsian, "normal"),
+            (FontVariantAlternates, "normal"),
+            (FontSizeAdjust, "none"),
+            (FontLanguageOverride, "normal"),
+            (FontKerning, "auto"),
+            (FontOpticalSizing, "auto"),
+            (FontFeatureSettings, "normal"),
+            (FontVariationSettings, "normal"),
+            (FontVariantPosition, "normal"),
+            (FontVariantEmoji, "normal"),
+            (FontWeight, "normal"),
+            (FontWidth, "normal"),
+            (FontSize, "16px"),
+            (LineHeight, "normal"),
+            (FontFamily, "Arial"),
+        ],
+    );
+    Some(())
+}
+
 #[cold]
 #[inline(never)]
 fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
+    if let [only] = tokens {
+        if is_system_font(only) {
+            return expand_system_font(out);
+        }
+    }
     let (mut style, mut weight, mut caps, mut width, mut normals, mut i) =
         (None, None, false, None, 0u8, 0);
     loop {
@@ -4532,6 +4582,24 @@ mod tests {
                 "normal", "Arial",
             ]
         );
+        assert_eq!(
+            values(Font, "icon"),
+            [
+                "normal", "normal", "normal", "normal", "normal", "normal", "none", "normal",
+                "auto", "auto", "normal", "normal", "normal", "normal", "normal", "normal", "16px",
+                "normal", "Arial",
+            ]
+        );
+        for keyword in [
+            "caption",
+            "menu",
+            "message-box",
+            "small-caption",
+            "status-bar",
+        ] {
+            assert_eq!(values(Font, keyword), values(Font, "icon"), "{keyword}");
+        }
+        assert!(expanded(Font, "icon bold").is_empty());
         assert_eq!(values(Font, "inherit"), ["inherit"; 19]);
         assert_eq!(values(Font, "revert-layer"), ["revert-layer"; 19]);
         assert!(expanded(Font, "italic italic 12px Arial").is_empty());

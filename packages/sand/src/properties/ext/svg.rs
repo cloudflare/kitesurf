@@ -183,19 +183,20 @@ static PAINT_ORDER: Syntax = Syntax::FlagSet(&PAINT_ORDER_SPEC);
 
 /// `alignment-baseline` keywords.
 pub(crate) const ALIGNMENT_BASELINES: &[&str] = &[
+    "auto",
     "baseline",
-    "text-bottom",
+    "text-after-edge",
+    "text-before-edge",
     "alphabetic",
     "ideographic",
     "middle",
     "central",
     "hanging",
     "mathematical",
-    "text-top",
 ];
 
 pub static ROWS: &[ExtRow] = rows! {
-    AlignmentBaseline => "baseline", Syntax::Keywords(ALIGNMENT_BASELINES);
+    AlignmentBaseline => "auto", Syntax::Keywords(ALIGNMENT_BASELINES);
     BaselineSource => "auto", Syntax::Keywords(&["auto", "first", "last"]);
     BufferedRendering => "auto", Syntax::Keywords(&["auto", "dynamic", "static"]);
     ClipRule => "nonzero", FILL_RULE;
@@ -205,12 +206,19 @@ pub static ROWS: &[ExtRow] = rows! {
     Cx => "0px", LENGTH_PCT_OR_NUMBER;
     D => "none", D_PATH;
     Cy => "0px", LENGTH_PCT_OR_NUMBER;
-    DominantBaseline => "auto", Syntax::OneOf(&[
-        Syntax::Keywords(&["auto", "middle", "text-bottom", "text-top"]),
-        Syntax::Alias(&[
-            ("text-after-edge", "text-bottom"),
-            ("text-before-edge", "text-top"),
-        ]),
+    DominantBaseline => "auto", Syntax::Keywords(&[
+        "auto",
+        "middle",
+        "text-after-edge",
+        "text-before-edge",
+        "alphabetic",
+        "hanging",
+        "central",
+        "ideographic",
+        "mathematical",
+        "use-script",
+        "no-change",
+        "reset-size",
     ]);
     Fill => "rgb(0, 0, 0)", PAINT;
     FillOpacity => "1", SVG_OPACITY;
@@ -253,10 +261,21 @@ mod tests {
         // Expected texts come from Stylo's ToCss.
         let cases: &[(&str, &str, Option<&str>)] = &[
             ("alignment-baseline", "baseline", Some("baseline")),
-            ("alignment-baseline", "text-bottom", Some("text-bottom")),
+            ("alignment-baseline", "text-bottom", None),
             ("alignment-baseline", "middle", Some("middle")),
-            ("alignment-baseline", "text-top", Some("text-top")),
-            ("alignment-baseline", "auto", None),
+            ("alignment-baseline", "text-top", None),
+            ("alignment-baseline", "auto", Some("auto")),
+            (
+                "alignment-baseline",
+                "text-after-edge",
+                Some("text-after-edge"),
+            ),
+            (
+                "alignment-baseline",
+                "text-before-edge",
+                Some("text-before-edge"),
+            ),
+            ("alignment-baseline", "text-bottom", None),
             ("alignment-baseline", "alphabetic", Some("alphabetic")),
             ("alignment-baseline", "central", Some("central")),
             ("alignment-baseline", "hanging", Some("hanging")),
@@ -299,12 +318,25 @@ mod tests {
             ("cy", "-2%", Some("-2%")),
             ("cy", "2", Some("2px")),
             ("cy", "none", None),
-            ("dominant-baseline", "text-bottom", Some("text-bottom")),
+            ("dominant-baseline", "auto", Some("auto")),
             ("dominant-baseline", "middle", Some("middle")),
-            ("dominant-baseline", "text-top", Some("text-top")),
-            ("dominant-baseline", "text-after-edge", Some("text-bottom")),
-            ("dominant-baseline", "alphabetic", None),
-            ("dominant-baseline", "hanging", None),
+            ("dominant-baseline", "text-bottom", None),
+            ("dominant-baseline", "text-top", None),
+            (
+                "dominant-baseline",
+                "text-after-edge",
+                Some("text-after-edge"),
+            ),
+            (
+                "dominant-baseline",
+                "text-before-edge",
+                Some("text-before-edge"),
+            ),
+            ("dominant-baseline", "alphabetic", Some("alphabetic")),
+            ("dominant-baseline", "hanging", Some("hanging")),
+            ("dominant-baseline", "central", Some("central")),
+            ("dominant-baseline", "use-script", Some("use-script")),
+            ("dominant-baseline", "reset-size", Some("reset-size")),
             ("fill", "none", Some("none")),
             ("fill", "red", Some("rgb(255, 0, 0)")),
             ("fill", "context-fill", Some("context-fill")),

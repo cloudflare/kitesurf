@@ -160,6 +160,7 @@ static POINTER_EVENTS: Syntax = Syntax::Keywords(&[
     "fill",
     "stroke",
     "all",
+    "bounding-box",
 ]);
 
 static TOUCH_ACTION: Syntax = Syntax::OneOf(&[
@@ -552,6 +553,11 @@ mod tests {
             ),
             (PropertyId::PointerEvents, "visible", Some("visible")),
             (PropertyId::PointerEvents, "all", Some("all")),
+            (
+                PropertyId::PointerEvents,
+                "bounding-box",
+                Some("bounding-box"),
+            ),
             (PropertyId::PointerEvents, "auto none", None),
             (PropertyId::PointerEvents, "bogus", None),
             (PropertyId::ScrollbarColor, "auto", Some("auto")),
