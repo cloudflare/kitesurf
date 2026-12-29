@@ -14,6 +14,8 @@ type NodeStack = InlineVec<NodeId, 16>;
 
 const FACT_SLOTS_LOG2: u32 = 9;
 const MAX_MATCH_DEPTH: u32 = 256;
+/// Depth from which repeated nested `:is()` lists are remembered.
+const MEMO_DEPTH: u32 = 4;
 
 /// Something learned about `node`. `key` is the address of a selector tail or language, where
 /// `value` says if the search from `node` upwards matched.
@@ -41,6 +43,9 @@ pub struct MatchCache {
     attempt_count: u32,
     memo_enabled: bool,
     backtrack_depth: u32,
+    /// Nested `:is()` results for one top-level match; keys are list pointers into the
+    /// borrowed rule index, so they are cleared when that match ends.
+    is_memo: rustc_hash::FxHashMap<(u32, usize, u32), MatchResult>,
 }
 
 impl MatchCache {
@@ -54,6 +59,7 @@ impl MatchCache {
         self.attempt_count = 0;
         self.memo_enabled = false;
         self.backtrack_depth = 0;
+        self.is_memo.clear();
     }
 
     fn begin_match(&mut self, needs_memo: bool) {
@@ -61,6 +67,22 @@ impl MatchCache {
         self.attempt_count = 0;
         self.attempts.clear();
         self.backtrack_depth = 0;
+        self.is_memo.clear();
+    }
+
+    fn end_match(&mut self) {
+        self.is_memo.clear();
+        self.backtrack_depth = 0;
+    }
+
+    fn is_memo_get(&self, node: NodeId, list: usize, scope: u32) -> Option<MatchResult> {
+        self.is_memo.get(&(node.0, list, scope)).copied()
+    }
+
+    fn is_memo_put(&mut self, node: NodeId, list: usize, scope: u32, result: MatchResult) {
+        if result != MatchResult::Exhausted {
+            self.is_memo.insert((node.0, list, scope), result);
+        }
     }
 
     fn attempt(&self, node: NodeId, key: usize, scope: u32) -> Option<bool> {
@@ -189,7 +211,9 @@ pub fn matches_selector_with_has_cache<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     cache.begin_match(sel.flags.needs_memo);
-    matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched
+    let matched = matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched;
+    cache.end_match();
+    matched
 }
 
 fn matches_selector_inner<D: DomView>(
@@ -214,7 +238,9 @@ pub(crate) fn matches_selector_presence_checked<D: DomView>(
     cache: &mut MatchCache,
 ) -> bool {
     cache.begin_match(sel.flags.needs_memo);
-    matches_selector_ready(dom, node, sel, ctx, cache) == MatchResult::Matched
+    let matched = matches_selector_ready(dom, node, sel, ctx, cache) == MatchResult::Matched;
+    cache.end_match();
+    matched
 }
 
 /// False when the last compound of `sel` fails on `node` whatever the scope root is.
@@ -232,7 +258,10 @@ pub(crate) fn subject_can_match<D: DomView>(
         return true;
     }
     cache.begin_match(sel.flags.needs_memo);
-    dom.is_element(node) && match_compound(dom, node, subject, ctx, cache) == MatchResult::Matched
+    let matched = dom.is_element(node)
+        && match_compound(dom, node, subject, ctx, cache) == MatchResult::Matched;
+    cache.end_match();
+    matched
 }
 
 #[inline]
@@ -273,9 +302,12 @@ pub(crate) fn matches_selector_list_with_cache<D: DomView>(
 ) -> bool {
     let needs_memo = list.selectors.iter().any(|sel| sel.flags.needs_memo);
     cache.begin_match(needs_memo);
-    list.selectors
+    let matched = list
+        .selectors
         .iter()
-        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched)
+        .any(|sel| matches_selector_inner(dom, node, sel, ctx, cache) == MatchResult::Matched);
+    cache.end_match();
+    matched
 }
 
 #[inline(always)]
@@ -805,7 +837,21 @@ fn match_is<D: DomView>(
 ) -> MatchResult {
     match &**list {
         [_] if !passes_ancestor_filter(&list.branch_masks, 0, ctx) => MatchResult::Failed,
-        [one] => match_single_branch(dom, node, one, ctx, cache),
+        [one] => {
+            let key = list.as_ptr() as usize;
+            let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
+            let use_memo = cache.backtrack_depth >= MEMO_DEPTH;
+            if use_memo {
+                if let Some(known) = cache.is_memo_get(node, key, scope) {
+                    return known;
+                }
+            }
+            let result = match_single_branch(dom, node, one, ctx, cache);
+            if use_memo {
+                cache.is_memo_put(node, key, scope, result);
+            }
+            result
+        }
         _ => matches_any(dom, node, list, &list.branch_masks, ctx, cache),
     }
 }
@@ -865,7 +911,15 @@ fn matches_any<D: DomView>(
     ctx: &Ctx,
     cache: &mut MatchCache,
 ) -> MatchResult {
-    with_depth(cache, |cache| {
+    let key = list.as_ptr() as usize;
+    let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
+    let use_memo = cache.backtrack_depth >= MEMO_DEPTH;
+    if use_memo {
+        if let Some(known) = cache.is_memo_get(node, key, scope) {
+            return known;
+        }
+    }
+    let result = with_depth(cache, |cache| {
         if !dom.is_element(node) {
             return MatchResult::Failed;
         }
@@ -881,7 +935,11 @@ fn matches_any<D: DomView>(
         }
         MatchResult::Failed
     })
-    .unwrap_or(MatchResult::Exhausted)
+    .unwrap_or(MatchResult::Exhausted);
+    if use_memo {
+        cache.is_memo_put(node, key, scope, result);
+    }
+    result
 }
 
 /// The combinator linking a relative selector to its anchor, and where its inner ops end.
@@ -1818,6 +1876,62 @@ mod tests {
             cur = div;
         }
         cur
+    }
+
+    fn nested_is_chain(levels: usize, step: &str, leaf: &str) -> Sel {
+        let limits = StyleLimits::default();
+        let names = crate::selectors::NamespaceMap::default();
+        let mut parent = crate::selectors::NestingParent::from_selectors(
+            crate::selectors::parse_selector_list(".a, #b", &limits)
+                .expect("base")
+                .selectors,
+            None,
+        );
+        for _ in 0..levels {
+            let mut child = Vec::new();
+            crate::selectors::parse_selector_list_nesting_into(
+                step, &limits, &names, &parent, &mut child,
+            )
+            .expect("nested");
+            let next = crate::selectors::NestingParent::from_selectors(child, Some(&parent));
+            parent = next;
+        }
+        let mut selectors = Vec::new();
+        crate::selectors::parse_selector_list_nesting_into(
+            leaf,
+            &limits,
+            &names,
+            &parent,
+            &mut selectors,
+        )
+        .expect("leaf");
+        selectors.remove(0)
+    }
+
+    #[test]
+    fn nested_shared_is_lists_match_in_linear_time() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let hit = element(&mut dom, root, "div", &[("class", "a c")]);
+        let miss = element(&mut dom, root, "div", &[("class", "c")]);
+        let ctx = Ctx::default();
+        for step in ["&, &", "&&"] {
+            let deep = nested_is_chain(60, step, "&.c");
+            assert!(matches_selector(&dom, hit, &deep, &ctx), "{step}");
+            assert!(!matches_selector(&dom, miss, &deep, &ctx), "{step}");
+            let five = nested_is_chain(5, step, "&.c");
+            let flat = |node| {
+                matches_selector(&dom, node, &parse(".a.c"), &ctx)
+                    || matches_selector(&dom, node, &parse("#b.c"), &ctx)
+            };
+            for node in [hit, miss] {
+                assert_eq!(
+                    matches_selector(&dom, node, &five, &ctx),
+                    flat(node),
+                    "{step}"
+                );
+            }
+        }
     }
 
     #[test]
