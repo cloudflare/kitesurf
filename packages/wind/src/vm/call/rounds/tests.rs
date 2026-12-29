@@ -1005,3 +1005,372 @@ fn unused_arg_slots_do_not_pin_dead_objects_during_loop() {
     })()"#;
     assert_eq!(run(&mut engine, source), "true");
 }
+
+#[test]
+fn typed_map_and_filter_results_handle_promotions_holes_and_sizes() {
+    fn kind_of(engine: &mut Engine, source: &str) -> Option<ElementsKind> {
+        let list = engine.eval_value(source).expect(source).as_object();
+        let heap = &engine.realm().vm.heap;
+        list.and_then(|id| heap.elements_of(id))
+            .and_then(|elements| heap.elements.get(elements))
+            .cloned()
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 10 }, (_, i) => i + 1).map((v) => v * 3).join(',')"
+        ),
+        "3,6,9,12,15,18,21,24,27,30"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "Array.from({ length: 10 }, (_, i) => i + 1).map((v) => v * 3)"
+        ),
+        Some(ElementsKind::PackedI32(data)) if data == [3, 6, 9, 12, 15, 18, 21, 24, 27, 30]
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = [1, 0, 2, 3].map((v, i) => (i === 1 ? -v : v)); return Object.is(r[1], -0) + ':' + r.join(','); })()"
+        ),
+        "true:1,0,2,3"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "[1, 0, 2, 3].map((v, i) => (i === 1 ? -v : v))"
+        ),
+        Some(ElementsKind::PackedF64(_))
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "[1, 2, 3, 4].map((v, i) => (i === 2 ? 'two' : v)).join(',')"
+        ),
+        "1,2,two,4"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "[1, 2, 3, 4].map((v, i) => (i === 2 ? 'two' : v))"
+        ),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 4
+    ));
+
+    for (array, mask) in [
+        ("[, 2, 3, 4, 5]", "01111"),
+        ("[1, , 3, 4, 5]", "10111"),
+        ("[1, 2, 3, , ,]", "11100"),
+        ("[, , , , ,]", "00000"),
+    ] {
+        let source = format!(
+            "(() => {{ const r = {array}.map((v) => v); return r.length + ':' + [0,1,2,3,4].map((i) => i in r ? 1 : 0).join(''); }})()"
+        );
+        assert_eq!(run(&mut engine, &source), format!("5:{mask}"), "{array}");
+        let mapped = format!("{array}.map((v) => v)");
+        assert!(
+            matches!(
+                kind_of(&mut engine, &mapped),
+                Some(ElementsKind::PackedValues(data)) if data.len() == 5
+            ),
+            "{array}"
+        );
+    }
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = Array.from({ length: 1200 }, (_, i) => i).filter((v) => v >= 100); return r.length + ':' + r[0] + ':' + r[1099]; })()"
+        ),
+        "1100:100:1199"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "Array.from({ length: 1200 }, (_, i) => i).filter((v) => v >= 100)"
+        ),
+        Some(ElementsKind::PackedI32(data)) if data.len() == 1100 && data[0] == 100 && data[1099] == 1199
+    ));
+
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "Array(1000).fill(1).filter((v) => v > 0)"
+        ),
+        Some(ElementsKind::PackedI32(data)) if data.len() == 1000 && data[0] == 1 && data[999] == 1
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 200 }, (_, i) => i).filter((v) => v === 7).join(',')"
+        ),
+        "7"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "Array.from({ length: 200 }, (_, i) => i).filter((v) => v === 7)"
+        ),
+        Some(ElementsKind::InlineI32 {
+            len: 1,
+            data: [7, 0, 0]
+        })
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 200 }, (_, i) => i).filter(() => false).length"
+        ),
+        "0"
+    );
+    let empty = engine
+        .eval_value("Array.from({ length: 200 }, (_, i) => i).filter(() => false)")
+        .expect("empty filter")
+        .as_object();
+    assert!(
+        empty
+            .and_then(|id| engine.realm().vm.heap.elements_of(id))
+            .is_none()
+    );
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "[1.5, 2.5, 3.5, 4.5].filter((v) => v === 2.5).join(',')"
+        ),
+        "2.5"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "[1.5, 2.5, 3.5, 4.5].filter((v) => v === 2.5)"
+        ),
+        Some(ElementsKind::InlineValue(value)) if value.as_f64() == Some(2.5)
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const a = [1, 2, 3, 4, 5]; return a.filter((v, i) => { if (i === 1) a[3] = 'x'; return true; }).join(','); })()"
+        ),
+        "1,2,3,x,5"
+    );
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "[{ k: 1 }, { k: 2 }, { k: 3 }, { k: 4 }].filter((o) => o.k % 2 === 0).map((o) => o.k).join(',')"
+        ),
+        "2,4"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "[{ k: 1 }, { k: 2 }, { k: 3 }, { k: 4 }].filter((o) => o.k % 2 === 0).map((o) => o.k)"
+        ),
+        Some(ElementsKind::InlineI32 {
+            len: 2,
+            data: [2, 4, 0]
+        })
+    ));
+
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn typed_map_and_filter_survive_mid_loop_gc_with_exact_accounting() {
+    let mut engine = engine_with(&[("full", full)]);
+    let mapped = run(
+        &mut engine,
+        "Array.from({ length: 12 }, (_, i) => i).map((v, i) => {
+             if (i === 2 || i === 6 || i === 10) full();
+             return i < 4 ? v : { v: 'o' + i };
+         }).map((e) => typeof e === 'object' ? e.v : e).join(',')",
+    );
+    assert_eq!(mapped, "0,1,2,3,o4,o5,o6,o7,o8,o9,o10,o11");
+    let filtered = run(
+        &mut engine,
+        "Array.from({ length: 12 }, (_, i) => ({ v: 'o' + i })).filter((o, i) => {
+             if (i % 2 === 1) full();
+             return true;
+         }).map((o) => o.v).join(',')",
+    );
+    assert_eq!(filtered, "o0,o1,o2,o3,o4,o5,o6,o7,o8,o9,o10,o11");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn tiny_map_and_filter_results_use_lazy_minimal_storage() {
+    fn kind_of(engine: &mut Engine, source: &str) -> Option<ElementsKind> {
+        let list = engine.eval_value(source).expect(source).as_object();
+        let heap = &engine.realm().vm.heap;
+        list.and_then(|id| heap.elements_of(id))
+            .and_then(|elements| heap.elements.get(elements))
+            .cloned()
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    assert_eq!(run(&mut engine, "[].map((v) => v + 1).length"), "0");
+    assert!(kind_of(&mut engine, "[].map((v) => v + 1)").is_none());
+
+    assert_eq!(run(&mut engine, "[5].map((n) => String(n)).join('')"), "5");
+    assert!(matches!(
+        kind_of(&mut engine, "[5].map((n) => String(n))"),
+        Some(ElementsKind::InlineValue(_))
+    ));
+
+    assert_eq!(run(&mut engine, "[1].map(() => 1.5).join('')"), "1.5");
+    assert!(matches!(
+        kind_of(&mut engine, "[1].map(() => 1.5)"),
+        Some(ElementsKind::InlineValue(_))
+    ));
+
+    assert_eq!(run(&mut engine, "[5].map((n) => n + 1).join('')"), "6");
+    assert!(matches!(
+        kind_of(&mut engine, "[5].map((n) => n + 1)"),
+        Some(ElementsKind::InlineI32 {
+            len: 1,
+            data: [6, 0, 0]
+        })
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = [,].map((v) => v); return r.length + ':' + (0 in r); })()"
+        ),
+        "1:false"
+    );
+    assert!(matches!(
+        kind_of(&mut engine, "[,].map((v) => v)"),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 1
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "[3, 9].map((n) => String(n).padStart(2, '0')).join('/')"
+        ),
+        "03/09"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "[3, 9].map((n) => String(n).padStart(2, '0'))"
+        ),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 2
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "'a=1; b=2; c=3'.split('; ').map((s) => s.split('=')).length"
+        ),
+        "3"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "'a=1; b=2; c=3'.split('; ').map((s) => s.split('='))"
+        ),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 3
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const f = () => {}; return [f].filter((x) => x !== f).length; })()"
+        ),
+        "0"
+    );
+    assert!(
+        kind_of(
+            &mut engine,
+            "(() => { const f = () => {}; return [f].filter((x) => x !== f); })()"
+        )
+        .is_none()
+    );
+
+    for source in [
+        "[{ a: 2 }].filter((o) => o.a === 2)",
+        "[{ a: 1 }, { a: 2 }].filter((o) => o.a === 2)",
+    ] {
+        assert_eq!(
+            run(
+                &mut engine,
+                &format!("(() => {{ const r = {source}; return r.length + ':' + r[0].a; }})()")
+            ),
+            "1:2"
+        );
+        assert!(
+            matches!(
+                kind_of(&mut engine, source),
+                Some(ElementsKind::InlineValue(_))
+            ),
+            "{source}"
+        );
+    }
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "[0, 1, 2, 3].filter((v) => (v & 1) === 0).join(',')"
+        ),
+        "0,2"
+    );
+    assert!(matches!(
+        kind_of(&mut engine, "[0, 1, 2, 3].filter((v) => (v & 1) === 0)"),
+        Some(ElementsKind::InlineI32 {
+            len: 2,
+            data: [0, 2, 0]
+        })
+    ));
+
+    assert_eq!(
+        run(&mut engine, "[1, 2, 3, 4].filter(() => true).join(',')"),
+        "1,2,3,4"
+    );
+    assert!(matches!(
+        kind_of(&mut engine, "[1, 2, 3, 4].filter(() => true)"),
+        Some(ElementsKind::PackedI32(data)) if data == [1, 2, 3, 4]
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const r = Array.from({ length: 200 }, (_, i) => ({ i })).filter((o) => o.i === 7); return r.length + ':' + r[0].i; })()"
+        ),
+        "1:7"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "Array.from({ length: 200 }, (_, i) => ({ i })).filter((o) => o.i === 7)"
+        ),
+        Some(ElementsKind::InlineValue(_))
+    ));
+
+    assert_eq!(
+        run(
+            &mut engine,
+            "Array.from({ length: 200 }, (_, i) => ({ i })).filter((o) => o.i < 2).length"
+        ),
+        "2"
+    );
+    assert!(matches!(
+        kind_of(
+            &mut engine,
+            "Array.from({ length: 200 }, (_, i) => ({ i })).filter((o) => o.i < 2)"
+        ),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 2 && data.capacity() <= 8
+    ));
+
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
