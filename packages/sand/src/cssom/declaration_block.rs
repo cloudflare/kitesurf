@@ -4,6 +4,7 @@
 
 //! Mutable CSS declaration block backing element.style and rule style.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use crate::cascade::apply::longhand_accepts;
@@ -11,12 +12,15 @@ use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::declaration_value;
 use crate::properties::longhands_for;
 use crate::properties::{
-    expand_shorthand, lookup_property, lookup_shorthand, property_meta, PropertyId, ShorthandId,
+    expand_shorthand, lookup_property, lookup_shorthand, property_meta, shorthand_name, PropertyId,
+    ShorthandId,
 };
 use crate::syntax::fast_scan::is_valid_decl_name;
 use crate::syntax::parse_declaration_list;
 use crate::syntax::tokenizer::{normalize_value, unescape_css};
 use crate::values::attr::validate_calls;
+
+use super::shorthand_text::{shorthand_text, SUPPORTED_SHORTHANDS};
 
 /// Canonical longhand id or a case-sensitive custom property name.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,13 +106,19 @@ impl DeclarationBlock {
         self.entries.get(index).map(|decl| decl.name.text())
     }
 
-    /// Value of a longhand or custom property.
-    pub fn value(&self, name: &str) -> Option<&str> {
+    /// Value of a longhand, custom property or serializable shorthand.
+    pub fn value(&self, name: &str) -> Option<Cow<'_, str>> {
         if name.starts_with("--") {
-            return self.find_custom(name).map(|decl| decl.value.as_str());
+            return self
+                .find_custom(name)
+                .map(|decl| Cow::Borrowed(decl.value.as_str()));
         }
-        let property = lookup_property(name)?;
-        self.find_property(property).map(|decl| decl.value.as_str())
+        if let Some(property) = lookup_property(name) {
+            return self
+                .find_property(property)
+                .map(|decl| Cow::Borrowed(decl.value.as_str()));
+        }
+        self.shorthand_value(lookup_shorthand(name)?)
     }
 
     /// Whether a longhand, custom property or shorthand is important.
@@ -162,12 +172,24 @@ impl DeclarationBlock {
     /// Serialize the block as CSS declaration-list text.
     pub fn css_text(&self) -> String {
         let mut out = String::new();
+        let mut covered: Vec<PropertyId> = Vec::new();
         for decl in &self.entries {
-            if !out.is_empty() {
-                out.push(' ');
+            let property = match &decl.name {
+                Name::Property(property) => *property,
+                Name::Custom(_) => {
+                    write_entry(&mut out, decl.name.text(), &decl.value, decl.important);
+                    continue;
+                }
+            };
+            if covered.contains(&property) {
+                continue;
             }
-            let priority = if decl.important { " !important" } else { "" };
-            let _ = write!(out, "{}: {}{};", decl.name.text(), decl.value, priority);
+            if let Some((shorthand, text)) = self.shorthand_at(property) {
+                covered.extend_from_slice(longhands_for(shorthand));
+                write_entry(&mut out, shorthand_name(shorthand), &text, decl.important);
+                continue;
+            }
+            write_entry(&mut out, decl.name.text(), &decl.value, decl.important);
         }
         out
     }
@@ -183,6 +205,33 @@ impl DeclarationBlock {
             Name::Custom(stored) => stored == custom,
             Name::Property(_) => false,
         })
+    }
+
+    fn shorthand_value(&self, shorthand: ShorthandId) -> Option<Cow<'_, str>> {
+        let longhands = longhands_for(shorthand);
+        let first = self.find_property(*longhands.first()?)?;
+        let important = first.important;
+        let mut values = Vec::with_capacity(longhands.len());
+        for &property in longhands {
+            let decl = self.find_property(property)?;
+            if decl.important != important {
+                return None;
+            }
+            values.push(decl.value.as_str());
+        }
+        shorthand_text(shorthand, &values).map(Cow::Owned)
+    }
+
+    fn shorthand_at(&self, property: PropertyId) -> Option<(ShorthandId, String)> {
+        for &shorthand in SUPPORTED_SHORTHANDS {
+            if !longhands_for(shorthand).contains(&property) {
+                continue;
+            }
+            if let Some(text) = self.shorthand_value(shorthand) {
+                return Some((shorthand, text.into_owned()));
+            }
+        }
+        None
     }
 
     fn apply_text(
@@ -247,7 +296,7 @@ impl DeclarationBlock {
         limits: &StyleLimits,
         from_parse: bool,
     ) -> bool {
-        let Some(expanded) = expand_shorthand(shorthand, value, limits) else {
+        let Some(mut expanded) = expand_shorthand(shorthand, value, limits) else {
             return false;
         };
         let valid = !expanded.is_empty()
@@ -257,6 +306,13 @@ impl DeclarationBlock {
         if !valid {
             return false;
         }
+        let order = longhands_for(shorthand);
+        expanded.sort_by_key(|decl| {
+            order
+                .iter()
+                .position(|&property| property == decl.property)
+                .unwrap_or(usize::MAX)
+        });
         for decl in expanded {
             let name = Name::Property(decl.property);
             self.store(name, decl.value, important, from_parse);
@@ -287,6 +343,14 @@ impl DeclarationBlock {
     }
 }
 
+fn write_entry(out: &mut String, name: &str, value: &str, important: bool) {
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    let priority = if important { " !important" } else { "" };
+    let _ = write!(out, "{name}: {value}{priority};");
+}
+
 #[cfg(test)]
 mod tests {
     use super::DeclarationBlock;
@@ -301,7 +365,7 @@ mod tests {
         let block = DeclarationBlock::parse("color: red; margin: 1px 2px", &limits());
         assert_eq!(block.len(), 5);
         assert_eq!(block.item(0), Some("color"));
-        assert_eq!(block.value("margin-left"), Some("2px"));
+        assert_eq!(block.value("margin-left").as_deref(), Some("2px"));
     }
 
     #[test]
@@ -309,13 +373,13 @@ mod tests {
         let limits = limits();
         let mut block = DeclarationBlock::parse("color: red; margin: 1px 2px", &limits);
         assert!(!block.set("color", "notacolor", false, &limits));
-        assert_eq!(block.value("color"), Some("red"));
+        assert_eq!(block.value("color").as_deref(), Some("red"));
         assert!(block.set("color", "blue", true, &limits));
         assert!(block.is_important("color"));
         assert!(block.remove("margin"));
         assert_eq!(block.len(), 1);
         assert!(block.set("COLOR", "green", false, &limits));
-        assert_eq!(block.value("color"), Some("green"));
+        assert_eq!(block.value("color").as_deref(), Some("green"));
         assert!(!block.set("not-a-property", "1px", false, &limits));
     }
 
@@ -356,7 +420,7 @@ mod tests {
     #[test]
     fn parse_keeps_earlier_important() {
         let block = DeclarationBlock::parse("color: red !important; color: blue", &limits());
-        assert_eq!(block.value("color"), Some("red"));
+        assert_eq!(block.value("color").as_deref(), Some("red"));
         assert!(block.is_important("color"));
     }
 
@@ -364,13 +428,165 @@ mod tests {
     fn custom_names_are_case_sensitive() {
         let block = DeclarationBlock::parse("--A: x; --a: y", &limits());
         assert_eq!(block.len(), 2);
-        assert_eq!(block.value("--A"), Some("x"));
-        assert_eq!(block.value("--a"), Some("y"));
+        assert_eq!(block.value("--A").as_deref(), Some("x"));
+        assert_eq!(block.value("--a").as_deref(), Some("y"));
     }
 
     #[test]
     fn css_text_is_canonical() {
         let block = DeclarationBlock::parse("color:red!important;--x: 1", &limits());
         assert_eq!(block.css_text(), "color: red !important; --x: 1;");
+    }
+
+    type Case = (
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+    );
+
+    const CHROME_CASES: &[Case] = &[
+        ("margin:1px 2px", &[("margin", "1px 2px")], "margin: 1px 2px;"),
+        (
+            "margin:1px 2px 3px 2px",
+            &[("margin", "1px 2px 3px")],
+            "margin: 1px 2px 3px;",
+        ),
+        (
+            "margin-top:1px;margin-right:2px;margin-bottom:1px;margin-left:2px",
+            &[("margin", "1px 2px")],
+            "margin: 1px 2px;",
+        ),
+        ("margin-top:1px", &[("margin", "")], "margin-top: 1px;"),
+        (
+            "margin:1px;margin-top:2px!important",
+            &[("margin", "")],
+            "margin-right: 1px; margin-bottom: 1px; margin-left: 1px; margin-top: 2px !important;",
+        ),
+        ("margin:inherit", &[("margin", "inherit")], "margin: inherit;"),
+        (
+            "margin:inherit;margin-top:1px",
+            &[("margin", "")],
+            "margin-right: inherit; margin-bottom: inherit; margin-left: inherit; margin-top: 1px;",
+        ),
+        (
+            "border:1px solid red",
+            &[
+                ("border", "1px solid red"),
+                ("border-width", "1px"),
+                ("border-top", "1px solid red"),
+            ],
+            "border: 1px solid red;",
+        ),
+        (
+            "border:1px solid red;border-top-width:2px",
+            &[
+                ("border", ""),
+                ("border-width", "2px 1px 1px"),
+                ("border-top", "2px solid red"),
+                ("border-color", "red"),
+            ],
+            "border-width: 2px 1px 1px; border-style: solid; border-color: red; border-image: none;",
+        ),
+        (
+            "border-width:1px 2px;border-style:solid;border-color:red",
+            &[("border", ""), ("border-width", "1px 2px")],
+            "border-width: 1px 2px; border-style: solid; border-color: red;",
+        ),
+        (
+            "border-top:1px solid",
+            &[("border-top", "1px solid")],
+            "border-top: 1px solid;",
+        ),
+        ("inset:1px 2px", &[("inset", "1px 2px")], "inset: 1px 2px;"),
+        ("overflow:hidden", &[("overflow", "hidden")], "overflow: hidden;"),
+        (
+            "overflow:hidden auto",
+            &[("overflow", "hidden auto")],
+            "overflow: hidden auto;",
+        ),
+        ("gap:1px 2px", &[("gap", "1px 2px")], "gap: 1px 2px;"),
+        ("gap:1px", &[("gap", "1px")], "gap: 1px;"),
+        ("flex:1", &[("flex", "1 1 0%")], "flex: 1 1 0%;"),
+        ("flex:auto", &[("flex", "1 1 auto")], "flex: 1 1 auto;"),
+        ("flex:none", &[("flex", "0 0 auto")], "flex: 0 0 auto;"),
+        ("flex:2 3 10px", &[("flex", "2 3 10px")], "flex: 2 3 10px;"),
+        (
+            "flex-flow:row wrap",
+            &[("flex-flow", "wrap")],
+            "flex-flow: wrap;",
+        ),
+        (
+            "flex-flow:row nowrap",
+            &[("flex-flow", "row")],
+            "flex-flow: row;",
+        ),
+        (
+            "flex-flow:column",
+            &[("flex-flow", "column")],
+            "flex-flow: column;",
+        ),
+        (
+            "border-radius:1px 2px / 3px",
+            &[("border-radius", "1px 2px / 3px")],
+            "border-radius: 1px 2px / 3px;",
+        ),
+        (
+            "border-radius:5px",
+            &[("border-radius", "5px")],
+            "border-radius: 5px;",
+        ),
+        ("outline:none", &[("outline", "none")], "outline: none;"),
+        ("list-style:none", &[("list-style", "none")], "list-style: none;"),
+        (
+            "list-style:square inside",
+            &[("list-style", "inside square")],
+            "list-style: inside square;",
+        ),
+        (
+            "place-items:center",
+            &[("place-items", "center")],
+            "place-items: center;",
+        ),
+        (
+            "place-content:center start",
+            &[("place-content", "center start")],
+            "place-content: center start;",
+        ),
+        ("columns:2 10px", &[("columns", "10px 2")], "columns: 10px 2;"),
+        (
+            "text-decoration:underline red",
+            &[("text-decoration", "underline red")],
+            "text-decoration: underline red;",
+        ),
+        (
+            "scroll-margin:1px 2px",
+            &[("scroll-margin", "1px 2px")],
+            "scroll-margin: 1px 2px;",
+        ),
+        (
+            "margin-inline:1px 1px",
+            &[("margin-inline", "1px")],
+            "margin-inline: 1px;",
+        ),
+        (
+            "border-block:1px solid red",
+            &[("border-block", "1px solid red")],
+            "border-block: 1px solid red;",
+        ),
+    ];
+
+    #[test]
+    fn matches_chrome_159_shorthand_serialization() {
+        let limits = limits();
+        for case in CHROME_CASES {
+            let (css, values, expected_css) = *case;
+            let block = DeclarationBlock::parse(css, &limits);
+            // Chrome returns "" for a value that is not there.
+            for &(name, expected) in values {
+                let actual = block.value(name).unwrap_or_default();
+                assert_eq!(actual, expected, "{name} in {css}");
+            }
+            assert_eq!(block.css_text(), expected_css, "cssText of {css}");
+        }
     }
 }
