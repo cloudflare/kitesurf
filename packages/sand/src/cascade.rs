@@ -240,6 +240,38 @@ impl DocumentStyles {
         self.pseudo_styles.get(&(node_idx as u32, pseudo)).copied()
     }
 
+    /// Resolves `node` against `parent` instead of its DOM parent, leaving the document's
+    /// stored styles unchanged. The result is interned in the pool for this generation.
+    pub fn style_with_parent<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        node: NodeId,
+        parent: StyleId,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> StyleId {
+        let mut resolver = standalone_resolver(dom, index, env, limits);
+        resolver.resolve_standalone(node, parent, self)
+    }
+
+    /// Resolves `pseudo` of `node` against `parent` instead of its DOM parent, `None` when
+    /// no rule matches. The document's stored styles stay unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pseudo_style_with_parent<D: DomView>(
+        &mut self,
+        dom: &D,
+        index: &RuleIndex,
+        node: NodeId,
+        pseudo: PseudoElement,
+        parent: StyleId,
+        env: ResolveEnv,
+        limits: &StyleLimits,
+    ) -> Option<StyleId> {
+        let mut resolver = standalone_resolver(dom, index, env, limits);
+        resolver.resolve_standalone_pseudo(node, pseudo, parent, self)
+    }
+
     /// Drop interning lookup tables once the document enters read-only layout/paint.
     pub fn release_intern_tables(&mut self) {
         self.pool.release_lookup_tables();
@@ -1190,6 +1222,16 @@ fn push_frame(
     ));
 }
 
+/// Element state with visited links matched and shared as plain links.
+fn shareable_node_state<D: DomView>(dom: &D, node: NodeId) -> ElementState {
+    let raw = dom.element_state(node);
+    if raw.contains(ElementState::VISITED) {
+        ElementState((raw.0 & !ElementState::VISITED.0) | ElementState::LINK.0)
+    } else {
+        raw
+    }
+}
+
 /// Bloom of the element siblings that precede `node`.
 fn preceding_sibling_bloom<D: DomView>(dom: &D, node: NodeId) -> AncestorFilter {
     let mut bloom = AncestorFilter::new();
@@ -1284,6 +1326,16 @@ fn eval_container_condition(
             .and_then(|atom| pool.get_custom_prop(custom, atom))
     };
     eval_compiled_container_condition(query, metrics, &lookup)
+}
+
+/// Builds a resolver with a private cache for one standalone style resolution.
+fn standalone_resolver<'a, D: DomView>(
+    dom: &'a D,
+    index: &'a RuleIndex,
+    env: ResolveEnv,
+    limits: &'a StyleLimits,
+) -> Resolver<'a, D> {
+    Resolver::new_incremental_cached(dom, index, limits, env, dom.is_quirks_mode(), None)
 }
 
 struct Resolver<'a, D: DomView> {
@@ -1978,13 +2030,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.set_path_node(node, depth);
             }
         }
-        let raw_state = self.dom.element_state(node);
-        // Visited links match and share work as plain links.
-        let node_state = if raw_state.contains(ElementState::VISITED) {
-            ElementState((raw_state.0 & !ElementState::VISITED.0) | ElementState::LINK.0)
-        } else {
-            raw_state
-        };
+        let node_state = shareable_node_state(self.dom, node);
         let first_child = self.dom.first_child(node);
         let build_bloom =
             (first_child.is_some() && self.track_ancestor_filter) || self.index.has_sibling_cond;
@@ -2975,6 +3021,78 @@ impl<'a, D: DomView> Resolver<'a, D> {
         resolved
     }
 
+    /// Enters the ancestors and scopes of `node` as a restyle that starts at it does.
+    fn prepare_standalone(&mut self, node: NodeId, styles: &mut DocumentStyles) -> RestyleRoot {
+        let prepared = self.prepare_restyle_root(node, styles);
+        if self.has_scopes {
+            self.enter_scopes(
+                node,
+                prepared.depth,
+                prepared.filter,
+                prepared.in_shadow_tree,
+            );
+            self.current_depth = prepared.depth;
+            if prepared.in_shadow_tree {
+                self.set_path_node(node, prepared.depth);
+            }
+        }
+        prepared
+    }
+
+    /// Resolves `node` against `parent_style`, leaving the stored styles alone.
+    fn resolve_standalone(
+        &mut self,
+        node: NodeId,
+        parent_style: StyleId,
+        styles: &mut DocumentStyles,
+    ) -> StyleId {
+        let dom = self.dom;
+        let prepared = self.prepare_standalone(node, styles);
+        let (inline_hash, has_sibling, inline_attr) = inline_style_scan(dom, node);
+        self.saw_sibling_value |= has_sibling;
+        self.cache.hints.clear();
+        self.collect_hints(node);
+        self.env.is_root = self.is_document_root(node);
+        self.resolve_uncached(
+            node,
+            parent_style,
+            shareable_node_state(dom, node),
+            prepared.filter,
+            inline_hash,
+            flex_grid_for_child(&styles.pool, parent_style, false),
+            None,
+            self.saw_sibling_value,
+            inline_attr,
+            prepared.in_shadow_tree,
+            &mut styles.pool,
+        )
+    }
+
+    /// Resolves `pseudo` of `node` against `parent_style`, leaving the stored styles alone.
+    fn resolve_standalone_pseudo(
+        &mut self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        parent_style: StyleId,
+        styles: &mut DocumentStyles,
+    ) -> Option<StyleId> {
+        let prepared = self.prepare_standalone(node, styles);
+        self.push_container(node, &styles.pool, styles.style_for(node.as_usize()));
+        let parent_flex_grid = flex_grid_for_child(&styles.pool, parent_style, false);
+        self.compute_pseudo_style(
+            node,
+            pseudo,
+            prepared.filter,
+            parent_style,
+            &mut styles.pool,
+            shareable_node_state(self.dom, node),
+            false,
+            parent_flex_grid,
+            None,
+            prepared.in_shadow_tree,
+        )
+    }
+
     /// Filters the gathered candidates into `self.cache.matched` and canonicalises them.
     /// `PSEUDO` always checks presence, clears the list when `require_content` finds no content
     /// rule, and uses the container check for every rule; the trivial fast path is element-only.
@@ -3518,14 +3636,52 @@ impl<'a, D: DomView> Resolver<'a, D> {
         known_siblings: Option<(u32, u32)>,
         in_shadow_tree: bool,
     ) {
+        let resolved = self.compute_pseudo_style(
+            node,
+            pseudo,
+            filter,
+            parent_style,
+            &mut styles.pool,
+            node_state,
+            require_content,
+            parent_flex_grid,
+            known_siblings,
+            in_shadow_tree,
+        );
+        match resolved {
+            Some(style) => {
+                styles
+                    .pseudo_styles
+                    .insert((node.as_usize() as u32, pseudo), style);
+            }
+            None => drop_pseudo_style(styles, node, pseudo, self.is_restyle),
+        }
+    }
+
+    /// Resolves one pseudo-element against `parent_style`; `None` when no rule matches.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compute_pseudo_style(
+        &mut self,
+        node: NodeId,
+        pseudo: PseudoElement,
+        filter: AncestorFilter,
+        parent_style: StyleId,
+        pool: &mut StylePool,
+        node_state: ElementState,
+        require_content: bool,
+        parent_flex_grid: bool,
+        known_siblings: Option<(u32, u32)>,
+        in_shadow_tree: bool,
+    ) -> Option<StyleId> {
         let slot = pseudo as usize;
         let index = self.index;
-        let buckets = &index.pseudo_buckets[slot];
+        let buckets = index.pseudo_buckets.get(slot)?;
         let part_pseudo =
             in_shadow_tree && self.cache.part_pseudo_bits & (1u32 << (pseudo as u32)) != 0;
         if buckets.is_empty() && !part_pseudo {
-            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
-            return;
+            return None;
         }
         self.cache.candidates.clear();
         let query = BucketQuery {
@@ -3577,22 +3733,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     .is_some_and(|rule| rule_passes_presence_with(rule, doc_states, doc_bloom))
         });
         if !viable {
-            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
-            return;
+            return None;
         }
         self.match_rules::<true>(
             node,
             node_state,
             filter,
             parent_style,
-            &mut styles.pool,
+            pool,
             require_content,
             in_shadow_tree,
             Some(pseudo),
         );
         if self.cache.matched.is_empty() {
-            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
-            return;
+            return None;
         }
         let pseudo_slot = pseudo as u8;
         let container_chain = self.container_chain_id;
@@ -3616,26 +3770,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 matched: &self.cache.matched,
             };
             if let Some(style) = self.cache.pseudo.lookup(self.dom, &key) {
-                styles
-                    .pseudo_styles
-                    .insert((node.as_usize() as u32, pseudo), style);
-                return;
+                return Some(style);
             }
         }
-        let Some(pseudo_id) = self.apply_matched::<true>(
+        let pseudo_id = self.apply_matched::<true>(
             node,
             parent_style,
             parent_flex_grid,
-            &mut styles.pool,
+            pool,
             known_siblings,
             false,
-        ) else {
-            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
-            return;
-        };
-        styles
-            .pseudo_styles
-            .insert((node.as_usize() as u32, pseudo), pseudo_id);
+        )?;
         if cacheable {
             self.cache.pseudo.store(
                 MatchKey {
@@ -3650,6 +3795,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 pseudo_id,
             );
         }
+        Some(pseudo_id)
     }
 }
 
@@ -10617,5 +10763,183 @@ mod tests {
             appended <= alone * 2 + 64,
             "append work {appended} vs alone {alone}"
         );
+    }
+
+    fn style_color(styles: &DocumentStyles, id: StyleId) -> Rgba8 {
+        let boxed = styles.pool.get(id);
+        styles
+            .pool
+            .color_rgba8(styles.pool.paint(boxed.paint).color)
+    }
+
+    fn standalone_env() -> (ResolveEnv, StyleLimits) {
+        let media = DefaultMediaEnv::default();
+        (
+            resolve_env(&media, &DefaultFontMetrics),
+            StyleLimits::default(),
+        )
+    }
+
+    fn style_with_parent(
+        styles: &mut DocumentStyles,
+        dom: &TestDom,
+        index: &RuleIndex,
+        node: NodeId,
+        parent: StyleId,
+    ) -> StyleId {
+        let (env, limits) = standalone_env();
+        styles.style_with_parent(dom, index, node, parent, env, &limits)
+    }
+
+    #[test]
+    fn style_with_parent_inherits_color_and_keeps_stored_style() {
+        let css = ".red { color: rgb(255, 0, 0) }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let red = element(&mut dom, root, "div", &[("class", "red")]);
+        let p = element(&mut dom, root, "p", &[]);
+        let span = element(&mut dom, p, "span", &[]);
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let parent = styles.style_for(red.as_usize());
+        let stored = styles.style_for(span.as_usize());
+        let id = style_with_parent(&mut styles, &dom, &index, span, parent);
+        assert_eq!(style_color(&styles, id), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(styles.style_for(span.as_usize()), stored);
+    }
+
+    #[test]
+    fn style_with_parent_keeps_own_declaration() {
+        let css = ".red { color: rgb(255, 0, 0) } span { color: rgb(0, 0, 255) }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let red = element(&mut dom, root, "div", &[("class", "red")]);
+        let p = element(&mut dom, root, "p", &[]);
+        let span = element(&mut dom, p, "span", &[]);
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let parent = styles.style_for(red.as_usize());
+        let id = style_with_parent(&mut styles, &dom, &index, span, parent);
+        assert_eq!(style_color(&styles, id), Rgba8::rgba(0, 0, 255, 255));
+    }
+
+    #[test]
+    fn style_with_parent_resolves_em_against_substituted_parent() {
+        let css = ".ten { font-size: 10px } span { font-size: 2em }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let ten = element(&mut dom, root, "div", &[("class", "ten")]);
+        let p = element(&mut dom, root, "p", &[]);
+        let span = element(&mut dom, p, "span", &[]);
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let stored = styles.style_for(span.as_usize());
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(stored, "font-size")
+                .as_deref(),
+            Some("32px")
+        );
+        let parent = styles.style_for(ten.as_usize());
+        let id = style_with_parent(&mut styles, &dom, &index, span, parent);
+        assert_eq!(
+            styles.pool.serialize_property(id, "font-size").as_deref(),
+            Some("20px")
+        );
+    }
+
+    #[test]
+    fn pseudo_style_with_parent_inherits_em_from_substituted_parent() {
+        let css = ".thirty { font-size: 30px } p::first-letter { margin-left: 1em }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let thirty = element(&mut dom, root, "div", &[("class", "thirty")]);
+        let p = element(&mut dom, root, "p", &[]);
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let parent = styles.style_for(thirty.as_usize());
+        let (env, limits) = standalone_env();
+        let id = styles
+            .pseudo_style_with_parent(
+                &dom,
+                &index,
+                p,
+                PseudoElement::FirstLetter,
+                parent,
+                env,
+                &limits,
+            )
+            .expect("first-letter rule");
+        assert_eq!(
+            styles.pool.serialize_property(id, "margin-left").as_deref(),
+            Some("30px")
+        );
+    }
+
+    #[test]
+    fn pseudo_style_with_parent_without_rule_is_none() {
+        let css = ".red { color: rgb(255, 0, 0) }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let red = element(&mut dom, root, "div", &[("class", "red")]);
+        let p = element(&mut dom, root, "p", &[]);
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let parent = styles.style_for(red.as_usize());
+        let (env, limits) = standalone_env();
+        assert!(styles
+            .pseudo_style_with_parent(&dom, &index, p, PseudoElement::Before, parent, env, &limits,)
+            .is_none());
+    }
+
+    #[test]
+    fn style_with_the_dom_parent_equals_the_cascade() {
+        let css = "html { font-size: 20px } .box { container-type: inline-size } \
+                   @container (min-width: 400px) { p { padding-left: 3px } \
+                   p::before { content: 'x'; padding-left: 2rem } } \
+                   @scope (.box) { p { margin-left: 5rem } } .box > p { width: 50cqw }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let outer = element(&mut dom, html, "div", &[("class", "box")]);
+        let p = element(&mut dom, outer, "p", &[]);
+        dom.set_container_size(outer, (500.0, 0.0));
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let parent = styles.style_for(outer.as_usize());
+        let expected = styles.style_for(p.as_usize());
+        assert_eq!(computed(&styles, p).width, LengthPctAuto::Px(250.0));
+        assert_eq!(
+            style_with_parent(&mut styles, &dom, &index, p, parent),
+            expected
+        );
+        let (env, limits) = standalone_env();
+        let before = PseudoElement::Before;
+        let expected_before = styles.pseudo_style_for(p.as_usize(), before);
+        assert!(expected_before.is_some());
+        let resolved =
+            styles.pseudo_style_with_parent(&dom, &index, p, before, expected, env, &limits);
+        assert_eq!(resolved, expected_before);
+    }
+
+    #[test]
+    fn style_with_parent_uses_each_parent_in_turn() {
+        let css = ".red { color: rgb(255, 0, 0) } .blue { color: rgb(0, 0, 255) }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let red = element(&mut dom, root, "div", &[("class", "red")]);
+        let blue = element(&mut dom, root, "div", &[("class", "blue")]);
+        let p = element(&mut dom, root, "p", &[]);
+        let span = element(&mut dom, p, "span", &[]);
+        let mut styles = resolve(&dom, "", &[css]);
+        let index = index_of(css);
+        let red_parent = styles.style_for(red.as_usize());
+        let blue_parent = styles.style_for(blue.as_usize());
+        let first = style_with_parent(&mut styles, &dom, &index, span, red_parent);
+        let second = style_with_parent(&mut styles, &dom, &index, span, blue_parent);
+        assert_eq!(style_color(&styles, first), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(style_color(&styles, second), Rgba8::rgba(0, 0, 255, 255));
+        assert_ne!(first, second);
     }
 }
