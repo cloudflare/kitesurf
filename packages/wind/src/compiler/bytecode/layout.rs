@@ -79,6 +79,8 @@ pub const fn decode_sjx(word: u32) -> i32 {
     (word as i32) >> 8
 }
 
+/// `CloseUpvals` register cutoff that closes wide slots only.
+pub(crate) const NO_FAST_REG: u8 = 255;
 /// Set in the operand `c` of `Call` when no register holds a receiver. The call fills it in,
 /// which saves an instruction in front of every call that is not a method call.
 pub(crate) const NO_RECEIVER: u8 = 1;

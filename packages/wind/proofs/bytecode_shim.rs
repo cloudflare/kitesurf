@@ -30,9 +30,9 @@ pub use layout::{
     encode_abc, encode_abci, encode_abx, encode_sjx,
 };
 pub(crate) use layout::{
-    BinaryConstOperands, CallOperands, ConstructOperands, LoadPrimsOperands, NO_RECEIVER,
-    RETURN_ITER_RESULT, RETURN_UNDEFINED, Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic, Reg2Imm8,
-    Reg2ImmU8, Reg3, ReturnOperands,
+    BinaryConstOperands, CallOperands, ConstructOperands, LoadPrimsOperands, NO_FAST_REG,
+    NO_RECEIVER, RETURN_ITER_RESULT, RETURN_UNDEFINED, Reg1Bx, Reg1BxReg, Reg1Sbx, Reg2, Reg2Ic,
+    Reg2Imm8, Reg2ImmU8, Reg3, ReturnOperands,
 };
 #[path = "../src/compiler/bytecode/cache.rs"]
 mod cache;
