@@ -989,7 +989,14 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     /// Scans the rules of a sheet or block and returns the block's closing brace, or `hi`.
-    fn scan_list(&mut self, lo: usize, hi: usize, emit: &mut dyn FnMut(FastRule)) -> usize {
+    /// A `style_body` list (an `@scope` block) ends bare declarations at their semicolon.
+    fn scan_list(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        style_body: bool,
+        emit: &mut dyn FnMut(FastRule),
+    ) -> usize {
         let in_block = self.depth > 0;
         if self.depth >= self.limits.max_nesting_depth {
             return scan_block_has_nested_brace(self.bytes, lo, hi).0;
@@ -997,7 +1004,9 @@ impl Scanner<'_> {
         self.depth += 1;
         let mut pos = lo;
         while pos < hi {
-            pos = if in_block {
+            pos = if style_body {
+                skip_decl_trivia(self.bytes, pos, hi)
+            } else if in_block {
                 skip_trivia(self.bytes, pos, hi)
             } else {
                 skip_top_level_trivia(self.bytes, pos, hi)
@@ -1009,6 +1018,14 @@ impl Scanner<'_> {
             if self.bytes.get(pos) == Some(&b'@') && starts_ident(self.bytes, pos + 1, hi) {
                 pos = self.scan_at_rule(pos, hi, emit);
                 continue;
+            }
+            if style_body {
+                let scan = scan_declaration(self.bytes, pos, hi, true);
+                if !scan.has_block {
+                    let end = scan.end.max(pos + 1);
+                    pos = end + usize::from(self.bytes.get(end) == Some(&b';'));
+                    continue;
+                }
             }
             pos = self.scan_style_rule(pos, hi, emit);
         }
@@ -1064,10 +1081,11 @@ impl Scanner<'_> {
         }
         let decl_body = crate::ascii::eq_ci_any(name_str, &DECL_AT);
         let mut nested = Vec::new();
+        let scope = crate::ascii::eq_ci(name_str, "scope");
         let close = if decl_body {
             scan_block_has_nested_brace(self.bytes, term + 1, hi).0
         } else {
-            self.scan_list(term + 1, hi, &mut |rule| nested.push(rule))
+            self.scan_list(term + 1, hi, scope, &mut |rule| nested.push(rule))
         };
         let next = (close + 1).min(hi);
         let block = Some(Span::new((term + 1) as u32, close as u32));
@@ -1100,7 +1118,7 @@ pub fn scan_stylesheet_fast_streaming_filtered(
         keep_at,
         depth: 0,
     };
-    scanner.scan_list(0, src.len(), &mut visit);
+    scanner.scan_list(0, src.len(), false, &mut visit);
 }
 
 /// Scans a stylesheet in one pass without tokenizing declaration bodies.
@@ -1226,7 +1244,7 @@ mod tests {
 
     #[test]
     fn nested_at_rules_recurse_only_rule_lists() {
-        let src = "@import url(x); @layer base { \
+        let src = "@import url(x); @layer base { @scope (.x) { .a { color: red } } \
                    @page { margin: 1px; } }";
         let rules = scan(src);
         let (name, prelude, block, nested) = at(&rules[0]);
@@ -1234,7 +1252,10 @@ mod tests {
         assert!(block.is_none() && nested.is_empty());
         let (name, _, _, layer) = at(&rules[1]);
         assert_eq!(name.slice(src), "layer");
-        let (name, _, block, nested) = at(&layer[0]);
+        let (name, _, _, scope) = at(&layer[0]);
+        assert_eq!(name.slice(src), "scope");
+        assert!(matches!(scope[0], FastRule::LeafStyle { .. }));
+        let (name, _, block, nested) = at(&layer[1]);
         assert_eq!(name.slice(src), "page");
         assert!(nested.is_empty());
         assert_eq!(block.map(|s| s.slice(src)), Some(" margin: 1px; "));
@@ -1407,6 +1428,18 @@ mod tests {
         assert_eq!(rules.len(), 2);
         assert_eq!(at(&rules[0]).0.slice(dashed), "-x");
     }
+    #[test]
+    fn scope_bare_declaration_does_not_eat_next_rule() {
+        let src = "@scope (.card) { color: red; .child { color: blue; } }";
+        let rules = scan(src);
+        let (name, _, _, nested) = at(&rules[0]);
+        assert_eq!(name.slice(src), "scope");
+        assert_eq!(nested.len(), 1);
+        assert!(
+            matches!(&nested[0], FastRule::LeafStyle { selector, .. } if selector.slice(src) == ".child")
+        );
+    }
+
     #[test]
     fn unclosed_group_does_not_strip_important() {
         let scan = |src: &[u8]| scan_declaration(src, 0, src.len(), false);

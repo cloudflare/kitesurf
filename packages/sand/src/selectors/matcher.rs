@@ -210,6 +210,24 @@ pub(crate) fn matches_selector_presence_checked<D: DomView>(
     matches_selector_ready(dom, node, sel, ctx, cache)
 }
 
+/// False when the last compound of `sel` fails on `node` whatever the scope root is.
+pub(crate) fn subject_can_match<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    sel: &Sel,
+    ctx: &Ctx,
+    cache: &mut MatchCache,
+) -> bool {
+    let Some(subject) = sel.ops.split(is_combinator).next() else {
+        return true;
+    };
+    if ops_refer_to_scope(subject) {
+        return true;
+    }
+    cache.begin_match(sel.flags.needs_memo);
+    dom.is_element(node) && match_compound(dom, node, subject, ctx, cache) == MatchResult::Matched
+}
+
 #[inline]
 fn matches_selector_ready<D: DomView>(
     dom: &D,

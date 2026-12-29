@@ -5034,7 +5034,7 @@ mod tests {
 
     fn winner(src: u32, property: PropertyId) -> WinnerEntry {
         WinnerEntry {
-            key: CascadeKey::new(Origin::Author, false, 0, Specificity::ZERO, 0),
+            key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, 0),
             compiled: CompiledValue::Raw,
             src,
             property,
@@ -5626,7 +5626,7 @@ mod tests {
         for len in [2usize, 24, 25, 40] {
             let mut winners: Vec<WinnerEntry> = (0..len as u32)
                 .map(|i| WinnerEntry {
-                    key: CascadeKey::new(Origin::Author, false, 0, Specificity::ZERO, i % 3),
+                    key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, i % 3),
                     compiled: CompiledValue::Raw,
                     src: i,
                     property: PropertyId::Color,

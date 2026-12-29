@@ -13,6 +13,7 @@ pub mod rule_index;
 use rustc_hash::FxHashMap;
 
 use crate::hash::TextMap;
+use crate::inline_vec::InlineVec;
 
 use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
 use crate::atom::{AtomId, AtomTable};
@@ -24,18 +25,21 @@ pub use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::rule_index::{
     build_rule_index_with_presence, expand_raw_decl_into, with_ascii_lower, AttrTests, CascadeKey,
     CustomNameSink, CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter,
-    RuleIndex, RuleMeta, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG,
+    RuleIndex, RuleMeta, ScopeDef, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG,
     ATOM_FLAG_REFERENCED_ID, ATOM_FLAG_STRUCTURAL_ATTR,
 };
 use crate::computed::{ComputedBox, DisplayMode, StyleId, StylePool};
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::limits::{SandConfig, StyleLimits};
 use crate::properties::{ExpandedDecl};
-use crate::selectors::matcher::matches_selector_presence_checked;
+use crate::selectors::matcher::{
+    matches_selector_presence_checked, ops_refer_to_scope, subject_can_match,
+};
 use crate::selectors::directionality::is_rtl;
-use crate::selectors::{MatchCache};
+use crate::selectors::{matches_selector_list_with_cache, MatchCache};
 use crate::selectors::{
-    scan_doc_presence, AncestorFilter, DocPresence, MatchContext, PseudoElement, Specificity,
+    scan_doc_presence, AncestorFilter, Combinator, CompiledSelector, DocPresence, MatchContext,
+    PseudoClass, PseudoElement, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::parse_declaration_list;
 
@@ -58,7 +62,7 @@ struct RestyleCache {
     seen_epoch: Vec<u32>,
     expanded: Vec<IndexedDecl>,
     winners: Vec<WinnerEntry>,
-    matched: Vec<u32>,
+    matched: Vec<(u32, u16)>,
     custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
@@ -67,6 +71,11 @@ struct RestyleCache {
     share_cache: Box<[Option<ShareEntry>]>,
     post: MatchTable,
     pseudo: MatchTable,
+    scope_stacks: Vec<InlineVec<u32, 4>>,
+    scope_undo: Vec<ScopeUndo>,
+    scope_disabled: Vec<u32>,
+    scope_candidates: Vec<u32>,
+    node_path: Vec<NodeId>,
 }
 
 fn reset_cache_slots<T: Copy>(slots: &mut Box<[T]>, len: usize, empty: T) {
@@ -136,6 +145,15 @@ impl RestyleCache {
         reset_cache_slots(&mut self.share_cache, caps.share, None);
         self.post.prepare(caps.post);
         self.pseudo.prepare(caps.pseudo);
+        self.scope_stacks
+            .resize(index.scopes.len(), InlineVec::new());
+        for stack in &mut self.scope_stacks {
+            stack.clear();
+        }
+        self.scope_undo.clear();
+        self.scope_disabled.clear();
+        self.scope_candidates.clear();
+        self.node_path.clear();
     }
 }
 
@@ -200,6 +218,7 @@ pub struct DocumentIndex<'d, D: DomView, M: MediaEnv> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IndexStats {
     pub has_unscoped_structural: bool,
+    pub has_scope_rules: bool,
     pub has_pseudo_rules: bool,
     pub rules: usize,
     pub universal_rules: usize,
@@ -241,6 +260,7 @@ impl<'d, D: DomView, M: MediaEnv> DocumentIndex<'d, D, M> {
     pub fn stats(&self) -> IndexStats {
         IndexStats {
             has_unscoped_structural: self.index.has_unscoped_structural,
+            has_scope_rules: self.index.has_scope_rules,
             has_pseudo_rules: self.index.has_pseudo_rules,
             rules: self.index.rules.len(),
             universal_rules: self.index.universal_rules().len(),
@@ -402,7 +422,7 @@ struct MatchKey<'a> {
     parent_style: StyleId,
     node: NodeId,
     flags: u8,
-    matched: &'a [u32],
+    matched: &'a [(u32, u16)],
 }
 
 /// Entry flag: the parent is a flex or grid container.
@@ -460,7 +480,7 @@ impl MatchEntry {
 #[derive(Default)]
 struct MatchTable {
     entries: Box<[MatchEntry]>,
-    arena: Vec<u32>,
+    arena: Vec<(u32, u16)>,
     mask: usize,
     dirty: bool,
 }
@@ -561,6 +581,7 @@ struct Frame {
     sibling_bloom: AncestorFilter,
     next: Option<NodeId>,
     depth: u32,
+    scope_undo_len: usize,
     anc_structural: bool,
     parent_structural: bool,
     /// One-based index of `next` among its element siblings; zero means unknown.
@@ -581,6 +602,7 @@ impl Frame {
             AncestorFilter::new(),
             Some(node),
             1,
+            0,
             false,
             false,
             0,
@@ -597,6 +619,7 @@ impl Frame {
         filter: AncestorFilter,
         next: Option<NodeId>,
         depth: u32,
+        scope_undo_len: usize,
         anc_structural: bool,
         parent_structural: bool,
         elem_count: u32,
@@ -610,6 +633,7 @@ impl Frame {
             sibling_bloom: AncestorFilter::new(),
             next,
             depth,
+            scope_undo_len,
             anc_structural,
             parent_structural,
             elem_index: 0,
@@ -629,6 +653,7 @@ fn push_frame(
     filter: AncestorFilter,
     node: NodeId,
     depth: u32,
+    scope_undo_len: usize,
     anc_structural: bool,
     parent_structural: bool,
     elem_count: u32,
@@ -641,6 +666,7 @@ fn push_frame(
         filter,
         Some(node),
         depth,
+        scope_undo_len,
         anc_structural,
         parent_structural,
         elem_count,
@@ -673,6 +699,8 @@ struct Resolver<'a, D: DomView> {
     next_equiv: u32,
     doc_state_mask: ElementState,
     doc_bloom: Option<AncestorFilter>,
+    current_depth: u32,
+    has_scopes: bool,
     has_lazy_rules: bool,
     track_ancestor_filter: bool,
     /// A declaration seen in this pass calls sibling-index() or sibling-count().
@@ -725,6 +753,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             next_equiv: 2,
             doc_state_mask,
             doc_bloom,
+            current_depth: 0,
+            has_scopes: !index.scopes.is_empty(),
             has_lazy_rules: index.has_lazy_rules,
             track_ancestor_filter: index.track_ancestor_filter,
             saw_sibling_value,
@@ -744,9 +774,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         env
     }
 
-    /// Pushes one matched rule's declarations, keyed by origin, layer and specificity.
+    /// Pushes one matched rule's declarations, keyed by origin, layer, specificity and hops.
     #[inline]
-    fn push_rule_winners(&mut self, index: &RuleIndex, rule_idx: usize) {
+    fn push_rule_winners(&mut self, index: &RuleIndex, rule_idx: usize, hops: u16) {
         let Some(meta) = index.rule_meta.get(rule_idx) else {
             return;
         };
@@ -776,6 +806,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             meta.origin,
             false,
             meta.layer_rank,
+            hops,
             specificity,
             meta.source_order,
         );
@@ -783,6 +814,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             meta.origin,
             true,
             meta.layer_rank,
+            hops,
             specificity,
             meta.source_order,
         );
@@ -862,21 +894,31 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     fn walk_stack(&mut self, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) -> usize {
         let mut visited = 0usize;
+        let has_scopes = self.has_scopes;
         let has_sibling_cond = self.index.has_sibling_cond;
         while let Some(frame) = stack.last_mut() {
             let Some(node) = frame.next else {
-                stack.pop();
+                if let Some(popped) = stack.pop() {
+                    self.pop_scopes_to(popped.scope_undo_len);
+                }
                 continue;
             };
+            if has_scopes {
+                self.pop_scopes_to(frame.scope_undo_len);
+                frame.scope_undo_len = self.cache.scope_undo.len();
+            }
             let is_element = self.dom.is_element(node);
+            let in_shadow_tree = frame.in_shadow_tree;
             if is_element {
                 frame.elem_index = frame.elem_index.saturating_add(1);
             }
-            let sibling_bloom = frame.sibling_bloom;
+            let (depth, filter, sibling_bloom) = (frame.depth, frame.filter, frame.sibling_bloom);
             let known_siblings =
                 (frame.elem_count > 0).then_some((frame.elem_index, frame.elem_count));
+            let pushed =
+                has_scopes && is_element && self.enter_scopes(node, depth, filter, in_shadow_tree);
             let frame_index = stack.len() - 1;
-            let bloom = self.visit_node(node, stack, styles, sibling_bloom, known_siblings);
+            let bloom = self.visit_node(node, stack, styles, pushed, sibling_bloom, known_siblings);
             let dom = self.dom;
             if let Some(frame) = stack.get_mut(frame_index) {
                 if has_sibling_cond {
@@ -900,6 +942,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         node: NodeId,
         stack: &mut Vec<Frame>,
         styles: &mut DocumentStyles,
+        node_pushed_scope: bool,
         sib_bloom: AncestorFilter,
         known_siblings: Option<(u32, u32)>,
     ) -> AncestorFilter {
@@ -907,16 +950,28 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return AncestorFilter::new();
         };
         let parent_structural = frame.parent_structural;
-        let (parent_style, parent_equiv, parent_flex_grid, filter, anc_structural, in_shadow_tree) = (
+        let (
+            parent_style,
+            parent_equiv,
+            parent_flex_grid,
+            filter,
+            depth,
+            anc_structural,
+            in_shadow_tree,
+        ) = (
             frame.parent_style,
             frame.parent_equiv,
             frame.parent_flex_grid,
             frame.filter,
+            frame.depth,
             frame.anc_structural,
             frame.in_shadow_tree,
         );
         if !self.dom.is_element(node) {
             return self.visit_non_element(node, stack, styles);
+        }
+        if self.has_scopes {
+            self.begin_scoped_node(node, depth);
         }
         let raw_state = self.dom.element_state(node);
         // Visited links match and share work as plain links.
@@ -941,7 +996,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             0
         };
-        let scoped = is_document_root;
+        let scoped = is_document_root || node_pushed_scope;
         let has_referenced_id = class_scan.referenced_id;
         if attr_scan.has_sibling {
             self.saw_sibling_value = true;
@@ -1040,6 +1095,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .parent(node)
                 .is_some_and(|p| self.dom.is_element(p));
             let in_shadow_tree = parent_in_shadow || enters_shadow;
+            if enters_shadow && self.has_scopes {
+                self.clear_scopes();
+            }
+            let undo_len = self.cache.scope_undo.len();
             let (filter, anc_structural) = if enters_shadow {
                 (AncestorFilter::new(), false)
             } else {
@@ -1053,6 +1112,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 filter,
                 child,
                 depth + 1,
+                undo_len,
                 anc_structural,
                 false,
                 count_element_siblings(self.dom, child),
@@ -1089,6 +1149,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             || class_scan.triggers_anc_structural
             || (!self.index.structural_ancestor_masks.is_empty()
                 && self.ancestor_triggers_structural(child_filter));
+        let undo_len = self.cache.scope_undo.len();
         let child_flex_grid = flex_grid_for_child(&styles.pool, style, parent_flex_grid);
         push_frame(
             stack,
@@ -1098,11 +1159,20 @@ impl<'a, D: DomView> Resolver<'a, D> {
             child_filter,
             child,
             depth + 1,
+            undo_len,
             child_anc_structural,
             class_scan.triggers_parent_structural,
             count_element_siblings(self.dom, child),
             in_shadow_tree,
         );
+    }
+
+    /// Starts scope tracking for an element; cold, scoped rules are rare.
+    #[cold]
+    #[inline(never)]
+    fn begin_scoped_node(&mut self, node: NodeId, depth: u32) {
+        self.current_depth = depth;
+        self.set_path_node(node, depth);
     }
 
     /// Language hash for `:lang()` matching; called only when a sheet uses it.
@@ -1500,6 +1570,225 @@ impl<'a, D: DomView> Resolver<'a, D> {
             )
     }
 
+    fn set_path_node(&mut self, node: NodeId, depth: u32) {
+        let index = depth as usize;
+        if self.cache.node_path.len() <= index {
+            self.cache.node_path.resize(index + 1, node);
+        }
+        if let Some(slot) = self.cache.node_path.get_mut(index) {
+            *slot = node;
+        }
+    }
+
+    fn pop_scopes_to(&mut self, target: usize) {
+        let RestyleCache {
+            scope_stacks,
+            scope_undo,
+            scope_disabled,
+            ..
+        } = &mut self.cache;
+        for undo in scope_undo.drain(target.min(scope_undo.len())..).rev() {
+            let Some(stack) = scope_stacks.get_mut(undo.sid as usize) else {
+                continue;
+            };
+            if undo.pushed {
+                stack.pop();
+            }
+            if undo.disabled > 0 {
+                let kept = scope_disabled.len().saturating_sub(undo.disabled as usize);
+                stack.extend(scope_disabled.drain(kept..));
+                if !stack.is_sorted() {
+                    shell_sort(stack);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_scopes(&mut self) {
+        let RestyleCache {
+            scope_stacks,
+            scope_undo,
+            scope_disabled,
+            ..
+        } = &mut self.cache;
+        for (sid, stack) in scope_stacks.iter_mut().enumerate() {
+            if stack.is_empty() {
+                continue;
+            }
+            let count = stack.len() as u32;
+            scope_disabled.extend(stack.iter().copied());
+            stack.clear();
+            scope_undo.push(ScopeUndo {
+                sid: sid as u32,
+                disabled: count,
+                pushed: false,
+            });
+        }
+    }
+
+    /// Takes the roots that `node` limits off the scope's stack and returns how many.
+    fn disable_limited_roots(
+        &mut self,
+        sid: usize,
+        node: NodeId,
+        scope: &ScopeDef,
+        filter: AncestorFilter,
+    ) -> u32 {
+        let Some(limit) = scope.limit.as_ref() else {
+            return 0;
+        };
+        let has_roots = self
+            .cache
+            .scope_stacks
+            .get(sid)
+            .is_some_and(|s| !s.is_empty());
+        if !has_roots || !self.scope_bloom_may_match(scope.limit_bloom_mask) {
+            return 0;
+        }
+        let uses_scope = selectors_use_scope(&limit.selectors);
+        let index = self.index;
+        let dom = self.dom;
+        let quirks = self.quirks;
+        let limits_all = !uses_scope
+            && scope.limit_matcher.as_ref().is_some_and(|matcher| {
+                index.matches_scope_matcher(dom, node, matcher, quirks, &mut self.match_cache)
+            });
+        if !uses_scope && !limits_all {
+            return 0;
+        }
+        let before = self
+            .cache
+            .scope_stacks
+            .get(sid)
+            .map_or(0, |stack| stack.len());
+        let Some(slot) = self.cache.scope_stacks.get_mut(sid) else {
+            return 0;
+        };
+        let mut stack = std::mem::take(slot);
+        let mut disabled = std::mem::take(&mut self.cache.scope_disabled);
+        stack.retain(|root| {
+            let limited = limits_all || self.scope_limit_matches_at(node, scope, filter, *root);
+            if limited {
+                disabled.push(*root);
+            }
+            !limited
+        });
+        let count = before - stack.len();
+        self.cache.scope_disabled = disabled;
+        if let Some(slot) = self.cache.scope_stacks.get_mut(sid) {
+            *slot = stack;
+        }
+        count as u32
+    }
+
+    #[inline(never)]
+    fn enter_scopes(
+        &mut self,
+        node: NodeId,
+        depth: u32,
+        filter: AncestorFilter,
+        in_shadow_tree: bool,
+    ) -> bool {
+        if in_shadow_tree || self.cache.scope_stacks.is_empty() {
+            return false;
+        }
+        let index = self.index;
+        let dom = self.dom;
+        let quirks = self.quirks;
+        let mut candidates = std::mem::take(&mut self.cache.scope_candidates);
+        candidates.clear();
+        let buckets = &index.scope_buckets;
+        let atoms = &index.atoms;
+        if let Some(tag) = dom.tag_name(node) {
+            with_ascii_lower(tag, |lower| {
+                extend_bucket(&mut candidates, buckets.rules_for_tag(atoms, lower));
+            });
+        }
+        if let Some(id) = dom.id_str(node) {
+            extend_bucket(&mut candidates, buckets.rules_for_id(atoms, id));
+        }
+        dom.for_each_class(node, &mut |class| {
+            extend_bucket(&mut candidates, buckets.rules_for_class(atoms, class));
+        });
+        extend_bucket(&mut candidates, buckets.universal_rules());
+        // An outer scope has a lower id and must be entered before the scopes inside it.
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut pushed = false;
+        for &sid in &candidates {
+            let Some(scope) = index.scopes.get(sid as usize) else {
+                continue;
+            };
+            if self
+                .cache
+                .scope_stacks
+                .get(sid as usize)
+                .is_some_and(|stack| stack.last() == Some(&depth))
+            {
+                continue;
+            }
+            if scope.parent.is_some_and(|parent| {
+                self.cache
+                    .scope_stacks
+                    .get(parent as usize)
+                    .is_none_or(|stack| stack.is_empty())
+            }) {
+                continue;
+            }
+            let disabled = self.disable_limited_roots(sid as usize, node, scope, filter);
+            let bloom_ok = self.scope_bloom_may_match(scope.root_bloom_mask);
+            let rooted = bloom_ok
+                && index.matches_scope_matcher(
+                    dom,
+                    node,
+                    &scope.root_matcher,
+                    quirks,
+                    &mut self.match_cache,
+                );
+            if rooted {
+                if let Some(stack) = self.cache.scope_stacks.get_mut(sid as usize) {
+                    stack.push(depth);
+                }
+            }
+            if disabled > 0 || rooted {
+                // A disabled root changes matches below as much as a new one, so both end sharing.
+                pushed = true;
+                self.cache.scope_undo.push(ScopeUndo {
+                    sid,
+                    disabled,
+                    pushed: rooted,
+                });
+            }
+        }
+        self.cache.scope_candidates = candidates;
+        pushed
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_limit_matches_at(
+        &mut self,
+        node: NodeId,
+        scope: &ScopeDef,
+        filter: AncestorFilter,
+        root_depth: u32,
+    ) -> bool {
+        let Some(root) = self.cache.node_path.get(root_depth as usize).copied() else {
+            return false;
+        };
+        let Some(limit) = scope.limit.as_ref() else {
+            return false;
+        };
+        let dom = self.dom;
+        matches_scope_list(dom, node, limit, filter, Some(root), &mut self.match_cache)
+    }
+
+    fn scope_bloom_may_match(&self, mask: [u64; 2]) -> bool {
+        self.doc_bloom.is_none_or(|bloom| bloom.matches_mask(mask))
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn resolve_uncached(
@@ -1640,28 +1929,39 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 loaded = Some(rule);
             }
             if !PSEUDO && flags & RuleFilter::TRIVIAL != 0 && !quirks {
-                self.cache.matched.push(idx);
+                self.cache.matched.push((idx, UNSCOPED_HOPS));
                 continue;
             }
             let Some(rule) = loaded.or_else(|| rules.get(rule_idx)) else {
                 continue;
             };
-            if !matches_selector_presence_checked(
-                self.dom,
-                node,
-                &rule.selector,
-                &ctx,
-                &mut self.match_cache,
-            ) {
-                continue;
-            }
-            self.cache.matched.push(idx);
+            let hops = if PSEUDO || flags & RuleFilter::SCOPED != 0 {
+                let Some(meta) = rule_meta.get(rule_idx) else {
+                    continue;
+                };
+                match self.match_rule_selector(node, rule, meta, &ctx) {
+                    Some(hops) => hops,
+                    None => continue,
+                }
+            } else {
+                if !matches_selector_presence_checked(
+                    self.dom,
+                    node,
+                    &rule.selector,
+                    &ctx,
+                    &mut self.match_cache,
+                ) {
+                    continue;
+                }
+                UNSCOPED_HOPS
+            };
+            self.cache.matched.push((idx, hops));
         }
         self.cache.candidates = candidates;
         canonical_matched(&mut self.cache.matched);
         if PSEUDO
             && require_content
-            && !self.cache.matched.iter().any(|&idx| {
+            && !self.cache.matched.iter().any(|&(idx, _)| {
                 rule_meta
                     .get(idx as usize)
                     .is_some_and(|meta| meta.has_content_decl())
@@ -1689,7 +1989,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if self.has_lazy_rules {
             let mut pos = 0;
             while pos < match_count {
-                let Some(&idx) = self.cache.matched.get(pos) else {
+                let Some(&(idx, _)) = self.cache.matched.get(pos) else {
                     break;
                 };
                 pos += 1;
@@ -1700,11 +2000,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.cache.winners.clear();
         let mut pos = 0;
         while pos < match_count {
-            let Some(&idx) = self.cache.matched.get(pos) else {
+            let Some(&(idx, hops)) = self.cache.matched.get(pos) else {
                 break;
             };
             pos += 1;
-            self.push_rule_winners(index, idx as usize);
+            self.push_rule_winners(index, idx as usize, hops);
         }
         if PSEUDO && self.cache.winners.is_empty() {
             return None;
@@ -1787,6 +2087,118 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.cache.decl_arena.shrink_to(INLINE_ARENA_CAP);
         }
         self.cache.custom_atoms = CustomAtoms::default();
+    }
+
+    fn scope_parents_active(&self, sid: u32) -> bool {
+        let mut parent = self
+            .index
+            .scopes
+            .get(sid as usize)
+            .and_then(|scope| scope.parent);
+        while let Some(pid) = parent {
+            if self
+                .cache
+                .scope_stacks
+                .get(pid as usize)
+                .is_none_or(|stack| stack.is_empty())
+            {
+                return false;
+            }
+            parent = self
+                .index
+                .scopes
+                .get(pid as usize)
+                .and_then(|scope| scope.parent);
+        }
+        true
+    }
+
+    /// `rule_passes_presence_with` already checked this rule against the same document masks.
+    #[inline(never)]
+    fn match_rule_selector(
+        &mut self,
+        node: NodeId,
+        rule: &IndexedRule,
+        meta: &RuleMeta,
+        ctx: &MatchContext,
+    ) -> Option<u16> {
+        if let Some(sid) = meta.scope_id() {
+            if !self.scope_parents_active(sid) {
+                return None;
+            }
+            let stack = self
+                .cache
+                .scope_stacks
+                .get(sid as usize)
+                .map_or(&[][..], |stack| stack.as_slice());
+            let mut scoped = ctx.clone();
+            if !meta.uses_scope() {
+                let entry = *stack.last()?;
+                let root = self.cache.node_path.get(entry as usize).copied()?;
+                let hops = self
+                    .current_depth
+                    .saturating_sub(entry)
+                    .min(u32::from(u16::MAX - 1)) as u16;
+                scoped.scope_root = Some(root);
+                return matches_selector_presence_checked(
+                    self.dom,
+                    node,
+                    &rule.selector,
+                    &scoped,
+                    &mut self.match_cache,
+                )
+                .then_some(hops);
+            }
+            if stack.len() > 1
+                && !subject_can_match(self.dom, node, &rule.selector, ctx, &mut self.match_cache)
+            {
+                return None;
+            }
+            let ops = &rule.selector.ops;
+            let scope_descendant = stack.len() > 1
+                && matches!(ops.last(), Some(SelectorOp::Pseudo(PseudoClass::Scope)))
+                && matches!(
+                    ops.get(ops.len().wrapping_sub(2)),
+                    Some(SelectorOp::Combinator(Combinator::Descendant))
+                )
+                && !ops_refer_to_scope(&ops[..ops.len().saturating_sub(2)]);
+            if scope_descendant {
+                let root = self.cache.node_path.get(stack[0] as usize).copied()?;
+                scoped.scope_root = Some(root);
+                if !matches_selector_presence_checked(
+                    self.dom,
+                    node,
+                    &rule.selector,
+                    &scoped,
+                    &mut self.match_cache,
+                ) {
+                    return None;
+                }
+            }
+            for &entry in stack.iter().rev() {
+                let Some(root) = self.cache.node_path.get(entry as usize).copied() else {
+                    continue;
+                };
+                let hops = self
+                    .current_depth
+                    .saturating_sub(entry)
+                    .min(u32::from(u16::MAX - 1)) as u16;
+                scoped.scope_root = Some(root);
+                if matches_selector_presence_checked(
+                    self.dom,
+                    node,
+                    &rule.selector,
+                    &scoped,
+                    &mut self.match_cache,
+                ) {
+                    return Some(hops);
+                }
+            }
+            return None;
+        }
+        let selector = &rule.selector;
+        matches_selector_presence_checked(self.dom, node, selector, ctx, &mut self.match_cache)
+            .then_some(UNSCOPED_HOPS)
     }
 
     #[cold]
@@ -1953,6 +2365,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
 type Candidates = Vec<u32>;
 
+/// Scoped rules count hops down from their root; unscoped rules have infinite distance.
+const UNSCOPED_HOPS: u16 = u16::MAX;
+
+/// Restores a scope stack when the walk leaves the element that changed it.
+#[derive(Clone, Copy)]
+struct ScopeUndo {
+    sid: u32,
+    disabled: u32,
+    pushed: bool,
+}
+
 /// Winner buffer capacity kept between elements; one huge element frees the rest.
 const WINNERS_CAP: usize = 512;
 
@@ -2044,10 +2467,11 @@ fn cache_caps(node_count: usize, author_rules: usize, has_pseudo_rules: bool) ->
     }
 }
 
-fn matched_hash(seed: u64, matched: &[u32]) -> u64 {
+fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {
     let mut hash = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    for &idx in matched {
+    for &(idx, hops) in matched {
         hash = (hash ^ u64::from(idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash = (hash ^ u64::from(hops)).wrapping_mul(0x94D0_49BB_1331_11EB);
     }
     hash ^ (hash >> 32)
 }
@@ -2056,7 +2480,7 @@ fn post_match_hash(
     parent_style: StyleId,
     parent_flex_grid: bool,
     inline_hash: u64,
-    matched: &[u32],
+    matched: &[(u32, u16)],
 ) -> u64 {
     let seed = u64::from(parent_style.0).rotate_left(32)
         ^ inline_hash
@@ -2272,7 +2696,7 @@ fn apply_shared_pseudos(styles: &mut DocumentStyles, node: NodeId, entry: &Share
 }
 
 fn simple_key(origin: Origin, important: bool, order: u32) -> CascadeKey {
-    CascadeKey::new(origin, important, 0, Specificity::ZERO, order)
+    CascadeKey::new(origin, important, 0, 0, Specificity::ZERO, order)
 }
 
 fn push_winner(out: &mut Vec<WinnerEntry>, key: CascadeKey, src: u32, decl: &IndexedDecl) {
@@ -2621,11 +3045,11 @@ fn shell_sort<T: Ord + Copy>(slice: &mut [T]) {
 
 /// Canonical matched order: ascending rule index with duplicates removed, so the post-match
 /// cache key and the winner order do not depend on the bucket visit order.
-fn canonical_matched(matched: &mut Vec<u32>) {
-    if !matched.is_sorted() {
+fn canonical_matched(matched: &mut Vec<(u32, u16)>) {
+    if !matched.is_sorted_by_key(|entry| entry.0) {
         shell_sort(matched);
     }
-    matched.dedup();
+    matched.dedup_by_key(|entry| entry.0);
 }
 
 fn extend_bucket(out: &mut Candidates, bucket: &[u32]) {
@@ -2685,6 +3109,33 @@ fn has_element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool
         current = step(sibling);
     }
     false
+}
+
+fn matches_scope_list<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: &SelectorList,
+    filter: AncestorFilter,
+    scope_root: Option<NodeId>,
+    cache: &mut MatchCache,
+) -> bool {
+    let plain = list
+        .selectors
+        .iter()
+        .all(|selector| !selector.flags.has_attrs);
+    let ctx = MatchContext {
+        scope_root,
+        ancestor_filter: plain.then_some(filter),
+        document_sheet: true,
+        ..MatchContext::default()
+    };
+    matches_selector_list_with_cache(dom, node, list, &ctx, cache)
+}
+
+fn selectors_use_scope(selectors: &[CompiledSelector]) -> bool {
+    selectors
+        .iter()
+        .any(|selector| selector.flags.refers_to_scope)
 }
 
 fn is_ancestor_class(index: &RuleIndex, class: &str) -> bool {
@@ -3041,7 +3492,7 @@ mod tests {
     }
 
     #[test]
-    fn origins_layers_and_conditions() {
+    fn origins_layers_scope_and_conditions() {
         let mut dom = TestDom::new();
         let root = dom.root();
         let plain = element(&mut dom, root, "div", &[]);
@@ -3076,6 +3527,18 @@ mod tests {
                          @layer theme { div { display: flex !important } }";
         let styles = resolve(&dom, "", &[important]);
         assert_eq!(computed(&styles, plain).display, DisplayMode::Grid);
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let span = element(&mut dom, inner, "span", &[]);
+        let scoped = "@scope (.outer) { span { display: block } } \
+                      @scope (.inner) { span { display: flex } }";
+        let styles = resolve(&dom, "", &[scoped]);
+        assert_eq!(computed(&styles, span).display, DisplayMode::Flex);
+        let limited = "@scope (.outer) to (.inner) { span { display: grid } }";
+        assert_eq!(
+            computed(&resolve(&dom, "", &[limited]), span).display,
+            DisplayMode::Inline
+        );
         let css = "@media (min-width: 1000px) { div { display: flex } } \
                    @media (prefers-color-scheme: dark) { div { color: rgb(255, 255, 255) } } \
                    @supports (display: grid) { div { width: 10px } }";
@@ -3315,11 +3778,14 @@ mod tests {
         for css in [
             ".b:not(:host) { color: rgb(255, 0, 0) }",
             ":is(:host, .b) { color: rgb(255, 0, 0) }",
+            "@scope (:is(:host, .dark, .light)) { .b { color: rgb(255, 0, 0) } }",
         ] {
             let styles = resolve(&dom, "", &[css]);
             assert_eq!(color_of(&styles, a), red, "{css}");
             assert_eq!(color_of(&styles, b), red, "{css}");
         }
+        let css = "@scope (:host) { :scope { color: rgb(255, 0, 0) } }";
+        assert_eq!(color_of(&resolve(&dom, "", &[css]), a), Rgba8::BLACK);
     }
 
     #[test]
@@ -3336,6 +3802,66 @@ mod tests {
                          @layer mid { .x { color: rgb(0, 0, 255); } } \
                          @layer a.b { .x { color: rgb(0, 128, 0); } }";
         assert_eq!(color_of(&resolve(&dom, "", &[dot_alias]), x), green);
+    }
+
+    #[test]
+    fn scope_specificity_precedes_proximity() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let blue = Rgba8::rgba(0, 0, 255, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let inside = element(&mut dom, card, "span", &[("id", "x")]);
+        let outside = element(&mut dom, root, "span", &[("id", "x")]);
+        let css = "@scope (.card) { #x { color: rgb(255, 0, 0); } } \
+                   span { color: rgb(0, 0, 255); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, inside), red);
+        assert_eq!(color_of(&styles, outside), blue);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(&mut dom, card, "span", &[]);
+        let css = "@scope (.card) { span { color: rgb(255, 0, 0); } } \
+                   span { color: rgb(0, 0, 255); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, child), red);
+    }
+
+    #[test]
+    fn scope_donut_and_scope_limit_use_active_root() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "card")]);
+        let p_outer = element(&mut dom, outer, "p", &[]);
+        let inner = element(&mut dom, outer, "div", &[("class", "card")]);
+        let p_inner = element(&mut dom, inner, "p", &[]);
+        let outside = element(&mut dom, root, "p", &[]);
+        let css = "@scope (.card) to (.card) { p { color: rgb(255, 0, 0); } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, p_outer), red);
+        assert_eq!(color_of(&styles, p_inner), red);
+        assert_eq!(color_of(&styles, outside), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let stop = element(&mut dom, card, "div", &[("class", "stop")]);
+        let stopped_p = element(&mut dom, stop, "p", &[]);
+        let deep = element(&mut dom, card, "div", &[]);
+        let deep_p = element(&mut dom, deep, "p", &[]);
+        let css = "@scope (.card) to (:scope > .stop) { p { color: rgb(255, 0, 0); } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, stopped_p), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, deep_p), red);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "card")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "card")]);
+        let stop = element(&mut dom, inner, "div", &[("class", "stop")]);
+        let stopped = element(&mut dom, stop, "p", &[]);
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, stopped), red);
     }
 
     #[test]
@@ -3553,7 +4079,7 @@ mod tests {
         let mut dom = TestDom::new();
         let root = dom.root();
         let node = element(&mut dom, root, "p", &[]);
-        let matched = [1u32];
+        let matched = [(1u32, 2u16)];
         let mut post = MatchTable::default();
         post.prepare(4);
         let mut pseudo = MatchTable::default();
@@ -3611,7 +4137,7 @@ mod tests {
         let len = resolver.cache.equiv_cache.len();
         reset_cache_slots(&mut resolver.cache.equiv_cache, len, None);
         assert_eq!(resolver.equiv_for(node, &key, StyleId::INITIAL), first + 1);
-        let matched: &[u32] = &[];
+        let matched: &[(u32, u16)] = &[];
         let match_key = MatchKey {
             hash: 0,
             extra: 0,
@@ -3748,6 +4274,72 @@ mod tests {
     }
 
     #[test]
+    fn nested_scope_requires_enclosing_scope_root() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let inner = element(&mut dom, root, "div", &[("class", "inner")]);
+        let p = element(&mut dom, inner, "p", &[]);
+        let css = "@scope (.outer) { @scope (.inner) { p { color: rgb(255, 0, 0); } } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, p), Rgba8::BLACK);
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let inner2 = element(&mut dom, outer, "div", &[("class", "inner")]);
+        let p2 = element(&mut dom, inner2, "p", &[]);
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, p2), Rgba8::rgba(255, 0, 0, 255));
+    }
+
+    #[test]
+    fn scope_selectors_are_relative_to_scope_root() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let scope_root = element(&mut dom, root, "div", &[("class", "m")]);
+        let child = element(&mut dom, scope_root, "div", &[]);
+        let outer = element(&mut dom, root, "div", &[("class", "n")]);
+        let inner_root = element(&mut dom, outer, "div", &[("class", "n")]);
+        let inner_child = element(&mut dom, inner_root, "div", &[]);
+        let s_root = element(&mut dom, root, "div", &[("class", "s")]);
+        let a_root = element(&mut dom, root, "div", &[("class", "a")]);
+        let css = "@scope (.m) { div { margin-top: 1px } } \
+                   @scope (.n) { div { margin-top: 2px } } \
+                   @scope (.s) { :scope { margin-top: 3px } } \
+                   @scope (.a) { & { margin-top: 4px } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            computed(&styles, scope_root).margin[0],
+            LengthPctAuto::Px(0.0)
+        );
+        assert_eq!(computed(&styles, child).margin[0], LengthPctAuto::Px(1.0));
+        assert_eq!(
+            computed(&styles, inner_root).margin[0],
+            LengthPctAuto::Px(2.0)
+        );
+        assert_eq!(
+            computed(&styles, inner_child).margin[0],
+            LengthPctAuto::Px(2.0)
+        );
+        assert_eq!(computed(&styles, s_root).margin[0], LengthPctAuto::Px(3.0));
+        assert_eq!(computed(&styles, a_root).margin[0], LengthPctAuto::Px(4.0));
+    }
+
+    #[test]
+    fn scope_limit_blocks_outer_roots_but_not_new_inner_root() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let m1 = element(&mut dom, root, "div", &[("class", "m")]);
+        let stop1 = element(&mut dom, m1, "div", &[("class", "stop")]);
+        let b1 = element(&mut dom, stop1, "b", &[]);
+        let m2 = element(&mut dom, root, "div", &[("class", "m")]);
+        let stop2 = element(&mut dom, m2, "div", &[("class", "stop")]);
+        let m3 = element(&mut dom, stop2, "div", &[("class", "m")]);
+        let b2 = element(&mut dom, m3, "b", &[]);
+        let css = "@scope (.m) to (.stop) { b { margin-top: 1px } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, b1).margin[0], LengthPctAuto::Px(0.0));
+        assert_eq!(computed(&styles, b2).margin[0], LengthPctAuto::Px(1.0));
+    }
+
+    #[test]
     fn empty_var_substitution_is_unset_but_custom_property_stays_empty() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -3849,15 +4441,15 @@ mod tests {
 
     #[test]
     fn canonical_matched_sorts_and_dedups_rule_indexes() {
-        let mixed_items = [7u32, 2, 7, 5];
-        let mut mixed: Vec<u32> = mixed_items.into_iter().collect();
+        let mixed_items = [(7u32, 0u16), (2, 1), (7, 0), (5, 2)];
+        let mut mixed: Vec<(u32, u16)> = mixed_items.into_iter().collect();
         canonical_matched(&mut mixed);
-        assert_eq!(mixed.as_slice(), &[2u32, 5, 7][..]);
-        let ascending_items = [1u32, 1, 3];
-        let mut ascending: Vec<u32> = ascending_items.into_iter().collect();
+        assert_eq!(mixed.as_slice(), &[(2u32, 1u16), (5, 2), (7, 0)][..]);
+        let ascending_items = [(1u32, 0u16), (1, 0), (3, 2)];
+        let mut ascending: Vec<(u32, u16)> = ascending_items.into_iter().collect();
         canonical_matched(&mut ascending);
-        assert_eq!(ascending.as_slice(), &[1u32, 3][..]);
-        let mut empty: Vec<u32> = Vec::new();
+        assert_eq!(ascending.as_slice(), &[(1u32, 0u16), (3, 2)][..]);
+        let mut empty: Vec<(u32, u16)> = Vec::new();
         canonical_matched(&mut empty);
         assert!(empty.is_empty());
     }
@@ -4516,6 +5108,101 @@ mod tests {
     }
 
     #[test]
+    fn scope_walk_is_linear_and_matches_nested_limits() {
+        let measure = |h: usize| -> usize {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            element(&mut dom, root, "div", &[("class", "b")]);
+            let mut cur = root;
+            for _ in 0..h {
+                cur = element(&mut dom, cur, "div", &[("class", "a")]);
+            }
+            let view = CountDom::new(dom);
+            let css = "@scope (.a) to (.b) { .x { color: red } }";
+            let _ = resolve_document(
+                &view,
+                &DefaultMediaEnv::default(),
+                &DefaultFontMetrics,
+                &SandConfig::default(),
+                &[css],
+            );
+            view.class_scans.get()
+        };
+        let s1 = measure(200);
+        let s2 = measure(400);
+        assert!(s2 * 10 <= s1 * 23, "s1={s1}, s2={s2}");
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "a")]);
+        let inner = element(&mut dom, outer, "div", &[("class", "a")]);
+        let hit = element(&mut dom, inner, "span", &[("class", "x")]);
+        let limit = element(&mut dom, inner, "div", &[("class", "b")]);
+        let blocked = element(&mut dom, limit, "span", &[("class", "x")]);
+        let styles = resolve(
+            &dom,
+            "",
+            &["@scope (.a) to (.b) { .x { color: rgb(1, 2, 3) } }"],
+        );
+        assert_eq!(color_of(&styles, hit), Rgba8::rgba(1, 2, 3, 255));
+        assert_ne!(color_of(&styles, blocked), Rgba8::rgba(1, 2, 3, 255));
+    }
+
+    #[test]
+    fn scope_lookup_finds_limits_and_enters_outer_scopes_first() {
+        let css = "@scope (.a) to (.end) { span { color: rgb(1, 2, 3); } } \
+                   @scope (.out) { @scope (.in) { i { color: rgb(4, 5, 6); } } }";
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "a")]);
+        let inside = element(&mut dom, outer, "span", &[]);
+        let end = element(&mut dom, outer, "div", &[("class", "end")]);
+        let limited = element(&mut dom, end, "span", &[]);
+        let both = element(&mut dom, root, "div", &[("class", "in out")]);
+        let nested = element(&mut dom, both, "i", &[]);
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, inside), Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(color_of(&styles, limited), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, nested), Rgba8::rgba(4, 5, 6, 255));
+    }
+
+    #[test]
+    fn scope_lookup_indexes_roots_and_prunes_descendant_trials() {
+        let build = |scopes: usize, depth: usize| -> (usize, usize, bool) {
+            let mut css = String::from("@scope (.s) { :scope .y .x { color: rgb(255, 0, 0); } }");
+            for i in 0..scopes {
+                css.push_str(&format!(
+                    "@scope (.t{i}) {{ .z {{ color: rgb(0, 0, 255); }} }}"
+                ));
+            }
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let top = element(&mut dom, root, "div", &[("class", "y")]);
+            let mut cur = top;
+            for _ in 0..depth {
+                cur = element(&mut dom, cur, "div", &[("class", "s x")]);
+            }
+            let view = CountDom::new(dom);
+            let styles = resolve_whole(&view, &css);
+            (
+                view.class_scans.get(),
+                view.parents.get(),
+                color_of(&styles, cur) == Rgba8::BLACK,
+            )
+        };
+        let (c0, p40, black) = build(0, 40);
+        let (c20, _, _) = build(20, 40);
+        let (_, p80, _) = build(0, 80);
+        assert!(
+            black && c20 <= c0 + 40,
+            "scope scan not indexed: {c0} -> {c20}"
+        );
+        assert!(
+            p80 <= p40 * 5,
+            "descendant scope trials not pruned: {p40} -> {p80}"
+        );
+    }
+
+    #[test]
     fn visited_state_does_not_change_rule_work() {
         let css: String = (0..100)
             .map(|i| format!(".c:visited {{ width: {i}px }}"))
@@ -4536,6 +5223,35 @@ mod tests {
             view.has_class_calls.get()
         };
         assert_eq!(work(ElementState::LINK), work(ElementState::VISITED));
+    }
+
+    fn resolve_whole<D: DomView>(view: &D, css: &str) -> DocumentStyles {
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let mut resolver = Resolver::new_with_presence(
+            view,
+            &index,
+            &config.limits,
+            resolve_env(&media, &DefaultFontMetrics),
+            view.is_quirks_mode(),
+            scan_doc_presence(view),
+        );
+        resolver.resolve_whole_document(view.node_count(), view.root())
+    }
+
+    #[test]
+    fn scope_matching_keeps_its_result_on_a_deep_chain() {
+        let mut dom = TestDom::new();
+        let mut cur = dom.root();
+        for _ in 0..120 {
+            cur = element(&mut dom, cur, "div", &[("class", "a")]);
+        }
+        let hit = element(&mut dom, cur, "div", &[("class", "a")]);
+        let view = CountDom::new(dom);
+        let css = "@scope (.a) { :scope:not(.a) div { color: red } }";
+        let styles = resolve_whole(&view, css);
+        assert_eq!(color_of(&styles, hit), Rgba8::BLACK);
     }
 
     #[test]
@@ -4774,6 +5490,33 @@ mod tests {
     }
 
     #[test]
+    fn ua_scope_does_not_cross_shadow_root() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let outer = element(&mut inner, root, "div", &[]);
+        let host = element(&mut inner, outer, "x-host", &[]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let shadow_child = inner.create_element("span");
+        inner.append_child(shadow_root, shadow_child);
+        let light_child = element(&mut inner, outer, "span", &[]);
+        let view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child,
+            light_child,
+        };
+        let ua = "@scope (div) { span { width: 50px } }";
+        let styles = resolve_shadow(&view, ua, &[]);
+        assert_eq!(computed(&styles, shadow_child).width, LengthPctAuto::Auto);
+        assert_eq!(
+            computed(&styles, light_child).width,
+            LengthPctAuto::Px(50.0)
+        );
+    }
+
+    #[test]
     fn has_does_not_descend_into_a_shadow_root() {
         let mut inner = TestDom::new();
         let root = inner.root();
@@ -4910,6 +5653,42 @@ mod tests {
                 .attr_tests_for_name("data-x")
                 .expect("attr tests")
                 .by_value
+        );
+    }
+    #[test]
+    fn scoped_rule_matching_stays_linear_in_nesting_depth() {
+        let config = SandConfig::default();
+        let css =
+            "@scope (.r) { .a.b { color: rgb(255, 0, 0); } } div:nth-child(n) { width: 1px; }";
+        let index = build_rule_index("", &[css], &DefaultMediaEnv::default(), &config.limits);
+        let work = |n: usize| -> (usize, bool) {
+            let mut dom = TestDom::new();
+            let mut cur = dom.root();
+            for _ in 0..n {
+                cur = element(&mut dom, cur, "div", &[("class", "r")]);
+            }
+            for _ in 0..n.saturating_sub(1) {
+                element(&mut dom, cur, "div", &[("class", "a")]);
+            }
+            let hit = element(&mut dom, cur, "div", &[("class", "a b")]);
+            let view = CountDom::new(dom);
+            let styles = resolve_document_with_index(
+                &view,
+                &index,
+                &DefaultMediaEnv::default(),
+                &DefaultFontMetrics,
+                &config,
+            );
+            (
+                view.has_class_calls.get(),
+                color_of(&styles, hit) == Rgba8::rgba(255, 0, 0, 255),
+            )
+        };
+        let (c1, m1) = work(64);
+        let (c2, m2) = work(128);
+        assert!(
+            m1 && m2 && c2 <= c1 * 3,
+            "quadratic @scope matching: n=64 -> {c1}, n=128 -> {c2}"
         );
     }
 }

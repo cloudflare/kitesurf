@@ -19,6 +19,7 @@ mod tests;
 pub use matcher::{
     matches_selector, matches_selector_list, matches_selector_with_has_cache, MatchCache,
 };
+pub(crate) use matcher::matches_selector_list_with_cache;
 pub use parser::parse_selector_list;
 pub(crate) use parser::{
     ancestor_mask, parse_selector_list_nesting_into, parse_selector_list_strict,

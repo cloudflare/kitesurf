@@ -63,7 +63,17 @@ fn list(n: usize, css: &str, rare: bool, cards: bool) -> (String, TestDom) {
     pair(css, dom)
 }
 
-fn rows() -> [Row; 9] {
+fn scoped_chain(n: usize) -> (String, TestDom) {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let mut cur = element(&mut dom, root, "div", "y");
+    for _ in 0..n {
+        cur = element(&mut dom, cur, "div", "s x");
+    }
+    pair("@scope (.s) { :scope .y .x { color: red } }", dom)
+}
+
+fn rows() -> [Row; 10] {
     [
         Row {
             name: "nested :is(:is(.z .a) .a) .a chain",
@@ -104,6 +114,11 @@ fn rows() -> [Row; 9] {
             name: "li:nth-last-child(odd) card list",
             known_quadratic: false,
             build: |n| list(n, "li:nth-last-child(odd) { color: red }", false, true),
+        },
+        Row {
+            name: "@scope (.s) :scope .y .x nested .s",
+            known_quadratic: true,
+            build: scoped_chain,
         },
         Row {
             name: "control: plain class",
@@ -232,6 +247,13 @@ fn layer_names(n: usize) -> (String, TestDom) {
     one(css)
 }
 
+fn scope_preludes(n: usize) -> (String, TestDom) {
+    let css: String = (0..n)
+        .map(|_| "@scope (.a) to (.b) { .a { color: red } }".to_owned())
+        .collect();
+    one(css)
+}
+
 fn calc_sums(n: usize) -> (String, TestDom) {
     let sum = vec!["1px"; n].join(" + ");
     one(format!(".a {{ width: calc({sum}); }}"))
@@ -256,7 +278,7 @@ fn media_supports(n: usize) -> (String, TestDom) {
     ))
 }
 
-fn work_rows() -> [Row; 13] {
+fn work_rows() -> [Row; 14] {
     [
         Row {
             name: "many rules",
@@ -309,6 +331,11 @@ fn work_rows() -> [Row; 13] {
             name: "many @layer names",
             known_quadratic: false,
             build: layer_names,
+        },
+        Row {
+            name: "many @scope preludes",
+            known_quadratic: false,
+            build: scope_preludes,
         },
         Row {
             name: "long calc() sums",

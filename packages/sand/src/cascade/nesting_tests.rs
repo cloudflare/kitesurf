@@ -7,7 +7,6 @@
 use super::*;
 use crate::computed::Rgba8;
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, NodeId, TestDom};
-use crate::selectors::{CompiledSelector, SelectorOp};
 use rustc_hash::FxHashSet;
 
 const RED: Rgba8 = Rgba8::rgba(255, 0, 0, 255);
@@ -68,6 +67,7 @@ const CASES: &[Case] = &[
     ("media-false", ".p { @media print { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, BLACK)]),
     ("layer-between", ".p { @layer base { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
     ("supports-between", ".p { @supports (color: red) { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
+    ("scope-between", ".p { @scope (.card) { & .a { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "card")]), ("div", 1, &[("class", "p")]), ("span", 2, &[("class", "a")]), ("div", 0, &[("class", "p")]), ("span", 4, &[("class", "a")])], &[(3, RED), (5, BLACK)]),
     ("bare-decl-before", ".p { color: rgb(255, 0, 0); &.a { color: rgb(0, 0, 255) } }", &[("div", 0, &[("class", "p a")])], &[(1, BLUE)]),
     ("bare-decl-after", ".p { & { color: rgb(0, 0, 255) } color: rgb(255, 0, 0) }", &[("div", 0, &[("class", "p a")])], &[(1, RED)]),
     ("compiled-trailing-decl", "* { #t& { color: rgb(255, 0, 0); .t { color: rgb(0, 0, 255) } color: rgb(0, 128, 0) } }", &[("div", 0, &[("id", "t")]), ("span", 1, &[("class", "t")]), ("div", 0, &[])], &[(1, GREEN), (2, BLUE), (3, BLACK)]),
@@ -75,6 +75,8 @@ const CASES: &[Case] = &[
     ("decl-order", ".p { color: rgb(255, 0, 0); color: rgb(0, 0, 255) }", &[("div", 0, &[("class", "p")])], &[(1, BLUE)]),
     ("decl-important", ".p { color: rgb(0, 0, 255) !important; color: rgb(255, 0, 0) }", &[("div", 0, &[("class", "p")])], &[(1, BLUE)]),
     ("parent-pseudo-specificity", ".a::before, .b { & .c { color: rgb(255, 0, 0) } } .x .c { color: rgb(0, 0, 255) }", &[("div", 0, &[("class", "b")]), ("div", 1, &[("class", "x")]), ("span", 2, &[("class", "c")])], &[(3, BLUE)]),
+    ("scope-escaped-non-ascii", "@scope (.card) { .caf\\é { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "card")]), ("span", 1, &[("class", "café")]), ("span", 1, &[("class", "caf")])], &[(2, RED), (3, BLACK)]),
+    ("scope-compiled-parent-text", "@scope (.card) { .p { div& { color: rgb(255, 0, 0) } } }", &[("div", 0, &[("class", "card")]), ("div", 1, &[("class", "p")]), ("div", 0, &[("class", "p")])], &[(2, RED), (3, BLACK)]),
     ("comment-between", "/* , & ::before */ .p { & /* & */ .a { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a")])], &[(2, RED)]),
     ("string-amp", ".p { [data-v=\"a&b\"] { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("data-v", "a&b")]), ("span", 0, &[("data-v", "a&b")])], &[(2, RED), (3, BLACK)]),
     ("escape-amp", ".p { .a\\&b { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "p")]), ("span", 1, &[("class", "a&b")]), ("span", 1, &[("class", "ab")])], &[(2, RED), (3, BLACK)]),
@@ -83,6 +85,11 @@ const CASES: &[Case] = &[
     ("attr-string-colons-parent", "[data-x=\"a::b\"] { .c { color: rgb(255, 0, 0) } }", &[("div", 0, &[("data-x", "a::b")]), ("span", 1, &[("class", "c")])], &[(2, RED)]),
     ("escaped-comma-parent", ".a\\,b { .c { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "a,b")]), ("span", 1, &[("class", "c")]), ("b", 0, &[]), ("span", 3, &[("class", "c")])], &[(2, RED), (4, BLACK)]),
     ("comment-comma-parent", "/* a, b */ .x { .c { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "x")]), ("span", 1, &[("class", "c")])], &[(2, RED)]),
+    ("scope-escaped-amp", "@scope (.card) { .a\\&b { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "card")]), ("span", 1, &[("class", "a&b")])], &[(2, RED)]),
+    ("scope-escaped-paren", "@scope (.a\\)b) { p { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "a)b")]), ("p", 1, &[])], &[(2, RED)]),
+    ("scope-comment-paren", "@scope (.a /* ) */) { p { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "a")]), ("p", 1, &[])], &[(2, RED)]),
+    ("scope-relative-dead", "@scope (.card) { > .missing, .present { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "card")]), ("span", 1, &[("class", "present")]), ("span", 0, &[("class", "present")])], &[(2, RED), (3, BLACK)]),
+    ("scope-amp-dead", "@scope (.card) { & .missing, .present { color: rgb(255, 0, 0) } }", &[("div", 0, &[("class", "card")]), ("span", 1, &[("class", "present")]), ("span", 0, &[("class", "present")])], &[(2, RED), (3, BLACK)]),
 ];
 
 #[test]
@@ -193,4 +200,16 @@ fn deep_two_branch_nesting_builds_and_keeps_the_outer_ancestor_mask() {
         large_work <= small_work * 3 + 64,
         "work grew from {small_work} to {large_work}"
     );
+}
+
+#[test]
+fn scope_walk_visits_shared_nesting_lists_once() {
+    let media = DefaultMediaEnv::default();
+    let limits = StyleLimits::default();
+    let css = deep_css(40);
+    let index = build_rule_index("", &[css.as_str()], &media, &limits);
+    let selector = std::slice::from_ref(&index.rules[0].selector);
+    assert!(!selectors_use_scope(selector));
+    let scoped = crate::selectors::parse_selector_list(":scope", &limits).unwrap();
+    assert!(selectors_use_scope(&scoped.selectors));
 }

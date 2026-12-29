@@ -298,7 +298,7 @@ impl<'a> Ctx<'a> {
                 } else {
                     self.parse_decl_block(body_start, hi, true)
                 }
-            } else if in_style {
+            } else if in_style || name.eq_ignore_ascii_case("@scope") {
                 self.parse_style_body(&mut nested, None, body_start, hi, child_depth)
             } else {
                 self.parse_rule_list(&mut nested, body_start, hi, child_depth, true)
@@ -390,20 +390,20 @@ mod tests {
 
     #[test]
     fn parses_at_rules() {
-        let src = "@import url(x.css); @media screen { .a { color: blue; } } @layer base { .b { margin: 0; } } @supports (display: grid) { .c { top: 0; } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } } @font-face { font-family: X; src: url(x); }";
+        let src = "@import url(x.css); @media screen { .a { color: blue; } } @layer base { .b { margin: 0; } } @supports (display: grid) { .c { top: 0; } } @scope (.root) { .d { left: 1px; } } @keyframes spin { from { opacity: 0; } to { opacity: 1; } } @font-face { font-family: X; src: url(x); }";
         let sheet = parse_stylesheet(src, &limits());
-        assert_eq!(sheet.rules.len(), 6);
+        assert_eq!(sheet.rules.len(), 7);
         let Rule::At(import_rule) = &sheet.rules[0] else {
             panic!("expected import at-rule")
         };
         assert_eq!(import_rule.name_span.slice(src), "@import");
-        for index in 1..6 {
+        for index in 1..7 {
             let Rule::At(rule) = &sheet.rules[index] else {
                 panic!("expected at-rule")
             };
             assert!(rule.block_span.is_some());
         }
-        let Rule::At(font_face) = &sheet.rules[5] else {
+        let Rule::At(font_face) = &sheet.rules[6] else {
             panic!("expected font-face")
         };
         assert_eq!(font_face.name_span.slice(src), "@font-face");
@@ -657,6 +657,23 @@ mod tests {
         let mut keep = |_: &str, _: &str| true;
         let fast = crate::syntax::scan_stylesheet_fast(src, &limits(), &mut keep);
         assert_eq!(fast.len(), 2);
+    }
+
+    #[test]
+    fn top_level_scope_keeps_bare_declarations_and_nested_rules() {
+        let src = "@scope (.card) { color: red; .child { color: blue; } }";
+        let sheet = parse_stylesheet(src, &limits());
+        let Rule::At(scope) = &sheet.rules[0] else {
+            panic!("expected at-rule")
+        };
+        assert_eq!(scope.nested_rules.len(), 2);
+        assert!(
+            matches!(&scope.nested_rules[0], Rule::Style(s) if s.selector_span.slice(src).is_empty())
+        );
+        assert!(
+            matches!(&scope.nested_rules[1], Rule::Style(s) if s.selector_span.slice(src) == ".child")
+        );
+        assert_eq!(sheet.decls.len(), 2);
     }
 
     #[test]

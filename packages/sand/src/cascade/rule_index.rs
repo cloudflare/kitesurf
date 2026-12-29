@@ -17,22 +17,22 @@ use crate::inline_vec::InlineVec;
 
 use crate::atom::{next_hash_seed, seeded_hash, AtomId, AtomTable};
 use crate::conditional::{eval_media_query_list, eval_supports_condition};
-use crate::dom::{ElementState, MediaEnv, MediaType};
+use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
     PropertyId, ShorthandId,
 };
-use crate::selectors::matcher::eval_attr_matcher;
+use crate::selectors::matcher::{eval_attr_matcher, ops_refer_to_scope};
 use crate::selectors::{
     ancestor_mask, filter_selector_list_text_limits, for_each_rightmost_key_with_presence,
-    rarest_rightmost_class, hash_str, nested_selector_list, parse_selector_list,
-    parse_selector_list_nesting_into, parse_selector_list_with_namespaces,
+    rarest_rightmost_class, hash_str, matches_selector_list_with_cache, nested_selector_list,
+    parse_selector_list, parse_selector_list_nesting_into, parse_selector_list_with_namespaces,
     parse_selector_list_with_namespaces_into, set_mask_bit, visit_selector_ops, AncestorFilter,
     AttrOp, AttrSelector, Combinator, CommaSplitter, CompiledSelector, DocPresence,
-    FilteredSelector, NamespaceMap, NamespaceMatch, NestingParent, NthKind, PseudoClass,
-    PseudoElement, RightmostKeyRef, SelectorOp, Specificity,
+    FilteredSelector, MatchCache, MatchContext, NamespaceMap, NamespaceMatch, NestingParent,
+    NthKind, PseudoClass, PseudoElement, RightmostKeyRef, SelectorList, SelectorOp, Specificity,
 };
 use crate::selectors::dependencies::{visit_op_dependencies, Dependency};
 use crate::syntax::fast_scan::{is_valid_decl_name, skip_opaque};
@@ -58,7 +58,7 @@ pub enum Origin {
     Inline = 3,
 }
 
-/// Packed cascade sort key: band | layer | specificity | order.
+/// Packed cascade sort key: band | layer | specificity | scope | order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CascadeKey(u128);
 
@@ -67,6 +67,7 @@ impl CascadeKey {
         origin: Origin,
         important: bool,
         layer_rank: u16,
+        scope_hops: u16,
         specificity: Specificity,
         source_order: u32,
     ) -> Self {
@@ -79,8 +80,15 @@ impl CascadeKey {
             (true, Origin::UserAgent) => 7,
         };
         let layer_key = (if important { !layer_rank } else { layer_rank }) as u128;
+        let scope_proximity = (u16::MAX - scope_hops) as u128;
         let specificity = (specificity.0 & 0x3fff_ffff) as u128;
-        Self((origin_band << 94) | (layer_key << 78) | (specificity << 48) | source_order as u128)
+        Self(
+            (origin_band << 94)
+                | (layer_key << 78)
+                | (specificity << 48)
+                | (scope_proximity << 32)
+                | source_order as u128,
+        )
     }
 
     #[inline]
@@ -91,6 +99,11 @@ impl CascadeKey {
     #[inline]
     pub const fn layer_key(self) -> u16 {
         ((self.0 >> 78) & 0xffff) as u16
+    }
+
+    #[inline]
+    pub const fn scope_proximity(self) -> u16 {
+        ((self.0 >> 32) & 0xffff) as u16
     }
 
     #[inline]
@@ -195,6 +208,44 @@ impl<'a> CustomNames<'a> {
     }
 }
 
+const SIMPLE_CLASS_FLAG: u8 = 1;
+const SIMPLE_TAG_FLAG: u8 = 2;
+const SIMPLE_ID_FLAG: u8 = 4;
+
+#[derive(Clone, Debug, Default)]
+pub struct ScopeMatcher {
+    /// Sorted `(atom, flags)` pairs for this prelude's simple tag, id and class selectors.
+    pub simple_atom_flags: InlineVec<(AtomId, u8), 2>,
+    pub complex: SelectorList,
+    pub bloom_mask: [u64; 2],
+}
+
+impl ScopeMatcher {
+    /// Sorts the pushed pairs and joins the flags of equal atoms, for the binary search.
+    fn finish_simple_atoms(&mut self) {
+        self.simple_atom_flags
+            .sort_unstable_by_key(|&(atom, _)| atom.as_u32());
+        self.simple_atom_flags.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.1 |= next.1;
+            }
+            same
+        });
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScopeDef {
+    pub root: SelectorList,
+    pub limit: Option<SelectorList>,
+    pub parent: Option<u32>,
+    pub root_matcher: ScopeMatcher,
+    pub limit_matcher: Option<ScopeMatcher>,
+    pub root_bloom_mask: [u64; 2],
+    pub limit_bloom_mask: [u64; 2],
+}
+
 /// Hot per-rule match fields; kept compact so candidate filtering stays in cache.
 #[derive(Clone, Debug)]
 pub struct IndexedRule {
@@ -219,14 +270,18 @@ pub struct RuleMeta {
     pub raw_decl_start: u32,
     pub raw_decl_len: u32,
     pub raw_decl_sheet: u16,
+    pub scope_id: u32,
     pub flags: u8,
 }
 
 const _: () = assert!(std::mem::size_of::<RuleMeta>() <= 40);
 
 impl RuleMeta {
+    /// Sentinel for an absent `scope_id`.
+    pub const NONE: u32 = u32::MAX;
     const HAS_CONTENT_DECL: u8 = 1 << 0;
     const IS_TRIVIAL_SINGLE: u8 = 1 << 1;
+    const USES_SCOPE: u8 = 1 << 3;
 
     /// Lazily compiled declaration span as `(sheet, start, end)`.
     pub(crate) fn raw_decl(&self) -> Option<(u16, u32, u32)> {
@@ -237,12 +292,20 @@ impl RuleMeta {
         Some((self.raw_decl_sheet, self.raw_decl_start, end))
     }
 
+    pub(crate) fn scope_id(&self) -> Option<u32> {
+        (self.scope_id != Self::NONE).then_some(self.scope_id)
+    }
+
     pub fn has_content_decl(&self) -> bool {
         self.flags & Self::HAS_CONTENT_DECL != 0
     }
 
     pub fn is_trivial_single(&self) -> bool {
         self.flags & Self::IS_TRIVIAL_SINGLE != 0
+    }
+
+    pub(crate) fn uses_scope(&self) -> bool {
+        self.flags & Self::USES_SCOPE != 0
     }
 }
 
@@ -265,11 +328,14 @@ impl IndexedRule {
         raw: Option<(u16, u32, u32)>,
     ) -> (Self, RuleMeta) {
         let mut flags = 0u8;
-        if selector_is_trivial_single(&selector) {
+        if selector_is_trivial_single(&selector, ctx) {
             flags |= RuleMeta::IS_TRIVIAL_SINGLE;
         }
         if has_content {
             flags |= RuleMeta::HAS_CONTENT_DECL;
+        }
+        if ops_refer_to_scope(&selector.ops) {
+            flags |= RuleMeta::USES_SCOPE;
         }
         let (raw_decl_start, raw_decl_len, raw_decl_sheet) = match raw {
             Some((sheet, start, end)) => (start, end.saturating_sub(start), sheet),
@@ -287,6 +353,7 @@ impl IndexedRule {
             raw_decl_start,
             raw_decl_len,
             raw_decl_sheet,
+            scope_id: ctx.scope_id.unwrap_or(RuleMeta::NONE),
             flags,
         };
         (rule, meta)
@@ -296,6 +363,7 @@ impl IndexedRule {
 impl RuleFilter {
     pub const TRIVIAL: u8 = 1 << 0;
     pub const ANCESTOR: u8 = 1 << 2;
+    pub const SCOPED: u8 = 1 << 3;
 
     fn new(ancestor_mask: [u64; 2], requires_state: ElementState, meta: &RuleMeta) -> Self {
         let mut flags = 0u8;
@@ -304,6 +372,9 @@ impl RuleFilter {
         }
         if ancestor_mask != [0, 0] {
             flags |= Self::ANCESTOR;
+        }
+        if meta.scope_id().is_some() {
+            flags |= Self::SCOPED;
         }
         Self {
             ancestor_mask,
@@ -631,6 +702,9 @@ pub struct RuleIndex {
     pub normal: RuleBuckets,
     pub pseudo_buckets: [RuleBuckets; 3],
     pub lazy_decl_arena: String,
+    pub scopes: Vec<ScopeDef>,
+    /// Scopes bucketed by their root selector's rightmost tag, class or id.
+    pub scope_buckets: RuleBuckets,
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
     pub referenced_attrs: TextSet<String>,
@@ -654,6 +728,7 @@ pub struct RuleIndex {
     pub has_unscoped_structural: bool,
     pub has_unscoped_nth_or_sib: bool,
     pub has_universal_pos_pseudo: bool,
+    pub has_scope_rules: bool,
     pub has_lang_rules: bool,
     pub has_dir_rules: bool,
     pub has_namespace_rules: bool,
@@ -676,6 +751,8 @@ impl RuleIndex {
         self.decl_arena.shrink_to_fit();
         self.lazy_decl_arena.shrink_to_fit();
         self.custom_names.shrink_to_fit();
+        self.scopes.shrink_to_fit();
+        self.scope_buckets.shrink_to_fit();
         self.attr_predicates.shrink_to_fit();
         self.referenced_attrs.shrink_to_fit();
         self.atom_flags.shrink_to_fit();
@@ -851,6 +928,28 @@ impl RuleIndex {
         }
     }
 
+    /// Match a scope prelude matcher at `node` without scanning its simple branches.
+    pub fn matches_scope_matcher<D: DomView>(
+        &self,
+        dom: &D,
+        node: NodeId,
+        matcher: &ScopeMatcher,
+        quirks: bool,
+        cache: &mut MatchCache,
+    ) -> bool {
+        if !dom.is_element(node) {
+            return false;
+        }
+        if scope_matcher_simple(dom, node, matcher, &self.atoms, quirks) {
+            return true;
+        }
+        let ctx = MatchContext {
+            document_sheet: true,
+            ..MatchContext::default()
+        };
+        matches_selector_list_with_cache(dom, node, &matcher.complex, &ctx, cache)
+    }
+
     pub fn compile_lazy_decls(
         &self,
         raw: (u16, u32, u32),
@@ -998,6 +1097,21 @@ fn trim_css(text: &str) -> &str {
         (Some(&first), Some(&last)) if first > b' ' && last > b' ' => text,
         _ => text.trim_ascii(),
     }
+}
+
+/// Leading CSS whitespace trim; non-ASCII runs keep the Unicode trim.
+#[inline]
+fn trim_css_start(text: &str) -> &str {
+    let rest = match text.as_bytes().first() {
+        None => return text,
+        Some(&first) if first > b' ' && first < 0x80 => return text,
+        Some(&first) if first >= 0x80 => return text.trim_start(),
+        Some(_) => text.trim_ascii_start(),
+    };
+    if rest.as_bytes().first().is_some_and(|&byte| byte >= 0x80) {
+        return rest.trim_start();
+    }
+    rest
 }
 
 fn strip_trailing_important(raw: &str) -> (&str, bool) {
@@ -1421,6 +1535,12 @@ struct LayerNode {
     depth: u16,
 }
 
+enum ParsedScopeList {
+    Parsed(SelectorList),
+    Absent,
+    Invalid,
+}
+
 enum ParentSel {
     Text(String),
     Compiled(NestingParent),
@@ -1430,14 +1550,21 @@ struct RuleCtx<'a> {
     origin: Origin,
     layer_rank: u16,
     parent: Option<&'a ParentSel>,
+    scope_id: Option<u32>,
 }
 
 impl<'a> RuleCtx<'a> {
-    fn new(origin: Origin, layer_rank: u16, parent: Option<&'a ParentSel>) -> Self {
+    fn new(
+        origin: Origin,
+        layer_rank: u16,
+        parent: Option<&'a ParentSel>,
+        scope_id: Option<u32>,
+    ) -> Self {
         Self {
             origin,
             layer_rank,
             parent,
+            scope_id,
         }
     }
 }
@@ -1629,7 +1756,7 @@ fn keep_at_rule(name: &str, prelude: &str, media: &dyn MediaEnv, limits: &StyleL
     if name.eq_ignore_ascii_case("supports") {
         return eval_supports_condition(prelude, limits);
     }
-    ["layer", "property"]
+    ["layer", "scope", "property"]
         .iter()
         .any(|kept| name.eq_ignore_ascii_case(kept))
 }
@@ -1751,7 +1878,7 @@ impl Builder<'_> {
             self.namespaces.declare(prelude.slice(src));
         }
         self.reserve_sheet(src.len());
-        let ctx = RuleCtx::new(origin, u16::MAX, None);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
         let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
         let cached = if is_default_ua {
@@ -1841,6 +1968,11 @@ impl Builder<'_> {
                 return;
             }
             child
+        } else if name.eq_ignore_ascii_case("scope") {
+            match self.scope_ctx(prelude, ctx) {
+                Some(child) => Some(child),
+                None => return,
+            }
         } else {
             return;
         };
@@ -1882,27 +2014,34 @@ impl Builder<'_> {
                 return;
             }
         } else {
-            if raw_sel.as_bytes().contains(&b'|')
-                && parse_selector_list_with_namespaces(raw_sel, &self.here, &self.namespaces)
+            if raw_sel.as_bytes().contains(&b'|') {
+                let prepared = prepare_selector(Cow::Borrowed(raw_sel), ctx.scope_id.is_some());
+                if parse_selector_list_with_namespaces(&prepared, &self.here, &self.namespaces)
                     .is_err()
-            {
-                return;
+                {
+                    return;
+                }
             }
-            let selector_text: Cow<'_, str> = if let Some(presence) = self.presence {
-                self.sel_scratch.clear();
-                match filter_selector_list_text_limits(
-                    raw_sel,
-                    presence,
-                    &self.here,
-                    &mut self.sel_scratch,
-                ) {
-                    FilteredSelector::Dead => return,
-                    FilteredSelector::AllAlive => Cow::Borrowed(raw_sel),
-                    FilteredSelector::Filtered => Cow::Borrowed(self.sel_scratch.as_str()),
+            let selector_text: Cow<'_, str> = if ctx.scope_id.is_none() {
+                if let Some(presence) = self.presence {
+                    self.sel_scratch.clear();
+                    match filter_selector_list_text_limits(
+                        raw_sel,
+                        presence,
+                        &self.here,
+                        &mut self.sel_scratch,
+                    ) {
+                        FilteredSelector::Dead => return,
+                        FilteredSelector::AllAlive => Cow::Borrowed(raw_sel),
+                        FilteredSelector::Filtered => Cow::Borrowed(self.sel_scratch.as_str()),
+                    }
+                } else {
+                    Cow::Borrowed(raw_sel)
                 }
             } else {
                 Cow::Borrowed(raw_sel)
             };
+            let selector_text = prepare_selector(selector_text, ctx.scope_id.is_some());
             if !parse_selectors_into(
                 &selector_text,
                 &self.here,
@@ -1983,7 +2122,7 @@ impl Builder<'_> {
                 None => return,
             }
         } else {
-            let selector_text = Cow::Borrowed(raw);
+            let selector_text = prepare_selector(Cow::Borrowed(raw), ctx.scope_id.is_some());
             if !parse_selectors_into(
                 &selector_text,
                 &self.here,
@@ -2020,7 +2159,7 @@ impl Builder<'_> {
         let Some(parent_sel) = parent_sel else {
             return;
         };
-        let child = RuleCtx::new(ctx.origin, ctx.layer_rank, Some(&parent_sel));
+        let child = RuleCtx::new(ctx.origin, ctx.layer_rank, Some(&parent_sel), ctx.scope_id);
         self.add_nested_rules(&rule.nested_rules, src, decls, &child);
     }
 
@@ -2045,7 +2184,9 @@ impl Builder<'_> {
             ParentSel::Text(text) => match nested_choice(text, raw, &self.here) {
                 NestedChoice::Invalid => return None,
                 NestedChoice::Flat => None,
-                NestedChoice::Compiled => Some(self.compile_parent_text(text)?),
+                NestedChoice::Compiled => {
+                    Some(self.compile_parent_text(text, ctx.scope_id.is_some())?)
+                }
             },
         };
         if let Some(parent) = nesting.take() {
@@ -2075,7 +2216,10 @@ impl Builder<'_> {
             flatten_flat(text, raw, &mut self.sel_flat);
         }
         let flat = keep_flat.then(|| self.sel_flat.clone());
-        let selector_text = Cow::Borrowed(self.sel_flat.as_str());
+        let selector_text = prepare_selector(
+            Cow::Borrowed(self.sel_flat.as_str()),
+            ctx.scope_id.is_some(),
+        );
         if !parse_selectors_into(
             &selector_text,
             &self.here,
@@ -2092,10 +2236,16 @@ impl Builder<'_> {
         })
     }
 
-    fn compile_parent_text(&self, text: &str) -> Option<NestingParent> {
+    fn compile_parent_text(&self, text: &str, scoped: bool) -> Option<NestingParent> {
         let mut list = Vec::new();
-        parse_selector_list_with_namespaces_into(text, &self.here, &self.namespaces, &mut list)
-            .ok()?;
+        let prepared = prepare_selector(Cow::Borrowed(text), scoped);
+        parse_selector_list_with_namespaces_into(
+            prepared.as_ref(),
+            &self.here,
+            &self.namespaces,
+            &mut list,
+        )
+        .ok()?;
         Some(NestingParent::from_selectors(list, None))
     }
 
@@ -2123,9 +2273,28 @@ impl Builder<'_> {
             "media" if eval_media_query_list(prelude, &self.media, &self.limits_here()) => {}
             "supports" if eval_supports_condition(prelude, &self.limits_here()) => {}
             "layer" => return self.add_layer(at, src, decls, ctx),
+            "scope" => {
+                let Some(child) = self.scope_ctx(prelude, ctx) else {
+                    return;
+                };
+                self.add_nested_rules(&at.nested_rules, src, decls, &child);
+                return;
+            }
             _ => return,
         }
         self.add_nested_rules(&at.nested_rules, src, decls, ctx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scope_ctx<'a>(&mut self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
+        let scope_id = self.resolve_scope(prelude, ctx.scope_id)?;
+        Some(RuleCtx::new(
+            ctx.origin,
+            ctx.layer_rank,
+            ctx.parent,
+            Some(scope_id),
+        ))
     }
 
     fn push_raw_decl(&mut self, decl_text: &str) -> Option<(u16, u32, u32)> {
@@ -2244,7 +2413,7 @@ impl Builder<'_> {
             [segments] => self.ensure_layer_segments(parent, segments, ctx.origin)?,
             _ => return None,
         };
-        Some(RuleCtx::new(ctx.origin, layer, ctx.parent))
+        Some(RuleCtx::new(ctx.origin, layer, ctx.parent, ctx.scope_id))
     }
 
     /// Ensures every segment of one layer name as a nested layer; `None` when invalid.
@@ -2270,6 +2439,132 @@ impl Builder<'_> {
             return;
         };
         self.add_nested_rules(&at.nested_rules, src, decls, &child);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_scope(&mut self, prelude: &str, inherited: Option<u32>) -> Option<u32> {
+        if prelude.is_empty() {
+            return inherited;
+        }
+        let (root_text, rest) = take_paren_group(prelude)?;
+        let root = match self.parse_scope_list(root_text) {
+            ParsedScopeList::Parsed(list) => list,
+            _ => return None,
+        };
+        let rest = trim_css(rest);
+        let mut limit = None;
+        if !rest.is_empty() {
+            let keyword = rest.get(..2)?;
+            if !keyword.eq_ignore_ascii_case("to") {
+                return None;
+            }
+            let (limit_text, trailing) = take_paren_group(trim_css_start(rest.get(2..)?))?;
+            if !trim_css(trailing).is_empty() {
+                return None;
+            }
+            limit = match self.parse_scope_limit(limit_text) {
+                ParsedScopeList::Parsed(list) => Some(list),
+                ParsedScopeList::Absent => None,
+                ParsedScopeList::Invalid => return None,
+            };
+        }
+        let root_matcher = self.build_scope_matcher(&root)?;
+        let limit_matcher = match &limit {
+            Some(list) => Some(self.build_scope_matcher(list)?),
+            None => None,
+        };
+        let root_bloom_mask = root_matcher.bloom_mask;
+        let limit_bloom_mask = limit_matcher.as_ref().map_or([0; 2], |m| m.bloom_mask);
+        let limits = limit.iter().flat_map(|list| &list.selectors);
+        for selector in root.selectors.iter().chain(limits) {
+            self.classify_attr_sharing(&selector.ops);
+        }
+        let id = self.index.scopes.len() as u32;
+        self.index.scopes.push(ScopeDef {
+            root,
+            limit,
+            parent: inherited,
+            root_matcher,
+            limit_matcher,
+            root_bloom_mask,
+            limit_bloom_mask,
+        });
+        Some(id)
+    }
+
+    #[cold]
+    fn parse_scope_limit(&mut self, text: &str) -> ParsedScopeList {
+        let trimmed = trim_css_start(text);
+        if matches!(
+            trimmed.as_bytes().first().copied(),
+            Some(b'>' | b'+' | b'~')
+        ) {
+            return self.parse_scope_list(&format!(":scope {trimmed}"));
+        }
+        self.parse_scope_list(text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn parse_scope_list(&mut self, text: &str) -> ParsedScopeList {
+        let limits = &self.limits_here();
+        let namespaces = &self.namespaces;
+        let parse = |text: &str| match parse_selector_list_with_namespaces(text, limits, namespaces)
+        {
+            Ok(list) => ParsedScopeList::Parsed(list),
+            Err(_) => ParsedScopeList::Invalid,
+        };
+        let Some(presence) = self.presence else {
+            return parse(text);
+        };
+        if text.as_bytes().contains(&b'|') && matches!(parse(text), ParsedScopeList::Invalid) {
+            return ParsedScopeList::Invalid;
+        }
+        self.sel_scratch.clear();
+        match filter_selector_list_text_limits(text, presence, limits, &mut self.sel_scratch) {
+            FilteredSelector::Dead => match parse(text) {
+                ParsedScopeList::Parsed(_) => ParsedScopeList::Absent,
+                other => other,
+            },
+            FilteredSelector::AllAlive => parse(text),
+            FilteredSelector::Filtered => parse(&self.sel_scratch),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_scope_matcher(&mut self, list: &SelectorList) -> Option<ScopeMatcher> {
+        let mut matcher = ScopeMatcher {
+            bloom_mask: bloom_intersection(&list.selectors),
+            ..ScopeMatcher::default()
+        };
+        for selector in &list.selectors {
+            #[cfg(test)]
+            crate::test_support::bump_work(1);
+            let simple = selector.pseudo_element.is_none();
+            match &selector.ops[..] {
+                [SelectorOp::Class(class)] if simple => {
+                    let atom = self.atoms.intern(class);
+                    matcher.simple_atom_flags.push((atom, SIMPLE_CLASS_FLAG));
+                }
+                [SelectorOp::Tag { name, ns }]
+                    if simple && matches!(ns, NamespaceMatch::Any | NamespaceMatch::Unprefixed) =>
+                {
+                    let atom = self.atoms.intern_ascii_lowercase(name);
+                    matcher.simple_atom_flags.push((atom, SIMPLE_TAG_FLAG));
+                }
+                [SelectorOp::Id(id)] if simple => {
+                    let atom = self.atoms.intern(id);
+                    matcher.simple_atom_flags.push((atom, SIMPLE_ID_FLAG));
+                }
+                _ => {
+                    matcher.complex.selectors.push(selector.clone());
+                }
+            }
+        }
+        matcher.finish_simple_atoms();
+        Some(matcher)
     }
 
     fn push_rules(
@@ -2321,6 +2616,7 @@ impl Builder<'_> {
         let Some(filter) = self.index.rule_filters.get(idx as usize).copied() else {
             return;
         };
+        self.index.has_scope_rules |= meta.scope_id().is_some();
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         let mut seen = FxHashSet::default();
@@ -2329,7 +2625,7 @@ impl Builder<'_> {
         let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
         let ancestor_mask = filter.ancestor_mask;
         let root_only = is_root_or_host_only(&rule.selector);
-        if pseudo_slot.is_some() || root_only || is_unconditional_universal(rule, &filter) {
+        if pseudo_slot.is_some() || root_only || is_unconditional_universal(rule, meta, &filter) {
             self.bucket_special(idx, rule, meta, pseudo_slot, filter, root_only);
         } else {
             let presence = self.presence;
@@ -2384,7 +2680,7 @@ impl Builder<'_> {
         }
         let presence = self.presence;
         let ancestor_mask = filter.ancestor_mask;
-        let unconditional_universal = is_unconditional_universal(rule, &filter);
+        let unconditional_universal = is_unconditional_universal(rule, meta, &filter);
         let Self {
             atoms,
             normal_buckets,
@@ -2819,7 +3115,7 @@ impl Builder<'_> {
     fn finish(self) {
         let Self {
             index,
-            atoms,
+            mut atoms,
             mut normal_buckets,
             mut pseudo_buckets,
             presence,
@@ -2829,6 +3125,20 @@ impl Builder<'_> {
             ..
         } = self;
         drop(raw_decl_dedup);
+        let mut scope_buckets = BucketBuilder::default();
+        for (sid, scope) in index.scopes.iter().enumerate() {
+            // An element can start a scope or limit one, so both lists name candidates.
+            let limits = scope.limit.iter().flat_map(|limit| &limit.selectors);
+            for sel in scope.root.selectors.iter().chain(limits) {
+                for_each_rightmost_key_with_presence(sel, None, |key| {
+                    let key = match key {
+                        RightmostKeyRef::Attr(_) => RightmostKeyRef::Universal,
+                        other => other,
+                    };
+                    scope_buckets.push(&mut atoms, key, sid as u32, [0, 0]);
+                });
+            }
+        }
         index.id = next_rule_index_id();
         index.atoms = atoms;
         assign_layer_ranks(&mut layers, &layer_roots);
@@ -2849,6 +3159,8 @@ impl Builder<'_> {
             builder.finish_into(atoms, out);
         }
         drop(pseudo_buckets);
+        scope_buckets.finish_into(&index.atoms, &mut index.scope_buckets);
+        drop(scope_buckets);
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
         let ancestor_flags = ATOM_FLAG_ANCESTOR_TAG
@@ -2861,6 +3173,7 @@ impl Builder<'_> {
             || index.has_ancestor_attr_or_state
             || !index.structural_ancestor_masks.is_empty()
             || index.has_structural_ancestor_exact
+            || !index.scopes.is_empty()
             || !index.normal.universal_anc_rules().is_empty();
         let mut has_lazy_rules = false;
         let mut author_rule_count = 0u16;
@@ -2978,8 +3291,9 @@ fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
     }
 }
 
-fn is_unconditional_universal(rule: &IndexedRule, filter: &RuleFilter) -> bool {
-    filter.requires_state.is_empty()
+fn is_unconditional_universal(rule: &IndexedRule, meta: &RuleMeta, filter: &RuleFilter) -> bool {
+    meta.scope_id().is_none()
+        && filter.requires_state.is_empty()
         && rule.selector.ops.len() == 1
         && matches!(rule.selector.ops.first(), Some(SelectorOp::Universal))
 }
@@ -3147,6 +3461,14 @@ fn keep_supported_pseudo(selector: &CompiledSelector) -> bool {
     )
 }
 
+fn bloom_intersection(selectors: &[CompiledSelector]) -> [u64; 2] {
+    selectors
+        .iter()
+        .map(|selector| selector.doc_bloom_mask)
+        .reduce(|[a0, a1], [b0, b1]| [a0 & b0, a1 & b1])
+        .unwrap_or([0; 2])
+}
+
 fn is_content_boundary(byte: u8) -> bool {
     matches!(byte, b';' | b'{' | b'/') || byte.is_ascii_whitespace()
 }
@@ -3193,6 +3515,72 @@ fn is_css_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte >= 0x80
 }
 
+fn atom_flag_matches(
+    atoms: &AtomTable,
+    entries: &[(AtomId, u8)],
+    flag: u8,
+    value: &str,
+    quirks: bool,
+) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    if !quirks {
+        let Some(atom) = atoms.get(value) else {
+            return false;
+        };
+        let key = atom.as_u32();
+        return entries
+            .binary_search_by_key(&key, |&(id, _)| id.as_u32())
+            .ok()
+            .and_then(|index| entries.get(index))
+            .is_some_and(|&(_, bits)| bits & flag != 0);
+    }
+    entries
+        .iter()
+        .any(|&(atom, bits)| bits & flag != 0 && atoms.resolve(atom).eq_ignore_ascii_case(value))
+}
+
+fn scope_matcher_simple<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    matcher: &ScopeMatcher,
+    atoms: &AtomTable,
+    quirks: bool,
+) -> bool {
+    let tag_hit = dom.tag_name(node).is_some_and(|tag| {
+        with_ascii_lower(tag, |lower| {
+            atom_flag_matches(
+                atoms,
+                &matcher.simple_atom_flags,
+                SIMPLE_TAG_FLAG,
+                lower,
+                false,
+            )
+        })
+    });
+    let id_hit = dom.id_str(node).is_some_and(|id| {
+        atom_flag_matches(
+            atoms,
+            &matcher.simple_atom_flags,
+            SIMPLE_ID_FLAG,
+            id,
+            quirks,
+        )
+    });
+    let mut class_hit = false;
+    dom.for_each_class(node, &mut |class| {
+        class_hit |= atom_flag_matches(
+            atoms,
+            &matcher.simple_atom_flags,
+            SIMPLE_CLASS_FLAG,
+            class,
+            quirks,
+        );
+    });
+    tag_hit || id_hit || class_hit
+}
+
 pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
     if !text.bytes().any(|b| b.is_ascii_uppercase()) {
         return f(text);
@@ -3210,8 +3598,8 @@ pub(crate) fn with_ascii_lower<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
     f(&text.to_ascii_lowercase())
 }
 
-fn selector_is_trivial_single(selector: &CompiledSelector) -> bool {
-    let plain = selector.pseudo_element.is_none();
+fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) -> bool {
+    let plain = selector.pseudo_element.is_none() && ctx.scope_id.is_none();
     plain
         && matches!(
             &selector.ops[..],
@@ -3235,6 +3623,26 @@ fn rightmost_compound_state(ops: &[SelectorOp]) -> ElementState {
         .fold(ElementState::EMPTY, ElementState::union)
 }
 
+pub(crate) fn take_paren_group(s: &str) -> Option<(&str, &str)> {
+    s.strip_prefix('(')?;
+    let bytes = s.as_bytes();
+    let (mut depth, mut index) = (1u32, 1usize);
+    while index < bytes.len() {
+        if let Some(next) = skip_opaque(bytes, index, bytes.len()) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' if depth == 1 => return Some((s.get(1..index)?, s.get(index + 1..)?)),
+            b')' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
 const MAX_FLAT_NESTED_PARTS: usize = 16;
 const MAX_STRUCTURAL_ANCESTOR_MASKS: usize = 256;
 const MAX_STRUCTURAL_SIBLING_MASKS: usize = 256;
@@ -3248,6 +3656,74 @@ enum NestedChoice {
     Flat,
     Compiled,
     Invalid,
+}
+
+fn prepare_selector<'t>(text: Cow<'t, str>, scoped: bool) -> Cow<'t, str> {
+    if scoped {
+        Cow::Owned(scope_selector_text(&text))
+    } else {
+        text
+    }
+}
+
+fn scope_selector_text(text: &str) -> String {
+    let mut out = String::new();
+    for (index, part) in split_commas(text).into_iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let (rewritten, anchored) = rewrite_nesting(part);
+        if !anchored {
+            out.push_str(":where(:scope) ");
+        }
+        out.push_str(&rewritten);
+    }
+    out
+}
+
+fn rewrite_nesting(part: &str) -> (String, bool) {
+    let bytes = part.as_bytes();
+    let mut out = String::with_capacity(part.len() + 8);
+    let (mut anchored, mut bracket) = (false, 0u32);
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(next) = skip_opaque(bytes, i, bytes.len()) {
+            let mut end = next.min(part.len());
+            while end < part.len() && !part.is_char_boundary(end) {
+                end += 1;
+            }
+            out.push_str(part.get(i..end).unwrap_or(""));
+            i = end;
+            continue;
+        }
+        let Some(ch) = part.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        match b {
+            b'[' => {
+                bracket += 1;
+                out.push('[');
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                out.push(']');
+            }
+            b'&' if bracket == 0 => {
+                out.push_str(":scope");
+                anchored = true;
+            }
+            b':' if bracket == 0 => {
+                anchored |= part
+                    .get(i..)
+                    .and_then(|rest| rest.get(..6))
+                    .is_some_and(|w| w.eq_ignore_ascii_case(":scope"));
+                out.push(':');
+            }
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    (out, anchored)
 }
 
 fn nested_choice(parent: &str, child: &str, limits: &StyleLimits) -> NestedChoice {
@@ -3756,6 +4232,123 @@ mod tests {
     }
 
     #[test]
+    fn scope_missing_limit_still_applies_without_limit() {
+        use crate::dom::{DomView, TestDom};
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = dom.create_element("div");
+        dom.set_attr(card, "class", "card");
+        dom.append_child(root, card);
+        let presence = crate::selectors::scan_doc_presence(&dom);
+        let css = "@scope (.card) to (.stop) { p { color: red } }";
+        let index = build_rule_index_with_presence(
+            "",
+            &[css],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+            Some(&presence),
+        );
+        assert_eq!(index.scopes.len(), 1);
+        assert!(index.scopes[0].limit.is_none());
+        let invalid = "@scope (.card) to (p >) { p { color: red } }";
+        let index = build_rule_index_with_presence(
+            "",
+            &[invalid],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+            Some(&presence),
+        );
+        assert!(index.scopes.is_empty());
+        for prelude in [
+            "@scope (.card) to (> .stop) { p { color: red } }",
+            "@scope (.card) to (+ .stop) { p { color: red } }",
+            "@scope (.card) to (~ .stop) { p { color: red } }",
+        ] {
+            let index = build_rule_index(
+                "",
+                &[prelude],
+                &DefaultMediaEnv::default(),
+                &StyleLimits::default(),
+            );
+            assert_eq!(index.scopes.len(), 1);
+            assert!(index.scopes[0].limit.is_some());
+        }
+        let bad = "@scope (.card) to (>) { p { color: red } }";
+        let index = build_rule_index(
+            "",
+            &[bad],
+            &DefaultMediaEnv::default(),
+            &StyleLimits::default(),
+        );
+        assert!(index.scopes.is_empty());
+    }
+
+    #[test]
+    fn scope_matcher_stores_only_prelude_atoms() {
+        let measure = |n_layers: usize, n_scopes: usize| -> usize {
+            let mut css = String::from("@layer ");
+            for i in 0..n_layers {
+                if i > 0 {
+                    css.push(',');
+                }
+                css.push_str(&format!("l{i}"));
+            }
+            css.push(';');
+            for _ in 0..n_scopes {
+                css.push_str("@scope (x) to (x) { x { color: red } }");
+            }
+            let index = build_rule_index(
+                "",
+                &[&css],
+                &DefaultMediaEnv::default(),
+                &StyleLimits::default(),
+            );
+            index
+                .scopes
+                .iter()
+                .map(|scope| {
+                    let limit = scope
+                        .limit_matcher
+                        .as_ref()
+                        .map_or(0, |matcher| matcher.simple_atom_flags.len());
+                    scope.root_matcher.simple_atom_flags.len() + limit
+                })
+                .sum()
+        };
+        let mem1 = measure(500, 200);
+        let mem2 = measure(1000, 400);
+        assert_eq!(mem1, 400);
+        assert!(mem2 <= mem1 * 3, "entries=({mem1},{mem2})");
+    }
+
+    #[test]
+    fn scope_matcher_simple_atoms_match_tags_ids_and_classes() {
+        use crate::dom::TestDom;
+        let index = index_for("@scope (.Root) to (#limit) { p { color: red } }");
+        let scope = &index.scopes[0];
+        let mut dom = TestDom::new();
+        let el = dom.create_element("div");
+        dom.set_attr(el, "class", "root");
+        dom.set_attr(el, "id", "LIMIT");
+        dom.append_child(dom.root(), el);
+        let matches = |index: &RuleIndex, dom: &TestDom, node, matcher: &_, quirks| {
+            let mut cache = MatchCache::default();
+            index.matches_scope_matcher(dom, node, matcher, quirks, &mut cache)
+        };
+        assert!(!matches(&index, &dom, el, &scope.root_matcher, false));
+        assert!(matches(&index, &dom, el, &scope.root_matcher, true));
+        let limit = scope.limit_matcher.as_ref().expect("limit matcher");
+        assert!(!matches(&index, &dom, el, limit, false));
+        assert!(matches(&index, &dom, el, limit, true));
+        let tag_index = index_for("@scope (x) { p { color: red } }");
+        let mut tag_dom = TestDom::new();
+        let x = tag_dom.create_element("X");
+        tag_dom.append_child(tag_dom.root(), x);
+        let matcher = &tag_index.scopes[0].root_matcher;
+        assert!(matches(&tag_index, &tag_dom, x, matcher, false));
+    }
+
+    #[test]
     fn nested_layers_rank_before_parent_and_later_siblings() {
         let css = "@layer a, b; @layer a { @layer s { div { color: red } } } \
                    @layer b { div { color: blue } }";
@@ -3811,14 +4404,16 @@ mod tests {
     }
 
     #[test]
-    fn rule_filters_flag_trivial_ancestor() {
-        let css = ".a { color: red } .a .b { color: blue }";
+    fn rule_filters_flag_trivial_ancestor_and_scope() {
+        let css = ".a { color: red } .a .b { color: blue } \
+                   @scope (.s) { .d { color: black } }";
         let index = index_for(css);
         let filters = &index.rule_filters;
-        assert_eq!(filters.len(), 2);
+        assert_eq!(filters.len(), 3);
         assert_ne!(filters[0].flags & RuleFilter::TRIVIAL, 0);
         assert_eq!(filters[0].flags & RuleFilter::ANCESTOR, 0);
         assert_ne!(filters[1].flags & RuleFilter::ANCESTOR, 0);
+        assert_ne!(filters[2].flags & RuleFilter::SCOPED, 0);
     }
 
     #[test]
@@ -4053,7 +4648,7 @@ mod tests {
     }
 
     #[test]
-    fn large_selector_lists_are_kept() {
+    fn large_selector_lists_and_scopes_are_kept() {
         let selector = format!(":is({})", vec!["a"; 4095].join(","));
         let one = format!("{selector}{{color:red}}");
         assert_eq!(index_for(&one).rules.len(), 1);
@@ -4062,6 +4657,61 @@ mod tests {
             index_for(&format!("{compounds}{{color:red}}")).rules.len(),
             1
         );
+        let list = vec!["a"; 4_095].join(",");
+        let css = format!("@scope (:is({list})) {{ p {{ color: red }} }}");
+        let index = index_for(&css);
+        assert_eq!(index.scopes.len(), 1);
+        assert_eq!(index.rules.len(), 1);
+    }
+
+    #[test]
+    fn sheet_with_scope_and_nesting_keeps_its_rules() {
+        let css = "@scope (div) to (section) { p { color: red } } \
+                   div { b { color: blue } } a { border: 0 }";
+        let index = index_for(css);
+        assert_eq!(index.scopes.len(), 1);
+        assert!(index.scopes[0].limit.is_some());
+        assert_eq!(index.rules.len(), 3);
+    }
+
+    #[test]
+    fn quirks_scope_simple_match_keeps_its_result_over_a_long_list() {
+        use crate::dom::TestDom;
+        let list: Vec<String> = (0..200).map(|i| format!(".c{i}")).collect();
+        let index = index_for(&format!(
+            "@scope ({}) {{ x {{ color: red }} }}",
+            list.join(",")
+        ));
+        let scope = index.scopes.first().expect("scope");
+        let mut dom = TestDom::new();
+        let el = dom.create_element("div");
+        dom.set_attr(el, "class", "c0");
+        dom.append_child(dom.root(), el);
+        let mut cache = MatchCache::default();
+        assert!(index.matches_scope_matcher(&dom, el, &scope.root_matcher, true, &mut cache));
+        dom.set_attr(el, "class", "other");
+        assert!(!index.matches_scope_matcher(&dom, el, &scope.root_matcher, true, &mut cache));
+    }
+
+    #[test]
+    fn plain_scope_simple_lookups_keep_their_results() {
+        use crate::dom::TestDom;
+        let list: Vec<String> = (0..200).map(|i| format!(".c{i}")).collect();
+        let index = index_for(&format!(
+            "@scope ({}) {{ x {{ color: red }} }}",
+            list.join(",")
+        ));
+        let scope = index.scopes.first().expect("scope");
+        let mut dom = TestDom::new();
+        let el = dom.create_element("div");
+        dom.set_attr(el, "class", "c0");
+        dom.append_child(dom.root(), el);
+        let mut cache = MatchCache::default();
+        assert!(index.matches_scope_matcher(&dom, el, &scope.root_matcher, false, &mut cache));
+        let other = dom.create_element("div");
+        dom.set_attr(other, "class", "other");
+        dom.append_child(dom.root(), other);
+        assert!(!index.matches_scope_matcher(&dom, other, &scope.root_matcher, false, &mut cache));
     }
 
     #[test]
@@ -4118,6 +4768,41 @@ mod tests {
         let statement =
             index_for("@layer a, b; @layer b { p { color: red } } @layer a { p { color: red } }");
         assert!(statement.rule_meta[1].layer_rank < statement.rule_meta[0].layer_rank);
+    }
+
+    #[test]
+    fn scope_prelude_respects_dead_selectors_and_consumed_depth() {
+        let limits = StyleLimits {
+            max_nesting_depth: 8,
+            max_selector_depth: 8,
+            ..StyleLimits::default()
+        };
+        let mut dom = crate::dom::TestDom::new();
+        let root = dom.root();
+        let element = dom.create_element("div");
+        dom.append_child(root, element);
+        let presence = crate::selectors::scan_doc_presence(&dom);
+        let dead = vec![".miss:is(b)"; 20].join(",");
+        let css = format!("@scope (div,{dead}) {{ p {{ color: red; }} }}");
+        let index = build_rule_index_with_presence(
+            "",
+            &[css.as_str()],
+            &DefaultMediaEnv::default(),
+            &limits,
+            Some(&presence),
+        );
+        assert_eq!(index.scopes.len(), 1);
+        let deep = format!("{}.a{}", ":is(".repeat(4), ")".repeat(4));
+        let nested = format!(
+            "{}@scope ({deep}) {{ p {{ color: red; }} }}{}",
+            "@layer{".repeat(7),
+            "}".repeat(7)
+        );
+        let index = build_rule_index("", &[nested.as_str()], &DefaultMediaEnv::default(), &limits);
+        assert!(
+            index.scopes.is_empty(),
+            "@scope ignored consumed nesting depth"
+        );
     }
 
     #[test]
