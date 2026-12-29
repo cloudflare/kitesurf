@@ -715,7 +715,10 @@ fn hex_digit(byte: u8) -> u8 {
 fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if VALIGN_TAGS.contains(&tag) {
         if let Some(raw) = dom.attr_value(node, "valign") {
-            push_shorthand(VerticalAlign, raw.trim_ascii(), out);
+            let value = raw.trim_ascii();
+            if longhand_accepts(VerticalAlign, value, &StyleLimits::default()) {
+                push_vertical_align(out, value);
+            }
         }
     }
     let replaced = is_image_input(dom, node, tag) || REPLACED_TAGS.contains(&tag);
@@ -1753,7 +1756,7 @@ mod tests {
         assert_hint(&dom, canvas, Width, "5px");
         assert_hint(&dom, canvas, AspectRatio, "auto 5/10");
         let valign = element(&mut dom, "img", &[("valign", "text-top")]);
-        assert_hint(&dom, valign, AlignmentBaseline, "text-top");
+        assert_hint(&dom, valign, VerticalAlign, "text-top");
         let table = element(&mut dom, "table", &[("hspace", "5")]);
         assert_eq!(hint(&dom, table, MarginLeft), None);
     }
