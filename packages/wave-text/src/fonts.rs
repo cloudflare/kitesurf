@@ -960,7 +960,7 @@ impl FontRegistry {
     ) -> Option<ResolvedFont> {
         let mut ordered: SmallVec<[FontFamilyRef<'_>; 8]> =
             SmallVec::with_capacity(families.len() + 1);
-        ordered.extend(families.iter().map(|family| FontFamilyRef::Named(*family)));
+        ordered.extend(families.iter().map(|family| FontFamilyRef::Named(family)));
         ordered.push(FontFamilyRef::Generic(generic));
         self.resolve_core(
             &ordered,

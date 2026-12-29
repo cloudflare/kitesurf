@@ -1327,8 +1327,6 @@ fn ascii_simple_break_all(bytes: &[u8], out: &mut Vec<BreakOpportunity>) -> bool
         let next = bytes[at];
         if prev == b'\n' || (prev == b'\r' && next != b'\n') {
             out.push(BreakOpportunity::new(saturating_u32(at), true));
-        } else if prev == b' ' && !matches!(next, b' ' | b'\n' | b'\r') {
-            out.push(BreakOpportunity::new(saturating_u32(at), false));
         } else if prev != b'\r' && !matches!(next, b' ' | b'\n' | b'\r') {
             out.push(BreakOpportunity::new(saturating_u32(at), false));
         }

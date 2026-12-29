@@ -114,7 +114,7 @@ impl<V: Copy + Default> SetAssocCache<V> {
                 return;
             }
         }
-        if !set.tags.iter().any(|&tag| tag == 0) {
+        if !set.tags.contains(&0) {
             let way = victim_way(set);
             set.keys[way] = key;
             set.tags[way] = fp;
@@ -240,7 +240,7 @@ fn match_mask(tags: &[u8; WAYS], fp: u8) -> u32 {
     let mut bits = !(t | x | LOW7);
     let mut mask = 0u32;
     while bits != 0 {
-        let way = (bits.trailing_zeros() >> 3) as u32;
+        let way = bits.trailing_zeros() >> 3;
         mask |= 1 << way;
         bits &= bits - 1;
     }

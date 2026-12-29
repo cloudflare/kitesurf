@@ -87,6 +87,10 @@ impl AsciiTable {
     }
 
     /// Sum the advances of the bytes, scaled once unless scaled_per_glyph, and trailing.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "measure passes scale and spacing state"
+    )]
     pub(crate) fn measure_ascii<F>(
         &mut self,
         bytes: &[u8],
@@ -762,6 +766,6 @@ mod tests {
         assert_eq!(take_study_op(&mut ops), Some(()));
         assert_eq!(take_study_op(&mut ops), None);
         assert_eq!(take_study_op(&mut ops), None);
-        assert!(MAX_STUDY_OPS > 1);
+        const { assert!(MAX_STUDY_OPS > 1) };
     }
 }

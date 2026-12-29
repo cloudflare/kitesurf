@@ -232,6 +232,7 @@ pub struct ShapeRunParams<'a> {
 type WordShapeKey = u64;
 type FontKey = (u32, u32, u32, u64);
 type PlanKey = (u32, u32, u32, u8, Option<u32>, u8, u64, u64);
+type BaseAxes = ((u32, u32, u32), bool, bool, bool);
 
 /// One per-face ASCII table slot, keyed by font identity and variation.
 struct AsciiSlot {
@@ -654,7 +655,7 @@ pub struct Shaper {
     buffer: Buffer,
     base_font_cache: FxHashMap<(u32, u32, u32), BaseFontEntry>,
     /// Variation axes of the last base font asked for, with the key they belong to.
-    base_axes: Option<((u32, u32, u32), bool, bool, bool)>,
+    base_axes: Option<BaseAxes>,
     font_cache: FxHashMap<FontKey, Font>,
     last_font: Option<(FontKey, u16)>,
     /// The face and table of the last ASCII run, so the next run of it skips the lookups.
@@ -1631,14 +1632,13 @@ impl Shaper {
             return None;
         }
         if let Some(hot) = self.ascii_last {
-            if hot.matches(params) {
-                if self
+            if hot.matches(params)
+                && self
                     .ascii_tables
                     .get(hot.slot)
                     .is_some_and(|slot| slot.key == hot.key)
-                {
-                    return Some((hot.slot, hot.units, hot.font_key));
-                }
+            {
+                return Some((hot.slot, hot.units, hot.font_key));
             }
         }
         #[cfg(test)]
@@ -1839,6 +1839,10 @@ impl Shaper {
 }
 
 /// Shape one ASCII pair to learn its kerning delta and reject non-pair positioning.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pair shaping needs run, cache and table state"
+)]
 fn ascii_pair_value(
     font: &Font,
     buffer: &mut Buffer,
