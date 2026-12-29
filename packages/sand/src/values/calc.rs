@@ -2361,7 +2361,7 @@ pub(crate) fn eval_angle_at_depth(
     depth: usize,
 ) -> Option<f64> {
     let trimmed = input.trim_ascii();
-    match eval_quantity_at_depth(trimmed, ctx, limits, true, depth)? {
+    match eval_quantity_at_depth(trimmed, ctx, limits, false, depth)? {
         Quantity::Scalar(Dim::Angle, deg) => Some(normalize_number(deg)),
         _ => None,
     }
@@ -2694,6 +2694,15 @@ impl Parser<'_> {
                 let value = self.parse_bp(0, depth + 1)?;
                 self.eat(b')')?;
                 Some(value)
+            }
+            FuncKind::Atan2 => {
+                let pct_allowed = self.pct_allowed;
+                self.pct_allowed = true;
+                let mut args: Vec<Quantity> = Vec::new();
+                let parsed = self.parse_args(depth, &mut args);
+                self.pct_allowed = pct_allowed;
+                parsed?;
+                eval_call(kind, &args)
             }
             _ => {
                 let mut args: Vec<Quantity> = Vec::new();
