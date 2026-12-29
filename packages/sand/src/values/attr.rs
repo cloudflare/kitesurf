@@ -193,7 +193,56 @@ fn scan_calls(text: &str, visit: &mut dyn FnMut(&AttrHead<'_>)) -> bool {
 
 /// True when every var(), env() and attr() call in `text` has a valid grammar.
 pub fn validate_calls(text: &str) -> bool {
-    scan_calls(text, &mut |_| {})
+    has_only_plain_calls(text.as_bytes()) || scan_calls(text, &mut |_| {})
+}
+
+/// Accepts balanced text whose only calls are var() with a plain name, which most values are.
+/// False means unknown: strings, comments, escapes, env() and attr() need the full scan.
+fn has_only_plain_calls(bytes: &[u8]) -> bool {
+    let Some(mut at) = crate::cascade::find_byte(bytes, b'(', 0) else {
+        return true;
+    };
+    if crate::cascade::find_byte(bytes.get(..at).unwrap_or(&[]), b'\\', 0).is_some() {
+        return false;
+    }
+    let mut depth = 0usize;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        match byte {
+            b'(' => {
+                depth += 1;
+                match call_kind_at(bytes, at - 1) {
+                    Some((CallKind::Var, _)) => {
+                        let Some(end) = plain_name_end(bytes, at) else {
+                            return false;
+                        };
+                        at = end;
+                    }
+                    Some(_) => return false,
+                    None => {}
+                }
+            }
+            b')' if depth == 0 => return false,
+            b')' => depth -= 1,
+            b'"' | b'\'' | b'\\' => return false,
+            b'/' if bytes.get(at) == Some(&b'*') || bytes.get(at - 2) == Some(&b'*') => {
+                return false
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// The end of a `--name` at `start` that a comma or the closing paren follows directly.
+fn plain_name_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let name = bytes.get(start..)?.strip_prefix(b"--")?;
+    let len = name
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .count();
+    let closes = matches!(name.get(len), Some(b')' | b','));
+    (len > 0 && closes).then_some(start + 2 + len)
 }
 
 /// Append the attribute names, as written, that attr() calls in `text` read. Leaves `out` sorted
@@ -512,5 +561,25 @@ mod tests {
         let mut order = Vec::new();
         append_names("attr(b, attr(a)) attr(c)", &mut order);
         assert_eq!(order, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn plain_calls_skip_the_full_scan() {
+        for (text, plain) in [
+            ("1px solid", true),
+            ("var(--a)", true),
+            ("calc(var(--a) * 2) var(--b-1, rgb(1 2 3 / 4))", true),
+            ("var(--a, var(--b))", true),
+            ("var(a)", false),
+            ("var(--)", false),
+            ("var(--a b)", false),
+            ("calc(1px) var(--a", false),
+            ("v\\61 r(a)", false),
+            ("env(a)", false),
+            ("rgb(0 0 0) attr(a b c)", false),
+            ("rgb(0 0 0 /* ( */) var(--a)", false),
+        ] {
+            assert_eq!(has_only_plain_calls(text.as_bytes()), plain, "{text}");
+        }
     }
 }
