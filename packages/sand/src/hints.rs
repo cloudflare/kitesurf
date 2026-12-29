@@ -536,20 +536,13 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     }
 }
 
+/// The size attributes of a canvas set its bitmap, so only the ratio is a style.
 fn canvas_dimensions<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let parse = |attr: &str| {
         dom.attr_value(node, attr)
             .and_then(parse_html_nonnegative_integer)
     };
-    let width = parse("width");
-    let height = parse("height");
-    if let Some(width) = width {
-        push_hint(out, Width, &px_u32(width));
-    }
-    if let Some(height) = height {
-        push_hint(out, Height, &px_u32(height));
-    }
-    if let (Some(width), Some(height)) = (width, height) {
+    if let (Some(width), Some(height)) = (parse("width"), parse("height")) {
         out.push((AspectRatio, format!("auto {width}/{height}")));
     }
 }
@@ -1824,7 +1817,7 @@ mod tests {
         let zero = element(&mut dom, "img", &[("width", "0"), ("height", "10")]);
         assert_hint(&dom, zero, AspectRatio, "auto 0/10");
         let canvas = element(&mut dom, "canvas", &[("width", "5%"), ("height", "10%")]);
-        assert_hint(&dom, canvas, Width, "5px");
+        assert_eq!(hint(&dom, canvas, Width), None);
         assert_hint(&dom, canvas, AspectRatio, "auto 5/10");
         let valign = element(&mut dom, "img", &[("valign", "text-top")]);
         assert_hint(&dom, valign, VerticalAlign, "text-top");

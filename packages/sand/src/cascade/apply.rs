@@ -2309,6 +2309,11 @@ impl ParentFacts {
         Self(kind | writing_mode | text_orientation)
     }
 
+    /// The same facts for a box whose children are inline-level because of a ruby ancestor.
+    pub(crate) fn in_ruby(self) -> Self {
+        Self((self.0 & !Self::KIND_MASK) | 2)
+    }
+
     pub(crate) fn raw(self) -> u8 {
         self.0 & 0x7F
     }

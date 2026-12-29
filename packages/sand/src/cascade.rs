@@ -1358,14 +1358,19 @@ struct RestyleRoot {
     in_shadow_tree: bool,
 }
 
-/// A contents box passes its parent's facts down instead of starting new ones.
+/// A contents box passes its parent's facts down instead of starting new ones, and a plain
+/// inline box in a ruby box still makes its children inline-level.
 #[inline]
 fn parent_facts_for_child(pool: &StylePool, style: StyleId, parent: ParentFacts) -> ParentFacts {
     let boxed = pool.get(style);
     if boxed.display == DisplayMode::Contents {
         return parent;
     }
-    ParentFacts::from_style(boxed)
+    let facts = ParentFacts::from_style(boxed);
+    if boxed.display == DisplayMode::Inline && parent.is_ruby() {
+        return facts.in_ruby();
+    }
+    facts
 }
 
 /// Tags whose `display: contents` computes to `none`; replaced and form controls.
@@ -1963,12 +1968,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let parent_facts = chain
             .iter()
+            .rev()
             .filter(|&&node| dom.is_element(node))
-            .find_map(|&node| {
-                let boxed = styles.pool.get(styles.style_for(node.as_usize()));
-                (boxed.display != DisplayMode::Contents).then(|| ParentFacts::from_style(boxed))
-            })
-            .unwrap_or(ParentFacts::PLAIN);
+            .fold(ParentFacts::PLAIN, |facts, &node| {
+                parent_facts_for_child(&styles.pool, styles.style_for(node.as_usize()), facts)
+            });
         self.cache.container_stack.clear();
         self.container_chain_id = 0;
         let mut filter = AncestorFilter::new();
@@ -3271,7 +3275,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             shareable_node_state(dom, node),
             prepared.filter,
             inline_hash,
-            parent_facts_for_child(&styles.pool, parent_style, ParentFacts::PLAIN),
+            parent_facts_for_child(&styles.pool, parent_style, prepared.parent_facts),
             None,
             self.saw_sibling_value,
             inline_attr,
@@ -3290,7 +3294,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
     ) -> Option<StyleId> {
         let prepared = self.prepare_standalone(node, styles);
         self.push_container(node, &styles.pool, styles.style_for(node.as_usize()));
-        let parent_facts = parent_facts_for_child(&styles.pool, parent_style, ParentFacts::PLAIN);
+        let parent_facts =
+            parent_facts_for_child(&styles.pool, parent_style, prepared.parent_facts);
         self.compute_pseudo_style(
             node,
             pseudo,
@@ -11494,6 +11499,12 @@ mod tests {
         let absolute = element(&mut dom, ruby, "span", &[("style", "position:absolute")]);
         let contents = element(&mut dom, ruby, "span", &[("style", "display:contents")]);
         let nested = element(&mut dom, contents, "b", &[("style", "display:block")]);
+        let block = &[("style", "display:block")];
+        let inline = element(&mut dom, ruby, "span", &[]);
+        let inline_in_inline = element(&mut dom, inline, "b", &[]);
+        let through_inline = element(&mut dom, inline_in_inline, "p", block);
+        let inline_block = element(&mut dom, ruby, "span", &[("style", "display:inline-block")]);
+        let below_block = element(&mut dom, inline_block, "p", block);
         let styles = resolve(&dom, crate::ua_defaults::DEFAULT_HTML_UA_CSS, &[]);
         for (display, node, expected) in children {
             assert_eq!(computed(&styles, node).display, expected, "{display}");
@@ -11506,6 +11517,9 @@ mod tests {
         assert_eq!(floated_box.float, FloatSide::None);
         assert_eq!(computed(&styles, absolute).display, DisplayMode::Block);
         assert_eq!(computed(&styles, nested).display, DisplayMode::InlineBlock);
+        let through = computed(&styles, through_inline).display;
+        assert_eq!(through, DisplayMode::InlineBlock);
+        assert_eq!(computed(&styles, below_block).display, DisplayMode::Block);
     }
 
     #[test]
