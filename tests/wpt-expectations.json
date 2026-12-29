@@ -2569,7 +2569,7 @@
     "reason": "T18 enrollment (css-display): measured PASS"
   },
   "/css/css-display/display-first-line-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 0/1 subtests pass"
   },
   "/css/css-display/display-inline-dynamic-001.html": {
@@ -6711,7 +6711,7 @@
     "reason": "T18 enrollment (css-values): 0/3 subtests pass"
   },
   "/css/css-values/ch-pseudo-recalc-on-font-load.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/5 subtests pass"
   },
   "/css/css-values/ch-recalc-on-font-load.html": {
@@ -7225,7 +7225,7 @@
     "reason": "T18 enrollment (css-values): 2/10 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-function-invalidation.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/12 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-function-media-query.tentative.html": {
@@ -7916,7 +7916,7 @@
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/variable-first-line.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-variables): 2/6 subtests pass"
   },
   "/css/css-variables/variable-font-face-01.html": {
@@ -8691,7 +8691,7 @@
     "reason": "auto: rebaselined to actual"
   },
   "/css/cssom/CSSContainerRule.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/CSSCounterStyleRule.html": {
