@@ -6733,7 +6733,7 @@ mod tests {
             "match-parent",
             &limits
         ));
-        assert!(!longhand_accepts(
+        assert!(longhand_accepts(
             PropertyId::TextAlign,
             "-webkit-match-parent",
             &limits

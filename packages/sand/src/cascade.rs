@@ -6047,7 +6047,7 @@ mod tests {
         assert_eq!(child(start, rtl_child), TextAlign::Left);
         assert_eq!(
             child(start, "text-align:inherit;text-align:-webkit-match-parent"),
-            TextAlign::Start
+            TextAlign::Left
         );
         let html = element(&mut dom, root, "html", &[("style", rtl_child)]);
         let justify = "text-align:justify-all";
