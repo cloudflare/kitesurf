@@ -64,8 +64,10 @@ impl MatchCache {
 
     fn begin_match(&mut self, needs_memo: bool) {
         self.memo_enabled = needs_memo;
+        if self.attempt_count > FREE_ATTEMPTS {
+            self.attempts.clear();
+        }
         self.attempt_count = 0;
-        self.attempts.clear();
         self.backtrack_depth = 0;
         if !self.is_memo.is_empty() {
             self.is_memo.clear();
@@ -851,18 +853,16 @@ fn match_is<D: DomView>(
     match &**list {
         [_] if !passes_ancestor_filter(&list.branch_masks, 0, ctx) => MatchResult::Failed,
         [one] => {
+            if cache.backtrack_depth < MEMO_DEPTH {
+                return match_single_branch(dom, node, one, ctx, cache);
+            }
             let key = list.as_ptr() as usize;
             let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
-            let use_memo = cache.backtrack_depth >= MEMO_DEPTH;
-            if use_memo {
-                if let Some(known) = cache.is_memo_get(node, key, scope) {
-                    return known;
-                }
+            if let Some(known) = cache.is_memo_get(node, key, scope) {
+                return known;
             }
             let result = match_single_branch(dom, node, one, ctx, cache);
-            if use_memo {
-                cache.is_memo_put(node, key, scope, result);
-            }
+            cache.is_memo_put(node, key, scope, result);
             result
         }
         _ => matches_any(dom, node, list, &list.branch_masks, ctx, cache),
@@ -926,35 +926,44 @@ fn matches_any<D: DomView>(
 ) -> MatchResult {
     #[cfg(test)]
     crate::test_support::bump_work(1);
+    if cache.backtrack_depth < MEMO_DEPTH {
+        cache.backtrack_depth += 1;
+        let result = match_branches(dom, node, list, masks, ctx, cache);
+        cache.backtrack_depth -= 1;
+        return result;
+    }
     let key = list.as_ptr() as usize;
     let scope = ctx.scope_root.map_or(u32::MAX, |node| node.0);
-    let use_memo = cache.backtrack_depth >= MEMO_DEPTH;
-    if use_memo {
-        if let Some(known) = cache.is_memo_get(node, key, scope) {
-            return known;
-        }
+    if let Some(known) = cache.is_memo_get(node, key, scope) {
+        return known;
     }
     let result = with_depth(cache, |cache| {
-        if !dom.is_element(node) {
-            return MatchResult::Failed;
-        }
-        for (branch, sel) in list.iter().enumerate() {
-            if !passes_doc_presence(sel, ctx) || !passes_ancestor_filter(masks, branch, ctx) {
-                continue;
-            }
-            match match_complex(dom, node, &sel.ops, ctx, cache) {
-                MatchResult::Matched => return MatchResult::Matched,
-                MatchResult::Exhausted => return MatchResult::Exhausted,
-                _ => {}
-            }
-        }
-        MatchResult::Failed
+        match_branches(dom, node, list, masks, ctx, cache)
     })
     .unwrap_or(MatchResult::Exhausted);
-    if use_memo {
-        cache.is_memo_put(node, key, scope, result);
-    }
+    cache.is_memo_put(node, key, scope, result);
     result
+}
+
+/// Tries each branch of a selector list on `node`.
+fn match_branches<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: &[Sel],
+    masks: &[[u64; 2]],
+    ctx: &Ctx,
+    cache: &mut MatchCache,
+) -> MatchResult {
+    for (branch, sel) in list.iter().enumerate() {
+        if !passes_doc_presence(sel, ctx) || !passes_ancestor_filter(masks, branch, ctx) {
+            continue;
+        }
+        let result = match_complex(dom, node, &sel.ops, ctx, cache);
+        if matches!(result, MatchResult::Matched | MatchResult::Exhausted) {
+            return result;
+        }
+    }
+    MatchResult::Failed
 }
 
 /// The combinator linking a relative selector to its anchor, and where its inner ops end.
@@ -1541,6 +1550,9 @@ pub(crate) fn eval_attr_matcher(op: AttrOp, expected: &str, ci: bool, actual: &s
     match op {
         AttrOp::Exists => true,
         AttrOp::Exact if !ci => str_eq(actual, expected),
+        AttrOp::Exact if actual.len() != expected.len() => false,
+        // Every other test needs a value at least as long as the text it looks for.
+        _ if actual.len() < expected.len() => false,
         _ => eval_attr_slow(op, expected, ci, actual),
     }
 }
