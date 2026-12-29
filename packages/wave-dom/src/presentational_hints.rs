@@ -173,12 +173,15 @@ impl<'a> Hints<'a> {
             }
         }
         if self.name == "body" {
-            for attr in ["marginwidth", "leftmargin"] {
-                self.push_dimension(css, attr, &["margin-left", "margin-right"]);
+            // marginwidth/marginheight map to both sides and hide leftmargin/topmargin.
+            if self.attr("marginwidth").is_none() {
+                self.push_dimension(css, "leftmargin", &["margin-left", "margin-right"]);
             }
-            for attr in ["marginheight", "topmargin"] {
-                self.push_dimension(css, attr, &["margin-top", "margin-bottom"]);
+            self.push_dimension(css, "marginwidth", &["margin-left", "margin-right"]);
+            if self.attr("marginheight").is_none() {
+                self.push_dimension(css, "topmargin", &["margin-top", "margin-bottom"]);
             }
+            self.push_dimension(css, "marginheight", &["margin-top", "margin-bottom"]);
         }
     }
 
@@ -537,4 +540,29 @@ pub(crate) fn table_cellpadding_for(doc: &Document, node: NodeId) -> Option<&str
         current = doc.links(id).and_then(|links| links.parent);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_hints(attrs: &str) -> String {
+        let doc = Document::from_html(&format!("<!doctype html><body id=b {attrs}>"));
+        let body = doc.get_element_by_id("b").expect("body");
+        hint_css(&doc, body, doc.element(body).expect("element")).unwrap_or_default()
+    }
+
+    #[test]
+    fn body_margin_attributes_map_like_chrome() {
+        let attrs = r#"leftmargin="40" topmargin="10" rightmargin="20" bottommargin="30""#;
+        let chrome = "margin-left:40px;margin-right:40px;margin-top:10px;margin-bottom:10px;";
+        assert_eq!(body_hints(attrs), chrome);
+        let attrs = r#"marginwidth="12" leftmargin="40" marginheight="6" topmargin="10""#;
+        let wide = "margin-left:12px;margin-right:12px;margin-top:6px;margin-bottom:6px;";
+        assert_eq!(body_hints(attrs), wide);
+        assert_eq!(
+            body_hints(r#"leftmargin="40""#),
+            "margin-left:40px;margin-right:40px;"
+        );
+    }
 }
