@@ -3446,6 +3446,8 @@ mod tests {
             ("calc(100px * progress(50%, 0%, 100%))", px(50.0)),
             ("calc(100px * progress(1s, 0s, 10s))", px(10.0)),
             ("calc(100px * progress(10px, 0px, 0px))", px(100.0)),
+            ("calc(100px * progress(0px, 0px, 0px))", px(0.0)),
+            ("calc(100px * progress(-1px, 0px, 0px))", px(0.0)),
             ("calc(100px * progress(10px, 10px, 10px))", px(0.0)),
             ("calc(100px * progress(50px, 100px, 0px))", px(50.0)),
             ("calc(100px * progress(50%, 0px, 100px))", None),

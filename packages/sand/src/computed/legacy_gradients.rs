@@ -527,6 +527,26 @@ mod tests {
     }
 
     #[test]
+    fn cross_fade_progress_zero_span_matches_chrome() {
+        for (input, expected) in [
+            (
+                "-webkit-cross-fade(url(a.png), url(b.png), progress(10px, 0px, 0px))",
+                "-webkit-cross-fade(url(\"a.png\"), url(\"b.png\"), 100%)",
+            ),
+            (
+                "-webkit-cross-fade(url(a.png), url(b.png), progress(0px, 0px, 0px))",
+                "-webkit-cross-fade(url(\"a.png\"), url(\"b.png\"), 0%)",
+            ),
+            (
+                "-webkit-cross-fade(url(a.png), url(b.png), progress(-1px, 0px, 0px))",
+                "-webkit-cross-fade(url(\"a.png\"), url(\"b.png\"), 0%)",
+            ),
+        ] {
+            assert_eq!(computed(input), expected, "{input}");
+        }
+    }
+
+    #[test]
     fn legacy_gradients_match_standard_geometry() {
         for (legacy_input, standard_input) in [
             (
