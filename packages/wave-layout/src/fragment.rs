@@ -853,6 +853,7 @@ struct NodeChunk {
     fragments: Box<[Option<FragmentId>; NODE_CHUNK_LEN]>,
     generations: Box<[u8; NODE_CHUNK_LEN]>,
     kinds: Box<[u64; NODE_CHUNK_LEN / 64]>,
+    live: u16,
 }
 
 fn chunk_array<T: Clone + Default + std::fmt::Debug, const N: usize>() -> Box<[T; N]> {
@@ -867,6 +868,7 @@ impl NodeChunk {
             fragments: chunk_array(),
             generations: chunk_array(),
             kinds: chunk_array(),
+            live: 0,
         })
     }
 
@@ -939,6 +941,7 @@ impl DenseNodeFragments {
                 old = Some((fragment, old_generation, old_kind));
             }
             let (old, old_generation, old_kind) = old.unwrap_or((None, 0, SlotKind::First));
+            let was_empty = old.is_none();
             if old.is_none() || old_generation != generation {
                 // Free or another generation: the map gives up this kind and keeps the other.
                 let previous = if self.overflow.is_empty() {
@@ -966,6 +969,9 @@ impl DenseNodeFragments {
                 } else {
                     chunk.kinds[slot >> 6] &= !bit;
                 }
+                if was_empty {
+                    chunk.live += 1;
+                }
                 chunk.fragments[slot] = Some(id);
                 return previous;
             }
@@ -990,6 +996,7 @@ impl DenseNodeFragments {
                 {
                     let removed = chunk.fragments[slot].take();
                     chunk.generations[slot] = 0;
+                    chunk.live -= 1;
                     self.count -= 1;
                     return removed;
                 }
@@ -1041,19 +1048,28 @@ impl DenseNodeFragments {
             let Some(chunk) = entry.as_deref_mut() else {
                 continue;
             };
-            let mut live = 0usize;
-            for slot in 0..NODE_CHUNK_LEN {
-                let matches = chunk.kind(slot) == kind;
-                let Some(id) = chunk.fragments[slot].as_mut() else {
-                    continue;
+            for word_index in 0..chunk.kinds.len() {
+                let word = chunk.kinds[word_index];
+                let mut candidates = match kind {
+                    SlotKind::Inline => word,
+                    SlotKind::First => !word,
                 };
-                if matches && !keep(id) {
+                while candidates != 0 {
+                    let bit = candidates.trailing_zeros() as usize;
+                    candidates &= candidates - 1;
+                    let slot = (word_index << 6) + bit;
+                    let Some(id) = chunk.fragments[slot].as_mut() else {
+                        continue;
+                    };
+                    if keep(id) {
+                        continue;
+                    }
                     chunk.fragments[slot] = None;
                     chunk.generations[slot] = 0;
-                    continue;
+                    chunk.live -= 1;
                 }
-                live += 1;
             }
+            let live = chunk.live as usize;
             if live == 0 {
                 *entry = None;
             }
@@ -3630,6 +3646,7 @@ mod tests {
     use crate::{BoxId, FragmentId};
     use wave_dom::NodeId;
     use wave_text::shape::ShapedGlyph;
+    use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
 
     #[test]
@@ -4196,6 +4213,66 @@ mod tests {
         assert_eq!(table.get(SlotKind::First, &node(20, 2)), Some(&frag(32)));
         assert_eq!(table.remove(SlotKind::Inline, &node(20, 1)), Some(frag(31)));
         assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn dense_table_matches_map_under_random_operations() {
+        let node = |index, generation| NodeId::from_parts(index, generation).expect("node");
+        let indices = [0u32, 1, 63, 1024, 1025, 2048, 2050, 3071];
+        let mut table = super::DenseNodeFragments::default();
+        let mut model: HashMap<(SlotKind, u32), (u8, FragmentId)> = HashMap::new();
+        for step in 0..400u32 {
+            let mix = |salt: u32| step.wrapping_mul(2_654_435_761) ^ salt.wrapping_mul(40_503);
+            let index = indices[mix(1) as usize % indices.len()];
+            let generation = 1 + mix(2) as u8 % 2;
+            let kind = [SlotKind::First, SlotKind::Inline][mix(3) as usize % 2];
+            let id = fragment_id(mix(4) % 500);
+            match mix(5) % 10 {
+                0..=4 => {
+                    let old = model.insert((kind, index), (generation, id));
+                    let expected = old.filter(|(g, _)| *g == generation).map(|(_, id)| id);
+                    assert_eq!(table.insert(kind, node(index, generation), id), expected);
+                }
+                5..=7 => {
+                    let hit = model.get(&(kind, index)).map(|e| e.0) == Some(generation);
+                    let expected = hit.then(|| model.remove(&(kind, index)).expect("entry").1);
+                    assert_eq!(table.remove(kind, &node(index, generation)), expected);
+                }
+                _ => {
+                    let keep = [SlotKind::First, SlotKind::Inline][mix(6) as usize % 2];
+                    table.retain(keep, |found| *found != id);
+                    model.retain(|(k, _), (_, found)| *k != keep || *found != id);
+                }
+            }
+            assert_eq!(table.len(), model.len(), "len at step {step}");
+            for (&(kind, index), &(generation, id)) in &model {
+                assert_eq!(table.get(kind, &node(index, generation)), Some(&id));
+            }
+            for kind in [SlotKind::First, SlotKind::Inline] {
+                let got: HashSet<_> = table.iter(kind).collect();
+                let want: HashSet<_> = model
+                    .iter()
+                    .filter(|((k, _), _)| *k == kind)
+                    .filter_map(|(&(_, i), &(g, id))| NodeId::from_parts(i, g).map(|n| (n, id)))
+                    .collect();
+                assert_eq!(got, want, "iter at step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn dense_retain_drops_empty_chunks_and_keeps_mixed_ones() {
+        let node = |index| NodeId::from_index(index).expect("node");
+        let mut table = super::DenseNodeFragments::default();
+        let chunk = super::NODE_CHUNK_LEN as u32;
+        let (inline_only, mixed) = (node(chunk + 1), node(2 * chunk + 3));
+        table.insert(SlotKind::Inline, inline_only, fragment_id(1));
+        table.insert(SlotKind::First, mixed, fragment_id(2));
+        table.insert(SlotKind::Inline, mixed, fragment_id(3));
+        table.retain(SlotKind::Inline, |_| false);
+        assert!(table.chunks[1].is_none() && table.chunks[2].is_some());
+        assert_eq!((table.len(), table.iter(SlotKind::Inline).count()), (1, 0));
+        assert_eq!(table.get(SlotKind::First, &mixed), Some(&fragment_id(2)));
     }
 
     #[test]

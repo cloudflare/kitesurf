@@ -384,14 +384,22 @@ impl FragmentTree {
         self.node_fragments
             .retain(SlotKind::Inline, |id| settle(id));
         self.letter_fragments.retain(|_, id| settle(id));
+        let mut extra_changed = false;
         self.inline_node_extra.retain(|_, ids| {
-            ids.retain(settle);
+            ids.retain(|id| {
+                let before = *id;
+                let kept = settle(id);
+                extra_changed |= !kept || *id != before;
+                kept
+            });
             !ids.is_empty()
         });
-        self.inline_extra_seen.clear();
-        for (&node, ids) in &self.inline_node_extra {
-            for &id in ids {
-                self.inline_extra_seen.insert((node, id));
+        if extra_changed {
+            self.inline_extra_seen.clear();
+            for (&node, ids) in &self.inline_node_extra {
+                for &id in ids {
+                    self.inline_extra_seen.insert((node, id));
+                }
             }
         }
         self.split_parts.retain(|_, ids| {
@@ -481,6 +489,9 @@ impl FragmentTree {
             let Some(old) = self.get(id).map(Fragment::payload) else {
                 continue;
             };
+            if !matches!(old, FragmentPayload::LineRange { .. }) {
+                continue;
+            }
             self.count_lines(old, &mut counts);
             if let Some(unrounded) = backup.payload(id) {
                 if unrounded != old {
@@ -504,6 +515,9 @@ impl FragmentTree {
             let new = self.copy_lines_to(old, &mut moved);
             if let Some(fragment) = self.get_mut(id) {
                 fragment.set_payload(new);
+            }
+            if !matches!(old, FragmentPayload::LineRange { .. }) {
+                continue;
             }
             // Rounding to a grid of cells can have moved the lines. It then keeps both, and the
             // next pass starts from the old ones.
