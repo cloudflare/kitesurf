@@ -27,10 +27,26 @@ impl FragmentTree {
     }
 
     pub(crate) fn remove_freed_block(&mut self, id: FragmentId) {
-        self.freed_blocks.remove(&id);
+        if let Some(record) = self.freed_blocks.remove(&id) {
+            self.thawed_blocks.insert(id, record);
+        }
         if let Some(fragment) = self.get_mut(id) {
             fragment.set_freed_block(false);
         }
+    }
+
+    /// Take the children out of a block that a read laid out. The next compaction frees them.
+    pub(crate) fn free_block_again(&mut self, id: FragmentId) {
+        let Some(record) = self.thawed_blocks.remove(&id) else {
+            return;
+        };
+        self.detach_child_subtree(self.get(id).and_then(|fragment| fragment.first_child));
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.first_child = None;
+            fragment.set_freed_block(true);
+            self.freed_blocks.insert(id, record);
+        }
+        self.invalidate_child_index();
     }
 
     /// Unlink and free every descendant in `freed`, keeping `block` and its own answers.

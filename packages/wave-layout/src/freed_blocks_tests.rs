@@ -245,6 +245,35 @@ fn reads_after_freeing_match_a_fresh_layout_with_reused_ids() {
 }
 
 #[test]
+fn a_read_of_the_page_lays_out_no_freed_block() {
+    let mut page = Page::new(&format!("{BODY}{}", MORE.repeat(12)), true);
+    let (before, body) = (page.engine.fragments().len(), page.select("body")[0]);
+    assert!(!page.materialize(body));
+    assert_eq!(page.engine.fragments().len(), before);
+}
+
+#[test]
+fn blocks_that_reads_laid_out_are_freed_again_and_read_the_same() {
+    let words = "lorem ipsum dolor sit amet ".repeat(40);
+    let row = format!("<section><div><p>{words}</p></div><div><p>{words}</p></div></section>");
+    let body = format!("<div class='spacer'></div>{}", row.repeat(300));
+    let (mut page, kept) = (Page::new(&body, true), Page::new(&body, false));
+    let before = page.engine.fragments().len();
+    let texts = page.select("p");
+    for _ in 0..2 {
+        for &node in &texts {
+            page.engine.evict_far_text();
+            page.materialize(node);
+            assert_eq!(page.rects(node), kept.rects(node), "{node:?}");
+        }
+        page.engine.drop_far_lines();
+        assert_eq!(page.engine.fragments().len(), before, "freed again");
+    }
+    page.materialize_all();
+    page.assert_matches(&kept);
+}
+
+#[test]
 fn freeing_table_blocks_drops_their_box_caches() {
     let body = format!("{BODY}{}", MORE.repeat(12));
     let mut page = Page::new(&body, true);

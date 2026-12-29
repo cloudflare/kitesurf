@@ -1504,6 +1504,8 @@ pub struct FragmentTree {
     /// from `extras` so that the large cold record is only made for the rare rest.
     collapsed_margins: ChunkedMap<(MarginStrut, MarginStrut)>,
     pub(crate) freed_blocks: FxHashMap<FragmentId, FreedBlock>,
+    /// The blocks that a read laid out again, with what lays them out once they are freed again.
+    pub(crate) thawed_blocks: FxHashMap<FragmentId, FreedBlock>,
     freed_dirty: bool,
     spaces: SharedSpaces,
     /// The out-of-flow boxes that a box left to its ancestors, by the fragment of the box. Their

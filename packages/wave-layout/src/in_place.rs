@@ -90,6 +90,8 @@ impl LayoutEngine {
         // Every edit leaves the lines of the old text behind, and without a pass nothing else drops
         // them.
         self.evict_far_text();
+        // An edit can change what the records of these say about their blocks.
+        self.fragments.thawed_blocks.clear();
         let is_done = self.lay_out_children(text, &mut edits)
             && freed
                 .iter()

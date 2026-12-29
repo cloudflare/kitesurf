@@ -42,9 +42,10 @@ impl LayoutEngine {
     }
 
     pub(crate) fn drop_far_lines(&mut self) {
-        let far = self.far_text();
+        let (far, blocks) = self.far_text();
         // The scan lets a page keep some dead lines, and a few long ones can fill the budget.
         if far.is_empty()
+            && blocks.is_empty()
             && self.fragments.text_bytes() <= self.text_left
             && !self.fragments.has_dead_lines()
         {
@@ -57,6 +58,9 @@ impl LayoutEngine {
         if let Some(cache) = cache.as_mut() {
             let ids: FxHashSet<FragmentId> = far.iter().map(|&(id, _, _)| id).collect();
             cache.remove_ids(&ids);
+        }
+        for id in blocks {
+            self.fragments.free_block_again(id);
         }
         for &(id, _, _) in &far {
             let payload = self.fragments.evict_text(id);
@@ -81,15 +85,17 @@ impl LayoutEngine {
         self.text_left = self.fragments.text_bytes();
     }
 
-    fn far_text(&self) -> Vec<(FragmentId, BandFrame, bool)> {
+    /// The shaped text far from the screen, and the blocks there that a read laid out.
+    fn far_text(&self) -> (Vec<(FragmentId, BandFrame, bool)>, Vec<FragmentId>) {
         let around_scrolled = self.around_scrolled();
         let mut walk = FarTextWalk {
             engine: self,
             around_scrolled: &around_scrolled,
             far: Vec::new(),
+            blocks: Vec::new(),
         };
         self.visit_frames_where(&mut walk);
-        walk.far
+        (walk.far, walk.blocks)
     }
 
     /// How many texts each condition of `far_text` rejects: visited, with lines, near, without a
@@ -142,6 +148,16 @@ struct FarTextWalk<'a> {
     engine: &'a LayoutEngine,
     around_scrolled: &'a FxHashSet<FragmentId>,
     far: Vec<(FragmentId, BandFrame, bool)>,
+    blocks: Vec<FragmentId>,
+}
+
+impl FarTextWalk<'_> {
+    fn is_near_block(&self, block: &Fragment, frame: BandFrame) -> bool {
+        let ink = block.ink_overflow(&self.engine.fragments);
+        let height = ink.height.max(block.border_rect.height);
+        let (y, engine) = (frame.y + ink.y, self.engine);
+        engine.is_near_at(y, height, frame.scroll, frame.band)
+    }
 }
 
 impl FrameWalk for FarTextWalk<'_> {
@@ -153,6 +169,12 @@ impl FrameWalk for FarTextWalk<'_> {
         complex: bool,
     ) -> bool {
         if self.engine.print_rows_unknown(id, fragment) {
+            return false;
+        }
+        let is_thawed = self.engine.fragments.thawed_blocks.contains_key(&id);
+        if is_thawed && !self.is_near_block(fragment, frame) && !self.around_scrolled.contains(&id)
+        {
+            self.blocks.push(id);
             return false;
         }
         let has_lines = matches!(fragment.payload(), FragmentPayload::LineRange { .. });

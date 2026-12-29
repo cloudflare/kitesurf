@@ -1536,6 +1536,8 @@ impl DomHandle {
             dom, layout, text, ..
         } = &mut *doc;
         layout.ensure_skipped_descendant_laid_out(dom, text, node);
+        // A script can read all of a long page between two frames.
+        layout.evict_far_text();
         layout.ensure_block_materialized(dom, text, node);
     }
 

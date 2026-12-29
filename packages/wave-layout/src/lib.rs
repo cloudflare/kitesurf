@@ -2967,7 +2967,8 @@ impl LayoutEngine {
             .any(|change| self.freed_ancestor(doc, change.parent).is_some())
     }
 
-    /// Lay out the freed blocks that hold `node`, outermost first, and those below it.
+    /// Lay out the freed blocks that hold `node`, outermost first. A block above a freed one has
+    /// its own answers, so those below `node` only count if it has no box.
     pub fn ensure_block_materialized(
         &mut self,
         doc: &Document,
@@ -2984,7 +2985,8 @@ impl LayoutEngine {
             current = wave_dom::flat_tree::flat_parent(doc, id);
         }
         blocks.reverse();
-        let mut stack = vec![node];
+        let has_box = !self.fragments.fragments_for_node(node).is_empty();
+        let mut stack: Vec<NodeId> = (!has_box).then_some(node).into_iter().collect();
         while let Some(id) = stack.pop() {
             self.push_freed_blocks_at(id, &mut blocks);
             wave_dom::flat_tree::for_each_flat_child(doc, id, |child| stack.push(child));
@@ -3022,8 +3024,11 @@ impl LayoutEngine {
         let blocks: Vec<FragmentId> = self.fragments.freed_blocks.keys().copied().collect();
         let mut changed = false;
         for block in blocks {
+            // Readers shape the text that they need, so that of the page never has to be here.
+            self.evict_far_text();
             if self.fragments.is_freed_block(block) {
                 changed |= self.materialize_freed_block(doc, text, block);
+                self.fragments.thawed_blocks.clear();
             }
         }
         changed
