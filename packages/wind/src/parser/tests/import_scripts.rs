@@ -4,6 +4,10 @@
 
 //! `importScripts` extractor tests mirrored from `packages/core/src/js/tests/import_scripts.rs`.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::urls;
 
 #[test]

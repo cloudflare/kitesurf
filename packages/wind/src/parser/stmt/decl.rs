@@ -4,6 +4,8 @@
 
 //! Variable declarations, `for` statements, functions and methods.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::super::ast::{
@@ -19,6 +21,44 @@ use crate::parser::PError as JsError;
 use crate::parser::skip_scan::is_immediately_invoked;
 use crate::error::Span;
 use crate::small_map::SmallSet;
+
+// Keeps common short `let`/`const` declarations off the heap; spills to `SmallSet`
+// past eight bindings so large declaration lists stay linear.
+#[inline]
+fn record_lexical_atom(
+    small: &mut SmallVec<[Atom; 8]>,
+    large: &mut Option<SmallSet<Atom>>,
+    atom: Atom,
+) -> bool {
+    if let Some(set) = large.as_mut() {
+        return set.insert(atom);
+    }
+    if small.contains(&atom) {
+        return false;
+    }
+    if small.len() < 8 {
+        small.push(atom);
+        return true;
+    }
+    record_lexical_atom_spill(small, large, atom)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn record_lexical_atom_spill(
+    small: &mut SmallVec<[Atom; 8]>,
+    large: &mut Option<SmallSet<Atom>>,
+    atom: Atom,
+) -> bool {
+    let mut set: SmallSet<Atom> = SmallSet::default();
+    for &prev in small.iter() {
+        set.insert(prev);
+    }
+    let fresh = set.insert(atom);
+    *large = Some(set);
+    fresh
+}
 
 /// Context for parsing a function header and body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +86,7 @@ pub(crate) struct MethodOptions {
     pub(crate) allow_super_call: bool,
     pub(crate) strict_override: Option<bool>,
     pub(crate) arity: ParamArity,
+    pub(crate) lazy_preparse: bool,
 }
 
 /// What a finished function needs to be stored, apart from the parser state it restores.
@@ -60,6 +101,8 @@ pub(crate) struct FunctionSpec {
     pub(crate) kind: FunctionKind,
     pub(crate) span: Span,
     pub(crate) lazy_allowed: bool,
+    pub(crate) preparsed: bool,
+    pub(crate) no_refs: bool,
 }
 
 impl Parser<'_> {
@@ -79,9 +122,40 @@ impl Parser<'_> {
     pub(crate) fn finish_function(&mut self, spec: FunctionSpec, saved: SavedContext) -> FnId {
         let mentions_arguments = self.mentions_arguments;
         let mentions_new_target = self.mentions_new_target;
+        let mentions_super = self.mentions_super;
         let has_direct_eval = self.has_direct_eval;
         let has_var = self.has_var;
         let mut lazy = self.function_lazy_bits(spec.lazy_allowed);
+        if spec.preparsed {
+            lazy.set(LazyBits::PREPARSED);
+            if spec.no_refs {
+                lazy.set(LazyBits::NO_REFS);
+            }
+        } else {
+            if self.skip_lazy_refs {
+                lazy.set(LazyBits::NO_REFS);
+            }
+            // Look ahead past grouping so member and sequence callees are marked immediate too.
+            if matches!(spec.kind, FunctionKind::Expression | FunctionKind::Arrow)
+                && is_immediately_invoked(self.source, spec.span.end as usize)
+            {
+                lazy.set(LazyBits::IMMEDIATE);
+            }
+            if spec.expr_body.is_none() {
+                let stmts = self.arena.stmt_items(spec.body);
+                if let Err(error) = decl_scope::check_scope_list(
+                    &self.arena,
+                    self.atoms,
+                    self.var_scopes.top_mut(),
+                    stmts,
+                    spec.params,
+                    &[],
+                    spec.strict,
+                    ScopeKind::TopLevel,
+                ) {
+                    self.record_scope_error(error);
+                }
+                self.var_scopes.pop_boundary();
             }
         }
         let free_refs = self.restore_scope(saved, spec.body, !spec.strict, spec.name);
@@ -98,6 +172,7 @@ impl Parser<'_> {
             span: spec.span,
             mentions_arguments,
             mentions_new_target,
+            mentions_super,
             has_direct_eval,
             has_var,
             lazy,
@@ -116,12 +191,16 @@ impl Parser<'_> {
     }
 
     fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
+        matches!(token.kind, TokenKind::Ident) && self.span_bytes(token.span) == name.as_bytes()
     }
 
     /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
     #[optimize(size)]
     fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
+        if first.line_terminator_before
+            || !matches!(first.kind, TokenKind::Ident | TokenKind::IdentEsc)
+        {
             return Ok(false);
         }
         if !for_head {
@@ -142,6 +221,10 @@ impl Parser<'_> {
         {
             return Ok(false);
         }
+        Ok(matches!(
+            second.kind,
+            TokenKind::Ident | TokenKind::IdentEsc
+        ))
     }
 
     #[optimize(size)]
@@ -237,6 +320,8 @@ impl Parser<'_> {
         in_for_head: bool,
     ) -> Result<Range, JsError> {
         let mut decls: Vec<VarDeclarator> = Vec::new();
+        let mut lexical_small: SmallVec<[Atom; 8]> = SmallVec::new();
+        let mut lexical_large: Option<SmallSet<Atom>> = None;
         loop {
             let pat = self.parse_binding_pattern(kind != VarKind::Var)?;
             if kind.is_using() && !matches!(self.arena.pat(pat).kind, PatKind::Ident(_)) {
@@ -246,6 +331,7 @@ impl Parser<'_> {
                 ));
             }
             if kind != VarKind::Var {
+                self.record_lexical_pat(pat, &mut lexical_small, &mut lexical_large)?;
             } else {
                 if self.lazy_depth > 0 {
                     self.declare_lazy_pattern_var(pat);
@@ -266,6 +352,29 @@ impl Parser<'_> {
             }
         }
         Ok(self.arena.append_declarators(decls))
+    }
+
+    fn record_lexical_pat(
+        &self,
+        pat: super::super::ast::PatId,
+        small: &mut SmallVec<[Atom; 8]>,
+        large: &mut Option<SmallSet<Atom>>,
+    ) -> Result<(), JsError> {
+        let node = self.arena.pat(pat);
+        if let PatKind::Ident(atom) = node.kind {
+            if !record_lexical_atom(small, large, atom) {
+                return Err(self.redeclared(atom, node.span));
+            }
+            return Ok(());
+        }
+        let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
+        collect_pat_names(&self.arena, pat, None, &mut names);
+        for &(atom, span) in &names {
+            if !record_lexical_atom(small, large, atom) {
+                return Err(self.redeclared(atom, span));
+            }
+        }
+        Ok(())
     }
 
     #[optimize(size)]
@@ -325,6 +434,7 @@ impl Parser<'_> {
         Err(JsError::syntax(message, self.arena.pat(decl.pat).span))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn parse_for_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::For)?.start;
@@ -346,6 +456,7 @@ impl Parser<'_> {
         self.expect_punct(Punct::LParen)?;
         let scope = self.push_lazy_scope();
         let result = match self.cur.kind {
+            Punct::Semicolon => {
                 if is_await {
                     return Err(JsError::syntax(
                         "for-await can only be used with for-of loops",
@@ -354,6 +465,8 @@ impl Parser<'_> {
                 }
                 self.finish_for_classic(start, ForInit::None)
             }
+            Kw::Var | Kw::Const => self.parse_for_head(start, is_await, true),
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 let declaration = if self.at_contextual("using") {
                     self.using_starts_declaration(true)?
                 } else if self.at_contextual("await") {
@@ -458,6 +571,7 @@ impl Parser<'_> {
         } else if let ForHead::Expr(expr) = &left
             && !is_await
             && matches!(self.arena.expr(*expr).kind, ExprKind::Identifier(_))
+            && self.span_bytes(self.arena.expr(*expr).span) == b"async"
         {
             return Err(JsError::syntax(
                 "The left-hand side of a for-of loop may not be 'async'",
@@ -613,6 +727,14 @@ impl Parser<'_> {
             declaration_name
         };
         let params = self.parse_formal_parameters()?;
+        self.push_lazy_body_scope();
+        let (body_range, had_use_strict, body_span, preparsed, no_refs) =
+            if self.preparse_min_bytes != 0 {
+                self.parse_or_preparse_body(start, &params, name, mode == FunctionMode::Expression)?
+            } else {
+                let (body, strict, span) = self.parse_function_body_block()?;
+                (body, strict, span, false, false)
+            };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, false, had_use_strict)?;
         if final_strict && let Some((atom, span)) = name {
@@ -635,6 +757,8 @@ impl Parser<'_> {
                 kind,
                 span,
                 lazy_allowed: true,
+                preparsed,
+                no_refs,
             },
             saved,
         )?;
@@ -656,6 +780,7 @@ impl Parser<'_> {
 
     #[optimize(size)]
     fn parse_function_name(&mut self, mode: FunctionMode) -> Result<Option<(Atom, Span)>, JsError> {
+        if matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc) {
             let pair = self.parse_binding_identifier(false)?;
             return Ok(Some(pair));
         }
@@ -687,9 +812,23 @@ impl Parser<'_> {
         });
         let params = self.parse_formal_parameters()?;
         self.check_param_arity(&params, opts.arity)?;
+        self.push_lazy_body_scope();
+        let header_ok = self
+            .source
+            .get(opts.start as usize..self.cur.span.start as usize)
+            .and_then(crate::compiler::lazy::method_params_offset)
+            .is_some_and(|offset| offset > 0);
+        let (body_range, had_use_strict, body_span, preparsed, no_refs) =
+            if self.preparse_min_bytes != 0 && opts.lazy_preparse && header_ok {
+                self.parse_or_preparse_body(opts.start, &params, None, false)?
+            } else {
+                let (body, strict, span) = self.parse_function_body_block()?;
+                (body, strict, span, false, false)
+            };
         let final_strict = self.strict;
         self.validate_params(&params, final_strict, true, had_use_strict)?;
         let span = Span::new(opts.start, body_span.end);
+        let func = self.finish_function_checked(
             FunctionSpec {
                 name: None,
                 params: params.range,
@@ -700,8 +839,13 @@ impl Parser<'_> {
                 is_generator: opts.is_generator,
                 kind: FunctionKind::Method,
                 span,
+                lazy_allowed: header_ok,
+                preparsed,
+                no_refs,
             },
             saved,
+        )?;
+        Ok(func)
     }
 
     #[optimize(size)]

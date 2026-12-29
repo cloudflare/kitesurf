@@ -4,6 +4,12 @@
 
 //! Parses all 19 `scripts/hotpath/boa-cases.mjs` benchmark sources.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use std::eprintln;
+
 use super::parse_program;
 
 fn cases_path() -> String {

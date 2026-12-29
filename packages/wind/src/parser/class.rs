@@ -4,6 +4,9 @@
 
 //! Class declarations, class expressions, private names, and static blocks.
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use super::ast::{
     ClassAst, ClassElementAst, ClassId, ExprId, ExprKind, MethodKind, PropKey, Range, StmtId,
     StmtKind,
@@ -43,6 +46,7 @@ impl Parser<'_> {
         let start = self.expect_kw(Kw::Class)?.start;
         let saved_strict = self.strict;
         self.strict = true;
+        let name = if matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc) {
             Some(self.parse_binding_identifier(false)?)
         } else if require_name {
             return Err(self.unexpected());
@@ -121,10 +125,12 @@ impl Parser<'_> {
         let mut is_static = false;
         if self.at_contextual("static") {
             let next = self.peek()?;
+            if matches!(next.kind, Punct::LBrace) {
                 return self.parse_static_block(start);
             }
             let name_only = matches!(
                 next.kind,
+                Punct::LParen | Punct::Assign | Punct::Semicolon | Punct::RBrace
             );
             if !name_only {
                 self.bump()?;
@@ -161,6 +167,8 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_class_element_key(&mut self) -> Result<PropKey, JsError> {
         let token = self.cur;
+        if let k @ (TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc) = token.kind {
+            let has_escape = k == TokenKind::PrivateIdentEsc;
             self.bump()?;
             return Ok(PropKey::Private(
                 self.intern_private_name(token, has_escape)?,
@@ -232,6 +240,10 @@ impl Parser<'_> {
             allow_super_call,
             strict_override: Some(true),
             arity,
+            lazy_preparse: !matches!(
+                key,
+                PropKey::Computed(_) | PropKey::Private(_) | PropKey::Number(_)
+            ),
         })?;
         Ok(ClassElementAst::Method {
             key,
@@ -283,6 +295,7 @@ impl Parser<'_> {
             self.top_level_code = saved_top_level_code;
             self.pop_lazy_scope(scope);
             self.ctx = outer;
+            value?
         } else {
             ExprId::NONE
         };
@@ -307,6 +320,8 @@ impl Parser<'_> {
         Err(self.unexpected())
     }
 
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn record_private_name(
         &self,
@@ -348,6 +363,7 @@ impl Parser<'_> {
             bind_arguments: false,
             ..ScopeEnter::new(true, false, false)
         });
+        self.push_lazy_body_scope();
         self.ctx.await_reserved = true;
         self.ctx.allow_await = false;
         self.ctx.yield_reserved = true;

@@ -8,6 +8,7 @@ pub mod ast;
 mod class;
 pub(crate) mod decl_scope;
 mod expr;
+mod ident_cache;
 mod import_scripts;
 mod lazy_state;
 mod lexer;
@@ -15,15 +16,22 @@ pub(crate) mod skip_scan;
 mod messages;
 mod module;
 mod pattern;
+pub(crate) mod preparse;
 mod stmt;
 #[cfg(test)]
 mod tests;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 pub use ast::*;
 pub use import_scripts::import_scripts_literals;
 
 use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
+use crate::string::StringArena;
+use crate::value::StringId;
 pub(crate) use lazy_state::{LazyRefs, parse_script_rules_with_scratch};
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use smallvec::SmallVec;
@@ -32,6 +40,7 @@ use crate::small_map::SmallSet;
 use stmt::FunctionSpec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
+pub(crate) const SURROGATE_PLACEHOLDER_BASE: u32 = 0x10_F000;
 
 fn has_lone_surrogate(units: &[u16]) -> bool {
     let mut index = 0usize;
@@ -52,10 +61,25 @@ fn has_lone_surrogate(units: &[u16]) -> bool {
     false
 }
 
+pub(crate) fn is_well_formed_utf16(units: &[u16]) -> bool {
+    !has_lone_surrogate(units)
+}
+
+/// Returns the parser input for a string, and whether it has placeholders for lone surrogates.
+/// Going through UTF-16 for all strings would take as long as reading the tokens.
+pub(crate) fn string_source(strings: &StringArena, id: StringId) -> (String, bool) {
+    match strings.latin1_to_utf8(id) {
+        Some(text) => (text, false),
+        None => parser_source(&strings.code_units(id)),
+    }
+}
+
 /// Converts UTF-16 source units into parser input, mapping lone surrogates only when present.
+fn parser_source(units: &[u16]) -> (String, bool) {
     if !has_lone_surrogate(units) {
         return (String::from_utf16_lossy(units), false);
     }
+    (crate::names::from_units(units), true)
 }
 
 /// Returns the lone surrogate carrying code unit for a placeholder character.
@@ -130,6 +154,7 @@ pub(crate) struct FuncContext {
     pub(crate) yield_reserved: bool,
     pub(crate) allow_super: bool,
     pub(crate) allow_super_call: bool,
+    pub(crate) in_arrow: bool,
     pub(crate) in_loop: u16,
     pub(crate) in_switch: u16,
     pub(crate) allow_return: bool,
@@ -179,9 +204,11 @@ pub(crate) struct SavedContext {
     has_var: bool,
     inner_is_arrow: bool,
     lazy_depth: u16,
+    lazy_scopes_len: u16,
     lazy_refs_len: u32,
     lazy_declared_len: u32,
     lazy_vars_len: u32,
+    lazy_top_flags: u8,
     lazy_flags: u8,
 }
 
@@ -219,20 +246,31 @@ pub(crate) struct Parser<'a> {
     pub(crate) ctx: FuncContext,
     pub(crate) allow_in: bool,
     pub(crate) depth: u32,
+    pub(crate) safe_depth: u32,
+    pub(crate) floor: u32,
+    pub(crate) initial_safe: u32,
     pub(crate) labels: Vec<(Atom, bool)>,
     pub(crate) label_names: SmallVec<[Atom; 4]>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
+    pub(crate) mentions_super: bool,
     pub(crate) has_direct_eval: bool,
     pub(crate) has_var: bool,
     pub(crate) eval_privates: Vec<Atom>,
     pub(crate) failed_arrows: SmallSet<u64>,
     pub(crate) arrow_cache: expr::ArrowCache,
+    pub(crate) brace_ends: crate::collections::FxHashMap<u32, u32>,
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
+    pub(crate) skip_lazy_blocks: bool,
+    pub(crate) skip_lazy_refs: bool,
     pub(crate) preparse_min_bytes: u32,
+    pub(crate) preparse_nested_only: bool,
+    pub(crate) in_direct_eval: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
+    pub(crate) lazy_user: u32,
+    pub(crate) ident_cache_epoch: u16,
     pub(crate) has_dynamic: bool,
     pub(crate) has_with: bool,
     pub(crate) has_private: bool,
@@ -248,6 +286,7 @@ pub(crate) struct Parser<'a> {
 
 /// Parses a script with the given initial strictness.
 pub fn parse_script(source: &str, atoms: &mut AtomTable, strict: bool) -> Result<Program, JsError> {
+    parse_script_rules(source, atoms, strict, EvalRules::default())
 }
 
 /// Parses a script, enabling or disabling proposal syntax.
@@ -261,6 +300,7 @@ pub fn parse_script_with_proposals(
         proposals,
         ..EvalRules::default()
     };
+    parse_script_rules(source, atoms, strict, rules)
 }
 
 /// Parses a script with proposal syntax and zero-AST preparsing above `preparse_min_bytes`.
@@ -276,6 +316,7 @@ pub fn parse_script_with_lazy(
         preparse_min_bytes,
         ..EvalRules::default()
     };
+    parse_script_rules(source, atoms, strict, rules)
 }
 
 /// What direct eval or lazy function source may name, taken from enclosing code.
@@ -291,7 +332,12 @@ pub(crate) struct EvalRules {
     pub(crate) await_reserved: bool,
     pub(crate) yield_reserved: bool,
     pub(crate) proposals: bool,
+    pub(crate) skip_lazy_blocks: bool,
+    pub(crate) skip_lazy_refs: bool,
     pub(crate) preparse_min_bytes: u32,
+    pub(crate) in_direct_eval: bool,
+    pub(crate) in_indirect_eval: bool,
+    pub(crate) source_text: Option<crate::compiler::bytecode::SourceText>,
 }
 
 pub(crate) fn parse_script_rules(
@@ -300,11 +346,18 @@ pub(crate) fn parse_script_rules(
     strict: bool,
     rules: EvalRules,
 ) -> Result<Program, JsError> {
+    parse_script_inner(source, atoms, strict, rules, false).map_err(PError::into_inner)
 }
 
+#[cfg(test)]
 pub(crate) use self::parse_script_rules as parse_direct_eval;
 
+pub(super) fn parse_script_inner(
+    source: &str,
+    atoms: &mut AtomTable,
+    strict: bool,
     rules: EvalRules,
+    nested: bool,
 ) -> PResult<Program> {
     parse_script_inner_with_scratch(source, atoms, strict, rules, nested, None)
 }
@@ -316,6 +369,7 @@ pub(super) fn parse_script_inner_with_scratch(
     rules: EvalRules,
     nested: bool,
     arena: Option<AstArena>,
+) -> PResult<Program> {
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new_with_scratch(source, atoms, strict, rules.is_module, arena, None)?;
     parser.ctx.allow_super = rules.allow_super;
@@ -324,9 +378,20 @@ pub(super) fn parse_script_inner_with_scratch(
     parser.ctx.class_init = rules.class_init;
     parser.ctx.await_reserved |= rules.await_reserved;
     parser.ctx.yield_reserved |= rules.yield_reserved;
+    parser.preparse_min_bytes = preparse::entry_min_bytes(&rules, source.len(), nested);
+    if let Some(source_text) = rules.source_text {
+        parser.arena.strings.attach_source(source_text);
+    }
+    parser.preparse_nested_only = nested;
     parser.eval_privates = rules.privates;
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
+    parser.skip_lazy_blocks = rules.skip_lazy_blocks;
+    parser.skip_lazy_refs = rules.skip_lazy_refs;
+    parser.in_direct_eval = rules.in_direct_eval;
+    let (result, lazy_refs) = parser.into_script_program();
+    drop(lazy_refs);
+    result
 }
 
 /// Parses the text of an expression that compiled before, to name it in an error message.
@@ -338,6 +403,7 @@ pub(crate) fn parse_site_text(text: &str, atoms: &mut AtomTable) -> Option<(AstA
     parser.ctx.allow_super_call = true;
     parser.ctx.allow_await = true;
     let expr = parser.parse_expression().ok()?;
+    (parser.prev_end as usize == text.len()).then(|| (core::mem::take(&mut parser.arena), expr))
 }
 
 /// Parses an ES module (always strict).
@@ -358,6 +424,7 @@ fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> P
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, true, true)?;
     parser.proposals = proposals;
+    parser.into_module_program()
 }
 
 /// Syntactic form compiled by the dynamic function constructors.
@@ -391,9 +458,13 @@ pub(crate) struct DynamicFunctionParse {
 /// Parses any dynamic function constructor wrapper (`Function`, `AsyncFunction`,
 /// `GeneratorFunction`, `AsyncGeneratorFunction`) with strict body-brace boundary checks.
 pub(crate) fn parse_dynamic_function_kind_with_scratch(
+    source: &str,
+    atoms: &mut AtomTable,
     opts: DynamicFunctionParse,
     arena: Option<AstArena>,
     lazy_refs: &mut Option<Box<LazyRefs>>,
+) -> Result<(Program, FnId), JsError> {
+    let _nesting = crate::nesting::start();
     let mut parser = Parser::new_with_scratch(source, atoms, false, false, arena, lazy_refs.take())
         .map_err(PError::into_inner)?;
     parser.proposals = opts.proposals;
@@ -402,6 +473,9 @@ pub(crate) fn parse_dynamic_function_kind_with_scratch(
     let (result, refs) =
         parser.into_dynamic_function_program_kind(opts.expected_body_open, opts.kind);
     *lazy_refs = refs;
+    result.map_err(PError::into_inner)
+}
+
 impl<'a> Parser<'a> {
     pub(crate) fn new(
         source: &'a str,
@@ -409,8 +483,10 @@ impl<'a> Parser<'a> {
         strict: bool,
         is_module: bool,
     ) -> PResult<Self> {
+        Self::new_with_scratch(source, atoms, strict, is_module, None, None)
     }
 
+    fn parse_script_body(&mut self) -> PResult<Range> {
         self.var_scopes.push();
         let (stmts, _) = self.parse_statement_list(false)?;
         let single_expr = match stmts.as_slice() {
@@ -423,14 +499,34 @@ impl<'a> Parser<'a> {
         if let Some(expr) = single_expr
             && self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE
         {
+            self.mark_immediate_function(expr);
         }
         let body = self.arena.append_stmts(&stmts);
         let expr_error = self.take_pending_expr_error(&self.eval_privates);
         self.check_top_level_scope(&stmts, expr_error)?;
+        Ok(body)
+    }
+
+    fn into_script_program(mut self) -> (PResult<Program>, Option<Box<LazyRefs>>) {
+        let body = match self.parse_script_body() {
+            Ok(body) => body,
+            Err(err) => return (Err(err), self.lazy_refs),
+        };
+        let Self {
+            arena,
+            lazy_refs,
+            strict,
+            ..
+        } = self;
+        let program = Program {
+            arena,
             body,
             module_body: Range::EMPTY,
             is_module: false,
+            strict,
             has_top_level_await: false,
+        };
+        (Ok(program), lazy_refs)
     }
 
     fn parse_dynamic_function_body(
@@ -438,6 +534,8 @@ impl<'a> Parser<'a> {
         expected_body_open: u32,
         kind: DynamicFunctionKind,
     ) -> PResult<(Range, FnId)> {
+        let invalid = |span| PError::syntax("invalid function constructor source", span);
+        let open_paren = self.expect_punct(Punct::LParen)?;
         let fn_start = if kind.is_async() {
             if !self.at_contextual("async") {
                 return Err(invalid(self.cur.span));
@@ -454,7 +552,17 @@ impl<'a> Parser<'a> {
         }
         let saved =
             self.enter_function_scope(ScopeEnter::new(false, kind.is_async(), kind.is_generator()));
+        let params = self.parse_formal_parameters()?;
+        if !self.at_punct(Punct::LBrace) || self.cur.span.start != expected_body_open {
+            return Err(invalid(self.cur.span));
+        }
+        self.push_lazy_body_scope();
+        let (body_range, had_use_strict, body_span) = self.parse_function_body_block()?;
         if body_span.end != (self.source.len() - 1) as u32 {
+            return Err(invalid(body_span));
+        }
+        let final_strict = self.strict;
+        self.validate_params(&params, final_strict, false, had_use_strict)?;
         let fn_span = Span::new(fn_start, body_span.end);
         let func = self.finish_function(
             FunctionSpec {
@@ -468,30 +576,67 @@ impl<'a> Parser<'a> {
                 kind: FunctionKind::Expression,
                 span: fn_span,
                 lazy_allowed: true,
+                preparsed: false,
+                no_refs: false,
             },
             saved,
         );
         if let Some(error) = self.take_pending_scope_error() {
             return Err(error);
         }
+        if self.source.len() < crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE {
             self.arena.functions[func.0 as usize]
                 .lazy
                 .set(LazyBits::IMMEDIATE);
+        }
+        let inner = self.arena.push_expr(ExprKind::Function(func), fn_span);
+        let close_paren = self.expect_punct(Punct::RParen)?;
+        if !self.at_eof() || close_paren.end != self.source.len() as u32 {
+            return Err(invalid(self.cur.span));
+        }
+        let expr_span = Span::new(open_paren.start, close_paren.end);
+        let expr = self.arena.push_expr(ExprKind::Paren { inner }, expr_span);
+        let stmt = self.arena.push_stmt(StmtKind::Expr { expr }, expr_span);
         let stmts = [stmt];
         let body = self.arena.append_stmts(&stmts);
         let expr_error = self.take_pending_expr_error(&[]);
         self.check_top_level_scope(&stmts, expr_error)?;
+        Ok((body, func))
+    }
+
     fn into_dynamic_function_program_kind(
+        mut self,
+        expected_body_open: u32,
         kind: DynamicFunctionKind,
+    ) -> (PResult<(Program, FnId)>, Option<Box<LazyRefs>>) {
         let (body, func) = match self.parse_dynamic_function_body(expected_body_open, kind) {
+            Ok(parsed) => parsed,
+            Err(err) => return (Err(err), self.lazy_refs),
+        };
+        let Self {
+            arena, lazy_refs, ..
+        } = self;
+        let program = Program {
+            arena,
+            body,
+            module_body: Range::EMPTY,
+            is_module: false,
+            strict: false,
             has_top_level_await: false,
+        };
+        (Ok((program, func)), lazy_refs)
+    }
+
+    fn into_module_program(mut self) -> PResult<Program> {
         self.var_scopes.push();
         let items = self.parse_module_statement_list()?;
         let module_body = self.arena.append_module_items(&items);
         let expr_error = self.take_pending_expr_error(&[]);
         self.check_module_scope(&items, expr_error)?;
         let has_top_level_await = self.has_top_level_await;
+        let Self { arena, .. } = self;
         Ok(Program {
+            arena,
             body: Range::EMPTY,
             module_body,
             is_module: true,
@@ -501,9 +646,12 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn enter_function_scope(&mut self, enter: ScopeEnter) -> SavedContext {
+        let labels = core::mem::take(&mut self.labels);
+        let label_names = core::mem::take(&mut self.label_names);
         let saved = self.snapshot(labels, label_names, enter.is_arrow);
         self.mentions_arguments = false;
         self.mentions_new_target = false;
+        self.mentions_super = false;
         self.has_direct_eval = false;
         self.has_var = false;
         self.enter_lazy_scope();
@@ -554,6 +702,7 @@ impl<'a> Parser<'a> {
             } else {
                 enter.allow_super_call
             },
+            in_arrow: enter.is_arrow,
             in_loop: 0,
             in_switch: 0,
             allow_return: enter.allow_return,
@@ -575,6 +724,8 @@ impl<'a> Parser<'a> {
         label_names: SmallVec<[Atom; 4]>,
         inner_is_arrow: bool,
     ) -> SavedContext {
+        let (lazy_scopes_len, lazy_refs_len, lazy_declared_len, lazy_vars_len, lazy_top_flags) =
+            self.lazy_lens();
         SavedContext {
             strict: self.strict,
             ctx: self.ctx,
@@ -590,13 +741,19 @@ impl<'a> Parser<'a> {
             has_var: self.has_var,
             inner_is_arrow,
             lazy_depth: self.lazy_depth as u16,
+            lazy_scopes_len,
             lazy_refs_len,
             lazy_declared_len,
             lazy_vars_len,
+            lazy_top_flags,
             lazy_flags: self.lazy_flags(),
         }
     }
     /// Restores the fields a function scope and a checkpoint share, returning the lazy state.
+    fn restore_common(
+        &mut self,
+        saved: SavedContext,
+    ) -> (u32, (usize, usize, usize, usize, u8), u8) {
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
@@ -610,9 +767,11 @@ impl<'a> Parser<'a> {
         self.has_direct_eval = saved.has_direct_eval;
         self.has_var = saved.has_var;
         let lazy_lens = (
+            saved.lazy_scopes_len as usize,
             saved.lazy_refs_len as usize,
             saved.lazy_declared_len as usize,
             saved.lazy_vars_len as usize,
+            saved.lazy_top_flags,
         );
         (u32::from(saved.lazy_depth), lazy_lens, saved.lazy_flags)
     }
@@ -628,6 +787,8 @@ impl<'a> Parser<'a> {
         let inner_mentions_arguments = self.mentions_arguments || self.has_direct_eval;
         let inner_mentions_new_target = self.mentions_new_target || self.has_direct_eval;
         let is_arrow = saved.inner_is_arrow;
+        self.restore_scope_flags(saved.lazy_flags, is_arrow);
+        let (depth, _lazy_lens, _flags) = self.restore_common(saved);
         self.mentions_arguments |= is_arrow && inner_mentions_arguments;
         self.mentions_new_target |= is_arrow && inner_mentions_new_target;
         self.finish_lazy_function_scope(depth, body, sloppy, own_name, is_arrow)
@@ -657,6 +818,18 @@ impl<'a> Parser<'a> {
             .truncate(cp.pending_obj_errors_len as usize);
         self.var_scopes.truncate(cp.var_scopes_len as usize);
         self.depth = cp.depth;
+        self.clamp_safe_depth();
+        let (depth, (scopes_len, refs_len, declared_len, vars_len, top_flags), flags) =
+            self.restore_common(cp.saved);
+        self.restore_lazy_checkpoint(
+            depth,
+            scopes_len,
+            refs_len,
+            declared_len,
+            vars_len,
+            top_flags,
+        );
+        self.restore_checkpoint_flags(flags);
     }
     #[inline]
     pub(crate) fn bump(&mut self) -> PResult<Span> {
@@ -667,15 +840,19 @@ impl<'a> Parser<'a> {
     }
     #[inline]
     pub(crate) fn at_eof(&self) -> bool {
+        self.cur.kind == TokenKind::Eof
     }
     #[inline]
     pub(crate) fn at_punct(&self, p: Punct) -> bool {
+        self.cur.kind == p
     }
     #[inline]
     pub(crate) fn at_kw(&self, k: Kw) -> bool {
+        self.cur.kind == k
     }
     #[inline]
     pub(crate) fn at_ident(&self) -> bool {
+        self.cur.kind.is_ident()
     }
     #[inline]
     pub(crate) fn at_contextual(&self, name: &str) -> bool {
@@ -686,6 +863,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn at_async_keyword(&self) -> bool {
         let span = self.cur.span;
         span.end - span.start == 5
+            && self.source.as_bytes().get(span.start as usize) == Some(&b'a')
             && self.at_contextual("async")
     }
     /// The source bytes of a span, with a bounds check only, for comparing against fixed words.
@@ -695,6 +873,7 @@ impl<'a> Parser<'a> {
         let end = span.end as usize;
         self.source.as_bytes().get(start..end).unwrap_or(&[])
     }
+    #[inline]
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         let start = span.start as usize;
         let end = span.end as usize;
@@ -758,6 +937,7 @@ impl<'a> Parser<'a> {
     #[inline]
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
+            return Ok(self.intern_plain_ident(span));
         }
         self.intern_ident_escaped(span)
     }
@@ -831,6 +1011,7 @@ fn kw_name(k: Kw) -> &'static str {
         Kw::Void => "void",
         Kw::While => "while",
         Kw::With => "with",
+        _ => "",
     }
 }
 fn punct_name(p: Punct) -> &'static str {
@@ -892,5 +1073,6 @@ fn punct_name(p: Punct) -> &'static str {
         Punct::AndAndAssign => "&&=",
         Punct::OrOrAssign => "||=",
         Punct::NullishAssign => "??=",
+        _ => "",
     }
 }

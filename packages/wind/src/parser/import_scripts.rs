@@ -4,6 +4,9 @@
 
 //! Literal `importScripts(...)` URL extraction matching the Core contract.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::ast::{
     AstArena, ClassId, ExprId, ExprKind, FnId, MemberProp, PatId, Range, StmtId, TemplatePart,
 };
@@ -18,6 +21,7 @@ use crate::parser::ast::visit::{
 /// parse, or nests deeper than the stack budget allows, gives none.
 pub fn import_scripts_literals(source: &str) -> Vec<String> {
     let f: fn(&str) -> Vec<String> = find_import_scripts_literals;
+    core::hint::black_box(f)(source)
 }
 
 #[inline(never)]

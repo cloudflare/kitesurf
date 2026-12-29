@@ -19,6 +19,32 @@ impl Parser<'_> {
         &mut self,
         pp: &mut PpState,
         decl_lex: Option<&mut SmallVec<[BoundName; 8]>>,
+    ) -> bool {
+        match self.pp_class_inner(pp, decl_lex) {
+            Ok(ok) => ok,
+            Err(err) => pp.fail_false(err),
+        }
+    }
+
+    #[optimize(size)]
+    fn pp_class_inner(
+        &mut self,
+        pp: &mut PpState,
+        decl_lex: Option<&mut SmallVec<[BoundName; 8]>>,
+    ) -> PResult<bool> {
+        if !self.pp_enter(pp, 1) {
+            return Ok(false);
+        }
+        let res = self.pp_class_entry(pp, decl_lex);
+        self.pop_depth();
+        res
+    }
+
+    #[inline(always)]
+    fn pp_class_entry(
+        &mut self,
+        pp: &mut PpState,
+        decl_lex: Option<&mut SmallVec<[BoundName; 8]>>,
     ) -> PResult<bool> {
         self.expect_kw(Kw::Class)?;
         let saved_strict = self.strict;
@@ -40,6 +66,14 @@ impl Parser<'_> {
             self.declare_lazy_name(a);
         }
         let derived = if self.eat_kw(Kw::Extends)? {
+            if !self.pp_enter(pp, 1) {
+                self.pop_lazy_scope(scope);
+                self.strict = saved_strict;
+                return Ok(false);
+            }
+            let heritage = self.pp_postfix(pp, false);
+            self.pop_depth();
+            if heritage.is_none() {
                 self.pop_lazy_scope(scope);
                 self.strict = saved_strict;
                 return Ok(false);
@@ -64,6 +98,7 @@ impl Parser<'_> {
         let stop = |k: TokenKind| {
             matches!(
                 k,
+                Punct::LParen | Punct::Assign | Punct::Semicolon | Punct::RBrace
             )
         };
         while !self.at_punct(Punct::RBrace) && !self.at_eof() {
@@ -78,6 +113,12 @@ impl Parser<'_> {
                     continue;
                 }
             }
+            if matches!(
+                self.cur.kind,
+                TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc
+            ) || (self.at_contextual("accessor")
+                && !self.peek()?.line_terminator_before
+                && !stop(self.peek()?.kind))
             {
                 return Ok(false);
             }
@@ -106,9 +147,15 @@ impl Parser<'_> {
             if !is_async && acc == 0 && self.eat_punct(Punct::Star)? {
                 is_gen = true;
             }
+            if matches!(
+                self.cur.kind,
+                TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc
+            ) {
                 return Ok(false);
             }
+            let key_bytes = self.span_bytes(self.cur.span);
             let escaped_key = self.cur.kind == TokenKind::IdentEsc
+                || (self.cur.kind == TokenKind::String && key_bytes.contains(&b'\\'));
             if escaped_key
                 && self
                     .escaped_key_text(self.cur.span)
@@ -116,11 +163,15 @@ impl Parser<'_> {
             {
                 return Ok(false);
             }
+            let is_name_tok = matches!(self.cur.kind, TokenKind::Ident | TokenKind::String);
             let key_is_ctor = is_name_tok
                 && matches!(
+                    key_bytes,
+                    b"constructor" | b"\"constructor\"" | b"'constructor'"
                 );
             let key_is_proto = is_static
                 && is_name_tok
+                && matches!(key_bytes, b"prototype" | b"\"prototype\"" | b"'prototype'");
             if key_is_proto {
                 return Ok(false);
             }
@@ -158,6 +209,7 @@ impl Parser<'_> {
                     self.ctx.yield_reserved = true;
                     let scope = self.push_lazy_scope();
                     self.declare_lazy_specials(false);
+                    let ok = self.pp_assign(pp, true).is_some();
                     let seen_super = self.mentions_super;
                     self.pop_lazy_scope(scope);
                     self.restore_fn(save, false);
@@ -177,7 +229,13 @@ impl Parser<'_> {
     #[optimize(size)]
     fn pp_static_block(&mut self, pp: &mut PpState) -> PResult<bool> {
         let save = self.save_fn();
+        let saved_label_base = pp.label_base;
+        pp.label_base = pp.labels.len();
         let fn_depth = self.lazy_depth;
+        if fn_depth != 0 {
+            self.enter_lazy_scope();
+            self.declare_lazy_specials(false);
+        }
         self.mentions_arguments = false;
         self.mentions_new_target = false;
         self.mentions_super = false;
@@ -198,6 +256,7 @@ impl Parser<'_> {
         let mut lex: SmallVec<[BoundName; 8]> = SmallVec::new();
         let mut ok = true;
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
+            if !self.pp_stmt(pp, &mut lex, true, false) {
                 ok = false;
                 break;
             }
@@ -205,11 +264,18 @@ impl Parser<'_> {
         if ok {
             self.expect_punct(Punct::RBrace)?;
             check_lex(self.atoms, &lex, &pp.vars[var_start..], &[])?;
+            if self.lazy_depth != 0 {
+                for &(atom, _) in &lex {
+                    self.declare_lazy_name(atom);
+                }
+            }
         }
         for &a in &pp.vars[var_start..] {
             self.declare_lazy_name(a);
         }
         pp.vars.truncate(var_start);
+        pp.labels.truncate(pp.label_base);
+        pp.label_base = saved_label_base;
         self.pop_lazy_scope(body_depth);
         self.pop_lazy_scope(fn_depth);
         self.restore_fn(save, false);

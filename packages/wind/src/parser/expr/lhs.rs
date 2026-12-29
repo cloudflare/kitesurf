@@ -42,14 +42,30 @@ impl Parser<'_> {
         let mut had_optional = false;
         loop {
             match self.cur.kind {
+                Punct::Dot => {
+                    if let Some(sp) = self
+                        .lexer
+                        .lex_ascii_prop_then_next(&mut self.cur, &mut self.prev_end)?
+                    {
+                        let atom = self.intern_plain_ident(sp);
+                        expr = self.make_member(expr, MemberProp::Ident(atom), false, sp.end);
+                    } else {
+                        self.bump()?;
+                        let (property, end) = self.parse_member_property()?;
+                        expr = self.make_member(expr, property, false, end);
+                    }
                 }
+                Punct::LParen if !for_new => {
                     if base_is_super && expr == base {
                         self.check_super_call()?;
+                    }
                     let (args, end) = self.parse_call_arguments()?;
                     expr = self.make_call(expr, args, false, end);
                 }
+                Punct::LBracket => {
                     expr = self.parse_computed_member(expr, false)?;
                 }
+                Punct::QuestionDot => {
                     expr = self.parse_optional_chain(expr, for_new)?;
                     had_optional = true;
                 }
@@ -65,6 +81,8 @@ impl Parser<'_> {
     #[inline]
     fn continues_member_chain(kind: TokenKind, for_new: bool) -> bool {
         match kind {
+            Punct::Dot | Punct::LBracket | Punct::QuestionDot => true,
+            Punct::LParen => !for_new,
             TokenKind::TemplateNoSub | TokenKind::TemplateHead => true,
             _ => false,
         }
@@ -132,9 +150,16 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_optional_continuation(&mut self, base: ExprId) -> Result<ExprId, JsError> {
         match self.cur.kind {
+            Punct::LParen => {
                 let (args, end) = self.parse_call_arguments()?;
                 Ok(self.make_call(base, args, true, end))
             }
+            Punct::LBracket => self.parse_computed_member(base, true),
+            TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc => {
+                let (property, end) = self.parse_member_property()?;
+                Ok(self.make_member(base, property, true, end))
+            }
+            k if k.is_ident_or_keyword() => {
                 let (property, end) = self.parse_member_property()?;
                 Ok(self.make_member(base, property, true, end))
             }
@@ -156,13 +181,19 @@ impl Parser<'_> {
     pub(crate) fn parse_member_property(&mut self) -> Result<(MemberProp, u32), JsError> {
         let token = self.cur;
         match token.kind {
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
+            k if k.is_keyword() => {
                 self.bump()?;
+                let atom = self.intern_plain_ident(token.span);
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
+            k @ (TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc) => {
+                let has_escape = k == TokenKind::PrivateIdentEsc;
                 self.parse_private_member_property(token, has_escape)
             }
             _ => Err(self.unexpected_token(token)),
@@ -241,6 +272,7 @@ impl Parser<'_> {
             self.has_direct_eval = true;
         }
         if self.mark_immediate_callee(callee) {
+            self.mark_immediate_args(args);
         }
         let start = self.arena.expr(callee).span.start;
         let callee = self.method_callee(callee);
@@ -333,16 +365,25 @@ impl Parser<'_> {
                 span,
             ));
         }
+        self.note_new_target();
         Ok(self.push_meta("new", "target", span))
     }
 
+    /// Makes the enclosing function keep `new.target` for this code. An arrow needs it for
+    /// `super()` too, because it can run after the constructor has returned.
     #[cold]
     #[inline(never)]
     #[optimize(size)]
+    fn note_new_target(&mut self) {
+        self.mentions_new_target = true;
+        self.note_lazy_special(2);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use crate::eval_fresh;
 
     #[test]

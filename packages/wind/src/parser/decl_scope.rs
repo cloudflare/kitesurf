@@ -4,6 +4,9 @@
 
 //! Declaration-scope early errors, checked as each construct closes.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::small_map::{SmallMap, SmallSet};
@@ -182,6 +185,7 @@ pub(crate) struct VarScopeTracker {
 impl Default for VarScopeTracker {
     fn default() -> Self {
         let frames = vec![VarBucket::Empty];
+        Self { frames }
     }
 }
 
@@ -195,6 +199,7 @@ impl VarScopeTracker {
             && let Some(child) = self.frames.pop()
             && let Some(parent) = self.frames.last_mut()
         {
+            *parent = core::mem::replace(parent, VarBucket::Empty).merge(child);
         }
     }
 
@@ -240,6 +245,13 @@ impl VarScopeTracker {
     }
 }
 
+enum PatNameItem {
+    Pat(PatId),
+    Name(Atom, Span),
+}
+
+// Fast-paths plain identifier bindings without initializing a work stack, while
+// walking nested destructuring patterns iteratively so deep inputs stay stack-safe.
 #[optimize(size)]
 pub(crate) fn collect_pat_names(
     arena: &AstArena,
@@ -251,9 +263,57 @@ pub(crate) fn collect_pat_names(
         return;
     }
     let node = arena.pat(pat);
+    if let PatKind::Ident(atom) = node.kind {
+        out.push((atom, span.unwrap_or(node.span)));
+        return;
+    }
+    collect_pat_names_compound(arena, pat, span, out);
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn collect_pat_names_compound(
+    arena: &AstArena,
+    pat: PatId,
+    span: Option<Span>,
+    out: &mut SmallVec<[BoundName; 8]>,
+) {
+    let mut pending: SmallVec<[PatNameItem; 8]> = SmallVec::new();
+    pending.push(PatNameItem::Pat(pat));
+    while let Some(item) = pending.pop() {
+        let id = match item {
+            PatNameItem::Name(atom, name_span) => {
+                out.push((atom, name_span));
+                continue;
             }
+            PatNameItem::Pat(id) => id,
+        };
+        if id.is_none() {
+            continue;
         }
+        let node = arena.pat(id);
+        let name_span = span.unwrap_or(node.span);
+        match &node.kind {
+            PatKind::Ident(atom) => out.push((*atom, name_span)),
+            PatKind::Array { elems } => {
+                for &elem in arena.pat_items(*elems).iter().rev() {
+                    pending.push(PatNameItem::Pat(elem));
                 }
+            }
+            PatKind::Object { props } => {
+                for prop in arena.pat_props(*props).iter().rev() {
+                    match prop {
+                        PatProp::KeyValue { value, .. } => pending.push(PatNameItem::Pat(*value)),
+                        PatProp::Shorthand { name, .. } => {
+                            pending.push(PatNameItem::Name(*name, name_span));
+                        }
+                        PatProp::Rest(rest) => pending.push(PatNameItem::Pat(*rest)),
+                    }
+                }
+            }
+            PatKind::Default { pat: inner, .. } | PatKind::Rest(inner) => {
+                pending.push(PatNameItem::Pat(*inner));
             }
         }
     }
@@ -305,6 +365,18 @@ fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut Vec<LexN
     }
 }
 
+fn has_direct_lexical(arena: &AstArena, stmts: &[StmtId], include_functions: bool) -> bool {
+    stmts.iter().any(|&stmt| {
+        !stmt.is_none()
+            && match &arena.stmt(stmt).kind {
+                StmtKind::VarDecl { kind, .. } => *kind != VarKind::Var,
+                StmtKind::ClassDecl { .. } => true,
+                StmtKind::FunctionDecl { .. } => include_functions,
+                _ => false,
+            }
+    })
+}
+
 /// Checks one declaration list for repeated or conflicting names.
 #[allow(clippy::too_many_arguments)]
 #[optimize(size)]
@@ -318,6 +390,9 @@ pub(crate) fn check_scope_list(
     strict: bool,
     kind: ScopeKind,
 ) -> Result<(), PError> {
+    if extra_lexical.is_empty() && !has_direct_lexical(arena, stmts, kind != ScopeKind::TopLevel) {
+        return Ok(());
+    }
     let mut lexical: Vec<LexName> = Vec::new();
     collect_direct_lexical(arena, stmts, &mut lexical);
     if kind == ScopeKind::TopLevel {
@@ -333,6 +408,13 @@ pub(crate) fn check_scope_list(
     for &param in arena.pat_items(params) {
         collect_pat_names(arena, param, None, &mut param_names);
     }
+    let param_set = (param_names.len() > FEW_NAMES).then(|| {
+        let mut set: SmallSet<Atom> = SmallSet::default();
+        for &(name, _) in &param_names {
+            set.insert(name);
+        }
+        set
+    });
     let many = lexical.len() > FEW_NAMES;
     let mut table: SmallMap<Atom, bool> = SmallMap::default();
     for (index, entry) in lexical.iter().enumerate() {
@@ -344,6 +426,11 @@ pub(crate) fn check_scope_list(
                 .map(|other| other.duplicate_ok)
         };
         let allowed = previous.is_none_or(|ok| ok && entry.duplicate_ok && !strict);
+        let in_params = match &param_set {
+            Some(set) => set.contains(&entry.atom),
+            None => param_names.iter().any(|&(name, _)| name == entry.atom),
+        };
+        if !allowed || in_params {
             return Err(redeclared(atoms, entry.atom, entry.span));
         }
     }
@@ -395,6 +482,14 @@ pub(crate) fn catch_names(
 ) -> Result<SmallVec<[BoundName; 8]>, PError> {
     let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
     collect_pat_names(arena, param, None, &mut names);
+    if names.len() <= FEW_NAMES {
+        for (index, &(atom, _)) in names.iter().enumerate() {
+            if names[..index].iter().any(|&(other, _)| other == atom) {
+                return Err(redeclared(atoms, atom, arena.pat(param).span));
+            }
+        }
+        return Ok(names);
+    }
     let mut seen: SmallSet<Atom> = SmallSet::default();
     for &(atom, _) in &names {
         if !seen.insert(atom) {
@@ -428,7 +523,19 @@ pub(crate) fn check_catch_body(
     if let StmtKind::Block { body: stmts } = &arena.stmt(body).kind {
         let mut lexical: Vec<LexName> = Vec::new();
         collect_direct_lexical(arena, arena.stmt_items(*stmts), &mut lexical);
+        let name_set = (names.len() > FEW_NAMES).then(|| {
+            let mut set: SmallSet<Atom> = SmallSet::default();
+            for &(name, _) in names {
+                set.insert(name);
+            }
+            set
+        });
         for entry in &lexical {
+            let conflict = match &name_set {
+                Some(set) => set.contains(&entry.atom),
+                None => names.iter().any(|&(name, _)| name == entry.atom),
+            };
+            if conflict {
                 return Err(redeclared(atoms, entry.atom, entry.span));
             }
         }
@@ -486,8 +593,20 @@ impl Parser<'_> {
     /// The earliest expression early error the parser recorded, ignoring resolved private uses.
     #[optimize(size)]
     pub(crate) fn take_pending_expr_error(&self, eval_privates: &[Atom]) -> Option<PError> {
+        let eval_set = (eval_privates.len() > FEW_NAMES).then(|| {
+            let mut set: SmallSet<Atom> = SmallSet::default();
+            for &atom in eval_privates {
+                set.insert(atom);
+            }
+            set
+        });
         let mut best: Option<(u32, PError)> = None;
         for &(atom, span) in &self.private_uses {
+            let allowed = match &eval_set {
+                Some(set) => set.contains(&atom),
+                None => eval_privates.contains(&atom),
+            };
+            if !allowed && best.as_ref().is_none_or(|(start, _)| span.start < *start) {
                 let error = undeclared_private(&*self.atoms, atom, span);
                 best = Some((span.start, error));
             }

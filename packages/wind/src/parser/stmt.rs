@@ -6,6 +6,9 @@
 
 mod decl;
 
+use alloc::format;
+use alloc::vec::Vec;
+
 pub(crate) use decl::{FunctionMode, FunctionSpec, MethodOptions, ParamArity};
 
 use smallvec::SmallVec;
@@ -18,7 +21,10 @@ use crate::atom::Atom;
 use crate::parser::PError as JsError;
 use crate::error::Span;
 
+/// The start, test and body of each `if` in a row of `else if`. Nearly all have only one, and
+/// a vector would allocate for it.
 type IfChain = Vec<(u32, ExprId, StmtId)>;
+
 /// Statement position context for declaration restrictions.
 #[derive(Clone, Copy)]
 struct StmtPos {
@@ -65,6 +71,7 @@ impl Parser<'_> {
     ) -> Result<(SmallVec<[StmtId; 8]>, bool), JsError> {
         let mut stmts: SmallVec<[StmtId; 8]> = SmallVec::new();
         let mut in_prologue = allow_directives;
+        let mut directive_spans: Vec<Span> = Vec::new();
         let mut had_use_strict = false;
         loop {
             if self.at_eof() || (stop_at_brace && self.at_punct(Punct::RBrace)) {
@@ -73,6 +80,10 @@ impl Parser<'_> {
             let directive_candidate = in_prologue && self.current_is_string_token();
             let dir_span = self.cur.span;
             let raw_use_strict = directive_candidate
+                && matches!(
+                    self.span_bytes(dir_span),
+                    b"\"use strict\"" | b"'use strict'"
+                );
             let stmt = self.parse_statement(false)?;
             if directive_candidate && self.is_directive_stmt(stmt, dir_span) {
                 directive_spans.push(dir_span);
@@ -89,6 +100,8 @@ impl Parser<'_> {
     }
 
     /// Turns on strict mode and rejects earlier directives that strict code does not allow.
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn enter_strict(&mut self, directives: &[Span]) -> Result<(), JsError> {
         if self.strict {
@@ -171,6 +184,7 @@ impl Parser<'_> {
                     self.cur.span,
                 ));
             }
+            if matches!(self.peek()?.kind, Punct::Star) {
                 return Err(JsError::syntax(
                     "Generators can only be declared at the top level or inside a block.",
                     self.cur.span,
@@ -189,9 +203,13 @@ impl Parser<'_> {
     fn parse_statement_inner(&mut self, pos: StmtPos) -> Result<StmtId, JsError> {
         let start = self.cur.span.start;
         match self.cur.kind {
+            Punct::LBrace => self.parse_block_statement(),
+            Punct::Semicolon => {
                 let span = self.bump()?;
                 Ok(self.arena.empty_stmt(span))
             }
+            Kw::Var => self.parse_var_statement(VarKind::Var),
+            Kw::Const => {
                 if pos.single {
                     return Err(JsError::syntax(
                         "Lexical declaration cannot appear in a single-statement context",
@@ -200,17 +218,34 @@ impl Parser<'_> {
                 }
                 self.parse_var_statement(VarKind::Const)
             }
+            Kw::Function => self.parse_function_statement(start, false, pos),
+            Kw::Class => {
                 if pos.single {
                     return Err(self.unexpected());
                 }
                 self.parse_class_declaration_statement()
             }
+            Kw::If => self.parse_if_statement(),
+            Kw::For => self.parse_for_statement(),
+            Kw::While => self.parse_while_statement(),
+            Kw::Do => self.parse_do_while_statement(),
+            Kw::Switch => self.parse_switch_statement(),
+            Kw::Try => self.parse_try_statement(),
+            Kw::Throw => self.parse_throw_statement(),
+            Kw::Return => self.parse_return_statement(),
+            Kw::Break => self.parse_break_or_continue(true),
+            Kw::Continue => self.parse_break_or_continue(false),
+            Kw::With => self.parse_with_statement(),
+            Kw::Debugger => {
                 let span = self.bump()?;
                 self.expect_semicolon()?;
                 Ok(self
                     .arena
                     .push_stmt(StmtKind::Debugger, Span::new(span.start, self.prev_end)))
             }
+            Kw::Import => self.parse_import_statement_or_expression(),
+            Kw::Export => Err(JsError::syntax("Unexpected token 'export'", self.cur.span)),
+            TokenKind::Ident | TokenKind::IdentEsc => self.parse_ident_statement(start, pos),
             _ => self.parse_expression_statement(),
         }
     }
@@ -222,6 +257,8 @@ impl Parser<'_> {
         if self.at_contextual("let") && self.let_starts_declaration()? {
             let next = self.peek()?;
             // In a single-statement slot, a newline after `let` starts an ASI expression statement.
+            let asi_expression =
+                pos.single && next.line_terminator_before && !matches!(next.kind, Punct::LBracket);
             if !asi_expression {
                 if pos.single {
                     return Err(JsError::syntax(
@@ -232,12 +269,20 @@ impl Parser<'_> {
                 return self.parse_var_statement(VarKind::Let);
             }
         }
+        // Reading the second token twice is slow, and most statements have one of these next.
+        // It rules out a label and an async function.
+        let after = self.source.as_bytes().get(self.lexer.pos as usize);
+        if matches!(after, Some(b'.' | b'(' | b'=' | b'[' | b',' | b';' | b'+')) {
+            return self.parse_expression_statement();
+        }
         let next = self.peek()?;
+        if matches!(next.kind, Kw::Function)
             && !next.line_terminator_before
             && self.at_contextual("async")
         {
             return self.parse_function_statement(start, true, pos);
         }
+        if matches!(next.kind, Punct::Colon) {
             return self.parse_labeled_statement(start);
         }
         self.parse_expression_statement()
@@ -246,6 +291,7 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_import_statement_or_expression(&mut self) -> Result<StmtId, JsError> {
         let next = self.peek()?;
+        if matches!(next.kind, Punct::LParen | Punct::Dot) {
             return self.parse_expression_statement();
         }
         Err(JsError::syntax(
@@ -305,6 +351,7 @@ impl Parser<'_> {
         result
     }
 
+    #[inline(never)]
     fn parse_if_statement(&mut self) -> Result<StmtId, JsError> {
         let mut start = self.expect_kw(Kw::If)?.start;
         let mut chain: IfChain = Vec::new();
@@ -327,6 +374,7 @@ impl Parser<'_> {
         }
     }
 
+    fn build_if_chain(&mut self, chain: IfChain, alternate: StmtId) -> StmtId {
         let mut acc = alternate;
         for (start, test, consequent) in chain.into_iter().rev() {
             let end = if acc.is_none() {
@@ -346,6 +394,7 @@ impl Parser<'_> {
         acc
     }
 
+    #[inline(never)]
     fn parse_while_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::While)?.start;
         self.expect_punct(Punct::LParen)?;
@@ -358,6 +407,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::While { test, body }, Span::new(start, end)))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_do_while_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Do)?.start;
@@ -380,6 +430,7 @@ impl Parser<'_> {
         Ok(body)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_switch_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Switch)?.start;
@@ -447,6 +498,7 @@ impl Parser<'_> {
             } else {
                 return Err(self.unexpected());
             };
+            let mut consequent: SmallVec<[StmtId; 4]> = SmallVec::new();
             while !self.at_punct(Punct::RBrace)
                 && !self.at_kw(Kw::Case)
                 && !self.at_kw(Kw::Default)
@@ -463,6 +515,7 @@ impl Parser<'_> {
         Ok(cases)
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_try_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Try)?.start;
@@ -533,6 +586,7 @@ impl Parser<'_> {
         }))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_throw_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::Throw)?.start;
@@ -549,6 +603,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::Throw { arg }, Span::new(start, self.prev_end)))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_return_statement(&mut self) -> Result<StmtId, JsError> {
         if !self.ctx.allow_return {
@@ -585,6 +640,7 @@ impl Parser<'_> {
     #[optimize(size)]
     fn parse_label_token(&mut self) -> Result<(Atom, Span), JsError> {
         let token = self.cur;
+        let has_escape = matches!(token.kind, TokenKind::IdentEsc);
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
         self.check_identifier_reference(atom, token.span, has_escape)?;
@@ -628,6 +684,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_with_statement(&mut self) -> Result<StmtId, JsError> {
         if self.strict {
@@ -648,6 +705,7 @@ impl Parser<'_> {
             .push_stmt(StmtKind::With { object, body }, Span::new(start, end)))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     fn parse_labeled_statement(&mut self, start: u32) -> Result<StmtId, JsError> {
         let mut labels: Vec<(Atom, u32)> = Vec::new();
@@ -666,6 +724,8 @@ impl Parser<'_> {
             self.expect_punct(Punct::Colon)?;
             self.label_names.push(atom);
             labels.push((atom, label_start));
+            let next_is_label = matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc)
+                && matches!(self.peek()?.kind, Punct::Colon);
             if !next_is_label {
                 break;
             }
@@ -705,7 +765,10 @@ impl Parser<'_> {
     fn lookahead_iteration_tokens(&mut self, token: &mut Token) -> Result<bool, JsError> {
         loop {
             match token.kind {
+                Kw::For | Kw::While | Kw::Do => return Ok(true),
+                TokenKind::Ident | TokenKind::IdentEsc => {
                     let next = self.lexer.next_token()?;
+                    if !matches!(next.kind, Punct::Colon) {
                         return Ok(false);
                     }
                     *token = self.lexer.next_token()?;
@@ -720,6 +783,7 @@ impl Parser<'_> {
         let next = self.peek()?;
         Ok(matches!(
             next.kind,
+            TokenKind::Ident | TokenKind::IdentEsc | Punct::LBracket | Punct::LBrace
         ))
     }
 }

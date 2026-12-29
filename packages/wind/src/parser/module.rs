@@ -4,6 +4,12 @@
 
 //! ES module items: `import` and `export` declarations and import attributes.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::collections::FxHashSet;
 use smallvec::SmallVec;
 
 use super::decl_scope::FEW_NAMES;
@@ -87,6 +93,24 @@ impl Parser<'_> {
                 },
             }
         }
+        if lex.len() <= FEW_NAMES && vars.len() <= FEW_NAMES {
+            for (index, &(atom, span)) in lex.iter().enumerate() {
+                if lex[..index].iter().any(|&(other, _)| other == atom)
+                    || vars.iter().any(|&(other, _)| other == atom)
+                {
+                    return Err(self.redeclared(atom, span));
+                }
+            }
+        } else {
+            let mut seen_lex: SmallSet<Atom> = SmallSet::default();
+            let mut var_set: SmallSet<Atom> = SmallSet::default();
+            for &(atom, _) in &vars {
+                var_set.insert(atom);
+            }
+            for &(atom, span) in &lex {
+                if !seen_lex.insert(atom) || var_set.contains(&atom) {
+                    return Err(self.redeclared(atom, span));
+                }
             }
         }
         if exports.len() <= FEW_NAMES {
@@ -334,6 +358,7 @@ impl Parser<'_> {
     fn parse_module_item(&mut self) -> Result<ModuleItemId, JsError> {
         if self.at_kw(Kw::Import) {
             let next = self.peek()?;
+            let is_expression = matches!(next.kind, Punct::LParen | Punct::Dot);
             if !is_expression {
                 let global = self.parse_import_declaration()?;
                 return Ok(self.arena.push_module_item(ModuleItem::Import(global)));
@@ -362,6 +387,7 @@ impl Parser<'_> {
                 span: Span::new(start, self.prev_end),
             });
         }
+        let deferred = self.at_contextual("defer") && matches!(self.peek()?.kind, Punct::Star);
         if deferred {
             if !self.proposals {
                 return Err(JsError::syntax(
@@ -444,6 +470,7 @@ impl Parser<'_> {
                         import_span,
                     ));
                 }
+                let has_escape = self.span_bytes(import_span).contains(&b'\\');
                 self.check_binding_identifier(atom, import_span, true, has_escape)?;
                 names.push((atom, import_span));
                 atom
@@ -485,6 +512,7 @@ impl Parser<'_> {
     }
 
     fn parse_import_attributes(&mut self) -> Result<Range, JsError> {
+        if !self.at_kw(Kw::With) || !matches!(self.peek()?.kind, Punct::LBrace) {
             return Ok(Range::EMPTY);
         }
         self.bump()?;
@@ -531,6 +559,7 @@ impl Parser<'_> {
         match token.kind {
             TokenKind::String => {
                 let (id, span) = self.parse_string_token()?;
+                if !self.arena.strings.is_well_formed(id) {
                     return Err(JsError::syntax(
                         "String export name must be well-formed Unicode",
                         span,
@@ -538,11 +567,15 @@ impl Parser<'_> {
                 }
                 Ok((ModuleExportName::String(id), span, false))
             }
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
                 Ok((ModuleExportName::Ident(atom), token.span, true))
             }
+            k if k.is_keyword() => {
                 self.bump()?;
+                let atom = self.intern_plain_ident(token.span);
                 Ok((ModuleExportName::Ident(atom), token.span, false))
             }
             _ => Err(self.unexpected_token(token)),
@@ -553,6 +586,7 @@ impl Parser<'_> {
         match (left, right) {
             (ModuleExportName::Ident(a), ModuleExportName::Ident(b)) => a == b,
             (ModuleExportName::String(a), ModuleExportName::String(b)) => {
+                self.arena.strings.eq_str(a, b)
             }
             _ => false,
         }
@@ -561,9 +595,14 @@ impl Parser<'_> {
     fn parse_export_declaration(&mut self) -> Result<ExportDecl, JsError> {
         self.expect_kw(Kw::Export)?;
         match self.cur.kind {
+            Kw::Default => self.parse_export_default(),
+            Punct::Star => self.parse_export_all(),
+            Punct::LBrace => self.parse_export_named(),
+            Kw::Var | Kw::Const | Kw::Function | Kw::Class => {
                 let stmt = self.parse_exported_declaration()?;
                 Ok(ExportDecl::Declaration(stmt))
             }
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 let stmt = self.parse_exported_declaration()?;
                 Ok(ExportDecl::Declaration(stmt))
             }
@@ -577,11 +616,17 @@ impl Parser<'_> {
     fn parse_exported_declaration(&mut self) -> Result<StmtId, JsError> {
         let start = self.cur.span.start;
         match self.cur.kind {
+            Kw::Var => self.parse_var_statement(super::ast::VarKind::Var),
+            Kw::Const => self.parse_var_statement(super::ast::VarKind::Const),
+            Kw::Function => self.parse_function_declaration(start, false, false),
+            Kw::Class => self.parse_class_declaration_statement(),
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 if self.at_contextual("let") && self.let_starts_declaration()? {
                     return self.parse_var_statement(super::ast::VarKind::Let);
                 }
                 if self.at_contextual("async") {
                     let next = self.peek()?;
+                    if matches!(next.kind, Kw::Function) && !next.line_terminator_before {
                         return self.parse_function_declaration(start, true, false);
                     }
                 }
@@ -611,6 +656,7 @@ impl Parser<'_> {
         }
         if self.at_contextual("async") {
             let next = self.peek()?;
+            if matches!(next.kind, Kw::Function) && !next.line_terminator_before {
                 let start = self.cur.span.start;
                 self.bump()?;
                 let (func, _) = self.parse_function_after_keyword(
@@ -709,12 +755,15 @@ impl Parser<'_> {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+    use alloc::vec;
     use crate::builtins::sval;
     use crate::error::{ErrorKind, JsError as CoreError};
     use crate::module::runtime::{ModuleRuntime, ModuleSource, ModuleSourceLoader};
     use crate::realm::Realm;
     use crate::value::Value;
+    use crate::vm::ops::to_string_value_with_host;
     use crate::vm::{Vm, get_property, own_enumerable_keys, set_property};
+    use crate::collections::FxHashMap;
 
     type Res<T> = Result<T, CoreError>;
 
@@ -791,6 +840,8 @@ mod runtime_tests {
             .collect()
     }
     fn as_text(vm: &mut Vm, value: Value) -> String {
+        let mut host = crate::DefaultHost;
+        let text = to_string_value_with_host(vm, &mut host, value).expect("string");
         let id = text.as_string().expect("string value");
         vm.heap.strings.to_rust_string_lossy(id)
     }
@@ -899,6 +950,8 @@ mod runtime_tests {
         let promise = rt
             .dynamic_import(&mut r, &mut l, referrer, spec, Value::UNDEFINED)
             .expect("dynamic");
+        let (state, result) = r.vm.promise_state(promise).expect("promise");
+        assert_eq!(state, crate::heap::PromiseState::Fulfilled);
         assert_eq!(get(&mut r.vm, result, "value").as_i32(), Some(10));
     }
 }

@@ -84,6 +84,38 @@ pub(crate) fn ascii_ident_continue_len(bytes: &[u8]) -> usize {
     offset + scalar_ident_len(&bytes[offset..])
 }
 
+#[inline]
+fn swar_has_zero_byte(v: u64) -> u64 {
+    v.wrapping_sub(ONES) & !v
+}
+
+/// Advances `pos` past 8-byte chunks containing none of `{`, `}`, `'`, `"`, `` ` ``, `/`.
+/// Callers handle any remaining tail bytes with scalar matching.
+#[inline]
+pub(crate) fn swar_prescan_skip(bytes: &[u8], mut pos: usize, limit: usize) -> usize {
+    const C_LBRACE: u64 = (b'{' as u64) * ONES;
+    const C_RBRACE: u64 = (b'}' as u64) * ONES;
+    const C_SQUOTE: u64 = (b'\'' as u64) * ONES;
+    const C_DQUOTE: u64 = (b'"' as u64) * ONES;
+    const C_TICK: u64 = (b'`' as u64) * ONES;
+    const C_SLASH: u64 = (b'/' as u64) * ONES;
+    while pos + 8 <= limit {
+        let w = load_u64(&bytes[pos..pos + 8]);
+        let m = (swar_has_zero_byte(w ^ C_LBRACE)
+            | swar_has_zero_byte(w ^ C_RBRACE)
+            | swar_has_zero_byte(w ^ C_SQUOTE)
+            | swar_has_zero_byte(w ^ C_DQUOTE)
+            | swar_has_zero_byte(w ^ C_TICK)
+            | swar_has_zero_byte(w ^ C_SLASH))
+            & H;
+        if m != 0 {
+            return pos + (m.trailing_zeros() / 8) as usize;
+        }
+        pos += 8;
+    }
+    pos
+}
+
 /// Leading ASCII bytes that are not `quote`, backslash, or ASCII line terminators.
 pub(crate) fn swar_string_stop_len(bytes: &[u8], quote: u8) -> usize {
     let mut offset = 0;

@@ -4,11 +4,18 @@
 
 //! Parser metadata recorded for lazy function compilation.
 
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::parse_program;
 use crate::atom::AtomTable;
 use crate::parser::ast::{FunctionAst, LazyBits, Program};
 
+fn refs(program: &Program, func: &FunctionAst, atoms: &AtomTable) -> Vec<String> {
     let names = program.arena.names(func.free_refs);
+    names
         .iter()
         .filter_map(|&atom| atoms.resolve(atom).map(str::to_owned))
         .collect()
@@ -46,6 +53,7 @@ fn function_refs_include_outer_and_inner_names() {
     let outer = by_name(&program, &atoms, "outer");
     let inner = by_name(&program, &atoms, "inner");
     for name in ["a", "b", "x"] {
+        assert!(refs(&program, inner, &atoms).contains(&name.to_owned()));
     }
     assert_eq!(refs(&program, outer, &atoms), ["x"]);
     assert!(outer.lazy.has(LazyBits::ALLOWED));
@@ -63,6 +71,7 @@ fn method_arrow_records_super_and_this_and_method_is_allowed() {
     assert!(arrow.lazy.has(LazyBits::ALLOWED));
     assert!(arrow.lazy.has(LazyBits::ALLOW_SUPER));
     assert!(arrow.lazy.has(LazyBits::IN_FUNCTION));
+    assert!(refs(&program, arrow, &atoms).contains(&"this".to_owned()));
     let method = program
         .arena
         .functions
@@ -78,6 +87,14 @@ fn immediate_callees_are_marked() {
         "(function(){})();",
         "!function(){}();",
         "new (function(){})()",
+        "(function(){}).call(null)",
+        "(function(){}.call(null))",
+        "(function(){}).apply(null, [])",
+        "(function(){}).bind(null)()",
+        "(0, function(){})()",
+        "(0, function(){}).call(null)",
+        "(() => 1).call(null)",
+        "new (0, function(){})()",
         "(function(){}.call(null));",
     ] {
         let (program, _atoms) = parse_program(source, false).expect("parse");
@@ -86,8 +103,35 @@ fn immediate_callees_are_marked() {
             .functions
             .iter()
             .find(|func| !func.is_arrow)
+            .unwrap_or_else(|| program.arena.functions.first().expect("function"));
         assert!(func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
     }
+    for source in [
+        "var f = function(){}",
+        "(function(){}).toString()",
+        "(function(){}).bind(null)",
+        "(function(){}).call",
+    ] {
+        let (program, _) = parse_program(source, false).expect("parse");
+        let func = program.arena.functions.first().expect("function");
+        assert!(!func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
+    }
+}
+
+#[test]
+fn immediate_wrapper_marks_factory_arguments_only_for_literal_callees() {
+    for source in [
+        "(function(r, f){ return f() }).call(this, this, function(){ return 1 })",
+        "(function(r, f){ return f() }).bind(this, this, function(){ return 1 })()",
+    ] {
+        let (program, _atoms) = parse_program(source, false).expect("parse");
+        assert_eq!(program.arena.functions.len(), 2, "source {source}");
+        for func in &program.arena.functions {
+            assert!(func.lazy.has(LazyBits::IMMEDIATE), "source {source}");
+        }
+    }
+    let (program, _atoms) =
+        parse_program("foo.bind(this)(function(){ return 1 })", false).expect("parse");
     let func = program.arena.functions.first().expect("function");
     assert!(!func.lazy.has(LazyBits::IMMEDIATE));
 }
@@ -191,6 +235,7 @@ fn free_refs_deduplicate_within_one_function() {
     let (program, atoms) = parse_program(&source, false).expect("parse");
     let func = by_name(&program, &atoms, "f");
     assert_eq!(func.free_refs.len, 1);
+    assert_eq!(refs(&program, func, &atoms), vec!["x".to_owned()]);
 }
 
 #[test]
@@ -224,7 +269,25 @@ fn nested_functions_keep_reference_memory_linear() {
         }
     }
 }
+
+#[test]
+fn a_failed_arrow_does_not_lose_references() {
+    let source = "function outer(x, y) {
+        var z; return ((a = x, b = function () { return x + y }, /**/ c.d), () => z, function () { x })
+    }";
+    let (program, atoms) = parse_program(source, false).expect("parse");
+    let outer = by_name(&program, &atoms, "outer");
+    let mut names = refs(&program, outer, &atoms);
+    names.sort();
     assert_eq!(names, ["a", "b", "c"]);
+    let inner = program
+        .arena
+        .functions
+        .iter()
+        .filter(|func| func.name.is_none());
+    let inner: Vec<_> = inner.map(|func| refs(&program, func, &atoms)).collect();
+    assert_eq!(inner, [vec!["x", "y"], vec!["z"], vec!["x"]]);
+}
 
 #[test]
 fn param_defaults_do_not_see_body_bindings() {

@@ -23,6 +23,20 @@ impl Parser<'_> {
         lex: &mut SmallVec<[BoundName; 8]>,
         top: bool,
         is_async: bool,
+    ) -> bool {
+        match self.pp_fn_decl_inner(pp, lex, top, is_async) {
+            Ok(ok) => ok,
+            Err(err) => pp.fail_false(err),
+        }
+    }
+
+    #[optimize(size)]
+    fn pp_fn_decl_inner(
+        &mut self,
+        pp: &mut PpState,
+        lex: &mut SmallVec<[BoundName; 8]>,
+        top: bool,
+        is_async: bool,
     ) -> PResult<bool> {
         self.expect_kw(Kw::Function)?;
         let is_generator = self.eat_punct(Punct::Star)?;
@@ -33,6 +47,7 @@ impl Parser<'_> {
         if top {
             self.has_var = true;
             pp.vars.push(atom);
+            self.declare_lazy_name(atom);
         } else {
             lex.push((atom, span));
         }
@@ -101,7 +116,17 @@ impl Parser<'_> {
         acc: u8,
     ) -> PResult<bool> {
         let save = self.save_fn();
+        let saved_label_base = pp.label_base;
+        pp.label_base = pp.labels.len();
         let fn_depth = self.lazy_depth;
+        if fn_depth != 0 {
+            self.enter_lazy_scope();
+            if !is_arrow {
+                self.declare_lazy_specials(true);
+            }
+            if let Some((a, _)) = own {
+                self.declare_lazy_name(a);
+            }
         }
         self.mentions_arguments = false;
         self.mentions_new_target = false;
@@ -160,6 +185,7 @@ impl Parser<'_> {
         let mut bok = ok;
         if bok {
             if is_arrow && !self.at_punct(Punct::LBrace) {
+                bok = self.pp_assign(pp, save.allow_in).is_some();
             } else if self.eat_punct(Punct::LBrace)? {
                 if let Some(hs) = self.pp_body_stmts(pp, &pnames)? {
                     if hs && !simple {
@@ -198,6 +224,8 @@ impl Parser<'_> {
             self.declare_lazy_name(a);
         }
         pp.vars.truncate(var_start);
+        pp.labels.truncate(pp.label_base);
+        pp.label_base = saved_label_base;
         self.pop_lazy_scope(body_depth);
         self.pop_lazy_scope(fn_depth);
         self.restore_fn(save, is_arrow);
@@ -231,6 +259,7 @@ impl Parser<'_> {
             pp!(self.pp_pat(pp, names, BindMode::Param));
             if !rest && self.eat_punct(Punct::Assign)? {
                 *simple = false;
+                if self.pp_assign(pp, true).is_none() {
                     return Ok(false);
                 }
             }

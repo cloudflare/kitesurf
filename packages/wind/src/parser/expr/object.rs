@@ -4,6 +4,9 @@
 
 //! Object literal and property-name parsing.
 
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use super::super::ast::{ExprId, ExprKind, MethodKind, PropAst, PropId, PropKey};
 use super::super::lexer::{Punct, TokenKind};
 use super::super::stmt::{MethodOptions, ParamArity};
@@ -48,13 +51,31 @@ pub(crate) fn method_arity(kind: MethodKind) -> ParamArity {
 
 pub(crate) fn is_property_key_start(kind: TokenKind, allow_private: bool) -> bool {
     match kind {
+        TokenKind::Ident
+        | TokenKind::IdentEsc
         | TokenKind::String
+        | TokenKind::Number
+        | TokenKind::NumberLegacyOctal
         | TokenKind::BigInt
+        | Punct::LBracket => true,
+        TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc => allow_private,
+        k if k.is_keyword() => true,
         _ => false,
     }
 }
 
 impl Parser<'_> {
+    fn is_webpack_module_key(&self, key: &PropKey) -> bool {
+        match key {
+            PropKey::Number(_) => true,
+            PropKey::String(id) => {
+                self.arena.strings.starts_with_ascii(*id, b"./")
+                    || self.arena.strings.starts_with_ascii(*id, b"../")
+            }
+            _ => false,
+        }
+    }
+
     /// Parses the `async`, `get`, `set` and `*` modifiers before a method or field key.
     #[optimize(size)]
     pub(crate) fn parse_method_modifiers(
@@ -66,6 +87,7 @@ impl Parser<'_> {
             let next = self.peek()?;
             if !next.line_terminator_before
                 && (is_property_key_start(next.kind, allow_private)
+                    || matches!(next.kind, Punct::Star))
             {
                 self.bump()?;
                 modifiers.is_async = true;
@@ -98,17 +120,36 @@ impl Parser<'_> {
         let token = self.cur;
         let mut shorthand = None;
         let key = match token.kind {
+            Punct::LBracket => {
                 self.bump()?;
                 let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
                 let _ = self.expect_punct(Punct::RBracket)?;
                 PropKey::Computed(inner)
             }
             TokenKind::String => PropKey::String(self.parse_string_token()?.0),
+            TokenKind::BigInt => {
+                let span = self.bump()?;
+                let digits = self.slice(span).trim_end_matches('n').replace('_', "");
+                // Decimal tokens are already canonical. Convert only prefixed literals,
+                // without rounding their values through the Number representation.
+                let name = if digits.starts_with('0') && digits.len() > 1 {
+                    crate::builtins::bigint_ops::from_str_ecma(&digits)
+                        .ok_or_else(|| JsError::syntax("Invalid BigInt literal", span))?
+                        .to_string()
+                } else {
+                    digits
+                };
                 PropKey::String(self.arena.intern_str(&name)?)
+            }
+            k @ (TokenKind::Number | TokenKind::NumberLegacyOctal) => {
+                let legacy_octal = k == TokenKind::NumberLegacyOctal;
+                let value = self.lexer.number_value;
                 self.reject_legacy_octal(legacy_octal, token.span)?;
                 self.bump()?;
                 PropKey::Number(value)
             }
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
                 shorthand = Some(ShorthandInfo {
@@ -118,7 +159,9 @@ impl Parser<'_> {
                 });
                 PropKey::Ident(atom)
             }
+            k if k.is_keyword() => {
                 self.bump()?;
+                PropKey::Ident(self.intern_plain_ident(token.span))
             }
             _ => return Err(self.unexpected_token(token)),
         };
@@ -197,6 +240,8 @@ impl Parser<'_> {
                 allow_super_call: false,
                 strict_override: None,
                 arity: method_arity(kind),
+                lazy_preparse: !matches!(parsed.key, PropKey::Computed(_))
+                    && !self.is_webpack_module_key(&parsed.key),
             })?;
             return Ok(self.arena.push_prop(PropAst::Method {
                 key: parsed.key,
@@ -207,6 +252,9 @@ impl Parser<'_> {
         if self.at_punct(Punct::Colon) {
             self.bump()?;
             let value = self.parse_assignment_expression()?;
+            if self.is_webpack_module_key(&parsed.key) {
+                self.mark_immediate_function(value);
+            }
             let key = self.normalize_proto_key(parsed.key)?;
             return Ok(self.arena.push_prop(PropAst::Init {
                 key,

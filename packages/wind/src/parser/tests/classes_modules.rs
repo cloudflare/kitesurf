@@ -4,6 +4,10 @@
 
 //! Class, module, template, and regexp syntax tests.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use super::super::ast::{ExprKind, ModuleItem, StmtKind};
 use super::super::*;
 use super::{parse_err, parse_module_err, parse_module_ok, parse_ok, parse_program};
