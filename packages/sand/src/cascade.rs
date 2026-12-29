@@ -5053,7 +5053,10 @@ mod tests {
         let rect = element(&mut dom, host, "rect", &[("fill", "var(--c)")]);
         dom.set_namespace(rect, NamespaceId::Svg);
         let styles = resolve(&dom, "", &[]);
-        assert_eq!(ext_text(&styles, rect, "fill").as_deref(), Some("red"));
+        assert_eq!(
+            ext_text(&styles, rect, "fill").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
     }
 
     #[test]
