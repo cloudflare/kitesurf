@@ -803,6 +803,7 @@ pub(super) fn parse_line_clamp(v: &str, ctx: &EvalContext, limits: &StyleLimits)
 }
 
 /// Color-scheme flag bits plus the identifier list Chrome keeps as the computed value.
+#[derive(Debug, PartialEq)]
 pub(super) struct ColorSchemeValue {
     pub bits: u8,
     pub names: Vec<String>,
@@ -2842,25 +2843,26 @@ mod tests {
         }
         assert_eq!(parse_word_break("auto-phrase"), Some(WordBreak::AutoPhrase));
         assert_eq!(parse_word_break("manual"), Some(WordBreak::Manual));
-        assert_eq!(parse_color_scheme("none"), Some(COLOR_SCHEME_NONE));
+        let bits = |v: &str| parse_color_scheme(v).map(|c| c.bits);
+        assert_eq!(bits("none"), Some(COLOR_SCHEME_NONE));
         assert_eq!(
-            parse_color_scheme("only none"),
+            bits("only none"),
             Some(COLOR_SCHEME_NONE | COLOR_SCHEME_ONLY)
         );
         let light_only = Some(COLOR_SCHEME_LIGHT | COLOR_SCHEME_ONLY);
-        assert_eq!(parse_color_scheme("only light"), light_only);
-        assert_eq!(parse_color_scheme("light only"), light_only);
+        assert_eq!(bits("only light"), light_only);
+        assert_eq!(bits("light only"), light_only);
         assert_eq!(
-            parse_color_scheme("light none"),
+            bits("light none"),
             Some(COLOR_SCHEME_LIGHT | COLOR_SCHEME_NONE)
         );
-        assert_eq!(parse_color_scheme("only"), None);
+        assert_eq!(bits("only"), None);
         assert_eq!(
-            parse_color_scheme("light dark"),
+            bits("light dark"),
             Some(COLOR_SCHEME_LIGHT | COLOR_SCHEME_DARK)
         );
-        assert_eq!(parse_color_scheme("light default"), None);
-        assert_eq!(parse_color_scheme("light only dark"), None);
+        assert_eq!(bits("light default"), None);
+        assert_eq!(bits("light only dark"), None);
         assert_eq!(parse_flex_wrap("wrap"), Some(FlexWrap::Wrap));
         assert_eq!(parse_flex_wrap("wrap wrap"), None);
         assert_eq!(parse_flex_wrap("balance balance"), None);
