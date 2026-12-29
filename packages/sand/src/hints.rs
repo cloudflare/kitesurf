@@ -4,6 +4,7 @@
 
 //! Legacy HTML presentational attributes and SVG presentation attributes as declarations.
 
+use crate::cascade::apply::longhand_accepts;
 use crate::computed::serialize::{fmt_num, fmt_px};
 use crate::dom::{DomView, NamespaceId, NodeId};
 use crate::limits::StyleLimits;
@@ -34,25 +35,22 @@ const BORDER_COLORS: [PropertyId; 4] = [
     BorderBottomColor,
     BorderLeftColor,
 ];
-const BODY_MARGINS: [(&str, &[PropertyId]); 6] = [
+const BODY_MARGINS: [(&str, &[PropertyId]); 4] = [
     ("marginwidth", &MARGIN_X),
     ("marginheight", &MARGIN_Y),
-    ("leftmargin", &[MarginLeft]),
-    ("rightmargin", &[MarginRight]),
-    ("topmargin", &[MarginTop]),
-    ("bottommargin", &[MarginBottom]),
+    ("leftmargin", &MARGIN_X),
+    ("topmargin", &MARGIN_Y),
 ];
 
 // Sorted case-insensitively so the binary search stays O(log n).
 pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "align",
     "alignment-baseline",
-    "alink",
+    "background",
     "baseline-shift",
     "bgcolor",
     "border",
     "bordercolor",
-    "bottommargin",
     "buffered-rendering",
     "cellpadding",
     "cellspacing",
@@ -90,12 +88,12 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "frameborder",
     "gradienttransform",
     "height",
+    "hidden",
     "hspace",
     "image-rendering",
     "leftmargin",
     "letter-spacing",
     "lighting-color",
-    "link",
     "marginheight",
     "marginwidth",
     "marker-end",
@@ -111,7 +109,6 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "patterntransform",
     "pointer-events",
     "r",
-    "rightmargin",
     "rows",
     "rules",
     "rx",
@@ -141,7 +138,6 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "valign",
     "vector-effect",
     "visibility",
-    "vlink",
     "vspace",
     "width",
     "word-spacing",
@@ -221,6 +217,9 @@ const RATIO_TAGS: &[&str] = &["img", "video"];
 const SPACED_TAGS: &[&str] = &["img", "embed", "object", "input", "marquee"];
 const BGCOLOR_TAGS: &[&str] = &[
     "body", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "col", "colgroup", "marquee",
+];
+const BACKGROUND_TAGS: &[&str] = &[
+    "body", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "col", "colgroup",
 ];
 const VALIGN_TAGS: &[&str] = &[
     "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup", "img",
@@ -351,7 +350,8 @@ fn collect_html_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     spacing(dom, node, tag, out);
     colors(dom, node, tag, out);
     alignment(dom, node, tag, out);
-    direction(dom, node, out);
+    hidden_hints(dom, node, tag, out);
+    direction(dom, node, tag, out);
     white_space_hints(dom, node, tag, out);
     match tag {
         "table" => table_hints(dom, node, out),
@@ -433,7 +433,7 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if supported {
         push_dimension_with(dom, node, out, "width", &[Width], validate);
     }
-    if supported || HEIGHT_EXTRA_TAGS.contains(&tag) {
+    if tag != "hr" && (supported || HEIGHT_EXTRA_TAGS.contains(&tag)) {
         push_dimension_with(dom, node, out, "height", &[Height], validate);
     }
     if image_input || RATIO_TAGS.contains(&tag) {
@@ -581,11 +581,19 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     }
     if tag == "body" {
         for &(attr, props) in &BODY_MARGINS {
-            push_dimension(dom, node, out, attr, props);
+            push_dimension_with(
+                dom,
+                node,
+                out,
+                attr,
+                props,
+                validate_html_nonnegative_integer_px,
+            );
         }
     }
     if is_image_input(dom, node, tag) || BORDER_TAGS.contains(&tag) {
-        if let Some(width) = dom.attr_value(node, "border").map(parse_leading_integer) {
+        if let Some(raw) = dom.attr_value(node, "border") {
+            let width = parse_html_nonnegative_integer(raw).unwrap_or(0);
             let value = px_u32(width);
             push_all(out, &BORDER_WIDTHS, &value);
             push_all(out, &BORDER_STYLES, "solid");
@@ -598,9 +606,36 @@ fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if BGCOLOR_TAGS.contains(&tag) {
         push_attr(dom, node, out, "bgcolor", BackgroundColor, validate_color);
     }
+    if BACKGROUND_TAGS.contains(&tag) {
+        push_attr(
+            dom,
+            node,
+            out,
+            "background",
+            BackgroundImage,
+            validate_background_image,
+        );
+    }
     if tag == "body" {
         push_attr(dom, node, out, "text", Color, validate_color);
     }
+}
+
+fn validate_background_image(raw: &str) -> Option<String> {
+    let value = raw.trim_ascii();
+    if value.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(value.len() + 8);
+    out.push_str("url(\"");
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push_str("\")");
+    Some(out)
 }
 
 fn validate_color(raw: &str) -> Option<String> {
@@ -752,12 +787,44 @@ fn push_replaced_align(raw: &str, out: &mut Hints) {
     }
 }
 
-fn direction<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
+fn hidden_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
+    let Some(raw) = dom.attr_value(node, "hidden") else {
+        return;
+    };
+    if tag == "embed" {
+        push_all(out, &[Width, Height], "0px");
+        return;
+    }
+    if crate::ascii::eq_ci(raw.trim_ascii(), "until-found") {
+        push_hint(out, ContentVisibility, "hidden");
+    } else {
+        push_hint(out, Display, "none");
+    }
+}
+
+fn direction<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let Some(raw) = dom.attr_value(node, "dir") else {
         return;
     };
-    if let Some(value) = ci_pick(raw.trim_ascii(), &["ltr", "rtl"]) {
+    let value = raw.trim_ascii();
+    if let Some(value) = ci_pick(value, &["ltr", "rtl"]) {
         push_hint(out, Direction, value);
+        return;
+    }
+    if crate::ascii::eq_ci(value, "auto") {
+        if matches!(tag, "bdo" | "textarea" | "pre") {
+            return;
+        }
+        let plaintext = tag == "input"
+            && dom
+                .attr_value(node, "type")
+                .is_some_and(|kind| ci_pick(kind, &["search", "tel", "url", "email"]).is_some());
+        let bidi = if plaintext { "plaintext" } else { "isolate" };
+        push_hint(out, UnicodeBidi, bidi);
+        return;
+    }
+    if tag == "body" {
+        push_hint(out, Direction, "ltr");
     }
 }
 
@@ -866,13 +933,8 @@ fn font_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
 
 fn validate_font_family(raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
-    if value.is_empty() {
-        return None;
-    }
-    let safe = value.chars().all(|ch| {
-        ch.is_ascii_alphanumeric() || !ch.is_ascii() || matches!(ch, ' ' | ',' | '-' | '_' | '.')
-    });
-    safe.then(|| value.to_owned())
+    let limits = StyleLimits::default();
+    longhand_accepts(FontFamily, value, &limits).then(|| value.to_owned())
 }
 
 fn font_size(raw: &str) -> Option<&'static str> {
@@ -895,14 +957,18 @@ fn font_size(raw: &str) -> Option<&'static str> {
 
 #[inline(never)]
 fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
-    let color = dom.attr_value(node, "color").and_then(validate_color);
-    let color = color.or_else(|| dom.has_attr(node, "noshade").then(|| "gray".to_owned()));
-    if let Some(color) = color {
+    if let Some(raw) = dom.attr_value(node, "color") {
         push_all(out, &BORDER_STYLES, "solid");
-        push_all(out, &BORDER_COLORS, &color);
-        out.push((BackgroundColor, color));
+        if let Some(color) = validate_color(raw) {
+            push_all(out, &BORDER_COLORS, &color);
+            out.push((BackgroundColor, color));
+        }
+    } else if dom.has_attr(node, "noshade") {
+        push_all(out, &BORDER_STYLES, "solid");
+        push_all(out, &BORDER_COLORS, "gray");
+        push_hint(out, BackgroundColor, "gray");
     }
-    if let Some(size) = dom.attr_value(node, "size").map(parse_leading_integer) {
+    if let Some(size) = dom.attr_value(node, "size").map(parse_string_to_int_loose) {
         if size <= 1 {
             push_hint(out, BorderBottomWidth, "0px");
         } else {
@@ -1292,6 +1358,10 @@ fn parse_html_nonnegative_integer(raw: &str) -> Option<u32> {
     (i > start).then_some(value)
 }
 
+fn validate_html_nonnegative_integer_px(raw: &str) -> Option<String> {
+    parse_html_nonnegative_integer(raw).map(px_u32)
+}
+
 fn parse_string_to_int_loose(raw: &str) -> u32 {
     if raw.is_empty() {
         return 1;
@@ -1483,13 +1553,97 @@ mod tests {
     }
 
     #[test]
+    fn body_background_hidden_and_dir_hints() {
+        check(
+            "body",
+            &[("marginwidth", "5%")],
+            &[(MarginLeft, "5px"), (MarginRight, "5px")],
+        );
+        check(
+            "body",
+            &[("marginwidth", "1.5")],
+            &[(MarginLeft, "1px"), (MarginRight, "1px")],
+        );
+        check(
+            "body",
+            &[("marginwidth", "+5")],
+            &[(MarginLeft, "5px"), (MarginRight, "5px")],
+        );
+        check(
+            "body",
+            &[("leftmargin", "1")],
+            &[(MarginLeft, "1px"), (MarginRight, "1px")],
+        );
+        check(
+            "body",
+            &[("topmargin", "3")],
+            &[(MarginTop, "3px"), (MarginBottom, "3px")],
+        );
+        let mut dom = TestDom::new();
+        let body = element(
+            &mut dom,
+            "body",
+            &[("rightmargin", "2"), ("bottommargin", "4")],
+        );
+        assert_eq!(hint(&dom, body, MarginRight), None);
+        assert_eq!(hint(&dom, body, MarginBottom), None);
+        let background = element(&mut dom, "body", &[("background", r#" a"b\c.png "#)]);
+        assert_hint(&dom, background, BackgroundImage, r#"url("a\"b\\c.png")"#);
+        let blank = element(&mut dom, "body", &[("background", "  ")]);
+        assert_eq!(hint(&dom, blank, BackgroundImage), None);
+        let hidden = element(&mut dom, "div", &[("hidden", "")]);
+        assert_hint(&dom, hidden, Display, "none");
+        let until = element(&mut dom, "div", &[("hidden", "UNTIL-FOUND")]);
+        assert_hint(&dom, until, ContentVisibility, "hidden");
+        assert_eq!(hint(&dom, until, Display), None);
+        let embed = element(&mut dom, "embed", &[("hidden", "")]);
+        assert_hint(&dom, embed, Width, "0px");
+        assert_hint(&dom, embed, Height, "0px");
+        assert_eq!(hint(&dom, embed, Display), None);
+        let auto = element(&mut dom, "div", &[("dir", "auto")]);
+        assert_hint(&dom, auto, UnicodeBidi, "isolate");
+        let search = element(&mut dom, "input", &[("type", "SEARCH"), ("dir", "auto")]);
+        assert_hint(&dom, search, UnicodeBidi, "plaintext");
+        let bdo = element(&mut dom, "bdo", &[("dir", "auto")]);
+        assert_eq!(hint(&dom, bdo, UnicodeBidi), None);
+        let bad = element(&mut dom, "body", &[("dir", "bogus")]);
+        assert_hint(&dom, bad, Direction, "ltr");
+        let font = element(&mut dom, "font", &[("face", "'Arial'")]);
+        assert_hint(&dom, font, FontFamily, "'Arial'");
+        let bad_font = element(&mut dom, "font", &[("face", "Arial;")]);
+        assert_eq!(hint(&dom, bad_font, FontFamily), None);
+        let rule = element(&mut dom, "hr", &[("color", ""), ("noshade", "")]);
+        assert_hint(&dom, rule, BorderTopStyle, "solid");
+        assert_eq!(hint(&dom, rule, BorderTopColor), None);
+        assert_eq!(hint(&dom, rule, BackgroundColor), None);
+        let height = element(&mut dom, "hr", &[("height", "100")]);
+        assert_eq!(hint(&dom, height, Height), None);
+        let size = element(&mut dom, "hr", &[("size", "+3")]);
+        assert_hint(&dom, size, Height, "1px");
+    }
+
+    #[test]
     fn added_presentational_hints() {
-        check("body", &[("marginwidth", "10")], &[(MarginLeft, "10px")]);
-        check("body", &[("marginheight", "4")], &[(MarginTop, "4px")]);
-        check("body", &[("leftmargin", "1")], &[(MarginLeft, "1px")]);
-        check("body", &[("rightmargin", "2")], &[(MarginRight, "2px")]);
-        check("body", &[("topmargin", "3")], &[(MarginTop, "3px")]);
-        check("body", &[("bottommargin", "4")], &[(MarginBottom, "4px")]);
+        check(
+            "body",
+            &[("marginwidth", "10")],
+            &[(MarginLeft, "10px"), (MarginRight, "10px")],
+        );
+        check(
+            "body",
+            &[("marginheight", "4")],
+            &[(MarginTop, "4px"), (MarginBottom, "4px")],
+        );
+        check(
+            "body",
+            &[("leftmargin", "1")],
+            &[(MarginLeft, "1px"), (MarginRight, "1px")],
+        );
+        check(
+            "body",
+            &[("topmargin", "3")],
+            &[(MarginTop, "3px"), (MarginBottom, "3px")],
+        );
         check(
             "center",
             &[("align", "center")],
