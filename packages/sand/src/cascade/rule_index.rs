@@ -258,8 +258,14 @@ impl ScopeMatcher {
 }
 
 #[derive(Clone, Debug)]
+pub enum ScopeRoot {
+    Selectors(SelectorList),
+    Node(NodeId),
+}
+
+#[derive(Clone, Debug)]
 pub struct ScopeDef {
-    pub root: SelectorList,
+    pub root: ScopeRoot,
     pub limit: Option<SelectorList>,
     pub parent: Option<u32>,
     pub root_matcher: ScopeMatcher,
@@ -1025,7 +1031,9 @@ impl RuleIndex {
             collect_nested_broad_features(&mut set, &rule.selector.ops);
         }
         for scope in &self.scopes {
-            collect_broad_list(&mut set, &scope.root, broad_scope());
+            if let ScopeRoot::Selectors(root) = &scope.root {
+                collect_broad_list(&mut set, root, broad_scope());
+            }
             if let Some(limit) = &scope.limit {
                 collect_broad_list(&mut set, limit, broad_scope());
             }
@@ -1340,18 +1348,40 @@ fn strip_trailing_important(raw: &str) -> (&str, bool) {
     (trim_css(value), true)
 }
 
+/// An author stylesheet, optionally with the element that owns its style or link node.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorSheet<'a> {
+    pub css: &'a str,
+    pub owner: Option<NodeId>,
+}
+
+impl<'a> From<&'a str> for AuthorSheet<'a> {
+    fn from(css: &'a str) -> Self {
+        Self { css, owner: None }
+    }
+}
+
 pub fn build_rule_index<M: MediaEnv>(
     ua_css: &str,
     author_sheets: &[&str],
     media: &M,
     limits: &StyleLimits,
 ) -> RuleIndex {
+    build_rule_index_with_owners(ua_css, author_sheets, media, limits)
+}
+
+pub fn build_rule_index_with_owners<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<'a>>>(
+    ua_css: &str,
+    author_sheets: &[S],
+    media: &M,
+    limits: &StyleLimits,
+) -> RuleIndex {
     build_rule_index_with_presence(ua_css, author_sheets, media, limits, None)
 }
 
-pub(crate) fn build_rule_index_with_presence<M: MediaEnv>(
+pub(crate) fn build_rule_index_with_presence<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<'a>>>(
     ua_css: &str,
-    author_sheets: &[&str],
+    author_sheets: &[S],
     media: &M,
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
@@ -1359,9 +1389,9 @@ pub(crate) fn build_rule_index_with_presence<M: MediaEnv>(
     build_rule_index_dyn(ua_css, author_sheets, media, limits, presence)
 }
 
-fn build_rule_index_dyn(
+fn build_rule_index_dyn<'a, S: Copy + Into<AuthorSheet<'a>>>(
     ua_css: &str,
-    author_sheets: &[&str],
+    author_sheets: &[S],
     media: &dyn MediaEnv,
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
@@ -1391,9 +1421,10 @@ fn build_rule_index_dyn(
         raw_reads_attr: false,
         pending_properties: Vec::new(),
     };
-    builder.add_sheet(ua_css, Origin::UserAgent);
+    builder.add_sheet(ua_css, None, Origin::UserAgent);
     for sheet in author_sheets {
-        builder.add_sheet(sheet, Origin::Author);
+        let sheet: AuthorSheet<'_> = (*sheet).into();
+        builder.add_sheet(sheet.css, sheet.owner, Origin::Author);
     }
     builder.finish();
     index
@@ -1858,6 +1889,7 @@ struct RuleCtx<'a> {
     parent: Option<&'a ParentSel>,
     scope_id: Option<u32>,
     container_query: Option<u32>,
+    owner: Option<NodeId>,
 }
 
 impl<'a> RuleCtx<'a> {
@@ -1867,6 +1899,7 @@ impl<'a> RuleCtx<'a> {
         parent: Option<&'a ParentSel>,
         scope_id: Option<u32>,
         container_query: Option<u32>,
+        owner: Option<NodeId>,
     ) -> Self {
         Self {
             origin,
@@ -1874,6 +1907,7 @@ impl<'a> RuleCtx<'a> {
             parent,
             scope_id,
             container_query,
+            owner,
         }
     }
 }
@@ -2164,7 +2198,7 @@ impl Builder<'_> {
         (start, len, has_content)
     }
 
-    fn add_sheet(&mut self, src: &str, origin: Origin) {
+    fn add_sheet(&mut self, src: &str, owner: Option<NodeId>, origin: Origin) {
         if u32::try_from(src.len()).is_err() {
             return;
         }
@@ -2193,7 +2227,7 @@ impl Builder<'_> {
             self.namespaces.declare(prelude.slice(src));
         }
         self.reserve_sheet(src.len());
-        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
+        let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
         let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
         let cached = if is_default_ua {
@@ -2552,6 +2586,7 @@ impl Builder<'_> {
             Some(&parent_sel),
             ctx.scope_id,
             ctx.container_query,
+            ctx.owner,
         );
         self.add_nested_rules(&rule.nested_rules, src, decls, &child);
     }
@@ -2705,19 +2740,21 @@ impl Builder<'_> {
             ctx.parent,
             ctx.scope_id,
             Some(id),
+            ctx.owner,
         ))
     }
 
     #[cold]
     #[inline(never)]
     fn scope_ctx<'a>(&mut self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
-        let scope_id = self.resolve_scope(prelude, ctx.scope_id)?;
+        let scope_id = self.resolve_scope(prelude, ctx.scope_id, ctx.owner)?;
         Some(RuleCtx::new(
             ctx.origin,
             ctx.layer_rank,
             ctx.parent,
             Some(scope_id),
             ctx.container_query,
+            ctx.owner,
         ))
     }
 
@@ -2859,6 +2896,7 @@ impl Builder<'_> {
             ctx.parent,
             ctx.scope_id,
             ctx.container_query,
+            ctx.owner,
         ))
     }
 
@@ -2889,21 +2927,19 @@ impl Builder<'_> {
 
     #[cold]
     #[inline(never)]
-    fn resolve_scope(&mut self, prelude: &str, inherited: Option<u32>) -> Option<u32> {
+    fn resolve_scope(
+        &mut self,
+        prelude: &str,
+        inherited: Option<u32>,
+        owner: Option<NodeId>,
+    ) -> Option<u32> {
         let stripped = crate::conditional::strip_comments(prelude);
         let prelude = trim_css(&stripped);
-        if prelude.is_empty() {
-            return inherited;
-        }
         let (root_text, rest) = if prelude.starts_with('(') {
             let (root_text, rest) = take_paren_group(prelude)?;
             (Some(root_text), rest)
         } else {
             (None, prelude)
-        };
-        let root = match self.parse_scope_list(root_text.unwrap_or(":root")) {
-            ParsedScopeList::Parsed(list) => list,
-            _ => return None,
         };
         let rest = trim_css(rest);
         let mut limit = None;
@@ -2922,20 +2958,43 @@ impl Builder<'_> {
                 ParsedScopeList::Invalid => return None,
             };
         }
-        let root_matcher = self.build_scope_matcher(&root)?;
+        let root = match root_text {
+            Some(text) => match self.parse_scope_list(text) {
+                ParsedScopeList::Parsed(list) => ScopeRoot::Selectors(list),
+                _ => return None,
+            },
+            None => match owner {
+                Some(node) => ScopeRoot::Node(node),
+                None => match self.parse_scope_list(":root") {
+                    ParsedScopeList::Parsed(list) => ScopeRoot::Selectors(list),
+                    _ => return None,
+                },
+            },
+        };
+        let (root_matcher, root_bloom_mask) = match &root {
+            ScopeRoot::Selectors(list) => {
+                let matcher = self.build_scope_matcher(list)?;
+                let mask = matcher.bloom_mask;
+                (matcher, mask)
+            }
+            ScopeRoot::Node(_) => (ScopeMatcher::default(), [0; 2]),
+        };
         let limit_matcher = match &limit {
             Some(list) => Some(self.build_scope_matcher(list)?),
             None => None,
         };
-        let root_bloom_mask = root_matcher.bloom_mask;
         let limit_bloom_mask = limit_matcher.as_ref().map_or([0; 2], |m| m.bloom_mask);
-        let has_has = root.selectors.iter().any(|s| s.flags.uses_has)
+        let root_selectors: &[CompiledSelector] = match &root {
+            ScopeRoot::Selectors(list) => &list.selectors,
+            ScopeRoot::Node(_) => &[],
+        };
+        let has_has = root_selectors.iter().any(|s| s.flags.uses_has)
             || limit
                 .as_ref()
                 .is_some_and(|list| list.selectors.iter().any(|s| s.flags.uses_has));
         self.index.has_has_rules |= has_has;
         let limits = limit.iter().flat_map(|list| &list.selectors);
-        for selector in root.selectors.iter().chain(limits) {
+        for selector in root_selectors.iter().chain(limits) {
             self.classify_attr_sharing(&selector.ops);
         }
         let id = self.index.scopes.len() as u32;
@@ -2953,17 +3012,10 @@ impl Builder<'_> {
 
     #[cold]
     fn parse_scope_limit(&mut self, text: &str) -> ParsedScopeList {
-        let mut prepared = String::new();
-        for part in CommaSplitter::new(text) {
-            let part = trim_css(part);
-            if !prepared.is_empty() {
-                prepared.push_str(", ");
-            }
-            if matches!(part.as_bytes().first().copied(), Some(b'>' | b'+' | b'~')) {
-                prepared.push_str(":scope ");
-            }
-            prepared.push_str(part);
+        if trim_css(text).is_empty() {
+            return ParsedScopeList::Invalid;
         }
+        let prepared = scope_selector_text(text);
         self.parse_scope_list(&prepared)
     }
 
@@ -3626,8 +3678,15 @@ impl Builder<'_> {
         let mut scope_buckets = BucketBuilder::default();
         for (sid, scope) in index.scopes.iter().enumerate() {
             // An element can start a scope or limit one, so both lists name candidates.
+            let root_selectors: &[CompiledSelector] = match &scope.root {
+                ScopeRoot::Selectors(root) => &root.selectors,
+                ScopeRoot::Node(_) => {
+                    scope_buckets.push(&mut atoms, RightmostKeyRef::Universal, sid as u32, [0, 0]);
+                    &[]
+                }
+            };
             let limits = scope.limit.iter().flat_map(|limit| &limit.selectors);
-            for sel in scope.root.selectors.iter().chain(limits) {
+            for sel in root_selectors.iter().chain(limits) {
                 for_each_rightmost_key_with_presence(sel, None, |key| {
                     let key = match key {
                         RightmostKeyRef::Attr(_) => RightmostKeyRef::Universal,

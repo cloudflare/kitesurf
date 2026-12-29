@@ -292,6 +292,41 @@ fn dir_auto_text_change_restyles_ancestors() {
     compare_styles(&dom, &[], &styles, &fresh).unwrap();
 }
 
+#[test]
+fn owner_scoped_sheet_restyles_from_below_owner() {
+    let (mut dom, ids) = build_case(&[
+        n("section", 0, &[]),
+        n("div", 1, &[("class", "b")]),
+        n("div", 0, &[("class", "b")]),
+    ]);
+    let css = "@scope { .b { color: rgb(255, 0, 0) } }";
+    let sheets = [AuthorSheet {
+        css,
+        owner: Some(ids[1]),
+    }];
+    let (media, fonts, cfg) = (
+        DefaultMediaEnv::default(),
+        DefaultFontMetrics,
+        SandConfig::default(),
+    );
+    let mut styles = resolve_document_with_owners(&dom, &media, &fonts, &cfg, &sheets);
+    let color = |styles: &DocumentStyles, node: NodeId| {
+        styles
+            .pool
+            .serialize_property(styles.style_for(node.as_usize()), "color")
+    };
+    assert_eq!(color(&styles, ids[2]).as_deref(), Some("rgb(255, 0, 0)"));
+    assert_ne!(color(&styles, ids[3]), color(&styles, ids[2]));
+    dom.set_attr(ids[2], "class", "b c");
+    let index = build_rule_index_with_owners(&cfg.ua_stylesheet, &sheets, &media, &cfg.limits);
+    let env = resolve_env(&media, &fonts);
+    styles.restyle_for_class_change(&dom, &index, ids[2], "b", env, &cfg.limits);
+    let fresh = resolve_document_with_owners(&dom, &media, &fonts, &cfg, &sheets);
+    compare_styles(&dom, &[], &styles, &fresh).unwrap();
+    assert_eq!(color(&styles, ids[2]).as_deref(), Some("rgb(255, 0, 0)"));
+    assert_ne!(color(&styles, ids[3]), color(&styles, ids[2]));
+}
+
 macro_rules! first_diff {
     ($left:expr, $right:expr, $($field:ident),+ $(,)?) => {
         $(if $left.$field != $right.$field {

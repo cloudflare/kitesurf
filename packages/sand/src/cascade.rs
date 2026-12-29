@@ -23,12 +23,12 @@ use crate::cascade::apply::{
     ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE,
     SRC_LAZY,
 };
-pub use crate::cascade::rule_index::build_rule_index;
+pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_owners, AuthorSheet};
 use crate::cascade::rule_index::{
     build_rule_index_with_presence, decl_is_parent_dependent, expand_raw_decl_into,
     with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink, CustomNames,
     IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta, ScopeDef,
-    TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
+    ScopeRoot, TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
     ATOM_FLAG_STRUCTURAL_ATTR,
 };
 use crate::computed::{ComputedBox, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool};
@@ -456,9 +456,9 @@ impl DocumentStyles {
 
 /// Builds the document index on the heap; its ~3 KB temp stays out of entry frames.
 #[inline(never)]
-fn boxed_rule_index<M: MediaEnv>(
+fn boxed_rule_index<'a, M: MediaEnv, S: Copy + Into<AuthorSheet<'a>>>(
     ua_css: &str,
-    author_sheets: &[&str],
+    author_sheets: &[S],
     media: &M,
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
@@ -499,6 +499,16 @@ pub struct IndexStats {
 impl<'d, D: DomView, M: MediaEnv> DocumentIndex<'d, D, M> {
     #[inline(never)]
     pub fn build(dom: &'d D, media: &'d M, config: &'d SandConfig, author_sheets: &[&str]) -> Self {
+        Self::build_with_owners(dom, media, config, author_sheets)
+    }
+
+    #[inline(never)]
+    pub fn build_with_owners<'a, S: Copy + Into<AuthorSheet<'a>>>(
+        dom: &'d D,
+        media: &'d M,
+        config: &'d SandConfig,
+        author_sheets: &[S],
+    ) -> Self {
         let presence = scan_doc_presence(dom);
         let index = boxed_rule_index(
             &config.ua_stylesheet,
@@ -548,7 +558,20 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     config: &SandConfig,
     author_sheets: &[&str],
 ) -> DocumentStyles {
-    DocumentIndex::build(dom, media, config, author_sheets).resolve(fonts)
+    resolve_document_with_owners(dom, media, fonts, config, author_sheets)
+}
+
+pub fn resolve_document_with_owners<'a, D: DomView, M: MediaEnv, F: FontMetrics, S>(
+    dom: &D,
+    media: &M,
+    fonts: &F,
+    config: &SandConfig,
+    author_sheets: &[S],
+) -> DocumentStyles
+where
+    S: Copy + Into<AuthorSheet<'a>>,
+{
+    DocumentIndex::build_with_owners(dom, media, config, author_sheets).resolve(fonts)
 }
 
 /// Resolve styles for all elements in `dom` using a pre-built `RuleIndex`.
@@ -2709,6 +2732,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if in_shadow_tree || self.cache.scope_stacks.is_empty() {
             return false;
         }
+        self.set_path_node(node, depth);
         let index = self.index;
         let dom = self.dom;
         let quirks = self.quirks;
@@ -2744,16 +2768,24 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }) {
                 continue;
             }
+            let rooted = match &scope.root {
+                ScopeRoot::Node(owner) => node == *owner,
+                ScopeRoot::Selectors(_) => {
+                    let bloom_ok = self.scope_bloom_may_match(scope.root_bloom_mask);
+                    bloom_ok
+                        && index.matches_scope_matcher(
+                            dom,
+                            node,
+                            &scope.root_matcher,
+                            quirks,
+                            &mut self.match_cache,
+                        )
+                }
+            };
+            let rooted = rooted
+                && !(scope.limit.is_some()
+                    && self.scope_limit_matches_at(node, scope, filter, depth));
             let disabled = self.disable_limited_roots(sid as usize, node, scope, filter);
-            let bloom_ok = self.scope_bloom_may_match(scope.root_bloom_mask);
-            let rooted = bloom_ok
-                && index.matches_scope_matcher(
-                    dom,
-                    node,
-                    &scope.root_matcher,
-                    quirks,
-                    &mut self.match_cache,
-                );
             if rooted {
                 if let Some(stack) = self.cache.scope_stacks.get_mut(sid as usize) {
                     stack.push(depth);
@@ -6339,6 +6371,64 @@ mod tests {
         );
         assert_eq!(computed(&styles, s_root).margin[0], LengthPctAuto::Px(3.0));
         assert_eq!(computed(&styles, a_root).margin[0], LengthPctAuto::Px(4.0));
+    }
+
+    fn resolve_owned(dom: &TestDom, css: &str, owner: NodeId) -> DocumentStyles {
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let sheets = [AuthorSheet {
+            css,
+            owner: Some(owner),
+        }];
+        resolve_document_with_owners(dom, &media, &DefaultFontMetrics, &config, &sheets)
+    }
+
+    #[test]
+    fn implicit_scope_uses_owner_node_and_nesting() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let section = element(&mut dom, root, "section", &[]);
+        let inside = element(&mut dom, section, "div", &[("id", "x")]);
+        let outside = element(&mut dom, root, "div", &[("id", "x")]);
+        let css = "@scope { #x { color: rgb(255, 0, 0); } }";
+        let styles = resolve_owned(&dom, css, section);
+        assert_eq!(color_of(&styles, inside), red);
+        assert_eq!(color_of(&styles, outside), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let section = element(&mut dom, root, "section", &[]);
+        let outer = element(&mut dom, section, "div", &[("class", "outer")]);
+        let child = element(&mut dom, outer, "div", &[]);
+        let css = "@scope (.outer) { @scope { div { color: rgb(255, 0, 0) } } }";
+        let styles = resolve_owned(&dom, css, section);
+        assert_eq!(color_of(&styles, child), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = element(&mut dom, root, "div", &[("class", "outer")]);
+        let section = element(&mut dom, outer, "section", &[]);
+        let child = element(&mut dom, section, "div", &[]);
+        assert_eq!(color_of(&resolve_owned(&dom, css, section), child), red);
+    }
+
+    #[test]
+    fn scope_limit_selectors_are_relative_to_scope_root() {
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let scope = element(&mut dom, root, "div", &[("class", "a")]);
+        let child = element(&mut dom, scope, "div", &[]);
+        let css = "@scope (.a) to (:scope) { :scope { color: rgb(255, 0, 0) } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, scope), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, child), Rgba8::BLACK);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let ancestor = element(&mut dom, root, "div", &[("class", "x")]);
+        let scope = element(&mut dom, ancestor, "div", &[("class", "a")]);
+        let target = element(&mut dom, scope, "div", &[("class", "y")]);
+        let css = "@scope (.a) to (.x .y) { div { color: rgb(255, 0, 0) } }";
+        assert_eq!(color_of(&resolve(&dom, "", &[css]), target), red);
     }
 
     #[test]
