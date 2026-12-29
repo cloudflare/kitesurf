@@ -831,11 +831,17 @@ fn append_svg_arc(
     }
 }
 
-/// Coordinates beyond this make kurbo's 0.25px flattening subdivide without bound.
-const MAX_CLIP_PATH_COORD: f64 = 1e6;
+/// Curves with coordinates beyond this make kurbo's 0.25px flattening subdivide without bound.
+const MAX_CLIP_CURVE_COORD: f64 = 1e6;
 
 fn clip_path_shape(path: BezPath, fill: FillRule) -> Option<ClipShape> {
-    let ok = |p: Point| p.x.abs() <= MAX_CLIP_PATH_COORD && p.y.abs() <= MAX_CLIP_PATH_COORD;
+    let is_curve = |el: &PathEl| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..));
+    let limit = if path.elements().iter().any(is_curve) {
+        MAX_CLIP_CURVE_COORD
+    } else {
+        f64::MAX
+    };
+    let ok = |p: Point| p.x.abs() <= limit && p.y.abs() <= limit;
     let in_range = path.elements().iter().all(|el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => ok(*p),
         PathEl::QuadTo(c, p) => ok(*c) && ok(*p),

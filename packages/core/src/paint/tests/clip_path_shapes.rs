@@ -37,6 +37,15 @@ const NONZERO_POLYGON: &str = "polygon(0 0, 100px 0, 100px 100px, 0 100px, 0 0, 
     25px 25px, 75px 25px, 75px 75px, 25px 75px, 25px 25px)";
 
 #[test]
+fn a_polygon_far_larger_than_its_box_still_clips() {
+    let html = "<!doctype html><style>body{margin:0;background:white}div{width:100px;height:100px;\
+        background:red;clip-path:polygon(0 0,2000000px 0,2000000px 2000000px)}</style><div></div>";
+    let (pixels, line_size) = render_rgba(html, 100, 100);
+    assert!(pixel_is_red(&pixels, line_size, 80, 20));
+    assert!(pixel_is_white(&pixels, line_size, 20, 80));
+}
+
+#[test]
 fn circle_percentage_radius_uses_normalized_diagonal() {
     // 200x100 box -> normalized diagonal = sqrt(200^2 + 100^2) / sqrt(2) ~= 158.11px.
     // circle(50%) => r ~= 79.06px about (100, 50):
