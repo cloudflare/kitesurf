@@ -1490,7 +1490,7 @@ fn expand_scroll_timeline(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let props = [ScrollTimelineName, ScrollTimelineAxis];
-    expand_comma_layers(tokens, limits, props, parse_scroll_layer)
+    expand_comma_layers(tokens, limits, props, parse_scroll_layer, out)
 }
 
 fn expand_view_timeline(
@@ -1499,7 +1499,7 @@ fn expand_view_timeline(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let props = [ViewTimelineName, ViewTimelineAxis, ViewTimelineInset];
-    expand_comma_layers(tokens, limits, props, parse_view_layer)
+    expand_comma_layers(tokens, limits, props, parse_view_layer, out)
 }
 
 fn consume_range_tokens<'a>(
@@ -1583,7 +1583,7 @@ fn parse_timeline_trigger_layer<'a>(raw: &'a str, limits: &StyleLimits) -> Optio
         TimelineTriggerActivationRangeStart,
         TimelineTriggerActivationRangeEnd,
     );
-    let (start, end) = parse_range_pair(
+    let [start, end] = parse_range_pair(
         raw,
         &activation[index..],
         limits,
@@ -1592,7 +1592,7 @@ fn parse_timeline_trigger_layer<'a>(raw: &'a str, limits: &StyleLimits) -> Optio
         false,
     )?
     .unwrap_or(["normal", "normal"]);
-    let (active_start, active_end) = match slash {
+    let [active_start, active_end] = match slash {
         Some(slash_index) => {
             let active_ids = (
                 TimelineTriggerActiveRangeStart,
@@ -1627,7 +1627,7 @@ fn expand_timeline_trigger(
         TimelineTriggerActiveRangeStart,
         TimelineTriggerActiveRangeEnd,
     ];
-    expand_comma_layers(tokens, limits, props, parse_timeline_trigger_layer)
+    expand_comma_layers(tokens, limits, props, parse_timeline_trigger_layer, out)
 }
 const TEXT_BOX_TRIM: &[&str] = &["none", "trim-start", "trim-end", "trim-both"];
 #[inline(never)]
@@ -4832,13 +4832,17 @@ mod tests {
             let over = vec![layer; count].join(",");
             let values = values(shorthand, &over);
             assert_eq!(values.len(), longhands, "{shorthand:?}");
+            let single = if shorthand == Animation { 3 } else { 0 };
+            let (layered, trailing) = values.split_at(values.len() - single);
             assert!(
-                values
+                layered
                     .iter()
-                    .filter(|value| *value != "normal")
                     .all(|value| value.split(", ").count() == count),
                 "{shorthand:?} dropped layers"
             );
+            if shorthand == Animation {
+                assert_eq!(trailing, ["auto", "normal", "normal"]);
+            }
         }
         assert_eq!(values(Transition, "opacity 1s, transform 2s").len(), 5);
     }

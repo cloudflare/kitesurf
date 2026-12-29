@@ -620,6 +620,7 @@ properties! {
     ViewTransitionClass "view-transition-class" false Ext;
     ViewTransitionGroup "view-transition-group" false Ext;
     ViewTransitionName "view-transition-name" false Ext;
+    ViewTransitionScope "view-transition-scope" false Ext;
     Visibility "visibility" true Keyword;
     WhiteSpaceCollapse "white-space-collapse" true Keyword;
     Widows "widows" true Integer;
@@ -1184,7 +1185,7 @@ shorthands! {
 pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
     let trimmed = name.trim_ascii();
     let bytes = trimmed.as_bytes();
-    if !(3..=30).contains(&bytes.len()) {
+    if !(3..=40).contains(&bytes.len()) {
         return None;
     }
     if bytes[0] == b'-' {
