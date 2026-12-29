@@ -1667,7 +1667,9 @@ fn expand_decoded_decl(
     if let Some(property) = property {
         let alias = parse::alias_kind(name);
         if alias != parse::ALIAS_NONE {
-            push_alias_decl(out, property, alias, value, important, custom);
+            if crate::cascade::apply::longhand_accepts_alias(alias, property, value, limits) {
+                push_alias_decl(out, property, alias, value, important, custom);
+            }
         } else {
             push_decl(out, property, 0, value, important, limits, custom);
         }

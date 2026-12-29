@@ -48,11 +48,8 @@ static BOX_KEYWORD: Syntax = Syntax::Keywords(&["border-box", "padding-box", "co
 static BOX_LIST: Syntax = comma_repeat(&BOX_KEYWORD, usize::MAX);
 
 static MASK_CLIP_KEYWORD: Syntax = Syntax::Keywords(&[
-    "border",
     "border-box",
-    "padding",
     "padding-box",
-    "content",
     "content-box",
     "fill-box",
     "stroke-box",
@@ -62,11 +59,8 @@ static MASK_CLIP_KEYWORD: Syntax = Syntax::Keywords(&[
 ]);
 static MASK_CLIP: Syntax = comma_repeat(&MASK_CLIP_KEYWORD, usize::MAX);
 static MASK_ORIGIN_KEYWORD: Syntax = Syntax::Keywords(&[
-    "border",
     "border-box",
-    "padding",
     "padding-box",
-    "content",
     "content-box",
     "fill-box",
     "stroke-box",
@@ -579,6 +573,10 @@ mod tests {
             ),
             (PropertyId::MaskClip, "text", Some("text")),
             (PropertyId::MaskClip, "margin-box", None),
+            (PropertyId::MaskClip, "padding", None),
+            (PropertyId::MaskClip, "border", None),
+            (PropertyId::MaskOrigin, "padding", None),
+            (PropertyId::MaskOrigin, "content", None),
             // css-masking/parsing/mask-composite-computed.html
             (PropertyId::MaskComposite, "subtract", Some("subtract")),
             (PropertyId::MaskComposite, "intersect", Some("intersect")),

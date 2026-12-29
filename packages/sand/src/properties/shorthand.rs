@@ -2295,6 +2295,19 @@ fn expand_font_variant(
 }
 
 #[inline(never)]
+/// Legacy mask box keywords, mapped to the `-box` form they compute to.
+fn mask_box(tok: &str) -> &str {
+    if crate::ascii::eq_ci(tok, "border") {
+        "border-box"
+    } else if crate::ascii::eq_ci(tok, "padding") {
+        "padding-box"
+    } else if crate::ascii::eq_ci(tok, "content") {
+        "content-box"
+    } else {
+        tok
+    }
+}
+
 fn is_mask_box(tok: &str) -> bool {
     keyword_in(
         tok,
@@ -2429,12 +2442,17 @@ fn layer_step<'a>(
         return layer_take_repeat(parts, toks, i);
     }
     if is_layer_box(kind, tok) {
+        let box_tok = if kind == LayerKind::Mask {
+            mask_box(tok)
+        } else {
+            tok
+        };
         if parts.origin.is_none() {
-            parts.origin = Some(tok);
+            parts.origin = Some(box_tok);
             return Some(1);
         }
         if parts.clip.is_none() {
-            parts.clip = Some(tok);
+            parts.clip = Some(box_tok);
             return Some(1);
         }
         return None;
