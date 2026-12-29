@@ -61,7 +61,7 @@ use html5ever::{interface::Attribute as HtmlAttribute, QualName};
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{ParseMode, ParseOptions};
 use child_lists::{ChildChange, Neighbors};
-use fragment_index::{FragmentIndex, MAX_SCANNED_CARRIERS};
+use fragment_index::{FragmentIndex, FragmentTable, MAX_SCANNED_CARRIERS};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use servo_arc::Arc as ServoArc;
@@ -522,7 +522,7 @@ pub struct NaturalSize {
 /// The two ways a URL fragment names an element: any element by its `id`, and an HTML `<a>` by
 /// its `name`. Each has an index, so that finding the target never reads the page.
 #[derive(Clone, Copy)]
-enum FragmentKey {
+pub(crate) enum FragmentKey {
     Id,
     AnchorName,
 }
@@ -4746,6 +4746,42 @@ impl Document {
         }
     }
 
+    /// Walk every live node to size the table, then walk again to insert each name, through the
+    /// same function an attribute change uses.
+    pub(crate) fn build_fragment_index(&self, key: FragmentKey) -> FragmentTable {
+        let name_of = |node: NodeId| self.fragment_name(key, node);
+        let mut carriers = 0;
+        for (node, _) in self.iter_nodes() {
+            carriers += usize::from(self.indexed_name(key, node).is_some());
+        }
+        let mut table = FragmentTable::default();
+        table.reserve(carriers);
+        for (node, _) in self.iter_nodes() {
+            if let Some(name) = self.indexed_name(key, node) {
+                table.insert(name, node, &name_of);
+            }
+        }
+        table
+    }
+
+    /// The name `node` contributes to the index for `key`: an element's `id`, or an anchor's
+    /// `name`.
+    fn indexed_name(&self, key: FragmentKey, node: NodeId) -> Option<&str> {
+        if matches!(key, FragmentKey::AnchorName) && !self.is_html_tag(node, &local_name!("a")) {
+            return None;
+        }
+        let name = self.fragment_name(key, node)?;
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Whether a read has built the id index.
+    #[cfg(test)]
+    pub(crate) fn id_index_built(&self) -> bool {
+        self.rare_doc
+            .as_deref()
+            .is_some_and(|rare| rare.id_index.is_built())
+    }
+
     /// The value the index for `key` compares a node by: its `id`, or an anchor's `name`.
     fn fragment_name(&self, key: FragmentKey, node: NodeId) -> Option<&str> {
         match key {
@@ -4762,6 +4798,7 @@ impl Document {
             return;
         };
         rare.fragment_index(key)
+            .table(|| self.build_fragment_index(key))
             .for_each(name, &|node| self.fragment_name(key, node), visit);
     }
 
@@ -4813,15 +4850,16 @@ impl Document {
         {
             return true;
         }
-        let count = rare.id_index.len();
+        let key = FragmentKey::Id;
+        let index = rare.id_index.table(|| self.build_fragment_index(key));
+        let count = index.len();
         if count == 0 {
             return false;
         }
         if count > 64 {
             return true;
         }
-        rare.id_index
-            .any_node(|node| self.is_descendant_of(node, parent, false))
+        index.any_node(|node| self.is_descendant_of(node, parent, false))
     }
 
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
@@ -4843,8 +4881,11 @@ impl Document {
         if self.scripting() && !rare.template_owners.is_empty() {
             return None;
         }
-        let index = rare.fragment_index(FragmentKey::Id);
-        let name_of = |node: NodeId| self.fragment_name(FragmentKey::Id, node);
+        let key = FragmentKey::Id;
+        let index = rare
+            .fragment_index(key)
+            .table(|| self.build_fragment_index(key));
+        let name_of = |node: NodeId| self.fragment_name(key, node);
         match index.count(id, &name_of) {
             0 => Some(None),
             1 => Some(self.first_connected_fragment(FragmentKey::Id, id)),

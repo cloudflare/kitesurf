@@ -1390,7 +1390,10 @@ fn elements_with_id_in_scope<'a, 'b>(
         doc.element(node)
             .and_then(|el| el.id_str(&doc.attr_pool, &doc.strings))
     };
-    rare.id_index.for_each(id_str, &name_of, |node| {
+    let index = rare
+        .id_index
+        .table(|| doc.build_fragment_index(crate::FragmentKey::Id));
+    index.for_each(id_str, &name_of, |node| {
         if overflowed || !in_scope(node) {
             return;
         }
