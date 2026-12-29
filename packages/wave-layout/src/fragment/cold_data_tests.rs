@@ -170,7 +170,7 @@ fn collapsed_margins_survive_across_chunks() {
         assert_eq!(tree.collapsed_margin_before_end(id), end);
     };
     for (at, &id) in picked.iter().enumerate() {
-        let (strut, end) = (MarginStrut::of(at as f32), MarginStrut::of(-1.0));
+        let (strut, end) = (MarginStrut::of(at as f32 + 1.0), MarginStrut::of(-1.0));
         tree.set_collapsed_margin(id, strut, end);
         check(&tree, id, strut, end);
     }
