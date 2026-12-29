@@ -1358,7 +1358,6 @@ fn build_rule_index_dyn(
     for sheet in author_sheets {
         builder.add_sheet(sheet, Origin::Author);
     }
-    builder.flush_pending_properties();
     builder.finish();
     index
 }
@@ -1851,8 +1850,8 @@ struct Builder<'a> {
     raw_decl_dedup: Vec<(u64, u32, u32)>,
     /// Whether the block last passed to `push_raw_decl` calls attr().
     raw_reads_attr: bool,
-    /// Parsed `@property` rules of the current sheet, registered once when it ends.
-    pending_properties: Vec<PropertyRegistration>,
+    /// Parsed `@property` rules with their layer node, registered once at the end.
+    pending_properties: Vec<(u16, PropertyRegistration)>,
 }
 
 /// Fixed slot count of `Builder::raw_decl_dedup`; 64 KB peak, allocated on first use.
@@ -2142,14 +2141,6 @@ impl Builder<'_> {
         }
     }
 
-    fn flush_pending_properties(&mut self) {
-        if self.pending_properties.is_empty() {
-            return;
-        }
-        let regs = std::mem::take(&mut self.pending_properties);
-        self.index.properties.register_batch(regs);
-    }
-
     /// Reserves per-sheet index storage up front, capped to avoid over-allocation.
     fn reserve_sheet(&mut self, src_len: usize) {
         if src_len < 16 {
@@ -2176,13 +2167,13 @@ impl Builder<'_> {
         ctx: &RuleCtx<'_>,
         depth: usize,
     ) {
-        if !self.try_add_property_rule(rule, src) {
+        if !self.try_add_property_rule(rule, src, ctx.layer_rank) {
             self.add_fast_rule(rule, src, ctx, depth);
         }
     }
 
     #[inline(never)]
-    fn try_add_property_rule(&mut self, rule: &FastRule, src: &str) -> bool {
+    fn try_add_property_rule(&mut self, rule: &FastRule, src: &str, layer: u16) -> bool {
         let FastRule::At {
             name,
             prelude,
@@ -2204,11 +2195,23 @@ impl Builder<'_> {
             decl.value_span.start += base;
             decl.value_span.end += base;
         }
+        self.register_property(*name, *prelude, decls, src, layer);
+        true
+    }
+
+    fn register_property(
+        &mut self,
+        name: Span,
+        prelude: Span,
+        decls: Vec<RawDecl>,
+        src: &str,
+        layer: u16,
+    ) {
         let sheet = Stylesheet {
             rules: vec![Rule::At(AtRule {
-                name_span: *name,
-                prelude_span: *prelude,
-                block_span: Some(*block),
+                name_span: name,
+                prelude_span: prelude,
+                block_span: None,
                 nested_rules: Vec::new(),
                 decl_start: 0,
                 decl_len: decls.len() as u32,
@@ -2216,13 +2219,12 @@ impl Builder<'_> {
             decls,
         };
         let Some(Rule::At(at)) = sheet.rules.first() else {
-            return true;
+            return;
         };
         let limits = self.limits;
         if let Some(reg) = parse_one_property(src, &sheet, at, limits) {
-            self.pending_properties.push(reg);
+            self.pending_properties.push((layer, reg));
         }
-        true
     }
 
     fn add_fast_rule(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>, depth: usize) {
@@ -2305,7 +2307,7 @@ impl Builder<'_> {
             return;
         }
         for rule in nested {
-            self.add_fast_rule(rule, src, ctx, depth + 1);
+            self.add_fast_rule_checked(rule, src, ctx, depth + 1);
         }
     }
 
@@ -2590,6 +2592,15 @@ impl Builder<'_> {
         let name = lower_at_name(at.name_span.slice(src));
         let prelude = trim_css(at.prelude_span.slice(src));
         match name.as_str() {
+            "property" if ctx.parent.is_none() => {
+                let lo = at.decl_start as usize;
+                let hi = lo.saturating_add(at.decl_len as usize);
+                if let Some(own) = decls.get(lo..hi) {
+                    let layer = ctx.layer_rank;
+                    self.register_property(at.name_span, at.prelude_span, own.to_vec(), src, layer);
+                }
+                return;
+            }
             "media" if eval_media_query_list(prelude, &self.media, &self.limits_here()) => {}
             "supports" if eval_supports_condition(prelude, &self.limits_here()) => {}
             "layer" => return self.add_layer(at, src, decls, ctx),
@@ -3531,6 +3542,7 @@ impl Builder<'_> {
             mut decl_tokens,
             mut scratch_shorthand,
             raw_decl_dedup,
+            pending_properties,
             ..
         } = self;
         drop(raw_decl_dedup);
@@ -3557,6 +3569,19 @@ impl Builder<'_> {
                     .get(meta.layer_rank as usize)
                     .map_or(NO_LAYER, |node| node.rank);
             }
+        }
+        if !pending_properties.is_empty() {
+            let mut pending = pending_properties;
+            for entry in &mut pending {
+                if entry.0 != NO_LAYER {
+                    entry.0 = layers
+                        .get(entry.0 as usize)
+                        .map_or(NO_LAYER, |node| node.rank);
+                }
+            }
+            pending.sort_by_key(|entry| entry.0);
+            let regs = pending.into_iter().map(|(_, reg)| reg).collect();
+            index.properties.register_batch(regs);
         }
         let atoms = &index.atoms;
         normal_buckets.finish_into(atoms, &mut index.normal);
@@ -4878,6 +4903,14 @@ mod tests {
         tag_dom.append_child(tag_dom.root(), x);
         let matcher = &tag_index.scopes[0].root_matcher;
         assert!(matches(&tag_index, &tag_dom, x, matcher, false));
+    }
+
+    #[test]
+    fn nested_at_property_rules_register() {
+        let index = index_for(
+            "@layer q { @supports (display: grid) { @property --z { syntax: \"<color>\"; inherits: false; initial-value: red } } }",
+        );
+        assert!(index.properties.iter().any(|reg| reg.name == "--z"));
     }
 
     #[test]

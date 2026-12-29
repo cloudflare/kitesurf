@@ -390,16 +390,19 @@ fn dashed_ident_name(prelude: &str) -> Option<&str> {
     if !prelude.starts_with("--") {
         return None;
     }
-    let whole = with_tokens(prelude, &StyleLimits::default(), |tokens| {
-        matches!(tokens, [first, second]
-            if matches!(first.kind, TokenKind::Ident)
-                && first.span.slice(prelude) == prelude
-                && matches!(second.kind, TokenKind::Eof))
-    });
-    if !whole {
-        return None;
-    }
-    prelude.strip_prefix("--").filter(|rest| !rest.is_empty())
+    with_tokens(prelude, &StyleLimits::default(), |tokens| {
+        let [first, second] = tokens else {
+            return None;
+        };
+        if !matches!(first.kind, TokenKind::Ident) || !matches!(second.kind, TokenKind::Eof) {
+            return None;
+        }
+        first
+            .span
+            .slice(prelude)
+            .strip_prefix("--")
+            .filter(|rest| !rest.is_empty())
+    })
 }
 
 /// Validate `value` against `syntax` and return the matched component, `None` for `*`.
