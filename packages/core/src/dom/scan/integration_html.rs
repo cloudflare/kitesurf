@@ -115,6 +115,7 @@ const DD_DT_TARGETS: [HtmlOpenKind; 2] = [HtmlOpenKind::Dd, HtmlOpenKind::Dt];
 struct HtmlOpen {
     kind: HtmlOpenKind,
     name_hash: u64,
+    special: bool,
 }
 
 impl HtmlOpen {
@@ -122,6 +123,7 @@ impl HtmlOpen {
         Self {
             kind: html_open_kind(name),
             name_hash: html_name_hash(name),
+            special: is_special_html_tag(name),
         }
     }
 }
@@ -165,6 +167,26 @@ fn html_open_kind(name: &[u8]) -> HtmlOpenKind {
         | b"main" | b"menu" | b"nav" | b"search" | b"section" | b"summary" | b"iframe"
         | b"textarea" | b"noscript" | b"noembed" | b"noframes" => HtmlOpenKind::ScopeBarrier,
         _ => HtmlOpenKind::Other,
+    }
+}
+
+/// HTML "special" category, used by the "any other end tag" steps.
+fn is_special_html_tag(name: &[u8]) -> bool {
+    match html_open_kind(name) {
+        HtmlOpenKind::A
+        | HtmlOpenKind::Nobr
+        | HtmlOpenKind::Option
+        | HtmlOpenKind::Optgroup
+        | HtmlOpenKind::Ruby
+        | HtmlOpenKind::Rb
+        | HtmlOpenKind::Rtc
+        | HtmlOpenKind::Rt
+        | HtmlOpenKind::Rp => false,
+        HtmlOpenKind::Other => matches!(
+            name,
+            b"div" | b"frameset" | b"plaintext" | b"script" | b"style" | b"title"
+        ),
+        _ => true,
     }
 }
 
@@ -376,9 +398,7 @@ impl IntegrationHtml {
     }
 
     fn hash_top(&self, hash: u64) -> Option<usize> {
-        self.hash_positions
-            .get(&hash)
-            .and_then(|stack| stack.last().copied())
+        self.hash_positions.get(&hash)?.last().copied()
     }
 
     fn barrier_top(&self, barrier: Barrier) -> Option<usize> {
@@ -404,14 +424,6 @@ impl IntegrationHtml {
 
     fn in_scope(&self, kind: HtmlOpenKind, barrier: Barrier) -> bool {
         self.in_scope_index(kind, barrier).is_some()
-    }
-
-    fn in_scope_hash(&self, hash: u64, barrier: Barrier) -> Option<usize> {
-        let index = self.hash_top(hash)?;
-        match self.barrier_top(barrier) {
-            Some(barrier_index) if index < barrier_index => None,
-            _ => Some(index),
-        }
     }
 
     fn pop_implied_except(&mut self, except: Option<HtmlOpenKind>) {
@@ -624,7 +636,16 @@ impl IntegrationHtml {
                 }
             }
             _ => {
-                if let Some(index) = self.in_scope_hash(hash, Barrier::Default) {
+                let Some(index) = self.hash_top(hash) else {
+                    return;
+                };
+                let is_blocked = if is_special_html_tag(name) {
+                    let barrier = self.barrier_top(Barrier::Default);
+                    barrier.is_some_and(|barrier| index < barrier)
+                } else {
+                    self.open[index + 1..].iter().any(|entry| entry.special)
+                };
+                if !is_blocked {
                     self.truncate(index);
                 }
             }

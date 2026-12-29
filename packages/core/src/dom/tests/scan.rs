@@ -1827,6 +1827,15 @@ fn integration_point_close_does_not_desync_foreign_scope() {
 }
 
 #[test]
+fn integration_end_tag_stops_at_special_elements() {
+    let ignored = "<svg><foreignObject><span><p></span></foreignObject><style><script>window.a=1</script></style></svg>";
+    let closed = "<svg><foreignObject><span><b></span></foreignObject><style><script>window.b=1</script></style></svg>";
+    let count = |html: &str| scan_value(html)["scripts"].as_array().unwrap().len();
+    assert_eq!(count(ignored), 0, "{ignored}");
+    assert_eq!(count(closed), 1, "{closed}");
+}
+
+#[test]
 fn foreign_end_tag_breakouts_and_mglyph_stay_spec_aligned() {
     for html in [
         "<svg></br><iframe src=f.html></iframe>",
