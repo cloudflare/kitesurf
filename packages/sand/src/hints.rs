@@ -6,7 +6,8 @@
 
 use crate::computed::serialize::{fmt_num, fmt_px};
 use crate::dom::{DomView, NamespaceId, NodeId};
-use crate::properties::{lookup_property, PropertyId};
+use crate::limits::StyleLimits;
+use crate::properties::{expand_shorthand, lookup_property, PropertyId, ShorthandId};
 use std::cmp::Ordering;
 use PropertyId::*;
 
@@ -52,6 +53,7 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "border",
     "bordercolor",
     "bottommargin",
+    "buffered-rendering",
     "cellpadding",
     "cellspacing",
     "clear",
@@ -61,6 +63,7 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "color",
     "color-interpolation",
     "color-interpolation-filters",
+    "color-rendering",
     "cols",
     "cursor",
     "cx",
@@ -77,10 +80,12 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "filter",
     "flood-color",
     "flood-opacity",
+    "font",
     "font-family",
     "font-size",
     "font-stretch",
     "font-style",
+    "font-variant",
     "font-weight",
     "frame",
     "frameborder",
@@ -94,9 +99,11 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "link",
     "marginheight",
     "marginwidth",
+    "marker",
     "marker-end",
     "marker-mid",
     "marker-start",
+    "mask",
     "mask-type",
     "noshade",
     "nowrap",
@@ -126,6 +133,7 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "stroke-width",
     "text",
     "text-anchor",
+    "text-decoration",
     "text-rendering",
     "topmargin",
     "transform",
@@ -146,15 +154,25 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
 ];
 
 // SVG presentation attributes, each named after its CSS property.
-const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift clip clip-path \
-    clip-rule color color-interpolation color-interpolation-filters cursor direction display \
-    dominant-baseline fill fill-opacity fill-rule filter flood-color flood-opacity font-family \
-    font-size font-stretch font-style font-weight image-rendering letter-spacing lighting-color \
-    marker-end marker-mid marker-start mask-type opacity overflow paint-order pointer-events \
-    shape-rendering stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset \
-    stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width text-anchor \
-    text-rendering transform transform-origin unicode-bidi vector-effect visibility \
-    word-spacing writing-mode";
+const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift buffered-rendering \
+    clip clip-path clip-rule color color-interpolation color-interpolation-filters \
+    color-rendering cursor direction display dominant-baseline fill fill-opacity fill-rule \
+    filter flood-color flood-opacity font-family font-size font-stretch font-style font-weight \
+    image-rendering letter-spacing lighting-color marker-end marker-mid marker-start mask-type \
+    opacity overflow paint-order pointer-events shape-rendering stop-color stop-opacity stroke \
+    stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit \
+    stroke-opacity stroke-width text-anchor text-rendering transform transform-origin \
+    unicode-bidi vector-effect visibility word-spacing writing-mode";
+
+// SVG presentation attributes that are CSS shorthands.
+const SVG_SHORTHAND_ATTRS: &[(&str, ShorthandId)] = &[
+    ("font", ShorthandId::Font),
+    ("font-variant", ShorthandId::FontVariant),
+    ("marker", ShorthandId::Marker),
+    ("mask", ShorthandId::Mask),
+    ("overflow", ShorthandId::Overflow),
+    ("text-decoration", ShorthandId::TextDecoration),
+];
 
 // SVG elements whose `transform` attribute maps to the CSS transform property.
 const SVG_TRANSFORM_TAGS: &[&str] = &[
@@ -371,6 +389,17 @@ fn push_all(out: &mut Hints, props: &[PropertyId], value: &str) {
     out.reserve(props.len());
     for &prop in props {
         out.push((prop, value.to_owned()));
+    }
+}
+
+fn push_shorthand(shorthand: ShorthandId, raw: &str, out: &mut Hints) {
+    let limits = StyleLimits::default();
+    let Some(decls) = expand_shorthand(shorthand, raw, &limits) else {
+        return;
+    };
+    out.reserve(decls.len());
+    for decl in decls {
+        out.push((decl.property, decl.value));
     }
 }
 
@@ -894,6 +923,13 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         let Some(raw) = dom.attr_value(node, name) else {
             return;
         };
+        if let Some(&(_, shorthand)) = SVG_SHORTHAND_ATTRS
+            .iter()
+            .find(|(attr, _)| crate::ascii::eq_ci(name, attr))
+        {
+            push_shorthand(shorthand, raw, out);
+            return;
+        }
         if crate::ascii::eq_ci(name, "gradienttransform") {
             if ci_pick(tag, &["lineargradient", "radialgradient"]).is_some() {
                 push_svg_transform(raw, out);
@@ -918,7 +954,10 @@ fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         let Some(prop) = svg_attr_property(name, geometry) else {
             return;
         };
-        out.push((prop, svg_attr_value(prop, raw)));
+        let Some(value) = svg_attr_value(prop, raw) else {
+            return;
+        };
+        out.push((prop, value));
     });
 }
 
@@ -1117,15 +1156,39 @@ fn svg_attr_property(name: &str, geometry: &[&str]) -> Option<PropertyId> {
 }
 
 /// SVG attribute mode accepts unitless lengths, which are user units (pixels).
-fn svg_attr_value(prop: PropertyId, raw: &str) -> String {
+fn svg_attr_value(prop: PropertyId, raw: &str) -> Option<String> {
     let value = raw.trim_ascii();
-    if !takes_svg_length(prop) {
-        return value.to_owned();
+    if prop == D {
+        return svg_path_value(value);
     }
-    match crate::ascii::parse_css_f32(value) {
+    if !takes_svg_length(prop) {
+        return Some(value.to_owned());
+    }
+    Some(match crate::ascii::parse_css_f32(value) {
         Some(number) => fmt_px(number),
         None => value.to_owned(),
+    })
+}
+
+/// Wrap SVG path data in the `path("...")` form of the CSS `d` property.
+fn svg_path_value(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
     }
+    let mut out = String::with_capacity(value.len() + 8);
+    out.push_str("path(\"");
+    for ch in value.chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push_str("\\a "),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("\")");
+    Some(out)
 }
 
 fn takes_svg_length(prop: PropertyId) -> bool {
@@ -1416,6 +1479,52 @@ mod tests {
             dom.set_namespace(node, NamespaceId::Svg);
             let got = hint(&dom, node, Transform).unwrap_or_default();
             assert_eq!(got, expected, "{tag} {attr}={value}");
+        }
+    }
+
+    #[test]
+    fn svg_shorthand_and_path_attributes() {
+        let mut dom = TestDom::new();
+        let path = element(&mut dom, "path", &[("d", "M 0 0 L 10 10")]);
+        dom.set_namespace(path, NamespaceId::Svg);
+        assert_hint(&dom, path, D, "path(\"M 0 0 L 10 10\")");
+        let dash = element(&mut dom, "path", &[("stroke-dasharray", "5 10")]);
+        dom.set_namespace(dash, NamespaceId::Svg);
+        assert_hint(&dom, dash, StrokeDasharray, "5 10");
+        let overflow = element(&mut dom, "g", &[("overflow", "hidden")]);
+        dom.set_namespace(overflow, NamespaceId::Svg);
+        assert_hint(&dom, overflow, OverflowX, "hidden");
+        assert_hint(&dom, overflow, OverflowY, "hidden");
+        let mask = element(&mut dom, "g", &[("mask", "url(#a)")]);
+        dom.set_namespace(mask, NamespaceId::Svg);
+        assert_hint(&dom, mask, MaskImage, "url(#a)");
+        let variant = element(&mut dom, "text", &[("font-variant", "small-caps")]);
+        dom.set_namespace(variant, NamespaceId::Svg);
+        assert_hint(&dom, variant, FontVariantCaps, "small-caps");
+        assert_hint(&dom, variant, FontVariantLigatures, "normal");
+        let decoration = element(&mut dom, "text", &[("text-decoration", "underline red")]);
+        dom.set_namespace(decoration, NamespaceId::Svg);
+        assert_hint(&dom, decoration, TextDecorationLine, "underline");
+        assert_hint(&dom, decoration, TextDecorationColor, "red");
+        let marker = element(&mut dom, "path", &[("marker", "url(m.svg)")]);
+        dom.set_namespace(marker, NamespaceId::Svg);
+        assert_hint(&dom, marker, MarkerStart, "url(m.svg)");
+        assert_hint(&dom, marker, MarkerEnd, "url(m.svg)");
+        assert_hint(&dom, marker, MarkerMid, "url(m.svg)");
+        let font = element(&mut dom, "text", &[("font", "italic 12px Arial")]);
+        dom.set_namespace(font, NamespaceId::Svg);
+        assert_hint(&dom, font, FontStyle, "italic");
+        assert_hint(&dom, font, FontSize, "12px");
+        assert_hint(&dom, font, FontFamily, "Arial");
+        let rendering = element(&mut dom, "path", &[("color-rendering", "optimizeSpeed")]);
+        dom.set_namespace(rendering, NamespaceId::Svg);
+        if let Some(prop) = lookup_property("color-rendering") {
+            assert_hint(&dom, rendering, prop, "optimizeSpeed");
+        }
+        let buffered = element(&mut dom, "path", &[("buffered-rendering", "dynamic")]);
+        dom.set_namespace(buffered, NamespaceId::Svg);
+        if let Some(prop) = lookup_property("buffered-rendering") {
+            assert_hint(&dom, buffered, prop, "dynamic");
         }
     }
 
