@@ -1634,7 +1634,7 @@ const VALUE_SPECIAL: [bool; 256] = {
     table
 };
 
-/// Text to store for a custom property. `None` when `text` is not
+/// Text to store for a custom property or a typed `attr()` value. `None` when `text` is not
 /// one `<declaration-value>`: an unmatched closer, a bad string or url, or a top-level `;` or
 /// `!`. Otherwise the text with NUL mapped to U+FFFD and everything left open at the end
 /// closed, so it re-parses as one value anywhere.

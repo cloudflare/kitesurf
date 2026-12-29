@@ -87,6 +87,11 @@ macro_rules! set_paint {
     };
 }
 
+/// Element attributes readable by attr() during one element's style pass.
+pub trait ElementAttrs {
+    /// Value of the lowercase attribute `name`, when the element carries it.
+    fn get(&self, name: &str) -> Option<&str>;
+}
 #[derive(Clone, Copy, Debug)]
 pub struct ResolveEnv {
     /// The element is the document root, so its `rlh` starts from the initial line height.
@@ -136,7 +141,7 @@ pub struct WinnerDecl<'a> {
     pub value: &'a str,
     pub pending_shorthand: Option<ShorthandId>,
     pub compiled: CompiledValue,
-    /// Whether `value` calls var() or env().
+    /// Whether `value` calls var(), env() or attr().
     pub has_substitution: bool,
 }
 
@@ -170,6 +175,9 @@ pub struct WinnerSources<'a> {
     pub eager_arena: &'a str,
     pub lazy_arena: &'a str,
     pub inline_arena: &'a str,
+    pub attrs: &'a dyn ElementAttrs,
+    /// The index or the inline style calls attr(), so attr() checks can fire.
+    pub has_attr: bool,
 }
 
 impl<'a> WinnerSources<'a> {
@@ -1119,9 +1127,11 @@ fn expand_pending(
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &mut String,
+    attrs: &dyn ElementAttrs,
     substitutes: bool,
 ) -> Option<Vec<ExpandedDecl>> {
-    let substituted = resolve_var_or_unset(raw, custom_id, limits, pool, scratch, substitutes)?;
+    let substituted =
+        resolve_var_or_unset(raw, custom_id, limits, pool, scratch, attrs, substitutes)?;
     let normalized = crate::syntax::normalize_value(substituted);
     expand_shorthand(shorthand, normalized.as_ref(), limits)
 }
@@ -1133,6 +1143,7 @@ fn pending_expansion<'a, 'c>(
     pool: &mut StylePool,
     cache: &'c mut Option<ShorthandCache<'a>>,
     scratch: &mut String,
+    attrs: &dyn ElementAttrs,
 ) -> Option<&'c ExpandedDecl> {
     let sh_name = decl.pending_shorthand?;
     let value = decl.value;
@@ -1147,6 +1158,7 @@ fn pending_expansion<'a, 'c>(
                 limits,
                 pool,
                 scratch,
+                attrs,
                 decl.has_substitution,
             )
         });
@@ -1165,13 +1177,15 @@ fn resolve_winner_value<'v, 'a: 'v>(
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &'v mut ApplyScratch<'a>,
+    sources: &WinnerSources<'_>,
 ) -> Option<Cow<'v, str>> {
+    let attrs = sources.attrs;
     if decl.pending_shorthand.is_none() && !decl.has_substitution {
         return Some(Cow::Borrowed(decl.value));
     }
     let ApplyScratch { cache, buf } = scratch;
     let custom_id = state.box_style.custom_props;
-    if decl.pending_shorthand.is_none() {
+    if decl.pending_shorthand.is_none() && !pool.has_custom_taint() {
         let lookup = |name: &str| {
             let atom = pool.lookup_atom(name)?;
             pool.get_custom_prop(custom_id, atom)
@@ -1186,7 +1200,7 @@ fn resolve_winner_value<'v, 'a: 'v>(
         }
     }
     if decl.pending_shorthand.is_some() {
-        let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf)?;
+        let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf, attrs)?;
         return Some(Cow::Borrowed(entry.value.as_str()));
     }
     let resolved = resolve_var_or_unset(
@@ -1195,6 +1209,7 @@ fn resolve_winner_value<'v, 'a: 'v>(
         limits,
         pool,
         buf,
+        attrs,
         decl.has_substitution,
     )?;
     Some(Cow::Borrowed(resolved))
@@ -1364,7 +1379,8 @@ fn decide_main_raw<'a>(
         return false;
     };
     let substituted = decl.has_substitution || decl.pending_shorthand.is_some();
-    let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch) else {
+    let sources = set.sources;
+    let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch, sources) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return true;
     };
@@ -1414,7 +1430,8 @@ fn decide_early_entry<'a>(
         return false;
     };
     let substituted = decl.has_substitution || decl.pending_shorthand.is_some();
-    let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch) else {
+    let sources = set.sources;
+    let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch, sources) else {
         apply_wide(state, physical, CssWideKeyword::Unset, pool);
         return true;
     };
@@ -1635,6 +1652,7 @@ fn resolve_var_or_unset<'v>(
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &'v mut String,
+    attrs: &dyn ElementAttrs,
     substitutes: bool,
 ) -> Option<&'v str> {
     if !substitutes {
@@ -1647,7 +1665,18 @@ fn resolve_var_or_unset<'v>(
             let atom = pool.lookup_atom(name)?;
             pool.get_custom_prop(custom_id, atom)
         };
-        let sources = Sources { custom: &lookup };
+        let attr = |name: &str| attrs.get(name);
+        let custom_tainted = |name: &str| {
+            pool.has_custom_taint()
+                && pool
+                    .lookup_atom(name)
+                    .is_some_and(|atom| pool.custom_prop_tainted(custom_id, atom))
+        };
+        let sources = Sources {
+            custom: &lookup,
+            attr: &attr,
+            custom_tainted: &custom_tainted,
+        };
         substitute_into_with_limit(raw, &sources, limits, scratch).is_ok()
     };
     if !ok {
@@ -1813,25 +1842,26 @@ fn resolve_custom_value<'a, 'b>(
     sources: &Sources<'_, 'b>,
     limits: &StyleLimits,
     substitutes: bool,
-) -> ResolvedCustom<'a> {
+) -> (ResolvedCustom<'a>, bool) {
     if !substitutes {
-        return ResolvedCustom::Value(CustomValue::Borrowed(raw));
+        return (ResolvedCustom::Value(CustomValue::Borrowed(raw)), false);
     }
     let result = substitute_with_limit(raw, sources, limits);
     match result {
-        Ok(value) => {
+        Ok((value, tainted)) => {
             let Some(closed) = crate::properties::ext::syntax::declaration_value(&value, limits)
             else {
-                return ResolvedCustom::Unset;
+                return (ResolvedCustom::Unset, false);
             };
             let stored = match closed {
                 Cow::Owned(text) => Some(text),
                 Cow::Borrowed(_) => None,
             };
             let outcome = ResolvedCustom::Value(CustomValue::Owned(stored.unwrap_or(value)));
-            outcome
+            let tainted = tainted && matches!(&outcome, ResolvedCustom::Value(_));
+            (outcome, tainted)
         }
-        Err(_) => ResolvedCustom::Unset,
+        Err(_) => (ResolvedCustom::Unset, false),
     }
 }
 
@@ -1868,7 +1898,10 @@ impl NameLookup<'_, '_> {
 }
 
 #[inline(never)]
-fn build_custom_graph<'c, 'a>(chosen: &'c [CustomChoice<'a>]) -> (NameLookup<'c, 'a>, GraphEdges) {
+fn build_custom_graph<'c, 'a>(
+    chosen: &'c [CustomChoice<'a>],
+    sources: &WinnerSources<'_>,
+) -> (NameLookup<'c, 'a>, GraphEdges) {
     let n = chosen.len();
     let name_to_node = if n <= LINEAR_LOOKUP_MAX {
         NameLookup::Linear(chosen)
@@ -1882,9 +1915,19 @@ fn build_custom_graph<'c, 'a>(chosen: &'c [CustomChoice<'a>]) -> (NameLookup<'c,
     let mut edges: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
     let mut last_seen = InlineVec::<usize, 8>::from_elem(0usize, n);
     let mut refs: Vec<&str> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for (index, choice) in chosen.iter().enumerate() {
         refs.clear();
         collect_var_references(choice.raw, &mut refs);
+        if sources.has_attr && crate::values::attr::contains_call(choice.raw) {
+            names.clear();
+            crate::values::attr::collect_names(choice.raw, &mut names);
+            for name in &names {
+                if let Some(value) = sources.attrs.get(name) {
+                    collect_var_references(value, &mut refs);
+                }
+            }
+        }
         let stamp = index + 1;
         for reference in refs.iter().copied() {
             let Some(dep) = name_to_node.node(&crate::syntax::unescape_css(reference)) else {
@@ -2076,7 +2119,7 @@ fn apply_custom_pass<'a>(
     let base_custom = state.box_style.custom_props;
     let has_substitution = chosen.iter().any(|choice| choice.has_substitution);
     let current = if has_substitution {
-        apply_custom_graph(&chosen, base_custom, limits, pool, atoms)
+        apply_custom_graph(&chosen, base_custom, limits, pool, atoms, set.sources)
     } else {
         apply_custom_literals(&chosen, base_custom, pool, atoms)
     };
@@ -2117,13 +2160,15 @@ fn apply_custom_graph<'a>(
     limits: &StyleLimits,
     pool: &mut StylePool,
     atoms: &mut CustomAtoms,
+    sources: &WinnerSources<'_>,
 ) -> CustomPropsId {
-    let (name_to_node, edges) = build_custom_graph(chosen);
+    let (name_to_node, edges) = build_custom_graph(chosen, sources);
     let cyclic = find_cyclic_components(&edges);
     let n = chosen.len();
     let mut resolved: InlineVec<Option<ResolvedCustom<'a>>, 8> = InlineVec::new();
     resolved.resize_with(n, || None);
     seed_cyclic(&cyclic, &mut resolved);
+    let mut resolved_tainted = InlineVec::<bool, 8>::from_elem(false, n);
     let mut remaining = InlineVec::<usize, 8>::from_elem(0usize, n);
     let mut dependents: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
     for (index, (&is_cyclic, edge)) in cyclic.iter().zip(edges.iter()).enumerate() {
@@ -2155,7 +2200,7 @@ fn apply_custom_graph<'a>(
             continue;
         };
         let (raw, substitutes) = (choice.raw, choice.has_substitution);
-        let outcome = {
+        let (outcome, tainted) = {
             let lookup = |lookup_name: &str| -> Option<&str> {
                 if let Some(dep) = name_to_node.node(lookup_name) {
                     return match resolved.get(dep)?.as_ref()? {
@@ -2166,9 +2211,25 @@ fn apply_custom_graph<'a>(
                 let lookup_atom = pool.lookup_atom(lookup_name)?;
                 pool.get_custom_prop(base_custom, lookup_atom)
             };
-            let custom_sources = Sources { custom: &lookup };
+            let attr = |name: &str| sources.attrs.get(name);
+            let custom_tainted = |lookup_name: &str| {
+                if let Some(dep) = name_to_node.node(lookup_name) {
+                    return resolved_tainted.get(dep).copied().unwrap_or(false);
+                }
+                pool.has_custom_taint()
+                    && pool
+                        .lookup_atom(lookup_name)
+                        .is_some_and(|atom| pool.custom_prop_tainted(base_custom, atom))
+            };
+            let custom_sources = Sources {
+                custom: &lookup,
+                attr: &attr,
+                custom_tainted: &custom_tainted,
+            };
             resolve_custom_value(raw, &custom_sources, limits, substitutes)
         };
+        let tainted = tainted && matches!(&outcome, ResolvedCustom::Value(_));
+        set_slot(&mut resolved_tainted, index, tainted);
         set_slot(&mut resolved, index, Some(outcome));
         if let Some(list) = dependents.get(index) {
             for &dependent in list {
@@ -2193,11 +2254,12 @@ fn apply_custom_graph<'a>(
             Some(outcome) => outcome,
             None => ResolvedCustom::Unset,
         };
+        let tainted = resolved_tainted.get(index).copied().unwrap_or(false);
         current = match outcome {
             ResolvedCustom::Unset => pool.unset_custom_prop(current, atom),
             ResolvedCustom::Value(value) => {
                 if has_substitution {
-                    pool.try_set_expanded_custom_prop(current, atom, value.as_str())
+                    pool.try_set_expanded_custom_prop(current, atom, value.as_str(), tainted)
                 } else {
                     atoms.apply_value(memo, value.as_str(), current, atom, pool)
                 }
@@ -2214,14 +2276,17 @@ fn inherit_custom_prop(
     atom: AtomId,
 ) -> CustomPropsId {
     let inherited = pool.get_custom_prop(parent_custom, atom);
-    if pool.get_custom_prop(current, atom) == inherited {
+    let tainted = pool.custom_prop_tainted(parent_custom, atom);
+    if pool.get_custom_prop(current, atom) == inherited
+        && pool.custom_prop_tainted(current, atom) == tainted
+    {
         return current;
     }
     let Some(value) = inherited else {
         return pool.unset_custom_prop(current, atom);
     };
     let copied = value.to_owned();
-    pool.set_custom_prop(current, atom, &copied)
+    pool.set_custom_prop_tainted(current, atom, &copied, tainted)
 }
 
 #[cfg(test)]
@@ -4057,6 +4122,14 @@ mod tests {
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, DomView, TestDom};
     use crate::selectors::Specificity;
 
+    struct NoAttrs;
+    impl ElementAttrs for NoAttrs {
+        fn get(&self, _name: &str) -> Option<&str> {
+            None
+        }
+    }
+    static NO_ATTRS: NoAttrs = NoAttrs;
+
     fn style(css: &str) -> (DocumentStyles, StyleId, ComputedBox) {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -5056,6 +5129,8 @@ mod tests {
             eager_arena: &eager_arena,
             lazy_arena: &lazy_arena,
             inline_arena: &inline_arena,
+            attrs: &NO_ATTRS,
+            has_attr: false,
         };
         let cases = [
             (src_handle(SRC_EAGER, 0), PropertyId::Color, "red", 7),
@@ -5086,6 +5161,8 @@ mod tests {
             eager_arena: "",
             lazy_arena: "",
             inline_arena: "",
+            attrs: &NO_ATTRS,
+            has_attr: false,
         };
         for kind in [SRC_EAGER, SRC_LAZY, SRC_INLINE] {
             let entry = winner(src_handle(kind, 0), PropertyId::Color);
@@ -5609,6 +5686,55 @@ mod tests {
                 assert_eq!(longhand_accepts(prop, value, &limits), expected);
             }
         }
+    }
+
+    #[test]
+    fn all_attr_shorthand_reads_the_attribute_once_per_element() {
+        use std::cell::Cell;
+        struct CountingAttrs(Cell<usize>);
+        impl ElementAttrs for CountingAttrs {
+            fn get(&self, name: &str) -> Option<&str> {
+                if name != "data-x" {
+                    return None;
+                }
+                self.0.set(self.0.get() + 1);
+                Some("unset")
+            }
+        }
+        let attrs = CountingAttrs(Cell::new(0));
+        let sources = WinnerSources {
+            eager: &[],
+            lazy: &[],
+            inline: &[],
+            eager_arena: "",
+            lazy_arena: "",
+            inline_arena: "",
+            attrs: &attrs,
+            has_attr: true,
+        };
+        let limits = StyleLimits::default();
+        let mut pool = StylePool::new();
+        let mut cold = ColdApplyState::default();
+        let state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
+        let decl = WinnerDecl {
+            key: CascadeKey::new(Origin::Author, false, 0, 0, Specificity::ZERO, 0),
+            property: PropertyId::Color,
+            custom_id: 0,
+            value: "attr(data-x type(*))",
+            pending_shorthand: Some(ShorthandId::All),
+            compiled: CompiledValue::Raw,
+            has_substitution: true,
+        };
+        let mut scratch = ApplyScratch {
+            cache: None,
+            buf: String::new(),
+        };
+        for _ in 0..2 {
+            let value =
+                resolve_winner_value(&decl, &state, &limits, &mut pool, &mut scratch, &sources);
+            assert_eq!(value.as_deref(), Some("unset"));
+        }
+        assert_eq!(attrs.0.get(), 1);
     }
 
     #[test]
@@ -6171,9 +6297,13 @@ transform : translate ( 10px ) "]);
     #[test]
     fn substituted_custom_value_must_be_one_declaration_value() {
         let limits = StyleLimits::default();
-        let sources = Sources { custom: &|_| None };
+        let sources = Sources {
+            custom: &|_| None,
+            attr: &|_| None,
+            custom_tainted: &|_| false,
+        };
         let run = |raw: &str| {
-            let outcome = resolve_custom_value(raw, &sources, &limits, true);
+            let (outcome, _) = resolve_custom_value(raw, &sources, &limits, true);
             matches!(outcome, ResolvedCustom::Value(_))
         };
         for raw in [

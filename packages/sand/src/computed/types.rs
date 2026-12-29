@@ -884,6 +884,19 @@ pub struct CustomPropsEntry {
     pub value: Option<AtomId>,
 }
 
+/// Taint bit stored in the top bit of a custom property value atom.
+pub(crate) const CUSTOM_TAINT: u32 = 1 << 31;
+
+impl CustomPropsEntry {
+    pub(crate) fn atom(&self) -> Option<AtomId> {
+        self.value.map(|atom| AtomId(atom.0 & !CUSTOM_TAINT))
+    }
+
+    pub(crate) fn tainted(&self) -> bool {
+        self.value.is_some_and(|atom| atom.0 & CUSTOM_TAINT != 0)
+    }
+}
+
 impl FieldOps for CustomPropsEntry {
     fn hash_field<H: Hasher>(&self, state: &mut H) -> bool {
         self.hash(state);

@@ -19,7 +19,7 @@ use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
 use crate::atom::{AtomId, AtomTable};
 use crate::cascade::apply::{
     apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
-    ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_INLINE, SRC_LAZY,
+    ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_INLINE, SRC_LAZY,
 };
 pub use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::rule_index::{
@@ -247,7 +247,7 @@ impl DocumentStyles {
 
     /// Restyles after an attribute mutation. `class` and `id` changes carry no old value
     /// to diff, so they restyle the document scope; `style` restyles the element and its
-    /// descendants; any other attribute uses the rules and hints that read it.
+    /// descendants; any other attribute uses the rules and inline attr() that read it.
     pub fn restyle_for_attr_change<D: DomView>(
         &mut self,
         dom: &D,
@@ -271,7 +271,24 @@ impl DocumentStyles {
                     ..InvalidationScope::default()
                 }
             } else {
-                features.scope_for_attr(attr_name)
+                let mut scope = features.scope_for_attr(attr_name);
+                let inline_reads = dom.inline_style(changed).is_some_and(|text| {
+                    crate::values::attr::contains_call(text) && {
+                        let mut names = Vec::new();
+                        crate::values::attr::append_names(text, &mut names);
+                        names
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(attr_name))
+                    }
+                });
+                if inline_reads {
+                    scope.merge(InvalidationScope {
+                        self_dirty: true,
+                        descendants: true,
+                        ..InvalidationScope::default()
+                    });
+                }
+                scope
             };
         self.restyle_by_scope(dom, index, changed, env, limits, scope)
     }
@@ -667,6 +684,7 @@ impl MissFlags {
     const SHAREABLE: u8 = 1 << 2;
     const HAS_CHILDREN: u8 = 1 << 4;
     const SIBLING_VALUES: u8 = 1 << 5;
+    const INLINE_ATTR: u8 = 1 << 6;
 
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -675,17 +693,40 @@ impl MissFlags {
         shareable: bool,
         has_children: bool,
         sibling_values: bool,
+        inline_attr: bool,
     ) -> Self {
         let bits = u8::from(is_document_root)
             | (u8::from(equiv_shareable) << 1)
             | (u8::from(shareable) << 2)
             | (u8::from(has_children) << 4)
-            | (u8::from(sibling_values) << 5);
+            | (u8::from(sibling_values) << 5)
+            | (u8::from(inline_attr) << 6);
         Self(bits)
     }
 
     fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
+    }
+}
+
+/// Attribute lookup for one element's attr() substitution.
+struct ElementAttrLookup<'a, D: DomView> {
+    dom: &'a D,
+    node: NodeId,
+}
+
+impl<D: DomView> ElementAttrs for ElementAttrLookup<'_, D> {
+    fn get(&self, name: &str) -> Option<&str> {
+        let value = self.dom.attr_value(self.node, name)?;
+        if self.dom.namespace(self.node) == crate::dom::NamespaceId::Html {
+            return Some(value);
+        }
+        // Attribute names are case-sensitive outside HTML; attr_value() ignores case.
+        let mut exact = false;
+        let listed = self
+            .dom
+            .for_each_attr_name(self.node, |attr| exact |= attr == name);
+        (exact || !listed).then_some(value)
     }
 }
 
@@ -695,6 +736,8 @@ struct NodeAttrScan {
     attr_key: Option<u64>,
     /// The inline style calls sibling-index() or sibling-count().
     has_sibling: bool,
+    /// The inline style calls attr(), so its declarations depend on attributes.
+    inline_attr: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1045,6 +1088,9 @@ struct Resolver<'a, D: DomView> {
     track_ancestor_filter: bool,
     /// A declaration seen in this pass calls sibling-index() or sibling-count().
     saw_sibling_value: bool,
+    /// A rule with attr() matched the current element or its pseudo-elements, so its style
+    /// depends on attributes the share key does not hold and must not be shared.
+    saw_attr: bool,
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
@@ -1124,6 +1170,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             has_lazy_rules: index.has_lazy_rules,
             track_ancestor_filter: index.track_ancestor_filter,
             saw_sibling_value,
+            saw_attr: false,
         }
     }
 
@@ -1232,6 +1279,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             base,
             &mut self.cache.decl_arena,
         );
+        custom.may_call_attr = index
+            .rule_meta
+            .get(rule_idx)
+            .is_none_or(|meta| meta.reads_attr());
         index.compile_lazy_decls(
             raw,
             self.limits,
@@ -1625,6 +1676,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let sibling_values = self.saw_sibling_value;
         let base_shareable = !scoped
             && !sibling_values
+            && !attr_scan.inline_attr
             && !self.index.has_unscoped_nth_or_sib
             && !anc_structural
             && !parent_structural
@@ -1675,6 +1727,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 shareable,
                 first_child.is_some(),
                 sibling_values,
+                attr_scan.inline_attr,
             );
             let packed = self.resolve_node_miss(node, styles, &key, filter, flags, known_siblings);
             (StyleId(packed as u32), (packed >> 32) as u32)
@@ -1821,6 +1874,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         flags: MissFlags,
         known_siblings: Option<(u32, u32)>,
     ) -> u64 {
+        self.saw_attr = false;
         self.env.is_root = flags.has(MissFlags::IS_DOCUMENT_ROOT);
         let style = self.resolve_uncached(
             node,
@@ -1831,6 +1885,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             key.ctx.parent_flex_grid,
             known_siblings,
             flags.has(MissFlags::SIBLING_VALUES),
+            flags.has(MissFlags::INLINE_ATTR),
             key.ctx.pos_bits & POS_SHADOW_BIT != 0,
             &mut styles.pool,
         );
@@ -1860,7 +1915,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         } else {
             self.alloc_equiv()
         };
-        if flags.has(MissFlags::SHAREABLE) {
+        if flags.has(MissFlags::SHAREABLE) && !self.saw_attr {
             self.store_miss_share(node, key, styles, style, my_equiv);
         }
         u64::from(style.0) | (u64::from(my_equiv) << 32)
@@ -2425,6 +2480,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_flex_grid: bool,
         known_siblings: Option<(u32, u32)>,
         sibling_values: bool,
+        inline_attr: bool,
         in_shadow_tree: bool,
         pool: &mut StylePool,
     ) -> StyleId {
@@ -2449,7 +2505,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             Some(&mut self.cache.class_bucket_cache),
         );
         self.match_rules::<false>(node, node_state, filter, false, in_shadow_tree);
-        let post_cacheable = !sibling_values && self.cache.matched.len() <= 64;
+        let reads_attr = self.matched_reads_attr();
+        self.saw_attr |= reads_attr;
+        let post_cacheable =
+            !sibling_values && !inline_attr && self.cache.matched.len() <= 64 && !reads_attr;
         let post_hash = post_match_hash(
             parent_style,
             parent_flex_grid,
@@ -2472,7 +2531,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         // An element resolves even with no matching rule; `apply_matched::<false>` is always Some.
         let resolved = self
-            .apply_matched::<false>(node, parent_style, parent_flex_grid, pool, known_siblings)
+            .apply_matched::<false>(
+                node,
+                parent_style,
+                parent_flex_grid,
+                pool,
+                known_siblings,
+                inline_attr,
+            )
             .unwrap_or(StyleId::INITIAL);
         if post_cacheable {
             self.cache.post.store(
@@ -2595,6 +2661,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
+    /// True when a matched rule reads an attribute in its declarations.
+    fn matched_reads_attr(&self) -> bool {
+        let index = self.index;
+        index.has_attr_decls
+            && self.cache.matched.iter().any(|&(idx, _)| {
+                index
+                    .rule_meta
+                    .get(idx as usize)
+                    .is_some_and(|meta| meta.reads_attr())
+            })
+    }
+
     /// Builds a style from `self.cache.matched` and the parent context. With `PSEUDO`, an
     /// empty winner list resolves to `None`.
     #[inline(never)]
@@ -2606,6 +2684,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_flex_grid: bool,
         pool: &mut StylePool,
         known_siblings: Option<(u32, u32)>,
+        inline_attr: bool,
     ) -> Option<StyleId> {
         let index = self.index;
         let dom = self.dom;
@@ -2621,6 +2700,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         let (env, limits) = (self.env_with_siblings(node, known_siblings), self.limits);
+        let has_attr = self.matched_reads_attr() || inline_attr;
         self.cache.winners.clear();
         let mut pos = 0;
         while pos < match_count {
@@ -2664,6 +2744,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         let inline_arena: &str = if PSEUDO { "" } else { &self.cache.decl_arena };
+        let attr_lookup = ElementAttrLookup { dom, node };
         let sources = WinnerSources {
             eager: &index.decls,
             lazy: &self.cache.lazy_decls,
@@ -2671,6 +2752,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             eager_arena: &index.decl_arena,
             lazy_arena: &self.cache.decl_arena,
             inline_arena,
+            attrs: &attr_lookup,
+            has_attr,
         };
         if !PSEUDO
             && !self.parent_dependent_non_inherited
@@ -2956,7 +3039,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ^ (u64::from(parent_flex_grid) << 40);
         let pseudo_hash = matched_hash(seed, &self.cache.matched);
         let flags = match_flags(parent_flex_grid, false, pseudo_slot, in_shadow_tree);
-        let cacheable = !self.saw_sibling_value;
+        let reads_attr = self.matched_reads_attr();
+        self.saw_attr |= reads_attr;
+        let cacheable = !self.saw_sibling_value && !reads_attr;
         if cacheable {
             let key = MatchKey {
                 hash: pseudo_hash,
@@ -2979,6 +3064,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             parent_flex_grid,
             &mut styles.pool,
             known_siblings,
+            false,
         ) else {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
@@ -3141,11 +3227,16 @@ fn share_slot(key: &ShareKey) -> usize {
     (hash ^ (hash >> 32)) as usize
 }
 
-fn inline_style_scan<D: DomView>(dom: &D, node: NodeId) -> (u64, bool) {
+fn inline_style_scan<D: DomView>(dom: &D, node: NodeId) -> (u64, bool, bool) {
     let Some(text) = dom.inline_style(node) else {
-        return (0, false);
+        return (0, false, false);
     };
-    (hash_optional_text(Some(text)), contains_sibling_func(text))
+    let attr = crate::values::attr::contains_call(text);
+    (
+        hash_optional_text(Some(text)),
+        contains_sibling_func(text),
+        attr,
+    )
 }
 
 /// High bit set in every byte lane of `word` that may equal `byte`.
@@ -3202,6 +3293,7 @@ pub(crate) fn find_byte(bytes: &[u8], byte: u8, from: usize) -> Option<usize> {
 struct DeclFuncs {
     /// sibling-index() or sibling-count().
     sibling: bool,
+    attr: bool,
 }
 
 /// Whether a declaration text calls sibling-index() or sibling-count().
@@ -3213,12 +3305,16 @@ fn contains_sibling_func(text: &str) -> bool {
 fn scan_decl_funcs(text: &str) -> DeclFuncs {
     const INDEX: &[u8] = b"sibling-index(";
     const COUNT: &[u8] = b"sibling-count(";
+    const ATTR: &[u8] = b"attr(";
     let bytes = text.as_bytes();
     let mut found = DeclFuncs::default();
-    let mut from = INDEX.len() - 1;
+    let mut from = ATTR.len() - 1;
     while let Some(paren) = find_byte(bytes, b'(', from) {
         from = paren + 1;
         match bytes[paren - 1] | 0x20 {
+            b'r' => {
+                found.attr |= bytes[paren + 1 - ATTR.len()..=paren].eq_ignore_ascii_case(ATTR);
+            }
             b'x' | b't' if paren + 1 >= INDEX.len() => {
                 let window = &bytes[paren + 1 - INDEX.len()..=paren];
                 found.sibling |=
@@ -4001,11 +4097,12 @@ fn scan_node_attrs<'a, D: DomView>(
 ) -> NodeAttrScan {
     let fast = index.attr_tests.is_empty() && !index.has_any_atom_flag(ATOM_FLAG_STRUCTURAL_ATTR);
     if fast {
-        let (inline_hash, has_sibling) = inline_style_scan(dom, node);
+        let (inline_hash, has_sibling, inline_attr) = inline_style_scan(dom, node);
         return NodeAttrScan {
             inline_hash,
             attr_key: Some(0),
             has_sibling,
+            inline_attr,
         };
     }
     scan_node_attrs_slow(memo, dom, index, node)
@@ -4045,19 +4142,21 @@ fn scan_node_attrs_slow<'a, D: DomView>(
             index.is_referenced_attr_for_sharing(attr) || index.is_structural_attr_for(attr)
         };
         let attr_key = (!dom.has_any_attr_matching(node, referenced)).then_some(0);
-        let (inline_hash, has_sibling) = inline_style_scan(dom, node);
+        let (inline_hash, has_sibling, inline_attr) = inline_style_scan(dom, node);
         return NodeAttrScan {
             inline_hash,
             attr_key,
             has_sibling,
+            inline_attr,
         };
     }
-    let (inline_hash, has_sibling) = inline_style_scan(dom, node);
+    let (inline_hash, has_sibling, inline_attr) = inline_style_scan(dom, node);
     let attr_key = (!rejected).then_some(key);
     NodeAttrScan {
         inline_hash,
         attr_key,
         has_sibling,
+        inline_attr,
     }
 }
 
@@ -5945,6 +6044,915 @@ mod tests {
         }
     }
 
+    fn width_of(styles: &DocumentStyles, node: NodeId) -> LengthPctAuto {
+        computed(styles, node).width
+    }
+
+    fn content_of(styles: &DocumentStyles, node: NodeId, pseudo: PseudoElement) -> String {
+        let id = styles
+            .pseudo_style_for(node.as_usize(), pseudo)
+            .expect("pseudo style");
+        let boxed = *styles.pool.get(id);
+        let rare = styles.pool.rare_layout(boxed.rare_layout);
+        styles.pool.atom_text(rare.content).to_owned()
+    }
+
+    fn custom_of(styles: &DocumentStyles, node: NodeId, name: &str) -> Option<String> {
+        let custom = styles
+            .pool
+            .get(styles.style_for(node.as_usize()))
+            .custom_props;
+        let atom = styles.pool.lookup_atom(name)?;
+        styles.pool.get_custom_prop(custom, atom).map(str::to_owned)
+    }
+
+    fn has_list_style_image(styles: &DocumentStyles, node: NodeId) -> bool {
+        styles
+            .pool
+            .ext_value(computed(styles, node).ext, PropertyId::ListStyleImage)
+            .is_some()
+    }
+
+    #[test]
+    fn attr_length_type_falls_back_on_missing_or_wrong_type() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let ok = element(&mut dom, root, "div", &[("data-w", "20px")]);
+        let missing = element(&mut dom, root, "div", &[]);
+        let wrong = element(&mut dom, root, "div", &[("data-w", "abc")]);
+        let css = "div { width: attr(data-w type(<length>), 10px) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, ok), LengthPctAuto::Px(20.0));
+        assert_eq!(width_of(&styles, missing), LengthPctAuto::Px(10.0));
+        assert_eq!(width_of(&styles, wrong), LengthPctAuto::Px(10.0));
+        let css = "div { width: attr(data-w type(<length>)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, ok), LengthPctAuto::Px(20.0));
+        assert_eq!(width_of(&styles, wrong), LengthPctAuto::Auto);
+    }
+
+    #[test]
+    fn attr_resolves_without_a_sheet_gate() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let inline = element(
+            &mut dom,
+            root,
+            "div",
+            &[("data-w", "30"), ("style", "width: attr(data-w px)")],
+        );
+        let second = element(&mut dom, root, "div", &[("class", "a"), ("data-w", "50")]);
+        let sheets = ["div { color: red }", ".a { width: attr(data-w px) }"];
+        let styles = resolve(&dom, "", &sheets);
+        assert_eq!(width_of(&styles, inline), LengthPctAuto::Px(30.0));
+        assert_eq!(width_of(&styles, second), LengthPctAuto::Px(50.0));
+    }
+
+    #[test]
+    fn attr_unit_appends_to_a_number_attribute() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let number = element(&mut dom, root, "div", &[("data-w", "20")]);
+        let with_unit = element(&mut dom, root, "div", &[("data-w", "20px")]);
+        let styles = resolve(&dom, "", &["div { width: attr(data-w px) }"]);
+        assert_eq!(width_of(&styles, number), LengthPctAuto::Px(20.0));
+        assert_eq!(width_of(&styles, with_unit), LengthPctAuto::Auto);
+        let styles = resolve(&dom, "", &["div { width: attr(data-w %) }"]);
+        assert_eq!(width_of(&styles, number), LengthPctAuto::Pct(20.0));
+    }
+
+    #[test]
+    fn attr_without_type_quotes_the_attribute_value() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let has = element(&mut dom, root, "div", &[("data-x", "hi")]);
+        let missing = element(&mut dom, root, "div", &[]);
+        let styles = resolve(&dom, "", &["div { --x: attr(data-x) }"]);
+        assert_eq!(custom_of(&styles, has, "--x").as_deref(), Some("\"hi\""));
+        assert_eq!(custom_of(&styles, missing, "--x").as_deref(), Some("\"\""));
+    }
+
+    #[test]
+    fn attr_color_type_uses_a_braced_fallback() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(&mut dom, root, "div", &[]);
+        let css = "div { color: attr(data-missing type(<color>), {rgb(1, 2, 3)}) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, el), Rgba8::rgba(1, 2, 3, 255));
+    }
+
+    #[test]
+    fn attr_values_substitute_and_cycles_leave_the_property_unset() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let var_value = element(&mut dom, root, "div", &[("data-w", "var(--a)")]);
+        let css = "div { --a: 20px; --b: attr(data-w type(<length>)); width: var(--b) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, var_value), LengthPctAuto::Px(20.0));
+        let cycle = element(&mut dom, root, "div", &[("data-a", "var(--a)")]);
+        let css = "div { --a: attr(data-a); width: var(--a, 7px) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(custom_of(&styles, cycle, "--a"), None);
+        assert_eq!(width_of(&styles, cycle), LengthPctAuto::Px(7.0));
+    }
+
+    #[test]
+    fn attr_never_becomes_a_url() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let url = element(&mut dom, root, "div", &[("data-u", "url(x)")]);
+        let plain = element(&mut dom, root, "div", &[("data-u", "a.png")]);
+        let css = "div { list-style-image: attr(data-u type(<url>)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, url));
+        let css = "div { list-style-image: attr(data-u type(<url>), url(a.png)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, url));
+        // `type(<url>)` is a syntax error, so the fallback does not apply either.
+        assert!(!has_list_style_image(&styles, plain));
+        let css = "div { --u: attr(data-u type(*)); list-style-image: var(--u) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, url));
+        let css = "div { list-style-image: attr(data-u type(*)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, url));
+        assert!(!has_list_style_image(&styles, plain));
+    }
+
+    #[test]
+    fn attr_tainted_strings_are_rejected_in_url_functions() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let quoted = element(&mut dom, root, "div", &[("data-x", "a.png")]);
+        let exprs = [
+            "url(attr(data-x))",
+            "src(attr(data-x))",
+            "image-set(attr(data-x))",
+            "image-set(attr(data-x type(<string>)) 1x)",
+            "-webkit-image-set(attr(data-x))",
+            "image(attr(data-x))",
+            "cross-fade(attr(data-x))",
+            "IMAGE-SET(attr(data-x))",
+            "image\\-set(attr(data-x))",
+        ];
+        for expr in exprs {
+            let css = format!("div {{ --u: {expr} }}");
+            let styles = resolve(&dom, "", &[css.as_str()]);
+            assert_eq!(custom_of(&styles, quoted, "--u"), None, "{expr}");
+        }
+        let direct = [
+            "image-set(attr(data-x))",
+            "image-set(attr(data-x type(<string>)) 1x)",
+            "IMAGE-SET(attr(data-x))",
+            "image\\-set(attr(data-x))",
+        ];
+        for expr in direct {
+            let css = format!("div {{ list-style-image: {expr} }}");
+            let styles = resolve(&dom, "", &[css.as_str()]);
+            assert!(!has_list_style_image(&styles, quoted), "{expr}");
+        }
+        let css = "div { --u: attr(data-x); list-style-image: image-set(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, quoted));
+        let css =
+            "div::before { content: attr(data-x) } div::after { content: \"a\" attr(data-x) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, quoted, PseudoElement::Before),
+            "\"a.png\""
+        );
+        assert_eq!(
+            content_of(&styles, quoted, PseudoElement::After),
+            "\"a\" \"a.png\""
+        );
+    }
+
+    #[test]
+    fn attr_taint_survives_spaced_commented_and_escaped_function_names() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let quoted = element(&mut dom, root, "div", &[("data-x", "a.png")]);
+        for func in [
+            "image-set",
+            "image",
+            "url",
+            "src",
+            "-webkit-image-set",
+            "cross-fade",
+        ] {
+            for sep in [" ", "/**/", "\\ ", "\\"] {
+                let expr = format!("{func}{sep}(attr(data-x type(<string>)))");
+                let css = format!("div {{ list-style-image: {expr} }}");
+                let styles = resolve(&dom, "", &[css.as_str()]);
+                assert!(!has_list_style_image(&styles, quoted), "{expr}");
+            }
+        }
+        let css = "div { list-style-image: image-set(url(a.png) 1x) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(has_list_style_image(&styles, quoted));
+    }
+
+    #[test]
+    fn attr_custom_property_stays_per_element() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[("class", "p"), ("data-w", "20px")]);
+        let child = element(&mut dom, parent, "span", &[]);
+        let first = element(&mut dom, root, "div", &[("class", "p"), ("data-w", "10px")]);
+        let second = element(&mut dom, root, "div", &[("class", "p"), ("data-w", "30px")]);
+        let css =
+            ".p { --w: attr(data-w type(<length>)); width: var(--w) } span { width: var(--w) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, parent), LengthPctAuto::Px(20.0));
+        assert_eq!(width_of(&styles, first), LengthPctAuto::Px(10.0));
+        assert_eq!(width_of(&styles, second), LengthPctAuto::Px(30.0));
+        assert_eq!(width_of(&styles, child), LengthPctAuto::Px(20.0));
+    }
+
+    #[test]
+    fn siblings_with_different_attributes_get_different_pseudo_content() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let one = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "x"), ("data-label", "one")],
+        );
+        let two = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "x"), ("data-label", "two")],
+        );
+        let three = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "x"), ("data-label", "3")],
+        );
+        let css =
+            ".x::before { content: attr(data-label) } .x::after { content: attr(data-label) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(content_of(&styles, one, PseudoElement::Before), "\"one\"");
+        assert_eq!(content_of(&styles, two, PseudoElement::Before), "\"two\"");
+        assert_eq!(content_of(&styles, three, PseudoElement::Before), "\"3\"");
+        assert_eq!(content_of(&styles, one, PseudoElement::After), "\"one\"");
+        assert_eq!(content_of(&styles, three, PseudoElement::After), "\"3\"");
+    }
+
+    #[test]
+    fn siblings_with_different_attributes_get_different_widths() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let a = element(&mut dom, root, "div", &[("class", "x"), ("data-w", "10px")]);
+        let b = element(&mut dom, root, "div", &[("class", "x"), ("data-w", "30px")]);
+        let c = element(&mut dom, root, "div", &[("class", "x"), ("data-w", "30px")]);
+        let css = ".x { width: attr(data-w type(<length>)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, a), LengthPctAuto::Px(10.0));
+        assert_eq!(width_of(&styles, b), LengthPctAuto::Px(30.0));
+        assert_eq!(width_of(&styles, c), LengthPctAuto::Px(30.0));
+        assert_eq!(
+            styles.style_for(b.as_usize()),
+            styles.style_for(c.as_usize())
+        );
+    }
+
+    #[test]
+    fn attr_in_a_shorthand_sets_every_longhand() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let first = element(&mut dom, root, "div", &[("data-m", "5")]);
+        let second = element(&mut dom, root, "div", &[("data-m", "7")]);
+        let styles = resolve(&dom, "", &["div { margin: attr(data-m px) }"]);
+        assert_eq!(computed(&styles, first).margin, [LengthPctAuto::Px(5.0); 4]);
+        assert_eq!(
+            computed(&styles, second).margin,
+            [LengthPctAuto::Px(7.0); 4]
+        );
+    }
+
+    #[test]
+    fn content_attr_works_on_pseudo_elements() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let attrs = [
+            ("data-label", "go"),
+            ("href", "/x"),
+            ("alt", "pic"),
+            ("data-b", "b"),
+        ];
+        let el = element(&mut dom, root, "a", &attrs);
+        let empty = element(&mut dom, root, "a", &[]);
+        let css =
+            "a::before { content: attr(data-label) } a::after { content: \"(\" attr(href) \")\" }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(content_of(&styles, el, PseudoElement::Before), "\"go\"");
+        assert_eq!(
+            content_of(&styles, el, PseudoElement::After),
+            "\"(\" \"/x\" \")\""
+        );
+        assert_eq!(content_of(&styles, empty, PseudoElement::Before), "\"\"");
+        let css = "a::before { content: attr(missing) / attr(alt) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, el, PseudoElement::Before),
+            "\"\" / \"pic\""
+        );
+        let css = "a::before { content: counter(item) attr(data-b) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, el, PseudoElement::Before),
+            "counter(item) \"b\""
+        );
+        let css = "a::before { content: \"kept\"; content: attr() }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(content_of(&styles, el, PseudoElement::Before), "\"kept\"");
+        let css = "a::before { content: attr(data-x) url(a.png) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, el, PseudoElement::Before),
+            "\"\" url(a.png)"
+        );
+        let odd = element(&mut dom, root, "a", &[("data-label", "a\"b\\c\nd")]);
+        let css = "a::before { content: attr(data-label) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, odd, PseudoElement::Before),
+            "\"a\\\"b\\\\c\\a d\""
+        );
+        let css = "a::before { content: attr(data-x) }";
+        let quoted = element(&mut dom, root, "a", &[("data-x", "url(x)")]);
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, quoted, PseudoElement::Before),
+            "\"url(x)\""
+        );
+    }
+
+    #[test]
+    fn attr_taint_inherits_through_levels_and_fallbacks() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "p"), ("data-x", "a.png")],
+        );
+        let child = element(&mut dom, parent, "span", &[]);
+        let grandchild = element(&mut dom, child, "em", &[]);
+        let css = ".p { --u: attr(data-x) } span { list-style-image: image-set(var(--u)) } \
+                   em { list-style-image: image-set(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, child));
+        assert!(!has_list_style_image(&styles, grandchild));
+
+        let chained = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "c"), ("data-x", "a.png")],
+        );
+        let css = ".c { --u: attr(data-x); --b: var(--u); \
+                   list-style-image: image-set(var(--b)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, chained));
+
+        let fallback = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "f"), ("data-x", "a.png")],
+        );
+        let css = ".f { --u: attr(data-x); \
+                   list-style-image: image-set(var(--missing, var(--u))) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, fallback));
+        let css = ".f { list-style-image: image-set(var(--missing, attr(data-x))) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, fallback));
+    }
+
+    #[test]
+    fn attr_taint_rejects_url_text_and_allows_safe_uses() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        for bad in ["url(evil)", "URL(evil)"] {
+            let el = element(&mut dom, root, "div", &[("class", "bad"), ("data-x", bad)]);
+            let css = ".bad { list-style-image: attr(data-x type(*)) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert!(!has_list_style_image(&styles, el), "{bad}");
+            let css = ".bad { --u: attr(data-x type(*)); \
+                       list-style-image: image-set(var(--u)) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert!(!has_list_style_image(&styles, el), "{bad}");
+        }
+        let safe = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "ok"), ("data-c", "red"), ("x", "hi")],
+        );
+        let css = ".ok { list-style-image: url(a.png) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(has_list_style_image(&styles, safe));
+        let css = ".ok::before { content: attr(x) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(content_of(&styles, safe, PseudoElement::Before), "\"hi\"");
+    }
+
+    #[test]
+    fn equal_custom_text_with_and_without_taint_does_not_share() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let plain = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "a"), ("data-x", "a.png")],
+        );
+        let tainted = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "b"), ("data-x", "a.png")],
+        );
+        let css = ".a { --u: \"a.png\"; list-style-image: image-set(var(--u)) } \
+                   .b { --u: attr(data-x); list-style-image: image-set(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            custom_of(&styles, plain, "--u"),
+            custom_of(&styles, tainted, "--u")
+        );
+        assert!(has_list_style_image(&styles, plain));
+        assert!(!has_list_style_image(&styles, tainted));
+        let plain_custom = styles
+            .pool
+            .get(styles.style_for(plain.as_usize()))
+            .custom_props;
+        let tainted_custom = styles
+            .pool
+            .get(styles.style_for(tainted.as_usize()))
+            .custom_props;
+        assert_ne!(plain_custom, tainted_custom);
+    }
+
+    #[test]
+    fn pages_without_attr_skip_attribute_keys() {
+        let index = index_of("div { width: 10px; color: red } div::before { content: \"x\" }");
+        assert!(!index.has_attr_decls);
+        assert!(index.decl_attr_names.is_empty());
+        let has = crate::cascade::rule_index::contains_substitution;
+        assert!(!has("10px solid red"));
+        assert!(has("var(--x)"));
+        assert!(has("attr(data-x)"));
+        let with_attr = index_of("div::before { content: attr(data-label) }");
+        assert!(with_attr.has_attr_decls);
+        assert_eq!(with_attr.decl_attr_names, ["data-label"]);
+        let after_bad = index_of("p { color: attr(!); width: ATTR(data-w px) } i { top: 1px }");
+        assert_eq!(after_bad.decl_attr_names, ["data-w"]);
+        let reads: Vec<bool> = after_bad.rule_meta.iter().map(|m| m.reads_attr()).collect();
+        assert_eq!(reads, [true, false]);
+        let repeated = index_of("a { width: attr(w px) } b { top: 1px } i { width: attr(w px) }");
+        let reads: Vec<bool> = repeated.rule_meta.iter().map(|m| m.reads_attr()).collect();
+        assert_eq!(reads, [true, false, true]);
+    }
+
+    #[test]
+    fn a_malformed_attr_call_is_dropped_in_every_copy_of_a_block() {
+        let css = "b::before { content: \"x\"; content: attr(!) } \
+             p::before { content: \"x\"; content: attr(!) } \
+             i::before { content: \"x\"; content: attr(w) }";
+        let reads: Vec<bool> = index_of(css)
+            .rule_meta
+            .iter()
+            .map(|meta| meta.reads_attr())
+            .collect();
+        assert_eq!(reads, [true, true, true]);
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let first = element(&mut dom, root, "b", &[]);
+        let copy = element(&mut dom, root, "p", &[]);
+        let valid = element(&mut dom, root, "i", &[("w", "7")]);
+        let styles = resolve(&dom, "", &[css]);
+        let before = |node| content_of(&styles, node, PseudoElement::Before);
+        assert_eq!(before(first), "\"x\"");
+        assert_eq!(before(copy), "\"x\"");
+        assert_eq!(before(valid), "\"7\"");
+    }
+
+    #[test]
+    fn attr_before_content_is_not_shared_between_elements() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let one = element(&mut dom, root, "p", &[("class", "c"), ("data-a", "one")]);
+        let two = element(&mut dom, root, "p", &[("class", "c"), ("data-a", "two")]);
+        let again = element(&mut dom, root, "p", &[("class", "c"), ("data-a", "one")]);
+        let css = "p::before { content: attr(data-a) }";
+        let styles = resolve(&dom, "", &[css]);
+        let before = |node| content_of(&styles, node, PseudoElement::Before);
+        assert_eq!(before(one), "\"one\"");
+        assert_eq!(before(two), "\"two\"");
+        assert_eq!(before(again), before(one));
+    }
+
+    #[test]
+    fn attr_named_by_an_attribute_value_is_not_shared() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let nested = "attr(data-b)";
+        let one = element(
+            &mut dom,
+            root,
+            "p",
+            &[("data-a", nested), ("data-b", "one")],
+        );
+        let two = element(
+            &mut dom,
+            root,
+            "p",
+            &[("data-a", nested), ("data-b", "two")],
+        );
+        let styles = resolve(&dom, "", &["p::before { content: attr(data-a type(*)) }"]);
+        let before = |node| content_of(&styles, node, PseudoElement::Before);
+        assert_eq!(before(one), "\"one\"");
+        assert_eq!(before(two), "\"two\"");
+    }
+
+    #[test]
+    fn attr_width_resolves_per_element() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let ten = element(&mut dom, root, "p", &[("data-w", "10")]);
+        let twenty = element(&mut dom, root, "p", &[("data-w", "20")]);
+        let css = "p { width: attr(data-w px) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, ten), LengthPctAuto::Px(10.0));
+        assert_eq!(width_of(&styles, twenty), LengthPctAuto::Px(20.0));
+    }
+
+    #[test]
+    fn attr_width_rule_skips_siblings_without_the_attr() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let plain_a = element(&mut dom, root, "p", &[]);
+        let plain_b = element(&mut dom, root, "p", &[]);
+        let sized = element(&mut dom, root, "p", &[("class", "x"), ("data-w", "30")]);
+        let css = ".x { width: attr(data-w px) } p { color: red }";
+        let styles = resolve(&dom, "", &[css]);
+        let red = Rgba8::rgba(255, 0, 0, 255);
+        assert_eq!(width_of(&styles, plain_a), LengthPctAuto::Auto);
+        assert_eq!(width_of(&styles, plain_b), LengthPctAuto::Auto);
+        assert_eq!(width_of(&styles, sized), LengthPctAuto::Px(30.0));
+        for node in [plain_a, plain_b, sized] {
+            assert_eq!(color_of(&styles, node), red);
+        }
+    }
+
+    #[test]
+    fn attr_restyle_updates_before_content() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(&mut dom, root, "p", &[("data-a", "one")]);
+        let css = "p::before { content: attr(data-a) }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        let mut styles = resolve(&dom, "", &[css]);
+        let env = resolve_env(&media, &fonts);
+        dom.set_attr(el, "data-a", "two");
+        styles.restyle_for_attr_change(&dom, &index, el, "data-a", env, &limits);
+        assert_eq!(content_of(&styles, el, PseudoElement::Before), "\"two\"");
+    }
+
+    #[test]
+    fn attr_content_fallback_applies_only_when_the_attribute_is_missing() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let missing = element(&mut dom, root, "p", &[]);
+        let empty = element(&mut dom, root, "p", &[("data-a", "")]);
+        let css = "p::before { content: attr(data-a, \"none\") }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, missing, PseudoElement::Before),
+            "\"none\""
+        );
+        assert_eq!(content_of(&styles, empty, PseudoElement::Before), "\"\"");
+    }
+
+    fn has_ext(styles: &DocumentStyles, node: NodeId, prop: PropertyId) -> bool {
+        styles
+            .pool
+            .ext_value(computed(styles, node).ext, prop)
+            .is_some()
+    }
+
+    #[test]
+    fn attr_taint_from_a_grandparent_blocks_url_functions() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let gp = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "p"), ("data-x", "a.png")],
+        );
+        let mid = element(&mut dom, gp, "div", &[]);
+        let child = element(&mut dom, mid, "span", &[]);
+        let exprs = [
+            "url(var(--a))",
+            "image-set(var(--a) 1x)",
+            "src(var(--a))",
+            "-webkit-image-set(var(--a) 1x)",
+            "cross-fade(var(--a), url(b.png))",
+        ];
+        for expr in exprs {
+            let css =
+                format!(".p {{ --a: attr(data-x type(*)) }} span {{ list-style-image: {expr} }}");
+            let styles = resolve(&dom, "", &[css.as_str()]);
+            assert!(!has_list_style_image(&styles, child), "{expr}");
+        }
+        let supported = [
+            "url(var(--a))",
+            "image-set(var(--a) 1x)",
+            "-webkit-image-set(var(--a) 1x)",
+        ];
+        for expr in supported {
+            let css = format!(".p {{ --a: \"a.png\" }} span {{ list-style-image: {expr} }}");
+            let styles = resolve(&dom, "", &[css.as_str()]);
+            assert!(has_list_style_image(&styles, child), "control {expr}");
+        }
+    }
+
+    #[test]
+    fn attr_text_carrying_a_url_function_is_rejected() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        for bad in ["url(evil)", "URL(evil)", "\\75rl(evil)", "u\\72l(evil)"] {
+            let el = element(&mut dom, root, "div", &[("class", "b"), ("data-x", bad)]);
+            let css = "div.b { list-style-image: attr(data-x type(*)) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert!(!has_list_style_image(&styles, el), "type(*) direct {bad}");
+            let css = "div.b { --u: attr(data-x type(*)); list-style-image: var(--u) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert!(!has_list_style_image(&styles, el), "type(*) custom {bad}");
+            let css = "div.b { --u: attr(data-x type(*)) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert_eq!(custom_of(&styles, el, "--u"), None, "custom prop {bad}");
+            let css = "div.b { list-style-image: attr(data-x raw-string) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert!(
+                !has_list_style_image(&styles, el),
+                "raw-string direct {bad}"
+            );
+            let css =
+                "div.b { --u: attr(data-x raw-string); list-style-image: image-set(var(--u)) }";
+            let styles = resolve(&dom, "", &[css]);
+            assert!(
+                !has_list_style_image(&styles, el),
+                "raw-string custom {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn attr_taint_blocks_split_url_functions() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "s"), ("data-x", "a.png"), ("data-n", "url")],
+        );
+        let cases = [
+            ".s { --p: url; list-style-image: var(--p)(attr(data-x)) }",
+            ".s { --open: url(; list-style-image: var(--open) attr(data-x) ) }",
+            ".s { --t: attr(data-n type(*)); list-style-image: var(--t)(evil) }",
+            ".s { --t: attr(data-n type(*)); list-style-image: var(--t) evil }",
+        ];
+        for css in cases {
+            let styles = resolve(&dom, "", &[css]);
+            assert!(!has_list_style_image(&styles, el), "{css}");
+        }
+        let css = ".s { --open: \"url(\"; --v: var(--open) attr(data-x) \")\" }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            custom_of(&styles, el, "--v").as_deref(),
+            Some("\"url(\" \"a.png\" \")\"")
+        );
+        let css = ".s::before { content: \"url(\" attr(data-x) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            content_of(&styles, el, PseudoElement::Before),
+            "\"url(\" \"a.png\""
+        );
+    }
+
+    #[test]
+    fn attr_taint_survives_fallbacks_inheritance_and_shorthands() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "f"), ("data-x", "a.png")],
+        );
+        let css =
+            ".f { --b: var(--missing, attr(data-x type(*))); list-style-image: url(var(--b)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, el), "fallback");
+        let css = ".f { --u: attr(data-x type(*)); list-style: url(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, el), "shorthand var");
+        let parent = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "p"), ("data-x", "a.png")],
+        );
+        let child = element(&mut dom, parent, "span", &[]);
+        let css = ".p { --u: attr(data-x type(*)) } span { list-style-image: url(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, child), "inherit");
+        let css = ".p { --u: attr(data-x type(*)) } \
+                   span { --u: inherit; list-style-image: url(var(--u)) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, child), "explicit inherit");
+        let layered = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "l"), ("data-x", "a.png")],
+        );
+        let css = "@layer base, top; @layer base { .l { --u: attr(data-x type(*)) } } \
+                   @layer top { .l { --u: revert-layer; list-style-image: url(var(--u)) } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert!(!has_list_style_image(&styles, layered), "revert-layer");
+    }
+
+    #[test]
+    fn tainted_and_plain_equal_text_stay_separate_in_both_orders() {
+        let css = ".a { --u: \"a.png\"; list-style-image: url(var(--u)) } \
+                   .b { --u: attr(data-x); list-style-image: url(var(--u)) }";
+        for reverse in [false, true] {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let (plain, tainted) = if reverse {
+                let t = element(
+                    &mut dom,
+                    root,
+                    "div",
+                    &[("class", "b"), ("data-x", "a.png")],
+                );
+                let p = element(
+                    &mut dom,
+                    root,
+                    "div",
+                    &[("class", "a"), ("data-x", "a.png")],
+                );
+                (p, t)
+            } else {
+                let p = element(
+                    &mut dom,
+                    root,
+                    "div",
+                    &[("class", "a"), ("data-x", "a.png")],
+                );
+                let t = element(
+                    &mut dom,
+                    root,
+                    "div",
+                    &[("class", "b"), ("data-x", "a.png")],
+                );
+                (p, t)
+            };
+            let styles = resolve(&dom, "", &[css]);
+            assert!(has_list_style_image(&styles, plain), "plain {reverse}");
+            assert!(!has_list_style_image(&styles, tainted), "tainted {reverse}");
+            assert_eq!(
+                custom_of(&styles, plain, "--u"),
+                custom_of(&styles, tainted, "--u")
+            );
+        }
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let plain = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "a"), ("data-x", "a.png")],
+        );
+        let tainted = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "b"), ("data-x", "a.png")],
+        );
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        let mut styles = resolve(&dom, "", &[css]);
+        let env = resolve_env(&media, &fonts);
+        for value in ["b.png", "a.png"] {
+            dom.set_attr(tainted, "data-x", value);
+            styles.restyle_for_attr_change(&dom, &index, tainted, "data-x", env, &limits);
+            assert!(
+                has_list_style_image(&styles, plain),
+                "plain after restyle {value}"
+            );
+            assert!(
+                !has_list_style_image(&styles, tainted),
+                "tainted after restyle {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn attr_taint_blocks_every_url_loading_property() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let bad = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "bad"), ("data-x", "a.png")],
+        );
+        let good = element(
+            &mut dom,
+            root,
+            "div",
+            &[("class", "good"), ("data-x", "a.png")],
+        );
+        let decls = "list-style-image: url(var(--u)); \
+            cursor: url(var(--u)), auto";
+        let css = format!(
+            ".bad {{ --u: attr(data-x type(*)); {decls} }} \
+             .good {{ --u: \"a.png\"; {decls} }} \
+             div.bad::before {{ content: url(var(--u)) }} \
+             div.good::before {{ content: url(var(--u)) }}"
+        );
+        let styles = resolve(&dom, "", &[css.as_str()]);
+        let props = [PropertyId::ListStyleImage, PropertyId::Cursor];
+        for prop in props {
+            assert!(has_ext(&styles, good, prop), "control {prop:?}");
+            assert!(!has_ext(&styles, bad, prop), "tainted {prop:?}");
+        }
+        assert_eq!(content_of(&styles, bad, PseudoElement::Before), "");
+        assert!(content_of(&styles, good, PseudoElement::Before).contains("a.png"));
+    }
+
+    #[test]
+    fn attr_names_are_case_sensitive_outside_html() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "div", &[("data-x", "hi")]);
+        let math = element(&mut dom, root, "math", &[]);
+        dom.set_namespace(math, NamespaceId::MathMl);
+        dom.set_attr(math, "definitionURL", "hi");
+        let content = |selector: &str, name: &str, node| {
+            let css = format!("{selector}::before {{ content: attr({name}) }}");
+            content_of(&resolve(&dom, "", &[&css]), node, PseudoElement::Before)
+        };
+        assert_eq!(content("div", "DATA-X", html), "\"hi\"");
+        assert_eq!(content("math", "definitionURL", math), "\"hi\"");
+        assert_eq!(content("math", "definitionurl", math), "\"\"");
+    }
+
+    #[test]
+    fn attr_negative_controls_stay_valid() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(
+            &mut dom,
+            root,
+            "div",
+            &[
+                ("class", "ok"),
+                ("data-x", "hi"),
+                ("data-w", "20"),
+                ("data-c", "red"),
+            ],
+        );
+        let css = "div.ok { width: attr(data-w px); color: attr(data-c type(<color>)) } \
+                   div.ok::before { content: attr(data-x) } \
+                   div.ok::after { content: \"url(\" attr(data-x) \")\" }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(width_of(&styles, el), LengthPctAuto::Px(20.0));
+        assert_eq!(color_of(&styles, el), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(content_of(&styles, el, PseudoElement::Before), "\"hi\"");
+        assert_eq!(
+            content_of(&styles, el, PseudoElement::After),
+            "\"url(\" \"hi\" \")\""
+        );
+    }
+
     macro_rules! forward_dom {
         ($($m:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {
             $(fn $m(&self, $($a: $t),*) -> $r { self.inner.$m($($a),*) })*
@@ -6003,16 +7011,17 @@ mod tests {
         let env = resolve_env(&media, &fonts);
         let mut dom = TestDom::new();
         let root = dom.root();
-        let node = element(&mut dom, root, "div", &[]);
-        let css = "div { --b: var(--a) var(--a) var(--a) var(--a); \
-                   --c: var(--b) var(--b) var(--b) var(--b); }";
+        let node = element(&mut dom, root, "div", &[("data-n", "0")]);
+        let css = "div { --a: attr(data-n); --b: var(--a) var(--a) var(--a) var(--a); \
+                   --c: var(--b) var(--b) var(--b) var(--b); \
+                   width: attr(data-n type(<length>), 1px); }";
         let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
         let mut styles = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
         styles.pool.set_retained_limit(4096);
         let generation = styles.generation();
         for i in 1..=200 {
-            dom.set_attr(node, "style", &format!("--a: {i}px; width: {i}px"));
-            styles.restyle_for_attr_change(&dom, &index, node, "style", env, &config.limits);
+            dom.set_attr(node, "data-n", &format!("{i}px"));
+            styles.restyle_for_attr_change(&dom, &index, node, "data-n", env, &config.limits);
         }
         assert!(styles.generation() > generation);
         assert!(!styles.pool.over_retained_limit());
@@ -6589,7 +7598,8 @@ mod tests {
         let root = dom.root();
         let class_el = element(&mut dom, root, "div", &[]);
         let id_el = element(&mut dom, root, "div", &[]);
-        let css = "[class] { color: rgb(255, 0, 0) } [id] { color: rgb(0, 255, 0) }";
+        let css = "[class] { color: rgb(255, 0, 0) } [id] { color: rgb(0, 255, 0) } \
+                   div { --c: attr(class) }";
         let media = DefaultMediaEnv::default();
         let config = SandConfig::default();
         let mut styles = resolve_document(&dom, &media, &DefaultFontMetrics, &config, &[css]);
@@ -7170,6 +8180,41 @@ mod tests {
         let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
         let styles = resolve_document_with_index(dom, &index, &media, &DefaultFontMetrics, &config);
         (index, styles, resolve_env(&media, &DefaultFontMetrics))
+    }
+
+    fn fresh_with(dom: &TestDom, index: &RuleIndex) -> DocumentStyles {
+        resolve_document_with_index(
+            dom,
+            index,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &SandConfig::default(),
+        )
+    }
+
+    #[test]
+    fn attr_change_updates_inline_attr() {
+        let limits = StyleLimits::default();
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let el = element(
+            &mut dom,
+            root,
+            "div",
+            &[
+                ("style", "width: attr(data-w type(<length>), 1px)"),
+                ("data-w", "4px"),
+            ],
+        );
+        let (index, mut styles, env) = restyle_fixture(&dom, "");
+        assert_eq!(computed(&styles, el).width, LengthPctAuto::Px(4.0));
+        dom.set_attr(el, "data-w", "9px");
+        let count = styles.restyle_for_attr_change(&dom, &index, el, "data-w", env, &limits);
+        assert!(count > 0, "inline attr() restyled nothing");
+        assert_eq!(
+            computed(&styles, el).width,
+            computed(&fresh_with(&dom, &index), el).width
+        );
     }
 
     #[test]

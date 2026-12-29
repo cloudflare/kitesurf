@@ -1979,6 +1979,8 @@ mod tests {
             ("'a\\'b'", "\"a'b\""),
             ("\"a\\\\b\"", "\"a\\\\b\""),
             ("'\\a'", "\"\\a \""),
+            ("attr(data-x)", "attr(data-x)"),
+            ("'a' attr(data-x)", "\"a\" attr(data-x)"),
             ("counter(x)", "counter(x)"),
             ("counters(x, '.')", "counters(x, '.')"),
             ("url(a.png)", "url(a.png)"),

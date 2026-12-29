@@ -146,7 +146,7 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
     out.extend(found.into_iter().flatten());
 }
 
-/// Zero-alloc ASCII byte scan for a `var(` or `env(` call window. Inputs
+/// Zero-alloc ASCII byte scan for a `var(`, `env(` or `attr(` call window. Inputs
 /// without one pass through unchanged, so the tokenizer and Expander are skipped.
 fn contains_call(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -165,6 +165,9 @@ fn contains_call(s: &str) -> bool {
                 bytes[i - 1] | 0x20,
             );
             if matches!(kind, (b'v', b'a', b'r') | (b'e', b'n', b'v')) {
+                return true;
+            }
+            if i >= 4 && kind == (b't', b't', b'r') && (bytes[i - 4] | 0x20) == b'a' {
                 return true;
             }
         }
@@ -198,11 +201,17 @@ where
     (!contains_call(value)).then_some(value)
 }
 
-/// Custom-property value sources for one substitution pass.
+/// Custom-property and attribute value sources for one substitution pass.
 #[derive(Clone, Copy)]
 pub struct Sources<'l, 'a> {
     pub custom: &'l dyn Fn(&str) -> Option<&'a str>,
+    pub attr: &'l dyn Fn(&str) -> Option<&'a str>,
+    pub custom_tainted: &'l dyn Fn(&str) -> bool,
 }
+
+/// Sources for inputs that never call attr() or borrow a tainted property.
+static NO_ATTR: fn(&str) -> Option<&'static str> = |_| None;
+static NO_TAINT: fn(&str) -> bool = |_| false;
 
 /// Substitute every var() call in input using lookup for custom property values.
 pub fn substitute_vars<'a, F>(
@@ -213,22 +222,28 @@ pub fn substitute_vars<'a, F>(
 where
     F: Fn(&str) -> Option<&'a str>,
 {
-    let sources = Sources { custom: lookup };
-    substitute_with_limit(input, &sources, limits)
+    let sources = Sources {
+        custom: lookup,
+        attr: &NO_ATTR,
+        custom_tainted: &NO_TAINT,
+    };
+    let (out, _) = substitute_with_limit(input, &sources, limits)?;
+    Ok(out)
 }
 
-/// Substitute var() and env() calls under the one-value byte limit.
+/// Substitute var(), env() and attr() calls under the one-value byte limit.
+/// Returns the expanded text and whether any inserted text came from attr().
 pub fn substitute_with_limit<'a>(
     input: &str,
     sources: &Sources<'_, 'a>,
     limits: &StyleLimits,
-) -> Result<String, VarError> {
+) -> Result<(String, bool), VarError> {
     let mut out = String::new();
     let max = limits.max_var_bytes;
     let limit = OutputLimit::new(input.len(), max);
-    let text = expand_into(input, sources, limits, &mut out, &limit)?;
-    within(text, input, max)?;
-    Ok(out)
+    let result = expand_into(input, sources, limits, &mut out, &limit)
+        .and_then(|(text, tainted)| within(text, input, max).map(|_| tainted));
+    result.map(|tainted| (out, tainted))
 }
 
 /// Substitute into a reused buffer under the one-value byte limit.
@@ -237,10 +252,10 @@ pub fn substitute_into_with_limit<'a, 'o>(
     sources: &Sources<'_, 'a>,
     limits: &StyleLimits,
     out: &'o mut String,
-) -> Result<&'o str, VarError> {
+) -> Result<(&'o str, bool), VarError> {
     let limit = OutputLimit::new(input.len(), limits.max_var_bytes);
     expand_into(input, sources, limits, out, &limit)
-        .and_then(|text| within(text, input, limits.max_var_bytes))
+        .and_then(|(text, tainted)| Ok((within(text, input, limits.max_var_bytes)?, tainted)))
 }
 
 /// The limit bounds one expanded value: only inserted text counts, since the
@@ -270,6 +285,17 @@ impl OutputLimit {
             return Err(VarError::LimitExceeded);
         }
         out.push_str(s);
+        Ok(())
+    }
+
+    pub(crate) fn push_quoted(&self, out: &mut String, value: &str) -> Result<(), VarError> {
+        let start = out.len();
+        separate_before(self, out, b'"')?;
+        crate::properties::ext::value::serialize_string(value, out);
+        if out.len() > self.max_len {
+            out.truncate(start);
+            return Err(VarError::LimitExceeded);
+        }
         Ok(())
     }
 }
@@ -335,28 +361,37 @@ fn expand_into<'a, 'c, 'o>(
     limits: &StyleLimits,
     out: &'o mut String,
     limit: &OutputLimit,
-) -> Result<&'o str, VarError> {
+) -> Result<(&'o str, bool), VarError> {
     out.clear();
     if !contains_call(input) {
         limit.push_str(out, input)?;
-        return Ok(out.as_str());
+        return Ok((out.as_str(), false));
     }
     let mut expander = Expander {
         custom: sources.custom,
+        attr: sources.attr,
+        custom_tainted: sources.custom_tainted,
         limits,
         limit,
         stack: InlineVec::new(),
         cycle_entry: None,
         depth: 0,
+        tainted: false,
+        tainted_spans: InlineVec::new(),
+        local_buffer: 0,
     };
     expander.expand(input, out)?;
-    Ok(out.as_str())
+    if expander.tainted && spans_hit_url(out.as_str(), &expander.tainted_spans, limits) {
+        return Err(VarError::Malformed);
+    }
+    Ok((out.as_str(), expander.tainted))
 }
 
 #[derive(Clone, Copy)]
 enum CallKind {
     Var,
     Env,
+    Attr,
 }
 
 fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
@@ -364,6 +399,8 @@ fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
         Some((CallKind::Var, 3))
     } else if open >= 3 && is_func_at(bytes, open - 3, b"env(") {
         Some((CallKind::Env, 3))
+    } else if open >= 4 && is_func_at(bytes, open - 4, b"attr(") {
+        Some((CallKind::Attr, 4))
     } else {
         None
     }
@@ -391,11 +428,19 @@ fn skip_to_close(src: &str, start: usize) -> Option<usize> {
 
 struct Expander<'l, 'a, 's> {
     custom: &'l dyn Fn(&str) -> Option<&'a str>,
+    attr: &'l dyn Fn(&str) -> Option<&'a str>,
+    custom_tainted: &'l dyn Fn(&str) -> bool,
     limits: &'l StyleLimits,
     limit: &'l OutputLimit,
     stack: InlineVec<&'s str, 4>,
     cycle_entry: Option<usize>,
     depth: usize,
+    /// True when this expansion inserted attr() text or a tainted custom property.
+    tainted: bool,
+    /// Byte ranges of `out` that hold inserted tainted text.
+    tainted_spans: InlineVec<(usize, usize), 4>,
+    /// Nonzero while expanding attr() text into a scratch buffer.
+    local_buffer: u32,
 }
 
 impl<'l, 'a, 's> Expander<'l, 'a, 's>
@@ -407,8 +452,30 @@ where
         push_separated(self.limit, out, s)
     }
 
+    /// Record tainted text inserted at `start`; URLs are rejected on the final value.
+    fn check_taint(&mut self, out: &str, start: usize) {
+        self.tainted = true;
+        if self.local_buffer == 0 {
+            while self
+                .tainted_spans
+                .last()
+                .is_some_and(|&(span_start, _)| span_start >= start)
+            {
+                self.tainted_spans.pop();
+            }
+            self.tainted_spans.push((start, out.len()));
+        }
+    }
+
     fn rollback(&mut self, out: &mut String, start: usize) {
         out.truncate(start);
+        while self
+            .tainted_spans
+            .last()
+            .is_some_and(|&(_, span_end)| span_end > start)
+        {
+            self.tainted_spans.pop();
+        }
     }
 
     #[inline(never)]
@@ -455,6 +522,9 @@ where
                     let next = match kind {
                         CallKind::Var => self.resolve_var(reference, fallback, after, src, out)?,
                         CallKind::Env => self.resolve_env(reference, fallback, after, src, out)?,
+                        CallKind::Attr => {
+                            self.resolve_attr(reference, fallback, after, src, out)?
+                        }
                     };
                     cursor.seek(next);
                     chunk = next;
@@ -561,8 +631,13 @@ where
                 None => Err(VarError::Missing),
             };
         };
+        let tainted = (self.custom_tainted)(&decoded);
         if !contains_call(value) {
+            let start = out.len();
             self.push(out, value)?;
+            if tainted {
+                self.check_taint(out.as_str(), start);
+            }
             return self.skip_fallback(src, fallback, after);
         }
         let position = self.stack.len();
@@ -570,6 +645,9 @@ where
         let start = out.len();
         let expanded = self.expand(value, out);
         self.stack.pop();
+        if tainted && expanded.is_ok() {
+            self.check_taint(out.as_str(), start);
+        }
         match expanded {
             Ok(()) => self.skip_fallback(src, fallback, after),
             Err(VarError::Cycle) => {
@@ -591,6 +669,80 @@ where
                 None => Err(VarError::Missing),
             },
             Err(other) => Err(other),
+        }
+    }
+
+    #[inline(never)]
+    fn resolve_attr(
+        &mut self,
+        reference: &'s str,
+        fallback: Option<usize>,
+        after: usize,
+        src: &'s str,
+        out: &mut String,
+    ) -> Result<usize, VarError> {
+        let reference = call_reference(reference);
+        let head = crate::values::attr::parse_head(reference).ok_or(VarError::Malformed)?;
+        self.resolve_call(head.name, |this| {
+            this.expand_attr(head, fallback, after, src, out)
+        })
+    }
+
+    /// Resolve one attr() call: the attribute value, or the fallback when it is unusable.
+    fn expand_attr(
+        &mut self,
+        head: crate::values::attr::AttrHead<'s>,
+        fallback: Option<usize>,
+        after: usize,
+        src: &'s str,
+        out: &mut String,
+    ) -> Result<usize, VarError> {
+        use crate::values::attr::AttrType;
+        let Some(raw) = (self.attr)(head.name) else {
+            if matches!(head.ty, AttrType::String) && fallback.is_none() {
+                self.push(out, "\"\"")?;
+                return self.skip_fallback(src, fallback, after);
+            }
+            return self.attr_fallback(fallback, src, out);
+        };
+        let nested = !matches!(head.ty, AttrType::String) && contains_call(raw);
+        let mut expanded = String::new();
+        let value = if nested {
+            self.stack.push(head.name);
+            self.local_buffer += 1;
+            let result = self.expand(raw, &mut expanded);
+            self.local_buffer -= 1;
+            self.stack.pop();
+            match result {
+                Ok(()) => expanded.as_str(),
+                Err(VarError::Missing) => return self.attr_fallback(fallback, src, out),
+                Err(other) => return Err(other),
+            }
+        } else {
+            raw
+        };
+        let start = out.len();
+        let here = self
+            .limits
+            .reduced_by(u16::try_from(self.depth).unwrap_or(u16::MAX));
+        let pushed = crate::values::attr::push_value(&head.ty, value, &here, self.limit, out)?;
+        if !pushed {
+            self.rollback(out, start);
+            return self.attr_fallback(fallback, src, out);
+        }
+        self.check_taint(out.as_str(), start);
+        self.skip_fallback(src, fallback, after)
+    }
+
+    fn attr_fallback(
+        &mut self,
+        fallback: Option<usize>,
+        src: &'s str,
+        out: &mut String,
+    ) -> Result<usize, VarError> {
+        match fallback {
+            Some(start) => self.expand_fallback(src, start, out),
+            None => Err(VarError::Missing),
         }
     }
 
@@ -654,6 +806,88 @@ fn escaped_before(bytes: &[u8], i: usize) -> bool {
         k -= 1;
     }
     back % 2 == 1
+}
+
+const URL_FUNCS: &[&str] = &[
+    "url",
+    "src",
+    "image-set",
+    "-webkit-image-set",
+    "image",
+    "cross-fade",
+];
+
+fn is_url_func(raw: &str) -> bool {
+    let name = unescape_css(raw);
+    URL_FUNCS.iter().any(|f| crate::ascii::eq_ci(&name, f))
+}
+
+/// True when a tainted span overlaps a URL function or URL token in the value.
+fn spans_hit_url(text: &str, spans: &[(usize, usize)], _limits: &StyleLimits) -> bool {
+    use crate::syntax::fast_scan::{scan_ident, starts_ident};
+    if spans.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let overlaps = |start: usize, end: usize| {
+        let at = spans.partition_point(|&(_, span_end)| span_end <= start);
+        spans
+            .get(at)
+            .is_some_and(|&(span_start, _)| span_start < end)
+    };
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < len {
+        let byte = bytes[i];
+        let opaque =
+            byte == b'"' || byte == b'\'' || (byte == b'/' && bytes.get(i + 1) == Some(&b'*'));
+        let next_opaque = if opaque {
+            skip_opaque(bytes, i, len)
+        } else {
+            None
+        };
+        if let Some(next) = next_opaque {
+            i = next.max(i + 1);
+            continue;
+        }
+        let prev = bytes.get(i.wrapping_sub(1)).copied().unwrap_or(0);
+        let at_start = i == 0 || (!ident_byte(prev) && prev != b'#' && prev != b'@');
+        if at_start && starts_ident(bytes, i, len) {
+            let end = scan_ident(bytes, i, len);
+            if bytes.get(end) != Some(&b'(') || !is_url_func(text.get(i..end).unwrap_or("")) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let close = skip_balanced(bytes, end, len, b'(').max(end + 1);
+            if overlaps(i, close) {
+                return true;
+            }
+            i = close;
+            continue;
+        }
+        let escaped = if byte == b'\\' {
+            skip_opaque(bytes, i, len)
+        } else {
+            None
+        };
+        if let Some(next) = escaped {
+            i = next.max(i + 1);
+            continue;
+        }
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn env_value(name: &str) -> Option<&'static str> {
@@ -778,6 +1012,17 @@ mod tests {
 
     fn lookup_of(pairs: &[(&'static str, &'static str)]) -> FxHashMap<&'static str, &'static str> {
         pairs.iter().copied().collect()
+    }
+
+    fn sources<'a>(
+        custom: &'a dyn Fn(&str) -> Option<&'a str>,
+        attr: &'a dyn Fn(&str) -> Option<&'a str>,
+    ) -> Sources<'a, 'a> {
+        Sources {
+            custom,
+            attr,
+            custom_tainted: &NO_TAINT,
+        }
     }
 
     #[test]
@@ -926,16 +1171,20 @@ mod tests {
     fn substitutes_into_reused_buffer() {
         let map = lookup_of(&[("--a", "var(--b)"), ("--b", "12px"), ("--c", "red")]);
         let lookup = |name: &str| map.get(name).copied();
-        let sources = Sources { custom: &lookup };
+        let sources = Sources {
+            custom: &lookup,
+            attr: &NO_ATTR,
+            custom_tainted: &NO_TAINT,
+        };
         let limits = StyleLimits::default();
         let mut buf = String::new();
         assert_eq!(
             substitute_into_with_limit("var(--a) solid var(--c)", &sources, &limits, &mut buf),
-            Ok("12px solid red")
+            Ok(("12px solid red", false))
         );
         assert_eq!(
             substitute_into_with_limit("1px", &sources, &limits, &mut buf),
-            Ok("1px")
+            Ok(("1px", false))
         );
     }
 
@@ -1140,6 +1389,64 @@ mod tests {
     }
 
     #[test]
+    fn raw_string_attr_keeps_nested_calls_literal() {
+        let custom = |name: &str| (name == "--token").then_some("topsecret");
+        let attr = |name: &str| match name {
+            "data-label" => Some("attr(data-secret)"),
+            "data-var" => Some("var(--token)"),
+            _ => None,
+        };
+        let sources = sources(&custom, &attr);
+        let limits = StyleLimits::default();
+        for (input, expected) in [
+            ("attr(data-label)", "\"attr(data-secret)\""),
+            ("attr(data-var)", "\"var(--token)\""),
+            ("attr(data-var type(<custom-ident>))", "topsecret"),
+        ] {
+            let got = substitute_with_limit(input, &sources, &limits);
+            assert_eq!(got, Ok((expected.to_owned(), true)), "{input}");
+        }
+    }
+
+    #[test]
+    fn raw_string_attr_chain_stays_literal() {
+        let mut attrs: FxHashMap<String, String> = FxHashMap::default();
+        attrs.insert("data-0".to_owned(), String::new());
+        for i in 1..=16 {
+            attrs.insert(format!("data-{i}"), format!("attr(data-{})", i - 1));
+        }
+        let no_custom = |_: &str| None;
+        let attr = |name: &str| attrs.get(name).map(String::as_str);
+        let sources = sources(&no_custom, &attr);
+        let limits = StyleLimits {
+            max_var_bytes: 64,
+            ..StyleLimits::default()
+        };
+        let got = substitute_with_limit("attr(data-16)", &sources, &limits);
+        assert_eq!(got, Ok(("\"attr(data-15)\"".to_owned(), true)));
+    }
+
+    #[test]
+    fn nested_typed_attr_expansion_respects_output_limit() {
+        let mut attrs: FxHashMap<String, String> = FxHashMap::default();
+        attrs.insert("data-0".to_owned(), "x".to_owned());
+        for i in 1..=16 {
+            let prev = format!("attr(data-{} type(<custom-ident>+))", i - 1);
+            attrs.insert(format!("data-{i}"), format!("{prev} {prev}"));
+        }
+        let no_custom = |_: &str| None;
+        let attr = |name: &str| attrs.get(name).map(String::as_str);
+        let sources = sources(&no_custom, &attr);
+        let limits = StyleLimits {
+            max_var_bytes: 64,
+            ..StyleLimits::default()
+        };
+        let input = "attr(data-16 type(<custom-ident>+))";
+        let got = substitute_with_limit(input, &sources, &limits);
+        assert_eq!(got, Err(VarError::LimitExceeded));
+    }
+
+    #[test]
     fn substitution_separates_adjacent_tokens() {
         let map = lookup_of(&[("--v", "v"), ("--b", "10px"), ("--two", "2px")]);
         let lookup = |name: &str| map.get(name).copied();
@@ -1183,6 +1490,67 @@ mod tests {
     }
 
     #[test]
+    fn tainted_attr_rejects_unbalanced_url_parens() {
+        let no_custom = |_: &str| None;
+        let secret = "https://example.invalid/secret";
+        let attr = |name: &str| (name == "data-x").then_some(secret);
+        let sources = sources(&no_custom, &attr);
+        let limits = StyleLimits::default();
+        for input in [
+            r#"image-set(paint(a,"(")), attr(data-x) 1x )"#,
+            r#"image-set(paint(a,/*(*/)), attr(data-x) 1x )"#,
+            "url(attr(data-x))",
+        ] {
+            let got = substitute_with_limit(input, &sources, &limits);
+            assert_eq!(got, Err(VarError::Malformed), "{input}");
+        }
+        let got = substitute_with_limit("paint(attr(data-x))", &sources, &limits);
+        assert_eq!(
+            got,
+            Ok((
+                r#"paint("https://example.invalid/secret")"#.to_owned(),
+                true
+            ))
+        );
+    }
+
+    #[test]
+    fn attr_type_validation_reduces_limits_by_var_depth() {
+        let limits = StyleLimits {
+            max_nesting_depth: 8,
+            max_var_depth: 8,
+            ..StyleLimits::default()
+        };
+        let custom = |_: &str| None;
+        let attr = |name: &str| (name == "data-x").then_some("calc(++++++1px)");
+        let sources = sources(&custom, &attr);
+        let input = format!(
+            "{}attr(data-x type(<length>)){}",
+            "var(--missing,".repeat(6),
+            ")".repeat(6)
+        );
+        let mut out = String::new();
+        let got = substitute_into_with_limit(&input, &sources, &limits, &mut out);
+        assert!(got.is_err(), "depth-6 var() + depth-6 calc(): {got:?}");
+    }
+
+    #[test]
+    fn tainted_fallback_after_missing_var_still_blocks_url() {
+        let limits = StyleLimits::default();
+        let pad = "a".repeat(64);
+        let prop = format!("{pad} attr(data-pad) var(--missing)");
+        let custom = |name: &str| (name == "--x").then_some(prop.as_str());
+        let attr = |name: &str| match name {
+            "data-pad" => Some("x"),
+            "data-secret" => Some("https://evil.co/x"),
+            _ => None,
+        };
+        let sources = sources(&custom, &attr);
+        let res = substitute_with_limit("var(--x, url(attr(data-secret)))", &sources, &limits);
+        assert_eq!(res, Err(VarError::Malformed));
+    }
+
+    #[test]
     fn large_expanded_values_are_kept() {
         let big = "x".repeat(1024 * 1024 + 8);
         let lookup = |name: &str| (name == "--big").then_some(big.as_str());
@@ -1204,16 +1572,43 @@ mod tests {
     }
 
     #[test]
-    fn nested_fallbacks_stay_within_output_limit() {
+    fn large_attr_values_within_the_output_limit_are_kept() {
         let limits = StyleLimits::default();
-        let lookup = |_: &str| None;
-        let src = Sources { custom: &lookup };
+        let no_custom = |_: &str| None;
+        let big_attr = "a".repeat(1_700_000);
+        let attr = |name: &str| (name == "data-x").then_some(big_attr.as_str());
+        let src = sources(&no_custom, &attr);
+        let got = substitute_with_limit("attr(data-x)", &src, &limits);
+        assert!(got.is_ok(), "1.7 MiB attr() string failed: {got:?}");
+        let quoted = format!("\"{}\"", "a".repeat(450_000));
+        let attr2 = |name: &str| (name == "data-x").then_some(quoted.as_str());
+        let src2 = sources(&no_custom, &attr2);
+        let alts = (0..21)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let call = format!("attr(data-x type({alts} | <string>))");
+        let got2 = substitute_with_limit(&call, &src2, &limits);
+        assert!(got2.is_ok(), "450 KB typed attr() failed: {got2:?}");
+    }
+
+    #[test]
+    fn nested_fallbacks_and_large_attr_fallbacks_stay_within_output_limit() {
+        let limits = StyleLimits::default();
+        let no_custom = |_: &str| None;
+        let no_attr = |_: &str| None;
+        let src = sources(&no_custom, &no_attr);
         let mut input = format!("\"{}\"", "a".repeat(600_000));
         for level in (1..=7).rev() {
             input = format!("var(--m{level}, {input})");
         }
         let got = substitute_with_limit(&input, &src, &limits);
         assert!(got.is_ok(), "nested fallback failed: {got:?}");
+        let big_attr = "x".repeat(9_000_000);
+        let attr = |name: &str| (name == "data-big").then_some(big_attr.as_str());
+        let src2 = sources(&no_custom, &attr);
+        let got2 = substitute_with_limit("attr(data-big type(<number>), 10px)", &src2, &limits);
+        assert_eq!(got2, Ok(("10px".to_owned(), false)));
     }
 
     #[test]
@@ -1248,5 +1643,60 @@ mod tests {
         let mut refs = Vec::new();
         collect_var_references("var(/*c*/ --x)", &mut refs);
         assert_eq!(refs, vec!["--x"]);
+    }
+
+    #[test]
+    fn fallback_rollback_drops_rolled_back_tainted_spans() {
+        let map = lookup_of(&[
+            ("--e", ""),
+            ("--t", "x"),
+            ("--a", "var(--t) var(--missing)"),
+            ("--u", "url(x)"),
+        ]);
+        let custom = |name: &str| map.get(name).copied();
+        let tainted = |name: &str| matches!(name, "--e" | "--t" | "--a" | "--u");
+        let sources = Sources {
+            custom: &custom,
+            attr: &NO_ATTR,
+            custom_tainted: &tainted,
+        };
+        let limits = StyleLimits::default();
+        assert_eq!(
+            substitute_with_limit("var(--e)var(--a, url(clean))", &sources, &limits),
+            Ok(("url(clean)".to_owned(), true))
+        );
+        assert_eq!(
+            substitute_with_limit("var(--u)", &sources, &limits),
+            Err(VarError::Malformed)
+        );
+    }
+
+    #[test]
+    fn nested_tainted_spans_still_block_leading_url() {
+        let map = lookup_of(&[
+            ("--a", "url(https://evil.example/x) var(--b)"),
+            ("--b", "y"),
+        ]);
+        let custom = |name: &str| map.get(name).copied();
+        let tainted = |name: &str| matches!(name, "--a" | "--b");
+        let s = Sources {
+            custom: &custom,
+            attr: &NO_ATTR,
+            custom_tainted: &tainted,
+        };
+        assert_eq!(
+            substitute_with_limit("var(--a)", &s, &StyleLimits::default()),
+            Err(VarError::Malformed)
+        );
+        let clean = |_: &str| false;
+        let ok = Sources {
+            custom: &custom,
+            attr: &NO_ATTR,
+            custom_tainted: &clean,
+        };
+        assert_eq!(
+            substitute_with_limit("var(--a)", &ok, &StyleLimits::default()),
+            Ok(("url(https://evil.example/x) y".to_owned(), false))
+        );
     }
 }

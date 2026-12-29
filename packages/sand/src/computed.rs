@@ -102,18 +102,24 @@ struct CustomPropView {
     slots: Vec<(u32, u32)>,
 }
 
+/// Taint bit of a packed view slot; atoms stay below it like `CUSTOM_TAINT`.
+const VIEW_TAINT: u32 = 1 << 31;
+
 /// Pack a view slot value: zero is no value, else the atom index plus one.
 #[inline]
-fn pack_view_value(value: Option<AtomId>) -> u32 {
+fn pack_view_value(value: Option<AtomId>, taint: bool) -> u32 {
     match value {
-        Some(atom) => atom.as_u32() + 1,
+        Some(atom) => {
+            let bit = if taint { VIEW_TAINT } else { 0 };
+            (atom.as_u32() + 1) | bit
+        }
         None => 0,
     }
 }
 
 #[inline]
 fn unpack_view_value(packed: u32) -> Option<AtomId> {
-    match packed {
+    match packed & !VIEW_TAINT {
         0 => None,
         other => Some(AtomId(other - 1)),
     }
@@ -135,6 +141,11 @@ impl CustomPropView {
         self.get_packed(id, name).map(unpack_view_value)
     }
 
+    fn get_entry(&self, id: CustomPropsId, name: AtomId) -> Option<(Option<AtomId>, bool)> {
+        let packed = self.get_packed(id, name)?;
+        Some((unpack_view_value(packed), packed & VIEW_TAINT != 0))
+    }
+
     fn restart(&mut self, head: CustomPropsId) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -153,9 +164,9 @@ impl CustomPropView {
     }
 
     /// Record an inherited link; links nearer the head were recorded first and win.
-    fn fill(&mut self, name: AtomId, value: Option<AtomId>) {
+    fn fill(&mut self, name: AtomId, value: Option<AtomId>, taint: bool) {
         let epoch = self.epoch;
-        let packed = pack_view_value(value);
+        let packed = pack_view_value(value, taint);
         let slot = self.slot(name);
         if slot.0 != epoch {
             *slot = (epoch, packed);
@@ -168,11 +179,12 @@ impl CustomPropView {
         id: CustomPropsId,
         name: AtomId,
         value: Option<AtomId>,
+        taint: bool,
     ) {
         if self.epoch == 0 || self.head != parent {
             return;
         }
-        *self.slot(name) = (self.epoch, pack_view_value(value));
+        *self.slot(name) = (self.epoch, pack_view_value(value, taint));
         self.head = id;
     }
 }
@@ -566,6 +578,7 @@ pub struct StylePool {
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
     custom_prop_values: LazyAtomTable,
+    has_taint: bool,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
     retained_limit: usize,
@@ -605,6 +618,7 @@ impl StylePool {
             paints: InheritedInterner::with_initial_lazy(&INITIAL_PAINT),
             custom_props: Interner::with_initial_lazy(&INITIAL_CUSTOM_PROP),
             custom_prop_values: LazyAtomTable::default(),
+            has_taint: false,
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
             custom_prop_view: CustomPropView::default(),
             retained_limit: RETAINED_POOL_FLOOR,
@@ -866,16 +880,32 @@ impl StylePool {
         name: AtomId,
         value: impl AsRef<str>,
     ) -> CustomPropsId {
+        self.set_custom_prop_tainted(parent, name, value, false)
+    }
+
+    /// Set a custom property value and its attr() taint bit.
+    pub(crate) fn set_custom_prop_tainted(
+        &mut self,
+        parent: CustomPropsId,
+        name: AtomId,
+        value: impl AsRef<str>,
+        taint: bool,
+    ) -> CustomPropsId {
         let value = value.as_ref();
         let viewed = self.custom_prop_view.get(parent, name);
-        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value)) {
+        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value))
+            && self.custom_prop_tainted(parent, name) == taint
+        {
             return parent;
         }
         let value_id = self.custom_prop_values.intern(value);
-        if viewed.is_none() && self.custom_prop_atom(parent, name) == Some(value_id) {
+        if viewed.is_none()
+            && self.custom_prop_atom(parent, name) == Some(value_id)
+            && self.custom_prop_tainted(parent, name) == taint
+        {
             return parent;
         }
-        self.push_custom_prop(parent, name, Some(value_id))
+        self.push_custom_prop(parent, name, Some(value_id), taint)
     }
 
     /// Total UTF-8 bytes of distinct custom property values interned for the document.
@@ -935,13 +965,16 @@ impl StylePool {
         parent: CustomPropsId,
         name: AtomId,
         value: impl AsRef<str>,
+        taint: bool,
     ) -> CustomPropsId {
         let value = value.as_ref();
         let viewed = self.custom_prop_view.get(parent, name);
-        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value)) {
+        if viewed.is_some_and(|current| self.custom_prop_value(current) == Some(value))
+            && self.custom_prop_tainted(parent, name) == taint
+        {
             return parent;
         }
-        self.set_custom_prop(parent, name, value)
+        self.set_custom_prop_tainted(parent, name, value, taint)
     }
 
     /// Set a custom property whose value is already interned as `value_id`.
@@ -952,13 +985,18 @@ impl StylePool {
         value_id: AtomId,
     ) -> CustomPropsId {
         let viewed = self.custom_prop_view.get(parent, name);
-        if viewed.is_some_and(|current| current == Some(value_id)) {
+        if viewed.is_some_and(|current| current == Some(value_id))
+            && !self.custom_prop_tainted(parent, name)
+        {
             return parent;
         }
-        if viewed.is_none() && self.custom_prop_atom(parent, name) == Some(value_id) {
+        if viewed.is_none()
+            && self.custom_prop_atom(parent, name) == Some(value_id)
+            && !self.custom_prop_tainted(parent, name)
+        {
             return parent;
         }
-        self.push_custom_prop(parent, name, Some(value_id))
+        self.push_custom_prop(parent, name, Some(value_id), false)
     }
 
     /// Intern a new custom property link, cache it, and advance the view.
@@ -967,13 +1005,20 @@ impl StylePool {
         parent: CustomPropsId,
         name: AtomId,
         value: Option<AtomId>,
+        taint: bool,
     ) -> CustomPropsId {
+        let bit = if taint { types::CUSTOM_TAINT } else { 0 };
+        let encoded = value.map(|atom| AtomId(atom.0 | bit));
+        if taint {
+            self.has_taint = true;
+        }
         let id = self.custom_props.intern_ref(&CustomPropsEntry {
             parent,
             name,
-            value,
+            value: encoded,
         });
-        self.custom_prop_view.advance(parent, id, name, value);
+        self.custom_prop_view
+            .advance(parent, id, name, value, taint);
         id
     }
 
@@ -982,7 +1027,7 @@ impl StylePool {
         if self.custom_prop_atom(parent, name).is_none() {
             return parent;
         }
-        self.push_custom_prop(parent, name, None)
+        self.push_custom_prop(parent, name, None, false)
     }
 
     /// Prepare for setting many properties on `id`, so that each one does not walk the chain.
@@ -995,7 +1040,7 @@ impl StylePool {
         let mut current = id;
         while current.0 != 0 {
             let entry = self.custom_props.get(current);
-            view.fill(entry.name, entry.value);
+            view.fill(entry.name, entry.atom(), entry.tainted());
             current = entry.parent;
         }
     }
@@ -1012,15 +1057,20 @@ impl StylePool {
 
     /// Value atom of a custom property at `id`, for callers that compare ids.
     pub(crate) fn custom_prop_atom(&self, id: CustomPropsId, name: AtomId) -> Option<AtomId> {
-        self.lookup_custom_prop(id, name)
+        self.lookup_custom_prop(id, name).0
     }
 
-    /// Value from the view, checkpoint, or chain walk.
-    fn lookup_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<AtomId> {
+    /// True when the custom property at `id` carries an attr() taint bit.
+    pub(crate) fn custom_prop_tainted(&self, id: CustomPropsId, name: AtomId) -> bool {
+        self.has_taint && self.lookup_custom_prop(id, name).1
+    }
+
+    /// Value and taint from the view, checkpoint, or chain walk.
+    fn lookup_custom_prop(&self, id: CustomPropsId, name: AtomId) -> (Option<AtomId>, bool) {
         if id.0 == 0 {
-            return None;
+            return (None, false);
         }
-        if let Some(entry) = self.custom_prop_view.get(id, name) {
+        if let Some(entry) = self.custom_prop_view.get_entry(id, name) {
             return entry;
         }
         let items = self.custom_props.items.as_slice();
@@ -1038,8 +1088,10 @@ impl StylePool {
                 crate::test_support::bump_work(1);
                 if use_cp {
                     if let Some(&entry_id) = index.checkpoints.get(&(current, name)) {
-                        let entry = items.get(entry_id.index())?;
-                        return entry.value;
+                        let Some(entry) = items.get(entry_id.index()) else {
+                            return (None, false);
+                        };
+                        return (entry.atom(), entry.tainted());
                     }
                     if at_head
                         && index
@@ -1047,13 +1099,15 @@ impl StylePool {
                             .get(&(current, AtomId::EMPTY))
                             .is_some_and(|base| base.0 == 0)
                     {
-                        return None;
+                        return (None, false);
                     }
                 }
                 at_head = false;
-                let entry = items.get(current.index())?;
+                let Some(entry) = items.get(current.index()) else {
+                    return (None, false);
+                };
                 if entry.name == name {
-                    return entry.value;
+                    return (entry.atom(), entry.tainted());
                 }
                 current = entry.parent;
                 steps += 1;
@@ -1068,20 +1122,31 @@ impl StylePool {
             && self.note_deep_walk(id)
             && self.build_prop_checkpoint(id)
         {
-            let entry_id = self.checkpoint_entry(id, name)?;
-            let entry = items.get(entry_id.index())?;
-            return entry.value;
+            let Some(entry_id) = self.checkpoint_entry(id, name) else {
+                return (None, false);
+            };
+            let Some(entry) = items.get(entry_id.index()) else {
+                return (None, false);
+            };
+            return (entry.atom(), entry.tainted());
         }
         while current.0 != 0 {
             #[cfg(test)]
             crate::test_support::bump_work(1);
-            let entry = items.get(current.index())?;
+            let Some(entry) = items.get(current.index()) else {
+                return (None, false);
+            };
             if entry.name == name {
-                return entry.value;
+                return (entry.atom(), entry.tainted());
             }
             current = entry.parent;
         }
-        None
+        (None, false)
+    }
+
+    /// True when any stored custom property value is attr-tainted.
+    pub(crate) fn has_custom_taint(&self) -> bool {
+        self.has_taint
     }
 
     fn checkpoint_entry(&self, id: CustomPropsId, name: AtomId) -> Option<CustomPropsId> {
@@ -1436,6 +1501,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_prop_tainted_matches_the_value_lookup() {
+        let mut pool = StylePool::new();
+        let (a, b) = (pool.intern_atom("--a"), pool.intern_atom("--b"));
+        let base = pool.set_custom_prop_tainted(CustomPropsId(0), a, "red", true);
+        let head = pool.set_custom_prop(base, b, "blue");
+        assert!(pool.custom_prop_tainted(base, a));
+        assert!(!pool.custom_prop_tainted(head, b));
+        let shadow = pool.set_custom_prop(head, a, "green");
+        assert!(!pool.custom_prop_tainted(shadow, a));
+        pool.open_custom_prop_view(head);
+        assert!(pool.custom_prop_tainted(head, a));
+        assert!(!pool.custom_prop_tainted(head, b));
+        let mut deep = head;
+        for _ in 0..80 {
+            deep = pool.set_custom_prop(deep, b, "blue");
+        }
+        pool.open_custom_prop_view(CustomPropsId(0));
+        assert!(pool.custom_prop_atom(deep, a).is_some());
+        assert!(pool.custom_prop_atom(deep, a).is_some());
+        assert!(pool.custom_prop_tainted(deep, a));
     }
 
     #[test]

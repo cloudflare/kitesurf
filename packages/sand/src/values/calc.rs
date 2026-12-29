@@ -714,6 +714,11 @@ ci_lookup!(
     ]
 );
 
+/// True for a length unit accepted by `attr()`.
+pub(crate) fn is_length_unit(s: &str) -> bool {
+    parse_unit(s).is_some()
+}
+
 #[inline]
 fn zoom_value(value: f64, ctx: &EvalContext) -> f64 {
     if ctx.zoom == 1.0 {

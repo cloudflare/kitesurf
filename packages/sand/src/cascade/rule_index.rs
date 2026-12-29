@@ -164,11 +164,22 @@ pub struct CustomNameSink<'a> {
     names: &'a mut Vec<TextSpan>,
     arena: &'a mut String,
     base: u32,
+    /// Whether the declarations may call attr(); without calls there is no grammar to check.
+    pub(crate) may_call_attr: bool,
 }
 
 impl<'a> CustomNameSink<'a> {
     pub(crate) fn new(names: &'a mut Vec<TextSpan>, base: u32, arena: &'a mut String) -> Self {
-        Self { names, arena, base }
+        Self {
+            names,
+            arena,
+            base,
+            may_call_attr: true,
+        }
+    }
+
+    fn has_valid_attr_calls(&self, value: &str) -> bool {
+        !self.may_call_attr || crate::values::attr::validate_calls(value)
     }
 
     /// Stores declaration value text; `None` when the arena is full.
@@ -282,6 +293,7 @@ impl RuleMeta {
     pub const NONE: u32 = u32::MAX;
     const HAS_CONTENT_DECL: u8 = 1 << 0;
     const IS_TRIVIAL_SINGLE: u8 = 1 << 1;
+    const READS_ATTR: u8 = 1 << 2;
     const USES_SCOPE: u8 = 1 << 3;
 
     /// Lazily compiled declaration span as `(sheet, start, end)`.
@@ -305,8 +317,16 @@ impl RuleMeta {
         self.flags & Self::IS_TRIVIAL_SINGLE != 0
     }
 
+    pub fn reads_attr(&self) -> bool {
+        self.flags & Self::READS_ATTR != 0
+    }
+
     pub(crate) fn uses_scope(&self) -> bool {
         self.flags & Self::USES_SCOPE != 0
+    }
+
+    pub(crate) fn mark_reads_attr(&mut self) {
+        self.flags |= Self::READS_ATTR;
     }
 }
 
@@ -711,6 +731,10 @@ pub struct RuleIndex {
     /// Token scratch reused while lazily compiling declaration blocks.
     decl_tokens: RefCell<Vec<Token>>,
     pub referenced_attrs: TextSet<String>,
+    /// Attribute names read by attr() in declarations, lowercased and deduplicated.
+    pub decl_attr_names: Vec<String>,
+    /// Whether any declaration calls attr(), so sharing keys read those attributes.
+    pub has_attr_decls: bool,
     /// Per-atom `ATOM_FLAG_*` bits indexed by `AtomId`, dense and flat.
     pub(crate) atom_flags: Vec<u16>,
     /// OR of every flag bit ever set in `atom_flags`, for O(1) emptiness checks.
@@ -760,6 +784,7 @@ impl RuleIndex {
         self.scope_buckets.shrink_to_fit();
         self.attr_predicates.shrink_to_fit();
         self.referenced_attrs.shrink_to_fit();
+        self.decl_attr_names.shrink_to_fit();
         self.atom_flags.shrink_to_fit();
         self.attr_tests.shrink_to_fit();
         self.structural_tags.shrink_to_fit();
@@ -993,6 +1018,14 @@ impl RuleIndex {
             for name in ["dir", "value", "type"] {
                 set.add_attr_scope(name, document);
             }
+        }
+        let attr = InvalidationScope {
+            self_dirty: true,
+            descendants: true,
+            ..InvalidationScope::default()
+        };
+        for name in &self.decl_attr_names {
+            set.add_attr_scope(name, attr);
         }
         set
     }
@@ -1293,6 +1326,7 @@ fn build_rule_index_dyn(
         decl_tokens: Vec::new(),
         namespaces: NamespaceMap::default(),
         raw_decl_dedup: Vec::new(),
+        raw_reads_attr: false,
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
     for sheet in author_sheets {
@@ -1325,7 +1359,11 @@ fn push_decl(
 ) {
     #[cfg(test)]
     crate::test_support::bump_work(1);
+    // A grammar error in attr() drops the declaration here, so an earlier one wins.
     let compiled = compile_value(property, value, limits);
+    if matches!(compiled, CompiledValue::Raw) && !sink.has_valid_attr_calls(value) {
+        return;
+    }
     let value = if compiled_needs_raw_value(property, compiled) {
         let Some(span) = sink.store(value) else {
             return;
@@ -1353,6 +1391,9 @@ fn push_pending_decls(
     important: bool,
     sink: &mut CustomNameSink<'_>,
 ) {
+    if !sink.has_valid_attr_calls(value) {
+        return;
+    }
     let Some(span) = sink.store(value) else {
         return;
     };
@@ -1574,7 +1615,10 @@ fn substitution_at(bytes: &[u8], paren: usize) -> bool {
         return false;
     }
     let name = &bytes[paren - 3..paren];
-    name.eq_ignore_ascii_case(b"var") || name.eq_ignore_ascii_case(b"env")
+    if name.eq_ignore_ascii_case(b"var") || name.eq_ignore_ascii_case(b"env") {
+        return true;
+    }
+    paren >= 4 && (bytes[paren - 4] | 0x20) == b'a' && name.eq_ignore_ascii_case(b"ttr")
 }
 
 #[cfg(test)]
@@ -1742,6 +1786,8 @@ struct Builder<'a> {
     namespaces: NamespaceMap,
     /// Direct-mapped cache of shared declaration blocks; dropped when the builder ends.
     raw_decl_dedup: Vec<(u64, u32, u32)>,
+    /// Whether the block last passed to `push_raw_decl` calls attr().
+    raw_reads_attr: bool,
 }
 
 /// Fixed slot count of `Builder::raw_decl_dedup`; 64 KB peak, allocated on first use.
@@ -1942,6 +1988,7 @@ impl Builder<'_> {
                     // A property name never calls sibling-index() or sibling-count().
                     let funcs = scan_decl_funcs(value);
                     sibling_func |= funcs.sibling;
+                    custom.may_call_attr = funcs.attr;
                     expand_raw_decl_into(
                         name,
                         value,
@@ -1957,6 +2004,7 @@ impl Builder<'_> {
             }
             DeclBlock::Text(text) => {
                 let funcs = scan_decl_funcs(text);
+                custom.may_call_attr = funcs.attr;
                 parse_decl_block(
                     text,
                     limits,
@@ -2439,6 +2487,8 @@ impl Builder<'_> {
         if let Some(&(cached_hash, start, end)) = self.raw_decl_dedup.get(slot) {
             let existing = self.index.lazy_decl_arena.get(start as usize..end as usize);
             if cached_hash == hash && existing == Some(decl_text) {
+                // First insert already scanned this text and recorded its attr() names.
+                self.raw_reads_attr = crate::values::attr::contains_call(decl_text);
                 return Some((0, start, end));
             }
         }
@@ -2452,6 +2502,10 @@ impl Builder<'_> {
         }
         let funcs = scan_decl_funcs(decl_text);
         self.index.has_sibling_func |= funcs.sibling;
+        self.raw_reads_attr = funcs.attr;
+        if funcs.attr {
+            crate::values::attr::append_names(decl_text, &mut self.index.decl_attr_names);
+        }
         Some((0, start, end))
     }
 
@@ -2718,12 +2772,16 @@ impl Builder<'_> {
         self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
+        let reads_attr = self.note_decl_attrs(range, raw);
         for selector in list.drain(..) {
             #[cfg(test)]
             crate::test_support::bump_work(1);
             let ancestor_mask = ancestor_mask(&selector.ops);
             let requires_state = rightmost_compound_state(&selector.ops);
-            let (rule, meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
+            let (rule, mut meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
+            if reads_attr {
+                meta.mark_reads_attr();
+            }
             let idx = self.index.rules.len() as u32;
             self.index
                 .rule_filters
@@ -2735,6 +2793,28 @@ impl Builder<'_> {
             self.bucket_at(idx);
         }
         self.selector_scratch = list;
+    }
+
+    /// Records the attr() names a rule's declarations read; true when they call attr().
+    fn note_decl_attrs(&mut self, range: (u32, u32), raw: Option<(u16, u32, u32)>) -> bool {
+        if raw.is_some() {
+            return self.raw_reads_attr;
+        }
+        let lo = range.0 as usize;
+        let hi = lo.saturating_add(range.1 as usize);
+        let mut calls = false;
+        for decl in self.index.decls.get(lo..hi).unwrap_or(&[]) {
+            if !matches!(decl.compiled, CompiledValue::Raw) {
+                continue;
+            }
+            if let Some(value) = decl.value.get(&self.index.decl_arena) {
+                if crate::values::attr::contains_call(value) {
+                    calls = true;
+                    crate::values::attr::append_names(value, &mut self.index.decl_attr_names);
+                }
+            }
+        }
+        calls
     }
 
     #[inline(never)]
@@ -3331,6 +3411,13 @@ impl Builder<'_> {
         index.feature_set_enabled = presence.is_none();
         index.has_non_inherited_inherit_keyword =
             scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
+        for name in &mut index.decl_attr_names {
+            name.make_ascii_lowercase();
+        }
+        index.decl_attr_names.sort_unstable();
+        index.decl_attr_names.dedup();
+        index.has_attr_decls = !index.decl_attr_names.is_empty()
+            || index.rule_meta.iter().any(|meta| meta.reads_attr());
         index.shrink_to_fit();
     }
 }
@@ -3372,6 +3459,7 @@ fn scan_non_inherited_inherit(
             let mut names = Vec::new();
             let mut arena = String::new();
             let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
+            custom.may_call_attr = meta.reads_attr();
             let mut out = Vec::new();
             parse_decl_block(text, limits, tokens, scratch, &mut out, &mut custom);
             #[cfg(test)]

@@ -11,6 +11,7 @@ pub mod atom;
 pub mod cascade;
 pub mod computed;
 pub mod conditional;
+pub mod cssom;
 pub mod dom;
 #[cfg(test)]
 mod fuzz;

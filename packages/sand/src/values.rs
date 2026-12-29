@@ -4,6 +4,7 @@
 
 //! CSS Values 4: colors, lengths, calc() math, and var() substitution.
 
+pub mod attr;
 pub mod calc;
 pub mod color;
 mod named_colors;
