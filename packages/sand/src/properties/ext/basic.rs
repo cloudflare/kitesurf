@@ -109,6 +109,12 @@ mod tests {
             ("color: rgba(0, 0, 0, 0.293)", "rgba(0, 0, 0, 0.293)"),
             ("color: rgba(0, 0, 0, 0.5)", "rgba(0, 0, 0, 0.5)"),
             ("color: rgba(0, 0, 0, 0.294)", "rgba(0, 0, 0, 0.294)"),
+            (
+                "background-color: color(display-p3 1 0 0)",
+                "color(display-p3 1 0 0)",
+            ),
+            ("color: oklch(0.6 0.2 120)", "oklch(0.6 0.2 120)"),
+            ("color: alpha(from red / none)", "color(srgb 1 0 0 / none)"),
         ] {
             let prop = decl.split(':').next().unwrap_or_default();
             let (styles, parent, _) = resolve_two(&format!(".parent {{ {decl} }}"));
@@ -332,25 +338,30 @@ mod tests {
 
     #[test]
     fn wide_gamut_color_serializes_and_inherits() {
-        let (styles, parent, child) = resolve_two(".parent { color: rgb(none 0 0); }");
+        let (styles, parent, child) = resolve_two(".parent { color: color(srgb 0.1 0.1 0.1); }");
         assert_eq!(
             serialized(&styles, parent, "color").as_deref(),
-            Some("color(srgb none 0 0)")
+            Some("color(srgb 0.1 0.1 0.1)")
         );
         assert_eq!(
             serialized(&styles, parent, "caret-color").as_deref(),
-            Some("color(srgb none 0 0)")
+            Some("color(srgb 0.1 0.1 0.1)")
         );
         assert_eq!(
             serialized(&styles, parent, "column-rule-color").as_deref(),
-            Some("color(srgb none 0 0)")
+            Some("color(srgb 0.1 0.1 0.1)")
         );
         assert_eq!(
             serialized(&styles, child, "color").as_deref(),
-            Some("color(srgb none 0 0)")
+            Some("color(srgb 0.1 0.1 0.1)")
+        );
+        let (styles, parent, _) = resolve_two(".parent { color: alpha(from red / 0.5); }");
+        assert_eq!(
+            serialized(&styles, parent, "color").as_deref(),
+            Some("color(srgb 1 0 0 / 0.5)")
         );
         let (styles, parent, child) =
-            resolve_two(".parent { color: rgb(none 0 0 / 0.5); } .child { color: blue; }");
+            resolve_two(".parent { color: color(srgb 1 0 0 / 0.5); } .child { color: blue; }");
         let parent_paint = styles
             .pool
             .paint(styles.pool.get(styles.style_for(parent.as_usize())).paint);
@@ -361,7 +372,7 @@ mod tests {
         assert!(!child_paint.color.is_full());
         assert_eq!(
             serialized(&styles, parent, "color").as_deref(),
-            Some("color(srgb none 0 0 / 0.5)")
+            Some("color(srgb 1 0 0 / 0.5)")
         );
         assert_eq!(
             serialized(&styles, child, "color").as_deref(),

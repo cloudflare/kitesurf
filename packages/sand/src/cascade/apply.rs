@@ -298,6 +298,8 @@ struct ApplyState<'s> {
     early_seen: u8,
     /// The element's own `color`, for nested `currentcolor` expressions.
     current_color: ColorRef,
+    /// True once a `color` winner has been applied to this element.
+    color_settled: bool,
 }
 
 impl<'s> ApplyState<'s> {
@@ -341,6 +343,7 @@ impl<'s> ApplyState<'s> {
             effective_zoom,
             early_seen: 0,
             current_color,
+            color_settled: false,
         }
     }
 
@@ -919,6 +922,7 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
     let entries = ctx.set.entries;
     let mut seen = [0u64; SEEN_WORD_COUNT];
     let mut border_unseen = 0u64;
+    let mut deferred: Option<Vec<(WinnerEntry, PropertyId)>> = None;
     // Writing mode and direction are settled by the early pass, so hoist them.
     let writing_mode = ctx.state.box_style.writing_mode;
     let direction = ctx.state.box_style.direction;
@@ -952,8 +956,11 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
             continue;
         }
         let compiled = entry.compiled;
+        let mut pending_current = false;
         let applied = if matches!(compiled, Raw | RawNoVar | Wide(_)) {
-            ctx.apply_cold(entry, physical, border_unseen)
+            let ok = ctx.apply_cold(entry, physical, border_unseen);
+            pending_current = ctx.pool.take_current_color_pending();
+            ok
         } else if apply_compiled::<ZOOMED>(
             &mut *ctx.state,
             physical,
@@ -963,7 +970,9 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
         ) {
             true
         } else {
-            ctx.apply_cold(entry, physical, border_unseen)
+            let ok = ctx.apply_cold(entry, physical, border_unseen);
+            pending_current = ctx.pool.take_current_color_pending();
+            ok
         };
         if !applied {
             if entry.border_image_reset {
@@ -971,10 +980,32 @@ fn apply_main_pass<'a, const ZOOMED: bool>(
             }
             continue;
         }
+        if pending_current && !ctx.state.color_settled {
+            deferred
+                .get_or_insert_with(Vec::new)
+                .push((*entry, physical));
+        }
         seen[slot] |= bit;
+    }
+    let color_settled = ctx.state.color_settled;
+    if let Some(deferred) = deferred.filter(|_| color_settled) {
+        reapply_deferred(&mut ctx, &deferred);
     }
     if ctx.state.specified_zoom != 1.0 {
         rescale_inherited_zoom_lengths(&mut *ctx.state, &seen, &mut *ctx.pool);
+    }
+}
+
+/// Re-apply colour properties that resolved nested `currentcolor` before `color` settled.
+#[cold]
+#[inline(never)]
+fn reapply_deferred<'x, 's, 'w, 'a>(
+    ctx: &mut MainPass<'x, 's, 'w, 'a>,
+    deferred: &[(WinnerEntry, PropertyId)],
+) {
+    for &(entry, physical) in deferred {
+        let _ = ctx.apply_cold(&entry, physical, 0);
+        let _ = ctx.pool.take_current_color_pending();
     }
 }
 
@@ -3346,6 +3377,7 @@ fn apply_compiled_color(
                 color
             };
             s.current_color = color;
+            s.color_settled = true;
             if s.paint_ref(pool).color == color {
                 return true;
             }
@@ -3887,6 +3919,7 @@ fn copy_paint(
         Color => {
             paint.color = p.color;
             s.current_color = p.color;
+            s.color_settled = true;
         }
         BackgroundColor => {
             s.bg_is_current = false;
@@ -4283,6 +4316,7 @@ fn apply_paint(
             match parse::resolve_current_color(v, env.dark_mode, parent_color, ctx, limits, pool) {
                 Some(color) => {
                     s.current_color = color;
+                    s.color_settled = true;
                     set_paint!(s, pool, color, color)
                 }
                 None => false,
@@ -4367,7 +4401,7 @@ fn apply_extras(
     match prop {
         Content => {
             let text = v.trim_ascii();
-            if !parse::is_valid_content(text, ctx, limits) {
+            if !parse::is_valid_content(text, ctx, limits, pool) {
                 return false;
             }
             let normalized = parse::serialize_content(text);
@@ -4408,7 +4442,7 @@ fn apply_extras(
             } else {
                 assign_some!(
                     s.effects_mut(pool).background_images,
-                    parse_background_images(v, ctx, env.dark_mode, limits)
+                    parse_background_images(v, ctx, env.dark_mode, limits, pool)
                 )
             }
         }
@@ -4764,6 +4798,8 @@ mod tests {
              initial-value: calc(sibling-index() * 1px) } \
              @property --red { syntax: \"<color>\"; inherits: false; initial-value: red } \
              @property --cur { syntax: \"<color>\"; inherits: false; initial-value: currentcolor } \
+             @property --ld { syntax: \"<color>\"; inherits: false; \
+             initial-value: light-dark(red, blue) } \
              div { color: red }",
         );
         assert_eq!(custom_prop(&styles, id, "--px"), Some("1px"));
@@ -4771,6 +4807,7 @@ mod tests {
         assert_eq!(custom_prop(&styles, id, "--ch"), None);
         assert_eq!(custom_prop(&styles, id, "--sib"), None);
         assert_eq!(custom_prop(&styles, id, "--cur"), Some("currentcolor"));
+        assert_eq!(custom_prop(&styles, id, "--ld"), Some("rgb(255, 0, 0)"));
     }
 
     #[test]
@@ -6263,6 +6300,27 @@ mod tests {
             .effects(paint.effects)
             .background_images
             .is_empty());
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = dom.create_element("div");
+        dom.set_attr(
+            node,
+            "style",
+            "color-scheme: dark; color: color-mix(in srgb, light-dark(white, black) 50%, red)",
+        );
+        dom.append_child(root, node);
+        let styles = resolve_document(
+            &dom,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &crate::limits::SandConfig::default(),
+            &[],
+        );
+        let b = *styles.pool.get(styles.style_for(node.as_usize()));
+        assert_eq!(
+            styles.pool.color_rgba8(styles.pool.paint(b.paint).color),
+            Rgba8::rgba(128, 0, 0, 255)
+        );
     }
 
     #[test]
@@ -7484,6 +7542,38 @@ mod tests {
         for raw in ["var(--m, a {b} c)", "var(--m, \"a{b}\")", "var(--m,)"] {
             assert!(run(raw), "{raw}");
         }
+    }
+
+    #[test]
+    fn deferred_currentcolor_does_not_reapply_without_settled_color() {
+        let mut dom = TestDom::new();
+        let node = dom.create_element("div");
+        dom.set_attr(
+            node,
+            "style",
+            "--c: color-mix(in srgb, currentcolor, rgb(255, 0, 0)); background-color: var(--c)",
+        );
+        dom.append_child(dom.root(), node);
+        let media = DefaultMediaEnv::default();
+        let config = crate::limits::SandConfig::default();
+        let index = crate::cascade::build_rule_index("", &[], &media, &config.limits);
+        let mut styles = crate::cascade::resolve_document_with_index(
+            &dom,
+            &index,
+            &media,
+            &DefaultFontMetrics,
+            &config,
+        );
+        let env = crate::cascade::resolve_env(&media, &DefaultFontMetrics);
+        styles.restyle_for_attr_change(&dom, &index, node, "style", env, &config.limits);
+        let id = styles.style_for(node.as_usize());
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "background-color")
+                .as_deref(),
+            Some("color(srgb 0.5 0 0)")
+        );
     }
 
     #[test]

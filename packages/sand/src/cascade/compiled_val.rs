@@ -115,6 +115,20 @@ fn compile_keyword_table(prop: PropertyId, text: &str) -> CompiledValue {
     found.unwrap_or(CompiledValue::Raw)
 }
 
+/// Case-insensitive substring test for a lowercase needle.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let need = needle.as_bytes();
+    if need.is_empty() {
+        return true;
+    }
+    if need.len() > hay.len() {
+        return false;
+    }
+    hay.windows(need.len())
+        .any(|window| window.eq_ignore_ascii_case(need))
+}
+
 fn trim_ascii_fast(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     if !bytes.is_empty() && bytes[0] > b' ' && bytes[bytes.len() - 1] > b' ' {
@@ -201,7 +215,7 @@ fn compile_content(trimmed: &str) -> CompiledValue {
 #[inline(never)]
 fn compile_color(text: &str, limits: &crate::limits::StyleLimits) -> CompiledValue {
     // An escape can hide a function name or a unit from the text scans here.
-    if !text.starts_with('#') && text.contains('\\') {
+    if !text.starts_with('#') && (text.contains('\\') || contains_ci(text, "light-dark(")) {
         return CompiledValue::Raw;
     }
     // Relative units are only valid inside a math function nested in the color function.
@@ -210,7 +224,7 @@ fn compile_color(text: &str, limits: &crate::limits::StyleLimits) -> CompiledVal
         return CompiledValue::Raw;
     }
     let eval = crate::values::calc::EvalContext::default();
-    let Some(spec) = crate::values::color::parse_specified_color(text, &eval, limits) else {
+    let Some(spec) = crate::values::color::parse_specified_color(text, false, &eval, limits) else {
         return CompiledValue::Raw;
     };
     match spec {
@@ -608,6 +622,7 @@ mod tests {
     fn escaped_values_are_not_precompiled() {
         use PropertyId as P;
         let cases = [
+            (P::Color, "light-dark(red, blue)", CompiledValue::RawNoVar),
             (P::Color, "light\\-dark(red, blue)", CompiledValue::RawNoVar),
             (
                 P::Color,
@@ -623,5 +638,13 @@ mod tests {
         for (prop, text, expected) in cases {
             assert_eq!(compile_value(prop, text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn contains_ci_handles_empty_and_ordinary_needles() {
+        assert!(contains_ci("anything", ""));
+        assert!(contains_ci("xLight-Dark(y", "light-dark("));
+        assert!(!contains_ci("abc", "abcd"));
+        assert!(!contains_ci("abc", "z"));
     }
 }

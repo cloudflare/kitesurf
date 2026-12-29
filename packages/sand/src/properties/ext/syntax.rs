@@ -947,7 +947,7 @@ fn parse_color(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) ->
 }
 
 #[inline(never)]
-fn parse_image(input: &mut Input<'_>, _pool: &mut StylePool, ctx: &ExtCtx<'_>) -> NodeResult {
+fn parse_image(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> NodeResult {
     let component = next_of(
         input,
         &[
@@ -956,7 +956,8 @@ fn parse_image(input: &mut Input<'_>, _pool: &mut StylePool, ctx: &ExtCtx<'_>) -
             ComponentKind::Function,
         ],
     )?;
-    let images = parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits)?;
+    let images =
+        parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits, pool)?;
     if images.len() != 1 {
         return None;
     }

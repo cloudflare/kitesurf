@@ -85,14 +85,15 @@ fn is_url_image_set(image: &BgImage, limits: &StyleLimits) -> bool {
 /// Stylo's CursorImage accepts only url() and image-set(), never gradients.
 fn parse_cursor_image_set(
     input: &mut Input<'_>,
-    _pool: &mut StylePool,
+    pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let component = input.peek()?;
     if component.kind() != ComponentKind::Function {
         return None;
     }
-    let images = parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits)?;
+    let images =
+        parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits, pool)?;
     let mut images = images.into_iter();
     let image = images.next()?;
     if images.next().is_some() || !is_url_image_set(&image, ctx.limits) {

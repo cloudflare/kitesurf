@@ -565,11 +565,11 @@ fn assert_styles_equal(
 const STRUCTURED_RULES: [&str; 8] = [
     ".card { --gap: 4px; --pad: var(--gap) var(--gap); --tog: ; --a: var(--b); --b: var(--a); padding: var(--pad); width: var(--a, 10px); }",
     ".card { width: calc(50% - min(10px, max(2px, 1em)) + clamp(1px, 2vw, 3rem)); height: round(nearest, 10px, 4px); }",
-    ".card { transform: translateX(sin(45deg) * 10px) rotate(calc(1turn / 8)); color: hsl(120 40% 50% / 0.8); background: rgb(10 20 30 / 40%); }",
+    ".card { transform: translateX(sin(45deg) * 10px) rotate(calc(1turn / 8)); color: color(display-p3 0.2 0.4 0.6 / 0.8); background: color-mix(in oklch, oklch(60% 0.2 40), white 30%); }",
     ".card { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 0 3px red; text-shadow: 1px 1px 2px blue; }",
     ".card { display: grid; gap: 2px 4px; }",
     ".card { display: flex; flex-flow: row wrap; place-items: center start; }",
-    ".card { & > .title { color: hsl(200 50% 40%); } &:hover { opacity: 0.5; } }",
+    ".card { & > .title { color: oklch(70% 0.1 200); } &:hover { opacity: 0.5; } }",
     ".card::before { content: \"x\"; color: rgb(1 2 3 / 50%); } .card::after { content: \"y\"; inset: 0; } .btn:hover { background: hsl(120deg 50% 50%); }",
 ];
 

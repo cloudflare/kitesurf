@@ -5122,10 +5122,13 @@ mod tests {
             "@supports {}background-image: ",
             "not (".repeat(120)
         ));
+        css.push_str(&"light-dark(".repeat(80));
         css.push_str("linear-gradient(");
+        css.push_str(&"color-mix(in oklab, ".repeat(30));
         css.push_str(&format!("red {}50%", "calc(".repeat(120)));
         css.push_str(&")".repeat(120));
-        css.push_str(", blue)");
+        css.push_str(&format!("{}, blue)", ", blue)".repeat(30)));
+        css.push_str(&", none)".repeat(80));
         css.push_str(&format!("{} {{ color: red; }}", ")".repeat(120)));
         css.push_str(&" }".repeat(500));
         let index = build_rule_index("", &[&css], &DefaultMediaEnv::default(), &limits);

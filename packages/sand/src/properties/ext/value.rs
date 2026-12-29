@@ -6,7 +6,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, StopPos};
+use crate::computed::bg_filters::{write_stop_color, BgImage, GradientStop, InterpMethod, StopPos};
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
 use crate::computed::types::{canon_f32, ColorRef, FieldOps, LengthPct};
 use crate::computed::StylePool;
@@ -259,7 +259,13 @@ fn write_stops(
     }
 }
 
-fn write_head(head: &mut String) {
+fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) {
+    if *interp != InterpMethod::default_for(stops) {
+        if !head.is_empty() {
+            head.push(' ');
+        }
+        interp.write(head);
+    }
     if !head.is_empty() {
         head.push_str(", ");
     }
@@ -278,13 +284,14 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             dir,
             stops,
             repeating,
+            interp,
         } => {
             write_gradient_prefix("linear", *repeating, out);
             let mut head = String::new();
             if !dir.is_default() {
                 dir.write(&mut head);
             }
-            write_head(&mut head);
+            write_head(&mut head, interp, stops);
             out.push_str(&head);
             write_stops(stops, pool, current, out);
             out.push(')');
@@ -293,10 +300,11 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             prelude,
             stops,
             repeating,
+            interp,
         } => {
             write_gradient_prefix("radial", *repeating, out);
             let mut head = prelude.clone();
-            write_head(&mut head);
+            write_head(&mut head, interp, stops);
             out.push_str(&head);
             write_stops(stops, pool, current, out);
             out.push(')');
@@ -306,6 +314,7 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
             pos,
             stops,
             repeating,
+            interp,
         } => {
             write_gradient_prefix("conic", *repeating, out);
             let mut head = String::new();
@@ -320,7 +329,7 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<ColorRef>, out
                 }
                 head.push_str(pos);
             }
-            write_head(&mut head);
+            write_head(&mut head, interp, stops);
             out.push_str(&head);
             write_stops(stops, pool, current, out);
             out.push(')');

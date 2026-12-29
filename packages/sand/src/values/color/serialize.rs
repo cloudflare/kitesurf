@@ -241,6 +241,19 @@ pub(crate) fn write_color(c: &Color, out: &mut String) {
                 write_color(&c.convert(ColorSpace::Srgb), out);
             }
         }
+        ColorSpace::Oklab | ColorSpace::Lab | ColorSpace::Oklch | ColorSpace::Lch => {
+            let ok = matches!(c.space, ColorSpace::Oklab | ColorSpace::Oklch);
+            out.push_str(if ok { "ok" } else { "" });
+            let lab = matches!(c.space, ColorSpace::Oklab | ColorSpace::Lab);
+            out.push_str(if lab { "lab(" } else { "lch(" });
+            write_modern(out, c.c0());
+            out.push(' ');
+            write_modern(out, c.c1());
+            out.push(' ');
+            write_modern(out, c.c2());
+            write_alpha(out, c.alpha_opt(), false);
+            out.push(')');
+        }
         _ => {
             out.push_str("color(");
             out.push_str(c.space.name());

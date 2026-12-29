@@ -5,7 +5,7 @@
 //! CSSOM-style computed value serialization for StylePool entries.
 
 use crate::computed::bg_filters::{
-    write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, StopPos,
+    write_filter_list, write_stop_color, BgImage, FilterOp, GradientStop, InterpMethod, StopPos,
 };
 use crate::computed::shadows_transforms::{
     write_box_shadows, write_text_shadows, write_transform, TransformOp,
@@ -669,13 +669,14 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             dir,
             stops,
             repeating,
+            interp,
         } => {
             let prefix = pick_str(*repeating, "repeating-linear-gradient", "linear-gradient");
             let mut head = String::new();
             if !dir.is_default() {
                 dir.write(&mut head);
             }
-            write_head(&mut head);
+            write_head(&mut head, interp, stops);
             let mut out = String::from(prefix);
             out.push('(');
             out.push_str(&head);
@@ -687,10 +688,11 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             prelude,
             stops,
             repeating,
+            interp,
         } => {
             let prefix = pick_str(*repeating, "repeating-radial-gradient", "radial-gradient");
             let mut head = prelude.clone();
-            write_head(&mut head);
+            write_head(&mut head, interp, stops);
             let mut out = String::from(prefix);
             out.push('(');
             out.push_str(&head);
@@ -703,6 +705,7 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
             pos,
             stops,
             repeating,
+            interp,
         } => {
             let prefix = pick_str(*repeating, "repeating-conic-gradient", "conic-gradient");
             let mut head = String::new();
@@ -716,7 +719,7 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
                 }
                 head.push_str(pos);
             }
-            write_head(&mut head);
+            write_head(&mut head, interp, stops);
             let mut out = String::from(prefix);
             out.push('(');
             out.push_str(&head);
@@ -727,7 +730,13 @@ fn fmt_bg_image(image: &BgImage, current: ColorRef, pool: &StylePool) -> String 
     }
 }
 
-fn write_head(head: &mut String) {
+fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) {
+    if *interp != InterpMethod::default_for(stops) {
+        if !head.is_empty() {
+            head.push(' ');
+        }
+        interp.write(head);
+    }
     if !head.is_empty() {
         head.push_str(", ");
     }
@@ -948,10 +957,19 @@ pub(crate) fn fmt_color(color: Rgba8) -> String {
 /// Computed text of a `<color>` value, or None for keywords kept as written.
 pub(crate) fn fmt_computed_color(value: &str, limits: &StyleLimits) -> Option<String> {
     let eval = crate::values::calc::EvalContext::default();
-    let spec = crate::values::color::parse_specified_color(value, &eval, limits)?;
+    let spec = crate::values::color::parse_specified_color(value, false, &eval, limits)?;
     let mut out = String::new();
     match &spec {
         crate::values::color::SpecifiedColor::Absolute(color) => color.write(&mut out),
+        crate::values::color::SpecifiedColor::Expr(_) if !spec.uses_current_color() => spec
+            .resolve_with_palette(
+                crate::values::color::Color::BLACK,
+                false,
+                crate::values::color::Color::BLACK,
+                &eval,
+                limits,
+            )
+            .write(&mut out),
         _ => return None,
     }
     Some(out)

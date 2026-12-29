@@ -10,7 +10,7 @@ use super::shapes::{
     parse_px_nonneg_at_depth, parse_url, single_arg, split_tokens, RaySize, Sep,
 };
 use crate::cascade::apply::parse::resolve_color_ref;
-use crate::computed::types::{canon_f32, ColorRef, LengthPct};
+use crate::computed::types::{canon_f32, keyword_enum, ColorRef, LengthPct};
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::properties::ext::syntax::{closer_delim, opener_closer};
@@ -22,8 +22,8 @@ use crate::values::calc::{
 };
 use crate::values::color::serialize::push_f32_css;
 use crate::values::color::{
-    parse_color_at_depth, parse_specified_color_at_depth, Color, ColorValue, SpecifiedColor,
-    MAX_COLOR_DEPTH,
+    parse_color_at_depth, parse_specified_color_at_depth, Color, ColorSpace, ColorValue,
+    SpecifiedColor, MAX_COLOR_DEPTH,
 };
 
 fn wrapped(prefix: &str, body: &str, suffix: &str) -> String {
@@ -111,6 +111,45 @@ impl LineDir {
         }
     }
 }
+keyword_enum! {
+    HueMethod {
+        Shorter => "shorter", Longer => "longer", Increasing => "increasing",
+        Decreasing => "decreasing", Specified => "specified",
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InterpMethod {
+    pub space: ColorSpace,
+    pub hue: HueMethod,
+}
+impl InterpMethod {
+    pub fn default_for(stops: &[GradientStop]) -> Self {
+        let modern = stops.iter().any(|stop| match stop {
+            GradientStop::Stop {
+                color: Some(color), ..
+            } => !color.is_legacy_syntax(),
+            _ => false,
+        });
+        let space = if modern {
+            ColorSpace::Oklab
+        } else {
+            ColorSpace::Srgb
+        };
+        Self {
+            space,
+            hue: HueMethod::Shorter,
+        }
+    }
+    pub fn write(&self, out: &mut String) {
+        out.push_str("in ");
+        out.push_str(self.space.name());
+        if self.hue != HueMethod::Shorter {
+            out.push(' ');
+            out.push_str(self.hue.as_str());
+            out.push_str(" hue");
+        }
+    }
+}
 pub(crate) fn write_stop_color(
     color: Option<Color>,
     current: Option<ColorRef>,
@@ -135,17 +174,20 @@ pub enum BgImage {
         dir: LineDir,
         stops: Vec<GradientStop>,
         repeating: bool,
+        interp: InterpMethod,
     },
     RadialGradient {
         prelude: String,
         stops: Vec<GradientStop>,
         repeating: bool,
+        interp: InterpMethod,
     },
     ConicGradient {
         from_deg: f32,
         pos: String,
         stops: Vec<GradientStop>,
         repeating: bool,
+        interp: InterpMethod,
     },
 }
 #[cold]
@@ -358,13 +400,14 @@ pub fn parse_background_images(
     ctx: &EvalContext,
     dark_mode: bool,
     limits: &StyleLimits,
+    pool: &mut StylePool,
 ) -> Option<Vec<BgImage>> {
     let trimmed = input.trim_ascii();
     (!trimmed.is_empty()).then_some(())?;
     let env = Env(ctx, dark_mode, limits, 0);
     let mut images = Vec::new();
     for layer in split_tokens(trimmed, Sep::Comma, limits, false)? {
-        images.push(bg_layer(layer, &env, false)?);
+        images.push(bg_layer(layer, &env, false, pool)?);
     }
     Some(images)
 }
@@ -387,7 +430,7 @@ pub(crate) fn trim_unescaped_end(s: &str) -> &str {
 }
 #[cold]
 #[inline(never)]
-fn bg_layer(layer: &str, env: &Env, in_image_set: bool) -> Option<BgImage> {
+fn bg_layer(layer: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) -> Option<BgImage> {
     let max_depth = usize::from(env.2.max_nesting_depth).min(usize::from(MAX_COLOR_DEPTH));
     if usize::from(env.3) > max_depth {
         return None;
@@ -423,24 +466,24 @@ fn bg_layer(layer: &str, env: &Env, in_image_set: bool) -> Option<BgImage> {
             return None;
         };
         let deeper = Env(env.0, env.1, env.2, env.3.saturating_add(1));
-        let a = bg_layer(a, &deeper, in_image_set)?;
-        let _b = bg_layer(b, &deeper, in_image_set)?;
+        let a = bg_layer(a, &deeper, in_image_set, pool)?;
+        let _b = bg_layer(b, &deeper, in_image_set, pool)?;
         return Some(if env.1 { _b } else { a });
     }
     if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
         if in_image_set {
             return None;
         }
-        return parse_image_set(args, env, true);
+        return parse_image_set(args, env, true, pool);
     }
     if crate::ascii::eq_ci(name, "image") {
-        return parse_image_fn(args, env);
+        return parse_image_fn(args, env, pool);
     }
     let (repeating, base) = match strip_prefix_ci(name, "repeating-") {
         Some(rest) => (true, rest),
         None => (false, name),
     };
-    gradient(base, args, repeating, env)
+    gradient(base, args, repeating, env, pool)
 }
 fn has_res_unit(s: &str) -> bool {
     ["dppx", "dpi", "dpcm"].iter().any(|u| s.contains(u))
@@ -550,7 +593,7 @@ fn is_single_quoted_str(tok: &str, limits: &StyleLimits) -> bool {
                 && eof.kind == TokenKind::Eof)
     })
 }
-fn is_image_set_item_image(tok: &str, env: &Env, in_image_set: bool) -> bool {
+fn is_image_set_item_image(tok: &str, env: &Env, in_image_set: bool, pool: &mut StylePool) -> bool {
     if is_single_quoted_str(tok, env.2) || parse_url(tok).is_some() {
         return true;
     }
@@ -562,7 +605,7 @@ fn is_image_set_item_image(tok: &str, env: &Env, in_image_set: bool) -> bool {
             return false;
         }
     }
-    bg_layer(tok, env, in_image_set).is_some()
+    bg_layer(tok, env, in_image_set, pool).is_some()
 }
 fn is_type_fn(tok: &str, limits: &StyleLimits) -> bool {
     function(tok).is_some_and(|(n, a)| {
@@ -571,7 +614,12 @@ fn is_type_fn(tok: &str, limits: &StyleLimits) -> bool {
 }
 #[cold]
 #[inline(never)]
-fn parse_image_set(args: &str, env: &Env, in_image_set: bool) -> Option<BgImage> {
+fn parse_image_set(
+    args: &str,
+    env: &Env,
+    in_image_set: bool,
+    pool: &mut StylePool,
+) -> Option<BgImage> {
     let items = split_tokens(args, Sep::Comma, env.2, false)?;
     if items.is_empty() {
         return None;
@@ -585,7 +633,7 @@ fn parse_image_set(args: &str, env: &Env, in_image_set: bool) -> Option<BgImage>
         }
         let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
         let &first = toks.first()?;
-        if toks.len() > 3 || !is_image_set_item_image(first, &deeper, in_image_set) {
+        if toks.len() > 3 || !is_image_set_item_image(first, &deeper, in_image_set, pool) {
             return None;
         }
         if is_single_quoted_str(first, env.2) {
@@ -622,12 +670,12 @@ fn canon_resolution(tok: &str) -> String {
 }
 #[cold]
 #[inline(never)]
-fn image_color(token: &str, env: &Env) -> Option<ColorValue> {
-    parse_color_at_depth(token, env.0, env.2, env.3)
+fn image_color(token: &str, env: &Env, pool: &mut StylePool) -> Option<ColorValue> {
+    parse_color_at_depth(token, env.1, env.0, env.2, env.3, Some(pool))
 }
 #[cold]
 #[inline(never)]
-fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
+fn parse_image_fn(args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImage> {
     let parts = split_tokens(args, Sep::Comma, env.2, false)?;
     if parts.is_empty() {
         return None;
@@ -642,7 +690,7 @@ fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
         if !is_last {
             return None;
         }
-        if let ColorValue::Rgba(color) = image_color(trimmed, env)? {
+        if let ColorValue::Rgba(color) = image_color(trimmed, env, pool)? {
             single_color = Some(color).filter(|_| parts.len() == 1);
         }
     }
@@ -664,7 +712,7 @@ struct GradientHead {
     from_deg: f32,
     prelude: String,
 }
-type PrefixFn = fn(&str, &Env) -> Option<GradientHead>;
+type PrefixFn = fn(&str, &Env) -> Option<(GradientHead, Option<InterpMethod>)>;
 struct GradientSpec {
     name: &'static str,
     kind: GradientKind,
@@ -693,20 +741,27 @@ static GRADIENT_SPECS: [GradientSpec; 3] = [
 ];
 #[cold]
 #[inline(never)]
-fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImage> {
+fn gradient(
+    kind: &str,
+    args: &str,
+    repeating: bool,
+    env: &Env,
+    pool: &mut StylePool,
+) -> Option<BgImage> {
     let spec = GRADIENT_SPECS
         .iter()
         .find(|spec| crate::ascii::eq_ci(kind, spec.name))?;
     let parts = split_tokens(args, Sep::Comma, env.2, true)?;
     let first = *parts.first()?;
-    let (head, rest) = match (spec.prefix)(first, env) {
-        Some(head) => (head, parts.get(1..)?),
+    let (head, interp, rest) = match (spec.prefix)(first, env) {
+        Some((head, interp)) => (head, interp, parts.get(1..)?),
         None => (
             GradientHead {
                 dir: spec.default_dir,
                 from_deg: 0.0,
                 prelude: String::new(),
             },
+            None,
             parts.as_slice(),
         ),
     };
@@ -714,7 +769,8 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
         return None;
     }
     let conic = matches!(spec.kind, GradientKind::Conic);
-    let stops = gradient_items(rest, conic, env)?;
+    let stops = gradient_items(rest, conic, env, pool)?;
+    let interp = interp.unwrap_or_else(|| InterpMethod::default_for(&stops));
     let GradientHead {
         dir,
         from_deg,
@@ -725,24 +781,32 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
             dir,
             stops,
             repeating,
+            interp,
         },
         GradientKind::Radial => BgImage::RadialGradient {
             prelude,
             stops,
             repeating,
+            interp,
         },
         GradientKind::Conic => BgImage::ConicGradient {
             from_deg,
             pos: prelude,
             stops,
             repeating,
+            interp,
         },
     })
 }
 
 #[cold]
 #[inline(never)]
-fn gradient_items(parts: &[&str], conic: bool, env: &Env) -> Option<Vec<GradientStop>> {
+fn gradient_items(
+    parts: &[&str],
+    conic: bool,
+    env: &Env,
+    pool: &mut StylePool,
+) -> Option<Vec<GradientStop>> {
     let mut items = Vec::new();
     let mut seen_stop = false;
     for part in parts {
@@ -755,7 +819,7 @@ fn gradient_items(parts: &[&str], conic: bool, env: &Env) -> Option<Vec<Gradient
                 continue;
             }
         }
-        let color = stop_color(first, env)?;
+        let color = stop_color(first, env, pool)?;
         let position = match tokens.len() {
             1 => None,
             2 => Some(stop_position(tokens.get(1).copied()?, conic, env)?),
@@ -775,11 +839,19 @@ fn gradient_items(parts: &[&str], conic: bool, env: &Env) -> Option<Vec<Gradient
     }
     (seen_stop && !items.is_empty()).then_some(items)
 }
-fn stop_color(token: &str, env: &Env) -> Option<Option<Color>> {
+fn stop_color(token: &str, env: &Env, pool: &mut StylePool) -> Option<Option<Color>> {
     Some(
-        match parse_specified_color_at_depth(token, env.0, env.2, env.3)? {
+        match parse_specified_color_at_depth(token, env.1, env.0, env.2, env.3)? {
             SpecifiedColor::CurrentColor => None,
-            spec => Some(spec.resolve_with_palette(Color::BLACK, env.1, Color::BLACK)),
+            spec => {
+                let current = if spec.uses_current_color() {
+                    pool.note_current_color_pending();
+                    pool.color(env.0.current_color)
+                } else {
+                    Color::BLACK
+                };
+                Some(spec.resolve_with_palette(current, env.1, Color::BLACK, env.0, env.2))
+            }
         },
     )
 }
@@ -795,8 +867,45 @@ fn stop_position(token: &str, conic: bool, env: &Env) -> Option<StopPos> {
         _ => None,
     }
 }
-fn finish_prefix(tokens: &[&str], idx: usize, head: GradientHead) -> Option<GradientHead> {
-    (!tokens.is_empty() && idx == tokens.len()).then_some(head)
+#[cold]
+#[inline(never)]
+fn parse_interp(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
+    if !crate::ascii::eq_ci(tokens.get(*idx)?, "in") {
+        return None;
+    }
+    let space = ColorSpace::parse(tokens.get(*idx + 1)?)?;
+    let mut next = *idx + 2;
+    let mut hue = HueMethod::Shorter;
+    if space.is_polar() {
+        if let Some(method) = tokens.get(next).and_then(|t| HueMethod::parse(t)) {
+            if tok_is(tokens, next + 1, "hue") {
+                hue = method;
+                next += 2;
+            }
+        }
+    }
+    *idx = next;
+    Some(InterpMethod { space, hue })
+}
+fn interp_at(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
+    let start = *idx;
+    let result = parse_interp(tokens, idx);
+    if result.is_none() {
+        *idx = start;
+    }
+    result
+}
+fn finish_prefix(
+    tokens: &[&str],
+    mut idx: usize,
+    mut interp: Option<InterpMethod>,
+    has: bool,
+    head: GradientHead,
+) -> Option<(GradientHead, Option<InterpMethod>)> {
+    if has && interp.is_none() {
+        interp = interp_at(tokens, &mut idx);
+    }
+    (!tokens.is_empty() && idx == tokens.len()).then_some((head, interp))
 }
 fn append_at_position(tokens: &[&str], idx: &mut usize, env: &Env, prelude: &mut String) -> bool {
     let Some(next) = at_position_end(tokens, *idx, env) else {
@@ -819,9 +928,10 @@ fn append_at_position(tokens: &[&str], idx: &mut usize, env: &Env, prelude: &mut
 }
 #[cold]
 #[inline(never)]
-fn linear_prefix(part: &str, env: &Env) -> Option<GradientHead> {
+fn linear_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let mut idx = 0usize;
+    let interp = interp_at(&tokens, &mut idx);
     let mut dir = None;
     if idx < tokens.len() {
         if let Some((value, used)) = line_direction(tokens.get(idx..)?, env) {
@@ -834,7 +944,7 @@ fn linear_prefix(part: &str, env: &Env) -> Option<GradientHead> {
         from_deg: 0.0,
         prelude: String::new(),
     };
-    finish_prefix(&tokens, idx, head)
+    finish_prefix(&tokens, idx, interp, dir.is_some(), head)
 }
 #[inline(never)]
 fn line_direction(tokens: &[&str], env: &Env) -> Option<(LineDir, usize)> {
@@ -891,27 +1001,32 @@ fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
 }
 #[cold]
 #[inline(never)]
-fn radial_prefix(part: &str, env: &Env) -> Option<GradientHead> {
+fn radial_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let mut idx = 0usize;
+    let interp = interp_at(&tokens, &mut idx);
+    let mut has = false;
     let mut prelude = String::new();
     if let Some(next) = ending_shape_end(&tokens, idx, env) {
         prelude = format_ending_shape(tokens.get(idx..next)?, env);
         idx = next;
+        has = true;
     }
-    append_at_position(&tokens, &mut idx, env, &mut prelude);
+    has |= append_at_position(&tokens, &mut idx, env, &mut prelude);
     let head = GradientHead {
         dir: LineDir::Angle(0.0),
         from_deg: 0.0,
         prelude,
     };
-    finish_prefix(&tokens, idx, head)
+    finish_prefix(&tokens, idx, interp, has, head)
 }
 #[cold]
 #[inline(never)]
-fn conic_prefix(part: &str, env: &Env) -> Option<GradientHead> {
+fn conic_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
     let mut idx = 0usize;
+    let interp = interp_at(&tokens, &mut idx);
+    let mut has = false;
     let (mut from, mut pos) = (0.0, String::new());
     if tokens
         .get(idx)
@@ -919,14 +1034,15 @@ fn conic_prefix(part: &str, env: &Env) -> Option<GradientHead> {
     {
         from = parse_angle_deg_at_depth(tokens.get(idx + 1)?, env.0, env.2, usize::from(env.3))?;
         idx += 2;
+        has = true;
     }
-    append_at_position(&tokens, &mut idx, env, &mut pos);
+    has |= append_at_position(&tokens, &mut idx, env, &mut pos);
     let head = GradientHead {
         dir: LineDir::Angle(0.0),
         from_deg: from,
         prelude: pos,
     };
-    finish_prefix(&tokens, idx, head)
+    finish_prefix(&tokens, idx, interp, has, head)
 }
 fn push_num(out: &mut String, value: f32) {
     push_f32_css(out, canon_f32(value));
@@ -1417,6 +1533,7 @@ mod tests {
             &EvalContext::default(),
             false,
             &StyleLimits::default(),
+            &mut StylePool::new(),
         )
     }
 
@@ -1639,7 +1756,8 @@ mod tests {
             (&large, "linear-gradient(red, blue)", Some([255, 0, 0, 255])),
         ];
         for (ctx, text, expected) in cases {
-            let images = parse_background_images(text, ctx, false, &limits).unwrap();
+            let images =
+                parse_background_images(text, ctx, false, &limits, &mut StylePool::new()).unwrap();
             let BgImage::LinearGradient { stops, .. } = &images[0] else {
                 panic!("expected linear gradient: {text}");
             };

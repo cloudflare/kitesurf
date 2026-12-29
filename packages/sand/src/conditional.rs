@@ -1250,7 +1250,11 @@ mod tests {
             max_nesting_depth: 8,
             ..StyleLimits::default()
         };
-        let color = format!("rgb({}0{})", "calc(".repeat(5), ")".repeat(5));
+        let color = format!(
+            "{}blue{}",
+            "color-mix(in srgb,red,".repeat(6),
+            ")".repeat(6)
+        );
         let cond = format!("{}(color:{color})", "not ".repeat(6));
         assert!(!eval_supports_condition(&cond, &limits));
     }

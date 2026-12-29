@@ -655,13 +655,16 @@ fn valid_type(kind: SyntaxType, value: &str, limits: &StyleLimits) -> bool {
         SyntaxType::LengthPercentage => valid_length(value, limits, true),
         SyntaxType::String => parse_string_text(value).is_some(),
         SyntaxType::Color => {
-            crate::values::color::parse_specified_color(value, &ctx, limits).is_some()
+            crate::values::color::parse_specified_color(value, false, &ctx, limits).is_some()
         }
-        SyntaxType::Image => {
-            parse_background_images(value, &ctx, false, limits).is_some_and(|images| {
-                images.len() == 1 && !matches!(images.first(), Some(BgImage::None))
-            })
-        }
+        SyntaxType::Image => parse_background_images(
+            value,
+            &ctx,
+            false,
+            limits,
+            &mut crate::computed::StylePool::new(),
+        )
+        .is_some_and(|images| images.len() == 1 && !matches!(images.first(), Some(BgImage::None))),
         SyntaxType::Url => parse_url(value).is_some(),
         SyntaxType::Integer => value.parse::<i64>().is_ok(),
         SyntaxType::Angle => valid_angle(value),
@@ -745,14 +748,14 @@ fn length_independent(value: &str, limits: &StyleLimits) -> bool {
     usual.is_some() && usual == parse_length_or_pct(value, &other_context(32.0, 32.0), limits)
 }
 
-/// Whether a color needs no lengths; `currentcolor` is allowed.
+/// Whether a color needs no lengths; `currentcolor` and `light-dark()` are allowed.
 fn color_independent(value: &str, limits: &StyleLimits) -> bool {
     let eval = EvalContext::default();
     let black = crate::values::color::Color::BLACK;
     let resolve = |eval: &EvalContext| {
-        let spec = crate::values::color::parse_specified_color(value, eval, limits)?;
+        let spec = crate::values::color::parse_specified_color(value, false, eval, limits)?;
         let mut out = String::new();
-        spec.resolve_with_palette(black, false, black)
+        spec.resolve_with_palette(black, false, black, eval, limits)
             .write(&mut out);
         Some(out)
     };
@@ -1253,10 +1256,11 @@ mod tests {
         );
         assert_eq!(initial("<color>", "1px"), None);
         assert_eq!(initial("<color>", "rgb(calc(1em / 1px) 0 0)"), None);
-        assert_eq!(
-            initial("<color>", "currentcolor").as_deref(),
-            Some("currentcolor")
-        );
+        for keep in ["currentcolor", "color-mix(in srgb, currentcolor, red)"] {
+            assert_eq!(initial("<color>", keep).as_deref(), Some(keep));
+        }
+        let light = initial("<color>", "light-dark(green, red)");
+        assert_eq!(light.as_deref(), Some("rgb(0, 128, 0)"));
         for (syntax, value, expected) in [
             ("<length-percentage>", "10%", Some("10%")),
             ("<length>", "calc(1px + 1px)", Some("2px")),

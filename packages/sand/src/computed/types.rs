@@ -12,7 +12,7 @@ use crate::properties::PropertyId;
 use crate::values::calc::ResolvedLengthPct;
 use crate::values::color::{Color, ColorSpace};
 
-use super::bg_filters::{BgImage, FilterOp, GradientStop, LineDir, SideDir, StopPos};
+use super::bg_filters::{BgImage, FilterOp, GradientStop, InterpMethod, LineDir, SideDir, StopPos};
 use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
 
 /// Canonical float for structural hashing: -0.0 becomes +0.0 and NaN becomes 0.0.
@@ -731,6 +731,7 @@ macro_rules! field_hash {
 field_hash!(StopPos; StopPos::Lp(v) => [v], StopPos::Angle(v) => [v]);
 field_hash!(GradientStop; GradientStop::Hint(position) => [position],
     GradientStop::Stop { color, position } => [color, position]);
+field_hash!(struct InterpMethod; InterpMethod { space, hue } => [space, hue]);
 field_hash!(LineDir; LineDir::Angle(v) => [v], LineDir::Side(v) => [v]);
 field_hash!(struct BoxShadow; BoxShadow { offset_x, offset_y, blur, spread, color, inset } =>
     [offset_x, offset_y, blur, spread, color, inset]);
@@ -759,10 +760,11 @@ field_hash!(FilterOp;
 );
 field_hash!(BgImage;
     BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
-    BgImage::LinearGradient { dir, stops, repeating } => [dir, stops, repeating],
-    BgImage::ConicGradient { from_deg, pos, stops, repeating } =>
-        [from_deg, pos, stops, repeating],
-    BgImage::RadialGradient { prelude, stops, repeating } => [prelude, stops, repeating],
+    BgImage::LinearGradient { dir, stops, repeating, interp } => [dir, stops, repeating, interp],
+    BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>
+        [from_deg, pos, stops, repeating, interp],
+    BgImage::RadialGradient { prelude, stops, repeating, interp } =>
+        [prelude, stops, repeating, interp],
 );
 
 macro_rules! keyword_enum {

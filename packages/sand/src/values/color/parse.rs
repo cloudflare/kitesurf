@@ -1,17 +1,22 @@
 // Copyright (c) 2026 Cloudflare, Inc.
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
-//! Color parsing over the crate tokenizer: rgb(), hsl(), hwb() and calc components.
-use super::convert::{normalize, normalize_hue};
+//! Color parsing over the crate tokenizer: CSS Color 4/5 syntax and calc components.
+use super::expr::{
+    channel_color, compute_function, omitted_weight, resolve_contrast, ArgKind, ColorExpr, Comp,
+    ExprKind, FnKind, FunctionExpr, MixExpr, MixItemExpr, Val,
+};
+use super::mix::{mix_many, HueMethod, Interpolation, NORMALIZE_WEIGHTS, RESULT_MODERN};
 use super::super::named_colors::{cmp_lower, lookup};
-use super::{Color, ColorSpace, SpecifiedColor, IS_LEGACY_SRGB, MAX_COLOR_DEPTH};
+use super::serialize::push_f32_css;
+use super::{Channel, Color, ColorSpace, SpecifiedColor, MAX_COLOR_DEPTH};
 use crate::ascii::eq_ci;
 use crate::limits::StyleLimits;
 use crate::syntax::tokenizer::with_tokens;
 use crate::syntax::{unescape_css, Span, Token, TokenKind};
 use crate::values::calc::{
-    eval_angle_at_depth, eval_number_at_depth, parse_length_or_pct_at_depth, EvalContext,
-    ResolvedLengthPct,
+    eval_angle_at_depth, eval_number_at_depth, is_math_function, parse_length_or_pct_at_depth,
+    EvalContext, ResolvedLengthPct,
 };
 use std::borrow::Cow;
 /// Lowercase and sorted, for the binary search in `system_color`.
@@ -72,6 +77,7 @@ const ANGLE_UNITS: [(&str, f32); 4] = [
     ("turn", 360.0),
 ];
 struct Ctx<'a> {
+    dark_mode: bool,
     eval: &'a EvalContext,
     limits: &'a StyleLimits,
 }
@@ -132,6 +138,13 @@ impl<'a> Stream<'a> {
         self.pos += usize::from(found);
         found
     }
+    fn try_ident_ci(&mut self, word: &str) -> bool {
+        let matched = self.peek().is_some_and(|t| {
+            t.kind == TokenKind::Ident && eq_ci(&unescape_css(self.text(t)), word)
+        });
+        self.pos += usize::from(matched);
+        matched
+    }
     fn take_function(&mut self) -> Option<(&'a str, &'a [Token])> {
         let func = self.bump()?;
         let close = self.close_index(self.pos - 1)?;
@@ -145,9 +158,57 @@ impl<'a> Stream<'a> {
     }
 }
 struct CalcChannels<'a> {
+    get: &'a dyn Fn(Channel) -> Option<Option<f32>>,
     eval: &'a EvalContext,
     limits: &'a StyleLimits,
     depth: u8,
+}
+struct OriginCtx<'a> {
+    allowed: u16,
+    known: bool,
+    channels: Option<Color>,
+    kw_zero: bool,
+    eval: &'a EvalContext,
+    limits: &'a StyleLimits,
+    depth: u8,
+}
+impl OriginCtx<'_> {
+    fn calc_get(&self, ch: Channel) -> Option<Option<f32>> {
+        if self.allowed & ch.bit() == 0 {
+            return None;
+        }
+        if self.known {
+            self.channels?.get_channel(ch).ok()
+        } else {
+            Some(Some(0.0))
+        }
+    }
+}
+fn allowed_mask(kind: FnKind) -> u16 {
+    kind.space()
+        .map_or(Channel::Alpha.bit(), ColorSpace::channel_mask)
+}
+fn origin_ctx<'a>(
+    origin: &Option<SpecifiedColor>,
+    kind: FnKind,
+    ctx: &Ctx<'a>,
+    depth: u8,
+) -> OriginCtx<'a> {
+    let absolute = origin.as_ref().and_then(SpecifiedColor::as_absolute);
+    let known = origin.is_none() || absolute.is_some();
+    OriginCtx {
+        allowed: if origin.is_some() {
+            allowed_mask(kind)
+        } else {
+            0
+        },
+        known,
+        channels: absolute.map(|color| channel_color(kind, color)),
+        kw_zero: kind.kw_none_zero(),
+        eval: ctx.eval,
+        limits: ctx.limits,
+        depth,
+    }
 }
 
 /// Deepest color function nesting allowed by `limits` and the color cap.
@@ -158,14 +219,16 @@ fn max_color_depth(limits: &StyleLimits) -> u8 {
 
 pub fn parse_specified_color(
     input: &str,
+    dark_mode: bool,
     eval: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<SpecifiedColor> {
-    parse_specified_color_at_depth(input, eval, limits, 0)
+    parse_specified_color_at_depth(input, dark_mode, eval, limits, 0)
 }
 
 pub(crate) fn parse_specified_color_at_depth(
     input: &str,
+    dark_mode: bool,
     eval: &EvalContext,
     limits: &StyleLimits,
     depth: u8,
@@ -176,7 +239,7 @@ pub(crate) fn parse_specified_color_at_depth(
     match fast_color(css_trimmed(input)) {
         FastColor::Parsed(color) => Some(color),
         FastColor::Rejected => None,
-        FastColor::Fallback => parse_with_tokenizer(input, eval, limits, depth),
+        FastColor::Fallback => parse_with_tokenizer(input, dark_mode, eval, limits, depth),
     }
 }
 enum FastColor {
@@ -218,12 +281,17 @@ fn css_trimmed(input: &str) -> &str {
 
 fn parse_with_tokenizer(
     input: &str,
+    dark_mode: bool,
     eval: &EvalContext,
     limits: &StyleLimits,
     depth: u8,
 ) -> Option<SpecifiedColor> {
     with_tokens(input, limits, |tokens| {
-        let ctx = Ctx { eval, limits };
+        let ctx = Ctx {
+            dark_mode,
+            eval,
+            limits,
+        };
         let mut stream = Stream::new(input, tokens);
         let color = parse_color(&mut stream, &ctx, depth)?;
         stream.at_end().then_some(color)
@@ -259,12 +327,53 @@ fn parse_function(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Specified
         parse_rgb_or_hsl(&mut body, ctx, depth, FnKind::Rgb)
     } else if eq_ci(&name, "hsl") || eq_ci(&name, "hsla") {
         parse_rgb_or_hsl(&mut body, ctx, depth, FnKind::Hsl)
-    } else if eq_ci(&name, "hwb") {
-        parse_channels(&mut body, ctx, FnKind::Hwb, depth)
     } else {
-        None
+        parse_cold_function(&name, &mut body, ctx, depth)
     }?;
     body.at_end().then_some(color)
+}
+const SIMPLE_COLOR_FNS: [(&str, FnKind); 5] = [
+    ("hwb", FnKind::Hwb),
+    ("lab", FnKind::Lab),
+    ("lch", FnKind::Lch),
+    ("oklab", FnKind::Oklab),
+    ("oklch", FnKind::Oklch),
+];
+
+#[cold]
+#[inline(never)]
+fn parse_cold_function(
+    name: &str,
+    body: &mut Stream,
+    ctx: &Ctx,
+    depth: u8,
+) -> Option<SpecifiedColor> {
+    if let Some((_, kind)) = SIMPLE_COLOR_FNS
+        .iter()
+        .find(|(option, _)| eq_ci(option, name))
+    {
+        let origin = parse_origin(body, ctx, depth)?;
+        return parse_channels(body, ctx, origin, *kind, depth);
+    }
+    match name {
+        _ if eq_ci(name, "color") => parse_color_fn(body, ctx, depth),
+        _ if eq_ci(name, "alpha") => parse_alpha_fn(body, ctx, depth),
+        _ if eq_ci(name, "color-mix") => parse_color_mix(body, ctx, depth),
+        _ if eq_ci(name, "light-dark") => parse_light_dark(body, ctx, depth),
+        _ if eq_ci(name, "contrast-color") => parse_contrast(body, ctx, depth),
+        _ => None,
+    }
+}
+fn parse_origin(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Option<SpecifiedColor>> {
+    if !stream.try_ident_ci("from") {
+        return Some(None);
+    }
+    parse_origin_color(stream, ctx, depth).map(Some)
+}
+#[cold]
+#[inline(never)]
+fn parse_origin_color(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    parse_color(stream, ctx, depth + 1)
 }
 fn parse_hex(hex: &str) -> Option<Color> {
     let bytes = hex.as_bytes();
@@ -316,84 +425,6 @@ fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
         .iter()
         .find_map(|&(name, factor)| eq_ci(unit, name).then_some(value * factor))
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArgKind {
-    NumberPct,
-    NumberAngle,
-    PercentageOnly,
-    NumberOnly,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FnKind {
-    Rgb,
-    Hsl,
-    Hwb,
-}
-/// Per-function metadata: bases and output space.
-struct FnSpec {
-    space: ColorSpace,
-    bases: [f32; 3],
-}
-impl FnSpec {
-    const fn new(space: ColorSpace, bases: [f32; 3]) -> Self {
-        Self { space, bases }
-    }
-}
-const FN_SPECS: [FnSpec; 3] = [
-    FnSpec::new(ColorSpace::Srgb, [255.0; 3]),
-    FnSpec::new(ColorSpace::Hsl, [1.0, 100.0, 100.0]),
-    FnSpec::new(ColorSpace::Hwb, [1.0, 100.0, 100.0]),
-];
-impl FnKind {
-    fn index(self) -> usize {
-        match self {
-            Self::Rgb => 0,
-            Self::Hsl => 1,
-            Self::Hwb => 2,
-        }
-    }
-    fn spec(self) -> &'static FnSpec {
-        &FN_SPECS[self.index()]
-    }
-    fn space(self) -> ColorSpace {
-        self.spec().space
-    }
-    fn comp_kind(self, index: usize) -> ArgKind {
-        if self.space().hue_index() == Some(index) {
-            ArgKind::NumberAngle
-        } else {
-            ArgKind::NumberPct
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Val {
-    Number(f32),
-    Percentage(f32),
-    Angle(f32),
-}
-impl Val {
-    pub(crate) fn to_number(self, basis: f32) -> f32 {
-        match self {
-            Self::Number(v) | Self::Angle(v) => v,
-            Self::Percentage(p) => p * basis,
-        }
-    }
-    pub(crate) fn degrees(self) -> Option<f32> {
-        match self {
-            Self::Number(v) | Self::Angle(v) => Some(v),
-            Self::Percentage(_) => None,
-        }
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) enum Comp {
-    None,
-    Number(f32),
-    Percentage(f32),
-    Angle(f32),
-    AlphaOmitted,
-}
 fn kind_accepts(kind: ArgKind, val: Val) -> bool {
     match kind {
         ArgKind::NumberPct => matches!(val, Val::Number(_) | Val::Percentage(_)),
@@ -419,12 +450,26 @@ fn literal_comp(stream: &mut Stream, kind: ArgKind, value: f32, val: Val) -> Opt
         .then_some(val)
         .and_then(|v| checked_val(kind, v))
 }
-fn parse_calc_component(stream: &mut Stream, kind: ArgKind, cc: &CalcChannels) -> Option<Comp> {
+fn parse_calc_component(stream: &mut Stream, kind: ArgKind, oc: &OriginCtx) -> Option<Comp> {
     let (text, _) = stream.take_function()?;
-    let val = eval_calc_expr(text, kind, cc)?;
-    checked_val(kind, val)
+    let get = |ch: Channel| oc.calc_get(ch);
+    let channels = CalcChannels {
+        get: &get,
+        eval: oc.eval,
+        limits: oc.limits,
+        depth: oc.depth,
+    };
+    let val = eval_calc_expr(text, kind, &channels)?;
+    if !kind_accepts(kind, val) {
+        return None;
+    }
+    Some(if oc.known {
+        checked_val(kind, val)?
+    } else {
+        Comp::Calc(text.to_owned())
+    })
 }
-fn parse_component(s: &mut Stream, kind: ArgKind, none: bool, cc: &CalcChannels) -> Option<Comp> {
+fn parse_component(s: &mut Stream, kind: ArgKind, none: bool, oc: &OriginCtx) -> Option<Comp> {
     let token = s.peek()?;
     match token.kind {
         TokenKind::Ident => {
@@ -432,7 +477,19 @@ fn parse_component(s: &mut Stream, kind: ArgKind, none: bool, cc: &CalcChannels)
             if eq_ci(&ident, "none") {
                 return none.then_some(Comp::None);
             }
-            None
+            let ch = Channel::from_ident(&ident)?;
+            if oc.allowed & ch.bit() == 0 {
+                return None;
+            }
+            if !oc.known {
+                return Some(Comp::Keyword(ch));
+            }
+            let value = oc.channels?.get_channel(ch).ok()?;
+            Some(match value {
+                Some(v) => Comp::Number(v),
+                None if oc.kw_zero => Comp::Number(0.0),
+                None => Comp::None,
+            })
         }
         TokenKind::Number { value, .. } => literal_comp(s, kind, value, Val::Number(value)),
         TokenKind::Percentage(value) => {
@@ -450,27 +507,29 @@ fn parse_component(s: &mut Stream, kind: ArgKind, none: bool, cc: &CalcChannels)
             let unit = unescape_css(Span::new(unit_start, unit_end).slice(s.src));
             checked_val(kind, Val::Angle(angle_degrees(value, &unit)?))
         }
-        TokenKind::Function => parse_calc_component(s, kind, cc),
+        TokenKind::Function => parse_calc_component(s, kind, oc),
         _ => None,
     }
 }
-fn parse_modern_alpha(stream: &mut Stream, cc: &CalcChannels) -> Option<Comp> {
+fn parse_modern_alpha(stream: &mut Stream, oc: &OriginCtx) -> Option<Comp> {
     if stream.eat(|k| matches!(k, TokenKind::Delim('/'))) {
-        parse_component(stream, ArgKind::NumberPct, true, cc)
+        parse_component(stream, ArgKind::NumberPct, true, oc)
     } else {
         Some(Comp::AlphaOmitted)
     }
 }
 fn parse_rest(
     stream: &mut Stream,
+    ctx: &Ctx,
+    origin: Option<SpecifiedColor>,
     kind: FnKind,
-    cc: &CalcChannels,
+    oc: &OriginCtx,
     first: Comp,
 ) -> Option<SpecifiedColor> {
-    let c1 = parse_component(stream, kind.comp_kind(1), true, cc)?;
-    let c2 = parse_component(stream, kind.comp_kind(2), true, cc)?;
-    let alpha = parse_modern_alpha(stream, cc)?;
-    finish_function(kind, [first, c1, c2], alpha)
+    let c1 = parse_component(stream, kind.comp_kind(1), true, oc)?;
+    let c2 = parse_component(stream, kind.comp_kind(2), true, oc)?;
+    let alpha = parse_modern_alpha(stream, oc)?;
+    finish_function(kind, origin, [first, c1, c2], alpha, ctx)
 }
 fn parse_legacy(
     stream: &mut Stream,
@@ -480,22 +539,18 @@ fn parse_legacy(
     arg_kind: ArgKind,
     depth: u8,
 ) -> Option<SpecifiedColor> {
-    let cc = CalcChannels {
-        eval: ctx.eval,
-        limits: ctx.limits,
-        depth,
-    };
-    let second = parse_component(stream, arg_kind, false, &cc)?;
+    let legacy = origin_ctx(&None, kind, ctx, depth);
+    let second = parse_component(stream, arg_kind, false, &legacy)?;
     if !stream.eat(|k| k == TokenKind::Comma) {
         return None;
     }
-    let third = parse_component(stream, arg_kind, false, &cc)?;
+    let third = parse_component(stream, arg_kind, false, &legacy)?;
     let alpha = if stream.eat(|k| k == TokenKind::Comma) {
-        parse_component(stream, ArgKind::NumberPct, false, &cc)?
+        parse_component(stream, ArgKind::NumberPct, false, &legacy)?
     } else {
         Comp::AlphaOmitted
     };
-    finish_function(kind, [first, second, third], alpha)
+    finish_function(kind, None, [first, second, third], alpha, ctx)
 }
 fn parse_rgb_or_hsl(
     stream: &mut Stream,
@@ -503,13 +558,10 @@ fn parse_rgb_or_hsl(
     depth: u8,
     kind: FnKind,
 ) -> Option<SpecifiedColor> {
-    let cc = CalcChannels {
-        eval: ctx.eval,
-        limits: ctx.limits,
-        depth,
-    };
-    let first = parse_component(stream, kind.comp_kind(0), true, &cc)?;
-    if !matches!(first, Comp::None) && stream.eat(|k| k == TokenKind::Comma) {
+    let origin = parse_origin(stream, ctx, depth)?;
+    let oc = origin_ctx(&origin, kind, ctx, depth);
+    let first = parse_component(stream, kind.comp_kind(0), true, &oc)?;
+    if origin.is_none() && !matches!(first, Comp::None) && stream.eat(|k| k == TokenKind::Comma) {
         let arg_kind = if kind == FnKind::Hsl {
             ArgKind::PercentageOnly
         } else {
@@ -521,32 +573,266 @@ fn parse_rgb_or_hsl(
         };
         return parse_legacy(stream, ctx, kind, first, arg_kind, depth);
     }
-    parse_rest(stream, kind, &cc, first)
+    parse_rest(stream, ctx, origin, kind, &oc, first)
+}
+fn parse_color_fn(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    let origin = parse_origin(stream, ctx, depth)?;
+    let space = ColorSpace::parse_predefined(&stream.ident()?)?;
+    parse_channels(stream, ctx, origin, FnKind::Color(space), depth)
 }
 #[inline(never)]
 fn parse_channels(
     stream: &mut Stream,
     ctx: &Ctx,
+    origin: Option<SpecifiedColor>,
     kind: FnKind,
     depth: u8,
 ) -> Option<SpecifiedColor> {
-    let cc = CalcChannels {
-        eval: ctx.eval,
-        limits: ctx.limits,
-        depth,
-    };
-    let first = parse_component(stream, kind.comp_kind(0), true, &cc)?;
-    parse_rest(stream, kind, &cc, first)
+    let oc = origin_ctx(&origin, kind, ctx, depth);
+    let first = parse_component(stream, kind.comp_kind(0), true, &oc)?;
+    parse_rest(stream, ctx, origin, kind, &oc, first)
 }
-fn finish_function(kind: FnKind, comps: [Comp; 3], alpha: Comp) -> Option<SpecifiedColor> {
-    let result = compute_function(kind, &comps, &alpha);
-    Some(SpecifiedColor::Absolute(result.adjust_computed()))
+fn parse_alpha_fn(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    let origin = parse_origin(stream, ctx, depth)?;
+    if origin.is_none() || !stream.eat(|k| matches!(k, TokenKind::Delim('/'))) {
+        return None;
+    }
+    let oc = origin_ctx(&origin, FnKind::Alpha, ctx, depth);
+    let alpha = parse_component(stream, ArgKind::NumberPct, true, &oc)?;
+    finish_function(
+        FnKind::Alpha,
+        origin,
+        [Comp::None, Comp::None, Comp::None],
+        alpha,
+        ctx,
+    )
+}
+fn parse_interpolation(stream: &mut Stream) -> Option<Interpolation> {
+    if !stream.try_ident_ci("in") {
+        return None;
+    }
+    let space = ColorSpace::parse(&stream.ident()?)?;
+    let mut hue = HueMethod::Shorter;
+    if !stream.eat(|k| k == TokenKind::Comma) {
+        if !space.is_polar() {
+            return None;
+        }
+        hue = HueMethod::parse(&stream.ident()?)?;
+        if !stream.try_ident_ci("hue") || !stream.eat(|k| k == TokenKind::Comma) {
+            return None;
+        }
+    }
+    Some(Interpolation { space, hue })
+}
+fn parse_percentage(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<(f32, bool)> {
+    let token = stream.peek()?;
+    match token.kind {
+        TokenKind::Percentage(value) => {
+            if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+                return None;
+            }
+            stream.bump();
+            Some((value / 100.0, false))
+        }
+        // Every other function, such as a nested color, is rejected before its text is copied.
+        TokenKind::Function if is_math_function(stream.text(token)) => {
+            let (text, _) = stream.take_function()?;
+            let none = |_: Channel| -> Option<Option<f32>> { None };
+            let channels = CalcChannels {
+                get: &none,
+                eval: ctx.eval,
+                limits: ctx.limits,
+                depth,
+            };
+            match eval_calc_expr(text, ArgKind::PercentageOnly, &channels)? {
+                Val::Percentage(p) => Some((p.clamp(0.0, 1.0), true)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+#[cold]
+#[inline(never)]
+fn parse_color_mix(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    let saved = stream.pos;
+    let interp = parse_interpolation(stream).unwrap_or_else(|| {
+        stream.pos = saved;
+        Interpolation::default_oklab()
+    });
+    let mut raw: Vec<(SpecifiedColor, Option<(f32, bool)>)> = Vec::new();
+    let try_pct = |stream: &mut Stream| -> Option<(f32, bool)> {
+        let saved = stream.pos;
+        let pct = parse_percentage(stream, ctx, depth);
+        let _ = pct.is_none().then(|| stream.pos = saved);
+        pct
+    };
+    loop {
+        let mut pct = try_pct(stream);
+        let color = parse_color(stream, ctx, depth + 1)?;
+        if pct.is_none() {
+            pct = try_pct(stream);
+        }
+        raw.push((color, pct));
+        if !stream.eat(|k| k == TokenKind::Comma) {
+            break;
+        }
+    }
+    if raw.len() < 2 {
+        return None;
+    }
+    let any_calc = raw.iter().any(|(_, pct)| matches!(pct, Some((_, true))));
+    let mut items: Vec<MixItemExpr> = raw
+        .into_iter()
+        .map(|(color, pct)| MixItemExpr {
+            color,
+            pct: pct.map(|(v, _)| v),
+        })
+        .collect();
+    let fill = omitted_weight(&items);
+    if !any_calc {
+        for item in &mut items {
+            item.pct.get_or_insert(fill);
+        }
+        if items
+            .iter()
+            .map(|item| item.pct.unwrap_or(fill))
+            .sum::<f32>()
+            == 0.0
+        {
+            return None;
+        }
+    }
+    let weighted: Option<Vec<(Color, f32)>> = items
+        .iter()
+        .map(|item| match &item.color {
+            SpecifiedColor::Absolute(color) => Some((*color, item.pct.unwrap_or(fill))),
+            _ => None,
+        })
+        .collect();
+    if let Some(weighted) = weighted {
+        return Some(SpecifiedColor::Absolute(mix_many(
+            interp,
+            &weighted,
+            NORMALIZE_WEIGHTS | RESULT_MODERN,
+        )));
+    }
+    let kind = ExprKind::Mix(Box::new(MixExpr { interp, items }));
+    Some(SpecifiedColor::Expr(Box::new(ColorExpr { kind })))
+}
+#[cold]
+#[inline(never)]
+fn parse_light_dark(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    let light = parse_color(stream, ctx, depth + 1)?;
+    if !stream.eat(|k| k == TokenKind::Comma) {
+        return None;
+    }
+    let dark = parse_color(stream, ctx, depth + 1)?;
+    let result = if ctx.dark_mode { dark } else { light };
+    Some(result)
+}
+#[cold]
+#[inline(never)]
+fn parse_contrast(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
+    match parse_color(stream, ctx, depth + 1)? {
+        SpecifiedColor::Absolute(inner) => Some(SpecifiedColor::Absolute(resolve_contrast(&inner))),
+        other => {
+            let kind = ExprKind::Contrast(Box::new(other));
+            Some(SpecifiedColor::Expr(Box::new(ColorExpr { kind })))
+        }
+    }
+}
+fn finish_function(
+    kind: FnKind,
+    origin: Option<SpecifiedColor>,
+    comps: [Comp; 3],
+    alpha: Comp,
+    ctx: &Ctx,
+) -> Option<SpecifiedColor> {
+    match origin {
+        Some(SpecifiedColor::Absolute(color)) => {
+            let mut result =
+                compute_function(kind, Some(color), &comps, &alpha, ctx.eval, ctx.limits)?;
+            result.zero_non_finite_hue();
+            Some(SpecifiedColor::Absolute(result))
+        }
+        None => {
+            let result = compute_function(kind, None, &comps, &alpha, ctx.eval, ctx.limits)?;
+            Some(SpecifiedColor::Absolute(result.adjust_computed()))
+        }
+        Some(origin) => Some(finish_relative(kind, origin, comps, alpha)),
+    }
+}
+#[cold]
+#[inline(never)]
+fn finish_relative(
+    kind: FnKind,
+    origin: SpecifiedColor,
+    comps: [Comp; 3],
+    alpha: Comp,
+) -> SpecifiedColor {
+    let inner = FunctionExpr {
+        kind,
+        origin,
+        comps,
+        alpha,
+    };
+    let kind = ExprKind::Function(Box::new(inner));
+    SpecifiedColor::Expr(Box::new(ColorExpr { kind }))
 }
 fn pct_val(p: f32) -> Val {
     Val::Percentage((f64::from(p) / 100.0) as f32)
 }
+fn push_calc_number(out: &mut String, value: f32) {
+    if value.is_finite() {
+        if value == 0.0 && value.is_sign_negative() {
+            out.push_str("-0");
+        } else {
+            push_f32_css(out, value);
+        }
+    } else if value.is_nan() {
+        out.push_str("nan");
+    } else if value < 0.0 {
+        out.push_str("-infinity");
+    } else {
+        out.push_str("infinity");
+    }
+}
+
+fn push_calc_subst(out: &mut String, value: Option<f32>) {
+    out.push('(');
+    match value {
+        Some(v) => push_calc_number(out, v),
+        None => out.push('0'),
+    }
+    out.push(')');
+}
 fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<Val> {
-    let trimmed = text.trim();
+    let substituted = with_tokens(text, channels.limits, |tokens| {
+        let mut substituted = String::with_capacity(text.len());
+        let mut end = 0usize;
+        for token in tokens.iter().filter(|t| t.kind != TokenKind::Eof) {
+            let start = token.span.start as usize;
+            let stop = token.span.end as usize;
+            substituted.push_str(text.get(end..start)?);
+            let raw = token.span.slice(text);
+            let channel = if token.kind == TokenKind::Ident {
+                Channel::from_ident(&unescape_css(raw))
+            } else {
+                None
+            };
+            if let Some(ch) = channel {
+                let value = (channels.get)(ch)?;
+                push_calc_subst(&mut substituted, value);
+            } else {
+                substituted.push_str(raw);
+            }
+            end = stop;
+        }
+        substituted.push_str(text.get(end..)?);
+        Some(substituted)
+    })?;
+    let trimmed = substituted.trim();
     if eq_ci(trimmed, "calc(infinity)") {
         return Some(Val::Number(f32::INFINITY));
     }
@@ -580,71 +866,35 @@ fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<
         }
     }
 }
-fn eval_comp(comp: &Comp) -> Option<Val> {
-    match comp {
+pub(crate) fn eval_comp(
+    comp: &Comp,
+    kind: ArgKind,
+    channels: &dyn Fn(Channel) -> Option<Option<f32>>,
+    kw_zero: bool,
+    eval: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<Option<Val>> {
+    Some(match comp {
         Comp::None => None,
         Comp::Number(v) => Some(Val::Number(*v)),
         Comp::Percentage(p) => Some(Val::Percentage(*p)),
         Comp::Angle(d) => Some(Val::Angle(*d)),
+        Comp::Keyword(ch) => channels(*ch)?.map_or_else(
+            || kw_zero.then_some(Val::Number(0.0)),
+            |v| Some(Val::Number(v)),
+        ),
+        Comp::Calc(text) => Some(eval_calc_expr(
+            text,
+            kind,
+            &CalcChannels {
+                get: channels,
+                eval,
+                limits,
+                depth: 0,
+            },
+        )?),
         Comp::AlphaOmitted => Some(Val::Number(1.0)),
-    }
-}
-fn hue(h: f32) -> f32 {
-    if h.is_finite() {
-        normalize_hue(h)
-    } else {
-        h
-    }
-}
-fn clamp_floor(v: f32) -> u8 {
-    v.round().clamp(0.0, 255.0) as u8
-}
-fn map_val(v: Option<Val>, basis: f32) -> Option<f32> {
-    v.map(|v| v.to_number(basis))
-}
-fn compute_function(kind: FnKind, comps: &[Comp; 3], alpha: &Comp) -> Color {
-    let mut vals = [None; 3];
-    for i in 0..3 {
-        vals[i] = eval_comp(&comps[i]);
-    }
-    let alpha = eval_comp(alpha).map(|v| normalize(v.to_number(1.0)).clamp(0.0, 1.0));
-    let spec = kind.spec();
-    match kind {
-        FnKind::Rgb => rgb_function(vals, alpha),
-        FnKind::Hsl | FnKind::Hwb => hsl_hwb_function(kind, spec, vals, alpha),
-    }
-}
-/// Legacy `rgb()`: 0-255 channels, rounded to 8 bits.
-fn rgb_function(vals: [Option<Val>; 3], alpha: Option<f32>) -> Color {
-    let scale = |v: Val| f32::from(clamp_floor(v.to_number(255.0))) / 255.0;
-    let comps = vals.map(|v| v.map(scale));
-    let mut color = Color::from_options(ColorSpace::Srgb, comps, alpha);
-    color.flags |= IS_LEGACY_SRGB;
-    color
-}
-/// Legacy `hsl()`/`hwb()`: percentage channels, `hsl()` clamps s and l to 0..100.
-fn hsl_hwb_function(
-    kind: FnKind,
-    spec: &FnSpec,
-    vals: [Option<Val>; 3],
-    alpha: Option<f32>,
-) -> Color {
-    let clamp = kind == FnKind::Hsl;
-    let pct = |v: Option<Val>, basis: f32| {
-        map_val(v, basis).map(|n| if clamp { n.clamp(0.0, 100.0) } else { n })
-    };
-    // ArgKind::NumberAngle rejects percentages, so degrees() matches to_number(1.0).
-    let h = vals[0].map(|v| hue(v.degrees().unwrap_or(0.0)));
-    let (s, l) = (pct(vals[1], spec.bases[1]), pct(vals[2], spec.bases[2]));
-    let legacy = h.is_some() && s.is_some() && l.is_some() && alpha.is_some();
-    let space = if kind == FnKind::Hsl {
-        ColorSpace::Hsl
-    } else {
-        ColorSpace::Hwb
-    };
-    let mut color = Color::from_options(space, [h, s, l], alpha);
-    color.flags |= if legacy { IS_LEGACY_SRGB } else { 0 };
-    color
+    })
 }
 #[cfg(test)]
 mod fast_path_tests {
@@ -653,21 +903,23 @@ mod fast_path_tests {
     fn spec(input: &str) -> Option<SpecifiedColor> {
         let eval = EvalContext::default();
         let limits = StyleLimits::default();
-        parse_specified_color(input, &eval, &limits)
+        parse_specified_color(input, false, &eval, &limits)
     }
 
     fn assert_parity(input: &str) {
         let eval = EvalContext::default();
         let limits = StyleLimits::default();
-        let fast = parse_specified_color(input, &eval, &limits);
-        let slow = parse_with_tokenizer(input, &eval, &limits, 0);
+        let fast = parse_specified_color(input, false, &eval, &limits);
+        let slow = parse_with_tokenizer(input, false, &eval, &limits, 0);
         assert_eq!(format!("{fast:?}"), format!("{slow:?}"), "input: {input:?}");
     }
 
     fn resolved(input: &str) -> Color {
+        let eval = EvalContext::default();
+        let limits = StyleLimits::default();
         spec(input)
             .expect("color")
-            .resolve(Color::BLACK, &|_| Color::BLACK)
+            .resolve(Color::BLACK, &|_| Color::BLACK, &eval, &limits)
     }
 
     fn mixed_case(name: &str) -> String {
@@ -773,5 +1025,34 @@ mod fast_path_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn non_finite_calc_text() {
+        for (value, expected) in [
+            (f32::NAN, "nan"),
+            (f32::INFINITY, "infinity"),
+            (f32::NEG_INFINITY, "-infinity"),
+            (-0.0, "-0"),
+            (0.0, "0"),
+            (1.5, "1.5"),
+        ] {
+            let mut out = String::new();
+            push_calc_number(&mut out, value);
+            assert_eq!(out, expected, "value {value}");
+        }
+        let mut out = String::new();
+        push_calc_subst(&mut out, Some(f32::NAN));
+        assert_eq!(out, "(nan)");
+        out.clear();
+        push_calc_subst(&mut out, None);
+        assert_eq!(out, "(0)");
+    }
+
+    #[test]
+    fn color_mix_rejects_one_color_and_zero_percent_sum() {
+        assert!(spec("color-mix(in srgb, red)").is_none());
+        assert!(spec("color-mix(in srgb, red 0%, blue 0%)").is_none());
+        assert!(spec("color-mix(in srgb, red, blue)").is_some());
     }
 }

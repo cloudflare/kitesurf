@@ -587,6 +587,7 @@ pub struct StylePool {
     has_taint: bool,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
+    current_color_pending: bool,
     retained_limit: usize,
     retained_base: usize,
     pub(crate) root_line_height: f32,
@@ -629,6 +630,7 @@ impl StylePool {
             has_taint: false,
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
             custom_prop_view: CustomPropView::default(),
+            current_color_pending: false,
             retained_limit: RETAINED_POOL_FLOOR,
             retained_base: 0,
             root_line_height: INITIAL_ROOT_LINE_HEIGHT,
@@ -793,6 +795,17 @@ impl StylePool {
         }
         ColorRef::from_index(cold.colors.intern_ref(&color).0)
     }
+
+    /// Record that a nested `currentcolor` resolved before the element's `color` settled.
+    pub(crate) fn note_current_color_pending(&mut self) {
+        self.current_color_pending = true;
+    }
+
+    /// Take and clear whether a nested `currentcolor` was resolved since the last call.
+    pub(crate) fn take_current_color_pending(&mut self) -> bool {
+        std::mem::take(&mut self.current_color_pending)
+    }
+
     /// Full color for a reference; inline values convert without a table lookup.
     pub fn color(&self, color: ColorRef) -> Color {
         match self.full_color(color) {
@@ -1927,7 +1940,7 @@ mod tests {
     fn full_color_table_survives_release() {
         let mut pool = StylePool::new();
         let color = Color::from_options(
-            crate::values::color::ColorSpace::Hsl,
+            crate::values::color::ColorSpace::Oklch,
             [Some(0.6), Some(0.2), Some(120.0)],
             Some(1.0),
         );
@@ -1981,7 +1994,7 @@ mod tests {
     fn equal_colors_share_refs_and_full_table_falls_back() {
         let mut pool = StylePool::new();
         let color = Color::from_options(
-            crate::values::color::ColorSpace::Hsl,
+            crate::values::color::ColorSpace::Oklch,
             [Some(0.6), Some(0.2), Some(120.0)],
             Some(1.0),
         );
@@ -1989,7 +2002,7 @@ mod tests {
         assert!(first.is_full());
         assert_eq!(pool.intern_color(color), first);
         let other = Color::from_options(
-            crate::values::color::ColorSpace::Hsl,
+            crate::values::color::ColorSpace::Oklch,
             [Some(0.5), Some(0.2), Some(120.0)],
             Some(1.0),
         );
@@ -2002,7 +2015,7 @@ mod tests {
         assert_eq!(pool.intern_full_color_with_limit(filled, limit), stored);
         assert_eq!(pool.intern_full_color_with_limit(color, limit), first);
         let overflow = Color::from_options(
-            crate::values::color::ColorSpace::Hsl,
+            crate::values::color::ColorSpace::Oklch,
             [Some(0.4), Some(0.1), Some(60.0)],
             Some(1.0),
         );

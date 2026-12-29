@@ -315,7 +315,12 @@ fn is_valid_counter_fn(tok: &str, multi: bool, limits: &StyleLimits) -> bool {
 }
 
 #[inline(never)]
-pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> bool {
+pub(super) fn is_valid_content(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> bool {
     let trimmed = v.trim_ascii();
     if trimmed.is_empty() {
         return false;
@@ -363,8 +368,10 @@ pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits)
                 && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(")
                 && is_valid_counter_fn(tok, true, limits))
             || (!crate::ascii::eq_ci(tok, "none")
-                && crate::computed::bg_filters::parse_background_images(tok, ctx, false, limits)
-                    .is_some_and(|v| v.len() == 1));
+                && crate::computed::bg_filters::parse_background_images(
+                    tok, ctx, false, limits, pool,
+                )
+                .is_some_and(|v| v.len() == 1));
         if !ok {
             return false;
         }
@@ -1728,12 +1735,18 @@ pub(crate) fn resolve_color_ref(
     limits: &StyleLimits,
     pool: &mut StylePool,
 ) -> Option<ColorRef> {
-    let spec = parse_specified_color(v, eval, limits)?;
+    let spec = parse_specified_color(v, dark_mode, eval, limits)?;
     if matches!(&spec, SpecifiedColor::CurrentColor) {
         return Some(ColorRef::CURRENT);
     }
     let fallback = pool.color(fallback_current);
-    let resolved = spec.resolve_with_palette(Color::BLACK, dark_mode, fallback);
+    let current = if spec.uses_current_color() {
+        pool.note_current_color_pending();
+        pool.color(eval.current_color)
+    } else {
+        Color::BLACK
+    };
+    let resolved = spec.resolve_with_palette(current, dark_mode, fallback, eval, limits);
     Some(pool.intern_color(resolved))
 }
 
@@ -1747,12 +1760,12 @@ pub(crate) fn resolve_current_color(
     limits: &StyleLimits,
     pool: &mut StylePool,
 ) -> Option<ColorRef> {
-    let spec = parse_specified_color(v, eval, limits)?;
+    let spec = parse_specified_color(v, dark_mode, eval, limits)?;
     if matches!(&spec, SpecifiedColor::CurrentColor) {
         return Some(current);
     }
     let current_color = pool.color(current);
-    let resolved = spec.resolve_with_palette(current_color, dark_mode, current_color);
+    let resolved = spec.resolve_with_palette(current_color, dark_mode, current_color, eval, limits);
     Some(pool.intern_color(resolved))
 }
 
@@ -2060,9 +2073,9 @@ mod tests {
             ),
             None
         );
-        assert!(is_valid_content("\"a\"/* , */\"b\"", &c, &l));
-        assert!(is_valid_content("counter(a/*x*/)", &c, &l));
-        assert!(!is_valid_content("counter(a/**/b)", &c, &l));
+        assert!(is_valid_content("\"a\"/* , */\"b\"", &c, &l, &mut pool));
+        assert!(is_valid_content("counter(a/*x*/)", &c, &l, &mut pool));
+        assert!(!is_valid_content("counter(a/**/b)", &c, &l, &mut pool));
         let (families, generic, _) = parse_font_family("\"a,b\" /* , */, serif").unwrap();
         assert_eq!(families, vec!["\"a,b\"", "serif"]);
         assert_eq!(generic, GenericFamily::Serif);
@@ -2076,15 +2089,16 @@ mod tests {
     fn content_rejects_bad_strings_and_escapes_nul_and_controls() {
         let c = ctx();
         let l = limits();
-        assert!(!is_valid_content("\"a\x0cb\"", &c, &l));
-        assert!(!is_valid_content("\"a\nb\"", &c, &l));
-        assert!(!is_valid_content("counter(a/*)", &c, &l));
+        let mut pool = StylePool::new();
+        assert!(!is_valid_content("\"a\x0cb\"", &c, &l, &mut pool));
+        assert!(!is_valid_content("\"a\nb\"", &c, &l, &mut pool));
+        assert!(!is_valid_content("counter(a/*)", &c, &l, &mut pool));
         assert_eq!(serialize_content("\"a\0b\"").as_ref(), "\"a\u{FFFD}b\"");
         assert_eq!(
             serialize_content("counters(x, \"a\0b\")").as_ref(),
             "counters(x, \"a\u{FFFD}b\")"
         );
-        assert!(is_valid_content("\"a'b\"", &c, &l));
+        assert!(is_valid_content("\"a'b\"", &c, &l, &mut pool));
         assert_eq!(
             serialize_content("counters(x, '.')").as_ref(),
             "counters(x, '.')"
@@ -2095,32 +2109,35 @@ mod tests {
     fn content_counter_prefix_handles_multibyte_tokens() {
         let c = ctx();
         let l = limits();
-        assert!(!is_valid_content("你好世界", &c, &l));
-        assert!(!is_valid_content("🦀🦀🦀", &c, &l));
-        assert!(is_valid_content("counter(x)", &c, &l));
-        assert!(is_valid_content("counters(x, '.')", &c, &l));
-        assert!(!is_valid_content("counter(x", &c, &l));
+        let mut pool = StylePool::new();
+        assert!(!is_valid_content("你好世界", &c, &l, &mut pool));
+        assert!(!is_valid_content("🦀🦀🦀", &c, &l, &mut pool));
+        assert!(is_valid_content("counter(x)", &c, &l, &mut pool));
+        assert!(is_valid_content("counters(x, '.')", &c, &l, &mut pool));
+        assert!(!is_valid_content("counter(x", &c, &l, &mut pool));
     }
 
     #[test]
     fn content_counter_accepts_escaped_identifiers() {
         let c = ctx();
         let l = limits();
+        let mut pool = StylePool::new();
         for value in [
             "counter(\\})",
             "counters(\\}, \".\")",
             "counter(\\}) / \"alt text\"",
             "counters(\\}, \".\") / \"alt text\"",
         ] {
-            assert!(is_valid_content(value, &c, &l), "{value}");
+            assert!(is_valid_content(value, &c, &l, &mut pool), "{value}");
         }
-        assert!(!is_valid_content("counter(1st)", &c, &l));
+        assert!(!is_valid_content("counter(1st)", &c, &l, &mut pool));
     }
 
     #[test]
     fn content_counter_skips_escaped_delimiters() {
         let c = ctx();
         let l = limits();
+        let mut pool = StylePool::new();
         let cases = [
             ("counter(\\))", true),
             ("counters(a\\,b, \".\")", true),
@@ -2130,7 +2147,11 @@ mod tests {
             ("counter(a, b, c)", false),
         ];
         for (value, expected) in cases {
-            assert_eq!(is_valid_content(value, &c, &l), expected, "{value}");
+            assert_eq!(
+                is_valid_content(value, &c, &l, &mut pool),
+                expected,
+                "{value}"
+            );
         }
     }
 
@@ -2178,9 +2199,10 @@ mod tests {
 
     #[test]
     fn color_values_resolve_palette_inside_expressions() {
+        // WPT css-color/parsing/color-computed-contrast-color-function.html.
         let (c, l) = (ctx(), limits());
         let mut pool = StylePool::new();
-        let cases = "buttonface|0|220,220,220,255\nbuttonface|1|107,107,107,255\ncanvastext|0|0,0,0,255\ncanvastext|1|232,232,232,255\nred|0|255,0,0,255\ncurrentcolor|0|none\nnotacolor|0|invalid";
+        let cases = "contrast-color(buttonface)|0|0,0,0,255\ncontrast-color(buttonface)|1|255,255,255,255\ncontrast-color(white)|0|0,0,0,255\ncontrast-color(black)|0|255,255,255,255\nalpha(from red / 0.5)|0|255,0,0,128\nred|0|255,0,0,255\ncurrentcolor|0|none\nnotacolor|0|invalid";
         for line in cases.lines() {
             let mut parts = line.split('|');
             let input = parts.next().unwrap();
@@ -2335,14 +2357,138 @@ mod tests {
     }
 
     #[test]
+    fn nested_currentcolor_uses_the_elements_own_color() {
+        let mut dom = TestDom::new();
+        let parent = dom.create_element("div");
+        let child = dom.create_element("div");
+        dom.set_attr(parent, "style", "color: rgb(0, 255, 0)");
+        dom.set_attr(
+            child,
+            "style",
+            "background-color: color-mix(in srgb, currentcolor, rgb(255, 0, 0))",
+        );
+        dom.append_child(dom.root(), parent);
+        dom.append_child(parent, child);
+        let styles = resolve_styles(&dom, &[]);
+        let id = styles.style_for(child.as_usize());
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "background-color")
+                .as_deref(),
+            Some("color(srgb 0.5 0.5 0)"),
+        );
+    }
+
+    #[test]
+    fn nested_currentcolor_sees_color_declared_after_background() {
+        let mut dom = TestDom::new();
+        let node = dom.create_element("div");
+        dom.append_child(dom.root(), node);
+        let css = "div { background-color: color-mix(in srgb, currentcolor, rgb(255, 0, 0)); \
+                   color: rgb(0, 255, 0); }";
+        let styles = resolve_styles(&dom, &[css]);
+        let id = styles.style_for(node.as_usize());
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "background-color")
+                .as_deref(),
+            Some("color(srgb 0.5 0.5 0)"),
+        );
+        assert_eq!(
+            styles.pool.serialize_property(id, "color").as_deref(),
+            Some("rgb(0, 255, 0)"),
+        );
+    }
+
+    #[test]
+    fn nested_currentcolor_sees_color_declared_before_background() {
+        let mut dom = TestDom::new();
+        let node = dom.create_element("div");
+        dom.append_child(dom.root(), node);
+        let css = "div { color: rgb(0, 255, 0); \
+                   background-color: color-mix(in srgb, currentcolor, rgb(255, 0, 0)); }";
+        let styles = resolve_styles(&dom, &[css]);
+        let id = styles.style_for(node.as_usize());
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "background-color")
+                .as_deref(),
+            Some("color(srgb 0.5 0.5 0)"),
+        );
+    }
+
+    #[test]
+    fn nested_currentcolor_is_not_shared_across_same_class_siblings() {
+        let mut dom = TestDom::new();
+        let green_parent = dom.create_element("div");
+        let blue_parent = dom.create_element("div");
+        let green = dom.create_element("span");
+        let blue = dom.create_element("span");
+        dom.set_attr(green_parent, "style", "color: rgb(0, 255, 0)");
+        dom.set_attr(blue_parent, "style", "color: rgb(0, 0, 255)");
+        dom.set_attr(green, "class", "shared");
+        dom.set_attr(blue, "class", "shared");
+        dom.append_child(dom.root(), green_parent);
+        dom.append_child(dom.root(), blue_parent);
+        dom.append_child(green_parent, green);
+        dom.append_child(blue_parent, blue);
+        let css = ".shared { background-color: color-mix(in srgb, currentcolor, rgb(255, 0, 0)); }";
+        let styles = resolve_styles(&dom, &[css]);
+        let bg = |node: crate::dom::NodeId| {
+            styles
+                .pool
+                .serialize_property(styles.style_for(node.as_usize()), "background-color")
+        };
+        assert_eq!(bg(green).as_deref(), Some("color(srgb 0.5 0.5 0)"));
+        assert_eq!(bg(blue).as_deref(), Some("color(srgb 0.5 0 0.5)"));
+    }
+
+    #[test]
+    fn nested_currentcolor_in_gradient_stop_and_shadow() {
+        let mut dom = TestDom::new();
+        let node = dom.create_element("div");
+        dom.set_attr(
+            node,
+            "style",
+            "color: rgb(0, 255, 0); \
+             background-image: linear-gradient(color-mix(in srgb, currentcolor, rgb(255, 0, 0)), blue); \
+             box-shadow: 1px 2px color-mix(in srgb, currentcolor, rgb(255, 0, 0))",
+        );
+        dom.append_child(dom.root(), node);
+        let styles = resolve_styles(&dom, &[]);
+        let id = styles.style_for(node.as_usize());
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "background-image")
+                .as_deref(),
+            Some("linear-gradient(color(srgb 0.5 0.5 0), rgb(0, 0, 255))"),
+        );
+        assert_eq!(
+            styles.pool.serialize_property(id, "box-shadow").as_deref(),
+            Some("color(srgb 0.5 0.5 0) 1px 2px 0px 0px"),
+        );
+    }
+
+    #[test]
     fn bare_currentcolor_and_color_pin_already_correct_semantics() {
         let mut dom = TestDom::new();
         let parent = dom.create_element("div");
         let bare = dom.create_element("div");
+        let own = dom.create_element("div");
         dom.set_attr(parent, "style", "color: rgb(0, 255, 0)");
         dom.set_attr(bare, "style", "background-color: currentcolor");
+        dom.set_attr(
+            own,
+            "style",
+            "color: color-mix(in srgb, currentcolor, rgb(255, 0, 0))",
+        );
         dom.append_child(dom.root(), parent);
         dom.append_child(parent, bare);
+        dom.append_child(parent, own);
         let styles = resolve_styles(&dom, &[]);
         assert_eq!(
             styles
@@ -2350,6 +2496,13 @@ mod tests {
                 .serialize_property(styles.style_for(bare.as_usize()), "background-color")
                 .as_deref(),
             Some("rgb(0, 255, 0)"),
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(styles.style_for(own.as_usize()), "color")
+                .as_deref(),
+            Some("color(srgb 0.5 0.5 0)"),
         );
     }
 }
