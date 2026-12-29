@@ -212,25 +212,22 @@ const ALIGN_TAGS: &[&str] = &[
     "tfoot", "col", "colgroup", "caption", "hr", "img", "center",
 ];
 const DIMENSION_TAGS: &[&str] = &[
-    "table", "td", "th", "img", "iframe", "canvas", "video", "hr", "col", "colgroup", "embed",
-    "object", "marquee",
+    "table", "td", "th", "img", "iframe", "video", "hr", "col", "colgroup", "embed", "object",
+    "marquee",
 ];
 const HEIGHT_EXTRA_TAGS: &[&str] = &["tr", "thead", "tbody", "tfoot"];
 const ZERO_REJECT_TAGS: &[&str] = &["table", "td", "th", "tr", "thead", "tbody", "tfoot"];
-const RATIO_TAGS: &[&str] = &["img", "video", "canvas"];
-const SPACED_TAGS: &[&str] = &[
-    "img", "table", "embed", "object", "iframe", "input", "marquee",
-];
+const RATIO_TAGS: &[&str] = &["img", "video"];
+const SPACED_TAGS: &[&str] = &["img", "embed", "object", "input", "marquee"];
 const BGCOLOR_TAGS: &[&str] = &[
     "body", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "col", "colgroup", "marquee",
 ];
 const VALIGN_TAGS: &[&str] = &[
-    "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup",
+    "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup", "img",
 ];
 const REPLACED_TAGS: &[&str] = &["img", "iframe", "embed", "object"];
 const BORDER_TAGS: &[&str] = &["img", "object"];
 const RULES_KEYWORDS: &[&str] = &["none", "groups", "rows", "cols", "all"];
-const VALIGN_OPTIONS: &[&str] = &["top", "middle", "bottom", "baseline"];
 const ALIGN_OPTIONS: &[&str] = &[
     "left",
     "right",
@@ -422,6 +419,10 @@ fn is_image_input<D: DomView>(dom: &D, node: NodeId, tag: &str) -> bool {
 
 #[inline(never)]
 fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
+    if tag == "canvas" {
+        canvas_dimensions(dom, node, out);
+        return;
+    }
     let image_input = is_image_input(dom, node, tag);
     let supported = image_input || DIMENSION_TAGS.contains(&tag);
     let validate = if ZERO_REJECT_TAGS.contains(&tag) {
@@ -445,6 +446,24 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
             value.push_str(&fmt_num(height));
             out.push((AspectRatio, value));
         }
+    }
+}
+
+fn canvas_dimensions<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
+    let width = dom
+        .attr_value(node, "width")
+        .and_then(parse_html_nonnegative_integer);
+    let height = dom
+        .attr_value(node, "height")
+        .and_then(parse_html_nonnegative_integer);
+    if let Some(width) = width {
+        push_hint(out, Width, &px_u32(width));
+    }
+    if let Some(height) = height {
+        push_hint(out, Height, &px_u32(height));
+    }
+    if let (Some(width), Some(height)) = (width, height) {
+        out.push((AspectRatio, format!("auto {width}/{height}")));
     }
 }
 
@@ -472,7 +491,7 @@ fn absolute_dimension(raw: &str) -> Option<f32> {
     if matches!(bytes.get(i), Some(b'%' | b'*')) {
         return None;
     }
-    (value > 0.0 && value.is_finite()).then_some(value)
+    (value >= 0.0 && value.is_finite()).then_some(value)
 }
 
 fn push_u32(out: &mut String, mut value: u32) {
@@ -680,12 +699,8 @@ fn hex_digit(byte: u8) -> u8 {
 #[inline(never)]
 fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     if VALIGN_TAGS.contains(&tag) {
-        let value = dom
-            .attr_value(node, "valign")
-            .map(str::trim_ascii)
-            .and_then(|raw| ci_pick(raw, VALIGN_OPTIONS));
-        if let Some(value) = value {
-            push_vertical_align(out, value);
+        if let Some(raw) = dom.attr_value(node, "valign") {
+            push_shorthand(VerticalAlign, raw.trim_ascii(), out);
         }
     }
     let replaced = is_image_input(dom, node, tag) || REPLACED_TAGS.contains(&tag);
@@ -1660,6 +1675,13 @@ mod tests {
         let percent = element(&mut dom, "img", &[("width", "50%"), ("height", "10")]);
         assert_eq!(hint(&dom, percent, AspectRatio), None);
         let zero = element(&mut dom, "img", &[("width", "0"), ("height", "10")]);
-        assert_eq!(hint(&dom, zero, AspectRatio), None);
+        assert_hint(&dom, zero, AspectRatio, "auto 0/10");
+        let canvas = element(&mut dom, "canvas", &[("width", "5%"), ("height", "10%")]);
+        assert_hint(&dom, canvas, Width, "5px");
+        assert_hint(&dom, canvas, AspectRatio, "auto 5/10");
+        let valign = element(&mut dom, "img", &[("valign", "text-top")]);
+        assert_hint(&dom, valign, AlignmentBaseline, "text-top");
+        let table = element(&mut dom, "table", &[("hspace", "5")]);
+        assert_eq!(hint(&dom, table, MarginLeft), None);
     }
 }
