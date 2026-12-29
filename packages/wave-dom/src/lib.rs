@@ -7201,6 +7201,12 @@ impl Document {
             hashed_rules.or_else(|| KnownRules::hashed(sheet_text, &sheet))
         };
         drop(css);
+        // The sheet reads these spans later, so an edit of the text must not change them.
+        if let Some(KnownRules::Written(spans)) = &rule_texts {
+            for &span in spans {
+                self.text_buf.mark_shared(span);
+            }
+        }
         self.note_end_reach(features);
         self.note_attr_references(references);
         self.trim_style_text(node);
@@ -8087,7 +8093,7 @@ impl Document {
             }
         }
         if has_written {
-            self.remap_written_rules(&old_text, &moved);
+            self.remap_written_rules(&old_text, &moved, &mut new_text);
         }
         self.text_buf = new_text;
     }

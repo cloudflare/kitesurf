@@ -644,3 +644,20 @@ fn removing_a_shadow_link_removes_its_rules() {
     doc.resolve_styles();
     assert_eq!(color_of(&doc, span), rgb(0, 0, 0));
 }
+
+#[test]
+fn text_moved_out_of_a_style_can_be_edited_in_place() {
+    let mut doc = Document::from_html(
+        "<!doctype html><html><head></head><body><p id=a>a</p>\
+        <style id=s>#a { color: red } #b { color: blue }</style></body></html>",
+    );
+    doc.resolve_styles();
+    assert_eq!(color(&mut doc, "a"), rgb(255, 0, 0));
+    let style = by_id(&doc, "s");
+    let text = doc.last_child(style).expect("style text");
+    let paragraph = by_id(&doc, "a");
+    assert!(doc.append_child(paragraph, text));
+    assert!(doc.set_text(text, "12345678"));
+    assert_eq!(color(&mut doc, "a"), rgb(0, 0, 0));
+    assert_eq!(doc.text_content(paragraph), "a12345678");
+}

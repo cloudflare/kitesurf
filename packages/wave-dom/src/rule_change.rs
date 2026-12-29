@@ -299,6 +299,7 @@ impl Document {
         &mut self,
         old_text: &TextBuffer,
         moved: &FxHashMap<TextSpan, TextSpan>,
+        new_text: &mut TextBuffer,
     ) {
         let guard = self.shared_lock.read();
         for index in 0..self.author_stylesheets.len() {
@@ -309,6 +310,9 @@ impl Document {
             let new_spans: Option<Vec<TextSpan>> =
                 spans.iter().map(|span| moved.get(span).copied()).collect();
             if let Some(new_spans) = new_spans {
+                for &span in &new_spans {
+                    new_text.mark_shared(span);
+                }
                 self.author_stylesheets[index].rule_texts = Some(KnownRules::Written(new_spans));
                 continue;
             }
