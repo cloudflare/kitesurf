@@ -581,7 +581,6 @@ pub enum OuterHeights {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstraintSpaceRare {
     pub fragmentainer_block_size: Option<f32>,
-    pub fragmentainer_offset: f32,
     /// Content width of the multi-column box whose columns a `column-span: all` box spans.
     pub span_inline: Option<f32>,
     /// Collapsed-border cell border edges `[top, right, bottom, left]`, already halved.
@@ -615,7 +614,6 @@ pub struct ConstraintSpaceRare {
 impl ConstraintSpaceRare {
     const DEFAULT: Self = Self {
         fragmentainer_block_size: None,
-        fragmentainer_offset: 0.0,
         span_inline: None,
         border_override: None,
         replaced_block: None,
@@ -690,6 +688,8 @@ pub struct ConstraintSpace {
     /// The box that is laid out as if its preferred block size were `auto`. Inline for the same
     /// reason as `grown_box`.
     pub(crate) content_sized: Option<BoxId>,
+    /// Offset of this box's fragmentainer; set for every in-flow box, so it stays inline.
+    pub fragmentainer_offset: f32,
     /// Rare constraints, allocated only when one of them leaves its default value.
     pub(crate) rare: Option<Rc<ConstraintSpaceRare>>,
 }
@@ -750,6 +750,7 @@ impl PartialEq for ConstraintSpace {
             && self.keep_inline_extent == other.keep_inline_extent
             && self.grown_box == other.grown_box
             && self.content_sized == other.content_sized
+            && self.fragmentainer_offset == other.fragmentainer_offset
             && self.rare_eq(other)
     }
 }
@@ -761,19 +762,18 @@ macro_rules! rare_setters {
                 /// Set this rare constraint, keeping storage absent for the default value.
                 #[inline]
                 pub(crate) fn $set(&mut self, value: $ty) {
-                    let is_default = value == $default;
-                    if self.rare.is_none() && is_default {
+                    if self.$field == value {
                         return;
                     }
-                    if self.rare.as_deref().is_some_and(|rare| rare.$field == value) {
-                        return;
+                    if value == $default {
+                        let mut cleared = self.rare_fields().clone();
+                        cleared.$field = $default;
+                        if cleared.is_default() {
+                            self.rare = None;
+                            return;
+                        }
                     }
-                    let inner = self.rare_mut();
-                    inner.$field = value;
-                    let clear = is_default && inner.is_default();
-                    if clear {
-                        self.rare = None;
-                    }
+                    self.rare_mut().$field = value;
                 }
             )*
         }
@@ -781,6 +781,11 @@ macro_rules! rare_setters {
 }
 
 impl ConstraintSpace {
+    /// Set the fragmentainer offset. It stays inline, set for every in-flow box.
+    #[inline]
+    pub(crate) fn set_fragmentainer_offset(&mut self, value: f32) {
+        self.fragmentainer_offset = value;
+    }
     /// Set the kept inline extent. It stays inline, because a root space sets it for each island.
     #[inline]
     pub(crate) fn set_keep_inline_extent(&mut self, value: Option<(f32, f32)>) {
@@ -800,7 +805,6 @@ impl ConstraintSpace {
 
 rare_setters! {
     set_fragmentainer_block_size => fragmentainer_block_size: Option<f32>, None;
-    set_fragmentainer_offset => fragmentainer_offset: f32, 0.0;
     set_span_inline => span_inline: Option<f32>, None;
     set_border_override => border_override: Option<[f32; 4]>, None;
     set_replaced_block => replaced_block: Option<f32>, None;
@@ -1981,5 +1985,32 @@ mod tests {
         assert_eq!(left, base);
         assert_eq!(left.shared_hash(), base.shared_hash());
         assert_eq!(left.cache_key(0), base.cache_key(0));
+    }
+
+    #[test]
+    fn setting_a_default_rare_value_keeps_no_storage() {
+        let mut space = viewport(800.0, 600.0);
+        space.set_trim_start(false);
+        space.set_annotation_space(0.0);
+        space.set_fragmentainer_offset(0.0);
+        assert!(space.rare.is_none());
+        space.set_fragmentainer_offset(25.0);
+        assert!(space.rare.is_none());
+        assert_eq!(space.fragmentainer_offset, 25.0);
+    }
+
+    #[test]
+    fn rare_part_holding_only_defaults_matches_no_rare_part() {
+        let base = viewport(800.0, 600.0);
+        let mut with_defaults = base.clone();
+        with_defaults.rare = Some(Rc::new(super::ConstraintSpaceRare::DEFAULT));
+        assert_eq!(base, with_defaults);
+        assert_eq!(base.shared_hash(), with_defaults.shared_hash());
+        assert_eq!(base.constraint_hash(), with_defaults.constraint_hash());
+        assert_eq!(base.cache_key(9), with_defaults.cache_key(9));
+        assert_eq!(
+            base.layout_cache_hash(OuterHeights::All),
+            with_defaults.layout_cache_hash(OuterHeights::All)
+        );
     }
 }
