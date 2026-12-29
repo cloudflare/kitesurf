@@ -87,7 +87,7 @@ static RANGE_LP_VALUE: Syntax = Syntax::LengthPct {
     min: f32::NEG_INFINITY,
 };
 static RANGE_LP: Syntax = Syntax::Custom(parse_range_lp);
-static RANGE_ITEM: Syntax = Syntax::OneOf(&[
+pub(super) static RANGE_ITEM: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["normal"]),
     Syntax::Seq(
         Sep::Space,
@@ -105,8 +105,8 @@ static RANGE_ITEM: Syntax = Syntax::OneOf(&[
     ),
     Syntax::Custom(parse_range_lp),
 ]);
-static RANGE_START_ITEM: Syntax = Syntax::Map(&RANGE_ITEM, range_start);
-static RANGE_END_ITEM: Syntax = Syntax::Map(&RANGE_ITEM, range_end);
+pub(super) static RANGE_START_ITEM: Syntax = Syntax::Map(&RANGE_ITEM, range_start);
+pub(super) static RANGE_END_ITEM: Syntax = Syntax::Map(&RANGE_ITEM, range_end);
 
 fn range_value(value: ExtValue, default_pct: f32) -> ExtValue {
     let replacement = match &value {
@@ -122,11 +122,11 @@ fn range_value(value: ExtValue, default_pct: f32) -> ExtValue {
     replacement.unwrap_or(value)
 }
 
-fn range_start(value: ExtValue) -> Option<ExtValue> {
+pub(super) fn range_start(value: ExtValue) -> Option<ExtValue> {
     Some(range_value(value, 0.0))
 }
 
-fn range_end(value: ExtValue) -> Option<ExtValue> {
+pub(super) fn range_end(value: ExtValue) -> Option<ExtValue> {
     Some(range_value(value, 100.0))
 }
 

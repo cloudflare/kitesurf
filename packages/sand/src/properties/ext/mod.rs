@@ -17,6 +17,7 @@ pub mod shapes;
 pub mod svg;
 pub mod syntax;
 pub mod text;
+pub mod timelines;
 pub mod transforms;
 pub mod value;
 
@@ -108,6 +109,7 @@ pub static FAMILIES: &[&[ExtRow]] = &[
     shapes::ROWS,
     svg::ROWS,
     text::ROWS,
+    timelines::ROWS,
     transforms::ROWS,
 ];
 

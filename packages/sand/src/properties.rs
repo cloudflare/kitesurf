@@ -215,6 +215,7 @@ properties! {
     AnimationRangeStart "animation-range-start" false Ext;
     AnimationTimeline "animation-timeline" false Pending;
     AnimationTimingFunction "animation-timing-function" false Ext;
+    AnimationTrigger "animation-trigger" false Ext;
     Appearance "appearance" false Ext;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackdropFilter "backdrop-filter" false Ext;
@@ -397,6 +398,8 @@ properties! {
     InsetInlineEnd "inset-inline-end" false LengthPctAuto;
     InsetInlineStart "inset-inline-start" false LengthPctAuto;
     Interactivity "interactivity" true Ext;
+    InterestDelayEnd "interest-delay-end" false Ext;
+    InterestDelayStart "interest-delay-start" false Ext;
     Isolation "isolation" false Ext;
     JustifyContent "justify-content" false Keyword;
     JustifyItems "justify-items" false Keyword;
@@ -520,6 +523,8 @@ properties! {
     ScrollSnapStop "scroll-snap-stop" false Ext;
     ScrollSnapType "scroll-snap-type" false Ext;
     ScrollTargetGroup "scroll-target-group" false Ext;
+    ScrollTimelineAxis "scroll-timeline-axis" false Ext;
+    ScrollTimelineName "scroll-timeline-name" false Ext;
     ScrollbarColor "scrollbar-color" true Ext;
     ScrollbarGutter "scrollbar-gutter" false Ext;
     ScrollbarWidth "scrollbar-width" false Ext;
@@ -570,6 +575,13 @@ properties! {
     TextUnderlinePosition "text-underline-position" true Ext;
     TextWrapMode "text-wrap-mode" true Keyword;
     TextWrapStyle "text-wrap-style" true Keyword;
+    TimelineScope "timeline-scope" false Ext;
+    TimelineTriggerActivationRangeEnd "timeline-trigger-activation-range-end" false Ext;
+    TimelineTriggerActivationRangeStart "timeline-trigger-activation-range-start" false Ext;
+    TimelineTriggerActiveRangeEnd "timeline-trigger-active-range-end" false Ext;
+    TimelineTriggerActiveRangeStart "timeline-trigger-active-range-start" false Ext;
+    TimelineTriggerName "timeline-trigger-name" false Ext;
+    TimelineTriggerSource "timeline-trigger-source" false Ext;
     Top "top" false LengthPctAuto;
     TouchAction "touch-action" false Ext;
     Transform "transform" false Raw;
@@ -582,10 +594,15 @@ properties! {
     TransitionProperty "transition-property" false Ext;
     TransitionTimingFunction "transition-timing-function" false Ext;
     Translate "translate" false Ext;
+    TriggerScope "trigger-scope" false Ext;
     UnicodeBidi "unicode-bidi" false Ext;
     UserSelect "user-select" false Ext;
     VectorEffect "vector-effect" false Ext;
+    ViewTimelineAxis "view-timeline-axis" false Ext;
+    ViewTimelineInset "view-timeline-inset" false Ext;
+    ViewTimelineName "view-timeline-name" false Ext;
     ViewTransitionClass "view-transition-class" false Ext;
+    ViewTransitionGroup "view-transition-group" false Ext;
     ViewTransitionName "view-transition-name" false Ext;
     Visibility "visibility" true Keyword;
     WhiteSpaceCollapse "white-space-collapse" true Keyword;
@@ -1084,6 +1101,7 @@ shorthands! {
     Inset "inset" => [Top, Right, Bottom, Left];
     InsetBlock "inset-block" => [InsetBlockStart, InsetBlockEnd];
     InsetInline "inset-inline" => [InsetInlineStart, InsetInlineEnd];
+    InterestDelay "interest-delay" => [InterestDelayStart, InterestDelayEnd];
     ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
     Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
     MarginBlock "margin-block" => [MarginBlockStart, MarginBlockEnd];
@@ -1110,12 +1128,17 @@ shorthands! {
     ScrollPadding "scroll-padding" => [ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft];
     ScrollPaddingBlock "scroll-padding-block" => [ScrollPaddingBlockStart, ScrollPaddingBlockEnd];
     ScrollPaddingInline "scroll-padding-inline" => [ScrollPaddingInlineStart, ScrollPaddingInlineEnd];
+    ScrollTimeline "scroll-timeline" => [ScrollTimelineName, ScrollTimelineAxis];
     TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
     TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
     TextEmphasis "text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
+    TimelineTrigger "timeline-trigger" => [TimelineTriggerName, TimelineTriggerSource, TimelineTriggerActivationRangeStart, TimelineTriggerActivationRangeEnd, TimelineTriggerActiveRangeStart, TimelineTriggerActiveRangeEnd];
+    TimelineTriggerActivationRange "timeline-trigger-activation-range" => [TimelineTriggerActivationRangeStart, TimelineTriggerActivationRangeEnd];
+    TimelineTriggerActiveRange "timeline-trigger-active-range" => [TimelineTriggerActiveRangeStart, TimelineTriggerActiveRangeEnd];
     Transition "transition" => [TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior];
     VerticalAlign "vertical-align" => [AlignmentBaseline, BaselineShift, BaselineSource];
+    ViewTimeline "view-timeline" => [ViewTimelineName, ViewTimelineAxis, ViewTimelineInset];
     WhiteSpace "white-space" => [TextWrapMode, WhiteSpaceCollapse];
 }
 

@@ -260,6 +260,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         | BorderBlockColor
         | BorderInlineColor
         | OverscrollBehavior
+        | InterestDelay
         | CornerTopShape
         | CornerRightShape
         | CornerBottomShape
@@ -313,6 +314,11 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         Animation => Spec::Fn(expand_animation),
         Columns => Spec::Fn(expand_columns),
         AnimationRange => Spec::Fn(expand_animation_range),
+        ScrollTimeline => Spec::Fn(expand_scroll_timeline),
+        ViewTimeline => Spec::Fn(expand_view_timeline),
+        TimelineTrigger => Spec::Fn(expand_timeline_trigger),
+        TimelineTriggerActivationRange => Spec::Fn(expand_timeline_trigger_activation_range),
+        TimelineTriggerActiveRange => Spec::Fn(expand_timeline_trigger_active_range),
         TextBox => Spec::Fn(expand_text_box),
         TextEmphasis => Spec::Fn(expand_text_emphasis),
         TextDecoration => Spec::Fn(expand_text_decoration),
@@ -1312,35 +1318,44 @@ const ANIMATION_RANGE_NAMES: &[&str] = &[
     "exit-crossing",
 ];
 
-fn animation_range_end_default(start: &str) -> &str {
+fn animation_range_end_default(start: &str, allow_auto: bool) -> &str {
     let first = start.split_ascii_whitespace().next().unwrap_or("");
     if keyword_in(first, ANIMATION_RANGE_NAMES) && !crate::ascii::eq_ci(first, "normal") {
         first
+    } else if allow_auto {
+        "auto"
     } else {
         "normal"
     }
 }
 
-fn parse_range_layer(tokens: &[&str], limits: &StyleLimits) -> Option<(String, String)> {
+fn parse_range_layer(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    ids: (PropertyId, PropertyId),
+    allow_auto: bool,
+) -> Option<(String, String)> {
+    let (start_id, end_id) = ids;
     let start_all = tokens.join(" ");
-    if longhand_accepts(AnimationRangeStart, &start_all, limits) {
-        let end = animation_range_end_default(&start_all).to_owned();
-        return longhand_accepts(AnimationRangeEnd, &end, limits).then_some((start_all, end));
+    if longhand_accepts(start_id, &start_all, limits) {
+        let end = animation_range_end_default(&start_all, allow_auto).to_owned();
+        return longhand_accepts(end_id, &end, limits).then_some((start_all, end));
     }
     (1..tokens.len()).rev().find_map(|split| {
         let start = tokens[..split].join(" ");
         let end = tokens[split..].join(" ");
-        (longhand_accepts(AnimationRangeStart, &start, limits)
-            && longhand_accepts(AnimationRangeEnd, &end, limits))
-        .then_some((start, end))
+        (longhand_accepts(start_id, &start, limits) && longhand_accepts(end_id, &end, limits))
+            .then_some((start, end))
     })
 }
 
 #[inline(never)]
-fn expand_animation_range(
+fn expand_range_shorthand(
     tokens: &[&str],
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
+    ids: (PropertyId, PropertyId),
+    allow_auto: bool,
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let layers = comma_layers(&joined, limits)?;
@@ -1351,7 +1366,7 @@ fn expand_animation_range(
         if layer_tokens.is_empty() || layer_tokens.len() > 4 {
             return None;
         }
-        let (start, end) = parse_range_layer(&layer_tokens, limits)?;
+        let (start, end) = parse_range_layer(&layer_tokens, limits, ids, allow_auto)?;
         starts.push(start);
         ends.push(end);
     }
@@ -1359,11 +1374,265 @@ fn expand_animation_range(
     let end_value = ends.join(", ");
     push_decls(
         out,
-        &[
-            (AnimationRangeStart, start_value.as_str()),
-            (AnimationRangeEnd, end_value.as_str()),
-        ],
+        &[(ids.0, start_value.as_str()), (ids.1, end_value.as_str())],
     );
+    Some(())
+}
+
+fn expand_animation_range(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ids = (AnimationRangeStart, AnimationRangeEnd);
+    expand_range_shorthand(tokens, limits, out, ids, false)
+}
+
+fn expand_timeline_trigger_activation_range(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ids = (
+        TimelineTriggerActivationRangeStart,
+        TimelineTriggerActivationRangeEnd,
+    );
+    expand_range_shorthand(tokens, limits, out, ids, false)
+}
+
+fn expand_timeline_trigger_active_range(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let ids = (
+        TimelineTriggerActiveRangeStart,
+        TimelineTriggerActiveRangeEnd,
+    );
+    expand_range_shorthand(tokens, limits, out, ids, true)
+}
+
+fn expand_scroll_timeline(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    expand_timeline_shorthand(tokens, limits, out, false)
+}
+
+fn expand_view_timeline(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    expand_timeline_shorthand(tokens, limits, out, true)
+}
+
+fn parse_timeline_layer(
+    toks: &[&str],
+    limits: &StyleLimits,
+    view: bool,
+) -> Option<(String, String, String)> {
+    let (&name, rest) = toks.split_first()?;
+    let name_id = if view {
+        ViewTimelineName
+    } else {
+        ScrollTimelineName
+    };
+    let axis_id = if view {
+        ViewTimelineAxis
+    } else {
+        ScrollTimelineAxis
+    };
+    if !longhand_accepts(name_id, name, limits) {
+        return None;
+    }
+    let (mut axis, mut inset) = (None, None);
+    let mut index = 0usize;
+    while index < rest.len() {
+        if axis.is_none() && longhand_accepts(axis_id, rest[index], limits) {
+            axis = Some(rest[index].to_owned());
+            index += 1;
+            continue;
+        }
+        if view && inset.is_none() {
+            if let Some(second) = rest.get(index + 1) {
+                let pair = join2(rest[index], second);
+                if longhand_accepts(ViewTimelineInset, &pair, limits) {
+                    inset = Some(pair);
+                    index += 2;
+                    continue;
+                }
+            }
+            if longhand_accepts(ViewTimelineInset, rest[index], limits) {
+                inset = Some(rest[index].to_owned());
+                index += 1;
+                continue;
+            }
+        }
+        return None;
+    }
+    Some((
+        name.to_owned(),
+        axis.unwrap_or_else(|| "block".to_owned()),
+        inset.unwrap_or_else(|| "auto".to_owned()),
+    ))
+}
+
+#[inline(never)]
+fn expand_timeline_shorthand(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+    view: bool,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = comma_layers(&joined, limits)?;
+    let (mut names, mut axes, mut insets) = (Vec::new(), Vec::new(), Vec::new());
+    for raw in raw_layers {
+        let toks = ws_tokens(raw, limits)?;
+        let (name, axis, inset) = parse_timeline_layer(&toks, limits, view)?;
+        names.push(name);
+        axes.push(axis);
+        insets.push(inset);
+    }
+    let name_value = names.join(", ");
+    let axis_value = axes.join(", ");
+    let inset_value = insets.join(", ");
+    let name_id = if view {
+        ViewTimelineName
+    } else {
+        ScrollTimelineName
+    };
+    let axis_id = if view {
+        ViewTimelineAxis
+    } else {
+        ScrollTimelineAxis
+    };
+    let mut decls = vec![
+        (name_id, name_value.as_str()),
+        (axis_id, axis_value.as_str()),
+    ];
+    if view {
+        decls.push((ViewTimelineInset, inset_value.as_str()));
+    }
+    push_decls(out, &decls);
+    Some(())
+}
+
+fn consume_range_tokens(
+    tokens: &[&str],
+    index: &mut usize,
+    id: PropertyId,
+    limits: &StyleLimits,
+) -> Option<String> {
+    let first = *tokens.get(*index)?;
+    if let Some(second) = tokens.get(*index + 1) {
+        let pair = join2(first, second);
+        if longhand_accepts(id, &pair, limits) {
+            *index += 2;
+            return Some(pair);
+        }
+    }
+    if longhand_accepts(id, first, limits) {
+        *index += 1;
+        return Some(first.to_owned());
+    }
+    None
+}
+
+fn parse_range_pair(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    ids: (PropertyId, PropertyId),
+    allow_auto: bool,
+    required: bool,
+) -> Option<Option<(String, String)>> {
+    let mut index = 0usize;
+    let start = consume_range_tokens(tokens, &mut index, ids.0, limits);
+    let end = consume_range_tokens(tokens, &mut index, ids.1, limits);
+    if index != tokens.len() {
+        return None;
+    }
+    let default_start = if allow_auto { "auto" } else { "normal" };
+    match (start, end) {
+        (Some(start), Some(end)) => Some(Some((start, end))),
+        (Some(start), None) => {
+            let end = animation_range_end_default(&start, allow_auto).to_owned();
+            Some(Some((start, end)))
+        }
+        (None, Some(end)) => Some(Some((default_start.to_owned(), end))),
+        (None, None) if required => None,
+        (None, None) => Some(None),
+    }
+}
+
+fn parse_timeline_trigger_layer(raw: &str, limits: &StyleLimits) -> Option<[String; 6]> {
+    let toks = ws_tokens(raw, limits)?;
+    if toks.is_empty() {
+        return None;
+    }
+    let slash = toks.iter().position(|tok| *tok == "/");
+    let activation = match slash {
+        Some(index) => &toks[..index],
+        None => &toks[..],
+    };
+    let mut index = 0usize;
+    let name = match activation.first() {
+        Some(tok) if longhand_accepts(TimelineTriggerName, tok, limits) => {
+            index = 1;
+            (*tok).to_owned()
+        }
+        _ => "none".to_owned(),
+    };
+    let source = match activation.get(index) {
+        Some(tok) if longhand_accepts(TimelineTriggerSource, tok, limits) => {
+            index += 1;
+            (*tok).to_owned()
+        }
+        _ => "auto".to_owned(),
+    };
+    let activation_ids = (
+        TimelineTriggerActivationRangeStart,
+        TimelineTriggerActivationRangeEnd,
+    );
+    let (start, end) =
+        parse_range_pair(&activation[index..], limits, activation_ids, false, false)?
+            .unwrap_or_else(|| ("normal".to_owned(), "normal".to_owned()));
+    let (active_start, active_end) = match slash {
+        Some(slash_index) => {
+            let active_ids = (
+                TimelineTriggerActiveRangeStart,
+                TimelineTriggerActiveRangeEnd,
+            );
+            parse_range_pair(&toks[slash_index + 1..], limits, active_ids, true, true)?.unwrap()
+        }
+        None => ("auto".to_owned(), "auto".to_owned()),
+    };
+    Some([name, source, start, end, active_start, active_end])
+}
+
+#[inline(never)]
+fn expand_timeline_trigger(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = comma_layers(&joined, limits)?;
+    let mut layers: Vec<[String; 6]> = Vec::with_capacity(raw_layers.len());
+    for raw in raw_layers {
+        layers.push(parse_timeline_trigger_layer(raw, limits)?);
+    }
+    let props = [
+        TimelineTriggerName,
+        TimelineTriggerSource,
+        TimelineTriggerActivationRangeStart,
+        TimelineTriggerActivationRangeEnd,
+        TimelineTriggerActiveRangeStart,
+        TimelineTriggerActiveRangeEnd,
+    ];
+    push_layers(out, &layers[..], props);
     Some(())
 }
 const TEXT_BOX_TRIM: &[&str] = &["none", "trim-start", "trim-end", "trim-both"];
@@ -4203,6 +4472,46 @@ mod tests {
         );
         assert!(expanded(AnimationRange, "thing").is_empty());
         assert!(expanded(AnimationRange, "entry 10% extra").is_empty());
+    }
+
+    #[test]
+    fn timeline_shorthands_expand_like_chrome() {
+        assert_eq!(values(ScrollTimeline, "--a block"), ["--a", "block"]);
+        assert_eq!(
+            values(ScrollTimeline, "--a x, --b"),
+            ["--a, --b", "x, block"]
+        );
+        assert_eq!(
+            values(ViewTimeline, "--a 10px inline"),
+            ["--a", "inline", "10px"]
+        );
+        assert_eq!(
+            values(ViewTimeline, "--a auto 10px"),
+            ["--a", "block", "auto 10px"]
+        );
+        assert!(expanded(ScrollTimeline, "block --a").is_empty());
+        assert!(expanded(ViewTimeline, "--a inline inline").is_empty());
+        assert_eq!(values(InterestDelay, "100ms"), ["100ms", "100ms"]);
+        assert_eq!(values(InterestDelay, "100ms normal"), ["100ms", "normal"]);
+        assert!(expanded(InterestDelay, "-5ms").is_empty());
+        assert_eq!(
+            values(TimelineTriggerActivationRange, "entry 10%"),
+            ["entry 10%", "entry"]
+        );
+        assert_eq!(
+            values(TimelineTriggerActiveRange, "normal"),
+            ["normal", "auto"]
+        );
+        assert_eq!(
+            values(TimelineTrigger, "--a scroll() entry exit / entry"),
+            ["--a", "scroll()", "entry", "exit", "entry", "entry"]
+        );
+        assert_eq!(
+            values(TimelineTrigger, "--a --b"),
+            ["--a", "--b", "normal", "normal", "auto", "auto"]
+        );
+        assert!(expanded(TimelineTrigger, "--a scroll() entry /").is_empty());
+        assert!(expanded(TimelineTrigger, "--a scroll() auto").is_empty());
     }
 
     #[test]

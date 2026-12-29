@@ -484,3 +484,66 @@ fn logical_contain_intrinsic_sizes_use_physical_rows() {
         ContainIntrinsicWidth,
     );
 }
+
+#[test]
+fn timelines_match_chrome() {
+    // Expected texts from Chrome computed values for the timeline family.
+    use super::check_cases;
+    use super::timelines::ROWS;
+    let cases: &[(&str, &str, Option<&str>)] = &[
+        ("scroll-timeline-name", "none", Some("none")),
+        ("scroll-timeline-name", "--a, none", Some("--a, none")),
+        ("scroll-timeline-name", "a", None),
+        ("scroll-timeline-axis", "x, y", Some("x, y")),
+        ("scroll-timeline-axis", "block inline", None),
+        ("view-timeline-inset", "auto auto", Some("auto")),
+        ("view-timeline-inset", "10px 20px", Some("10px 20px")),
+        (
+            "view-timeline-inset",
+            "calc(10px + 5%)",
+            Some("calc(5% + 10px)"),
+        ),
+        ("timeline-scope", "--a, --b", Some("--a, --b")),
+        ("timeline-scope", "all", None),
+        ("trigger-scope", "ALL", Some("all")),
+        ("trigger-scope", "none, --a", None),
+        (
+            "animation-trigger",
+            "--a play reset",
+            Some("--a play reset"),
+        ),
+        ("animation-trigger", "--a play reset pause", None),
+        (
+            "timeline-trigger-source",
+            "scroll(nearest block)",
+            Some("scroll()"),
+        ),
+        (
+            "timeline-trigger-source",
+            "view(10px inline)",
+            Some("view(inline 10px)"),
+        ),
+        ("timeline-trigger-source", "view(none)", None),
+        (
+            "timeline-trigger-activation-range-start",
+            "entry 0%",
+            Some("entry"),
+        ),
+        ("timeline-trigger-activation-range-start", "auto", None),
+        ("timeline-trigger-active-range-start", "auto", Some("auto")),
+        (
+            "timeline-trigger-active-range-end",
+            "normal",
+            Some("normal"),
+        ),
+        ("view-transition-group", "Normal", Some("normal")),
+        ("view-transition-group", "A", Some("A")),
+        ("view-transition-group", "default", None),
+        ("view-transition-scope", "ALL", Some("all")),
+        ("view-transition-scope", "auto", None),
+        ("interest-delay-start", "100ms", Some("0.1s")),
+        ("interest-delay-start", "-100ms", None),
+        ("interest-delay-end", "calc(1s + 100ms)", Some("1.1s")),
+    ];
+    check_cases(ROWS, cases);
+}
