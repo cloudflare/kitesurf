@@ -537,8 +537,8 @@ fn join2(a: &str, b: &str) -> String {
     out
 }
 #[inline(never)]
-fn ws_tokens<'a>(layer: &'a str, limits: &StyleLimits) -> Option<InlineVec<&'a str, 4>> {
-    split_tokens(layer, Sep::Whitespace, limits, false)
+fn ws_tokens<'a>(layer: &'a str, limits: &StyleLimits) -> Option<InlineVec<&'a str, 8>> {
+    clip_tokens(layer, limits)
 }
 #[inline(never)]
 fn comma_layers<'a>(joined: &'a str, limits: &StyleLimits) -> Option<InlineVec<&'a str, 4>> {
@@ -1696,29 +1696,6 @@ fn expand_text_emphasis(
     );
     Some(())
 }
-/// Split `/` out of tokens that hold no function call, so `10px/auto` parses.
-fn offset_tokens<'a>(tokens: &[&'a str]) -> Option<Vec<&'a str>> {
-    if !tokens.iter().any(|token| token.contains('/')) {
-        return Some(tokens.to_vec());
-    }
-    let mut out = Vec::with_capacity(tokens.len() + 2);
-    for &token in tokens {
-        if token.contains('(') || !token.contains('/') {
-            out.push(token);
-            continue;
-        }
-        for (index, part) in token.split('/').enumerate() {
-            if part.is_empty() {
-                return None;
-            }
-            if index > 0 {
-                out.push("/");
-            }
-            out.push(part);
-        }
-    }
-    Some(out)
-}
 /// Longest prefix of at most two tokens accepted by `property`.
 fn take_longhand(property: PropertyId, rest: &mut &[&str], limits: &StyleLimits) -> Option<String> {
     for count in [2usize, 1] {
@@ -1747,11 +1724,10 @@ fn take_one(property: PropertyId, rest: &mut &[&str], limits: &StyleLimits) -> O
 /// `offset` shorthand: position, path, distance and rotate in either order, `/` anchor.
 #[inline(never)]
 fn expand_offset(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let tokens = offset_tokens(tokens)?;
     let slash = tokens.iter().position(|token| *token == "/");
     let (head, anchor) = match slash {
-        Some(index) => (&tokens[..index], tokens.get(index + 1..)?),
-        None => (&tokens[..], &tokens[tokens.len()..]),
+        Some(index) => (tokens.get(..index)?, tokens.get(index + 1..)?),
+        None => (tokens, tokens.get(tokens.len()..)?),
     };
     let anchor = if slash.is_some() {
         let value = anchor.join(" ");
@@ -3213,7 +3189,7 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     let mut line_height = "normal";
     if tokens.get(i) == Some(&"/") {
         let v = *tokens.get(i + 1)?;
-        if !longhand_accepts(LineHeight, v, limits) {
+        if v.contains('(') || !longhand_accepts(LineHeight, v, limits) {
             return None;
         }
         line_height = v;
@@ -3761,6 +3737,37 @@ mod tests {
         assert!(expanded(Offset, "auto 45deg").is_empty());
         assert!(expanded(Offset, "/ auto").is_empty());
         assert!(expanded(Offset, "bogus").is_empty());
+    }
+
+    #[test]
+    fn unspaced_slashes_split_like_chrome() {
+        for (shorthand, spaced) in [
+            (Offset, "path(\"M0 0\") / auto"),
+            (BorderRadius, "1px / 2px"),
+            (BorderImage, "url(a) 1 / 2px"),
+            (GridArea, "a / b"),
+            (GridRow, "span 2 / 3"),
+            (Background, "center / cover"),
+            (Background, "calc(1px) 0 / auto"),
+            (Mask, "center / cover"),
+        ] {
+            let unspaced = spaced.replace(" / ", "/");
+            assert_eq!(
+                values(shorthand, &unspaced),
+                values(shorthand, spaced),
+                "{unspaced}"
+            );
+        }
+        assert_eq!(
+            values(BorderRadius, "calc(1px)/calc(2px)"),
+            ["calc(1px) calc(2px)"; 4]
+        );
+        assert_eq!(values(GridRow, "span 2/3"), ["span 2", "3"]);
+        assert_eq!(
+            values(Offset, "path(\"M0 0\")/auto"),
+            ["normal", "path(\"M0 0\")", "0px", "auto", "auto"]
+        );
+        assert!(expanded(Font, "16px/calc(2)").is_empty());
     }
 
     #[test]
@@ -4313,10 +4320,7 @@ mod tests {
     fn font_shorthand_rules_from_font_parsing() {
         // Stylo shorthands.rs font: order of style/weight/small-caps/stretch/normal.
         assert_eq!(
-            values(
-                Font,
-                "normal normal italic small-caps larger/calc(120% + 1.2em) monospace"
-            ),
+            values(Font, "normal normal italic small-caps larger/1.2 monospace"),
             [
                 "italic",
                 "normal",
@@ -4328,7 +4332,7 @@ mod tests {
                 "normal",
                 "normal",
                 "larger",
-                "calc(120% + 1.2em)",
+                "1.2",
                 "monospace",
                 "auto",
                 "normal",
@@ -4376,7 +4380,7 @@ mod tests {
     fn font_shorthand_expands_all_sub_properties() {
         // WPT css-fonts/parsing/font-computed.html and font-valid.html.
         let full = "italic small-caps ultra-condensed bold \
-            calc(30% - 40px)/calc(120% + 1.2em) Non-Generic Example Family Name";
+            calc(30% - 40px)/1.2 Non-Generic Example Family Name";
         let got = expanded(Font, full);
         let find = |prop: PropertyId| {
             got.iter()
@@ -4389,7 +4393,8 @@ mod tests {
         assert_eq!(find(FontWeight), Some("bold"));
         assert_eq!(find(FontWidth), Some("ultra-condensed"));
         assert_eq!(find(FontSize), Some("calc(30% - 40px)"));
-        assert_eq!(find(LineHeight), Some("calc(120% + 1.2em)"));
+        assert_eq!(find(LineHeight), Some("1.2"));
+        assert!(expanded(Font, "16px/calc(120% + 1.2em) serif").is_empty());
         assert_eq!(find(FontFamily), Some("Non-Generic Example Family Name"));
         assert_eq!(find(FontVariantEmoji), Some("normal"));
         let oblique = expanded(Font, "oblique 10deg 12px Arial");
