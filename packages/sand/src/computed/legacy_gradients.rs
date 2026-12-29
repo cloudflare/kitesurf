@@ -108,14 +108,10 @@ fn prefixed_linear(
     let first = *parts.first()?;
     let (head, standard, rest) = match prefixed_linear_dir(first, env) {
         Some((head, standard)) => (head, standard, parts.get(1..)?),
-        None => ("top".to_owned(), String::new(), parts.as_slice()),
+        None => ("top".to_owned(), "180deg".to_owned(), parts.as_slice()),
     };
     (!rest.is_empty()).then_some(())?;
-    let standard = if standard.is_empty() {
-        args.to_owned()
-    } else {
-        format!("{standard}, {}", rest.join(", "))
-    };
+    let standard = format!("{standard}, {}", rest.join(", "));
     let image = gradient("linear-gradient", &standard, repeating, env, pool)?;
     let head = format!("{}{head}", prefixed_name("linear", repeating));
     with_legacy(image, Legacy::Prefixed { head })
@@ -188,11 +184,12 @@ fn prefixed_radial(
         }
     }
     let stops = rest.join(", ");
-    let standard = if standard.is_empty() {
-        stops
+    let head_part = if standard.is_empty() {
+        "at center".to_owned()
     } else {
-        format!("{standard}, {stops}")
+        standard
     };
+    let standard = format!("{head_part}, {stops}");
     let image = gradient("radial-gradient", &standard, repeating, env, pool)?;
     let head = format!("{}{head}", prefixed_name("radial", repeating));
     with_legacy(image, Legacy::Prefixed { head })
