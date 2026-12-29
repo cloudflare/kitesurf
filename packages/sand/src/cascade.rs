@@ -705,7 +705,7 @@ pub(crate) fn line_height_or_fallback(boxed: &ComputedBox, zoom: f32) -> f32 {
 }
 
 /// Root font metrics stay unzoomed so `rem`/`rlh` apply each element's zoom.
-fn unzoom_root(value: f32, zoom: f32) -> f32 {
+pub(crate) fn unzoom_root(value: f32, zoom: f32) -> f32 {
     if zoom == 1.0 {
         value
     } else {
@@ -1367,7 +1367,11 @@ fn parent_facts_for_child(pool: &StylePool, style: StyleId, parent: ParentFacts)
         return parent;
     }
     let facts = ParentFacts::from_style(boxed);
-    if boxed.display == DisplayMode::Inline && parent.is_ruby() {
+    let inline_flow = matches!(
+        boxed.display,
+        DisplayMode::Inline | DisplayMode::InlineListItem
+    );
+    if inline_flow && parent.is_ruby() {
         return facts.in_ruby();
     }
     facts
@@ -5790,7 +5794,7 @@ mod tests {
             }
         );
         assert_eq!(boxed.height, LengthPctAuto::Px(40.0));
-        assert_eq!(boxed.margin[0], LengthPctAuto::Px(32.0));
+        assert_eq!(boxed.margin[0], LengthPctAuto::Px(40.0));
         assert_eq!(boxed.padding[3], LengthPct::Px(128.0));
         let solid = element(&mut dom, root, "div", &[("class", "solid")]);
         let none = element(&mut dom, root, "div", &[("class", "none")]);
@@ -5814,6 +5818,12 @@ mod tests {
         let css = "html { font-size: 62.5%; } div { width: 2rem; }";
         let styles = resolve(&dom, "", &[css]);
         assert_eq!(computed(&styles, div).width, LengthPctAuto::Px(20.0));
+        let css = "html { font-size: 3rem; width: 2rem; line-height: 2rem; }";
+        let styles = resolve(&dom, "", &[css]);
+        let root_box = computed(&styles, html);
+        assert_eq!(root_box.font_size, 48.0);
+        assert_eq!(root_box.width, LengthPctAuto::Px(96.0));
+        assert_eq!(root_box.line_height_px(1.0), Some(96.0));
     }
 
     #[test]
@@ -11505,6 +11515,9 @@ mod tests {
         let through_inline = element(&mut dom, inline_in_inline, "p", block);
         let inline_block = element(&mut dom, ruby, "span", &[("style", "display:inline-block")]);
         let below_block = element(&mut dom, inline_block, "p", block);
+        let list_item = &[("style", "display:inline list-item")];
+        let item = element(&mut dom, ruby, "li", list_item);
+        let in_item = element(&mut dom, item, "p", block);
         let styles = resolve(&dom, crate::ua_defaults::DEFAULT_HTML_UA_CSS, &[]);
         for (display, node, expected) in children {
             assert_eq!(computed(&styles, node).display, expected, "{display}");
@@ -11519,6 +11532,8 @@ mod tests {
         assert_eq!(computed(&styles, nested).display, DisplayMode::InlineBlock);
         let through = computed(&styles, through_inline).display;
         assert_eq!(through, DisplayMode::InlineBlock);
+        let in_item = computed(&styles, in_item).display;
+        assert_eq!(in_item, DisplayMode::InlineBlock);
         assert_eq!(computed(&styles, below_block).display, DisplayMode::Block);
     }
 

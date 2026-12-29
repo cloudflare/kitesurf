@@ -814,6 +814,11 @@ impl<'s> ApplyState<'s> {
         pool.intern_box_ref(&self.box_style)
     }
 
+    /// What `rem` means in every property of the root element except its font-size.
+    fn own_root_font_size(&self) -> f32 {
+        crate::cascade::unzoom_root(self.box_style.font_size, self.effective_zoom)
+    }
+
     /// Refreshes the root line-height basis after the root's own early properties apply.
     fn sync_root_line_height(&mut self) {
         let line_height =
@@ -948,10 +953,11 @@ fn apply_with_state<'a>(
     if !early_first && (has_early || font_size_keyword(state.box_style.flags).is_some()) {
         apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
+    let mut env = state.effective_env(env);
     if state.is_root {
         state.sync_root_line_height();
+        env.root_font_size = state.own_root_font_size();
     }
-    let env = state.effective_env(env);
     if state.effective_zoom != 1.0 {
         apply_main_pass::<true>(state, set, env, limits, pool, scratch, has_component);
     } else {
@@ -3515,6 +3521,10 @@ fn apply_early_pass<'a>(
                     / parse::font_size_keyword_px(index, parent_mono);
             }
         }
+    }
+    let mut env = env;
+    if state.is_root {
+        env.root_font_size = state.own_root_font_size();
     }
     if mask & early_bit(PropertyId::LineHeight) != 0
         && apply_early_property(

@@ -1184,10 +1184,12 @@ fn parse_self_alignment(trimmed: &str, inline: bool) -> Option<AlignValue> {
     if crate::ascii::eq_ci(trimmed, "auto") {
         return Some(AlignValue::Auto);
     }
-    if crate::ascii::eq_ci(trimmed, "anchor-center") {
-        return Some(AlignValue::AnchorCenter);
-    }
-    parse_overflow_position(trimmed, inline, parse_self_position)
+    parse_overflow_position(trimmed, inline, |word, inline| {
+        if crate::ascii::eq_ci(word, "anchor-center") {
+            return Some(AlignValue::AnchorCenter);
+        }
+        parse_self_position(word, inline)
+    })
 }
 
 #[inline(never)]
@@ -2968,10 +2970,11 @@ mod tests {
     fn wpt_keyword_tables_accept_and_reject() {
         // WPT css-align, css-text, css-color-adjust and css-contain parsing tests.
         for prop in [PropertyId::AlignSelf, PropertyId::JustifySelf] {
-            assert_eq!(
-                parse_align_for(prop, "anchor-center"),
-                Some(AlignValue::AnchorCenter)
-            );
+            for value in ["anchor-center", "safe anchor-center"] {
+                let parsed = parse_align_for(prop, value);
+                assert_eq!(parsed, Some(AlignValue::AnchorCenter), "{value}");
+            }
+            assert_eq!(parse_align_for(prop, "anchor-center safe"), None);
         }
         assert_eq!(parse_word_break("auto-phrase"), Some(WordBreak::AutoPhrase));
         assert_eq!(parse_word_break("manual"), Some(WordBreak::Manual));
