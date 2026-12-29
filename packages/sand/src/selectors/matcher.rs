@@ -1585,9 +1585,19 @@ fn eval_attr_slow(op: AttrOp, expected: &str, ci: bool, actual: &str) -> bool {
     }
 }
 
+/// Whether `name` can be one class: it is not empty and has no spaces.
+fn is_class_name(name: &str) -> bool {
+    !name.is_empty() && !name.bytes().any(|byte| byte.is_ascii_whitespace())
+}
+
 #[cold]
 #[inline(never)]
 fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
+    // `[class~=name]` asks what `.name` does, but always with exact case.
+    if attr.op == AttrOp::Includes && !attr.case_insensitive && &attr.name[..] == "class" {
+        let name = attr.value.as_deref().unwrap_or("");
+        return is_class_name(name) && dom.has_class(node, name, false);
+    }
     let Some(actual) = dom.attr_value(node, &attr.name[..]) else {
         return false;
     };
@@ -2701,5 +2711,24 @@ mod backtrack_tests {
             "div ".repeat(MAX_MATCH_DEPTH as usize + 3)
         ));
         assert!(!matches_selector(&dom, cur, &deep, &ctx));
+    }
+
+    #[test]
+    fn class_word_attributes_match_whole_names_with_exact_case() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let node = element(&mut dom, root, "p", &[("class", "one Two-x")]);
+        for (selector, want) in [
+            ("[class~=one]", true),
+            ("[class~='Two-x']", true),
+            ("[class~=two-x]", false),
+            ("[class~=two-x i]", true),
+            ("[class~=Two]", false),
+            ("[class~='one Two-x']", false),
+            ("[class~='']", false),
+        ] {
+            let attr = parse(selector);
+            assert_eq!(matches_selector(&dom, node, &attr), want, "{selector}");
+        }
     }
 }
