@@ -2460,9 +2460,10 @@ pub(crate) fn is_flex_grid(display: DisplayMode) -> bool {
     )
 }
 
-/// Parent facts a child's box needs beyond inheritance, packed in one byte.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ParentFacts(u8);
+/// Parent facts a child's box needs beyond inheritance, packed in the low seven bits.
+/// The top bit is always set, so that `Option` of a cache key needs no extra space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ParentFacts(std::num::NonZeroU8);
 
 impl ParentFacts {
     const KIND_MASK: u8 = 0b11;
@@ -2471,7 +2472,14 @@ impl ParentFacts {
     const TEXT_ORIENTATION_SHIFT: u8 = 5;
     const TEXT_ORIENTATION_MASK: u8 = 0b11;
 
-    pub(crate) const PLAIN: Self = Self(0);
+    pub(crate) const PLAIN: Self = match std::num::NonZeroU8::new(0x80) {
+        Some(top_bit) => Self(top_bit),
+        None => unreachable!(),
+    };
+
+    fn packed(facts: u8) -> Self {
+        Self(Self::PLAIN.0 | facts)
+    }
 
     /// Facts of a box whose computed style is `boxed`.
     pub(crate) fn from_style(boxed: &ComputedBox) -> Self {
@@ -2489,28 +2497,28 @@ impl ParentFacts {
             (boxed.writing_mode as u8 & Self::WRITING_MODE_MASK) << Self::WRITING_MODE_SHIFT;
         let text_orientation = (boxed.text_orientation as u8 & Self::TEXT_ORIENTATION_MASK)
             << Self::TEXT_ORIENTATION_SHIFT;
-        Self(kind | writing_mode | text_orientation)
+        Self::packed(kind | writing_mode | text_orientation)
     }
 
     /// The same facts for a box whose children are inline-level because of a ruby ancestor.
     pub(crate) fn in_ruby(self) -> Self {
-        Self((self.0 & !Self::KIND_MASK) | 2)
+        Self::packed((self.raw() & !Self::KIND_MASK) | 2)
     }
 
     pub(crate) fn raw(self) -> u8 {
-        self.0 & 0x7F
+        self.0.get() & 0x7F
     }
 
     pub(crate) fn is_flex_grid(self) -> bool {
-        self.0 & Self::KIND_MASK == 1
+        self.raw() & Self::KIND_MASK == 1
     }
 
     pub(crate) fn is_ruby(self) -> bool {
-        self.0 & Self::KIND_MASK == 2
+        self.raw() & Self::KIND_MASK == 2
     }
 
     pub(crate) fn writing_mode(self) -> WritingMode {
-        match (self.0 >> Self::WRITING_MODE_SHIFT) & Self::WRITING_MODE_MASK {
+        match (self.raw() >> Self::WRITING_MODE_SHIFT) & Self::WRITING_MODE_MASK {
             1 => WritingMode::VerticalRl,
             2 => WritingMode::VerticalLr,
             3 => WritingMode::SidewaysRl,
@@ -2520,7 +2528,7 @@ impl ParentFacts {
     }
 
     pub(crate) fn text_orientation(self) -> TextOrientation {
-        match (self.0 >> Self::TEXT_ORIENTATION_SHIFT) & Self::TEXT_ORIENTATION_MASK {
+        match (self.raw() >> Self::TEXT_ORIENTATION_SHIFT) & Self::TEXT_ORIENTATION_MASK {
             1 => TextOrientation::Upright,
             2 => TextOrientation::Sideways,
             _ => TextOrientation::Mixed,
