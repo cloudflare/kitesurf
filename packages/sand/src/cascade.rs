@@ -217,6 +217,12 @@ impl DocumentStyles {
         self.generation
     }
 
+    /// True when a restyle was interrupted by a panic. The styles are then incomplete and must
+    /// not be painted; the next restyle rebuilds the whole document.
+    pub fn is_interrupted(&self) -> bool {
+        self.poisoned
+    }
+
     pub fn style_for(&self, node_idx: usize) -> StyleId {
         self.node_styles
             .get(node_idx)
@@ -8290,7 +8296,7 @@ mod tests {
             styles.restyle_for_class_change(&view, &index, parent, "a", env, &config.limits);
         }));
         assert!(res.is_err());
-        assert!(styles.poisoned);
+        assert!(styles.is_interrupted());
         view.armed.set(false);
         styles.restyle_for_class_change(&view, &index, parent, "a", env, &config.limits);
         assert_eq!(color_of(&styles, parent), color_of(&styles, child));
@@ -8315,10 +8321,10 @@ mod tests {
         let res = catch_unwind(AssertUnwindSafe(|| {
             styles.full_restyle_fresh(&view, &index, &config.limits, env);
         }));
-        assert!(res.is_err() && styles.poisoned);
+        assert!(res.is_err() && styles.is_interrupted());
         view.armed.set(false);
         styles.restyle_for_attr_change(&view, &index, parent, "class", env, &config.limits);
-        assert!(!styles.poisoned);
+        assert!(!styles.is_interrupted());
     }
 
     #[test]
