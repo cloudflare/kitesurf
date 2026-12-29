@@ -62,6 +62,10 @@ static TEXT_DECORATIONS_IN_EFFECT: Syntax = Syntax::Map(
 );
 
 static REFLECT_DIRECTION: Syntax = Syntax::Keywords(&["above", "below", "left", "right"]);
+static WEBKIT_TEXT_ORIENTATION: Syntax = Syntax::OneOf(&[
+    Syntax::Alias(&[("sideways-right", "sideways")]),
+    Syntax::Keywords(&["upright", "sideways", "vertical-right"]),
+]);
 
 fn mask_longhand(
     decls: &[ExpandedDecl],
@@ -166,6 +170,7 @@ pub static ROWS: &[ExtRow] = rows! {
     WebkitTapHighlightColor => "rgba(0, 0, 0, 0.18)", COLOR;
     WebkitTextCombine => "none", Syntax::Keywords(&["none", "horizontal"]);
     WebkitTextDecorationsInEffect => "none", TEXT_DECORATIONS_IN_EFFECT;
+    WebkitTextOrientation => "vertical-right", WEBKIT_TEXT_ORIENTATION;
     WebkitTextStrokeColor => "currentcolor", COLOR;
     WebkitTextStrokeWidth => "0px", TEXT_STROKE_WIDTH;
     TransformOriginXAxis => "50%", ORIGIN_X_AXIS;

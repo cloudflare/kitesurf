@@ -7,7 +7,7 @@
 use super::syntax::{
     comma_repeat, parse_part, rows, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input,
 };
-use super::{ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, COLOR, NUMBER_ANY, PERCENT_ANY, URL};
+use super::{ExtRow, ExtValue, Sep, Syntax, AUTO, COLOR, NUMBER_ANY, PERCENT_ANY, URL};
 use crate::computed::bg_filters::{parse_background_images, BgImage};
 use crate::computed::shapes::{clip_tokens, function, split_tokens, Sep as ListSep};
 use crate::computed::StylePool;
@@ -369,7 +369,7 @@ pub static ROWS: &[ExtRow] = rows! {
     Cursor => "auto", CURSOR;
     DynamicRangeLimit => "no-limit", DYNAMIC_RANGE_LIMIT;
     FieldSizing => "fixed", Syntax::Keywords(&["fixed", "content"]);
-    ForcedColorAdjust => "auto", AUTO_NONE;
+    ForcedColorAdjust => "auto", Syntax::Keywords(&["auto", "none", "preserve-parent-color"]);
     FrameSizing => "auto", Syntax::Keywords(&[
         "auto", "content-width", "content-height", "content-block-size", "content-inline-size",
     ]);
@@ -498,8 +498,12 @@ mod tests {
             (PropertyId::ForcedColorAdjust, "auto", Some("auto")),
             (PropertyId::ForcedColorAdjust, "none", Some("none")),
             (PropertyId::ForcedColorAdjust, "NONE", Some("none")),
+            (
+                PropertyId::ForcedColorAdjust,
+                "preserve-parent-color",
+                Some("preserve-parent-color"),
+            ),
             (PropertyId::ForcedColorAdjust, "normal", None),
-            (PropertyId::ForcedColorAdjust, "auto none", None),
             (PropertyId::Interactivity, "auto", Some("auto")),
             (PropertyId::Interactivity, "inert", Some("inert")),
             (PropertyId::Interactivity, "INERT", Some("inert")),

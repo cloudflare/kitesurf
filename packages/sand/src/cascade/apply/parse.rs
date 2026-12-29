@@ -78,6 +78,20 @@ macro_rules! enum_parsers {
 }
 
 /// `sideways-right` is a legacy alias that computes to `sideways`.
+pub(crate) fn parse_webkit_line_break(v: &str) -> Option<LineBreakMode> {
+    let trimmed = v.trim_ascii();
+    if crate::ascii::eq_ci(trimmed, "after-white-space") {
+        return Some(LineBreakMode::AfterWhiteSpace);
+    }
+    let table: &[LineBreakMode] = &[
+        LineBreakMode::Auto,
+        LineBreakMode::Loose,
+        LineBreakMode::Normal,
+        LineBreakMode::Strict,
+    ];
+    find_ci(table, LineBreakMode::as_str, trimmed)
+}
+
 pub(crate) fn parse_text_orientation(v: &str) -> Option<TextOrientation> {
     let trimmed = v.trim_ascii();
     if crate::ascii::eq_ci(trimmed, "sideways-right") {
@@ -128,7 +142,7 @@ pub(crate) fn parse_overflow(v: &str) -> Option<OverflowMode> {
 
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     const ALIASES: &[(&str, (DisplayMode, bool))] = &[
-        ("math", (DisplayMode::InlineBlock, false)),
+        ("math", (DisplayMode::Inline, false)),
         ("flow", (DisplayMode::Block, false)),
         ("-webkit-box", (DisplayMode::Flex, true)),
         ("-webkit-flex", (DisplayMode::Flex, false)),
@@ -200,11 +214,9 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Block, In::Table) => Some(DisplayMode::Table),
         (Out::Block, In::Ruby) => Some(DisplayMode::BlockRuby),
         (Out::Inline, In::Flow) => Some(DisplayMode::Inline),
-        (Out::Inline, In::FlowRoot | In::Math) => Some(DisplayMode::InlineBlock),
+        (Out::Inline, In::FlowRoot) => Some(DisplayMode::InlineBlock),
+        (Out::Inline, In::Math) => Some(DisplayMode::Inline),
         (Out::Inline, In::Flex) => Some(DisplayMode::InlineFlex),
-        (Out::Inline, In::Grid) => Some(DisplayMode::InlineGrid),
-        (Out::Inline, In::Table) => Some(DisplayMode::InlineTable),
-        (Out::Inline, In::Ruby) => Some(DisplayMode::Ruby),
     }
 }
 
@@ -920,10 +932,13 @@ pub(crate) const ALIAS_WEBKIT_WRITING_MODE: u32 = 1;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_CLIP: u32 = 2;
 pub(crate) const ALIAS_WEBKIT_BACKGROUND_ORIGIN: u32 = 3;
 pub(crate) const ALIAS_WEBKIT_MASK_COMPOSITE: u32 = 4;
-pub(crate) const ALIAS_WEBKIT_BACKGROUND_SIZE: u32 = 6;
 
 /// The `d` attribute holds bare path data, which the CSS property takes as a string.
 pub(crate) const ALIAS_PATH_ATTR: u32 = 5;
+pub(crate) const ALIAS_WEBKIT_LINE_BREAK: u32 = 6;
+pub(crate) const ALIAS_WEBKIT_MASK_CLIP: u32 = 7;
+pub(crate) const ALIAS_WEBKIT_MASK_ORIGIN: u32 = 8;
+pub(crate) const ALIAS_WEBKIT_BACKGROUND_SIZE: u32 = 9;
 
 /// The grammar of a presentational hint; like `alias_kind`, for attribute values.
 pub(crate) fn hint_alias(prop: PropertyId) -> u32 {
@@ -945,6 +960,12 @@ pub(crate) fn alias_kind(name: &str) -> u32 {
         ALIAS_WEBKIT_MASK_COMPOSITE
     } else if crate::ascii::eq_ci(name, "-webkit-background-size") {
         ALIAS_WEBKIT_BACKGROUND_SIZE
+    } else if crate::ascii::eq_ci(name, "-webkit-line-break") {
+        ALIAS_WEBKIT_LINE_BREAK
+    } else if crate::ascii::eq_ci(name, "-webkit-mask-clip") {
+        ALIAS_WEBKIT_MASK_CLIP
+    } else if crate::ascii::eq_ci(name, "-webkit-mask-origin") {
+        ALIAS_WEBKIT_MASK_ORIGIN
     } else {
         ALIAS_NONE
     }
@@ -966,6 +987,12 @@ pub(crate) fn ext_syntax_for(
         }
         (PropertyId::BackgroundSize, ALIAS_WEBKIT_BACKGROUND_SIZE) => {
             Some(&crate::properties::ext::backgrounds::WEBKIT_BACKGROUND_SIZE)
+        }
+        (PropertyId::MaskClip, ALIAS_WEBKIT_MASK_CLIP) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_CLIP)
+        }
+        (PropertyId::MaskOrigin, ALIAS_WEBKIT_MASK_ORIGIN) => {
+            Some(&crate::properties::ext::backgrounds::WEBKIT_MASK_ORIGIN)
         }
         _ => None,
     }
@@ -2277,22 +2304,30 @@ mod tests {
         );
         assert_eq!(parse_webkit_writing_mode("sideways-rl"), None);
         assert_eq!(parse_webkit_writing_mode("lr-tb"), None);
+        let kinds = [
+            ("-webkit-writing-mode", ALIAS_WEBKIT_WRITING_MODE),
+            ("-webkit-background-clip", ALIAS_WEBKIT_BACKGROUND_CLIP),
+            ("-webkit-background-origin", ALIAS_WEBKIT_BACKGROUND_ORIGIN),
+            ("-webkit-background-size", ALIAS_WEBKIT_BACKGROUND_SIZE),
+            ("-webkit-mask-composite", ALIAS_WEBKIT_MASK_COMPOSITE),
+            ("-webkit-mask-clip", ALIAS_WEBKIT_MASK_CLIP),
+            ("-webkit-mask-origin", ALIAS_WEBKIT_MASK_ORIGIN),
+            ("-webkit-line-break", ALIAS_WEBKIT_LINE_BREAK),
+        ];
+        let mut seen = std::collections::HashSet::from([ALIAS_NONE, ALIAS_PATH_ATTR]);
+        for (name, kind) in kinds {
+            assert_eq!(alias_kind(name), kind, "{name}");
+            assert!(seen.insert(kind), "{name} shares its number");
+        }
         assert_eq!(
-            alias_kind("-webkit-writing-mode"),
-            ALIAS_WEBKIT_WRITING_MODE
+            parse_webkit_line_break("after-white-space"),
+            Some(LineBreakMode::AfterWhiteSpace)
         );
         assert_eq!(
-            alias_kind("-webkit-background-clip"),
-            ALIAS_WEBKIT_BACKGROUND_CLIP
+            parse_webkit_line_break("strict"),
+            Some(LineBreakMode::Strict)
         );
-        assert_eq!(
-            alias_kind("-webkit-background-origin"),
-            ALIAS_WEBKIT_BACKGROUND_ORIGIN
-        );
-        assert_eq!(
-            alias_kind("-webkit-mask-composite"),
-            ALIAS_WEBKIT_MASK_COMPOSITE
-        );
+        assert_eq!(parse_webkit_line_break("anywhere"), None);
     }
 
     #[test]
@@ -2810,10 +2845,18 @@ mod tests {
     fn comments_and_shared_scanners_in_value_parsers() {
         let c = ctx();
         let l = limits();
-        let mut pool = StylePool::new();
         assert_eq!(
             parse_display("inline/**/flow-root"),
             Some((DisplayMode::InlineBlock, false))
+        );
+        assert_eq!(parse_display("math"), Some((DisplayMode::Inline, false)));
+        assert_eq!(
+            parse_display("inline math"),
+            Some((DisplayMode::Inline, false))
+        );
+        assert_eq!(
+            parse_display("block math"),
+            Some((DisplayMode::Block, false))
         );
         assert_eq!(parse_display("inline/**/block"), None);
         assert_eq!(parse_flex_wrap("wrap/**/balance"), Some(FlexWrap::Balance));

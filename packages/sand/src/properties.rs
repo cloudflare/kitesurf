@@ -218,6 +218,7 @@ properties! {
     WebkitTextCombine "-webkit-text-combine" true Ext;
     WebkitTextDecorationsInEffect "-webkit-text-decorations-in-effect" true Ext;
     WebkitTextFillColor "-webkit-text-fill-color" true Ext;
+    WebkitTextOrientation "-webkit-text-orientation" true Ext;
     WebkitTextSecurity "-webkit-text-security" true Ext;
     WebkitTextStrokeColor "-webkit-text-stroke-color" true Ext;
     WebkitTextStrokeWidth "-webkit-text-stroke-width" true Ext;
@@ -908,7 +909,7 @@ packed_names!(
     "perspective", "perspective-origin", "print-color-adjust",
     "shape-image-threshold", "shape-margin", "shape-outside",
     "text-combine-upright", "text-emphasis", "text-emphasis-color",
-    "text-emphasis-position", "text-emphasis-style", "text-orientation",
+    "text-emphasis-position", "text-emphasis-style",
     "text-size-adjust", "transform",
     "transform-origin", "transform-style", "transition", "transition-delay",
     "transition-duration", "transition-property",
@@ -1009,6 +1010,7 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         "-webkit-text-combine" => WebkitTextCombine,
         "-webkit-text-decorations-in-effect" => WebkitTextDecorationsInEffect,
         "-webkit-text-fill-color" => WebkitTextFillColor,
+        "-webkit-text-orientation" => WebkitTextOrientation,
         "-webkit-text-security" => WebkitTextSecurity,
         "-webkit-text-stroke-color" => WebkitTextStrokeColor,
         "-webkit-text-stroke-width" => WebkitTextStrokeWidth,
@@ -1493,7 +1495,7 @@ mod tests {
             ("-webkit-line-break", LineBreak),
             ("-webkit-text-combine", WebkitTextCombine),
             ("-webkit-ruby-position", WebkitRubyPosition),
-            ("-webkit-text-orientation", TextOrientation),
+            ("-webkit-text-orientation", WebkitTextOrientation),
         ];
         for (name, id) in aliases {
             assert_eq!(lookup_property(name), Some(id), "{name}");

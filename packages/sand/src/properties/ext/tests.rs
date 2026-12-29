@@ -559,6 +559,15 @@ fn webkit_legacy_properties_match_chrome() {
         (WebkitTextCombine, "horizontal", Some("horizontal")),
         (WebkitTextCombine, "all", None),
         (
+            WebkitTextOrientation,
+            "vertical-right",
+            Some("vertical-right"),
+        ),
+        (WebkitTextOrientation, "upright", Some("upright")),
+        (WebkitTextOrientation, "sideways", Some("sideways")),
+        (WebkitTextOrientation, "sideways-right", Some("sideways")),
+        (WebkitTextOrientation, "mixed", None),
+        (
             WebkitTextDecorationsInEffect,
             "underline overline",
             Some("none"),

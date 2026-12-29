@@ -293,7 +293,11 @@ pub static ROWS: &[ExtRow] = rows! {
     TextDecorationStyle => "solid", Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]);
     TextSpacingTrim => "normal", Syntax::Keywords(&["normal", "space-all", "trim-start", "space-first"]);
     ContentVisibility => "visible", Syntax::Keywords(&["visible", "auto", "hidden"]);
-    RubyOverhang => "auto", Syntax::Keywords(&["auto", "spaces", "none"]);
+    RubyOverhang => "auto", Syntax::MapTable(&[
+        ("auto", ExtValue::Keyword("auto")),
+        ("spaces", ExtValue::Keyword("spaces")),
+        ("none", ExtValue::Keyword("spaces")),
+    ]);
     OverscrollBehaviorBlock => "auto", OVERSCROLL_BEHAVIOR;
     OverscrollBehaviorInline => "auto", OVERSCROLL_BEHAVIOR;
     ListStylePosition => "outside", Syntax::Keywords(&["outside", "inside"]);
@@ -307,7 +311,7 @@ pub static ROWS: &[ExtRow] = rows! {
     HyphenateCharacter => "auto", Syntax::OneOf(&[AUTO, STR]);
     HyphenateLimitChars => "auto", HYPHENATE_LIMIT_CHARS;
     RubyAlign => "space-around", Syntax::Keywords(&["space-around", "start", "center", "space-between"]);
-    RubyPosition => "alternate", RUBY_POSITION;
+    RubyPosition => "over", RUBY_POSITION;
     TextAlignAll => "start", Syntax::Keywords(&[
         "start", "end", "left", "right", "center", "justify", "match-parent",
     ]);
@@ -445,6 +449,10 @@ mod tests {
             ),
             (PropertyId::RubyPosition, "auto", None),
             (PropertyId::RubyPosition, "over under", None),
+            (PropertyId::RubyOverhang, "auto", Some("auto")),
+            (PropertyId::RubyOverhang, "spaces", Some("spaces")),
+            (PropertyId::RubyOverhang, "none", Some("spaces")),
+            (PropertyId::RubyOverhang, "simple", None),
             (PropertyId::TextAlignAll, "start", Some("start")),
             (PropertyId::TextAlignAll, "center", Some("center")),
             (PropertyId::TextAlignAll, "justify", Some("justify")),

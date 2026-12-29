@@ -189,6 +189,8 @@ static PAINT_ORDER: Syntax = Syntax::FlagSet(&PAINT_ORDER_SPEC);
 pub(crate) const ALIGNMENT_BASELINES: &[&str] = &[
     "auto",
     "baseline",
+    "after-edge",
+    "before-edge",
     "text-after-edge",
     "text-before-edge",
     "alphabetic",
@@ -280,6 +282,8 @@ mod tests {
                 Some("text-before-edge"),
             ),
             ("alignment-baseline", "text-bottom", None),
+            ("alignment-baseline", "after-edge", Some("after-edge")),
+            ("alignment-baseline", "before-edge", Some("before-edge")),
             ("alignment-baseline", "alphabetic", Some("alphabetic")),
             ("alignment-baseline", "central", Some("central")),
             ("alignment-baseline", "hanging", Some("hanging")),

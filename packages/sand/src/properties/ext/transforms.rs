@@ -23,7 +23,7 @@ pub static ROWS: &[ExtRow] = rows! {
     Rotate => "none", ROTATE;
     Scale => "none", SCALE;
     Translate => "none", TRANSLATE;
-    TransformOrigin => "50% 50% 0px", TRANSFORM_ORIGIN;
+    TransformOrigin => "50% 50%", TRANSFORM_ORIGIN;
     Zoom => "1", ZOOM;
     ImageOrientation => "from-image", IMAGE_ORIENTATION;
     BackdropFilter => "none", BACKDROP_FILTER;
@@ -164,11 +164,11 @@ fn parse_transform_origin_value(
     let (x, y, depth) = parse_origin_triple(input, pool, ctx)?;
     let x = position_value(x, pool);
     let y = position_value(y, pool);
-    Some(list(vec![
-        ExtValue::LengthPct(x),
-        ExtValue::LengthPct(y),
-        ExtValue::Px(depth),
-    ]))
+    let mut items = vec![ExtValue::LengthPct(x), ExtValue::LengthPct(y)];
+    if depth != 0.0 {
+        items.push(ExtValue::Px(depth));
+    }
+    Some(list(items))
 }
 
 #[derive(Clone, Copy)]
@@ -490,12 +490,14 @@ mod tests {
             ("translate", "100deg", None),
             ("translate", "100px 200px 300%", None),
             ("translate", "100px junk", None),
-            ("transform-origin", "10%", Some("10% 50% 0px")),
+            ("transform-origin", "10%", Some("10% 50%")),
             ("transform-origin", "center left 6px", Some("0% 50% 6px")),
             ("transform-origin", "-1px bottom 5px", Some("-1px 100% 5px")),
-            ("transform-origin", "calc(2em + 3ex)", Some("56px 50% 0px")),
+            ("transform-origin", "calc(2em + 3ex)", Some("56px 50%")),
             ("transform-origin", "-1px -2px -3px", Some("-1px -2px -3px")),
-            ("transform-origin", "left center", Some("0% 50% 0px")),
+            ("transform-origin", "left center", Some("0% 50%")),
+            ("transform-origin", "10px 20px 0px", Some("10px 20px")),
+            ("transform-origin", "10px 20px 5px", Some("10px 20px 5px")),
             ("transform-origin", "1px 2px 3%", None),
             ("transform-origin", "top 1px", None),
             ("transform-origin", "1px left", None),

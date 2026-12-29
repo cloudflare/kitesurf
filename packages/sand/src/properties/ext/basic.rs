@@ -32,26 +32,10 @@ pub static ROWS: &[ExtRow] = rows! {
         "-webkit-optimize-contrast",
     ]);
     Isolation => "auto", Syntax::Keywords(&["auto", "isolate"]);
-    Resize => "none", Syntax::AxisAliases {
-        horizontal: &[
-            ("none", "none"),
-            ("auto", "both"),
-            ("both", "both"),
-            ("horizontal", "horizontal"),
-            ("vertical", "vertical"),
-            ("inline", "horizontal"),
-            ("block", "vertical"),
-        ],
-        vertical: &[
-            ("none", "none"),
-            ("auto", "both"),
-            ("both", "both"),
-            ("horizontal", "horizontal"),
-            ("vertical", "vertical"),
-            ("inline", "vertical"),
-            ("block", "horizontal"),
-        ],
-    };
+    Resize => "none", Syntax::OneOf(&[
+        Syntax::Alias(&[("auto", "both")]),
+        Syntax::Keywords(&["none", "both", "horizontal", "vertical", "block", "inline"]),
+    ]);
     ScrollBehavior => "auto", Syntax::Keywords(&["auto", "smooth"]);
     TextAlignLast => "auto", Syntax::Keywords(&[
         "auto", "start", "end", "left", "right", "center", "justify",
@@ -408,6 +392,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn border_spacing_components_inherit_from_the_parent() {
+        let (styles, _, child) = resolve_two(
+            ".parent { border-spacing: 4px 6px; } \
+             .child { border-spacing: 9px; -webkit-border-horizontal-spacing: inherit; }",
+        );
+        assert_eq!(
+            serialized(&styles, child, "-webkit-border-horizontal-spacing").as_deref(),
+            Some("4px")
+        );
+        assert_eq!(
+            serialized(&styles, child, "-webkit-border-vertical-spacing").as_deref(),
+            Some("9px")
+        );
+    }
+
+    #[test]
+    fn resize_keeps_logical_keywords() {
+        for (decl, expected) in [
+            ("resize: block", "block"),
+            ("resize: inline", "inline"),
+            ("resize: horizontal", "horizontal"),
+        ] {
+            let (styles, parent, _) = resolve_two(&format!(".parent {{ {decl} }}"));
+            let prop = "resize";
+            assert_eq!(serialized(&styles, parent, prop).as_deref(), Some(expected));
+        }
+    }
     #[test]
     fn supports_checks_ext_values() {
         let limits = StyleLimits::default();

@@ -1038,6 +1038,13 @@ fn write_component(
         return false;
     };
     let mut items = items.to_vec();
+    while items.len() <= index {
+        if base == PropertyId::TransformOrigin && items.len() == 2 {
+            items.push(ext::ExtValue::Px(0.0));
+        } else {
+            return false;
+        }
+    }
     let Some(slot) = items.get_mut(index) else {
         return false;
     };
@@ -4232,6 +4239,33 @@ fn copy_property(
     } else {
         s.effective_zoom
     };
+    if let Some((base, index)) = component_slot(prop) {
+        if base == BorderSpacing {
+            let spacing = r.border_spacing;
+            let px = if index == 0 { spacing.0 } else { spacing.1 };
+            let mut next = s.rare_ref(pool).border_spacing;
+            if index == 0 {
+                next.0 = px;
+            } else {
+                next.1 = px;
+            }
+            if s.cold.rare.is_some() || next != s.rare_ref(pool).border_spacing {
+                s.rare_mut(pool).border_spacing = next;
+            }
+            return;
+        }
+        let value = pool
+            .ext_value(b.ext, base)
+            .cloned()
+            .or_else(|| ext::initial_value(pool, base));
+        if let Some(ext::ExtValue::List { items, .. }) = value {
+            if let Some(mut item) = items.get(index).cloned() {
+                scale_ext_value(&mut item, z);
+                write_component(s, base, index, item, pool);
+            }
+        }
+        return;
+    }
     if property_meta(prop).grammar == ValueGrammar::Ext {
         let mut value = pool.ext_value(b.ext, prop).cloned();
         if ext_zooms(prop) {
@@ -4609,6 +4643,12 @@ fn apply_one(
         }
         s.set_ext(prop, value, pool);
         return true;
+    }
+    if alias == parse::ALIAS_WEBKIT_LINE_BREAK {
+        return parse::parse_webkit_line_break(v).is_some_and(|value| {
+            s.box_style.line_break = value;
+            true
+        });
     }
     if let Some(applied) = apply_keyword_via_compiled(s, prop, v, env, limits, pool) {
         return applied;
@@ -5304,6 +5344,9 @@ pub(crate) fn longhand_accepts_alias(
     if alias == parse::ALIAS_WEBKIT_WRITING_MODE {
         return parse::parse_webkit_writing_mode(trimmed).is_some();
     }
+    if alias == parse::ALIAS_WEBKIT_LINE_BREAK {
+        return parse::parse_webkit_line_break(trimmed).is_some();
+    }
     let Some(syntax) = parse::ext_syntax_for(prop, alias) else {
         return false;
     };
@@ -5382,6 +5425,103 @@ mod tests {
         let id = styles.style_for(node.as_usize());
         let boxed = *styles.pool.get(id);
         (styles, id, boxed)
+    }
+
+    #[test]
+    fn ruby_position_starts_over_and_webkit_ruby_position_keeps_before() {
+        let (styles, id, _) = style("div { -webkit-ruby-position: before }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "ruby-position")
+                .as_deref(),
+            Some("over")
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-ruby-position")
+                .as_deref(),
+            Some("before")
+        );
+        let (styles, id, _) = style("div { -webkit-ruby-position: after }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-ruby-position")
+                .as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn webkit_line_break_accepts_after_white_space() {
+        let (styles, id, _) = style("div { -webkit-line-break: after-white-space }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "line-break").as_deref(),
+            Some("after-white-space")
+        );
+        let (styles, id, _) = style("div { line-break: after-white-space }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "line-break").as_deref(),
+            Some("auto")
+        );
+    }
+
+    #[test]
+    fn webkit_mask_box_keywords_alias_the_box_edges() {
+        for (decl, prop, expected) in [
+            ("-webkit-mask-clip: padding", "mask-clip", "padding-box"),
+            ("-webkit-mask-clip: border", "mask-clip", "border-box"),
+            ("-webkit-mask-clip: content", "mask-clip", "content-box"),
+            ("-webkit-mask-origin: padding", "mask-origin", "padding-box"),
+            ("-webkit-mask-origin: border", "mask-origin", "border-box"),
+            ("-webkit-mask-origin: content", "mask-origin", "content-box"),
+        ] {
+            let (styles, id, _) = style(&format!("div {{ {decl} }}"));
+            assert_eq!(
+                styles.pool.serialize_property(id, prop).as_deref(),
+                Some(expected),
+                "{decl}"
+            );
+        }
+        let (styles, id, _) = style("div { -webkit-mask-clip: no-clip }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "mask-clip").as_deref(),
+            Some("border-box")
+        );
+        let (styles, id, _) = style("div { mask-clip: padding }");
+        assert_eq!(
+            styles.pool.serialize_property(id, "mask-clip").as_deref(),
+            Some("border-box")
+        );
+    }
+
+    #[test]
+    fn webkit_text_orientation_keeps_its_own_initial_value() {
+        let (styles, id, _) = style("div { }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-text-orientation")
+                .as_deref(),
+            Some("vertical-right")
+        );
+        let (styles, id, _) = style("div { -webkit-text-orientation: vertical-right }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-text-orientation")
+                .as_deref(),
+            Some("vertical-right")
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "text-orientation")
+                .as_deref(),
+            Some("mixed")
+        );
     }
 
     #[test]
