@@ -121,6 +121,7 @@ pub fn build_box_tree_with_skips(
             }
             builder.child_stack.truncate(mark);
             builder.tree.set_root(only);
+            builder.tree.clear_computed_style_cache();
             return builder.tree;
         }
     }
@@ -132,6 +133,7 @@ pub fn build_box_tree_with_skips(
         .append_children(root, builder.child_stack[mark..end].iter().copied());
     builder.child_stack.truncate(mark);
     builder.tree.set_root(root);
+    builder.tree.clear_computed_style_cache();
     builder.tree
 }
 
@@ -3433,6 +3435,12 @@ fn element_is_list_item(doc: &Document, node: NodeId) -> bool {
 /// if the change needs other boxes. The styles are unchanged then, and the caller builds a tree.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
+    let result = sync_dirty_styles_inner(tree, doc);
+    tree.clear_computed_style_cache();
+    result
+}
+
+fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId>> {
     tree.clear_computed_style_cache();
     if doc.has_shadow_roots() && shadow_boxes_stale(tree, doc) {
         return None;
@@ -3646,6 +3654,23 @@ mod tests {
     fn pseudo_text(tree: &BoxTree, doc: &Document, id: &str) -> Option<String> {
         let texts = child_texts(tree, doc, pseudo_box(tree, doc, id)?);
         Some(texts.concat())
+    }
+
+    #[test]
+    fn built_tree_drops_computed_style_addresses() {
+        let mut doc = parse_resolved("<div id=\"a\" style=\"width:10px\">x</div>");
+        let mut tree = build_box_tree(&doc);
+        let node = find_by_id(&doc, "a");
+        let key = doc
+            .with_computed_style(node, |cv| cv as *const _ as usize)
+            .expect("computed style");
+        assert_eq!(tree.style_id_for_computed(key), None);
+        doc.mark_node_dirty(node, true, true);
+        assert!(sync_dirty_styles(&mut tree, &doc).is_some());
+        let key = doc
+            .with_computed_style(node, |cv| cv as *const _ as usize)
+            .expect("computed style");
+        assert_eq!(tree.style_id_for_computed(key), None);
     }
 
     #[test]

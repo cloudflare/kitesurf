@@ -1632,7 +1632,8 @@ impl LayoutEngine {
     /// have dropped its copy, and the id can belong to another box by now.
     fn follow_copies(&mut self, old: &FragmentTree, copied: Vec<(FragmentId, FragmentId)>) {
         let box_in = |tree: &FragmentTree, id| tree.get(id).map(|fragment| fragment.box_id);
-        let mut copies = vec![None; old.slot_count()];
+        let highest = copied.iter().map(|&(from, _)| from.index()).max();
+        let mut copies = vec![None; highest.map_or(0, |index| index as usize + 1)];
         for (from, to) in copied {
             #[cfg(test)]
             crate::fragment_visits::visit();

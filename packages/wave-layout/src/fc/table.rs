@@ -266,7 +266,7 @@ fn ensure_col_id(col_ids: &mut Vec<Option<BoxId>>, index: usize, id: Option<BoxI
 }
 #[rustfmt::skip]
 fn row_table_baseline(
-    row_cells: &[usize], laid: &[CellPlan], cell_rects: &[PhysicalRect], st: &Structure,
+    row_cells: &[usize], laid: &[CellPlan<'_>], cell_rects: &[PhysicalRect], st: &Structure,
     row_y: f32, row_height: f32, row_baseline: Option<f32>,
     phys_table_size: PhysicalSize, mode: WritingMode, dir: Direction,
 ) -> Option<f32> {
@@ -422,8 +422,8 @@ impl Collapsed {
         [h(r0) * 0.5, v(c1) * 0.5, h(r1) * 0.5, v(c0) * 0.5]
     }
 }
-pub(crate) struct CellPlan {
-    pub(crate) cell: Cell,
+pub(crate) struct CellPlan<'a> {
+    pub(crate) cell: &'a Cell,
     pub(crate) natural: f32,
     /// The natural height without the height that the cell has itself.
     pub(crate) content: f32,
@@ -433,7 +433,7 @@ pub(crate) struct CellPlan {
     pub(crate) width: f32,
     pub(crate) frag: Option<FragmentId>,
 }
-impl CellPlan {
+impl CellPlan<'_> {
     /// The first baseline, or the end of the content without one. An empty cell has none.
     fn baseline(&self) -> Option<f32> {
         let end = self.padding[2] + self.border[2];
@@ -760,7 +760,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
     }
     /// Make each row high enough for its cells once their baselines are at the same height. A cell
     /// over several rows moves the others down, but what it has below its baseline is not all here.
-    fn fit_baselines(&mut self, st: &Structure, laid: &mut [CellPlan], row_cells: &[Vec<usize>], rows: &mut [f32]) {
+    fn fit_baselines(&mut self, st: &Structure, laid: &mut [CellPlan<'_>], row_cells: &[Vec<usize>], rows: &mut [f32]) {
         let boxes = self.boxes;
         if self.table_mode.is_vertical() { return; }
         for (cells, height) in row_cells.iter().zip(rows) {
@@ -936,14 +936,14 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             cursor += cap.height + cap.margin[end];
         }
     }
-    pub(crate) fn plan_cells(&mut self, st: &Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan> {
+    pub(crate) fn plan_cells<'a>(&mut self, st: &'a Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan<'a>> {
         let boxes = self.boxes;
         let mut laid = Vec::with_capacity(st.cells.len());
         for (cell, style) in st.cells.iter().filter_map(|c| style_of(boxes, c.box_id).map(|s| (c, s))) {
             let width = spanned_size(widths, &st.collapsed_cols, cell.col, cell.col_span, sx);
             let b = cell_border(style, col, cell);
             let p = padding_edges(style, self.percent_basis);
-            laid.push(CellPlan { cell: *cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, frag: None });
+            laid.push(CellPlan { cell, natural: 0.0, content: 0.0, line: None, padding: p, border: b, width, frag: None });
         }
         laid
     }

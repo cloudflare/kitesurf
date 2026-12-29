@@ -71,6 +71,7 @@ pub(crate) fn build_children(
         reads_outside: builder.reads_outside,
     };
     *tree = builder.tree;
+    tree.clear_computed_style_cache();
     tree.share_styles(first_box, first_style);
     Some(new)
 }
