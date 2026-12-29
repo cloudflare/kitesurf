@@ -285,7 +285,7 @@ fn covers(
         return font.covers_ascii(code);
     }
     let key = (face, code >> PAGE_BITS);
-    if !coverage.contains_key(&key) && coverage.len() >= MAX_COVERAGE_PAGES {
+    if coverage.len() >= MAX_COVERAGE_PAGES && !coverage.contains_key(&key) {
         return FontRef::from_index(font.blob.data(), font.face_index)
             .is_ok_and(|font| font.charmap().map(ch).is_some());
     }
