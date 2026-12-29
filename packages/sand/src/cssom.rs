@@ -6,8 +6,10 @@
 
 pub mod animation;
 pub mod container;
+pub mod easing;
 pub mod property_reg;
 
 pub use animation::{parse_keyframes, KeyframeStop, KeyframesRule};
 pub use container::{eval_container_query, ContainerMetrics};
+pub use easing::{Easing, StepPosition};
 pub use property_reg::{PropertyRegistration, PropertyRegistry, PropertySyntax, SyntaxType};
