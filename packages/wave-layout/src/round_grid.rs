@@ -7,16 +7,13 @@
 use rustc_hash::FxHashMap;
 
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::fragment::{shift_line_item, FragmentPayload, FragmentTree, LineBox, LineItem};
+use crate::fragment::{shift_line_item, ChunkedMap, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{round_away, PhysicalEdges, PhysicalRect};
 use crate::style_extract::BorderCollapse;
 use crate::{DenseBits, FragmentId};
 
 /// The unit layout is stored in, so edges that should meet are exactly equal.
 pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
-
-/// Differing rects kept as a packed list; beyond this many a dense slot table pays off.
-const SPARSE_RECTS: usize = 32;
 
 fn same_bits(a: PhysicalRect, b: PhysicalRect) -> bool {
     a.x.to_bits() == b.x.to_bits()
@@ -25,19 +22,13 @@ fn same_bits(a: PhysicalRect, b: PhysicalRect) -> bool {
         && a.height.to_bits() == b.height.to_bits()
 }
 
-/// Saved pre-rounding state so incremental cache reuse sees unrounded geometry. The fragment
-/// index is the slot, because every flex item and inline image looks up its own rect.
+/// Saved pre-rounding state so incremental cache reuse sees unrounded geometry.
 #[derive(Debug, Default)]
 pub(crate) struct RoundBackup {
     /// Ids that were rounded in the last pass. A freed id has no bit, so it gives `None`.
     present: DenseBits,
-    /// One more than the slot in `rects` for ids whose unrounded rect differs, or zero.
-    /// Empty while `ids` is short enough to search, and grown on demand.
-    slots: Vec<u32>,
-    /// Unrounded rects of the differing ids, packed in slot order.
-    rects: Vec<PhysicalRect>,
-    /// Ids owning each slot of `rects`.
-    ids: Vec<FragmentId>,
+    /// Unrounded rects of the ids whose rect rounding changed it.
+    rects: ChunkedMap<PhysicalRect>,
     /// Cell-grid backups of the ids whose edges and payload rounding moved, by fragment id.
     cells: FxHashMap<FragmentId, CellBackup>,
 }
@@ -50,80 +41,14 @@ struct CellBackup {
 }
 
 impl RoundBackup {
-    fn grow_slots(&mut self, len: usize) {
-        if self.slots.len() < len {
-            let target = len.max(self.slots.len() + self.slots.len() / 8 + 16);
-            self.slots.reserve_exact(target - self.slots.len());
-            self.slots.resize(target, 0);
-        }
-    }
-
-    /// One more than the slot of `id` in `rects`, or zero when it has none.
-    fn slot_of(&self, id: FragmentId) -> u32 {
-        if self.slots.is_empty() {
-            return match self.ids.iter().position(|&other| other == id) {
-                Some(at) => at as u32 + 1,
-                None => 0,
-            };
-        }
-        self.slots.get(id.index() as usize).copied().unwrap_or(0)
-    }
-
-    /// Build the dense slot table once the differing rects outnumber a short search.
-    fn build_slots(&mut self) {
-        let last = self
-            .ids
-            .iter()
-            .map(|id| id.index() as usize + 1)
-            .max()
-            .unwrap_or(0);
-        self.slots = Vec::new();
-        self.grow_slots(last);
-        for (at, &id) in self.ids.iter().enumerate() {
-            self.slots[id.index() as usize] = at as u32 + 1;
-        }
-    }
-
     /// Give back room when there is much of it. Each list moves for that, and grows by an eighth.
     fn trim(&mut self) {
-        if self.rects.capacity() - self.rects.len() > self.rects.len() / 4 {
-            self.rects.shrink_to_fit();
-            self.ids.shrink_to_fit();
-        }
-        if self.ids.len() <= SPARSE_RECTS {
-            self.slots = Vec::new();
-        } else {
-            let last = self
-                .ids
-                .iter()
-                .map(|id| id.index() as usize + 1)
-                .max()
-                .unwrap_or(0);
-            if self.slots.len() > last + last / 2 + 64 {
-                self.slots.truncate(last);
-                self.slots.shrink_to_fit();
-            }
-        }
         self.present.trim_to(self.present.last_set());
-    }
-
-    fn remove_slot(&mut self, at: usize) {
-        let Some(last_id) = self.ids.pop() else {
-            return;
-        };
-        let last_rect = self.rects.pop().expect("slot rect");
-        if at < self.rects.len() {
-            self.rects[at] = last_rect;
-            self.ids[at] = last_id;
-            if !self.slots.is_empty() {
-                self.slots[last_id.index() as usize] = at as u32 + 1;
-            }
-        }
     }
 
     /// Restore the previous pass's unrounded fragment geometry.
     pub(crate) fn restore(&mut self, tree: &mut FragmentTree) {
-        for (&id, &rect) in self.ids.iter().zip(&self.rects) {
+        for (id, &rect) in self.rects.iter() {
             #[cfg(test)]
             crate::fragment_visits::visit();
             if let Some(fragment) = tree.get_mut(id) {
@@ -143,13 +68,7 @@ impl RoundBackup {
     /// Drop any saved state without applying it.
     pub(crate) fn clear(&mut self) {
         self.present.clear();
-        for id in self.ids.drain(..) {
-            if let Some(slot) = self.slots.get_mut(id.index() as usize) {
-                *slot = 0;
-            }
-        }
-        self.slots = Vec::new();
-        self.rects.clear();
+        self.rects = ChunkedMap::default();
         self.cells.clear();
     }
 
@@ -175,15 +94,8 @@ impl RoundBackup {
     /// Drop the state of a freed fragment. Another one gets its id, and without a rect of its own
     /// the next pass would give it this one.
     pub(crate) fn forget(&mut self, id: FragmentId) {
-        let index = id.index() as usize;
         self.present.remove(id.index());
-        let slot = self.slot_of(id);
-        if slot != 0 {
-            if let Some(entry) = self.slots.get_mut(index) {
-                *entry = 0;
-            }
-            self.remove_slot((slot - 1) as usize);
-        }
+        self.rects.remove(id);
         self.cells.remove(&id);
     }
 
@@ -199,34 +111,11 @@ impl RoundBackup {
 
     /// Record `rect` against the `rounded` rect a caller already holds, so the tree is read once.
     fn save_rounded(&mut self, id: FragmentId, rect: PhysicalRect, rounded: PhysicalRect) {
-        let index = id.index();
-        self.present.insert(index);
-        let slot = self.slot_of(id);
+        self.present.insert(id.index());
         if !same_bits(rounded, rect) {
-            if slot != 0 {
-                self.rects[(slot - 1) as usize] = rect;
-            } else {
-                if self.rects.len() == self.rects.capacity() {
-                    let extra = (self.rects.len() / 8).max(16);
-                    self.rects.reserve_exact(extra);
-                    self.ids.reserve_exact(extra);
-                }
-                self.rects.push(rect);
-                self.ids.push(id);
-                if !self.slots.is_empty() {
-                    if self.slots.len() <= index as usize {
-                        self.grow_slots(index as usize + 1);
-                    }
-                    self.slots[index as usize] = self.rects.len() as u32;
-                } else if self.ids.len() > SPARSE_RECTS {
-                    self.build_slots();
-                }
-            }
-        } else if slot != 0 {
-            if let Some(entry) = self.slots.get_mut(index as usize) {
-                *entry = 0;
-            }
-            self.remove_slot((slot - 1) as usize);
+            self.rects.insert(id, rect);
+        } else {
+            self.rects.remove(id);
         }
     }
 
@@ -239,15 +128,12 @@ impl RoundBackup {
     ) -> Option<PhysicalRect> {
         #[cfg(test)]
         crate::lookup_steps::record();
-        let index = id.index();
-        if !self.present.contains(index) {
+        if !self.present.contains(id.index()) {
             return None;
         }
-        let slot = self.slot_of(id);
-        if slot != 0 {
-            Some(self.rects[(slot - 1) as usize])
-        } else {
-            Some(tree.get(id)?.border_rect)
+        match self.rects.get(id) {
+            Some(&rect) => Some(rect),
+            None => Some(tree.get(id)?.border_rect),
         }
     }
 
