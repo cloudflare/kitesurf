@@ -569,14 +569,18 @@ pub fn parse_transform_list(
     Some(ops)
 }
 
-fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
-    let len = |value: &TransformLength, basis: f32| match value {
+fn transform_len_px(value: &TransformLength, basis: f32) -> f32 {
+    match value {
         TransformLength::Lp(LengthPct::Px(px)) => *px,
         TransformLength::Lp(LengthPct::Pct(pct)) => *pct * 0.01 * basis,
         TransformLength::Lp(LengthPct::Calc { px, pct }) => *px + *pct * 0.01 * basis,
         TransformLength::Lp(LengthPct::Expr(_)) => 0.0,
         TransformLength::Expr(node) => node.resolve(basis, 0.0),
-    };
+    }
+}
+
+fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
+    let len = transform_len_px;
     let translate = |x: f32, y: f32| [1.0, 0.0, 0.0, 1.0, x, y];
     let skew = |ax: f32, ay: f32| {
         [
@@ -624,6 +628,125 @@ fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
     }
 }
 
+fn identity4() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn op_matrix4(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 16] {
+    let embed = |[a, b, c, d, e, f]: [f32; 6]| {
+        [
+            a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0,
+        ]
+    };
+    match op {
+        TransformOp::Translate(..)
+        | TransformOp::TranslateX(_)
+        | TransformOp::TranslateY(_)
+        | TransformOp::Scale(..)
+        | TransformOp::ScaleX(_)
+        | TransformOp::ScaleY(_)
+        | TransformOp::Rotate(_)
+        | TransformOp::RotateZ(_)
+        | TransformOp::Skew(..)
+        | TransformOp::SkewX(_)
+        | TransformOp::SkewY(_)
+        | TransformOp::Matrix(_) => embed(op_matrix(op, box_w, box_h)),
+        TransformOp::Matrix3D(m) => *m,
+        TransformOp::TranslateZ(z) => {
+            let mut m = identity4();
+            m[14] = *z;
+            m
+        }
+        TransformOp::Translate3D(x, y, z) => {
+            let mut m = identity4();
+            m[12] = transform_len_px(x, box_w);
+            m[13] = transform_len_px(y, box_h);
+            m[14] = *z;
+            m
+        }
+        TransformOp::ScaleZ(z) => {
+            let mut m = identity4();
+            m[10] = *z;
+            m
+        }
+        TransformOp::Scale3D(x, y, z) => {
+            let mut m = identity4();
+            m[0] = *x;
+            m[5] = *y;
+            m[10] = *z;
+            m
+        }
+        TransformOp::RotateX(deg) => {
+            let (s, c) = deg.to_radians().sin_cos();
+            let mut m = identity4();
+            m[5] = c;
+            m[6] = s;
+            m[9] = -s;
+            m[10] = c;
+            m
+        }
+        TransformOp::RotateY(deg) => {
+            let (s, c) = deg.to_radians().sin_cos();
+            let mut m = identity4();
+            m[0] = c;
+            m[2] = -s;
+            m[8] = s;
+            m[10] = c;
+            m
+        }
+        TransformOp::Rotate3D(x, y, z, deg) => {
+            let norm = (*x * *x + *y * *y + *z * *z).sqrt();
+            if norm == 0.0 {
+                return identity4();
+            }
+            let (x, y, z) = (*x / norm, *y / norm, *z / norm);
+            let (s, c) = deg.to_radians().sin_cos();
+            let t = 1.0 - c;
+            let mut m = identity4();
+            m[0] = t * x * x + c;
+            m[1] = t * x * y + z * s;
+            m[2] = t * x * z - y * s;
+            m[4] = t * x * y - z * s;
+            m[5] = t * y * y + c;
+            m[6] = t * y * z + x * s;
+            m[8] = t * x * z + y * s;
+            m[9] = t * y * z - x * s;
+            m[10] = t * z * z + c;
+            m
+        }
+        TransformOp::Perspective(distance) => {
+            let mut m = identity4();
+            if distance.is_finite() {
+                m[11] = -1.0 / *distance;
+            }
+            m
+        }
+    }
+}
+
+fn multiply_4x4(lhs: &[f32; 16], rhs: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for (row, out_row) in out.chunks_exact_mut(4).enumerate() {
+        for (col, slot) in out_row.iter_mut().enumerate() {
+            let sum = (0..4)
+                .map(|k| lhs[row * 4 + k] * rhs[k * 4 + col])
+                .sum::<f32>();
+            *slot = finite(sum);
+        }
+    }
+    out
+}
+
+fn compose_4d_matrix(ops: &[TransformOp], box_w: f32, box_h: f32) -> [f32; 16] {
+    let mut result = identity4();
+    for op in ops {
+        result = multiply_4x4(&op_matrix4(op, box_w, box_h), &result);
+    }
+    result
+}
+
 fn multiply_2d(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     [
         finite(lhs[0] * rhs[0] + lhs[2] * rhs[1]),
@@ -647,6 +770,23 @@ pub fn compose_2d_matrix(ops: &[TransformOp], box_w: f32, box_h: f32) -> [f32; 6
 pub fn write_transform(ops: &[TransformOp]) -> String {
     if ops.is_empty() {
         return "none".to_owned();
+    }
+    if ops
+        .iter()
+        .any(|op| matches!(op, TransformOp::Perspective(_)))
+    {
+        let matrix = compose_4d_matrix(ops, 0.0, 0.0);
+        let two_d = [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&i| matrix[i] == 0.0);
+        let mut out = String::new();
+        if two_d {
+            let values = [
+                matrix[0], matrix[1], matrix[4], matrix[5], matrix[12], matrix[13],
+            ];
+            push_fn_vals(&mut out, "matrix", &values, "");
+        } else {
+            push_fn_vals(&mut out, "matrix3d", &matrix, "");
+        }
+        return out;
     }
     let mut out = String::new();
     for (index, op) in ops.iter().enumerate() {
@@ -949,7 +1089,18 @@ mod tests {
             "scale3d(0.5, 2.5, 3) scaleZ(0.25)"
         );
         assert_eq!(write_transform(&ops[3..4]), "translate(1px, 0%)");
-        assert_eq!(write_transform(&ops[7..8]), "perspective(none)");
+        assert_eq!(write_transform(&ops[7..8]), "matrix(1, 0, 0, 1, 0, 0)");
+        let perspective = parse_transform_list("perspective(10px)", &ctx(), &limits()).unwrap();
+        assert_eq!(
+            write_transform(&perspective),
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.1, 0, 0, 0, 1)"
+        );
+        let combined =
+            parse_transform_list("translate(10px) perspective(10px)", &ctx(), &limits()).unwrap();
+        assert_eq!(
+            write_transform(&combined),
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1, -0.1, 10, 0, 0, 1)"
+        );
         let mixed = parse_transform_list("translateX(min(100%, 20px))", &ctx(), &limits()).unwrap();
         assert_eq!(write_transform(&mixed), "translateX(min(100%, 20px))");
         assert_eq!(
