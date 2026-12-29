@@ -6,6 +6,7 @@
 
 pub(crate) mod fast_scan;
 pub mod parser;
+pub(crate) mod sheet_cutter;
 pub mod tokenizer;
 
 pub use fast_scan::{
@@ -13,6 +14,7 @@ pub use fast_scan::{
     scan_stylesheet_fast_streaming_filtered, FastRule,
 };
 pub use parser::{parse_declaration_list, parse_stylesheet, parse_stylesheet_filtered};
+pub use sheet_cutter::SheetCutter;
 pub use tokenizer::{normalize_value, tokenize, unescape_css};
 
 /// Byte-offset span into the stylesheet source string.
