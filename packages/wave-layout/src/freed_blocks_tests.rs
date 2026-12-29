@@ -300,3 +300,92 @@ fn freeing_table_blocks_drops_their_box_caches() {
         assert_eq!(page.rects(node), kept.rects(kept_node), "{node:?}");
     }
 }
+
+fn far_table(rows: usize, table_style: &str, cell_style: &str, row_style: &str) -> String {
+    let mut body = String::from("<div class='spacer'></div>");
+    body.push_str(&format!("<table style='{table_style}'>"));
+    for i in 0..rows {
+        body.push_str(&format!(
+            "<tr style='{row_style}'><td style='{cell_style}'><p>a{i}</p><p>b{i}</p></td>\
+             <td style='{cell_style}'><p>c{i}</p><p>d{i}</p></td></tr>"
+        ));
+    }
+    body.push_str("</table>");
+    body
+}
+
+fn far_cell_paragraph(page: &Page) -> (NodeId, NodeId) {
+    let cells = page.select("td");
+    let idx = cells
+        .iter()
+        .position(|&cell| page.is_freed(cell))
+        .expect("a far cell is freed");
+    let paragraphs = page
+        .doc
+        .query_selector_all(cells[idx], "p")
+        .expect("valid selector");
+    (cells[idx], paragraphs[0])
+}
+
+#[test]
+fn far_table_cells_free_their_children_and_read_back_the_same() {
+    let body = far_table(40, "", "vertical-align: top", "");
+    let mut page = Page::new(&body, true);
+    let kept = Page::new(&body, false);
+    let (cell, paragraph) = far_cell_paragraph(&page);
+    assert!(page.is_freed(cell), "a far cell loses its children");
+    let cells = page.select("td");
+    let idx = cells.iter().position(|&c| c == cell).expect("the cell");
+    let kept_cell = kept.select("td")[idx];
+    let kept_paragraph = kept
+        .doc
+        .query_selector_all(kept_cell, "p")
+        .expect("valid selector")[0];
+    page.materialize(paragraph);
+    assert_eq!(page.rects(paragraph), kept.rects(kept_paragraph));
+    page.materialize_all();
+    page.assert_matches(&kept);
+}
+
+#[test]
+fn a_middle_aligned_cell_in_a_stretched_row_keeps_its_children() {
+    let body = far_table(40, "", "vertical-align: middle", "height: 120px");
+    let mut page = Page::new(&body, true);
+    let kept = Page::new(&body, false);
+    let cells = page.select("td");
+    assert!(
+        cells.iter().any(|&cell| page.rects(cell).y > 6000.0),
+        "cells reach past the band"
+    );
+    assert!(
+        cells.iter().all(|&cell| !page.is_freed(cell)),
+        "a cell that its row shifts keeps its children"
+    );
+    page.materialize_all();
+    page.assert_matches(&kept);
+}
+
+#[test]
+fn far_border_collapsed_cells_free_and_read_back_the_same() {
+    let body = far_table(
+        40,
+        "border-collapse: collapse",
+        "vertical-align: top; border: 1px solid black; padding: 2px",
+        "",
+    );
+    let mut page = Page::new(&body, true);
+    let kept = Page::new(&body, false);
+    let (cell, paragraph) = far_cell_paragraph(&page);
+    assert!(page.is_freed(cell), "a far cell loses its children");
+    let cells = page.select("td");
+    let idx = cells.iter().position(|&c| c == cell).expect("the cell");
+    let kept_cell = kept.select("td")[idx];
+    let kept_paragraph = kept
+        .doc
+        .query_selector_all(kept_cell, "p")
+        .expect("valid selector")[0];
+    page.materialize(paragraph);
+    assert_eq!(page.rects(paragraph), kept.rects(kept_paragraph));
+    page.materialize_all();
+    page.assert_matches(&kept);
+}

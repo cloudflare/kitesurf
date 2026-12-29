@@ -19,7 +19,7 @@ use crate::box_tree::{BoxKind, BoxNode, StyleId};
 use crate::context::{ConstraintSpace, MarginStrut};
 use crate::fragment::{FragmentPayload, FragmentTree, SubtreeFlags};
 use crate::geometry::PhysicalRect;
-use crate::style_extract::{BoxStyle, DisplayMode, LengthPctAuto, PositionKind};
+use crate::style_extract::{BoxStyle, DisplayMode, LengthPctAuto, PositionKind, VerticalAlign};
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
 
 /// Placing this many children again costs less than the memory for the state between them, which a
@@ -347,8 +347,14 @@ impl LayoutCtx<'_> {
             return;
         }
         let style = self.boxes.style_by_id(node.style_id);
-        let is_plain = node.kind == BoxKind::Block
-            && style.display != DisplayMode::ListItem
+        let is_block = node.kind == BoxKind::Block && style.display != DisplayMode::ListItem;
+        // A cell's layout is repeated with its recorded space, and only a top aligned cell leaves
+        // its children where it laid them out.
+        let is_cell = node.kind == BoxKind::TableCell
+            && style.display == DisplayMode::TableCell
+            && style.vertical_align == VerticalAlign::Top
+            && space.border_override.is_some();
+        let is_plain = (is_block || is_cell)
             && style.position != PositionKind::Sticky
             && !space.orthogonal
             && space.fragmentainer_block_size.is_none();
