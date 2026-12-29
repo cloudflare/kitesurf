@@ -4,7 +4,14 @@
 
 //! Kitesurf-native pure-Rust ECMAScript engine.
 
+#![no_std]
 #![feature(optimize_attribute)]
+#![cfg_attr(target_arch = "wasm32", feature(core_float_math))]
+#![deny(unsafe_code)]
+
+extern crate alloc;
+#[cfg(any(test, not(target_arch = "wasm32")))]
+extern crate std;
 
 pub mod atom;
 pub(crate) mod bigint;
@@ -16,6 +23,9 @@ pub mod compiler;
 mod cold_sort;
 pub mod cold_codec;
 pub mod cold_store;
+pub mod collections;
+#[cfg(test)]
+mod counters;
 pub mod error;
 pub mod gc;
 pub(crate) mod hash;
@@ -23,14 +33,19 @@ pub mod heap;
 pub mod host;
 pub mod host_abi;
 pub mod module;
+pub mod names;
 pub(crate) mod nesting;
 pub mod parser;
+pub(crate) mod platform;
 pub mod realm;
 pub mod shape;
 mod small_map;
 pub mod string;
+mod tuning;
 pub mod value;
 pub mod vm;
+
+use alloc::string::{String, ToString};
 
 use crate::builtins::number_ops::number_to_string;
 use crate::realm::RealmSnapshot;
@@ -48,7 +63,32 @@ impl HostHooks<Vm> for DefaultHost {
     }
 }
 
+/// A result waiting for its caller must survive collections during the checkpoint.
+/// Cleanup callbacks run after the last microtask and may enqueue more of their own.
+pub fn finish_job(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    result: Value,
+    limit: usize,
+) -> Result<usize, JsError> {
+    vm.with_root(result, |vm| {
+        let steps = builtins::promise::drain_microtasks(vm, host, limit)?;
         if steps >= limit || !vm.no_call_active() {
+            return Ok(steps);
+        }
+        vm.end_job();
+        if vm.heap.pending_finalizations.is_empty() {
+            return Ok(steps);
+        }
+        builtins::collections::run_finalization_cleanup_jobs(vm, host)?;
+        let steps = steps + builtins::promise::drain_microtasks(vm, host, limit - steps)?;
+        if steps < limit {
+            vm.end_job();
+        }
+        Ok(steps)
+    })
+}
+
 /// Ends one microtask job: expires per-job roots and runs queued cleanup jobs.
 pub fn end_microtask_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<(), JsError> {
     vm.end_job();
@@ -58,6 +98,7 @@ pub fn end_microtask_job(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<()
     builtins::collections::run_finalization_cleanup_jobs(vm, host).map(|_| ())
 }
 
+/// Keeps a field's drop glue out of line via `#[inline(never)]`. Field access and disjoint
 /// borrows still work through `Deref` and `DerefMut`.
 #[repr(transparent)]
 pub struct Cold<T>(core::mem::ManuallyDrop<T>);
@@ -86,7 +127,10 @@ impl<T> core::ops::DerefMut for Cold<T> {
 
 impl<T> Drop for Cold<T> {
     #[inline(never)]
+    #[allow(unsafe_code, reason = "drops private ManuallyDrop value out of line")]
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a private `ManuallyDrop` field dropped only here in `Drop::drop`,
+        // and no code reads or drops `self.0` after this call.
         unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
     }
 }
@@ -134,6 +178,7 @@ impl Engine {
         if value.is_f64() {
             return Ok(number_to_string(value.as_f64_unchecked(), 10));
         }
+        let vm = &mut self.realm.vm;
         let text = crate::vm::ops::to_string_value_with_host(vm, &mut *self.host, value)?;
         let Some(id) = text.as_string() else {
             return Err(JsError::new(
@@ -179,14 +224,35 @@ pub use heap::{
 };
 pub use host::{CodeStore, HostHandle, HostHooks, NoopHostHooks, PropDesc, RejectionOp};
 pub use shape::{DictEntry, DictObject, PropSlot, PropertyFlags, Shape, ShapeTable};
+pub use string::{JsStringData, StringArena};
 pub use value::{
     BigIntId, ChunkId, DictId, ElementsId, ObjectId, OverflowId, ShapeId, StringId, SymbolId,
     UpvalId, Value,
 };
 
 #[cfg(test)]
+mod miri_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_ref_targets_live_through_the_checkpoint_not_forever() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_value(
+                "var ref = new WeakRef({ x: 7 }); var seen; \
+                 queueMicrotask(() => { seen = ref.deref().x; });",
+            )
+            .expect("setup");
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        engine.eval_script("0").expect("checkpoint");
+        assert_eq!(engine.eval_script("seen").expect("microtask"), "7");
+        engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
+        let value = engine.eval_script("ref.deref()").expect("deref");
+        assert_eq!(value, "undefined");
+    }
 
     #[test]
     fn keep_during_job_clears_at_the_job_boundary() {

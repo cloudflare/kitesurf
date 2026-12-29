@@ -5,6 +5,7 @@
 //! Size-first sorts for cold paths, so each caller does not instantiate the slice quicksort.
 
 use core::cmp::Ordering;
+use alloc::string::String;
 
 /// Sorts indices in place with a heap sort: no allocation, no generic comparator.
 #[cold]

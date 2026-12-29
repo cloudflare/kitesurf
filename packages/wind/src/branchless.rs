@@ -84,6 +84,7 @@ pub(crate) fn eytzinger_in_range(table: &[(u32, u32)], cp: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn branchless_lower_bound_matches_partition_point() {
