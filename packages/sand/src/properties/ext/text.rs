@@ -189,10 +189,13 @@ fn emphasis_style(
     if fill.is_none() && shape.is_none() {
         return None;
     }
-    let default_shape = if matches!(ctx.writing_mode, WritingMode::HorizontalTb) {
-        "circle"
-    } else {
+    let default_shape = if matches!(
+        ctx.writing_mode,
+        WritingMode::VerticalRl | WritingMode::VerticalLr
+    ) {
         "sesame"
+    } else {
+        "dot"
     };
     let shape = shape.unwrap_or(default_shape);
     if fill == Some("open") {
@@ -737,11 +740,17 @@ mod tests {
         }
         assert_eq!(
             render_text_mode(row, "filled", WritingMode::HorizontalTb).as_deref(),
-            Some("circle")
+            Some("dot")
         );
         assert_eq!(
             render_text_mode(row, "open", WritingMode::HorizontalTb).as_deref(),
-            Some("open circle")
+            Some("open dot")
         );
+        for mode in [WritingMode::SidewaysRl, WritingMode::SidewaysLr] {
+            assert_eq!(
+                render_text_mode(row, "open", mode).as_deref(),
+                Some("open dot")
+            );
+        }
     }
 }
