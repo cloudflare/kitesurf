@@ -158,20 +158,14 @@ const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift clip cli
 const SVG_GEOMETRY_ATTRS: &[(&str, &[&str])] = &[
     ("circle", &["cx", "cy", "r"]),
     ("ellipse", &["cx", "cy", "rx", "ry"]),
-    ("filter", &["height", "width", "x", "y"]),
     ("foreignobject", &["height", "width", "x", "y"]),
     ("image", &["height", "width", "x", "y"]),
-    ("marker", &["height", "width", "x", "y"]),
     ("mask", &["height", "width", "x", "y"]),
     ("path", &["d"]),
-    ("pattern", &["height", "width", "x", "y"]),
     ("rect", &["height", "rx", "ry", "width", "x", "y"]),
     ("svg", &["height", "width", "x", "y"]),
     ("symbol", &["height", "width", "x", "y"]),
-    ("text", &["x", "y"]),
-    ("textpath", &["x", "y"]),
-    ("tspan", &["x", "y"]),
-    ("use", &["height", "width", "x", "y"]),
+    ("use", &["x", "y"]),
 ];
 
 // Tags that accept the `align` presentational attribute.
@@ -1143,6 +1137,12 @@ mod tests {
         assert_hint(&dom, rect, FontSize, "12px");
         assert_hint(&dom, rect, X, "5px");
         assert_hint(&dom, rect, Display, "none");
+        for tag in ["text", "marker", "pattern", "filter"] {
+            let node = element(&mut dom, tag, &[("x", "5"), ("width", "5")]);
+            dom.set_namespace(node, NamespaceId::Svg);
+            assert_eq!(hint(&dom, node, X), None, "{tag}");
+            assert_eq!(hint(&dom, node, Width), None, "{tag}");
+        }
         let circle = element(&mut dom, "circle", &[("cx", "3")]);
         dom.set_namespace(circle, NamespaceId::Svg);
         assert_hint(&dom, circle, Cx, "3px");
