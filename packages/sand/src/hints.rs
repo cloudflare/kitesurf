@@ -4,8 +4,9 @@
 
 //! Legacy HTML presentational attributes and SVG presentation attributes as declarations.
 
+use crate::computed::serialize::fmt_px;
 use crate::dom::{DomView, NamespaceId, NodeId};
-use crate::properties::PropertyId;
+use crate::properties::{lookup_property, PropertyId};
 use std::cmp::Ordering;
 use PropertyId::*;
 
@@ -44,7 +45,9 @@ const BODY_MARGINS: [(&str, &[PropertyId]); 6] = [
 // Sorted case-insensitively so the binary search stays O(log n).
 pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "align",
+    "alignment-baseline",
     "alink",
+    "baseline-shift",
     "bgcolor",
     "border",
     "bordercolor",
@@ -52,47 +55,123 @@ pub(crate) const PRESENTATIONAL_HINT_ATTRS: &[&str] = &[
     "cellpadding",
     "cellspacing",
     "clear",
+    "clip",
+    "clip-path",
+    "clip-rule",
     "color",
+    "color-interpolation",
+    "color-interpolation-filters",
     "cols",
+    "cursor",
+    "cx",
+    "cy",
+    "d",
     "dir",
+    "direction",
     "display",
+    "dominant-baseline",
     "face",
     "fill",
     "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flood-color",
+    "flood-opacity",
     "font-family",
     "font-size",
+    "font-stretch",
     "font-style",
     "font-weight",
     "frame",
     "frameborder",
     "height",
     "hspace",
+    "image-rendering",
     "leftmargin",
+    "letter-spacing",
+    "lighting-color",
     "link",
     "marginheight",
     "marginwidth",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask-type",
     "noshade",
     "nowrap",
     "opacity",
     "overflow",
+    "paint-order",
+    "pointer-events",
+    "r",
     "rightmargin",
     "rows",
     "rules",
+    "rx",
+    "ry",
+    "shape-rendering",
     "size",
     "start",
+    "stop-color",
+    "stop-opacity",
     "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
     "stroke-opacity",
     "stroke-width",
     "text",
     "text-anchor",
+    "text-rendering",
     "topmargin",
+    "transform",
+    "transform-origin",
     "type",
+    "unicode-bidi",
     "valign",
+    "vector-effect",
     "visibility",
     "vlink",
     "vspace",
     "width",
+    "word-spacing",
     "wrap",
+    "writing-mode",
+    "x",
+    "y",
+];
+
+// SVG presentation attributes, each named after its CSS property.
+const SVG_PRESENTATION_ATTRS: &str = "alignment-baseline baseline-shift clip clip-path \
+    clip-rule color color-interpolation color-interpolation-filters cursor direction display \
+    dominant-baseline fill fill-opacity fill-rule filter flood-color flood-opacity font-family \
+    font-size font-stretch font-style font-weight image-rendering letter-spacing lighting-color \
+    marker-end marker-mid marker-start mask-type opacity overflow paint-order pointer-events \
+    shape-rendering stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset \
+    stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width text-anchor \
+    text-rendering transform transform-origin unicode-bidi vector-effect visibility \
+    word-spacing writing-mode";
+
+// Geometry attributes that are CSS properties, per SVG element that owns them.
+const SVG_GEOMETRY_ATTRS: &[(&str, &[&str])] = &[
+    ("circle", &["cx", "cy", "r"]),
+    ("ellipse", &["cx", "cy", "rx", "ry"]),
+    ("filter", &["height", "width", "x", "y"]),
+    ("foreignobject", &["height", "width", "x", "y"]),
+    ("image", &["height", "width", "x", "y"]),
+    ("marker", &["height", "width", "x", "y"]),
+    ("mask", &["height", "width", "x", "y"]),
+    ("path", &["d"]),
+    ("pattern", &["height", "width", "x", "y"]),
+    ("rect", &["height", "rx", "ry", "width", "x", "y"]),
+    ("svg", &["height", "width", "x", "y"]),
+    ("symbol", &["height", "width", "x", "y"]),
+    ("text", &["x", "y"]),
+    ("textpath", &["x", "y"]),
+    ("tspan", &["x", "y"]),
+    ("use", &["height", "width", "x", "y"]),
 ];
 
 // Tags that accept the `align` presentational attribute.
@@ -198,9 +277,11 @@ fn ci_lookup<T: Copy>(value: &str, table: &[(&str, T)]) -> Option<T> {
 
 /// Whether `name_lower` is an HTML or SVG presentational hint attribute.
 pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
-    PRESENTATIONAL_HINT_ATTRS
-        .binary_search_by(|probe| cmp_ci(probe, name_lower))
-        .is_ok()
+    contains_ci(PRESENTATIONAL_HINT_ATTRS, name_lower)
+}
+
+fn contains_ci(table: &[&str], name: &str) -> bool {
+    table.binary_search_by(|probe| cmp_ci(probe, name)).is_ok()
 }
 
 /// Append the presentational hints declared by `node`'s attributes to `out`.
@@ -782,40 +863,61 @@ fn white_space_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hin
 
 #[inline(never)]
 fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
-    if crate::ascii::eq_ci(dom.tag_name(node).unwrap_or(""), "svg") {
-        for (attr, prop) in [("width", Width), ("height", Height)] {
-            if let Some(value) = dom.attr_value(node, attr).and_then(svg_length) {
-                out.push((prop, value));
-            }
-        }
+    let tag = dom.tag_name(node).unwrap_or("");
+    let geometry = ci_lookup(tag, SVG_GEOMETRY_ATTRS).unwrap_or(&[]);
+    dom.for_each_attr_name(node, |name| {
+        let Some(prop) = svg_attr_property(name, geometry) else {
+            return;
+        };
+        let Some(raw) = dom.attr_value(node, name) else {
+            return;
+        };
+        out.push((prop, svg_attr_value(prop, raw)));
+    });
+}
+
+fn svg_attr_property(name: &str, geometry: &[&str]) -> Option<PropertyId> {
+    let presentation = SVG_PRESENTATION_ATTRS
+        .split_ascii_whitespace()
+        .any(|attr| crate::ascii::eq_ci(name, attr));
+    let owned = geometry.iter().any(|attr| crate::ascii::eq_ci(name, attr));
+    if !presentation && !owned {
+        return None;
     }
-    let display = dom.attr_value(node, "display").map(str::trim_ascii);
-    let valid = |value: &&str| {
-        !value.is_empty()
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b' ')
-    };
-    if let Some(value) = display.filter(valid) {
-        push_hint(out, Display, value);
+    lookup_property(name)
+}
+
+/// SVG attribute mode accepts unitless lengths, which are user units (pixels).
+fn svg_attr_value(prop: PropertyId, raw: &str) -> String {
+    let value = raw.trim_ascii();
+    if !takes_svg_length(prop) {
+        return value.to_owned();
+    }
+    match crate::ascii::parse_css_f32(value) {
+        Some(number) => fmt_px(number),
+        None => value.to_owned(),
     }
 }
 
-fn svg_length(value: &str) -> Option<String> {
-    let value = value.trim_ascii();
-    let digits = value
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(value.len());
-    let (number, unit) = value.split_at(digits);
-    crate::ascii::parse_css_f32(number)?;
-    if unit.is_empty() {
-        let mut out = String::with_capacity(number.len() + 2);
-        out.push_str(number);
-        out.push_str("px");
-        return Some(out);
-    }
-    let valid = unit == "%" || unit.bytes().all(|b| b.is_ascii_alphabetic());
-    valid.then(|| value.to_owned())
+fn takes_svg_length(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        X | Y
+            | Cx
+            | Cy
+            | R
+            | Rx
+            | Ry
+            | Width
+            | Height
+            | FontSize
+            | LetterSpacing
+            | WordSpacing
+            | BaselineShift
+            | TransformOrigin
+            | StrokeWidth
+            | StrokeDashoffset
+    )
 }
 
 fn parse_leading_integer(raw: &str) -> u32 {
@@ -1003,5 +1105,38 @@ mod tests {
         assert_eq!(hint(&dom, cell, BackgroundColor), None);
         let spaced = element(&mut dom, "td", &[("bgcolor", "  ff0000 ")]);
         assert_hint(&dom, spaced, BackgroundColor, "#ff0000");
+    }
+
+    #[test]
+    fn svg_presentation_attributes() {
+        let mut dom = TestDom::new();
+        let attrs = [
+            ("fill", "red"),
+            ("stroke-width", "2"),
+            ("font-size", "12"),
+            ("x", "5"),
+            ("display", "none"),
+        ];
+        let rect = element(&mut dom, "rect", &attrs);
+        dom.set_namespace(rect, NamespaceId::Svg);
+        assert_hint(&dom, rect, Fill, "red");
+        assert_hint(&dom, rect, StrokeWidth, "2px");
+        assert_hint(&dom, rect, FontSize, "12px");
+        assert_hint(&dom, rect, X, "5px");
+        assert_hint(&dom, rect, Display, "none");
+        let circle = element(&mut dom, "circle", &[("cx", "3")]);
+        dom.set_namespace(circle, NamespaceId::Svg);
+        assert_hint(&dom, circle, Cx, "3px");
+        let url = element(&mut dom, "rect", &[("fill", "url(#a)")]);
+        dom.set_namespace(url, NamespaceId::Svg);
+        assert_hint(&dom, url, Fill, "url(#a)");
+        let current = element(&mut dom, "rect", &[("fill", "currentColor")]);
+        dom.set_namespace(current, NamespaceId::Svg);
+        assert_hint(&dom, current, Fill, "currentColor");
+        let group = element(&mut dom, "g", &[("cx", "5")]);
+        dom.set_namespace(group, NamespaceId::Svg);
+        assert_eq!(hint(&dom, group, Cx), None);
+        let div = element(&mut dom, "div", &[("fill", "red")]);
+        assert_eq!(hint(&dom, div, Fill), None);
     }
 }
