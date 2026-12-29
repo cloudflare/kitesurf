@@ -77,6 +77,7 @@ _CONFIG_PACKAGES = [
     "packages/page-renderer",
     "packages/page-script",
     "packages/script-gate",
+    "packages/wave-wind",
     "packages/worker-script",
 ]
 
@@ -194,6 +195,7 @@ test_suite(
         "//packages/scene-host-wasm:abi_test",
         "//packages/script-gate:test",
         "//packages/script-gate:types",
+        "//packages/wave-wind:types",
         "//packages/worker-script:build",
         "//packages/worker-script:types",
         "//packages/worker-script:types_strict",

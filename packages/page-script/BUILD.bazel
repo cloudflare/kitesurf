@@ -14,6 +14,13 @@ exports_files(
 )
 
 js_library(
+    name = "esbuild_pkg",
+    srcs = ["package.json"],
+    deps = [":node_modules/esbuild"],
+    visibility = ["//packages/wave-wind:__pkg__"],
+)
+
+js_library(
     name = "startup_probe_source",
     srcs = ["src/startup-probe.ts"],
     visibility = ["//scripts:__pkg__"],

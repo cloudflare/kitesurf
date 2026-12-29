@@ -1,11 +1,13 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary")
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_run_binary")
+load("@npm//:typescript/package_json.bzl", tsc = "bin")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
+load("//bazel:checks.bzl", "tsc_test", "workspace_configs")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:paths.bzl", "bin_relative", "exec_path")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 
 exports_files(
-    ["Cargo.toml", "shell.js", "worker.js"],
+    ["Cargo.toml"],
     visibility = ["//:__pkg__"],
 )
 
@@ -210,21 +212,55 @@ js_run_binary(
     visibility = ["//visibility:public"],
 )
 
-# Stages the wasm and the drop-v8 worker source as a text-imported `.glue.js` module for the engine.
-genrule(
-    name = "dist",
-    srcs = [":wave_wind_wasm", "worker.js"],
+js_library(
+    name = "worker_srcs",
+    srcs = ["tsconfig.json"] + glob(["ts/**/*.ts"]),
+    visibility = ["//visibility:public"],
+)
+
+js_binary(
+    name = "build_worker_tool",
+    data = [
+        "//packages/page-script:esbuild_pkg",
+        "//scripts:declaration_twin_guard",
+    ],
+    entry_point = "scripts/build-worker.mjs",
+)
+
+js_run_binary(
+    name = "wave_wind_worker_bundle",
+    srcs = [":worker_srcs"],
     outs = [
-        "dist/wave_wind.wasm",
         "dist/wave_wind_worker.glue.js",
         "dist/wave_wind_worker.glue.d.ts",
     ],
+    args = [
+        bin_relative("packages/wave-wind/dist/wave_wind_worker.glue.js"),
+        bin_relative("packages/wave-wind/dist/wave_wind_worker.glue.d.ts"),
+    ],
+    mnemonic = "WaveWindWorkerBuild",
+    progress_message = "Bundling wave-wind worker TypeScript",
+    tool = ":build_worker_tool",
+)
+
+# Stages the wasm and bundled drop-v8 worker source for the engine.
+genrule(
+    name = "dist_wasm",
+    srcs = [":wave_wind_wasm"],
+    outs = ["dist/wave_wind.wasm"],
     cmd = """
         mkdir -p $(@D)/dist
         cp $(location :wave_wind_wasm) $(location dist/wave_wind.wasm)
-        cp $(location worker.js) $(location dist/wave_wind_worker.glue.js)
-        printf '%s\\n' 'declare const value: string;' 'export default value;' > $(location dist/wave_wind_worker.glue.d.ts)
     """,
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "dist",
+    srcs = [
+        ":dist_wasm",
+        ":wave_wind_worker_bundle",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -233,6 +269,20 @@ filegroup(
     srcs = [":dist"],
     visibility = ["//visibility:public"],
 )
+
+tsc_test(
+    name = "types",
+    bin = tsc,
+    data = [
+        ":worker_srcs",
+        "//:node_modules/@cloudflare/workers-types",
+        "//packages/jsrpc-types:pkg",
+    ],
+    project = "tsconfig.json",
+    project_in_data = True,
+)
+
+workspace_configs()
 
 js_library(
     name = "webidl_rust_generated",

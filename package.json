@@ -34,6 +34,7 @@
     "vendor:regen": "node scripts/regen-vendor-patches.mjs",
     "check": "bazel test //:check && bazel run //scripts:workspace_checks",
     "types:lint": "tsc -p scripts/lint/tsconfig.json",
+    "types:wave-wind": "tsc -p packages/wave-wind/tsconfig.json",
     "test:vitest": "bazel test //packages/engine:vitest",
     "test:rust": "bazel test //packages/core:host_tests",
     "test:unit": "bazel test //packages/engine:vitest //packages/core:host_tests //packages/kitesurf-cli:lib_test //packages/kitesurf-cli:bin_test",
