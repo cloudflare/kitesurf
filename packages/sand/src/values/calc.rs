@@ -1896,14 +1896,18 @@ fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
         | (b'*', Quantity::Scalar(d, v), Quantity::Scalar(Dim::Num, n)) => scalar(d, v * n),
         (b'*', Quantity::Len { px, pct, prov }, Quantity::Scalar(Dim::Num, n))
         | (b'*', Quantity::Scalar(Dim::Num, n), Quantity::Len { px, pct, prov }) => {
-            let scale = |v: f64| if v == 0.0 { 0.0 } else { v * n };
-            len_with(scale(px), scale(pct), prov)
+            let scale = |v: f64, present: bool| if present { v * n } else { 0.0 };
+            len_with(scale(px, prov.has_len()), scale(pct, prov.has_pct()), prov)
         }
         (b'/', Quantity::Scalar(d, x), Quantity::Scalar(Dim::Num, y)) => scalar(d, x / y),
         (b'/', Quantity::Scalar(d1, x), Quantity::Scalar(d2, y)) if d1 == d2 => finite_num(x / y),
         (b'/', Quantity::Len { px, pct, prov }, Quantity::Scalar(Dim::Num, y)) => {
-            let divide = |v: f64| if v == 0.0 { 0.0 } else { v / y };
-            len_with(divide(px), divide(pct), prov)
+            let divide = |v: f64, present: bool| if present { v / y } else { 0.0 };
+            len_with(
+                divide(px, prov.has_len()),
+                divide(pct, prov.has_pct()),
+                prov,
+            )
         }
         (
             b'/',
@@ -2353,8 +2357,11 @@ fn into_calc_length(value: Quantity) -> Option<CalcLength> {
                 return Some(CalcLength::Px(0.0));
             }
             let px = clamp_length_px(px as f32);
+            if pct_nan && px != 0.0 {
+                return Some(CalcLength::Px(0.0));
+            }
             let pct = clamp_f32(pct);
-            if pct_nan && px == 0.0 {
+            if pct_nan {
                 return Some(CalcLength::Pct(0.0));
             }
             if pct == 0.0 {
@@ -3180,6 +3187,15 @@ mod tests {
         assert_eq!(eval_calc("calc(NaN * 1px)", &c, &l), px(0.0));
         assert_eq!(eval_calc("calc(NaN * 1%)", &c, &l), pct(0.0));
         assert_eq!(eval_calc("min(50%, NaN * 1px)", &c, &l), px(0.0));
+        for input in [
+            "calc(0px / 0 + 1px)",
+            "calc(0px * infinity + 1px)",
+            "calc(0px * NaN + 1px)",
+            "calc(0px / NaN + 1px)",
+            "calc(0% * infinity + 1px)",
+        ] {
+            assert_eq!(eval_calc(input, &c, &l), px(0.0), "{input}");
+        }
         // WPT css-color/parsing/opacity-computed.html expects 0.5 and 0.6.
         assert_eq!(
             eval_number_or_percentage("calc(25% * 2)", &c, &l),
