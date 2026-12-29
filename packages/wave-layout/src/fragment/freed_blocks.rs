@@ -11,6 +11,21 @@ use crate::context::ConstraintSpace;
 use crate::fc::text_sizes::InlineSize;
 use crate::{BoxId, DenseBits};
 
+impl FreedBlock {
+    /// Give the boxes that it names their ids in a new tree. A text whose box is gone is shaped.
+    pub(super) fn renumber(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        let sizes = std::mem::take(&mut self.inline_sizes).into_vec();
+        let renumbered = sizes.into_iter().filter_map(|size| {
+            let box_id = new_id(size.box_id)?;
+            Some(InlineSize { box_id, ..size })
+        });
+        let mut sizes: Vec<InlineSize> = renumbered.collect();
+        sizes.sort_unstable_by_key(|size| size.box_id);
+        self.inline_sizes = sizes.into_boxed_slice();
+        ConstraintSpace::renumber_boxes(&mut self.space, new_id);
+    }
+}
+
 impl FragmentTree {
     pub(crate) fn has_freed_blocks(&self) -> bool {
         !self.freed_blocks.is_empty()

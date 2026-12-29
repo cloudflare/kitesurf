@@ -2825,6 +2825,9 @@ impl FragmentTree {
         self.pending_oofs
             .retain(|_, pending| renumber_pending(pending, &new_id));
         self.flows.retain(|_, flow| flow.renumber(&new_id));
+        for block in self.freed_blocks.values_mut() {
+            block.renumber(&new_id);
+        }
     }
 
     fn copy_inline_extra_mappings(

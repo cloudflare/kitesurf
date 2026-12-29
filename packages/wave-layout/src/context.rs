@@ -801,6 +801,15 @@ impl ConstraintSpace {
     pub(crate) fn set_content_sized(&mut self, value: Option<BoxId>) {
         self.content_sized = value;
     }
+    /// Give the boxes that a kept space names their ids in a new box tree.
+    pub(crate) fn renumber_boxes(space: &mut Rc<Self>, new_id: impl Fn(BoxId) -> Option<BoxId>) {
+        if space.grown_box.is_none() && space.content_sized.is_none() {
+            return;
+        }
+        let space = Rc::make_mut(space);
+        space.grown_box = space.grown_box.and_then(&new_id);
+        space.content_sized = space.content_sized.and_then(&new_id);
+    }
 }
 
 rare_setters! {

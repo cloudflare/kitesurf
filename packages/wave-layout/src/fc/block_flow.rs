@@ -161,6 +161,7 @@ impl BlockFlow {
                 id.is_some()
             })
         });
+        ConstraintSpace::renumber_boxes(&mut self.space, &new_id);
         are_there && self.ends.renumber(&new_id)
     }
 

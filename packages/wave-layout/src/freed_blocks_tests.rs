@@ -235,6 +235,55 @@ fn two_text_edits_in_a_freed_block_match_a_fresh_layout() {
 }
 
 #[test]
+fn a_freed_block_keeps_its_text_sizes_when_boxes_before_it_come_and_go() {
+    let body = "<div id='top'><b>a</b></div><div class='spacer'></div><section id='far'>\
+                <p style='width:30px'>one two three four</p><p>two</p>\
+                <p style='width:30px'>one two</p><p>four</p></section>";
+    let mut page = Page::new(body, true);
+    assert!(page.is_freed(page.node("far")));
+    let top = page.node("top");
+    for display in ["display:flex", "display:none", "display:block"] {
+        let style = LocalName::from("style");
+        assert!(page
+            .doc
+            .set_attr(top, style, NamespaceId::None, None, display));
+        page.relayout();
+        assert!(page.is_freed(page.node("far")), "{display}");
+    }
+    let style = LocalName::from("style");
+    assert!(page
+        .doc
+        .set_attr(top, style, NamespaceId::None, None, "display:none"));
+    page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+}
+
+#[test]
+fn a_block_edited_while_freed_has_the_new_text_after_it_is_freed_again() {
+    let body = "<div id='top'>a</div><div class='spacer'></div><section id='far'>\
+                <p id='p' style='width:30px'>one</p><p>two</p></section>";
+    let mut page = Page::new(body, true);
+    let far = page.node("far");
+    assert!(page.is_freed(far));
+    let p = page.node("p");
+    let links = page.doc.links(p);
+    let text = links.and_then(|links| links.first_child()).expect("text");
+    assert!(page.doc.set_text(text, "one two three"));
+    page.relayout();
+    assert!(!page.is_freed(far), "the block is laid out again");
+    page.engine.evict_far_text();
+    let top = page.node("top");
+    let style = LocalName::from("style");
+    assert!(page
+        .doc
+        .set_attr(top, style, NamespaceId::None, None, "height:120px"));
+    page.relayout();
+    page.materialize_all();
+    page.assert_matches_fresh_layout();
+}
+
+#[test]
 fn reads_after_freeing_match_a_fresh_layout_with_reused_ids() {
     let mut page = Page::new(BODY, true);
     let kept = Page::new(BODY, false);
