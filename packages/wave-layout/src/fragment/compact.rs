@@ -302,6 +302,22 @@ impl FragmentTree {
         self.line_epoch = self.line_epoch.wrapping_add(1);
         self.drop_undo_log();
         self.freed_boxes.clear();
+        // One pass over the allocation order drops the gone ids and collects the line-bearing ones.
+        let mut line_ids = Vec::new();
+        let mut order = std::mem::take(&mut self.alloc_order);
+        order.retain(|&id| {
+            if gone.contains(id.index()) {
+                return false;
+            }
+            let has_lines = self
+                .get(id)
+                .is_some_and(|f| matches!(f.payload(), FragmentPayload::LineRange { .. }));
+            if has_lines {
+                line_ids.push(id);
+            }
+            true
+        });
+        self.alloc_order = order;
         let freed = if replaced.is_empty() {
             FxHashSet::default()
         } else {
@@ -321,7 +337,6 @@ impl FragmentTree {
                 self.free_replaced(id);
                 backup.forget(id);
             }
-            self.alloc_order.retain(|id| !gone.contains(id.index()));
             if moved_rare {
                 self.move_rare_together();
             }
@@ -331,7 +346,7 @@ impl FragmentTree {
             replaced.into_keys().collect()
         };
         if move_lines {
-            self.move_lines_together(backup);
+            self.move_lines_together(&line_ids, backup);
         } else {
             self.shrink_text();
         }
@@ -482,16 +497,12 @@ impl FragmentTree {
 
     /// Few lines are left when this runs, so a copy of them is small, and the old lists give back
     /// what they grew to.
-    fn move_lines_together(&mut self, backup: &mut RoundBackup) {
+    fn move_lines_together(&mut self, line_ids: &[FragmentId], backup: &mut RoundBackup) {
         let mut counts = [0usize; 3];
-        for index in 0..self.alloc_order.len() {
-            let id = self.alloc_order[index];
+        for &id in line_ids {
             let Some(old) = self.get(id).map(Fragment::payload) else {
                 continue;
             };
-            if !matches!(old, FragmentPayload::LineRange { .. }) {
-                continue;
-            }
             self.count_lines(old, &mut counts);
             if let Some(unrounded) = backup.payload(id) {
                 if unrounded != old {
@@ -507,17 +518,13 @@ impl FragmentTree {
             return;
         }
         let mut moved = MovedLines::with_capacity(counts);
-        for index in 0..self.alloc_order.len() {
-            let id = self.alloc_order[index];
+        for &id in line_ids {
             let Some(old) = self.get(id).map(Fragment::payload) else {
                 continue;
             };
             let new = self.copy_lines_to(old, &mut moved);
             if let Some(fragment) = self.get_mut(id) {
                 fragment.set_payload(new);
-            }
-            if !matches!(old, FragmentPayload::LineRange { .. }) {
-                continue;
             }
             // Rounding to a grid of cells can have moved the lines. It then keeps both, and the
             // next pass starts from the old ones.
