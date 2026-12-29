@@ -1039,6 +1039,39 @@ mod fast_path_tests {
     }
 
     #[test]
+    fn every_system_color_has_a_palette_entry() {
+        let palette = super::super::SYSTEM_PALETTE;
+        assert_eq!(palette.len(), SYSTEM_COLORS.len());
+        for name in SYSTEM_COLORS {
+            assert!(
+                palette.iter().any(|(key, _, _)| *key == name),
+                "no palette entry for {name}"
+            );
+        }
+        let eval = EvalContext::default();
+        let limits = StyleLimits::default();
+        for (name, dark, expected) in [
+            ("canvas", false, "rgb(255, 255, 255)"),
+            ("canvas", true, "rgb(18, 18, 18)"),
+            ("buttonface", false, "rgb(239, 239, 239)"),
+            ("accentcolor", false, "rgb(0, 117, 255)"),
+            ("threedface", true, "rgb(107, 107, 107)"),
+            ("highlight", false, "rgb(0, 120, 215)"),
+        ] {
+            let color = SpecifiedColor::System(name).resolve_with_palette(
+                Color::BLACK,
+                dark,
+                Color::BLACK,
+                &eval,
+                &limits,
+            );
+            let mut out = String::new();
+            color.write(&mut out);
+            assert_eq!(out, expected, "{name} dark={dark}");
+        }
+    }
+
+    #[test]
     fn non_finite_calc_text() {
         for (value, expected) in [
             (f32::NAN, "nan"),
