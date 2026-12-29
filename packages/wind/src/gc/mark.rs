@@ -394,6 +394,9 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
 
 #[inline(never)]
 fn drain_full_in(heap: &mut Heap, work: &mut Work) {
+    #[cfg(target_arch = "x86_64")]
+    drain_loop_full_x86(heap, work);
+    #[cfg(not(target_arch = "x86_64"))]
     drain_loop::<true>(heap, work);
 }
 
@@ -418,6 +421,50 @@ fn drain_loop<const FULL: bool>(heap: &mut Heap, work: &mut Work) {
             let (str_clean, str_compound) = strings.mark_parts();
             let (elem_clean, elem_has_values, elem_slots) = elements.mark_parts();
             drain_fast::<FULL>(
+                cells.as_mut_slice(),
+                page_class.as_slice(),
+                marks.words_mut(),
+                str_clean,
+                str_compound,
+                elem_clean,
+                elem_has_values,
+                elem_slots,
+                promises,
+                closures,
+                generators,
+                upvalues,
+                upval_lists,
+                work,
+            )
+        };
+        if !drain_after_batch(heap, work, newly_old, visited, pending) {
+            return;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn drain_loop_full_x86(heap: &mut Heap, work: &mut Work) {
+    drain_prepare(work);
+    loop {
+        let (newly_old, visited, pending) = {
+            let Heap {
+                cells,
+                page_class,
+                marks,
+                strings,
+                elements,
+                promises,
+                closures,
+                generators,
+                upvalues,
+                upval_lists,
+                ..
+            } = heap;
+            let (str_clean, str_compound) = strings.mark_parts();
+            let (elem_clean, elem_has_values, elem_slots) = elements.mark_parts();
+            drain_fast_full_x86(
                 cells.as_mut_slice(),
                 page_class.as_slice(),
                 marks.words_mut(),
@@ -749,6 +796,25 @@ fn prefetch_batch(cells: &[[u64; 2]], batch: &[u32], last_proto: u32) -> (u64, u
     (proto_diff >> 32, and3)
 }
 
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_RING_LEN: usize = 16;
+#[cfg(target_arch = "x86_64")]
+const PREFETCH_RING_MASK: usize = PREFETCH_RING_LEN - 1;
+
+// Touching granule +0 and +2 covers both cache lines of every 48-byte Class1 cell
+// without wasting a second line when the cell fits within one 64-byte line.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn prefetch_object(cells: &[[u64; 2]], raw: u32) {
+    let index = raw as usize;
+    if let Some([first, _, slots]) = cells.get(index..index + 3) {
+        crate::platform::prefetch_read(first);
+        crate::platform::prefetch_read(slots);
+    } else if let Some(first) = cells.get(index) {
+        crate::platform::prefetch_read(first);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_marked_object<const FULL: bool>(
@@ -1018,6 +1084,116 @@ fn drain_fast<const FULL: bool>(
     if next != 0 {
         work.gray.push(next);
     }
+    (newly_old, visited, pending)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn drain_fast_full_x86(
+    cells: &mut [[u64; 2]],
+    page_class: &[u8],
+    marks: &mut [u64],
+    str_clean: &mut [u64],
+    str_compound: &[u64],
+    elem_clean: &mut [u64],
+    elem_has_values: &[u64],
+    elem_slots: &[Option<ElementsKind>],
+    promises: &mut Arena<PromiseData>,
+    closures: &mut Arena<ClosureData>,
+    generators: &mut Arena<GeneratorData>,
+    upvalues: &mut Arena<UpvalueCell>,
+    upval_lists: &UpvalSlab,
+    work: &mut Work,
+) -> (i64, usize, Option<Pending>) {
+    let mut newly_old = 0i64;
+    let mut visited = 0usize;
+    let mut last_proto = work.last[0];
+    let mut last_array_proto = work.last[1];
+    let mut last_shared_owner = 0u32;
+    let mut has_waiting = work.has_waiting();
+    let mut ring = [0u32; PREFETCH_RING_LEN];
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    let mut next = 0u32;
+    let mut pending = None;
+    'drain: loop {
+        if next != 0 {
+            if tail.wrapping_sub(head) < PREFETCH_RING_LEN {
+                prefetch_object(cells, next);
+                ring[tail & PREFETCH_RING_MASK] = next;
+                tail = tail.wrapping_add(1);
+            } else {
+                work.gray.push(next);
+            }
+            next = 0;
+        }
+        while tail.wrapping_sub(head) < PREFETCH_RING_LEN {
+            let Some(raw) = work.gray.pop() else {
+                break;
+            };
+            prefetch_object(cells, raw);
+            ring[tail & PREFETCH_RING_MASK] = raw;
+            tail = tail.wrapping_add(1);
+        }
+        let raw = if head != tail {
+            let raw = ring[head & PREFETCH_RING_MASK];
+            head = head.wrapping_add(1);
+            raw
+        } else if let Some(value) = work.values.pop() {
+            match pop_value_to_mark(cells, marks, str_clean, str_compound, value) {
+                PopOutcome::Object(raw) => raw,
+                PopOutcome::Continue => continue,
+                PopOutcome::Pending(item) => {
+                    pending = Some(item);
+                    break 'drain;
+                }
+            }
+        } else {
+            break;
+        };
+        let outcome = scan_marked_object::<true>(
+            cells,
+            page_class,
+            marks,
+            str_clean,
+            str_compound,
+            elem_clean,
+            elem_has_values,
+            elem_slots,
+            promises,
+            closures,
+            generators,
+            upvalues,
+            upval_lists,
+            work,
+            raw,
+            false,
+            &mut last_proto,
+            &mut last_array_proto,
+            &mut last_shared_owner,
+            &mut has_waiting,
+            &mut newly_old,
+            &mut visited,
+            &mut next,
+        );
+        if let Some(item) = outcome {
+            if next != 0 {
+                work.gray.push(next);
+                next = 0;
+            }
+            while head != tail {
+                work.gray.push(ring[head & PREFETCH_RING_MASK]);
+                head = head.wrapping_add(1);
+            }
+            pending = Some(item);
+            break 'drain;
+        }
+    }
+    work.last[0] = last_proto;
+    work.last[1] = last_array_proto;
+    debug_assert_eq!(head, tail);
+    debug_assert_eq!(next, 0);
     (newly_old, visited, pending)
 }
 

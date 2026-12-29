@@ -972,3 +972,257 @@ fn collect_uses_batched_full_mark_above_prefetch_threshold() {
     assert_eq!(stats2.objects_freed, 0);
     assert!(heap.miscounted().is_empty());
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn prefetch_object_handles_end_of_cells_and_out_of_bounds_raw() {
+    let mut heap = Heap::new();
+    let id = heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+    let len = heap.cells.len();
+    let before = heap.cells.clone();
+    for raw in [
+        id.raw(),
+        (len - 2) as u32,
+        (len - 1) as u32,
+        len as u32,
+        u32::MAX,
+    ] {
+        super::prefetch_object(heap.cells.as_slice(), raw);
+    }
+    assert_eq!(heap.cells, before);
+}
+
+#[cfg(target_arch = "x86_64")]
+struct FullGraph {
+    heap: Heap,
+    proto_b: ObjectId,
+    weak_val: ObjectId,
+    root: ObjectId,
+    root_elems: crate::value::ElementsId,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn build_graph() -> FullGraph {
+    let mut heap = Heap::with_seed(0);
+    let (proto_b, weak_val, root, root_elems) = {
+        let mut scope = RootScope::new(&mut heap);
+        let proto_a = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(proto_a);
+        let proto_b = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(proto_b);
+        let weak_val = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+        scope.root_obj(weak_val);
+        let weak_map = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::WeakMap));
+        scope.root_obj(weak_map);
+        let weak_raw = scope.heap_mut().weak_maps.alloc_raw(WeakMapData::default());
+        scope.heap_mut().set_payload(weak_map, u64::from(weak_raw));
+
+        let mut node_header = ObjHeader::new(ObjectKind::Ordinary);
+        node_header.proto = Some(proto_a);
+        let mut nodes = Vec::with_capacity(48);
+        for _ in 0..48 {
+            let id = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class1, node_header);
+            scope.root_obj(id);
+            nodes.push(id);
+        }
+        for i in 0..48 {
+            let left = 2 * i + 1;
+            if left < 48 {
+                assert!(
+                    scope
+                        .heap_mut()
+                        .set_inline(nodes[i], 0, Value::from_object(nodes[left]),)
+                );
+            }
+            let right = 2 * i + 2;
+            if right < 48 {
+                assert!(
+                    scope
+                        .heap_mut()
+                        .set_inline(nodes[i], 1, Value::from_object(nodes[right]),)
+                );
+            }
+        }
+        let mut arrays = Vec::with_capacity(6);
+        for i in 0..6 {
+            let array = scope
+                .heap_mut()
+                .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+            scope.root_obj(array);
+            let values = match i {
+                0 => vec![Value::from_object(nodes[24]), Value::from_object(nodes[47])],
+                1 => vec![
+                    Value::from_object(nodes[30]),
+                    Value::from_object(nodes[31]),
+                    Value::from_object(nodes[32]),
+                ],
+                2 => vec![Value::from_object(weak_map), Value::UNDEFINED],
+                3 => vec![Value::from_object(nodes[40]), Value::from_object(nodes[41])],
+                _ => vec![Value::from_object(nodes[24 + i]), Value::UNDEFINED],
+            };
+            let elems = scope
+                .heap_mut()
+                .alloc_elements(ElementsKind::PackedValues(values));
+            let mut header = scope.heap().header(array);
+            header.elements = Some(elems);
+            scope.heap_mut().set_header(array, &header);
+            arrays.push(array);
+        }
+        let root = scope
+            .heap_mut()
+            .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Array));
+        scope.root_obj(root);
+        let mut values = vec![Value::from_object(nodes[0])];
+        values.extend(arrays.iter().map(|&id| Value::from_object(id)));
+        values.push(Value::from_object(weak_map));
+        values.push(Value::UNDEFINED);
+        let root_elems = scope
+            .heap_mut()
+            .alloc_elements(ElementsKind::PackedValues(values));
+        let mut root_header = scope.heap().header(root);
+        root_header.elements = Some(root_elems);
+        scope.heap_mut().set_header(root, &root_header);
+        for i in 0..8 {
+            let header = ObjHeader::new(ObjectKind::Ordinary);
+            if i % 2 == 0 {
+                scope.heap_mut().alloc_object(SlabClass::Class0, header);
+            } else {
+                scope.heap_mut().alloc_object(SlabClass::Class1, header);
+            }
+        }
+        (proto_b, weak_val, root, root_elems)
+    };
+    FullGraph {
+        heap,
+        proto_b,
+        weak_val,
+        root,
+        root_elems,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn add_dirty_nodes(
+    heap: &mut Heap,
+    root: ObjectId,
+    root_elems: crate::value::ElementsId,
+    proto_b: ObjectId,
+) -> (ObjectId, ObjectId) {
+    let mut scope = RootScope::new(heap);
+    scope.root_obj(root);
+    scope.root_obj(proto_b);
+    let dirty_leaf = scope
+        .heap_mut()
+        .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary));
+    scope.root_obj(dirty_leaf);
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = Some(proto_b);
+    let second_dirty =
+        scope
+            .heap_mut()
+            .alloc_pair_object(header, Value::UNDEFINED, Value::UNDEFINED);
+    scope.root_obj(second_dirty);
+    let dirty_node = scope.heap_mut().alloc_pair_object(
+        header,
+        Value::from_object(dirty_leaf),
+        Value::from_object(second_dirty),
+    );
+    scope.root_obj(dirty_node);
+    assert_eq!(
+        scope.heap().get_word(dirty_node.raw(), 3) & u64::from(FLAG_CLEAN),
+        0
+    );
+    assert!(
+        scope
+            .heap_mut()
+            .elements
+            .overwrite(root_elems, 8, Value::from_object(dirty_node))
+            .is_some()
+    );
+    (dirty_node, dirty_leaf)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn drain_fast_full_x86_matches_drain_fast_on_deep_and_wide_graph() {
+    let mut graph_x86 = build_graph();
+    let mut graph_ref = build_graph();
+    let mut hooks = NoopHostHooks;
+    collect(
+        &mut graph_x86.heap,
+        &[
+            Value::from_object(graph_x86.root),
+            Value::from_object(graph_x86.proto_b),
+            Value::from_object(graph_x86.weak_val),
+        ],
+        &mut hooks,
+    );
+    collect(
+        &mut graph_ref.heap,
+        &[
+            Value::from_object(graph_ref.root),
+            Value::from_object(graph_ref.proto_b),
+            Value::from_object(graph_ref.weak_val),
+        ],
+        &mut hooks,
+    );
+    let (dirty_node_x86, dirty_leaf_x86) = add_dirty_nodes(
+        &mut graph_x86.heap,
+        graph_x86.root,
+        graph_x86.root_elems,
+        graph_x86.proto_b,
+    );
+    let (_, dirty_leaf_ref) = add_dirty_nodes(
+        &mut graph_ref.heap,
+        graph_ref.root,
+        graph_ref.root_elems,
+        graph_ref.proto_b,
+    );
+
+    let mut work_x86 = Work::new();
+    work_x86.full = true;
+    add_roots(
+        &mut graph_x86.heap,
+        &mut work_x86,
+        &[Value::from_object(graph_x86.root)],
+    );
+    work_x86.wait_for_key(
+        Value::from_object(dirty_leaf_x86),
+        Value::from_object(graph_x86.weak_val),
+    );
+    super::drain_full_in(&mut graph_x86.heap, &mut work_x86);
+
+    let mut work_ref = Work::new();
+    work_ref.full = true;
+    add_roots(
+        &mut graph_ref.heap,
+        &mut work_ref,
+        &[Value::from_object(graph_ref.root)],
+    );
+    work_ref.wait_for_key(
+        Value::from_object(dirty_leaf_ref),
+        Value::from_object(graph_ref.weak_val),
+    );
+    super::drain_loop::<true>(&mut graph_ref.heap, &mut work_ref);
+
+    assert!(work_x86.gray.is_empty() && work_x86.values.is_empty());
+    assert_eq!(work_x86.visited, work_ref.visited);
+    assert_eq!(work_x86.weak_maps, work_ref.weak_maps);
+    assert!(!work_x86.has_waiting() && !work_ref.has_waiting());
+    assert_eq!(graph_x86.heap.became_old, graph_ref.heap.became_old);
+    assert_eq!(graph_x86.heap.marks.words(), graph_ref.heap.marks.words());
+    assert_ne!(
+        graph_x86.heap.get_word(dirty_node_x86.raw(), 3) & u64::from(FLAG_CLEAN),
+        0
+    );
+}

@@ -32,6 +32,9 @@ pub(crate) use imp::{
 
 pub use imp::{cell_table_hint, take_room_request};
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) use generic::prefetch_read;
+
 #[cfg(all(test, not(feature = "gc_zeal")))]
 pub(crate) use imp::set_force_move_cells;
 

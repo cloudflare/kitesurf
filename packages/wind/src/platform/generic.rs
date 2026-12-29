@@ -239,3 +239,11 @@ pub(crate) fn copy_json_ascii_clean(dst: &mut [u8], src: &[u8]) -> usize {
     dst[..clean].copy_from_slice(&src[..clean]);
     clean
 }
+
+// Emits baseline x86-64 `prefetcht0` via safe `core::hint::prefetch_read`
+// so native GC marking hides cache misses without introducing `unsafe`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn prefetch_read<T>(r: &T) {
+    core::hint::prefetch_read(core::ptr::from_ref(r), core::hint::Locality::L1);
+}
