@@ -2067,6 +2067,11 @@ mod tests {
         let commands = parse_d_path("m 9 18 l 6 -6 c 1 2 3 4 5 6 z").expect("valid");
         write_d_path(&commands, &mut out);
         assert_eq!(out, "path(\"M 9 18 L 15 12 C 16 14 18 16 20 18 Z\")");
+        let mut out = String::new();
+        let commands = parse_d_path("m5 5v3h2l1 1zl1 1m1 1h1").expect("valid");
+        write_d_path(&commands, &mut out);
+        let expected = "path(\"M 5 5 V 8 H 7 L 8 9 Z L 6 6 M 7 7 H 8\")";
+        assert_eq!(out, expected);
     }
 
     fn clip(input: &str) -> Option<ClipPathSpec> {

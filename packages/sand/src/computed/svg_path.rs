@@ -214,7 +214,7 @@ fn to_absolute(commands: &mut [ShapeCommand]) {
             }
             ShapeCommand::Line(abs, cx, cy) => relative_end(x, y, abs, cx, cy),
             ShapeCommand::HLine(abs, cx) => (relative_end(x, y, abs, cx, &mut px(y)).0, y),
-            ShapeCommand::VLine(abs, cy) => relative_end(x, y, abs, &mut px(x), cy),
+            ShapeCommand::VLine(abs, cy) => (x, relative_end(x, y, abs, &mut px(x), cy).1),
             ShapeCommand::CubicCurve(abs, cx, cy, c1, c2) => {
                 let end = relative_end(x, y, abs, cx, cy);
                 absolutize_control(c1, x, y);
