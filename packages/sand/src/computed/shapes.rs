@@ -16,8 +16,7 @@ use crate::properties::ext::value::serialize_string;
 use crate::syntax::TokenKind;
 use crate::values::calc::{
     calc_length_to_length_pct, eval_angle_at_depth, parse_css_number, parse_length_or_pct_at_depth,
-    parse_length_or_pct_tree, strip_suffix_ci, CalcLength, CalcNode, EvalContext,
-    ResolvedLengthPct,
+    parse_length_or_pct_tree, strip_suffix_ci, CalcNode, EvalContext, ResolvedLengthPct,
 };
 
 #[derive(Clone, Copy)]
