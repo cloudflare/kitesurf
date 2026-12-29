@@ -1502,6 +1502,25 @@ fn collect_ids(html: &str, out: &mut std::collections::HashSet<String>) {
     }
 }
 
+fn hoisted_depth(doc: &Document, node: NodeId, cache: &mut FxHashMap<NodeId, usize>) -> usize {
+    let mut path = Vec::new();
+    let mut current = Some(node);
+    let mut depth = 0;
+    while let Some(id) = current {
+        if let Some(&known) = cache.get(&id) {
+            depth = known;
+            break;
+        }
+        path.push(id);
+        current = doc.links(id).and_then(|links| links.parent);
+    }
+    for id in path.into_iter().rev() {
+        depth += 1;
+        cache.insert(id, depth);
+    }
+    cache.get(&node).copied().unwrap_or(depth)
+}
+
 fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool) {
     let outer_html = &mut source.text;
     if !outer_html.contains("href=\"#") {
@@ -1515,8 +1534,16 @@ fn hoist_external_refs(doc: &Document, source: &mut SvgSource, keeps_names: bool
     let mut present = std::collections::HashSet::new();
     collect_ids(outer_html, &mut present);
     let mut seen = std::collections::HashSet::new();
+    let mut depths = FxHashMap::default();
+    queue.sort_by_key(|id| {
+        doc.get_element_by_id(id)
+            .map_or(0, |node| hoisted_depth(doc, node, &mut depths))
+    });
     let mut defs = String::new();
-    while let Some(id) = queue.pop() {
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        let id = queue[cursor].clone();
+        cursor += 1;
         if !seen.insert(id.clone()) || present.contains(&id) {
             continue;
         }
@@ -2126,6 +2153,48 @@ mod tests {
             "</g>".repeat(depth),
         );
         assert!(parse_svg_data(deep.as_bytes(), None).is_err());
+    }
+
+    #[test]
+    fn nested_group_refs_are_hoisted_once() {
+        let n = 500;
+        let groups: String = (1..=n).fold(String::new(), |mut out, i| {
+            out.push_str(&format!("<g id=\"g{i}\">"));
+            out
+        }) + &"</g>".repeat(n);
+        let refs: String = (1..=n)
+            .rev()
+            .map(|i| format!("<image href=\"#g{i}\"/>"))
+            .collect();
+        let html = format!(
+            "<svg style=\"display:none\">{groups}</svg>\
+             <svg id=\"host\" width=\"10\" height=\"10\">{refs}</svg>"
+        );
+        let doc = wave_dom::Document::from_html(&html);
+        let host = doc
+            .query_selector(doc.root(), "#host")
+            .ok()
+            .flatten()
+            .expect("host svg");
+        let source = super::serialize_inline_svg(&doc, host, super::SYNTHETIC_ID_PREFIX);
+        assert_eq!(
+            source.text.matches("<g").count(),
+            n,
+            "each target written once"
+        );
+        let sibling = wave_dom::Document::from_html(
+            "<svg style=\"display:none\">\
+             <symbol id=\"a\"/><symbol id=\"b\"/></svg>\
+             <svg id=\"host\" width=\"10\" height=\"10\">\
+             <use href=\"#a\"/><use href=\"#b\"/></svg>",
+        );
+        let host = sibling
+            .query_selector(sibling.root(), "#host")
+            .ok()
+            .flatten()
+            .expect("host svg");
+        let source = super::serialize_inline_svg(&sibling, host, super::SYNTHETIC_ID_PREFIX);
+        assert!(source.text.contains("id=\"a\"") && source.text.contains("id=\"b\""));
     }
 
     #[test]
