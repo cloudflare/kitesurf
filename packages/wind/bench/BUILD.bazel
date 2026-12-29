@@ -130,7 +130,7 @@ js_library(
         "plan.mjs",
         "prelude.js",
     ],
-    visibility = ["//packages/wind/bench/workerd:__pkg__"],
+    visibility = ["//packages/wind/bench:__subpackages__"],
 )
 
 # Retired user-space instructions for one timed command; see count.c.

@@ -1,0 +1,84 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
+load("//bazel:executors.bzl", "RUST")
+load("//packages/wind/bench:workloads.bzl", "WORKLOADS")
+load("//packages/wind/bench/workerd:suites.bzl", "OCTANE", "OPERATIONS")
+
+_JETSTREAM = [
+    "@jetstream//:JetStreamDriver.js",
+    "@jetstream//:files",
+]
+
+_TESTS = {
+    "octane": {
+        name: ["@octane//:" + file for file in ["base.js"] + files]
+        for name, files in OCTANE.items()
+    },
+    "jetstream": {
+        name: _JETSTREAM
+        for name in WORKLOADS
+        if not name.endswith("-intl")
+    },
+    "operations": {
+        name: ["//packages/wind/bench/workerd:operations/%s.js" % name]
+        for name in OPERATIONS
+    },
+}
+
+js_library(
+    name = "scripts",
+    srcs = ["vm.mjs"],
+)
+
+[
+    js_test(
+        name = "%s-%s" % (suite, name),
+        size = "enormous",
+        args = [
+            "$(rootpath //packages/wind/bench:wind_bench_native)",
+            "$(rootpath %s)" % data[0],
+            suite,
+            name,
+            ",".join([file.split(":")[-1].split("/")[-1] for file in data]),
+        ],
+        data = [
+            ":scripts",
+            "//packages/wind/bench:plan",
+            "//packages/wind/bench/workerd:scripts",
+            "//packages/wind/bench:wind_bench_native",
+        ] + data + glob(
+            ["baseline/*"],
+            allow_empty = True,
+        ),
+        entry_point = "case.mjs",
+        exec_properties = RUST,
+        no_copy_to_bin = data,
+        tags = [
+            "manual",
+            "no-cache",
+        ],
+    )
+    for suite, tests in _TESTS.items()
+    for name, data in tests.items()
+]
+
+[
+    test_suite(
+        name = suite,
+        tags = ["manual"],
+        tests = ["%s-%s" % (suite, name) for name in tests],
+    )
+    for suite, tests in _TESTS.items()
+]
+
+js_test(
+    name = "vm_test",
+    size = "small",
+    args = ["$(rootpath //packages/wind/bench:wind_bench_native)"],
+    data = [
+        ":scripts",
+        "//packages/wind/bench:wind_bench_native",
+    ],
+    entry_point = "vm.test.mjs",
+    exec_properties = RUST,
+    tags = ["manual"],
+)

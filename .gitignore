@@ -84,3 +84,4 @@ packages/engine/test/e2e/.fixtures-dist/
 /packages/wind/bench/baseline/
 /packages/wind/bench/baseline-engine/
 /packages/wind/bench/workerd/baseline/
+/packages/wind/bench/native/baseline/

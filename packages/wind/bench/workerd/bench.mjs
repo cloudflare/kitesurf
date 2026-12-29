@@ -2,11 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// node packages/wind/bench/workerd/bench.mjs [suite | suite-name ...] [--warm] [--pairs n] [--all]
-//   [--save-baseline] [--json file] [--bazel flag]. README.md explains the suites and the rule.
+// node packages/wind/bench/workerd/bench.mjs [suite | suite-name ...] [--warm] [--native]
+//   [--pairs n] [--all] [--save-baseline] [--json file] [--bazel flag]. README.md explains suites.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
@@ -16,6 +16,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     warm: { type: "boolean" },
+    native: { type: "boolean" },
     pairs: { type: "string", default: "24" },
     all: { type: "boolean" },
     "save-baseline": { type: "boolean" },
@@ -23,28 +24,42 @@ const { values, positionals } = parseArgs({
     bazel: { type: "string", multiple: true, default: [] },
   },
 });
+if (values.native && values.warm) {
+  console.error("--warm does not apply to --native (native builds have no compiler to warm up)");
+  process.exit(1);
+}
 const root = resolve(import.meta.dirname, "../../../..");
 const config = ["--config=bazelflare", ...values.bazel];
 
 if (values["save-baseline"]) {
-  const args = [
-    "build",
-    ...config,
-    "--remote_download_outputs=toplevel",
-    "//packages/wind/bench:pkg",
-  ];
+  const target = values.native
+    ? "//packages/wind/bench:wind_bench_native"
+    : "//packages/wind/bench:pkg";
+  const args = ["build", ...config, "--remote_download_outputs=toplevel", target];
   if (spawnSync("bazel", args, { cwd: root, stdio: "inherit" }).status !== 0) process.exit(1);
-  const directory = join(import.meta.dirname, "baseline");
-  mkdirSync(directory, { recursive: true });
-  for (const file of ["wind_bench.js", "wind_bench_bg.wasm"]) {
-    const built = readFileSync(join(root, "bazel-bin/packages/wind/bench/pkg", file));
-    writeFileSync(join(directory, file), built);
+  if (values.native) {
+    const directory = resolve(import.meta.dirname, "../native/baseline");
+    mkdirSync(directory, { recursive: true });
+    const dest = join(directory, "wind_bench_native");
+    writeFileSync(
+      dest,
+      readFileSync(join(root, "bazel-bin/packages/wind/bench/wind_bench_native")),
+    );
+    chmodSync(dest, 0o755);
+  } else {
+    const directory = join(import.meta.dirname, "baseline");
+    mkdirSync(directory, { recursive: true });
+    for (const file of ["wind_bench.js", "wind_bench_bg.wasm"]) {
+      const built = readFileSync(join(root, "bazel-bin/packages/wind/bench/pkg", file));
+      writeFileSync(join(directory, file), built);
+    }
   }
   console.log("Saved this build as the baseline");
   process.exit(0);
 }
 
 async function measure(targets) {
+  const pkg = values.native ? "//packages/wind/bench/native:" : "//packages/wind/bench/workerd:";
   const args = [
     "test",
     ...config,
@@ -52,8 +67,8 @@ async function measure(targets) {
     "--nocache_test_results",
     "--test_output=all",
     "--runs_per_test=" + values.pairs,
-    "--test_arg=" + (values.warm ? "warm" : "cold"),
-    ...targets.map((target) => "//packages/wind/bench/workerd:" + target),
+    ...(values.native ? [] : ["--test_arg=" + (values.warm ? "warm" : "cold")]),
+    ...targets.map((target) => pkg + target),
   ];
   const child = spawn("bazel", args, { cwd: root, stdio: ["ignore", "pipe", "inherit"] });
   const closed = new Promise((done) => child.on("close", done));
@@ -85,15 +100,22 @@ function printSuite(kind, comparison) {
 }
 
 function printMemory(results) {
-  console.log("\nWasm memory, and live bytes at the peak, in MiB");
+  const hasNative = results.some((run) => run.candidate.memory.peakRssBytes !== undefined);
+  const hasWasm = results.some((run) => run.candidate.memory.wasmBytes !== undefined);
+  if (!hasNative && !hasWasm) return;
+  const header = hasNative
+    ? "\nPeak resident memory (VmHWM), in MiB"
+    : "\nWasm memory, and live bytes at the peak, in MiB";
+  console.log(header);
   const workloads = Map.groupBy(results, ({ kind, name }) => `${kind}-${name}`);
   for (const [name, runs] of [...workloads].sort()) {
     const middle = (side, key) => mib(median(runs.map((run) => run[side].memory[key] ?? 0)));
     const sides = ["baseline", "candidate"].filter((side) => runs[0][side]);
     const column = (key) => sides.map((side) => middle(side, key)).join(" -> ");
-    console.log(
-      `${name.padEnd(36)} ${column("wasmBytes").padStart(16)} ${column("peakLiveBytes").padStart(16)}`,
-    );
+    const columns = hasNative
+      ? [column("peakRssBytes")]
+      : [column("wasmBytes"), column("peakLiveBytes")];
+    console.log(`${name.padEnd(36)} ${columns.map((value) => value.padStart(16)).join(" ")}`);
   }
 }
 

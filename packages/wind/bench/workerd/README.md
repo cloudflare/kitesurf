@@ -42,3 +42,23 @@ Compare numbers from the same run only: machines differ more than builds do.
 
 The last table has the size of the Wasm memory, and the live bytes at their peak. The size depends on
 when the collector runs, so a difference below 5% says little; the live bytes are steadier.
+
+## Native build
+
+```bash
+node packages/wind/bench/workerd/bench.mjs --native --save-baseline
+node packages/wind/bench/workerd/bench.mjs --native
+node packages/wind/bench/workerd/bench.mjs --native octane-richards operations-json
+bazel test --config=bazelflare //packages/wind/bench/native:octane
+```
+
+The native binary (`//packages/wind/bench:wind_bench_native`) is built with `opt-level=3`, fat LTO,
+one codegen unit, plain x86-64 and the system allocator instead of Wasm with bounds checks and
+`SwapAlloc`.
+
+- There is no `--warm` mode: there is no compiler to warm up, and every workload runs in a fresh
+  process.
+- Step times are measured inside the native process around script evaluation and promise draining,
+  excluding pipe I/O.
+- The memory table reports peak resident memory (`VmHWM` from `/proc/<pid>/status`) instead of Wasm
+  memory size and live bytes.

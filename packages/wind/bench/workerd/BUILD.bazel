@@ -33,6 +33,8 @@ _TESTS = {
     },
 }
 
+exports_files(["operations/%s.js" % name for name in OPERATIONS], visibility = ["//packages/wind/bench/native:__pkg__"])
+
 js_library(
     name = "scripts",
     srcs = [
@@ -40,6 +42,7 @@ js_library(
         "steps.mjs",
         "worker.mjs",
     ],
+    visibility = ["//packages/wind/bench/native:__pkg__"],
 )
 
 # Both engines of a comparison run in the same test, so on the same machine. More runs of
