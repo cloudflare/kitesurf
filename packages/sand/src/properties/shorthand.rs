@@ -304,6 +304,7 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         Mask => Spec::Fn(expand_mask),
         BorderImage => Spec::Fn(expand_border_image),
         ContainIntrinsicSize => Spec::Fn(expand_contain_intrinsic_size),
+        PositionTry => Spec::Fn(expand_position_try),
         Columns => Spec::Fn(expand_columns),
         TextBox => Spec::Fn(expand_text_box),
         TextEmphasis => Spec::Fn(expand_text_emphasis),
@@ -1082,6 +1083,43 @@ fn expand_contain_intrinsic_size(
     push_decls(
         out,
         &[(ContainIntrinsicWidth, w), (ContainIntrinsicHeight, h)],
+    );
+    Some(())
+}
+const POSITION_TRY_ORDER: &[&str] = &[
+    "normal",
+    "most-width",
+    "most-height",
+    "most-block-size",
+    "most-inline-size",
+];
+#[inline(never)]
+fn expand_position_try(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let (order, rest) = if keyword_in(tokens[0], POSITION_TRY_ORDER) {
+        (tokens[0], &tokens[1..])
+    } else {
+        ("normal", tokens)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let fallbacks = rest.join(" ");
+    if !longhand_accepts(PositionTryFallbacks, &fallbacks, limits) {
+        return None;
+    }
+    push_decls(
+        out,
+        &[
+            (PositionTryOrder, order),
+            (PositionTryFallbacks, &fallbacks),
+        ],
     );
     Some(())
 }

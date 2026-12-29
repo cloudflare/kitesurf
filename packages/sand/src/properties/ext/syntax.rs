@@ -1144,6 +1144,9 @@ pub fn parse_part(
     parse_node(syntax, input, pool, ctx, 0)?
 }
 
+/// Signature of one custom syntax parser.
+pub(super) type Parser = fn(&mut Input<'_>, &mut StylePool, &ExtCtx<'_>) -> Option<ExtValue>;
+
 /// Parse one syntax node, leaving the cursor untouched when it does not match.
 pub(super) fn try_part(
     syntax: &'static Syntax,
@@ -1249,6 +1252,31 @@ fn comma_follows(input: &mut Input<'_>) -> bool {
         return false;
     }
     input.next_component().is_some()
+}
+
+/// Comma-separated list of one or more items, optionally collapsing one item.
+#[inline(never)]
+pub(super) fn parse_comma_list(
+    item: Parser,
+    collapse: bool,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let mut items = Vec::new();
+    loop {
+        items.push(item(input, pool, ctx)?);
+        if !comma_follows(input) {
+            break;
+        }
+    }
+    if collapse && items.len() == 1 {
+        return items.pop();
+    }
+    Some(ExtValue::List {
+        sep: Sep::Comma,
+        items: items.into_boxed_slice(),
+    })
 }
 
 /// One side of a <position>: left and top are start, right and bottom end.

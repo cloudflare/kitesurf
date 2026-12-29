@@ -28,7 +28,8 @@ use crate::syntax::TokenKind;
 use crate::properties::{parse_css_wide, PropertyId};
 use crate::values::calc::{
     eval_angle, eval_number, parse_calc_size_keyword, parse_length_no_pct,
-    parse_length_or_pct_tree, strip_prefix_ci, CalcLength, CalcNode, CalcSizeBasis,
+    parse_length_or_pct_tree_with, strip_prefix_ci, AnchorFunctions, CalcLength, CalcNode,
+    CalcSizeBasis,
 };
 use crate::values::color::{parse_specified_color, Color, SpecifiedColor};
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
@@ -934,6 +935,9 @@ fn parse_self_alignment(trimmed: &str, inline: bool) -> Option<AlignValue> {
     if crate::ascii::eq_ci(trimmed, "auto") {
         return Some(AlignValue::Auto);
     }
+    if crate::ascii::eq_ci(trimmed, "anchor-center") {
+        return Some(AlignValue::AnchorCenter);
+    }
     parse_overflow_position(trimmed, inline, parse_self_position)
 }
 
@@ -1340,6 +1344,14 @@ pub(crate) fn allows_none_length_auto(prop: PropertyId) -> bool {
     super::has_flag(prop, super::PF_NONE_LEN_AUTO)
 }
 
+fn anchor_functions(prop: PropertyId) -> AnchorFunctions {
+    let flags = super::PROP_FLAGS[prop as usize];
+    AnchorFunctions {
+        anchor: flags & super::PF_ANCHOR != 0,
+        anchor_size: flags & super::PF_ANCHOR_SIZE != 0,
+    }
+}
+
 fn clamp_length_value(v: f32, negative_ok: bool, is_math: bool) -> Option<f32> {
     if !v.is_finite() {
         return None;
@@ -1361,24 +1373,27 @@ pub(super) fn parse_length_pct(
     let trimmed = v.trim_ascii();
     let is_math = trimmed.contains('(');
     let negative_ok = allows_negative_length(prop);
-    Some(match parse_length_or_pct_tree(trimmed, ctx, limits)? {
-        CalcLength::Px(px) => LengthPct::Px(clamp_length_value(px, negative_ok, is_math)?),
-        CalcLength::Pct(pct) => LengthPct::Pct(clamp_length_value(pct, negative_ok, is_math)?),
-        CalcLength::Calc { px, pct } => {
-            if !px.is_finite() || !pct.is_finite() {
-                return None;
+    let anchors = anchor_functions(prop);
+    Some(
+        match parse_length_or_pct_tree_with(trimmed, ctx, limits, anchors)? {
+            CalcLength::Px(px) => LengthPct::Px(clamp_length_value(px, negative_ok, is_math)?),
+            CalcLength::Pct(pct) => LengthPct::Pct(clamp_length_value(pct, negative_ok, is_math)?),
+            CalcLength::Calc { px, pct } => {
+                if !px.is_finite() || !pct.is_finite() {
+                    return None;
+                }
+                LengthPct::Calc { px, pct }
             }
-            LengthPct::Calc { px, pct }
-        }
-        CalcLength::Expr(node) => {
-            let node = if negative_ok {
-                node
-            } else {
-                node.non_negative()
-            };
-            LengthPct::Expr(pool.intern_calc_expr(node))
-        }
-    })
+            CalcLength::Expr(node) => {
+                let node = if negative_ok {
+                    node
+                } else {
+                    node.non_negative()
+                };
+                LengthPct::Expr(pool.intern_calc_expr(node))
+            }
+        },
+    )
 }
 
 pub(crate) fn is_sizing_prop(prop: PropertyId) -> bool {
@@ -1985,6 +2000,97 @@ mod tests {
     }
 
     #[test]
+    fn anchor_functions_gate_by_property() {
+        let c = ctx();
+        let l = limits();
+        let mut pool = StylePool::new();
+        // WPT css-anchor-position/anchor-parse-invalid.html: inset only.
+        assert!(
+            parse_length_pct("anchor(--foo top)", &c, &l, &mut pool, PropertyId::Top).is_some()
+        );
+        assert!(parse_length_pct(
+            "anchor(--foo top)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::MarginTop
+        )
+        .is_none());
+        assert!(
+            parse_length_pct("anchor(--foo top)", &c, &l, &mut pool, PropertyId::Width).is_none()
+        );
+        assert!(
+            parse_length_pct("anchor(--foo top)", &c, &l, &mut pool, PropertyId::FontSize)
+                .is_none()
+        );
+        // WPT css-anchor-position/anchor-size-parse-invalid.html: not font-size.
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::FontSize
+        )
+        .is_none());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::PaddingLeft
+        )
+        .is_none());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Width
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::MarginLeft
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "anchor-size(--foo width)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Left
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "calc(anchor-size(--foo width) + 10%)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Width
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "calc(anchor(--foo left) + 10px)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Left
+        )
+        .is_some());
+        assert!(parse_length_pct(
+            "calc(anchor(--foo left) + 10px)",
+            &c,
+            &l,
+            &mut pool,
+            PropertyId::Width
+        )
+        .is_none());
+    }
+
+    #[test]
     fn serialize_content_rewrites_strings_and_keeps_tokens() {
         let cases = [
             ("''", "\"\""),
@@ -2158,6 +2264,12 @@ mod tests {
     #[test]
     fn wpt_keyword_tables_accept_and_reject() {
         // WPT css-align, css-text, css-color-adjust and css-contain parsing tests.
+        for prop in [PropertyId::AlignSelf, PropertyId::JustifySelf] {
+            assert_eq!(
+                parse_align_for(prop, "anchor-center"),
+                Some(AlignValue::AnchorCenter)
+            );
+        }
         assert_eq!(parse_word_break("auto-phrase"), Some(WordBreak::AutoPhrase));
         assert_eq!(parse_word_break("manual"), Some(WordBreak::Manual));
         assert_eq!(parse_color_scheme("none"), Some(COLOR_SCHEME_NONE));

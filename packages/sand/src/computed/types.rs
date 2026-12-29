@@ -900,7 +900,7 @@ keyword_enum! {
     Visibility default Visible { Visible => "visible", Hidden => "hidden", Collapse => "collapse" };
     FlexDirection default Row { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" };
     FlexWrap default NoWrap { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse", Balance => "balance", WrapReverseBalance => "wrap-reverse balance" };
-    AlignValue default Normal { Auto => "auto", Normal => "normal", Stretch => "stretch", Start => "start", End => "end", FlexStart => "flex-start", FlexEnd => "flex-end", SelfStart => "self-start", SelfEnd => "self-end", Left => "left", Right => "right", Center => "center", Baseline => "baseline", LastBaseline => "last baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly", Legacy => "legacy", LegacyLeft => "legacy left", LegacyRight => "legacy right", LegacyCenter => "legacy center" };
+    AlignValue default Normal { Auto => "auto", Normal => "normal", Stretch => "stretch", Start => "start", End => "end", FlexStart => "flex-start", FlexEnd => "flex-end", SelfStart => "self-start", SelfEnd => "self-end", Left => "left", Right => "right", Center => "center", AnchorCenter => "anchor-center", Baseline => "baseline", LastBaseline => "last baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly", Legacy => "legacy", LegacyLeft => "legacy left", LegacyRight => "legacy right", LegacyCenter => "legacy center" };
     TableLayoutMode default Auto { Auto => "auto", Fixed => "fixed" };
     BorderCollapse default Separate { Separate => "separate", Collapse => "collapse" };
     CaptionSide default Top { Top => "top", Bottom => "bottom" };

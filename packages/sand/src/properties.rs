@@ -201,6 +201,8 @@ properties! {
     AlignItems "align-items" false Keyword;
     AlignSelf "align-self" false Keyword;
     AlignmentBaseline "alignment-baseline" false Ext;
+    AnchorName "anchor-name" false Ext;
+    AnchorScope "anchor-scope" false Ext;
     Appearance "appearance" false Ext;
     AspectRatio "aspect-ratio" false AspectRatio;
     BackdropFilter "backdrop-filter" false Ext;
@@ -443,6 +445,11 @@ properties! {
     PerspectiveOrigin "perspective-origin" false Ext;
     PointerEvents "pointer-events" true Ext;
     Position "position" false Keyword;
+    PositionAnchor "position-anchor" false Ext;
+    PositionArea "position-area" false Ext;
+    PositionTryFallbacks "position-try-fallbacks" false Ext;
+    PositionTryOrder "position-try-order" false Ext;
+    PositionVisibility "position-visibility" false Ext;
     Quotes "quotes" true Ext;
     ReadingFlow "reading-flow" false Ext;
     ReadingOrder "reading-order" false Ext;
@@ -974,6 +981,7 @@ shorthands! {
     PlaceContent "place-content" => [AlignContent, JustifyContent];
     PlaceItems "place-items" => [AlignItems, JustifyItems];
     PlaceSelf "place-self" => [AlignSelf, JustifySelf];
+    PositionTry "position-try" => [PositionTryOrder, PositionTryFallbacks];
     TextBox "text-box" => [TextBoxTrim, TextBoxEdge];
     TextDecoration "text-decoration" => [TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness];
     TextEmphasis "text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];

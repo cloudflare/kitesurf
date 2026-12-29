@@ -2,12 +2,43 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Corner shape and shape longhands.
+//! Anchor positioning, corner shape and shape longhands.
 
-use super::syntax::{clamp_unit, rows, Syntax};
+use super::syntax::{
+    clamp_unit, comma_repeat, find_ci, next_ident, parse_comma_list, rows, take_keyword, ExtCtx,
+    FlagOutput, FlagSpec, Input, Syntax,
+};
 use super::value::ExtValue;
-use super::{ExtRow, LENGTH_PCT_NON_NEGATIVE, NUMBER_ANY, PERCENT_ANY};
+use super::{ExtRow, IDENT_ANY, LENGTH_PCT_NON_NEGATIVE, NONE, NUMBER_ANY, PERCENT_ANY};
+use crate::computed::StylePool;
 
+static DASHED: Syntax = Syntax::Map(&IDENT_ANY, only_dashed);
+
+/// Keep a `<dashed-ident>` (Stylo values/mod.rs DashedIdent::from_ident).
+fn only_dashed(value: ExtValue) -> Option<ExtValue> {
+    match &value {
+        ExtValue::Ident(name) if name.starts_with("--") => Some(value),
+        _ => None,
+    }
+}
+
+static ANCHOR_NAME: Syntax = Syntax::OneOf(&[NONE, comma_repeat(&DASHED, usize::MAX)]);
+static ANCHOR_SCOPE: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["all", "none"]),
+    comma_repeat(&DASHED, usize::MAX),
+]);
+static POSITION_ANCHOR: Syntax =
+    Syntax::OneOf(&[Syntax::Keywords(&["normal", "none", "auto"]), DASHED]);
+static POSITION_TRY_ORDER: Syntax = Syntax::Keywords(&[
+    "normal",
+    "most-width",
+    "most-height",
+    "most-block-size",
+    "most-inline-size",
+]);
+static POSITION_AREA: Syntax = Syntax::Custom(parse_position_area_value);
+static POSITION_TRY_FALLBACKS: Syntax = Syntax::Custom(parse_try_fallbacks);
+static POSITION_VISIBILITY: Syntax = Syntax::FlagSet(&VISIBILITY_SPEC);
 /// `corner-*-shape` keywords and the `superellipse(K)` argument each computes to.
 static CORNER_KEYWORDS: &[(&str, ExtValue)] = &[
     ("round", ExtValue::Number(1.0)),
@@ -36,8 +67,422 @@ fn corner_keyword(value: ExtValue) -> Option<ExtValue> {
     })
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Axis {
+    Horizontal,
+    Vertical,
+    X,
+    Y,
+    Block,
+    Inline,
+    Inferred,
+    None,
+}
+
+impl Axis {
+    fn is_physical(self) -> bool {
+        matches!(self, Self::Horizontal | Self::Vertical | Self::X | Self::Y)
+    }
+
+    /// Stylo PositionAreaAxis::is_canonically_first.
+    fn is_canonically_first(self) -> bool {
+        matches!(self, Self::Horizontal | Self::X | Self::Block)
+    }
+
+    fn is_block_or_inline(self) -> bool {
+        matches!(self, Self::Block | Self::Inline)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Track {
+    None,
+    Start,
+    SpanStart,
+    End,
+    SpanEnd,
+    Center,
+    SpanAll,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct AreaKw {
+    name: &'static str,
+    axis: Axis,
+    track: Track,
+    self_wm: bool,
+}
+
+const fn kw(name: &'static str, axis: Axis, track: Track, self_wm: bool) -> AreaKw {
+    AreaKw {
+        name,
+        axis,
+        track,
+        self_wm,
+    }
+}
+
+/// Every `position-area` keyword (values/specified/position.rs PositionAreaKeyword).
+static AREA_KEYWORDS: &[AreaKw] = &[
+    kw("none", Axis::None, Track::None, false),
+    kw("center", Axis::None, Track::Center, false),
+    kw("span-all", Axis::None, Track::SpanAll, false),
+    kw("start", Axis::Inferred, Track::Start, false),
+    kw("end", Axis::Inferred, Track::End, false),
+    kw("span-start", Axis::Inferred, Track::SpanStart, false),
+    kw("span-end", Axis::Inferred, Track::SpanEnd, false),
+    kw("left", Axis::Horizontal, Track::Start, false),
+    kw("right", Axis::Horizontal, Track::End, false),
+    kw("span-left", Axis::Horizontal, Track::SpanStart, false),
+    kw("span-right", Axis::Horizontal, Track::SpanEnd, false),
+    kw("top", Axis::Vertical, Track::Start, false),
+    kw("bottom", Axis::Vertical, Track::End, false),
+    kw("span-top", Axis::Vertical, Track::SpanStart, false),
+    kw("span-bottom", Axis::Vertical, Track::SpanEnd, false),
+    kw("x-start", Axis::X, Track::Start, false),
+    kw("x-end", Axis::X, Track::End, false),
+    kw("span-x-start", Axis::X, Track::SpanStart, false),
+    kw("span-x-end", Axis::X, Track::SpanEnd, false),
+    kw("y-start", Axis::Y, Track::Start, false),
+    kw("y-end", Axis::Y, Track::End, false),
+    kw("span-y-start", Axis::Y, Track::SpanStart, false),
+    kw("span-y-end", Axis::Y, Track::SpanEnd, false),
+    kw("block-start", Axis::Block, Track::Start, false),
+    kw("block-end", Axis::Block, Track::End, false),
+    kw("span-block-start", Axis::Block, Track::SpanStart, false),
+    kw("span-block-end", Axis::Block, Track::SpanEnd, false),
+    kw("inline-start", Axis::Inline, Track::Start, false),
+    kw("inline-end", Axis::Inline, Track::End, false),
+    kw("span-inline-start", Axis::Inline, Track::SpanStart, false),
+    kw("span-inline-end", Axis::Inline, Track::SpanEnd, false),
+    kw("self-start", Axis::Inferred, Track::Start, true),
+    kw("self-end", Axis::Inferred, Track::End, true),
+    kw("span-self-start", Axis::Inferred, Track::SpanStart, true),
+    kw("span-self-end", Axis::Inferred, Track::SpanEnd, true),
+    kw("self-x-start", Axis::X, Track::Start, true),
+    kw("self-x-end", Axis::X, Track::End, true),
+    kw("span-self-x-start", Axis::X, Track::SpanStart, true),
+    kw("span-self-x-end", Axis::X, Track::SpanEnd, true),
+    kw("self-y-start", Axis::Y, Track::Start, true),
+    kw("self-y-end", Axis::Y, Track::End, true),
+    kw("span-self-y-start", Axis::Y, Track::SpanStart, true),
+    kw("span-self-y-end", Axis::Y, Track::SpanEnd, true),
+    kw("self-block-start", Axis::Block, Track::Start, true),
+    kw("self-block-end", Axis::Block, Track::End, true),
+    kw("span-self-block-start", Axis::Block, Track::SpanStart, true),
+    kw("span-self-block-end", Axis::Block, Track::SpanEnd, true),
+    kw("self-inline-start", Axis::Inline, Track::Start, true),
+    kw("self-inline-end", Axis::Inline, Track::End, true),
+    kw(
+        "span-self-inline-start",
+        Axis::Inline,
+        Track::SpanStart,
+        true,
+    ),
+    kw("span-self-inline-end", Axis::Inline, Track::SpanEnd, true),
+];
+
+static AREA_NONE: AreaKw = kw("none", Axis::None, Track::None, false);
+static AREA_SPAN_ALL: AreaKw = kw("span-all", Axis::None, Track::SpanAll, false);
+
+/// Find a `position-area` keyword by name, ignoring case.
+fn lookup_area_keyword(name: &str) -> Option<AreaKw> {
+    AREA_KEYWORDS
+        .iter()
+        .copied()
+        .find(|entry| crate::ascii::eq_ci(entry.name, name))
+}
+
+/// The same keyword on another axis (Stylo PositionAreaKeyword::with_axis).
+#[inline(never)]
+fn with_axis(keyword: AreaKw, axis: Axis) -> Option<AreaKw> {
+    AREA_KEYWORDS.iter().copied().find(|entry| {
+        entry.axis == axis && entry.track == keyword.track && entry.self_wm == keyword.self_wm
+    })
+}
+
+fn next_area_keyword(input: &mut Input<'_>) -> Option<AreaKw> {
+    let ident = next_ident(input)?;
+    lookup_area_keyword(&ident)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AreaType {
+    Physical,
+    Logical,
+    SelfLogical,
+    Inferred,
+    SelfInferred,
+    Common,
+    Invalid,
+}
+
+/// Stylo PositionAreaKeyword::group_type, Invalid for the `none` keyword.
+fn single_type(keyword: AreaKw) -> AreaType {
+    match keyword.axis {
+        Axis::None if keyword == AREA_NONE => AreaType::Invalid,
+        Axis::None => AreaType::Common,
+        Axis::Inferred if keyword.self_wm => AreaType::SelfInferred,
+        Axis::Inferred => AreaType::Inferred,
+        axis if axis.is_physical() => AreaType::Physical,
+        _ if keyword.self_wm => AreaType::SelfLogical,
+        _ => AreaType::Logical,
+    }
+}
+
+/// Stylo PositionArea::get_type; None when the pair is not a valid <position-area>.
+#[inline(never)]
+fn pair_type(first: AreaKw, second: AreaKw) -> Option<AreaType> {
+    let first_type = single_type(first);
+    if first_type == AreaType::Invalid {
+        return None;
+    }
+    let second_type = single_type(second);
+    if matches!(second_type, AreaType::Common | AreaType::Invalid) {
+        return Some(first_type);
+    }
+    if first_type == AreaType::Common {
+        return Some(second_type);
+    }
+    if first_type != second_type {
+        return None;
+    }
+    let ordered = first.axis != Axis::Inferred
+        && first.axis.is_canonically_first() == second.axis.is_canonically_first();
+    if ordered {
+        return None;
+    }
+    Some(first_type)
+}
+
+/// Stylo PositionArea::canonicalize_order.
+fn canonicalize_order(first: AreaKw, second: AreaKw) -> (AreaKw, AreaKw) {
+    if first.axis.is_canonically_first() || first.axis == second.axis || second == AREA_NONE {
+        return (first, second);
+    }
+    let swap = second.axis.is_canonically_first()
+        || (second.axis == Axis::None && first.axis != Axis::Inferred);
+    if swap {
+        (second, first)
+    } else {
+        (first, second)
+    }
+}
+
+/// Stylo block_or_inline_to_inferred.
+fn to_inferred(keyword: AreaKw) -> Option<AreaKw> {
+    if keyword.axis.is_block_or_inline() {
+        with_axis(keyword, Axis::Inferred)
+    } else {
+        Some(keyword)
+    }
+}
+
+/// Stylo inferred_to_block / inferred_to_inline.
+fn inferred_to(keyword: AreaKw, axis: Axis) -> Option<AreaKw> {
+    if keyword.axis == Axis::Inferred {
+        with_axis(keyword, axis)
+    } else {
+        Some(keyword)
+    }
+}
+
+/// The text of a computed `position-area` (Stylo PositionArea ToCss).
+fn area_value(first: AreaKw, second: AreaKw) -> ExtValue {
+    let mut items = vec![ExtValue::Keyword(first.name)];
+    if second != AREA_NONE {
+        items.push(ExtValue::Keyword(second.name));
+    }
+    super::space_list(items)
+}
+
+/// Parse a <position-area>: Stylo PositionArea::parse_internal then ToComputedValue.
+#[inline(never)]
+fn parse_position_area(input: &mut Input<'_>, allow_none: bool) -> Option<ExtValue> {
+    let mut first = next_area_keyword(input)?;
+    if first == AREA_NONE {
+        return allow_none.then_some(ExtValue::Keyword("none"));
+    }
+    let mark = input.save();
+    let mut second = match next_area_keyword(input) {
+        Some(keyword) if keyword == AREA_NONE => return None,
+        Some(keyword) => keyword,
+        None => {
+            input.restore(mark);
+            AREA_NONE
+        }
+    };
+    if second != AREA_NONE {
+        let pair = pair_type(first, second)?;
+        let spans = matches!(
+            pair,
+            AreaType::Physical | AreaType::Logical | AreaType::SelfLogical
+        );
+        if spans && second == AREA_SPAN_ALL {
+            second = AREA_NONE;
+        } else if spans && first == AREA_SPAN_ALL {
+            first = second;
+            second = AREA_NONE;
+        }
+        if first == second {
+            second = AREA_NONE;
+        }
+        (first, second) = canonicalize_order(first, second);
+    }
+    let pair = pair_type(first, second)?;
+    if matches!(pair, AreaType::Logical | AreaType::SelfLogical) {
+        if second != AREA_NONE {
+            first = to_inferred(first)?;
+            second = to_inferred(second)?;
+        }
+    } else if matches!(pair, AreaType::Inferred | AreaType::SelfInferred) {
+        if second == AREA_SPAN_ALL {
+            first = inferred_to(first, Axis::Block)?;
+            second = AREA_NONE;
+        } else if first == AREA_SPAN_ALL {
+            first = inferred_to(second, Axis::Inline)?;
+            second = AREA_NONE;
+        }
+    }
+    if first == second {
+        second = AREA_NONE;
+    }
+    Some(area_value(first, second))
+}
+
+fn parse_position_area_value(
+    input: &mut Input<'_>,
+    _pool: &mut StylePool,
+    _ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    parse_position_area(input, true)
+}
+
+/// `<try-tactic>` keywords (values/specified/position.rs PositionTryFallbacksTryTacticKeyword).
+static TRY_TACTICS: &[&str] = &[
+    "flip-block",
+    "flip-inline",
+    "flip-start",
+    "flip-x",
+    "flip-y",
+];
+
+/// Up to five distinct tactic keywords; None on a duplicate or on no keyword at all.
+#[inline(never)]
+fn parse_try_tactic(input: &mut Input<'_>) -> Option<Vec<ExtValue>> {
+    let mut found: Vec<&'static str> = Vec::new();
+    for _ in 0..5 {
+        let mark = input.save();
+        let Some(name) = next_ident(input).and_then(|ident| find_ci(TRY_TACTICS, &ident)) else {
+            input.restore(mark);
+            break;
+        };
+        if found.contains(&name) {
+            return None;
+        }
+        found.push(name);
+    }
+    if found.is_empty() {
+        return None;
+    }
+    Some(found.into_iter().map(ExtValue::Keyword).collect())
+}
+
+/// Collapse parsed items into a space-separated list; None when there are none.
+fn optional_space_list(items: Vec<ExtValue>) -> Option<ExtValue> {
+    if items.is_empty() {
+        return None;
+    }
+    Some(super::space_list(items))
+}
+
+/// `<dashed-ident> || <try-tactic>`, written ident first (DashedIdentAndOrTryTactic ToCss).
+#[inline(never)]
+fn parse_ident_and_tactics(input: &mut Input<'_>) -> Option<ExtValue> {
+    let mut ident: Option<ExtValue> = None;
+    let mut tactics: Vec<ExtValue> = Vec::new();
+    loop {
+        if ident.is_none() {
+            if let Some(value) = take_dashed(input) {
+                ident = Some(value);
+                continue;
+            }
+        }
+        if !tactics.is_empty() {
+            break;
+        }
+        let mark = input.save();
+        match parse_try_tactic(input) {
+            Some(values) => tactics = values,
+            None => {
+                input.restore(mark);
+                break;
+            }
+        }
+    }
+    let parts: Vec<ExtValue> = ident.into_iter().chain(tactics).collect();
+    optional_space_list(parts)
+}
+
+/// Read a dashed identifier and restore the cursor when the next token is not one.
+fn take_dashed(input: &mut Input<'_>) -> Option<ExtValue> {
+    let mark = input.save();
+    match next_ident(input) {
+        Some(ident) if ident.starts_with("--") => {
+            Some(ExtValue::Ident(ident.into_owned().into_boxed_str()))
+        }
+        _ => {
+            input.restore(mark);
+            None
+        }
+    }
+}
+
+/// One `position-try-fallbacks` item: ident and tactic, else a <position-area>.
+#[inline(never)]
+fn parse_try_item(
+    input: &mut Input<'_>,
+    _pool: &mut StylePool,
+    _ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let mark = input.save();
+    if let Some(item) = parse_ident_and_tactics(input) {
+        return Some(item);
+    }
+    input.restore(mark);
+    parse_position_area(input, false)
+}
+
+/// `position-try-fallbacks`: `none` or a comma list of items (PositionTryFallbacksList).
+#[inline(never)]
+fn parse_try_fallbacks(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if take_keyword(input, "none") {
+        return Some(ExtValue::Keyword("none"));
+    }
+    parse_comma_list(parse_try_item, false, input, pool, ctx)
+}
+
+/// `position-visibility` flags in Stylo's declared order (values/specified/position.rs),
+/// with `always` as the single keyword.
+static VISIBILITY_SPEC: FlagSpec = FlagSpec::new(
+    &["anchors-valid", "anchors-visible", "no-overflow"],
+    FlagOutput::SpaceList,
+)
+.singles(&["always"]);
+
 /// This family's rows. The logical border-radius and corner-shape rows are left out.
 pub static ROWS: &[ExtRow] = rows! {
+    AnchorName => "none", ANCHOR_NAME;
+    AnchorScope => "none", ANCHOR_SCOPE;
+    PositionAnchor => "normal", POSITION_ANCHOR;
+    PositionArea => "none", POSITION_AREA;
+    PositionTryFallbacks => "none", POSITION_TRY_FALLBACKS;
+    PositionTryOrder => "normal", POSITION_TRY_ORDER;
+    PositionVisibility => "anchors-visible", POSITION_VISIBILITY;
     CornerTopLeftShape => "superellipse(1)", CORNER_SHAPE;
     CornerTopRightShape => "superellipse(1)", CORNER_SHAPE;
     CornerBottomLeftShape => "superellipse(1)", CORNER_SHAPE;
@@ -59,6 +504,82 @@ mod tests {
     fn computed_values_match_stylo() {
         // Expected texts are Stylo's computed values.
         let cases: &[(&str, &str, Option<&str>)] = &[
+            ("anchor-name", "--foo", Some("--foo")),
+            ("anchor-name", "--foo, --bar", Some("--foo, --bar")),
+            ("anchor-name", "none", Some("none")),
+            ("anchor-name", "foo-bar", None),
+            ("anchor-name", "--foo --bar", None),
+            ("anchor-name", "100px", None),
+            ("anchor-scope", "all", Some("all")),
+            ("anchor-scope", "--a, --b, --c", Some("--a, --b, --c")),
+            ("anchor-scope", "--bar, --foo", Some("--bar, --foo")),
+            ("anchor-scope", "--a none", None),
+            ("anchor-scope", "a, b, c", None),
+            ("anchor-scope", "none all", None),
+            ("position-anchor", "none", Some("none")),
+            ("position-anchor", "auto", Some("auto")),
+            ("position-anchor", "--foo", Some("--foo")),
+            ("position-anchor", "foo-bar", None),
+            ("position-anchor", "--foo, --bar", None),
+            ("position-anchor", "100%", None),
+            ("position-area", "top left", Some("left top")),
+            ("position-area", "start start", Some("start")),
+            ("position-area", "block-start inline-end", Some("start end")),
+            ("position-area", "start span-all", Some("block-start")),
+            (
+                "position-area",
+                "center self-y-start",
+                Some("center self-y-start"),
+            ),
+            ("position-area", "span-all", Some("span-all")),
+            ("position-area", "none", Some("none")),
+            ("position-area", "left none", None),
+            ("position-area", "left right", None),
+            ("position-area", "left foo", None),
+            ("position-try-fallbacks", "flip-block", Some("flip-block")),
+            (
+                "position-try-fallbacks",
+                "flip-start --flop",
+                Some("--flop flip-start"),
+            ),
+            (
+                "position-try-fallbacks",
+                "--foo, left, --bar",
+                Some("--foo, left, --bar"),
+            ),
+            ("position-try-fallbacks", "top left", Some("left top")),
+            ("position-try-fallbacks", "none", Some("none")),
+            ("position-try-fallbacks", "none, flip-start", None),
+            ("position-try-fallbacks", "flip-block flip-block", None),
+            ("position-try-fallbacks", "--foo --bar", None),
+            ("position-try-order", "most-width", Some("most-width")),
+            (
+                "position-try-order",
+                "most-block-size",
+                Some("most-block-size"),
+            ),
+            ("position-try-order", "normal", Some("normal")),
+            ("position-try-order", "normal most-inline-size", None),
+            (
+                "position-try-order",
+                "most-block-size, most-inline-size",
+                None,
+            ),
+            ("position-visibility", "always", Some("always")),
+            ("position-visibility", "no-overflow", Some("no-overflow")),
+            (
+                "position-visibility",
+                "anchors-visible",
+                Some("anchors-visible"),
+            ),
+            (
+                "position-visibility",
+                "no-overflow anchors-valid",
+                Some("anchors-valid no-overflow"),
+            ),
+            ("position-visibility", "foobar", None),
+            ("position-visibility", "always anchors-valid", None),
+            ("position-visibility", "anchors-valid anchors-valid", None),
             ("corner-top-left-shape", "scoop", Some("superellipse(-1)")),
             (
                 "corner-top-left-shape",

@@ -22,7 +22,7 @@ use crate::properties::ext::value::{serialize_identifier, serialize_string};
 use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
-use crate::values::calc::CalcNode;
+use crate::values::calc::{AnchorSide, CalcNode};
 use crate::values::color::serialize::push_i32;
 
 impl StylePool {
@@ -513,6 +513,44 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
             }
             out.push_str(", ");
             write_calc_size_node(expr, out, false);
+            out.push(')');
+        }
+        CalcNode::Anchor(anchor) => {
+            out.push_str("anchor(");
+            if let Some(target) = &anchor.target {
+                out.push_str(target);
+                out.push(' ');
+            }
+            match anchor.side {
+                AnchorSide::Keyword(keyword) => out.push_str(keyword.as_str()),
+                AnchorSide::Percentage(pct) => push_num_suffix(out, pct, "%"),
+            }
+            if let Some(fallback) = &anchor.fallback {
+                out.push_str(", ");
+                write_calc_node_mode(fallback, out, sub_neg);
+            }
+            out.push(')');
+        }
+        CalcNode::AnchorSize(anchor) => {
+            out.push_str("anchor-size(");
+            let mut printed = false;
+            if let Some(target) = &anchor.target {
+                out.push_str(target);
+                printed = true;
+            }
+            if let Some(size) = anchor.size {
+                if printed {
+                    out.push(' ');
+                }
+                out.push_str(size.as_str());
+                printed = true;
+            }
+            if let Some(fallback) = &anchor.fallback {
+                if printed {
+                    out.push_str(", ");
+                }
+                write_calc_node_mode(fallback, out, sub_neg);
+            }
             out.push(')');
         }
     }
@@ -1235,6 +1273,8 @@ pub(crate) fn fmt_z_index(value: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::StyleLimits;
+    use crate::values::calc::{parse_length_or_pct_tree_with, AnchorFunctions, CalcLength, EvalContext};
 
     #[test]
     fn stored_custom_property_text_is_already_closed() {
@@ -1337,6 +1377,127 @@ mod tests {
         assert_eq!(
             pool.serialize_property(id, "--x").as_deref(),
             Some(value.as_str())
+        );
+    }
+
+    fn intern_anchor(pool: &mut StylePool, input: &str) -> Option<CalcExprId> {
+        let anchors = AnchorFunctions {
+            anchor: true,
+            anchor_size: true,
+        };
+        let tree = parse_length_or_pct_tree_with(
+            input,
+            &EvalContext::default(),
+            &StyleLimits::default(),
+            anchors,
+        )?;
+        match tree {
+            CalcLength::Expr(node) => Some(pool.intern_calc_expr(node)),
+            _ => None,
+        }
+    }
+
+    fn serialize_width(input: &str) -> Option<String> {
+        let mut pool = StylePool::new();
+        let id = intern_anchor(&mut pool, input)?;
+        let mut style = pool.inherit_from(StyleId::INITIAL);
+        style.width = LengthPctAuto::Expr(id);
+        let sid = pool.intern_box(style);
+        pool.serialize_property(sid, "width")
+    }
+
+    fn serialize_left(input: &str) -> Option<String> {
+        let mut pool = StylePool::new();
+        let id = intern_anchor(&mut pool, input)?;
+        let rare_id = pool.intern_rare_layout(RareLayout {
+            inset: [
+                LengthPctAuto::Auto,
+                LengthPctAuto::Auto,
+                LengthPctAuto::Auto,
+                LengthPctAuto::Expr(id),
+            ],
+            ..RareLayout::default()
+        });
+        let mut style = pool.inherit_from(StyleId::INITIAL);
+        style.rare_layout = rare_id;
+        let sid = pool.intern_box(style);
+        pool.serialize_property(sid, "left")
+    }
+
+    #[test]
+    fn anchor_serialization_matches_stylo() {
+        // WPT css-anchor-position/anchor-size-parse-valid.html expected values.
+        assert_eq!(
+            serialize_width("anchor-size(--foo width)").as_deref(),
+            Some("anchor-size(--foo width)")
+        );
+        assert_eq!(
+            serialize_width("anchor-size(width --foo, calc(50% + 1px))").as_deref(),
+            Some("anchor-size(--foo width, calc(50% + 1px))")
+        );
+        assert_eq!(
+            serialize_width("anchor-size()").as_deref(),
+            Some("anchor-size()")
+        );
+        assert_eq!(
+            serialize_width("anchor-size(10px)").as_deref(),
+            Some("anchor-size(10px)")
+        );
+        assert_eq!(
+            serialize_width("anchor-size(--a1)").as_deref(),
+            Some("anchor-size(--a1)")
+        );
+        assert_eq!(
+            serialize_width("calc(anchor-size(--a1)*2)").as_deref(),
+            Some("calc(2 * anchor-size(--a1))")
+        );
+        assert_eq!(
+            serialize_width("calc((anchor-size(--foo width) + anchor-size(--bar height)) / 2)")
+                .as_deref(),
+            Some("calc(0.5 * (anchor-size(--foo width) + anchor-size(--bar height)))")
+        );
+        assert_eq!(
+            serialize_width("anchor-size(--foo width, calc(0.5 * anchor-size(--bar height)))")
+                .as_deref(),
+            Some("anchor-size(--foo width, calc(0.5 * anchor-size(--bar height)))")
+        );
+        assert_eq!(
+            serialize_width("calc(anchor-size(--foo width, 1px) + 10%)").as_deref(),
+            Some("calc(10% + anchor-size(--foo width, 1px))")
+        );
+        // WPT css-anchor-position/anchor-parse-valid.html expected values.
+        assert_eq!(
+            serialize_left("anchor(calc(50%) --foo)").as_deref(),
+            Some("anchor(--foo 50%)")
+        );
+        assert_eq!(
+            serialize_left("anchor(inside, 1px)").as_deref(),
+            Some("anchor(inside, 1px)")
+        );
+        assert_eq!(
+            serialize_left("anchor(--foo left, 0)").as_deref(),
+            Some("anchor(--foo left, 0px)")
+        );
+        assert_eq!(
+            serialize_left("anchor(--foo top, calc(0.5 * anchor(--bar bottom)))").as_deref(),
+            Some("anchor(--foo top, calc(0.5 * anchor(--bar bottom)))")
+        );
+        assert_eq!(
+            serialize_left("anchor(--foo left, anchor(--bar left, anchor(--baz right)))")
+                .as_deref(),
+            Some("anchor(--foo left, anchor(--bar left, anchor(--baz right)))")
+        );
+        assert_eq!(
+            serialize_left("calc(anchor(--a1 left)*4)").as_deref(),
+            Some("calc(4 * anchor(--a1 left))")
+        );
+        assert_eq!(
+            serialize_left("calc((anchor(--foo top) + anchor(--bar bottom)) / 2)").as_deref(),
+            Some("calc(0.5 * (anchor(--foo top) + anchor(--bar bottom)))")
+        );
+        assert_eq!(
+            serialize_left("calc(anchor(--foo left, 1px) + 10%)").as_deref(),
+            Some("calc(10% + anchor(--foo left, 1px))")
         );
     }
 

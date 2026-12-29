@@ -1807,6 +1807,8 @@ fn decide_early_entry<'a>(
 /// Per-property predicate bits, folded once into `PROP_FLAGS` at compile time.
 const PF_NEG_LENGTH: u32 = 1 << 0;
 const PF_NONE_LEN_AUTO: u32 = 1 << 1;
+const PF_ANCHOR: u32 = 1 << 2;
+const PF_ANCHOR_SIZE: u32 = 1 << 3;
 const PF_SIZING: u32 = 1 << 4;
 const PF_REJECT_PCT: u32 = 1 << 5;
 const PF_LEN_AUTO: u32 = 1 << 6;
@@ -1834,6 +1836,40 @@ const NONE_LEN_AUTO: [PropertyId; 4] = [
     PropertyId::MaxHeight,
     PropertyId::MaxInlineSize,
     PropertyId::MaxBlockSize,
+];
+
+const ANCHOR: [PropertyId; 8] = [
+    PropertyId::Top,
+    PropertyId::Right,
+    PropertyId::Bottom,
+    PropertyId::Left,
+    PropertyId::InsetBlockStart,
+    PropertyId::InsetBlockEnd,
+    PropertyId::InsetInlineStart,
+    PropertyId::InsetInlineEnd,
+];
+
+const ANCHOR_SIZE_EXTRA: [PropertyId; 20] = [
+    PropertyId::Width,
+    PropertyId::Height,
+    PropertyId::MinWidth,
+    PropertyId::MaxWidth,
+    PropertyId::MinHeight,
+    PropertyId::MaxHeight,
+    PropertyId::InlineSize,
+    PropertyId::BlockSize,
+    PropertyId::MinInlineSize,
+    PropertyId::MaxInlineSize,
+    PropertyId::MinBlockSize,
+    PropertyId::MaxBlockSize,
+    PropertyId::MarginTop,
+    PropertyId::MarginRight,
+    PropertyId::MarginBottom,
+    PropertyId::MarginLeft,
+    PropertyId::MarginBlockStart,
+    PropertyId::MarginBlockEnd,
+    PropertyId::MarginInlineStart,
+    PropertyId::MarginInlineEnd,
 ];
 
 const SIZING: [PropertyId; 13] = [
@@ -1949,6 +1985,9 @@ const fn build_prop_flags() -> [u32; PROPERTY_ID_COUNT] {
     }
     mark!(PF_NEG_LENGTH, NEG_LENGTH);
     mark!(PF_NONE_LEN_AUTO, NONE_LEN_AUTO);
+    mark!(PF_ANCHOR, ANCHOR);
+    mark!(PF_ANCHOR_SIZE, ANCHOR);
+    mark!(PF_ANCHOR_SIZE, ANCHOR_SIZE_EXTRA);
     mark!(PF_SIZING, SIZING);
     mark!(PF_REJECT_PCT, REJECT_PCT);
     mark!(PF_LEN_AUTO, LEN_AUTO);
