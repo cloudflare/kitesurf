@@ -932,7 +932,7 @@ impl Builder<'_> {
             };
             match links.kind {
                 NodeKind::Text => {
-                    if doc.text(child).is_some_and(|t| !t.is_empty()) {
+                    if doc.text_len(child) > 0 {
                         saw_content = true;
                     }
                 }
@@ -947,13 +947,19 @@ impl Builder<'_> {
                         ok = false;
                         return;
                     }
-                    if self.has_generated_pseudo(child) {
+                    let Some(data) = doc.stylo_data(child) else {
+                        ok = false;
+                        return;
+                    };
+                    let data = data.borrow();
+                    if self.may_have_pseudos && data_has_generated_pseudo(&data) {
                         ok = false;
                         return;
                     }
-                    let check = doc.with_computed_style(child, |computed| {
-                        computed_inline_check(doc, child_el, computed)
-                    });
+                    let check = data
+                        .styles
+                        .get_primary()
+                        .map(|computed| computed_inline_check(doc, child_el, computed));
                     match check {
                         Some(InlineCheck::Skip) => return,
                         Some(InlineCheck::Inline) => saw_content = true,
@@ -1730,13 +1736,7 @@ impl Builder<'_> {
         let Some(data) = self.doc.stylo_data(node) else {
             return false;
         };
-        let data = data.borrow();
-        let pseudos = &data.styles.pseudos;
-        if pseudos.is_empty() {
-            return false;
-        }
-        pseudos.get(&PseudoElement::Before).is_some()
-            || pseudos.get(&PseudoElement::After).is_some()
+        data_has_generated_pseudo(&data.borrow())
     }
 
     fn pseudo_style(&self, node: NodeId, pseudo: PseudoElement) -> Option<BoxStyle> {
@@ -2309,6 +2309,9 @@ impl Builder<'_> {
 }
 
 fn is_editing_host(doc: &Document, node: NodeId) -> bool {
+    if doc.html_tag(node).is_some() && !doc.has_contenteditable_attr() {
+        return false;
+    }
     let Some(value) = doc.attr(node, &local_name!("contenteditable")) else {
         return false;
     };
@@ -2323,6 +2326,7 @@ pub(crate) fn is_closed_details(doc: &Document, node: NodeId) -> bool {
 }
 
 /// Whether `el` is a `<details>` without the `open` attribute, given its tag name.
+#[inline]
 fn closed_details_name(doc: &Document, node: NodeId, el: &ElementData, tag: &str) -> bool {
     el.ns().is_html() && tag == "details" && doc.attr(node, &local_name!("open")).is_none()
 }
@@ -2334,6 +2338,12 @@ enum InlineCheck {
     Skip,
     Inline,
     Other,
+}
+
+/// Whether resolved style data carries a generated `::before` or `::after` pseudo-element.
+fn data_has_generated_pseudo(data: &style::data::ElementData) -> bool {
+    let pseudos = &data.styles.pseudos;
+    pseudos.get(&PseudoElement::Before).is_some() || pseudos.get(&PseudoElement::After).is_some()
 }
 
 /// Classify a computed style for the pure inline test without extracting its box style.

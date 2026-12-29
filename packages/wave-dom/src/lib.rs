@@ -386,6 +386,12 @@ impl TreeLinks {
         self.flags() & NODE_INLINE_TEXT != 0
     }
 
+    #[inline]
+    pub(crate) fn inline_len(&self) -> usize {
+        let len = self.data[7] as usize;
+        (len <= 7).then_some(len).unwrap_or(0)
+    }
+
     /// Incremental style dirty bit for this node.
     pub const NODE_STYLE_DIRTY: u8 = NODE_STYLE_DIRTY;
     /// Incremental style dirty bit for a descendant of this node.
@@ -2403,8 +2409,7 @@ impl Document {
             };
             child = links.next_sibling;
             let counts = links.kind == NodeKind::Element
-                || (links.kind == NodeKind::Text
-                    && self.text(id).is_some_and(|text| !text.is_empty()));
+                || (links.kind == NodeKind::Text && self.text_len(id) > 0);
             counting += u8::from(counts);
             if counting >= 2 {
                 return;
@@ -3292,6 +3297,17 @@ impl Document {
         }
         let span = links.text_span()?;
         Some(self.text_buf.get(span))
+    }
+
+    /// Byte length of a Text or Comment node's text, without UTF-8 validation.
+    pub fn text_len(&self, node: NodeId) -> usize {
+        let Some(links) = self.links(node) else {
+            return 0;
+        };
+        if links.is_inline_text() {
+            return links.inline_len();
+        }
+        links.text_span().map_or(0, |span| span.len as usize)
     }
 
     fn store_text(
@@ -5004,6 +5020,13 @@ impl Document {
         }
     }
 
+    #[inline]
+    pub fn has_contenteditable_attr(&self) -> bool {
+        self.rare_doc
+            .as_ref()
+            .is_some_and(|rare| rare.contenteditable_attr_count != 0)
+    }
+
     fn own_contenteditable_state(&self, node: NodeId) -> Option<bool> {
         let el = self.element(node)?;
         if !el.ns().is_html() {
@@ -5128,16 +5151,10 @@ impl Document {
     }
 
     fn refresh_inserted_inherited_states(&mut self, parent: NodeId, child: NodeId) {
-        if self.element(child).is_some() {
-            let parent_effective = self.effective_parent_contenteditable(parent);
-            let child_editable = self
-                .element(child)
-                .is_some_and(|el| el.flags & EL_CONTENTEDITABLE != 0);
-            let no_attrs = self
-                .rare_doc
-                .as_ref()
-                .is_none_or(|rare| rare.contenteditable_attr_count == 0);
-            if !(no_attrs && !parent_effective && !child_editable) {
+        if let Some(el) = self.element(child) {
+            let child_editable = el.flags & EL_CONTENTEDITABLE != 0;
+            if self.has_contenteditable_attr() || child_editable {
+                let parent_effective = self.effective_parent_contenteditable(parent);
                 self.propagate_contenteditable(child, parent_effective);
             }
         }
@@ -5205,8 +5222,15 @@ impl Document {
         if live == 0 {
             return 0;
         }
+        let Some(links) = self.links(root) else {
+            return 0;
+        };
+        match links.kind {
+            NodeKind::Element | NodeKind::Document | NodeKind::ShadowRoot => {}
+            _ => return 0,
+        }
         let mut count = u32::from(self.is_style_element(root));
-        let first = self.links(root).and_then(|links| links.first_child());
+        let first = links.first_child();
         let shadow = self.element(root).and_then(|el| el.shadow_root());
         if first.is_none() && shadow.is_none() {
             return count;
@@ -5372,11 +5396,10 @@ impl Document {
     }
 
     fn note_form_validity_attr(&mut self, node: NodeId, local: &LocalName, ns: NamespaceId) {
-        if ns != NamespaceId::None || !self.is_html_element(node) {
+        if ns != NamespaceId::None || !matches!(&**local, "form" | "id") {
             return;
         }
-        let affects = local == &local_name!("form") || local == &local_name!("id");
-        if affects && self.form_validity_referenced() {
+        if self.is_html_element(node) && self.form_validity_referenced() {
             self.rare_doc_mut().form_validity_dirty = true;
         }
     }
@@ -7550,11 +7573,16 @@ impl Document {
                 .links(first)
                 .and_then(|links| links.prev_sibling_raw)
                 .unwrap_or(first);
-            if let Some(last_links) = self.links_mut(last) {
+            if last == first {
+                if let Some(first_links) = self.links_mut(first) {
+                    first_links.next_sibling = Some(child);
+                    first_links.prev_sibling_raw = Some(child);
+                }
+            } else if let Some(last_links) = self.links_mut(last) {
                 last_links.next_sibling = Some(child);
-            }
-            if let Some(first_links) = self.links_mut(first) {
-                first_links.prev_sibling_raw = Some(child);
+                if let Some(first_links) = self.links_mut(first) {
+                    first_links.prev_sibling_raw = Some(child);
+                }
             }
             if let Some(child_links) = self.links_mut(child) {
                 child_links.parent = Some(parent);
@@ -9836,7 +9864,7 @@ fn element_value_is_empty(doc: &Document, node: NodeId, name: &str) -> bool {
             let is_text = doc
                 .links(id)
                 .is_some_and(|links| links.kind == NodeKind::Text);
-            if is_text && doc.text(id).is_some_and(|text| !text.is_empty()) {
+            if is_text && doc.text_len(id) > 0 {
                 return false;
             }
             child = doc.links(id).and_then(|links| links.next_sibling);
@@ -9978,7 +10006,8 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
     let is_checkbox = html && name == "input" && input_type_matches(input_type, "checkbox");
     let is_radio = html && name == "input" && input_type_matches(input_type, "radio");
     let checked_attr = html && name == "input" && doc.attr(node, &local_name!("checked")).is_some();
-    let live_checked = match doc.form_control_state(node) {
+    let live_state = doc.form_control_state(node);
+    let live_checked = match live_state {
         Some(FormControlState::Checkbox { checked, .. }) => Some(*checked),
         Some(FormControlState::Radio { checked }) => Some(*checked),
         _ => None,
@@ -9988,7 +10017,7 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
         state.insert(ElementState::CHECKED);
     }
     if matches!(
-        doc.form_control_state(node),
+        live_state,
         Some(FormControlState::Checkbox {
             indeterminate: true,
             ..
@@ -11402,6 +11431,46 @@ mod tests {
             .expect("span")
             .state()
             .contains(ElementState::READONLY));
+    }
+
+    #[test]
+    fn contenteditable_removed_last_attr_and_late_child_text_len() {
+        let mut doc = Document::new();
+        let body = doc.create_element(LocalName::from("body"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), body);
+        let editable = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+        doc.append_child(body, editable);
+        doc.set_attr(
+            editable,
+            LocalName::from("contenteditable"),
+            NamespaceId::None,
+            None,
+            "true",
+        );
+        let late = doc.create_element(LocalName::from("span"), NamespaceId::Html, None);
+        doc.append_child(editable, late);
+        assert!(doc.element(late).expect("late").flags & EL_CONTENTEDITABLE != 0);
+        assert!(doc.remove_attr(
+            editable,
+            &LocalName::from("contenteditable"),
+            NamespaceId::None
+        ));
+        assert!(!doc.has_contenteditable_attr());
+        let after = doc.create_element(LocalName::from("em"), NamespaceId::Html, None);
+        doc.append_child(editable, after);
+        assert_eq!(
+            doc.element(after).expect("after").flags & EL_CONTENTEDITABLE,
+            0
+        );
+        assert_eq!(
+            doc.element(late).expect("late").flags & EL_CONTENTEDITABLE,
+            0
+        );
+        let short = doc.create_text("hi");
+        let long = doc.create_text("more than seven bytes");
+        assert_eq!(doc.text_len(short), 2);
+        assert_eq!(doc.text_len(long), 21);
+        assert_eq!(doc.text_len(editable), 0);
     }
 
     #[test]
