@@ -12,6 +12,7 @@ pub mod interpolate;
 pub mod property_reg;
 pub mod rule_list;
 mod shorthand_text;
+pub mod specified_text;
 pub mod timing;
 
 pub use animation::{parse_keyframes, KeyframeStop, KeyframesRule};
