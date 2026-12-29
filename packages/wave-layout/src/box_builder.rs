@@ -3498,14 +3498,13 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId
                 {
                     return None;
                 }
-                if let Some(sid) = computed_style_id(tree, doc, nid) {
-                    // Columns need boxes for inline content, which other blocks lay out directly.
-                    let was_multicol = tree.style_by_id(style_id).is_multicol();
-                    if was_multicol != tree.style_by_id(sid).is_multicol() {
-                        return None;
-                    }
-                    updates.push((id, sid));
+                let sid = computed_style_id(tree, doc, nid);
+                // Columns need boxes for inline content, which other blocks lay out directly.
+                let was_multicol = tree.style_by_id(style_id).is_multicol();
+                if sid.is_some_and(|sid| was_multicol != tree.style_by_id(sid).is_multicol()) {
+                    return None;
                 }
+                updates.extend(sid.map(|sid| (id, sid)));
             }
         } else if ancestor_dirty || (dirty_subtree && kind.is_anonymous_table_box()) {
             return None;
