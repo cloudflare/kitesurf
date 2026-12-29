@@ -311,10 +311,7 @@ pub static ROWS: &[ExtRow] = rows! {
     TextDecorationInset => "0px", TEXT_DECORATION_INSET;
     TextDecorationSkipInk => "auto", Syntax::Keywords(&["auto", "none", "all"]);
     TextEmphasisColor => "currentcolor", COLOR;
-    TextEmphasisPosition => "auto", Syntax::OneOf(&[
-        AUTO,
-        Syntax::FlagSet(&TEXT_EMPHASIS_POSITION),
-    ]);
+    TextEmphasisPosition => "over", Syntax::FlagSet(&TEXT_EMPHASIS_POSITION);
     TextGroupAlign => "none", Syntax::Keywords(&["none", "start", "end", "left", "right", "center"]);
     TextJustify => "auto", Syntax::OneOf(&[
         Syntax::Alias(&[("distribute", "inter-character")]),
@@ -527,7 +524,7 @@ mod tests {
             ),
             (PropertyId::TextEmphasisColor, "1px", None),
             (PropertyId::TextEmphasisColor, "none", None),
-            (PropertyId::TextEmphasisPosition, "auto", Some("auto")),
+            (PropertyId::TextEmphasisPosition, "auto", None),
             (PropertyId::TextEmphasisPosition, "over", Some("over")),
             (
                 PropertyId::TextEmphasisPosition,
