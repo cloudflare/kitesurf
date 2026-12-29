@@ -518,6 +518,7 @@ mod tests {
         assert_eq!(decls[0].value_span.slice(src), "red");
         let imp = |s| strip_important_value(s, &limits());
         assert_eq!(imp("red !\\69 mportant"), Some("red"));
+        assert_eq!(imp("!important"), Some(""));
         assert_eq!(imp("red !\\69 mportantx"), None);
         assert!(parse_declaration_list("color: red !\\69 mportantx;", &limits()).is_empty());
     }

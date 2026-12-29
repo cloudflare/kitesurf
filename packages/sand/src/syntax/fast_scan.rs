@@ -984,8 +984,7 @@ pub(crate) fn strip_important_span(bytes: &[u8]) -> Option<Span> {
     if scan.bad_bang {
         return None;
     }
-    let span = scan.value_span?;
-    (!span.is_empty()).then_some(span)
+    scan.value_span
 }
 
 struct Scanner<'a> {

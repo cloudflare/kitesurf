@@ -1081,6 +1081,9 @@ fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
     let Some(value) = crate::syntax::parser::strip_important_value(value, limits) else {
         return false;
     };
+    if value.is_empty() {
+        return false;
+    }
     if let Some(shorthand) = lookup_shorthand(name) {
         if crate::cascade::rule_index::contains_substitution(value) {
             return true;
@@ -1182,6 +1185,13 @@ mod tests {
         assert!(eval("(prefers-color-scheme)"));
         assert!(!eval("(prefers-reduced-motion)"));
         assert!(eval("(foo(1) or (min-width: 1px))"));
+    }
+
+    #[test]
+    fn supports_custom_property_with_only_important() {
+        let limits = crate::limits::StyleLimits::default();
+        assert!(eval_supports_condition("(--x: !important)", &limits));
+        assert!(!eval_supports_condition("(color: !important)", &limits));
     }
 
     #[test]
