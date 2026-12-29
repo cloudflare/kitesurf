@@ -536,11 +536,6 @@ fn shape_text(
     } else {
         0u8
     };
-    let multi_piece = breaks.len() > 1;
-    items.reserve(breaks.len());
-    item_advances.reserve(breaks.len());
-    item_flags.reserve(breaks.len());
-    let mut ascii_setup: Option<Option<AsciiSpanSetup>> = None;
     for (br_idx, br) in breaks.iter().copied().enumerate() {
         let is_sentinel = br_idx == last_break_index;
         let text_break_after = if is_sentinel {
@@ -620,27 +615,7 @@ fn shape_text(
         if let Some(level) = single_level {
             if start < visible_end {
                 let mut input = make_input!(level);
-                let setup = if multi_piece && !ascii_span_setup_off() {
-                    *ascii_setup.get_or_insert_with(|| ascii_span_setup(&mut input, source))
-                } else {
-                    None
-                };
-                if let Some(setup) = setup {
-                    let word_start =
-                        setup.case_transform && previous_is_word_boundary(&input, start);
-                    shape_piece_with_font(
-                        &mut input,
-                        start,
-                        visible_end,
-                        None,
-                        Some(setup.font),
-                        setup.weight,
-                        word_start,
-                        Some(&setup),
-                    );
-                } else {
-                    shape_range_with_bidi(&mut input, start, visible_end);
-                }
+                shape_range_with_bidi(&mut input, start, visible_end);
             }
         } else {
             while let Some(run) = bidi.get(bidi_idx) {
@@ -1273,96 +1248,6 @@ fn resolve_piece_font(
         resolved.map_or(input.style.font_weight, |(_, weight)| weight),
     )
 }
-/// Values shape_piece resolves from the style, font and whole ASCII span once per
-/// `shape_text` call, reused for each word when every character picks the same font.
-#[cfg(test)]
-thread_local! { pub(super) static ASCII_SPAN_SETUP_OFF: Cell<bool> = const { Cell::new(false) }; }
-#[cfg(not(test))]
-#[inline(always)]
-fn ascii_span_setup_off() -> bool {
-    false
-}
-#[cfg(test)]
-#[inline(always)]
-fn ascii_span_setup_off() -> bool {
-    ASCII_SPAN_SETUP_OFF.with(Cell::get)
-}
-#[derive(Clone, Copy)]
-struct AsciiSpanSetup {
-    font: FontId,
-    weight: f32,
-    options: ShapeRunOptions,
-    metrics: (f32, f32, f32),
-    case_transform: bool,
-}
-/// `choose_font` depends on the character through unicode-range and per-byte face
-/// winners, so the setup checks every transformed character of the span first.
-fn ascii_span_setup(input: &mut ShapeInput<'_, '_>, source: &str) -> Option<AsciiSpanSetup> {
-    if source.is_empty() || !source.is_ascii() || source.contains('\t') {
-        return None;
-    }
-    let style = input.style;
-    let first = source.chars().next()?;
-    let mut buf = [0u8; 4];
-    let word_start = previous_is_word_boundary(input, 0);
-    let (font, weight) = resolve_piece_font(input, first.encode_utf8(&mut buf), word_start);
-    let font = font?;
-    if !input.fonts.covers_ascii_text(font, source) {
-        return None;
-    }
-    let (upper, lower, capitalize) = (
-        style.text_transform_uppercase(),
-        style.text_transform_lowercase(),
-        style.text_transform_capitalize(),
-    );
-    let mut seen = 0u128;
-    for byte in source.bytes() {
-        let ch = char::from(byte);
-        let mut candidates = [ch, ch];
-        let mut count = 1;
-        if upper {
-            candidates[0] = ch.to_ascii_uppercase();
-        } else if capitalize {
-            candidates[0] = ch.to_ascii_uppercase();
-            let rest = if lower { ch.to_ascii_lowercase() } else { ch };
-            if rest != candidates[0] {
-                candidates[1] = rest;
-                count = 2;
-            }
-        } else if lower {
-            candidates[0] = ch.to_ascii_lowercase();
-        }
-        for &candidate in &candidates[..count] {
-            let bit = 1u128 << u32::from(candidate);
-            if seen & bit != 0 {
-                continue;
-            }
-            seen |= bit;
-            let mut buf = [0u8; 4];
-            let text = candidate.encode_utf8(&mut buf);
-            let resolved = choose_font(
-                input.font_choices,
-                input.fonts,
-                input.font_key,
-                style,
-                text,
-                input.language,
-            );
-            let matches = resolved
-                .is_some_and(|(id, chosen)| id == font && chosen.to_bits() == weight.to_bits());
-            if !matches {
-                return None;
-            }
-        }
-    }
-    Some(AsciiSpanSetup {
-        font,
-        weight,
-        options: shape_options(style, weight),
-        metrics: part_metrics_memo(input.fonts, Some(font), style, &mut *input.metrics_memo),
-        case_transform: has_case_transform(style),
-    })
-}
 #[inline]
 fn shape_piece(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Option<Tab>) {
     let source = input.source;
@@ -1386,7 +1271,7 @@ fn shape_piece(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Op
                     .is_some_and(|text| input.fonts.covers_ascii_text(id, text))
             });
         if covers {
-            shape_piece_with_font(input, start, end, tab, font, weight, word_start, None);
+            shape_piece_with_font(input, start, end, tab, font, weight, word_start);
             return;
         }
     }
@@ -1417,7 +1302,6 @@ fn shape_piece(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Op
                     prev_font,
                     prev_weight,
                     word_start,
-                    None,
                 );
                 run = Some((cluster_start, cluster_end, font, weight));
             }
@@ -1426,9 +1310,7 @@ fn shape_piece(input: &mut ShapeInput<'_, '_>, start: usize, end: usize, tab: Op
     }
     if let Some((run_start, run_end, font, weight)) = run {
         let word_start = previous_is_word_boundary(input, run_start);
-        shape_piece_with_font(
-            input, run_start, run_end, None, font, weight, word_start, None,
-        );
+        shape_piece_with_font(input, run_start, run_end, None, font, weight, word_start);
     }
 }
 pub(super) fn shape_features_for(style: &BoxStyle) -> wave_text::shape::ShapeFeatures {
@@ -1496,7 +1378,6 @@ fn shape_piece_with_font(
     font: Option<FontId>,
     weight: f32,
     word_start: bool,
-    setup: Option<&AsciiSpanSetup>,
 ) {
     let style = input.style;
     let level = input.level;
@@ -1519,7 +1400,6 @@ fn shape_piece_with_font(
             Some((text, map)) => (std::borrow::Cow::Owned(text), map),
             None => (std::borrow::Cow::Borrowed(value), None),
         };
-    let options = setup.map_or_else(|| shape_options(style, weight), |setup| setup.options);
     let base = match *input.font_data_memo {
         Some((id, params)) if id == font => params,
         _ => {
@@ -1547,7 +1427,7 @@ fn shape_piece_with_font(
                 is_vertical: false,
                 letter_spacing: 0.0,
                 word_spacing: 0.0,
-                options,
+                options: shape_options(style, weight),
             };
             *input.font_data_memo = Some((font, params));
             params
@@ -1562,17 +1442,15 @@ fn shape_piece_with_font(
         is_vertical: input.is_vertical,
         letter_spacing: style.letter_spacing(),
         word_spacing: style.word_spacing(),
-        options,
+        options: shape_options(style, weight),
         ..base
     };
     let context = match input.joins {
         Some(joins) => piece_context(input, joins, params, font),
         None => ShapeContext::default(),
     };
-    let (ascent, descent, line_height) = match setup {
-        Some(setup) => setup.metrics,
-        None => part_metrics_memo(input.fonts, font, style, &mut *input.metrics_memo),
-    };
+    let (ascent, descent, line_height) =
+        part_metrics_memo(input.fonts, font, style, &mut *input.metrics_memo);
     let features = input.features;
     if input.advance_only {
         let trim_local = if tab.is_none() && input.trim < end {

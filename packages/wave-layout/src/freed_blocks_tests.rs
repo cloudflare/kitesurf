@@ -793,50 +793,6 @@ fn font_bytes() -> Vec<u8> {
     read.or(fallback).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-/// Split inlines keep their parts while live and lose them when their block is freed.
-#[test]
-fn freed_blocks_drop_split_parts_and_keep_live_ones() {
-    let split = "<section><div><span>lead<div>inner</div>tail</span></div><p>two</p></section>";
-    let body = format!(
-        "<section id='live'><div><span id='live-span'>lead<div>inner</div>tail</span></div></section>\
-         <div class='spacer'></div>{}",
-        split.repeat(24)
-    );
-    let page = Page::new(&body, true);
-    let kept = Page::new(&body, false);
-    let live = page.node("live-span");
-    assert!(!page.is_freed(page.node("live")), "the live section stays");
-    let tree = page.engine.fragments();
-    let live_parts = tree.split_parts(live);
-    let kept_parts = kept.engine.fragments().split_parts(kept.node("live-span"));
-    assert!(!kept_parts.is_empty(), "the span is split");
-    let boxes = |tree: &FragmentTree, parts: &[FragmentId]| -> Vec<BoxId> {
-        parts
-            .iter()
-            .filter_map(|&id| tree.get(id).map(|f| f.box_id))
-            .collect()
-    };
-    assert_eq!(
-        boxes(tree, &live_parts),
-        boxes(kept.engine.fragments(), &kept_parts)
-    );
-    let mut freed_spans = 0;
-    for section in page.select("section") {
-        if !page.is_freed(section) {
-            continue;
-        }
-        let spans = page.doc.query_selector_all(section, "span").expect("valid");
-        for span in spans {
-            freed_spans += 1;
-            assert!(
-                tree.split_parts(span).is_empty(),
-                "{span:?} keeps split parts"
-            );
-        }
-    }
-    assert_eq!(freed_spans, 24, "every far span is freed");
-}
-
 #[test]
 fn far_text_across_the_page_flow_keeps_its_size() {
     let vertical = "<div style='writing-mode: vertical-rl'>sit narrow dolor lorem</div>";

@@ -414,7 +414,7 @@ const ITEM_TEXT1: u8 = 1 << 5;
 const ITEM_DIRECT: u8 = 1 << 6;
 const ITEM_VISIBLE: u8 = 1 << 7;
 /// Advance and flags of a text item over `slice`, from the flags every item of its span shares.
-#[inline]
+#[inline(always)]
 fn text_item_soa(text: &TextAtom, slice: &[Part], base: u8) -> (f32, u8) {
     let all_bidi = match slice {
         [part] => part.bidi_only,
@@ -433,7 +433,7 @@ fn text_item_soa(text: &TextAtom, slice: &[Part], base: u8) -> (f32, u8) {
     (0.0, flags)
 }
 /// The cached advance and flags of one item for the width and line scans.
-#[inline]
+#[inline(always)]
 fn item_soa(item: Item, parts: &[Part], atomics: &[Atomic], edges: &[Edge]) -> (f32, u8) {
     match item {
         Item::Text(text) => {

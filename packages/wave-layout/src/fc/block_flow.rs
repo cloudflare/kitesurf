@@ -384,13 +384,15 @@ impl LayoutCtx<'_> {
             return;
         }
         let uses_anchors = self.boxes.uses_anchors();
+        let has_split_inlines = self.boxes.has_split_inlines();
         let may_have_first_line = self
             .doc
             .is_some_and(|doc| doc.may_have_pseudo_rules(&PseudoElement::FirstLine));
         let may_have_first_letter = self
             .doc
             .is_some_and(|doc| doc.may_have_pseudo_rules(&PseudoElement::FirstLetter));
-        let has_special = uses_anchors || may_have_first_line || may_have_first_letter;
+        let has_special =
+            uses_anchors || has_split_inlines || may_have_first_line || may_have_first_letter;
         let mut freed = self.fragments.take_freed_scratch();
         freed.clear();
         freed.extend(self.fragments.children(fragment));
@@ -440,6 +442,15 @@ impl LayoutCtx<'_> {
                     && (child.is_anchored()
                         || self.fragments.anchor_link(id).is_some()
                         || child_style.is_some_and(|style| style.anchor_rare().is_some()))
+                {
+                    can_free = false;
+                    break;
+                }
+                if has_split_inlines
+                    && (self.boxes.split_block_node(child.box_id).is_some()
+                        || child_box
+                            .node_id
+                            .is_some_and(|node| self.boxes.is_split_inline(node)))
                 {
                     can_free = false;
                     break;
