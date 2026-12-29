@@ -3572,10 +3572,12 @@ fn apply_early_resolved(
         }
         PropertyId::FontFamily => apply_font_family(state, resolved, pool),
         PropertyId::ColorScheme => match parse::parse_color_scheme(resolved) {
-            Some(bits) => {
+            Some(value) => {
                 let mask = FLAG_COLOR_SCHEME_MASK;
-                state.box_style.flags =
-                    (state.box_style.flags & !mask) | (u32::from(bits) << FLAG_COLOR_SCHEME_SHIFT);
+                state.box_style.flags = (state.box_style.flags & !mask)
+                    | (u32::from(value.bits) << FLAG_COLOR_SCHEME_SHIFT);
+                let id = pool.intern_font_families(value.names);
+                state.rare_mut(pool).color_scheme = id;
                 true
             }
             None => false,
@@ -4303,6 +4305,7 @@ fn copy_property(
         ColorScheme => {
             let mask = FLAG_COLOR_SCHEME_MASK;
             s.box_style.flags = (s.box_style.flags & !mask) | (b.flags & mask);
+            s.rare_mut(pool).color_scheme = r.color_scheme;
         }
         TextWrapStyle => s.box_style.text_wrap = b.text_wrap,
         WordBreak => s.box_style.word_break = b.word_break,

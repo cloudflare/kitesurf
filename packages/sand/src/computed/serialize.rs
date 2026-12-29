@@ -182,7 +182,7 @@ impl StylePool {
             "box-shadow" => write_box_shadows(&effects.box_shadows, paint.color, self),
             "caption-side" => rare.caption_side.as_str().to_owned(),
             "clip-path" => write_clip_path(self, effects.clip_path.as_ref()),
-            "color-scheme" => fmt_color_scheme(style.flags),
+            "color-scheme" => fmt_color_scheme(self, style.flags, rare.color_scheme),
             "column-count" => {
                 if rare.column_count == 0 {
                     "auto".to_owned()
@@ -713,7 +713,18 @@ fn fmt_corner(pool: &StylePool, corner: CornerRadius) -> String {
     }
 }
 
-fn fmt_color_scheme(flags: u32) -> String {
+fn fmt_color_scheme(pool: &StylePool, flags: u32, id: FontFamilyId) -> String {
+    let names = pool.font_families(id);
+    if !names.is_empty() {
+        let mut out = String::new();
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            serialize_identifier(name, &mut out);
+        }
+        return out;
+    }
     const WORDS: [(u8, &str); 4] = [
         (COLOR_SCHEME_LIGHT, "light"),
         (COLOR_SCHEME_DARK, "dark"),
@@ -1712,7 +1723,10 @@ mod tests {
             (COLOR_SCHEME_LIGHT | COLOR_SCHEME_DARK, "light dark"),
         ] {
             let flags = u32::from(bits) << FLAG_COLOR_SCHEME_SHIFT;
-            assert_eq!(fmt_color_scheme(flags), expected);
+            assert_eq!(
+                fmt_color_scheme(&StylePool::new(), flags, FontFamilyId(0)),
+                expected
+            );
         }
     }
 

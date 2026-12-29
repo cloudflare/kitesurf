@@ -744,46 +744,76 @@ pub(super) fn parse_line_clamp(v: &str, ctx: &EvalContext, limits: &StyleLimits)
     u32::try_from(n).ok()
 }
 
+/// Color-scheme flag bits plus the identifier list Chrome keeps as the computed value.
+pub(super) struct ColorSchemeValue {
+    pub bits: u8,
+    pub names: Vec<String>,
+}
+
 #[inline(never)]
-pub(super) fn parse_color_scheme(v: &str) -> Option<u8> {
+pub(super) fn parse_color_scheme(v: &str) -> Option<ColorSchemeValue> {
     let cleaned = strip_comments(v);
     let trimmed = cleaned.trim_ascii();
-    if crate::ascii::eq_ci(trimmed, "normal") {
-        return Some(0);
+    let limits = StyleLimits::default();
+    let mut names: Vec<String> = Vec::new();
+    let mut bits = 0u8;
+    let (mut only, mut normal) = (false, false);
+    with_tokens(trimmed, &limits, |tokens| {
+        for token in tokens {
+            match token.kind {
+                TokenKind::Whitespace | TokenKind::Eof => {}
+                TokenKind::Ident => {
+                    let raw = token.span.slice(trimmed);
+                    let word = crate::syntax::unescape_css(raw);
+                    if crate::ascii::eq_ci(&word, "only") {
+                        if only || !names.is_empty() {
+                            return None;
+                        }
+                        only = true;
+                    } else if crate::ascii::eq_ci(&word, "normal") {
+                        if normal || only || !names.is_empty() {
+                            return None;
+                        }
+                        normal = true;
+                    } else if crate::ascii::eq_ci(&word, "default")
+                        || parse_css_wide(&word).is_some()
+                    {
+                        return None;
+                    } else {
+                        push_color_scheme_name(&mut names, &mut bits, &word);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    })?;
+    if normal {
+        return (names.is_empty() && !only).then_some(ColorSchemeValue { bits: 0, names });
     }
-    let total = trimmed.split_ascii_whitespace().count();
-    if total == 0 {
+    if names.is_empty() {
         return None;
     }
-    let mut bits = 0u8;
-    let mut seen_only = false;
-    for (index, token) in trimmed.split_ascii_whitespace().enumerate() {
-        if crate::ascii::eq_ci(token, "light") {
-            bits |= COLOR_SCHEME_LIGHT;
-        } else if crate::ascii::eq_ci(token, "dark") {
-            bits |= COLOR_SCHEME_DARK;
-        } else if crate::ascii::eq_ci(token, "none") {
-            bits |= COLOR_SCHEME_NONE;
-        } else if crate::ascii::eq_ci(token, "only") {
-            if seen_only || (index != 0 && index + 1 != total) {
-                return None;
-            }
-            seen_only = true;
-            bits |= COLOR_SCHEME_ONLY;
-        } else if crate::ascii::eq_ci(token, "normal")
-            || crate::ascii::eq_ci(token, "default")
-            || parse_css_wide(token).is_some()
-            || !token
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        {
-            return None;
+    if only {
+        bits |= COLOR_SCHEME_ONLY;
+        names.push("only".to_owned());
+    }
+    Some(ColorSchemeValue { bits, names })
+}
+
+fn push_color_scheme_name(names: &mut Vec<String>, bits: &mut u8, word: &str) {
+    const KEYWORDS: [(&str, u8); 2] = [("light", COLOR_SCHEME_LIGHT), ("dark", COLOR_SCHEME_DARK)];
+    for &(name, bit) in &KEYWORDS {
+        if crate::ascii::eq_ci(word, name) {
+            *bits |= bit;
+            names.push(name.to_owned());
+            return;
         }
     }
-    if seen_only && total == 1 {
-        return None;
+    if crate::ascii::eq_ci(word, "none") {
+        *bits |= COLOR_SCHEME_NONE;
     }
-    Some(bits)
+    names.push(word.to_owned());
 }
 
 pub(crate) const ALIAS_NONE: u32 = 0;
@@ -2498,6 +2528,22 @@ mod tests {
     }
 
     #[test]
+    fn color_scheme_keeps_identifiers_in_order() {
+        let names = |v: &str| parse_color_scheme(v).map(|c| c.names.join(" "));
+        assert_eq!(names("normal").as_deref(), Some(""));
+        assert_eq!(names("only light").as_deref(), Some("light only"));
+        assert_eq!(names("only dark light").as_deref(), Some("dark light only"));
+        assert_eq!(names("Bar none").as_deref(), Some("Bar none"));
+        assert_eq!(names("dark dark").as_deref(), Some("dark dark"));
+        assert_eq!(names("Light").as_deref(), Some("light"));
+        assert!(parse_color_scheme("only").is_none());
+        assert!(parse_color_scheme("light only dark").is_none());
+        assert!(parse_color_scheme("normal dark").is_none());
+        assert!(parse_color_scheme("1px").is_none());
+        assert!(parse_color_scheme("default").is_none());
+        assert!(parse_color_scheme("inherit").is_none());
+    }
+    #[test]
     fn comments_and_shared_scanners_in_value_parsers() {
         let c = ctx();
         let l = limits();
@@ -2510,10 +2556,13 @@ mod tests {
         assert_eq!(parse_flex_wrap("wrap/**/balance"), Some(FlexWrap::Balance));
         assert_eq!(parse_flex_wrap("wrap/**/reverse"), None);
         assert_eq!(
-            parse_color_scheme("light/**/dark"),
-            Some(COLOR_SCHEME_LIGHT | COLOR_SCHEME_DARK)
+            parse_color_scheme("light/**/dark").map(|v| (v.bits, v.names)),
+            Some((
+                COLOR_SCHEME_LIGHT | COLOR_SCHEME_DARK,
+                vec!["light".to_owned(), "dark".to_owned()]
+            ))
         );
-        assert_eq!(parse_color_scheme("light/**/default"), None);
+        assert!(parse_color_scheme("light/**/default").is_none());
         assert_eq!(parse_text_decoration_line("underline/**/overline"), Some(3));
         assert_eq!(
             parse_text_decoration_line("spelling-error/**/overline"),

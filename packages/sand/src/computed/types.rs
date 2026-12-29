@@ -1320,7 +1320,8 @@ style_struct! {
         letter_spacing: LengthPct = LengthPct::Px(0.0), word_spacing: LengthPct = LengthPct::Px(0.0),
         text_indent: LengthPct = LengthPct::Px(0.0), tab_size: TabSize = TabSize::Number(8.0),
         column_width: Option<f32> = None, grid: GridStyleId = GridStyleId(0),
-        container_name: FontFamilyId = FontFamilyId(0), line_clamp: u32 = 0,
+        container_name: FontFamilyId = FontFamilyId(0), color_scheme: FontFamilyId = FontFamilyId(0),
+        line_clamp: u32 = 0,
         content: AtomId = AtomId::EMPTY, column_count: i32 = 0,
         flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
         align_items: AlignValue = AlignValue::Normal, align_self: AlignValue = AlignValue::Auto,
@@ -1383,7 +1384,7 @@ impl RareLayout {
     pub(crate) fn inherited_projection(self) -> Self {
         Self {
             letter_spacing: self.letter_spacing,
-            word_spacing: self.word_spacing,
+            color_scheme: self.color_scheme,
             text_indent: self.text_indent,
             text_indent_flags: self.text_indent_flags,
             tab_size: self.tab_size,
@@ -1413,7 +1414,7 @@ impl PaintStyle {
 
 // Exact compact sizes; a larger value means padding or a bloated field slipped in.
 const _: () = assert!(std::mem::size_of::<ComputedBox>() == 196);
-const _: () = assert!(std::mem::size_of::<RareLayout>() == 284);
+const _: () = assert!(std::mem::size_of::<RareLayout>() == 288);
 const _: () = assert!(std::mem::size_of::<PaintStyle>() == 152);
 const _: () = assert!(std::mem::size_of::<FontStyle>() == 2);
 const _: () = assert!(std::mem::size_of::<LengthPct>() == 12);
