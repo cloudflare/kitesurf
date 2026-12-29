@@ -794,6 +794,7 @@ struct ContextKey {
 struct ShareKey {
     ctx: ContextKey,
     parent_style: StyleId,
+    /// Tag, id and classes, with the presentation attributes of an SVG element.
     fingerprint: u64,
     inline_hash: u64,
 }
@@ -1995,7 +1996,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && attr_scan.attr_key.is_some()
             && !has_referenced_id
             && !class_scan.structural;
-        let shareable = base_shareable && !attr_scan.has_hints;
+        let hint_hash = if base_shareable && attr_scan.has_hints {
+            svg_hint_hash(self.dom, node)
+        } else {
+            0
+        };
+        let shareable = base_shareable && (!attr_scan.has_hints || hint_hash != 0);
         let equiv_shareable = base_shareable
             || (!scoped
                 && !self.index.has_non_rightmost_structural
@@ -2014,12 +2020,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 container_chain: self.container_chain_id,
             },
             parent_style,
-            fingerprint: class_scan.fingerprint,
+            fingerprint: class_scan.fingerprint ^ hint_hash,
             inline_hash: attr_scan.inline_hash,
         };
         let hit = if shareable {
             let slot = share_slot(&key) & self.share_mask;
-            self.lookup_share(slot, &key, node, styles)
+            self.lookup_share(slot, &key, node, hint_hash != 0, styles)
         } else {
             u64::MAX
         };
@@ -2455,6 +2461,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         slot: usize,
         key: &ShareKey,
         node: NodeId,
+        has_hints: bool,
         styles: &mut DocumentStyles,
     ) -> u64 {
         for candidate in [slot, slot ^ 1] {
@@ -2486,7 +2493,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     &mut self.cache.class_buf_b,
                     None,
                 )
-                && self.same_hashed_attrs(key.ctx.attr_hash, entry.node, node);
+                && self.same_hashed_attrs(key.ctx.attr_hash, entry.node, node)
+                && (!has_hints || same_hint_attrs(self.dom, entry.node, node));
             if same {
                 let has_pseudos = entry.before != NO_STYLE
                     || entry.after != NO_STYLE
@@ -4697,6 +4705,43 @@ fn join_attr_keys(index: &RuleIndex, key: u64, other: u64) -> u64 {
     key | other
 }
 
+/// Hash of the hint attributes of an SVG element, which depend on nothing but its tag.
+/// Zero for other elements: HTML hints can come from the table around a cell.
+#[cold]
+#[inline(never)]
+fn svg_hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
+    if dom.namespace(node) != crate::dom::NamespaceId::Svg {
+        return 0;
+    }
+    let mut hash = 0;
+    let listed = dom.for_each_attr_name(node, |name| {
+        if is_presentational_hint_attr(name) {
+            let value = dom.attr_value(node, name).unwrap_or("");
+            mix_attr_hash(&mut hash, fnv_pair(name, value));
+        }
+    });
+    if listed {
+        hash
+    } else {
+        0
+    }
+}
+
+/// Whether two SVG elements have the same hint attributes, in any order.
+#[cold]
+#[inline(never)]
+fn same_hint_attrs<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
+    let subset = |from: NodeId, of: NodeId| {
+        let mut same = true;
+        dom.for_each_attr_name(from, |name| {
+            same = same
+                && (!is_presentational_hint_attr(name)
+                    || dom.attr_value(from, name) == dom.attr_value(of, name));
+        }) && same
+    };
+    dom.namespace(a) == dom.namespace(b) && subset(a, b) && subset(b, a)
+}
+
 fn is_cell_tag(tag: &str) -> bool {
     tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th")
 }
@@ -4869,6 +4914,42 @@ mod tests {
         styles
             .pool
             .serialize_property(styles.style_for(node.as_usize()), prop)
+    }
+
+    #[test]
+    fn equal_svg_attributes_share_a_style() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let attrs: [&[(&str, &str)]; 6] = [
+            &[("d", "M 0 0"), ("fill", "red")],
+            &[("fill", "red"), ("d", "M 0 0"), ("title", "x")],
+            &[("d", "M 1 1"), ("fill", "red")],
+            &[("d", "M 0 0"), ("fill", "blue")],
+            &[("d", "M 0 0")],
+            &[],
+        ];
+        let paths = attrs.map(|attrs| {
+            let path = element(&mut dom, root, "path", attrs);
+            dom.set_namespace(path, crate::dom::NamespaceId::Svg);
+            path
+        });
+        let plain = element(&mut dom, root, "path", attrs[0]);
+        let styles = resolve(&dom, "", &[""]);
+        let ids = paths.map(|path| styles.style_for(path.as_usize()));
+        assert_eq!(ids[0], ids[1]);
+        for (index, id) in ids.iter().enumerate().skip(2) {
+            assert_ne!(ids[0], *id, "{index}");
+        }
+        assert_eq!(styles.style_for(plain.as_usize()), ids[5]);
+        let circles = [("5", "5px"), ("5", "5px"), ("6", "6px")].map(|(r, expected)| {
+            let circle = element(&mut dom, root, "circle", &[("r", r)]);
+            dom.set_namespace(circle, crate::dom::NamespaceId::Svg);
+            (circle, expected)
+        });
+        let styles = resolve(&dom, "", &[""]);
+        for (circle, expected) in circles {
+            assert_eq!(ext_text(&styles, circle, "r").as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -5962,10 +6043,16 @@ mod tests {
         };
         assert_eq!(share_slot(&key), 0);
         let mut styles = DocumentStyles::default();
-        assert_eq!(resolver.lookup_share(0, &key, node, &mut styles), u64::MAX);
+        assert_eq!(
+            resolver.lookup_share(0, &key, node, false, &mut styles),
+            u64::MAX
+        );
         let len = resolver.cache.share_cache.len();
         reset_cache_slots(&mut resolver.cache.share_cache, len, None);
-        assert_eq!(resolver.lookup_share(0, &key, node, &mut styles), u64::MAX);
+        assert_eq!(
+            resolver.lookup_share(0, &key, node, false, &mut styles),
+            u64::MAX
+        );
         let first = resolver.equiv_for(node, &key, StyleId::INITIAL);
         let len = resolver.cache.equiv_cache.len();
         reset_cache_slots(&mut resolver.cache.equiv_cache, len, None);
