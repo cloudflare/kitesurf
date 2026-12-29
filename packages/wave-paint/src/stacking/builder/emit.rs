@@ -6,11 +6,10 @@
 use wave_layout::geometry::PhysicalPoint;
 use wave_layout::view::Piece;
 
-use crate::borders_shadows::CornerRadius;
-
 use super::super::buckets::{entry_from_item, ContextBuckets, ContextItem};
 use super::super::clip::{rect_is_empty, with_legacy_clip};
-use super::super::plan::{ClipInfo, PaintEntry, PaintPhase, StackingPlan};
+use super::super::fragments::ClipIndex;
+use super::super::plan::{PaintEntry, PaintPhase, StackingPlan};
 use super::super::scratch::{PlanScratch, NO_PSEUDO_GROUP};
 use super::super::z_order::sort_z_index;
 use super::{PendingFragment, PlanBuilder};
@@ -20,7 +19,7 @@ impl<'a> PlanBuilder<'a> {
         &mut self,
         id: Piece,
         origin: PhysicalPoint,
-        clip: Option<ClipInfo>,
+        clip: ClipIndex,
         root_phase: PaintPhase,
         plan: &mut StackingPlan,
         scratch: &mut PlanScratch,
@@ -37,7 +36,7 @@ impl<'a> PlanBuilder<'a> {
             plan.culled_count += 1;
             return;
         }
-        let entry_clip = with_legacy_clip(clip, legacy_clip);
+        let entry_clip = with_legacy_clip(&mut scratch.state, clip, legacy_clip);
         let visible = self.is_visible(id, facts, origin, transformed, &mut scratch.state);
         let z_index = self.view.z_index(id).unwrap_or(0);
         let outline_base = scratch.outline_entries.len();
@@ -45,8 +44,7 @@ impl<'a> PlanBuilder<'a> {
             let entry = PaintEntry {
                 piece: id,
                 abs_origin: origin,
-                clip_rect: entry_clip.map(|info| info.rect),
-                clip_radii: entry_clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
+                clip_rect: scratch.state.clip_rect(entry_clip),
                 phase: root_phase,
                 z_index,
                 transformed,
@@ -141,7 +139,7 @@ impl<'a> PlanBuilder<'a> {
                 if !item.visible || self.skips_box_entry(item.id, item.phase, &mut scratch.state) {
                     continue;
                 }
-                let entry = entry_from_item(item);
+                let entry = entry_from_item(item, &scratch.state);
                 let head = self.push_paint_entry(plan, entry, scratch);
                 self.schedule_outline(&entry, head, scratch);
             }
@@ -157,7 +155,7 @@ impl<'a> PlanBuilder<'a> {
         outline_base: usize,
     ) {
         if item.visible && !self.skips_box_entry(item.id, item.phase, &mut scratch.state) {
-            let entry = entry_from_item(item);
+            let entry = entry_from_item(item, &scratch.state);
             let head = self.push_paint_entry(plan, entry, scratch);
             self.schedule_outline(&entry, head, scratch);
         }

@@ -257,9 +257,8 @@ impl Stretch {
             line.item_start = line.item_start.saturating_add(item_base);
         }
         let (start, len) = ctx.fragments.push_lines(lines);
-        if let Some(fragment) = ctx.fragments.get_mut(frag) {
-            fragment.set_payload(FragmentPayload::LineRange { start, len });
-        }
+        ctx.fragments
+            .set_payload_above(frag, FragmentPayload::LineRange { start, len });
     }
 
     fn move_item(&mut self, ctx: &mut LayoutCtx<'_>, item: &mut LineItem, (from, to): (f32, f32)) {

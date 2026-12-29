@@ -12,7 +12,8 @@ use crate::{border_image, effects_replaced, style_extract};
 
 use super::super::buckets::{push_stacking_item, ContextBuckets, ContextItem};
 use super::super::clip::{rect_is_empty, with_legacy_clip};
-use super::super::plan::{ClipInfo, PaintPhase, StackingPlan};
+use super::super::fragments::ClipIndex;
+use super::super::plan::{PaintPhase, StackingPlan};
 use super::super::scratch::{PlanScratch, CHILD_BAND_SLACK, NO_PSEUDO_GROUP};
 use super::super::stylo::{compute_style_facts, FACT_ATOMIC_INLINE, FACT_REACHES_OUT};
 use super::{PendingFragment, PlanBuilder};
@@ -215,7 +216,6 @@ impl<'a> PlanBuilder<'a> {
                     transformed,
                     scratch,
                 );
-                let clip = with_legacy_clip(clip, legacy_clip);
                 let z_index = self.view.z_index(child);
                 let z = z_index.unwrap_or(0);
                 let phase = if facts.is_positioned || z_index.is_some() {
@@ -257,7 +257,7 @@ impl<'a> PlanBuilder<'a> {
                 transformed,
                 scratch,
             );
-            let clip = with_legacy_clip(clip, legacy_clip);
+            let clip = with_legacy_clip(&mut scratch.state, clip, legacy_clip);
             if !visible {
                 plan.culled_count += 1;
             }
@@ -374,7 +374,7 @@ impl<'a> PlanBuilder<'a> {
         &mut self,
         id: Piece,
         origin: PhysicalPoint,
-        clip: Option<ClipInfo>,
+        clip: ClipIndex,
         legacy_clip: Option<PhysicalRect>,
         visible: bool,
         in_fixed: bool,

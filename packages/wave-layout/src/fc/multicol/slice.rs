@@ -1793,11 +1793,9 @@ fn split_fragment_at(
         } else {
             top.border_rect.height = top_extent;
         }
-        top.set_payload(top_payload);
     }
-    if let Some(bottom) = tree.get_mut(bottom_id) {
-        bottom.set_payload(bottom_payload);
-    }
+    tree.set_payload_above(frag_id, top_payload);
+    tree.set_payload_above(bottom_id, bottom_payload);
     if matches!(bottom_payload, FragmentPayload::LineRange { .. }) {
         made.fresh.insert(bottom_id);
     }

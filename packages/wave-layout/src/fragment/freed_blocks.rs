@@ -112,6 +112,7 @@ impl FragmentTree {
             fragment.set_freed_block(true);
             self.freed_blocks.insert(id, record);
         }
+        self.marks_above(id);
         self.invalidate_child_index();
     }
 
@@ -185,6 +186,7 @@ impl FragmentTree {
             fragment.first_child = None;
             fragment.set_freed_block(true);
         }
+        self.marks_above(block);
         self.freed_blocks.insert(block, record);
         self.freed_dirty = true;
         self.invalidate_child_index();

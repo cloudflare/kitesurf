@@ -7,8 +7,7 @@ use wave_layout::geometry::{snap_to_pixel, PhysicalPoint};
 use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded};
 
-use super::super::fragments::FragmentState;
-use super::super::plan::ClipInfo;
+use super::super::fragments::{ClipIndex, FragmentState};
 use super::super::scratch::PlanScratch;
 use super::{PendingFragment, PlanBuilder};
 
@@ -83,7 +82,7 @@ impl<'a> PlanBuilder<'a> {
         pending: &PendingFragment,
         child: Piece,
         facts: PieceFacts,
-    ) -> (PhysicalPoint, Option<ClipInfo>, bool) {
+    ) -> (PhysicalPoint, ClipIndex, bool) {
         let sticky = if facts.is_sticky || facts.is_anchored {
             self.view.sticky_offset(child, self.scroll)
         } else {

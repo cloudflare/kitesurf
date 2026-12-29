@@ -5,18 +5,18 @@
 //! Context items and the buckets that hold them per stacking phase.
 use std::cmp::Ordering;
 
-use crate::borders_shadows::CornerRadius;
 use wave_layout::geometry::PhysicalPoint;
 use wave_layout::view::Piece;
 
-use super::plan::{ClipInfo, PaintEntry, PaintPhase};
+use super::fragments::{ClipIndex, FragmentState};
+use super::plan::{PaintEntry, PaintPhase};
 use super::scratch::trim_vec;
 
 #[derive(Clone, Copy)]
 pub(super) struct ContextItem {
     pub(super) id: Piece,
     pub(super) origin: PhysicalPoint,
-    pub(super) clip: Option<ClipInfo>,
+    pub(super) clip: ClipIndex,
     pub(super) z_index: i32,
     pub(super) phase: PaintPhase,
     pub(super) is_stacking_context: bool,
@@ -60,12 +60,11 @@ impl ContextBuckets {
     }
 }
 
-pub(super) fn entry_from_item(item: ContextItem) -> PaintEntry {
+pub(super) fn entry_from_item(item: ContextItem, state: &FragmentState) -> PaintEntry {
     PaintEntry {
         piece: item.id,
         abs_origin: item.origin,
-        clip_rect: item.clip.map(|info| info.rect),
-        clip_radii: item.clip.map_or([CornerRadius::ZERO; 4], |info| info.radii),
+        clip_rect: state.clip_rect(item.clip),
         phase: item.phase,
         z_index: item.z_index,
         transformed: item.transformed,

@@ -1,7 +1,8 @@
 use super::{BoxId, FragmentId, LayoutCacheEntry, LayoutEngine};
 use crate::box_tree::BoxKind;
 use crate::evict::{ReshapeCandidate, BAND_MIN_ENTRIES, BAND_QUERY_MIN};
-use crate::fragment::{Fragment, FragmentPayload};
+use crate::fc::{CACHE_FLAG_EVICTED, CACHE_FLAG_SHAPED};
+use crate::fragment::{Fragment, FragmentPayload, SubtreeFlags};
 use crate::geometry::PhysicalRect;
 use crate::query;
 use crate::style_extract::PositionKind;
@@ -1587,6 +1588,115 @@ fn evicted_descendant_entering_band_invalidates_cached_subtree() {
         engine.fragments().get(p_frag).expect("p frag").payload(),
         FragmentPayload::LineRange { .. }
     ));
+}
+
+fn nested_page(depth: usize, inner: &str) -> String {
+    format!(
+        "<!doctype html><style>body{{margin:0}}</style><div id='outer'>{}{}{}",
+        "<div>".repeat(depth),
+        inner,
+        "</div>".repeat(depth + 1)
+    )
+}
+
+fn nested_visits(depth: usize, count: usize) -> usize {
+    let rows = "<div style='height:4px'></div>".repeat(count);
+    let html = nested_page(depth, &rows);
+    let mut doc = Document::from_html(&html);
+    doc.resolve_styles();
+    let mut text = TextContext::new();
+    let mut engine = LayoutEngine::new();
+    crate::fragment_visits::during(|| {
+        let _ = engine.layout_document(&doc, &mut text);
+    })
+    .visited
+}
+
+#[test]
+fn caching_a_nested_block_visits_only_its_own_children() {
+    let [few, many] = [10, 20].map(|count| nested_visits(40, count));
+    assert!(many <= few + 40, "{few} -> {many}");
+}
+
+fn outer_flags(html: &str) -> u32 {
+    let mut doc = Document::from_html(html);
+    doc.resolve_styles();
+    let mut text = TextContext::new();
+    let mut engine = LayoutEngine::new();
+    let _ = engine.layout_document(&doc, &mut text);
+    let node = node_id(&doc, "outer");
+    let id = engine.fragments().fragments_for_node(node)[0];
+    let box_id = engine.fragments().get(id).expect("outer fragment").box_id;
+    engine
+        .cache
+        .layout_of(box_id, id)
+        .expect("outer entry")
+        .flags
+}
+
+#[test]
+fn deep_sticky_and_evicted_text_reach_the_outer_cache_entry() {
+    let sticky = nested_page(40, "<div style='position:sticky;top:0'>s</div>");
+    assert!(outer_flags(&sticky) & SubtreeFlags::CONTAINS_STICKY != 0);
+    let evicted = format!(
+        "<!doctype html><style>body{{margin:0}} #spacer{{height:3500px}} #outer{{margin-top:-1600px;height:1000px}}</style>\
+         <div id='spacer'></div><div id='outer'>{}<div style='height:600px'></div><p style='margin:0;height:20px'>hello visible text</p>{}</div>",
+        "<div>".repeat(40),
+        "</div>".repeat(40)
+    );
+    assert!(outer_flags(&evicted) & CACHE_FLAG_EVICTED != 0);
+}
+
+fn outer_walk(html: &str) -> u32 {
+    let (doc, engine) = layout_html(html);
+    let node = node_id(&doc, "outer");
+    let id = engine.fragments().fragments_for_node(node)[0];
+    let tree = engine.fragments();
+    let box_id = tree.get(id).expect("outer fragment").box_id;
+    let entry = engine.cache.layout_of(box_id, id).expect("outer entry");
+    let (mut walk, mut stack) = (0, vec![id]);
+    while let Some(at) = stack.pop() {
+        let Some(fragment) = tree.get(at) else {
+            continue;
+        };
+        walk |= match fragment.payload() {
+            FragmentPayload::EvictedInline { .. } => CACHE_FLAG_EVICTED,
+            FragmentPayload::LineRange { .. } => CACHE_FLAG_SHAPED,
+            FragmentPayload::Sticky(_) => SubtreeFlags::CONTAINS_STICKY,
+            _ => 0,
+        };
+        if fragment.is_freed_block() {
+            walk |= CACHE_FLAG_EVICTED;
+        }
+        stack.extend(tree.children(at));
+    }
+    let mask = CACHE_FLAG_EVICTED | CACHE_FLAG_SHAPED | SubtreeFlags::CONTAINS_STICKY;
+    assert_eq!(entry.flags & mask, walk);
+    walk
+}
+
+#[test]
+fn table_cell_marks_reach_the_outer_cache_entry() {
+    let sticky = nested_page(
+        2,
+        "<table><tr><td><div style='position:sticky;top:0'>s</div></td></tr></table>",
+    );
+    assert!(outer_walk(&sticky) & SubtreeFlags::CONTAINS_STICKY != 0);
+    let evicted = format!(
+        "<!doctype html><style>body{{margin:0}} #spacer{{height:3500px}} #outer{{margin-top:-1600px;height:1000px}}</style>\
+         <div id='spacer'></div><div id='outer'>{}{}{}</div>",
+        "<div>".repeat(2),
+        "<table><tr><td><div style='height:600px'></div><p style='margin:0;height:20px'>hello visible text</p></td></tr></table>",
+        "</div>".repeat(3)
+    );
+    assert!(outer_walk(&evicted) & CACHE_FLAG_EVICTED != 0);
+}
+
+#[test]
+fn out_of_flow_text_reaches_the_outer_cache_entry() {
+    let html = "<!doctype html><style>body{margin:0}</style><div id='outer'><div><div style='position:relative'>\
+        <div style='position:absolute;top:0'>hello visible text</div></div></div></div>";
+    assert!(outer_walk(html) & CACHE_FLAG_SHAPED != 0);
 }
 
 #[test]

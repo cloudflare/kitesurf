@@ -1348,9 +1348,10 @@ pub fn record_sticky_constraint_in(
     preserve_sticky_inline_payload(ctx, frag_id, box_id);
     let idx = ctx.fragments.push_sticky(constraint);
     if let Some(fragment) = ctx.fragments.get_mut(frag_id) {
-        fragment.set_payload(FragmentPayload::Sticky(idx));
         fragment.set_positioned(true);
     }
+    ctx.fragments
+        .set_payload_above(frag_id, FragmentPayload::Sticky(idx));
 }
 
 /// Resolve the insets of a sticky box against its scrollports. It reads the fragments around the

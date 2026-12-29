@@ -78,6 +78,9 @@ pub(super) struct FragmentState {
 /// The innermost frame around a fragment, as an index into `frame_nodes`.
 pub(super) type FrameHead = Option<u32>;
 
+/// 1-based index into `clip_infos`, or 0 for no clip.
+pub(super) type ClipIndex = u32;
+
 impl FragmentState {
     pub(super) fn begin(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -172,12 +175,6 @@ impl FragmentState {
         (slot.flags & ORIGIN_SET != 0).then_some(slot.origin)
     }
 
-    pub(super) fn record_origin(&mut self, id: Piece, origin: PhysicalPoint) {
-        if self.origin(id).is_none() {
-            self.set_origin(id, origin);
-        }
-    }
-
     pub(super) fn set_origin(&mut self, id: Piece, origin: PhysicalPoint) {
         if let Some(slot) = self.slot(id) {
             slot.origin = origin;
@@ -185,23 +182,68 @@ impl FragmentState {
         }
     }
 
-    pub(super) fn clip_info(&self, id: Piece) -> Option<ClipInfo> {
-        let slot = self.get(id)?.clip_info;
-        if slot == 0 {
-            return None;
+    pub(super) fn record_fragment(
+        &mut self,
+        id: Piece,
+        origin: PhysicalPoint,
+        clip_parent: Option<Piece>,
+        flags: (bool, bool),
+    ) {
+        if let Some(slot) = self.slot(id) {
+            if slot.flags & ORIGIN_SET == 0 {
+                slot.origin = origin;
+            }
+            slot.flags = ORIGIN_SET | FLAG_RECORDED | u8::from(flags.0) | (u8::from(flags.1) << 1);
+            slot.clip_parent = clip_parent;
         }
-        self.clip_infos.get((slot - 1) as usize).copied()
     }
 
-    pub(super) fn set_clip_info(&mut self, id: Piece, info: ClipInfo) {
-        if self.get(id).is_some_and(|slot| slot.clip_info != 0) {
-            return;
+    pub(super) fn clip_at(&self, index: ClipIndex) -> Option<ClipInfo> {
+        if index == 0 {
+            return None;
         }
+        self.clip_infos.get((index - 1) as usize).copied()
+    }
+
+    pub(super) fn clip_rect(&self, index: ClipIndex) -> Option<PhysicalRect> {
+        self.clip_at(index).map(|info| info.rect)
+    }
+
+    pub(super) fn clip_index(&self, id: Piece) -> ClipIndex {
+        self.get(id).map_or(0, |slot| slot.clip_info)
+    }
+
+    pub(super) fn push_clip(&mut self, info: ClipInfo) -> ClipIndex {
         self.clip_infos.push(info);
-        let slot_index = self.clip_infos.len() as u32;
-        if let Some(slot) = self.slot(id) {
-            slot.clip_info = slot_index;
+        self.clip_infos.len() as u32
+    }
+
+    pub(super) fn intersect_clips(&mut self, outer: ClipIndex, inner: ClipIndex) -> ClipIndex {
+        if outer == 0 {
+            return inner;
         }
+        if inner == 0 {
+            return outer;
+        }
+        let (Some(a), Some(b)) = (self.clip_at(outer), self.clip_at(inner)) else {
+            return outer;
+        };
+        self.push_clip(a.intersect(b))
+    }
+
+    pub(super) fn set_clip_info(&mut self, id: Piece, info: ClipInfo) -> ClipIndex {
+        let index = self.clip_infos.len() as u32 + 1;
+        self.clip_infos.push(info);
+        let Some(slot) = self.slot(id) else {
+            return index;
+        };
+        let existing = slot.clip_info;
+        if existing != 0 {
+            self.clip_infos.pop();
+            return existing;
+        }
+        slot.clip_info = index;
+        index
     }
 
     pub(super) fn legacy_clip_state(&self, id: Piece) -> u8 {
@@ -232,25 +274,12 @@ impl FragmentState {
         self.get(id).and_then(|slot| slot.clip_parent)
     }
 
-    pub(super) fn set_clip_parent(&mut self, id: Piece, parent: Option<Piece>) {
-        if let Some(slot) = self.slot(id) {
-            slot.clip_parent = parent;
-        }
-    }
-
     pub(super) fn flags(&self, id: Piece) -> Option<(bool, bool)> {
         let raw = self.get(id)?.flags;
         if raw & FLAG_RECORDED == 0 {
             return None;
         }
         Some((raw & 1 != 0, raw & 2 != 0))
-    }
-
-    pub(super) fn set_flags(&mut self, id: Piece, flags: (bool, bool)) {
-        let raw = FLAG_RECORDED | u8::from(flags.0) | (u8::from(flags.1) << 1);
-        if let Some(slot) = self.slot(id) {
-            slot.flags = (slot.flags & ORIGIN_SET) | raw;
-        }
     }
 
     pub(super) fn style_facts(&self, id: Piece) -> Option<u16> {

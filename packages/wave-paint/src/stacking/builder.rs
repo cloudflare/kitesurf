@@ -11,8 +11,7 @@ use wave_layout::view::{LayoutView, Piece};
 use crate::borders_shadows::CornerRadius;
 use crate::box_styles::BoxStyles;
 
-use super::fragments::FrameSpec;
-use super::plan::ClipInfo;
+use super::fragments::{ClipIndex, FrameSpec};
 use super::scratch::PlanScratch;
 use super::style_cache::PlanStyleCache;
 
@@ -35,7 +34,7 @@ pub(super) struct PendingFragment {
     parent_origin: PhysicalPoint,
     parent_scroll: PhysicalPoint,
     /// Clip that every child of the parent receives, already intersected with the parent's own.
-    parent_clip: Option<ClipInfo>,
+    parent_clip: ClipIndex,
     clip_ancestor: Option<Piece>,
     ancestor_in_fixed: bool,
     ancestor_transformed: bool,
@@ -117,8 +116,8 @@ impl<'a> PlanBuilder<'a> {
         transformed: bool,
         scratch: &mut PlanScratch,
     ) {
-        scratch.state.record_origin(id, origin);
-        scratch.state.set_clip_parent(id, clip_ancestor);
-        scratch.state.set_flags(id, (in_fixed, transformed));
+        scratch
+            .state
+            .record_fragment(id, origin, clip_ancestor, (in_fixed, transformed));
     }
 }

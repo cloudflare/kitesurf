@@ -9,7 +9,7 @@ use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wave_layout::view::{Piece, Rounded};
 
 use super::super::clip::{absolute_padding_rect, legacy_clip_info, open_unclipped_axes};
-use super::super::fragments::{FragmentState, LEGACY_ABSENT, LEGACY_PRESENT};
+use super::super::fragments::{ClipIndex, FragmentState, LEGACY_ABSENT, LEGACY_PRESENT};
 use super::super::plan::ClipInfo;
 use super::super::scratch::PlanScratch;
 use super::super::stylo::{FACT_ABS_CLIP, FACT_CLIPS_X, FACT_CLIPS_Y, FACT_STYLE_PRESENT};
@@ -112,17 +112,17 @@ impl<'a> PlanBuilder<'a> {
         id: Piece,
         origin: PhysicalPoint,
         scratch: &mut PlanScratch,
-    ) -> ClipInfo {
-        if let Some(info) = scratch.state.clip_info(id) {
-            return info;
+    ) -> ClipIndex {
+        let existing = scratch.state.clip_index(id);
+        if existing != 0 {
+            return existing;
         }
         let Some(padding_rect) = absolute_padding_rect(self.view, id, origin) else {
             let info = ClipInfo {
                 rect: PhysicalRect::default(),
                 radii: (self.clip_radii)(id),
             };
-            scratch.state.set_clip_info(id, info);
-            return info;
+            return scratch.state.set_clip_info(id, info);
         };
         let overflow = if self.view.clips_overflow(id) {
             let rect = open_unclipped_axes(
@@ -148,17 +148,16 @@ impl<'a> PlanBuilder<'a> {
                 radii: (self.clip_radii)(id),
             },
         };
-        scratch.state.set_clip_info(id, info);
-        info
+        scratch.state.set_clip_info(id, info)
     }
 
     pub(super) fn foreground_clip(
         &mut self,
-        clip: Option<ClipInfo>,
+        clip: ClipIndex,
         id: Piece,
         origin: PhysicalPoint,
         scratch: &mut PlanScratch,
-    ) -> Option<ClipInfo> {
+    ) -> ClipIndex {
         if self.view.border_box(id).is_none() {
             return clip;
         }
@@ -168,10 +167,7 @@ impl<'a> PlanBuilder<'a> {
             return clip;
         }
         let own = self.clip_info_for(id, origin, scratch);
-        Some(match clip {
-            Some(outer) => outer.intersect(own),
-            None => own,
-        })
+        scratch.state.intersect_clips(clip, own)
     }
 
     pub(super) fn children_clip(
@@ -179,17 +175,14 @@ impl<'a> PlanBuilder<'a> {
         id: Piece,
         clips_overflow: bool,
         origin: PhysicalPoint,
-        clip: Option<ClipInfo>,
+        clip: ClipIndex,
         legacy_clip: Option<PhysicalRect>,
         scratch: &mut PlanScratch,
-    ) -> Option<ClipInfo> {
+    ) -> ClipIndex {
         if !clips_overflow && legacy_clip.is_none() {
             return clip;
         }
         let own = self.clip_info_for(id, origin, scratch);
-        Some(match clip {
-            Some(outer) => outer.intersect(own),
-            None => own,
-        })
+        scratch.state.intersect_clips(clip, own)
     }
 }

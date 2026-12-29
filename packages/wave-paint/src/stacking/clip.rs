@@ -8,6 +8,7 @@ use wave_layout::view::{LayoutView, Piece, Rounded};
 
 use crate::borders_shadows::CornerRadius;
 
+use super::fragments::{ClipIndex, FragmentState};
 use super::plan::ClipInfo;
 use super::scratch::{CORNER_EPSILON, UNCLIPPED_REACH};
 
@@ -92,17 +93,18 @@ pub(super) fn legacy_clip_info(rect: PhysicalRect) -> ClipInfo {
 }
 
 pub(super) fn with_legacy_clip(
-    clip: Option<ClipInfo>,
+    state: &mut FragmentState,
+    clip: ClipIndex,
     legacy: Option<PhysicalRect>,
-) -> Option<ClipInfo> {
+) -> ClipIndex {
     let Some(rect) = legacy else {
         return clip;
     };
     let legacy = legacy_clip_info(rect);
-    Some(match clip {
-        Some(outer) => outer.intersect(legacy),
-        None => legacy,
-    })
+    let Some(outer) = state.clip_at(clip) else {
+        return state.push_clip(legacy);
+    };
+    state.push_clip(outer.intersect(legacy))
 }
 
 pub(super) fn open_unclipped_axes(mut rect: PhysicalRect, axes: (bool, bool)) -> PhysicalRect {

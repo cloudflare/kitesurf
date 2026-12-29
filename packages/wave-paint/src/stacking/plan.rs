@@ -31,14 +31,13 @@ pub struct PaintEntry {
     pub piece: Piece,
     pub abs_origin: PhysicalPoint,
     pub clip_rect: Option<PhysicalRect>,
-    pub clip_radii: [CornerRadius; 4],
     pub phase: PaintPhase,
     pub z_index: i32,
     pub transformed: bool,
 }
 
 /// Effective clip inherited from overflow-clipping ancestors.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClipInfo {
     pub rect: PhysicalRect,
     pub radii: [CornerRadius; 4],

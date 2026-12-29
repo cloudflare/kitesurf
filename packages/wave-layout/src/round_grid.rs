@@ -56,9 +56,7 @@ impl RoundBackup {
             }
         }
         for (&id, backup) in &self.cells {
-            if let Some(fragment) = tree.get_mut(id) {
-                fragment.set_payload(backup.payload);
-            }
+            tree.set_payload_above(id, backup.payload);
             tree.set_border(id, backup.border);
             tree.set_padding(id, backup.padding);
         }
@@ -240,9 +238,7 @@ fn shift_fragment_lines(tree: &mut FragmentTree, id: FragmentId, dx: f32, dy: f3
         shifted_lines.push(shifted);
     }
     let (start, len) = tree.push_lines(shifted_lines);
-    if let Some(fragment) = tree.get_mut(id) {
-        fragment.set_payload(FragmentPayload::LineRange { start, len });
-    }
+    tree.set_payload_above(id, FragmentPayload::LineRange { start, len });
 }
 
 fn apply_cell_grid(

@@ -39,7 +39,6 @@ impl<'a> LayoutCtx<'a> {
             last_block_is_solid: false,
             has_cell_rows: false,
             inline_scratch: None,
-            flag_scratch: Vec::new(),
             flex_scratch_pool: Vec::new(),
             table_scratch_pool: Vec::new(),
             cell_scratch_pool: Vec::new(),

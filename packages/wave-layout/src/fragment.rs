@@ -251,6 +251,11 @@ const FLAG_ANCHORED: u32 = 1 << 23;
 const FLAG_SLICED: u32 = 1 << 24;
 /// A plain block whose children were freed and can be laid out again in its space.
 const FLAG_FREED_BLOCK: u32 = 1 << 25;
+/// What a fragment's subtree holds, summed when the fragment finishes.
+pub(crate) const SUBTREE_EVICTED: u32 = 1 << 26;
+pub(crate) const SUBTREE_SHAPED: u32 = 1 << 27;
+pub(crate) const SUBTREE_STICKY: u32 = 1 << 28;
+const SUBTREE_MARKS: u32 = SUBTREE_EVICTED | SUBTREE_SHAPED | SUBTREE_STICKY;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -531,7 +536,17 @@ impl Fragment {
 
     #[inline]
     pub(crate) fn set_freed_block(&mut self, value: bool) {
+        self.flags |= if value { SUBTREE_EVICTED } else { 0 };
         self.set_flag(FLAG_FREED_BLOCK, value);
+    }
+    pub(crate) fn subtree_marks(&self) -> u32 {
+        self.flags & SUBTREE_MARKS
+    }
+    pub(crate) fn add_subtree_marks(&mut self, marks: u32) {
+        self.flags |= marks & SUBTREE_MARKS;
+    }
+    pub(crate) fn remove_subtree_marks(&mut self, marks: u32) {
+        self.flags &= !(marks & SUBTREE_MARKS);
     }
 
     /// Record the axes whose auto insets and margins resolve to zero: bit 0 horizontal.
@@ -587,15 +602,18 @@ impl Fragment {
             FragmentPayload::LineRange { start, len } => {
                 self.payload_a = start;
                 self.payload_b = len;
+                self.flags |= SUBTREE_SHAPED;
                 PAYLOAD_LINE_RANGE
             }
             FragmentPayload::EvictedInline { line_count } => {
                 self.payload_a = line_count;
                 self.payload_b = text_count;
+                self.flags |= SUBTREE_EVICTED;
                 PAYLOAD_EVICTED_INLINE
             }
             FragmentPayload::Sticky(index) => {
                 self.payload_a = index;
+                self.flags |= SUBTREE_STICKY;
                 PAYLOAD_STICKY
             }
             FragmentPayload::Grid(index) => {
@@ -1684,6 +1702,34 @@ impl FragmentTree {
         letters.filter_map(|&id| self.current(id)).find(is_beside)
     }
 
+    /// Add `marks` to the ancestors of `id`, stopping where they already have them.
+    pub(crate) fn add_subtree_marks_above(&mut self, id: FragmentId, marks: u32) {
+        let mut current = self.get(id).and_then(|f| f.parent);
+        while let Some(f) = current.and_then(|id| self.get_mut(id)) {
+            if f.subtree_marks() & marks == marks {
+                break;
+            }
+            f.add_subtree_marks(marks);
+            current = f.parent;
+        }
+    }
+
+    /// Add the marks that `id` holds to its ancestors, stopping where they have them.
+    pub(crate) fn marks_above(&mut self, id: FragmentId) {
+        let marks = self.get(id).map_or(0, |f| f.subtree_marks());
+        if marks != 0 {
+            self.add_subtree_marks_above(id, marks);
+        }
+    }
+
+    /// Set the payload of `id` and add the marks it gives to its ancestors.
+    pub(crate) fn set_payload_above(&mut self, id: FragmentId, payload: FragmentPayload) {
+        if let Some(fragment) = self.get_mut(id) {
+            fragment.set_payload(payload);
+        }
+        self.marks_above(id);
+    }
+
     pub(crate) fn keep_pending(&mut self, id: FragmentId, pending: Vec<OofCandidate>) {
         self.pending_oofs.insert(id, pending);
     }
@@ -1795,22 +1841,35 @@ impl FragmentTree {
             slot.first_baseline = new.first_baseline;
             slot.last_baseline = new.last_baseline;
             slot.set_baseline_in_children(new.baseline_in_children());
+            let was_sticky = matches!(old.payload(), FragmentPayload::Sticky(_));
+            slot.remove_subtree_marks(SUBTREE_MARKS);
             // A sticky box has its constraint here and not its text. The old one is right, since
             // the container of the new one was not there to resolve it against.
-            if !matches!(old.payload(), FragmentPayload::Sticky(_)) {
+            if was_sticky {
+                slot.add_subtree_marks(SUBTREE_STICKY);
+            } else {
                 slot.set_payload(new.payload());
             }
+            slot.add_subtree_marks(new.subtree_marks());
         }
+        self.add_subtree_marks_above(old_id, new.subtree_marks());
         self.set_ink_overflow(old_id, ink);
         self.set_scroll_overflow(old_id, scroll);
-        self.note_paint_stale([old_id].into_iter());
+        let became_sticky = matches!(new.payload(), FragmentPayload::Sticky(_))
+            && !matches!(old.payload(), FragmentPayload::Sticky(_));
+        if became_sticky || ink.y != old_ink.y || ink.height != old_ink.height {
+            // The bands that paint keeps for its ancestors are wrong too.
+            self.paint_stale = None;
+        } else {
+            self.note_paint_stale([old_id].into_iter());
+        }
         // Only its own child spans went stale, unless its band grew and its ancestors' too.
         if had_children && ink == old_ink {
             if let Some(index) = self.child_index.get_mut() {
                 index.forget_one(old_id);
             }
         } else if had_children {
-            self.child_index = std::cell::OnceCell::new();
+            self.invalidate_child_index();
         }
         let mut child = self.get(old_id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
@@ -1818,6 +1877,7 @@ impl FragmentTree {
             if let Some(c) = self.get_mut(child_id) {
                 c.parent = Some(old_id);
             }
+            self.marks_above(child_id);
             child = next;
         }
         self.unregister_node(new.node_id, new_id);
@@ -1931,6 +1991,7 @@ impl FragmentTree {
                 parent_fragment.first_child = Some(child);
             }
         }
+        self.marks_above(child);
         Some(child)
     }
     /// Link `child` at the end of the children of `parent`. A caller that appends many children
@@ -1976,6 +2037,7 @@ impl FragmentTree {
         if let Some(parent_fragment) = self.get_mut(parent) {
             parent_fragment.first_child = Some(child);
         }
+        self.marks_above(child);
     }
     #[inline]
     pub fn get(&self, id: FragmentId) -> Option<&Fragment> {
@@ -2052,12 +2114,22 @@ impl FragmentTree {
         }
     }
 
-    /// Write the rounded rect of `id`.
+    /// Write the rounded rect of `id`. A changed fragment that also moved gives its parent a new
+    /// band, so paint cannot keep its index.
     pub(crate) fn place_rounded(&mut self, id: FragmentId, rect: PhysicalRect) -> bool {
         let Some(fragment) = self.get_mut(id) else {
             return false;
         };
-        fragment.border_rect = rect;
+        let old = std::mem::replace(&mut fragment.border_rect, rect);
+        let has_new_band = old.y != rect.y || old.height != rect.height;
+        if has_new_band
+            && self
+                .paint_stale
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&id))
+        {
+            self.paint_stale = None;
+        }
         true
     }
 

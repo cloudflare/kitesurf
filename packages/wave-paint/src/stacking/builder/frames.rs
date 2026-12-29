@@ -376,7 +376,8 @@ impl<'a> PlanBuilder<'a> {
             }
             FrameSpec::Clip(fragment_id) => {
                 let origin = self.origin_for(fragment_id, scratch);
-                let info = self.clip_info_for(fragment_id, origin, scratch);
+                let index = self.clip_info_for(fragment_id, origin, scratch);
+                let info = scratch.state.clip_at(index).unwrap_or_default();
                 ScopeMarkerKind::BeginClip {
                     piece: fragment_id,
                     rect: info.rect,
@@ -388,7 +389,10 @@ impl<'a> PlanBuilder<'a> {
                 let legacy = self.legacy_clip_for(fragment_id, origin, scratch);
                 let rect = match legacy {
                     Some(rect) => rect,
-                    None => self.clip_info_for(fragment_id, origin, scratch).rect,
+                    None => {
+                        let index = self.clip_info_for(fragment_id, origin, scratch);
+                        scratch.state.clip_rect(index).unwrap_or_default()
+                    }
                 };
                 ScopeMarkerKind::BeginClip {
                     piece: fragment_id,

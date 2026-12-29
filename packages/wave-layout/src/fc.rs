@@ -99,7 +99,6 @@ pub struct LayoutCtx<'a> {
     pub last_block_is_solid: bool,
     pub(crate) has_cell_rows: bool,
     pub(crate) inline_scratch: Option<Box<inline::InlineScratch>>,
-    flag_scratch: Vec<FragmentId>,
     flex_scratch_pool: Vec<flex::FlexScratch>,
     table_scratch_pool: Vec<table::TableScratch>,
     cell_scratch_pool: Vec<table::CellScratch>,

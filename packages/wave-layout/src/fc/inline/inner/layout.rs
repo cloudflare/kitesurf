@@ -1223,6 +1223,7 @@ pub fn layout_inline(
         if let Some(piece_fragment) = ctx.fragments.get_mut(piece) {
             piece_fragment.parent = Some(fragment);
         }
+        ctx.fragments.marks_above(piece);
     }
     if ctx.boxes.has_ruby() {
         if let Some(gap) = s

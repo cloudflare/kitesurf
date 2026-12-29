@@ -114,6 +114,10 @@ impl LayoutEngine {
         let id = self.cache.last_fragment(block);
         let entry = id.and_then(|id| self.cache.layout_of(block, id));
         let flags = entry.map_or(0, |entry| entry.flags & KEPT_FLAGS);
+        if let Some(id) = id {
+            let marks = self.fragments.get(id).map_or(0, |f| f.subtree_marks());
+            self.fragments.add_subtree_marks_above(id, marks);
+        }
         let around: Vec<BoxId> = self.boxes_around(block).skip(1).collect();
         for id in around {
             self.cache.add_flags(id, flags);

@@ -4,7 +4,9 @@ use super::measure_cache::Question;
 use super::{given_height, stack_is_low, LayoutCtx};
 use crate::box_tree::{BoxKind, BoxNode, StyleId};
 use crate::context::{ConstraintSpace, OuterHeights};
-use crate::fragment::{FragmentPayload, FragmentTree, SubtreeFlags};
+use crate::fragment::{
+    FragmentPayload, FragmentTree, SubtreeFlags, SUBTREE_EVICTED, SUBTREE_SHAPED, SUBTREE_STICKY,
+};
 use crate::geometry::IntrinsicSizes;
 use crate::round_grid::LAYOUT_UNIT;
 use crate::{BoxId, FragmentId, LayoutCacheEntry};
@@ -318,29 +320,15 @@ impl<'a> LayoutCtx<'a> {
     /// the exclusions around it, which the caller knows. This also keeps the boxes that wait.
     pub(super) fn subtree_flags(&mut self, root: FragmentId) -> u32 {
         self.keep_pending(root);
-        let mut flags = 0u32;
-        self.flag_scratch.clear();
-        self.flag_scratch.push(root);
-        while let Some(id) = self.flag_scratch.pop() {
-            #[cfg(test)]
-            crate::fragment_visits::visit();
-            let Some(fragment) = self.fragments.get(id) else {
-                continue;
-            };
-            match fragment.payload() {
-                FragmentPayload::EvictedInline { .. } => flags |= CACHE_FLAG_EVICTED,
-                FragmentPayload::LineRange { .. } => flags |= CACHE_FLAG_SHAPED,
-                FragmentPayload::Sticky(_) => flags |= SubtreeFlags::CONTAINS_STICKY,
-                _ => {}
-            }
-            if fragment.is_freed_block() {
-                flags |= CACHE_FLAG_EVICTED;
-            }
-            for child_id in self.fragments.children(id) {
-                self.flag_scratch.push(child_id);
-            }
-        }
-        flags
+        let marks = self.fragments.get(root).map_or(0, |f| f.subtree_marks());
+        let bits = [
+            (SUBTREE_EVICTED, CACHE_FLAG_EVICTED),
+            (SUBTREE_SHAPED, CACHE_FLAG_SHAPED),
+            (SUBTREE_STICKY, SubtreeFlags::CONTAINS_STICKY),
+        ];
+        bits.into_iter()
+            .filter(|&(mark, _)| marks & mark != 0)
+            .fold(0, |flags, (_, bit)| flags | bit)
     }
 }
 

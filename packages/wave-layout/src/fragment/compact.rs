@@ -178,9 +178,7 @@ impl FragmentTree {
         for (node, rect) in pieces {
             self.add_stand_in(id, text.box_id, node, rect);
         }
-        if let Some(text) = self.get_mut(id) {
-            text.set_payload(payload);
-        }
+        self.set_payload_above(id, payload);
         self.has_evicted = true;
         self.line_epoch = self.line_epoch.wrapping_add(1);
         payload
@@ -191,6 +189,7 @@ impl FragmentTree {
         if let Some(piece) = self.get_mut(piece) {
             piece.parent = Some(text);
         }
+        self.marks_above(piece);
     }
 
     /// Keep the lines of `id` that reach `band` and the first and last ones, so its first line
@@ -243,12 +242,13 @@ impl FragmentTree {
             write += 1;
         }
         let new_len = u32::try_from(write).ok()?;
-        if let Some(fragment) = self.get_mut(id) {
-            fragment.set_payload(FragmentPayload::LineRange {
+        self.set_payload_above(
+            id,
+            FragmentPayload::LineRange {
                 start,
                 len: new_len,
-            });
-        }
+            },
+        );
         self.line_epoch = self.line_epoch.wrapping_add(1);
         Some(PartialLines {
             keep_top: band.0,
@@ -522,9 +522,7 @@ impl FragmentTree {
                 continue;
             };
             let new = self.copy_lines_to(old, &mut moved);
-            if let Some(fragment) = self.get_mut(id) {
-                fragment.set_payload(new);
-            }
+            self.set_payload_above(id, new);
             // Rounding to a grid of cells can have moved the lines. It then keeps both, and the
             // next pass starts from the old ones.
             if let Some(unrounded) = backup.payload(id) {

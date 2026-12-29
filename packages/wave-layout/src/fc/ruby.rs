@@ -1051,12 +1051,13 @@ fn synthesize_empty_base_line(
         central_baseline: false,
     };
     let (line_start, line_len) = ctx.fragments.push_lines(std::iter::once(line));
-    if let Some(fragment) = ctx.fragments.get_mut(frag) {
-        fragment.set_payload(FragmentPayload::LineRange {
+    ctx.fragments.set_payload_above(
+        frag,
+        FragmentPayload::LineRange {
             start: line_start,
             len: line_len,
-        });
-    }
+        },
+    );
 }
 
 #[cfg(test)]

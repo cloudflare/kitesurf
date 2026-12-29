@@ -148,10 +148,11 @@ impl FragmentTree {
             return;
         };
         for piece in text.pieces.iter().filter_map(|&id| src.get(id)) {
-            self.push_fragment(Fragment {
+            let new_piece = self.push_fragment(Fragment {
                 parent: Some(new_id),
                 ..*piece
             });
+            self.marks_above(new_piece);
         }
         for &node in &text.nodes {
             self.register_inline_node(node, new_id);
