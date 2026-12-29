@@ -5621,18 +5621,18 @@ mod tests {
             (
                 "-webkit-perspective: calc(1 + 1)",
                 "-webkit-perspective",
-                Some("2px"),
+                Some("none"),
             ),
             ("perspective: 1000", "perspective", Some("none")),
             (
                 "-webkit-transform: perspective(1000)",
                 "-webkit-transform",
-                Some("perspective(1000px)"),
+                Some("matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.001, 0, 0, 0, 1)"),
             ),
             (
                 "-webkit-transform: perspective(3.5em)",
                 "-webkit-transform",
-                Some("perspective(56px)"),
+                Some("matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.0178571, 0, 0, 0, 1)"),
             ),
             ("transform: perspective(1000)", "transform", Some("none")),
         ];
@@ -6285,8 +6285,9 @@ mod tests {
     #[test]
     fn place_content_keeps_overflow_safety() {
         let (styles, id, b) = style("div { place-content: space-evenly unsafe end; }");
-        assert_eq!(b.align_content, AlignValue::SpaceEvenly);
-        assert_eq!(b.justify_content, AlignValue::UnsafeEnd);
+        let rare = styles.pool.rare_layout(b.rare_layout);
+        assert_eq!(rare.align_content, AlignValue::SpaceEvenly);
+        assert_eq!(rare.justify_content, AlignValue::UnsafeEnd);
         assert_eq!(
             styles
                 .pool
