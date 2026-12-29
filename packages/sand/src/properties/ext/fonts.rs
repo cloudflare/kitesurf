@@ -192,7 +192,7 @@ fn math_depth(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> 
         }
     };
     Some(ExtValue::Integer(
-        value.clamp(i32::from(i8::MIN), i32::from(i8::MAX)),
+        value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
     ))
 }
 
@@ -428,7 +428,7 @@ fn font_width(value: ExtValue) -> Option<ExtValue> {
     let ExtValue::Percent(percent) = value else {
         return None;
     };
-    let clamped = percent.clamp(0.0, 1000.0);
+    let clamped = percent.clamp(0.0, 8191.75);
     Some(ExtValue::Percent((clamped * 64.0).round() / 64.0))
 }
 
@@ -859,6 +859,8 @@ mod tests {
             ("font-width", "semi-expanded", Some("112.5%")),
             ("font-width", "ultra-expanded", Some("200%")),
             ("font-width", "234.5%", Some("234.5%")),
+            ("font-width", "1500%", Some("1500%")),
+            ("font-width", "9000%", Some("8191.75%")),
             ("font-width", "calc(0%)", Some("0%")),
             ("font-width", "calc(-100%)", Some("0%")),
             ("font-width", "calc(100% + 100%)", Some("200%")),
@@ -876,8 +878,10 @@ mod tests {
             ("math-depth", "-3", Some("-3")),
             ("math-depth", "calc(2)", Some("2")),
             ("math-depth", "calc(1.5)", Some("2")),
-            ("math-depth", "300", Some("127")),
-            ("math-depth", "-300", Some("-128")),
+            ("math-depth", "300", Some("300")),
+            ("math-depth", "-300", Some("-300")),
+            ("math-depth", "40000", Some("32767")),
+            ("math-depth", "-40000", Some("-32768")),
             ("math-depth", "auto-add", Some("0")),
             ("math-depth", "AUTO-ADD", Some("0")),
             ("math-depth", "add(2)", Some("2")),
@@ -914,7 +918,7 @@ mod tests {
             (PropertyId::MathStyle, ExtValue::Keyword("compact")),
         ])));
         let maxed = pool.intern_ext(ExtStyle(Box::new([
-            (PropertyId::MathDepth, ExtValue::Integer(127)),
+            (PropertyId::MathDepth, ExtValue::Integer(32_767)),
             (PropertyId::MathStyle, ExtValue::Keyword("compact")),
         ])));
         let base = pool.clone();
@@ -936,8 +940,8 @@ mod tests {
             ("auto-add", Some("2")),
             ("add(3)", Some("5")),
             ("1", Some("1")),
-            ("300", Some("127")),
-            ("-300", Some("-128")),
+            ("300", Some("300")),
+            ("-300", Some("-300")),
             ("add(-5)", Some("-3")),
         ];
         for &(text, expected) in cases {
@@ -953,7 +957,7 @@ mod tests {
             render(crate::computed::ExtId(0), "add(-1)").as_deref(),
             Some("-1")
         );
-        assert_eq!(render(maxed, "auto-add").as_deref(), Some("127"));
+        assert_eq!(render(maxed, "auto-add").as_deref(), Some("32767"));
     }
 
     #[test]
