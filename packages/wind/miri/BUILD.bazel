@@ -1,0 +1,372 @@
+load("//bazel/miri:defs.bzl", "miri_test", "miri_wind_test")
+
+miri_test(
+    name = "smoke_pass",
+    edition = "2024",
+    expect_output = "test smoke_holds ... ok",
+    src = "smoke.rs",
+    test_args = [
+        "smoke_holds",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "smoke_pass_i686",
+    edition = "2024",
+    expect_output = "test smoke_holds ... ok",
+    src = "smoke.rs",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "smoke_holds",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "smoke_ub_aliasing",
+    edition = "2024",
+    expect_fail = True,
+    expect_output = "borrow stack",
+    src = "smoke.rs",
+    test_args = [
+        "smoke_ub_aliasing",
+        "--exact",
+    ],
+)
+
+miri_test(
+    name = "smoke_ub_uaf",
+    edition = "2024",
+    expect_fail = True,
+    expect_output = "dangling",
+    src = "smoke.rs",
+    test_args = [
+        "smoke_ub_uaf",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_cold_parser",
+    expect_output = "test miri_tests::miri_cold_and_parser ... ok",
+    test_args = [
+        "miri_tests::miri_cold_and_parser",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_cold_parser_i686",
+    expect_output = "test miri_tests::miri_cold_and_parser ... ok",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_cold_and_parser",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_dispatch_jumps",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::miri_dispatch_arithmetic_and_jumps",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_globals_upvalues",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::miri_globals_and_upvalues",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_elements",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::miri_elements_and_typed_arrays",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_ic",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::miri_ic_monomorphic_and_pic",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_dispatch_jumps_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_dispatch_arithmetic_and_jumps",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_globals_upvalues_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_globals_and_upvalues",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_elements_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_elements_and_typed_arrays",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_ic_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::miri_ic_monomorphic_and_pic",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_upvals",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress::upvals_alias",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_upvals_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress::upvals_alias",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_resolve_globals",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress::resolve_globals_nested",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_resolve_globals_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress::resolve_globals_nested",
+        "--exact",
+    ],
+)
+
+_BARE_VM_TESTS = [
+    "vm::tests::a_plain_run_leaves_the_cold_table_untouched",
+    "vm::tests::arithmetic_ops_and_negative_zero_behave",
+    "vm::tests::overlapping_js_call_and_return_windows",
+    "vm::tests::construct_window_supplies_new_instance_and_returns_it",
+    "vm::tests::try_catch_captures_thrown_value",
+    "vm::tests::finally_handler_rethrows_original_completion",
+    "vm::tests::upvalues_stay_open_across_calls_then_close",
+    "vm::tests::get_prop_ic_own_inline_overflow_transition_and_proto",
+    "vm::tests::array_and_string_length_ics",
+    "vm::tests::polymorphic_pic_upgrades_then_falls_back_to_megamorphic",
+    "vm::tests::host_direct_ic_call_and_element_hooks",
+    "vm::tests::elem_fast_paths_cover_packed_i32_f64_and_values",
+    "vm::tests::global_declarations_ic_and_tdz",
+    "vm::tests::for_in_enumerates_values",
+    "vm::tests::native_table_call_construct_and_collect_roots",
+    "vm::tests::vm_run_guard_restores_state_after_panic",
+]
+
+miri_wind_test(
+    name = "wind_stress_reentry",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_reentry",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_code_writes",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_code_writes",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_ic_moves",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_ic_moves",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_suspend_evict",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_mini::mini_suspend_evict",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_mini_i686",
+    expect_output = "3 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_mini::mini_reentry",
+        "miri_tests::stress_mini::mini_code_writes",
+        "miri_tests::stress_mini::mini_suspend_evict",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_ic_moves_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_mini::mini_ic_moves",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_callbacks",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_full::full_callbacks",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_callbacks_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_full::full_callbacks",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_generators",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_full::full_generators",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_generators_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_full::full_generators",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_generator_panics",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    test_args = [
+        "miri_tests::stress_full::full_generator_panics",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_generator_panics_i686",
+    expect_output = "test result: ok. 1 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = [
+        "miri_tests::stress_full::full_generator_panics",
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_vm_bare_i686",
+    expect_output = "16 passed; 0 failed",
+    target = "i686-unknown-linux-gnu",
+    test_args = _BARE_VM_TESTS + [
+        "--exact",
+    ],
+)
+
+miri_wind_test(
+    name = "wind_stress_zeal",
+    expect_output = "16 passed; 0 failed",
+    features = "annex-b,local-unicode-normalize,local-date-parse,local-number-formatters,local-uri,local-base64-hex,local-math-cold,local-disposable,gc_zeal",
+    test_args = _BARE_VM_TESTS + [
+        "--exact",
+    ],
+)
+
+test_suite(
+    name = "suite",
+    tags = ["manual"],
+    tests = [
+        ":smoke_pass",
+        ":smoke_pass_i686",
+        ":smoke_ub_aliasing",
+        ":smoke_ub_uaf",
+        ":wind_cold_parser",
+        ":wind_cold_parser_i686",
+        ":wind_dispatch_jumps",
+        ":wind_dispatch_jumps_i686",
+        ":wind_globals_upvalues",
+        ":wind_globals_upvalues_i686",
+        ":wind_elements",
+        ":wind_elements_i686",
+        ":wind_ic",
+        ":wind_ic_i686",
+        ":wind_stress_upvals",
+        ":wind_stress_upvals_i686",
+        ":wind_stress_resolve_globals",
+        ":wind_stress_resolve_globals_i686",
+        ":wind_stress_reentry",
+        ":wind_stress_code_writes",
+        ":wind_stress_ic_moves",
+        ":wind_stress_suspend_evict",
+        ":wind_stress_mini_i686",
+        ":wind_stress_ic_moves_i686",
+        ":wind_stress_callbacks",
+        ":wind_stress_callbacks_i686",
+        ":wind_stress_generator_panics",
+        ":wind_stress_generator_panics_i686",
+        ":wind_stress_generators",
+        ":wind_stress_generators_i686",
+        ":wind_vm_bare_i686",
+        ":wind_stress_zeal",
+    ],
+)

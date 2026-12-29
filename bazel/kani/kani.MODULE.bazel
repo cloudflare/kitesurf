@@ -1,0 +1,4 @@
+# Declare the lazy Kani toolchain repository in its own module fragment to minimize merge churn.
+# Bazel only fetches this repository when a manual Kani proof target is built or tested.
+kani_toolchain = use_repo_rule("//bazel/kani:repo.bzl", "kani_toolchain")
+kani_toolchain(name = "kani_linux_x86_64")
