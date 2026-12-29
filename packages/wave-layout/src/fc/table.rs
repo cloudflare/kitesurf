@@ -936,7 +936,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             cursor += cap.height + cap.margin[end];
         }
     }
-    pub(crate) fn plan_cells<'a>(&mut self, st: &'a Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan<'a>> {
+    pub(crate) fn plan_cells<'s>(&mut self, st: &'s Structure, col: Option<&Collapsed>, widths: &[f32], sx: f32) -> Vec<CellPlan<'s>> {
         let boxes = self.boxes;
         let mut laid = Vec::with_capacity(st.cells.len());
         for (cell, style) in st.cells.iter().filter_map(|c| style_of(boxes, c.box_id).map(|s| (c, s))) {
