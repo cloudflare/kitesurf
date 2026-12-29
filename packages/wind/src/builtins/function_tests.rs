@@ -1004,3 +1004,92 @@ fn bound_chunk_is_verified_and_runs_under_new() {
     }
     assert!(found > 0, "expected a verified bound chunk");
 }
+
+#[test]
+fn inline_bound_closures_call_construct_chain_mutate_and_gc() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let setup = r#"
+        function add(a, b) {
+            return this.v + (a.w ?? a) + (b ?? 0);
+        }
+        function Ctor(a, b) {
+            this.a = a;
+            this.b = b;
+        }
+        class Sub extends Ctor {}
+        var b0 = add.bind({ v: 10 });
+        var b1 = add.bind({ v: 20 }, { w: 5 });
+        b0.extra = 77;
+        b1.extra = 88;
+        b1.other = 99;
+        var c0 = add.bind({ v: 1 }).bind({ v: 9 }, 2);
+        var c1 = add.bind({ v: 1 }, 10).bind({ v: 9 }, 20);
+        var B0 = Ctor.bind(null);
+        var B1 = Ctor.bind(null, 4);
+        var indirect = Function.prototype.bind.call(add, { v: 3 }, 6);
+        var deadSum = 0;
+        for (var i = 0; i < 400; i++) {
+            deadSum += add.bind({ v: i }, { w: i }).length;
+        }
+        "ok"
+    "#;
+    assert_eq!(engine.eval_script(setup).expect("setup"), "ok");
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let check = r#"
+        [
+            b0(3, 4),
+            b0.call({ v: 999 }, 3, 4),
+            b0.apply({ v: 999 }, [3, 4]),
+            Reflect.apply(b0, { v: 999 }, [3, 4]),
+            b0.length,
+            b0.name,
+            b0.extra,
+            b1(6),
+            b1.call({ v: 999 }, 6),
+            b1.apply({ v: 999 }, [6]),
+            Reflect.apply(b1, { v: 999 }, [6]),
+            b1.length,
+            b1.name,
+            b1.extra,
+            b1.other,
+            c0(3),
+            c1(),
+            new B0(7, 8).a + ":" + new B0(7, 8).b,
+            new B1(9).a + ":" + new B1(9).b,
+            Reflect.construct(B1, [11]).a + ":" + Reflect.construct(B1, [11]).b,
+            Reflect.construct(B1, [12], Sub) instanceof Sub,
+            indirect(5),
+            deadSum,
+        ].join("|")
+    "#;
+    assert_eq!(
+        engine.eval_script(check).expect("check"),
+        "17|17|17|17|2|bound add|77|31|31|31|31|1|bound add|88|99|6|31|7:8|4:9|4:11|true|14|400"
+    );
+}
+
+#[test]
+fn inline_bound_shortcut_roots_and_accounting() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let setup = r#"
+        function add(a, b) { return this.x + a.y + b; }
+        var b0 = add.bind({ x: 10 });
+        var b1 = add.bind({ x: 20 }, { y: 5 });
+        b1.extra = { z: 7 };
+        var chained = b1.bind({ x: 99 }, 1);
+        "ok"
+    "#;
+    assert_eq!(engine.eval_script(setup).expect("setup"), "ok");
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+    let _ = engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let check = r#"
+        [b0({ y: 2 }, 3), b1(4), chained(), b1.extra.z].join("|")
+    "#;
+    assert_eq!(engine.eval_script(check).expect("check"), "15|29|26|7");
+}

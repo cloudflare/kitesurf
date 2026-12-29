@@ -949,6 +949,16 @@ fn read_packed_view_len(
 ) -> Value {
     let word3 = super::header_word(cells, id, 3);
     if ((word3 >> 16) & 0xFF) != ObjectKind::TypedArray as u64 {
+        if meta == 0
+            && ((word3 >> 16) & 0xFF) == ObjectKind::Closure as u64
+            && (word3 as u16)
+                & (crate::builtins::object::CLOSURE_META_FLAG
+                    | crate::builtins::function::FLAG_BOUND)
+                == crate::builtins::function::FLAG_BOUND
+            && super::header_word(cells, id, 0) as u32 == ShapeId::EMPTY.0
+        {
+            return Value::from_i32((word3 >> 32) as i32);
+        }
         return Value::EMPTY;
     }
     let fast = (super::header_word(cells, id, 2) >> 32) as u32;
