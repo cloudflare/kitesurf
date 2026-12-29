@@ -8,6 +8,7 @@
 
 pub mod apply;
 pub mod chunked;
+pub mod damage;
 pub mod rule_index;
 
 use rustc_hash::FxHashMap;
