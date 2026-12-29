@@ -428,7 +428,9 @@ impl LayoutEngine {
             let (Some(fragment), Some(transform)) = (tree.get(id), transform) else {
                 continue;
             };
-            let place = |local| transform_client_rect(tree, id, scroll, transform, local);
+            let own = super::own_line_scroll(tree, id, &self.scroll);
+            let shift = |r: PhysicalRect| rect(r.x - own.x, r.y - own.y, r.width, r.height);
+            let place = |local| transform_client_rect(tree, id, scroll, transform, shift(local));
             for line in tree.lines_for(fragment) {
                 let found = reader.read_line(line);
                 all.rects.extend(found.rects.into_iter().filter_map(&place));

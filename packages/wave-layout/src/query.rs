@@ -363,6 +363,31 @@ pub(crate) fn anchor_scroll_shift(
     shift
 }
 
+/// Scroll that moves the lines a fragment holds itself; the walk applies parents and root.
+pub(crate) fn own_line_scroll(
+    tree: &FragmentTree,
+    id: FragmentId,
+    scroll: &ScrollState,
+) -> PhysicalPoint {
+    let scrolls = tree.get(id).is_some_and(Fragment::clips_overflow) && tree.root() != Some(id);
+    if scrolls {
+        scroll.get(id)
+    } else {
+        PhysicalPoint::default()
+    }
+}
+
+/// Transform from the lines a fragment holds itself to the viewport, with its own scroll.
+pub(crate) fn lines_to_viewport(
+    tree: &FragmentTree,
+    id: FragmentId,
+    scroll: &ScrollState,
+) -> Option<Mat> {
+    let own = own_line_scroll(tree, id, scroll);
+    let matrix = fragment_to_viewport(tree, id, Some(scroll))?;
+    Some(mat_mul(matrix, mat_translate(-own.x, -own.y)))
+}
+
 /// Offset of a sticky fragment itself, without the sticky boxes around it.
 pub(crate) fn own_sticky_shift(
     tree: &FragmentTree,
@@ -704,6 +729,7 @@ fn collect_line_item_rect(
     item: &LineItem,
     rects: &mut Vec<PhysicalRect>,
 ) {
+    let own = own_line_scroll(tree, frag_id, scroll);
     match item {
         LineItem::TextRun {
             node_id,
@@ -712,7 +738,7 @@ fn collect_line_item_rect(
             width,
             ..
         } if *node_id == Some(node) => {
-            let local = rect(*x, *y, *width, line_height);
+            let local = rect(*x - own.x, *y - own.y, *width, line_height);
             if let Some(r) = transform_client_rect(tree, frag_id, Some(scroll), transform, local) {
                 rects.push(r);
             }
@@ -722,7 +748,8 @@ fn collect_line_item_rect(
             rect: local,
             ..
         } if *node_id == Some(node) => {
-            if let Some(r) = transform_client_rect(tree, frag_id, Some(scroll), transform, *local) {
+            let local = rect(local.x - own.x, local.y - own.y, local.width, local.height);
+            if let Some(r) = transform_client_rect(tree, frag_id, Some(scroll), transform, local) {
                 rects.push(r);
             }
         }
@@ -1676,7 +1703,7 @@ mod sticky_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fragment::{Fragment, FragmentInit, FragmentTree, StickyConstraint};
+    use crate::fragment::{Fragment, FragmentInit, FragmentTree, LineBox, StickyConstraint};
     use crate::geometry::{PhysicalEdges, PhysicalRect, PhysicalSize};
     use crate::{BoxId, FragmentId};
     use wave_dom::NodeId;
@@ -2168,6 +2195,90 @@ mod tests {
         assert_eq!(hit, Some(Some(node(2))));
         let miss = hit_test(&tree, point(10.0, 60.0), &scroll).map(|r| r.node_id);
         assert_ne!(miss, Some(Some(node(2))));
+    }
+
+    fn add_text_lines(tree: &mut FragmentTree, frag: FragmentId, lines: &[(PhysicalRect, NodeId)]) {
+        let mut boxes = Vec::new();
+        for &(rect, text) in lines {
+            let item = LineItem::TextRun {
+                node_id: Some(text),
+                generated_by: None,
+                font_id: 0,
+                font_size_px: 10.0,
+                glyph_start: 0,
+                glyph_len: 0,
+                source_start: 0,
+                source_end: 1,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                is_rtl: false,
+                is_vertical: false,
+            };
+            let (item_start, item_len) = tree.push_line_items(&[item]);
+            boxes.push(LineBox {
+                rect,
+                ascent: 8.0,
+                descent: 2.0,
+                item_start,
+                item_len,
+                ..Default::default()
+            });
+        }
+        let (start, len) = tree.push_lines(boxes);
+        edit(tree, frag).set_payload(FragmentPayload::LineRange { start, len });
+    }
+
+    #[test]
+    fn inline_lines_follow_the_scroll_of_their_scroller() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 800.0, 600.0));
+        let scroller = add(&mut tree, Some(1), rect(0.0, 0.0, 300.0, 100.0));
+        edit(&mut tree, scroller).set_clips_overflow(true);
+        tree.append_child(root, scroller);
+        tree.set_root(root);
+        let lines = [
+            (rect(0.0, 0.0, 50.0, 20.0), node(2)),
+            (rect(0.0, 150.0, 50.0, 20.0), node(3)),
+        ];
+        add_text_lines(&mut tree, scroller, &lines);
+        tree.register_inline_node(node(2), scroller);
+        tree.register_inline_node(node(3), scroller);
+        let atomic = add(&mut tree, Some(4), rect(100.0, 150.0, 40.0, 20.0));
+        tree.append_child(scroller, atomic);
+        let mut scroll = ScrollState::default();
+        scroll.set(scroller, point(0.0, 100.0));
+        let late = client_rects(&tree, node(3), &scroll);
+        assert_eq!(late, vec![rect(0.0, 50.0, 50.0, 20.0)]);
+        let hit = hit_test(&tree, point(10.0, 55.0), &scroll).and_then(|r| r.node_id);
+        assert_eq!(hit, Some(node(3)));
+        let top = hit_test(&tree, point(10.0, 5.0), &scroll).and_then(|r| r.node_id);
+        assert_eq!(top, Some(node(1)));
+        let border = absolute_border_rect(&tree, scroller, &scroll);
+        assert_eq!(border, Some(rect(0.0, 0.0, 300.0, 100.0)));
+        let moved = absolute_border_rect(&tree, atomic, &scroll);
+        assert_eq!(moved, Some(rect(100.0, 50.0, 40.0, 20.0)));
+    }
+
+    #[test]
+    fn text_rects_follow_the_scroll_of_the_inline_lines() {
+        let (doc, mut engine) = layout_html(
+            "<!doctype html><html><head><style>body{margin:0;font:20px/30px monospace}\
+             #c{width:400px;height:60px;overflow:auto}</style></head><body>\
+             <div id='c'><span id='a'>aa</span><br><span id='b'>bb</span></div></body></html>",
+        );
+        let scroller = engine.fragments().fragments_for_node(query_node(&doc, "c"))[0];
+        engine.scroll_mut().set(scroller, point(0.0, 20.0));
+        let span = query_node(&doc, "b");
+        let bounds = bounding_client_rect(engine.fragments(), span, engine.scroll());
+        assert_eq!(bounds, Some(rect(0.0, 15.0, 24.0, 20.0)));
+        let text = doc
+            .links(span)
+            .and_then(|links| links.first_child())
+            .expect("text");
+        let text_ctx = wave_text::TextContext::new();
+        let rects = engine.text_rects(&doc, &text_ctx, text, 0..2);
+        assert_eq!(rects, vec![rect(0.0, 15.0, 24.0, 20.0)]);
     }
 
     #[test]

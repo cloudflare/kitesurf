@@ -1242,6 +1242,19 @@ fn column_rule_rect(
     }
 }
 
+/// How far the content of a box has scrolled in it. The page's own scroll is applied elsewhere.
+fn content_scroll(
+    view: LayoutView,
+    fragment: Piece,
+    scroll: &wave_layout::query::ScrollState,
+) -> PhysicalPoint {
+    if view.clips_overflow(fragment) && view.root_piece() != Some(fragment) {
+        view.scroll_offset_in(scroll, fragment)
+    } else {
+        PhysicalPoint::default()
+    }
+}
+
 fn paint_fragment_entry<S: PaintSink>(
     sink: &mut S,
     doc: &Document,
@@ -1271,10 +1284,15 @@ fn paint_fragment_entry<S: PaintSink>(
             let text_color = style.map_or(Rgba8::BLACK, |cv| {
                 style_extract::absolute_to_rgba8(&style_extract::current_color(cv))
             });
+            let scrolled = content_scroll(view, fragment, scroll);
             let ctx = backgrounds_text::LinePaintContext {
                 doc: Some(doc),
                 frag_node: node,
-                abs_origin: entry.abs_origin,
+                abs_origin: PhysicalPoint {
+                    x: entry.abs_origin.x - scrolled.x,
+                    y: entry.abs_origin.y - scrolled.y,
+                },
+                scrolled,
                 text_color,
                 opacity: 1.0,
                 decoration: None,
@@ -1750,12 +1768,7 @@ fn paint_column_rules<S: PaintSink>(
         return false;
     };
     let mut content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
-    let clips = view.clips_overflow(fragment);
-    let scroll_offset = if clips && view.root_piece() != Some(fragment) {
-        view.scroll_offset_in(scroll, fragment)
-    } else {
-        PhysicalPoint::default()
-    };
+    let scroll_offset = content_scroll(view, fragment, scroll);
     content_abs.x -= scroll_offset.x;
     content_abs.y -= scroll_offset.y;
     use style::values::computed::{DirectionProperty, WritingModeProperty};
@@ -1770,7 +1783,7 @@ fn paint_column_rules<S: PaintSink>(
     };
     // Column rules are content: they follow the box's scroll offset and clip to its
     // own overflow like its children.
-    let rule_clip = if clips {
+    let rule_clip = if view.clips_overflow(fragment) {
         let axes = style_extract::overflow_clips_axes(cv);
         let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
             return false;
@@ -3316,6 +3329,56 @@ mod tests {
         let fixed = paint_with_scroll("fixed");
         assert!((scroll.y - (fixed.y - 20.0)).abs() < 1e-3);
         assert!((scroll.x - fixed.x).abs() < 1e-3);
+    }
+
+    fn paint_scrolled(css: &str, content: &str) -> RecordingSink {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0}}#s{{height:20px;overflow:auto;\
+             font:10px/20px serif;{css}}}span{{background:rgb(255,0,0)}}</style>\
+             <div id=s>{content}</div>"
+        );
+        let (doc, mut layout) = layout_html(&html);
+        let node = doc
+            .query_selector(doc.root(), "#s")
+            .expect("selector")
+            .expect("node");
+        let piece = layout.fragments().fragments_for_node(node)[0];
+        layout
+            .scroll_mut()
+            .set(piece, PhysicalPoint { x: 0.0, y: 20.0 });
+        let mut sink = RecordingSink::default();
+        DisplayListBuilder::new().paint_document(
+            &doc,
+            layout.fragments(),
+            layout.scroll(),
+            viewport(),
+            &mut sink,
+        );
+        sink
+    }
+
+    #[test]
+    fn text_directly_in_a_scroller_scrolls_with_it() {
+        let highest_fill = |content: &str| {
+            let sink = paint_scrolled("", content);
+            let red = Rgba8([255, 0, 0, 255]);
+            let fill = sink.fills.iter().find(|(_, color)| *color == red);
+            fill.expect("the span's background").0.y
+        };
+        let direct = highest_fill("A<br><span>B</span><br>C");
+        assert_eq!(direct, highest_fill("<div>A<br><span>B</span><br>C</div>"));
+        assert!((0.0..20.0).contains(&direct), "{direct}");
+    }
+
+    #[test]
+    fn a_background_clipped_to_text_stays_when_the_text_scrolls() {
+        let css = "background:linear-gradient(red,blue);background-clip:text;color:transparent";
+        let sink = paint_scrolled(css, "A<br>B<br>C");
+        assert!(!sink.gradients.is_empty());
+        for (_, rect) in &sink.gradients {
+            assert!(rect.y.abs() < 1e-3, "{rect:?}");
+            assert!((rect.height - 20.0).abs() < 1e-3, "{rect:?}");
+        }
     }
 
     #[test]

@@ -599,7 +599,10 @@ pub fn linear_gradient_endpoints(rect: PhysicalRect, angle_deg: f32) -> ([f32; 2
 pub struct LinePaintContext<'a> {
     pub doc: Option<&'a Document>,
     pub frag_node: Option<NodeId>,
+    /// Where the lines start: the corner of the border box, moved by `scrolled`.
     pub abs_origin: PhysicalPoint,
+    /// How far the lines have scrolled in their box. The box and its background stay in place.
+    pub scrolled: PhysicalPoint,
     pub text_color: Rgba8,
     pub opacity: f32,
     pub decoration: Option<TextDecorationSpec>,
@@ -633,6 +636,7 @@ pub fn paint_line_boxes<S: PaintSink>(
         doc: None,
         frag_node: view.node(piece),
         abs_origin,
+        scrolled: PhysicalPoint::default(),
         text_color,
         opacity,
         decoration,
@@ -2512,8 +2516,8 @@ impl TextClipBoxes {
         let edges = view.edges(fragment)?;
         let (border, padding) = (edges.border, edges.padding);
         let border_rect = PhysicalRect {
-            x: ctx.abs_origin.x,
-            y: ctx.abs_origin.y,
+            x: ctx.abs_origin.x + ctx.scrolled.x,
+            y: ctx.abs_origin.y + ctx.scrolled.y,
             width: border_box.width,
             height: border_box.height,
         };
@@ -3568,6 +3572,7 @@ mod tests {
             let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
             let view = LayoutView::for_paint(&tree);
             let ctx = LinePaintContext {
+                scrolled: PhysicalPoint::default(),
                 doc: None, frag_node: None, abs_origin: PhysicalPoint { x: -scroll, y: 0.0 },
                 text_color: Rgba8::new(0, 0, 0, 255), opacity: 1.0, decoration: None,
                 viewport_clip: frame.unwrap_or(rect(-1.0e7, -1.0e7, 2.0e7, 2.0e7)),
@@ -3752,6 +3757,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::new(255, 0, 0, 255), opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
@@ -3777,6 +3783,7 @@ mod tests {
         let mut run = text_run(0, 0, 1, 1, false);
         if let LineItem::TextRun { node_id, .. } = &mut run { *node_id = None; }
         let mut ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: Some(heading), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
@@ -3812,6 +3819,7 @@ mod tests {
         }
         let provider = PseudoProvider(PseudoSource { origin: owner, pseudo, parent: None }, own_box);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: in_line_of_owner.then_some(owner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: Some(&provider), fragment_hidden: false,
@@ -3878,6 +3886,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
@@ -3910,6 +3919,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: Some(inner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
@@ -3933,6 +3943,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc_boundary), frag_node: Some(abs_inner), abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
@@ -3986,6 +3997,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 100.0, 100.0), provider: None, fragment_hidden: false,
@@ -4015,6 +4027,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: None, abs_origin: PhysicalPoint { x: 0.0, y: 0.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
@@ -4048,6 +4061,7 @@ mod tests {
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
         let view = LayoutView::for_paint(&tree);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: Some(div), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,
@@ -4088,6 +4102,7 @@ mod tests {
         let view = LayoutView::for_paint(&tree);
         let selection = SelectedTexts::of(&doc);
         let ctx = LinePaintContext {
+            scrolled: PhysicalPoint::default(),
             doc: Some(&doc), frag_node: Some(p), abs_origin: PhysicalPoint { x: 10.0, y: 20.0 },
             text_color: Rgba8::BLACK, opacity: 1.0, decoration: None,
             viewport_clip: rect(0.0, 0.0, 200.0, 200.0), provider: None, fragment_hidden: false,

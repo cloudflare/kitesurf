@@ -133,6 +133,8 @@ fn hits_in_fragment(
     let inv = mat_invert(matrix)?;
     let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
     let local_point = crate::query::point(lx, ly);
+    let own = crate::query::own_line_scroll(tree, frag_id, scroll);
+    let line_point = crate::query::point(lx + own.x, ly + own.y);
     let local = rect(
         0.0,
         0.0,
@@ -151,7 +153,7 @@ fn hits_in_fragment(
     let inline = if fragment.skips_contents() {
         None
     } else {
-        inline_hit_at(tree, frag_id, fragment, local_point).filter(|hit| *hit != base)
+        inline_hit_at(tree, frag_id, fragment, line_point).filter(|hit| *hit != base)
     };
     Some((inline, base))
 }
@@ -371,15 +373,18 @@ fn caret_in_fragment(
     fragment: &Fragment,
     lx: f32,
     ly: f32,
+    own: PhysicalPoint,
 ) -> Option<(f32, (NodeId, usize))> {
     let is_vertical = has_vertical_lines(tree, fragment);
     let (width, height) = (fragment.border_rect.width, fragment.border_rect.height);
     let is_inside = rect_contains(rect(0.0, 0.0, width, height), crate::query::point(lx, ly));
-    let (along, box_length, across) = if is_vertical {
-        (ly, height, lx)
+    let (box_along, box_length) = if is_vertical {
+        (ly, height)
     } else {
-        (lx, width, ly)
+        (lx, width)
     };
+    let (lx, ly) = (lx + own.x, ly + own.y);
+    let (along, across) = if is_vertical { (ly, lx) } else { (lx, ly) };
     let rows = |line: &LineBox| {
         let rect = line.rect;
         if is_vertical {
@@ -396,7 +401,7 @@ fn caret_in_fragment(
         nearest.filter(|_| is_inside)
     })?;
     let (from_text, caret) = caret_on_line(tree, doc, line, is_vertical, along)?;
-    let from_box = (along - along.clamp(0.0, box_length.max(0.0))).abs();
+    let from_box = (box_along - box_along.clamp(0.0, box_length.max(0.0))).abs();
     Some((from_text.min(from_box), caret))
 }
 
@@ -420,7 +425,7 @@ fn caret_in_letter_beside(
     if !rect_contains(bounds, crate::query::point(x, y)) {
         return None;
     }
-    let (_, caret) = caret_in_fragment(tree, doc, letter, x, y)?;
+    let (_, caret) = caret_in_fragment(tree, doc, letter, x, y, PhysicalPoint::default())?;
     Some(caret)
 }
 
@@ -453,7 +458,8 @@ pub(crate) fn caret_from_point(
             continue;
         };
         let (lx, ly) = mat_apply(inv, hit_point.x, hit_point.y);
-        let Some((away, caret)) = caret_in_fragment(tree, doc, fragment, lx, ly) else {
+        let own = crate::query::own_line_scroll(tree, frag_id, scroll);
+        let Some((away, caret)) = caret_in_fragment(tree, doc, fragment, lx, ly, own) else {
             continue;
         };
         if nearest.is_some_and(|(least, _)| least <= away) {
@@ -503,7 +509,7 @@ pub fn text_node_rect(
         let Some(fragment) = tree.get(frag_id) else {
             continue;
         };
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+        let Some(matrix) = crate::query::lines_to_viewport(tree, frag_id, scroll) else {
             continue;
         };
         for line in tree.lines_for(fragment) {
@@ -586,7 +592,7 @@ pub fn inline_line_rects(
         let Some(fragment) = tree.get(frag_id) else {
             continue;
         };
-        let Some(matrix) = fragment_to_viewport(tree, frag_id, Some(scroll)) else {
+        let Some(matrix) = crate::query::lines_to_viewport(tree, frag_id, scroll) else {
             continue;
         };
         for line in tree.lines_for(fragment) {

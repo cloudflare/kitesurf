@@ -197,7 +197,7 @@ impl LayoutEngine {
     }
 
     fn stop(&self, walk: &Walk, line: LineRef) -> Option<Stop> {
-        let to_viewport = fragment_to_viewport(&self.fragments, line.holder, Some(&self.scroll))?;
+        let to_viewport = super::lines_to_viewport(&self.fragments, line.holder, &self.scroll)?;
         let bounds = transform_local_rect(to_viewport, self.line(line)?.1.rect);
         let [(near, far), (start, end)] = walk.sides(bounds);
         Some(Stop {
@@ -363,7 +363,7 @@ impl LayoutEngine {
     }
 
     fn along_line(&self, line: LineRef, place: f32) -> Option<f32> {
-        let to_viewport = fragment_to_viewport(&self.fragments, line.holder, Some(&self.scroll))?;
+        let to_viewport = super::lines_to_viewport(&self.fragments, line.holder, &self.scroll)?;
         let bounds = self.line(line)?.1.rect;
         if self.mode_of(line.holder).is_vertical() {
             Some(mat_apply(to_viewport, bounds.x + bounds.width * 0.5, place).1)
@@ -381,7 +381,7 @@ impl LayoutEngine {
     ) -> Option<Caret> {
         let tree = &self.fragments;
         let (fragment, found) = self.line(line)?;
-        let to_viewport = fragment_to_viewport(tree, line.holder, Some(&self.scroll))?;
+        let to_viewport = super::lines_to_viewport(tree, line.holder, &self.scroll)?;
         let bounds = transform_local_rect(to_viewport, found.rect);
         let PhysicalPoint { x, y } = if is_vertical {
             point(bounds.x + bounds.width * 0.5, goal)
