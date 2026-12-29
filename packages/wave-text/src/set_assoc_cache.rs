@@ -6,6 +6,11 @@
 
 pub(crate) const WAYS: usize = 8;
 
+/// Sets allocated together on first use of any set in the group.
+const GROUP: usize = 16;
+const GROUP_BITS: usize = 4;
+const GROUP_MASK: usize = GROUP - 1;
+
 /// Way occupancy masks for heap nodes: root 0, then levels down to leaves 7..=14.
 const SUBTREE_MASKS: [u8; 15] = [
     0xff, 0x0f, 0xf0, 0x03, 0x0c, 0x30, 0xc0, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
@@ -37,7 +42,8 @@ impl<V: Copy + Default> CacheSet<V> {
 
 #[derive(Debug)]
 pub(crate) struct SetAssocCache<V> {
-    sets: Vec<CacheSet<V>>,
+    /// Set groups, allocated on first insert; an absent group is 16 empty sets.
+    groups: Vec<Option<Box<[CacheSet<V>; GROUP]>>>,
     num_sets: usize,
     len: usize,
     max_entries: usize,
@@ -51,7 +57,7 @@ impl<V: Copy + Default> SetAssocCache<V> {
             max_entries.div_ceil(WAYS).next_power_of_two()
         };
         Self {
-            sets: Vec::new(),
+            groups: Vec::new(),
             num_sets,
             len: 0,
             max_entries,
@@ -63,8 +69,10 @@ impl<V: Copy + Default> SetAssocCache<V> {
     }
 
     pub(crate) fn clear(&mut self) {
-        for set in &mut self.sets {
-            set.clear();
+        for group in self.groups.iter_mut().flatten() {
+            for set in group.iter_mut() {
+                set.clear();
+            }
         }
         self.len = 0;
     }
@@ -72,7 +80,7 @@ impl<V: Copy + Default> SetAssocCache<V> {
     #[inline]
     pub(crate) fn get(&mut self, key: u64, eq: impl Fn(&V) -> bool) -> Option<V> {
         let index = self.set_index(key)?;
-        let set = self.sets.get_mut(index)?;
+        let set = self.set_at_mut(index)?;
         let mut ways = match_mask(&set.tags, fingerprint(key));
         while ways != 0 {
             let way = ways.trailing_zeros() as usize;
@@ -94,12 +102,14 @@ impl<V: Copy + Default> SetAssocCache<V> {
         if self.num_sets == 0 {
             return;
         }
-        if self.sets.is_empty() {
-            self.sets = (0..self.num_sets).map(|_| CacheSet::new()).collect();
+        if self.groups.is_empty() {
+            self.groups
+                .resize_with(self.num_sets.div_ceil(GROUP), || None);
         }
-        let index = (key as usize) & (self.sets.len() - 1);
+        let index = (key as usize) & (self.num_sets - 1);
         let fp = fingerprint(key);
-        let Some(set) = self.sets.get_mut(index) else {
+        self.ensure_group(index);
+        let Some(set) = self.set_at_mut(index) else {
             return;
         };
         let mut ways = match_mask(&set.tags, fp);
@@ -125,7 +135,7 @@ impl<V: Copy + Default> SetAssocCache<V> {
         if self.len >= self.max_entries {
             self.evict_one(index);
         }
-        let Some(set) = self.sets.get_mut(index) else {
+        let Some(set) = self.set_at_mut(index) else {
             return;
         };
         let Some(way) = set.tags.iter().position(|&tag| tag == 0) else {
@@ -140,21 +150,44 @@ impl<V: Copy + Default> SetAssocCache<V> {
 
     #[inline]
     fn set_index(&self, key: u64) -> Option<usize> {
-        let count = self.sets.len();
-        if count == 0 {
+        if self.groups.is_empty() {
             return None;
         }
-        Some((key as usize) & (count - 1))
+        Some((key as usize) & (self.num_sets - 1))
+    }
+
+    #[inline]
+    fn set_at_mut(&mut self, index: usize) -> Option<&mut CacheSet<V>> {
+        let group = self.groups.get_mut(index >> GROUP_BITS)?;
+        group.as_deref_mut()?.get_mut(index & GROUP_MASK)
+    }
+
+    fn ensure_group(&mut self, index: usize) {
+        let Some(group) = self.groups.get_mut(index >> GROUP_BITS) else {
+            return;
+        };
+        if group.is_none() {
+            *group = Some(Box::new(std::array::from_fn(|_| CacheSet::new())));
+        }
+    }
+
+    #[cfg(test)]
+    fn preallocate(&mut self) {
+        if self.num_sets != 0 {
+            self.groups.resize_with(self.num_sets.div_ceil(GROUP), || {
+                Some(Box::new(std::array::from_fn(|_| CacheSet::new())))
+            });
+        }
     }
 
     fn evict_one(&mut self, start_index: usize) {
-        let count = self.sets.len();
+        let count = self.num_sets;
         if count == 0 {
             return;
         }
         for offset in 0..count {
             let index = (start_index + offset) & (count - 1);
-            let Some(set) = self.sets.get_mut(index) else {
+            let Some(set) = self.set_at_mut(index) else {
                 continue;
             };
             if set.tags.iter().all(|&tag| tag == 0) {
@@ -307,6 +340,37 @@ mod tests {
         cache.insert(key(8), 8);
         assert!(cache.get(key(0), |_| true).is_some());
         assert_eq!(cache.get(key(4), |_| true), None);
+    }
+
+    #[test]
+    fn lazy_groups_match_eager_allocation() {
+        let mut lazy = SetAssocCache::new(64);
+        let mut eager = SetAssocCache::new(64);
+        eager.preallocate();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut keys = Vec::new();
+        for step in 0..2000 {
+            let key = next() | 1;
+            if step % 3 == 0 {
+                keys.push(key);
+                lazy.insert(key, key as u32);
+                eager.insert(key, key as u32);
+            } else {
+                let probe = if keys.is_empty() {
+                    key
+                } else {
+                    keys[next() as usize % keys.len()]
+                };
+                assert_eq!(lazy.get(probe, |_| true), eager.get(probe, |_| true));
+            }
+            assert_eq!(lazy.len(), eager.len());
+        }
     }
 
     #[test]

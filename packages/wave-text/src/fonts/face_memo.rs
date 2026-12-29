@@ -109,7 +109,7 @@ impl Clone for SharedMemo {
 #[derive(Clone, Debug, Default)]
 pub(super) struct FaceMemo {
     generation: u32,
-    families: Vec<Option<FamilyFaces>>,
+    families: Vec<Option<Box<FamilyFaces>>>,
     pub(super) coverage: FxHashMap<(u32, u32), CoveragePage>,
     results: Vec<ResultSlot>,
 }
@@ -179,7 +179,7 @@ impl FaceMemo {
         }
         let first = slot_for(family, query);
         let second = first ^ 1;
-        let is_known = |entry: &Option<FamilyFaces>| {
+        let is_known = |entry: &Option<Box<FamilyFaces>>| {
             let entry = entry.as_ref();
             entry.is_some_and(|entry| entry.query == query && &*entry.family == family)
         };
@@ -192,12 +192,12 @@ impl FaceMemo {
             self.families.swap(first, second);
             let faces = find();
             let ascii = ascii_winners(fonts, &mut self.coverage, &faces);
-            self.families[first] = Some(FamilyFaces {
+            self.families[first] = Some(Box::new(FamilyFaces {
                 query,
                 family: family.into(),
                 faces,
                 ascii,
-            });
+            }));
             first
         };
         let Self {
