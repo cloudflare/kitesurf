@@ -86,7 +86,6 @@ enum_parsers!(
     (parse_writing_mode, WritingMode, [HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr]);
     (parse_text_orientation, TextOrientation, [Mixed, Upright, Sideways]);
     (parse_direction, Direction, [Ltr, Rtl]);
-    (parse_overflow, OverflowMode, [Visible, Hidden, Clip, Scroll, Auto]);
     (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces, PreserveSpaces]);
     (parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
     (parse_text_wrap, TextWrapStyle, [Auto, Stable, Balance, Pretty]);
@@ -101,6 +100,19 @@ enum_parsers!(
     (parse_caption_side, CaptionSide, [Top, Bottom]);
     (parse_blend_mode, BlendMode, [Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity]);
 );
+
+const OVERFLOW_KEYWORDS: &[(&str, OverflowMode)] = &[
+    ("visible", OverflowMode::Visible),
+    ("hidden", OverflowMode::Hidden),
+    ("clip", OverflowMode::Clip),
+    ("scroll", OverflowMode::Scroll),
+    ("auto", OverflowMode::Auto),
+    ("overlay", OverflowMode::Auto),
+];
+
+pub(crate) fn parse_overflow(v: &str) -> Option<OverflowMode> {
+    find_str(OVERFLOW_KEYWORDS, v.trim_ascii())
+}
 
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     const ALIASES: &[(&str, (DisplayMode, bool))] = &[
@@ -553,11 +565,8 @@ pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
 }
 const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
     ("-webkit-center", TextAlign::Center),
-    ("-moz-center", TextAlign::Center),
     ("-webkit-left", TextAlign::Left),
-    ("-moz-left", TextAlign::Left),
     ("-webkit-right", TextAlign::Right),
-    ("-moz-right", TextAlign::Right),
     ("-webkit-auto", TextAlign::Start),
     ("justify-all", TextAlign::Justify),
 ];
@@ -580,7 +589,7 @@ pub(super) fn is_internal_center(v: &str) -> bool {
 }
 
 pub(super) fn is_match_parent(v: &str) -> bool {
-    crate::ascii::eq_ci(v.trim_ascii(), "match-parent")
+    crate::ascii::eq_ci_any(v.trim_ascii(), &["match-parent", "-webkit-match-parent"])
 }
 
 #[inline(never)]
@@ -795,7 +804,6 @@ const ALIGN_COMPILE_KEYWORDS: &[(&str, AlignValue)] = &[
     ("normal", AlignValue::Normal),
     ("auto", AlignValue::Auto),
     ("baseline", AlignValue::Baseline),
-    ("last-baseline", AlignValue::LastBaseline),
     ("stretch", AlignValue::Stretch),
     ("start", AlignValue::Start),
     ("end", AlignValue::End),
@@ -854,7 +862,7 @@ fn parse_align_baseline(trimmed: &str) -> Option<AlignValue> {
     if crate::ascii::eq_ci(trimmed, "baseline") || eq_words_ci("first baseline", trimmed) {
         return Some(AlignValue::Baseline);
     }
-    if eq_words_ci("last baseline", trimmed) || crate::ascii::eq_ci(trimmed, "last-baseline") {
+    if eq_words_ci("last baseline", trimmed) {
         return Some(AlignValue::LastBaseline);
     }
     None
@@ -1005,9 +1013,6 @@ pub(super) fn parse_justify_items(v: &str) -> Option<AlignValue> {
         if extra {
             return None;
         }
-        if crate::ascii::eq_ci_any(rest, &["normal", "stretch"]) {
-            return parse_justify_single(rest);
-        }
         return parse_self_position(rest, true);
     }
     parse_justify_single(trimmed)
@@ -1078,8 +1083,14 @@ const FONT_SIZE_KEYWORDS: &[(&str, [f32; 2])] = &[
 ];
 
 pub(super) fn font_size_keyword(trimmed: &str) -> Option<u8> {
-    let index = find_str_index(FONT_SIZE_KEYWORDS, trimmed)?;
-    u8::try_from(index).ok()
+    if let Some(index) = find_str_index(FONT_SIZE_KEYWORDS, trimmed) {
+        return u8::try_from(index).ok();
+    }
+    if crate::ascii::eq_ci(trimmed, "-webkit-xxx-large") {
+        return find_str_index(FONT_SIZE_KEYWORDS, "xxx-large")
+            .and_then(|index| u8::try_from(index).ok());
+    }
+    None
 }
 
 pub(super) fn font_size_keyword_px(index: u8, monospace: bool) -> f32 {
@@ -1507,7 +1518,16 @@ pub(super) fn parse_length_pct_auto(
             ("fit-content", LengthPctAuto::FitContent),
             ("stretch", LengthPctAuto::Stretch),
         ];
+        const PREFIXED: &[(&str, LengthPctAuto)] = &[
+            ("-webkit-min-content", LengthPctAuto::MinContent),
+            ("-webkit-max-content", LengthPctAuto::MaxContent),
+            ("-webkit-fit-content", LengthPctAuto::FitContent),
+            ("-webkit-fill-available", LengthPctAuto::Stretch),
+        ];
         keyword = find_str(SIZING, trimmed);
+        if keyword.is_none() && prop != PropertyId::FlexBasis {
+            keyword = find_str(PREFIXED, trimmed);
+        }
     }
     if keyword.is_none() && prop == PropertyId::FlexBasis && crate::ascii::eq_ci(trimmed, "content")
     {
@@ -1679,6 +1699,9 @@ pub(super) fn parse_aspect_ratio(
         }
     }
     if let Some((head, _)) = strip_trailing_auto(rest) {
+        if auto {
+            return None;
+        }
         auto = true;
         rest = head;
     }
@@ -2026,6 +2049,86 @@ mod tests {
         assert_eq!(
             parse_length_pct("calc(NaN * 1px)", &c, &l, &mut pool, PropertyId::Width),
             Some(LengthPct::Px(0.0))
+        );
+    }
+
+    #[test]
+    fn compat_keywords_accept_and_reject() {
+        let c = ctx();
+        let l = limits();
+        assert_eq!(parse_overflow("overlay"), Some(OverflowMode::Auto));
+        assert_eq!(parse_overflow("visible"), Some(OverflowMode::Visible));
+        assert_eq!(parse_overflow("bogus"), None);
+        assert_eq!(
+            font_size_keyword("-webkit-xxx-large"),
+            font_size_keyword("xxx-large")
+        );
+        assert_eq!(parse_aspect_ratio("auto 16 / 9 auto", &c, &l), None);
+        assert_eq!(
+            parse_aspect_ratio("auto 16 / 9", &c, &l).map(|ratio| ratio.auto),
+            Some(true)
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignContent, "last-baseline"),
+            None
+        );
+        assert_eq!(
+            parse_align_for(PropertyId::AlignContent, "last baseline"),
+            Some(AlignValue::LastBaseline)
+        );
+        assert_eq!(parse_justify_items("safe normal"), None);
+        assert_eq!(parse_justify_items("unsafe stretch"), None);
+        assert_eq!(parse_justify_items("safe center"), Some(AlignValue::Center));
+        assert_eq!(parse_text_align("-moz-center"), None);
+        assert!(is_match_parent("-webkit-match-parent"));
+        let mut pool = StylePool::new();
+        assert_eq!(
+            parse_length_pct(
+                "-webkit-calc(100px - 10px)",
+                &c,
+                &l,
+                &mut pool,
+                PropertyId::Width
+            ),
+            Some(LengthPct::Px(90.0))
+        );
+        for (prop, value, expected) in [
+            (
+                PropertyId::Width,
+                "-webkit-fill-available",
+                LengthPctAuto::Stretch,
+            ),
+            (
+                PropertyId::MinWidth,
+                "-webkit-max-content",
+                LengthPctAuto::MaxContent,
+            ),
+            (
+                PropertyId::Height,
+                "-webkit-min-content",
+                LengthPctAuto::MinContent,
+            ),
+            (
+                PropertyId::MaxHeight,
+                "-webkit-fit-content",
+                LengthPctAuto::FitContent,
+            ),
+        ] {
+            assert_eq!(
+                parse_length_pct_auto(value, &c, &l, &mut pool, prop),
+                Some(expected),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            parse_length_pct_auto(
+                "-webkit-fill-available",
+                &c,
+                &l,
+                &mut pool,
+                PropertyId::FlexBasis
+            ),
+            None
         );
     }
 

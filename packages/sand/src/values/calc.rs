@@ -1182,12 +1182,19 @@ ci_lookup!(
     ];
     |name| match ci_eq_any(
         name,
-        &["calc-size", "anchor-size", "sibling-index", "sibling-count"],
+        &[
+            "calc-size",
+            "anchor-size",
+            "sibling-index",
+            "sibling-count",
+            "-webkit-calc",
+        ],
     ) {
         Some("calc-size") => Some(FuncKind::CalcSize),
         Some("anchor-size") => Some(FuncKind::AnchorSize),
         Some("sibling-index") => Some(FuncKind::SiblingIndex),
         Some("sibling-count") => Some(FuncKind::SiblingCount),
+        Some("-webkit-calc") => Some(FuncKind::Calc),
         _ => None,
     }
 );
