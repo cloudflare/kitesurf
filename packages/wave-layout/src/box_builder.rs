@@ -164,6 +164,10 @@ struct Builder<'a> {
     first_letter: first_letter::FirstLetterState,
     inline_split: inline_split::InlineSplitState,
     has_first_line: bool,
+    /// Whether the document has any `::before` or `::after` rule to look for.
+    may_have_pseudos: bool,
+    /// Whether any `content-visibility: auto` element skips its children.
+    has_auto_skipped: bool,
     /// The legend of the fieldset whose children are being built.
     legend: Option<NodeId>,
     has_loose_items: bool,
@@ -172,6 +176,14 @@ struct Builder<'a> {
     /// ended yet.
     changed: Counters,
     reads_outside: bool, // Text shows a counter that starts in front of the elements built here.
+}
+
+/// What the box builder reads from an element's computed style, once per element.
+#[derive(Clone, Copy)]
+struct ElementStyle {
+    id: StyleId,
+    display: Option<StyloDisplay>,
+    has_counters: bool,
 }
 
 #[derive(Default)]
@@ -190,6 +202,9 @@ enum GeneratedContent {
 
 impl<'a> Builder<'a> {
     fn new(doc: &'a Document, fonts: Option<&'a FontRegistry>, tree: BoxTree) -> Self {
+        let may_have_pseudos = doc.may_have_pseudo_rules(&PseudoElement::Before)
+            || doc.may_have_pseudo_rules(&PseudoElement::After);
+        let has_auto_skipped = !tree.auto_skipped().is_empty();
         Self {
             doc,
             fonts,
@@ -211,6 +226,8 @@ impl<'a> Builder<'a> {
             first_letter: first_letter::FirstLetterState::new(doc),
             inline_split: inline_split::InlineSplitState::default(),
             has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
+            may_have_pseudos,
+            has_auto_skipped,
             legend: None,
             has_loose_items: false,
             has_loose_numbers: false,
@@ -253,7 +270,12 @@ impl Builder<'_> {
         self.depth += 1;
         match node_kind {
             NodeKind::Element => {
-                let mut state = self.element_counter_ops(node);
+                let el = self.doc.element(node);
+                let info = el.map(|el| self.element_style(node, el));
+                let mut state = match (el, info) {
+                    (Some(el), Some(info)) => self.element_counter_ops(node, el, info),
+                    _ => ElementCounterState::default(),
+                };
                 if state.is_list_item {
                     self.has_loose_items |= self.ordinals.are_loose();
                     let step = list_item_step(&state.ops);
@@ -264,20 +286,14 @@ impl Builder<'_> {
                         fixed,
                     ));
                 }
-                let is_list = self
-                    .doc
-                    .element(node)
-                    .is_some_and(|el| ordinals::is_list(self.doc, el))
+                let is_list = el.is_some_and(|el| ordinals::is_list(self.doc, el))
                     && element_display(self.doc, node).is_some_and(|(is_none, _)| !is_none);
                 if is_list {
                     let (before_first, reversed) = list_start(self.doc, node);
                     self.ordinals.enter_list(node, before_first, reversed);
                 }
                 let increments_list_item = state.is_list_item
-                    && self
-                        .doc
-                        .element(node)
-                        .is_some_and(|el| el.ns().is_html() && &**self.doc.tag_name(el) == "li")
+                    && el.is_some_and(|el| el.ns().is_html() && &**self.doc.tag_name(el) == "li")
                     && !state.ops.iter().any(
                         |op| matches!(op, CounterOp::Reset { name, .. } if name == "list-item"),
                     );
@@ -290,7 +306,7 @@ impl Builder<'_> {
                 self.current_ordinal = state.ordinal.unwrap_or(0);
                 let first = self.child_stack.len();
                 let before = std::mem::take(&mut self.changed);
-                self.build_element(node, kind);
+                self.build_element(node, kind, info.map(|info| info.id));
                 self.counters.exit_element(node);
                 self.ordinals.exit(node);
                 self.note_counters(node, &state, first, before);
@@ -385,7 +401,7 @@ impl Builder<'_> {
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
         // An offscreen `content-visibility: auto` container builds no child boxes; layout reads
         // its remembered size until it scrolls into the band or a geometry read measures it.
-        if self.tree.skips_auto_children(node) {
+        if self.has_auto_skipped && self.tree.skips_auto_children(node) {
             return;
         }
         let doc = self.doc;
@@ -599,38 +615,32 @@ impl Builder<'_> {
     }
 
     #[inline(never)]
-    fn element_counter_ops(&mut self, node: NodeId) -> ElementCounterState {
-        let doc = self.doc;
-        let Some(el) = doc.element(node) else {
-            return ElementCounterState::default();
+    fn element_counter_ops(
+        &mut self,
+        node: NodeId,
+        el: &ElementData,
+        info: ElementStyle,
+    ) -> ElementCounterState {
+        let implicit_list = matches!(&**self.doc.tag_name(el), "ol" | "ul" | "menu" | "dir");
+        let Some(display) = info.display else {
+            return self.element_counter_ops_slow(node, el);
         };
-        let implicit_list = matches!(&**doc.tag_name(el), "ol" | "ul" | "menu" | "dir");
-        let hot = doc.with_computed_style(node, |computed| {
-            let display = *computed.get_box().get_display();
-            if matches!(display, StyloDisplay::None) {
-                return true;
-            }
-            if display.is_list_item()
-                || matches!(
-                    display,
-                    StyloDisplay::Contents
-                        | StyloDisplay::RubyBase
-                        | StyloDisplay::RubyBaseContainer
-                        | StyloDisplay::RubyTextContainer
-                )
-                || implicit_list
-            {
-                return false;
-            }
-            let counters = computed.get_counters();
-            counters.counter_reset.is_empty()
-                && counters.counter_increment.is_empty()
-                && counters.counter_set.is_empty()
-        });
-        if hot == Some(true) {
+        if matches!(display, StyloDisplay::None) {
             return ElementCounterState::default();
         }
-        self.element_counter_ops_slow(node, el)
+        let is_special = display.is_list_item()
+            || matches!(
+                display,
+                StyloDisplay::Contents
+                    | StyloDisplay::RubyBase
+                    | StyloDisplay::RubyBaseContainer
+                    | StyloDisplay::RubyTextContainer
+            )
+            || implicit_list;
+        if is_special || info.has_counters {
+            return self.element_counter_ops_slow(node, el);
+        }
+        ElementCounterState::default()
     }
 
     /// The counter state of an element with counters, a list item, contents or an implicit list.
@@ -638,7 +648,7 @@ impl Builder<'_> {
     #[inline(never)]
     fn element_counter_ops_slow(&mut self, node: NodeId, el: &ElementData) -> ElementCounterState {
         let doc = self.doc;
-        let sid = self.element_style(node, el);
+        let sid = self.element_style(node, el).id;
         let (display, is_list_item, is_contents) = {
             let style = self.tree.style_by_id(sid);
             let display = style.display;
@@ -716,11 +726,14 @@ impl Builder<'_> {
         self.child_stack.push(id);
     }
 
-    fn build_element(&mut self, node: NodeId, parent_kind: BoxKind) {
+    fn build_element(&mut self, node: NodeId, parent_kind: BoxKind, style: Option<StyleId>) {
         let Some(el) = self.doc.element(node) else {
             return;
         };
-        let mut style = self.element_style(node, el);
+        let mut style = match style {
+            Some(id) => id,
+            None => self.element_style(node, el).id,
+        };
         let alt = self.alt_box(node, el, style);
         if let Some(alt) = alt {
             style = self.alt_text_style(style, alt);
@@ -846,7 +859,7 @@ impl Builder<'_> {
             && !needs_full
             && !is_editing_host(self.doc, node)
             && !self.tree.style_by_id(style).is_multicol()
-            && self.is_pure_inline_dom_subtree(node, 0)
+            && self.is_pure_inline_dom_subtree(node, el, 0)
         {
             let mut box_node = BoxNode::new(kind, Some(node), style);
             box_node.flags = BOX_FLAG_INLINE_DOM_DIRECT;
@@ -900,8 +913,11 @@ impl Builder<'_> {
     /// Return `true` when every flat-tree descendant under `node` is pure in-flow text
     /// or a non-replaced, non-OOF `display: inline` element, so layout can read the DOM
     /// directly without materializing throwaway inline/text `BoxNode`s.
-    fn is_pure_inline_dom_subtree(&mut self, node: NodeId, depth: usize) -> bool {
-        if depth > 24 || is_closed_details(self.doc, node) || self.tree.skips_auto_children(node) {
+    fn is_pure_inline_dom_subtree(&mut self, node: NodeId, el: &ElementData, depth: usize) -> bool {
+        if depth > 24
+            || (self.has_auto_skipped && self.tree.skips_auto_children(node))
+            || closed_details_name(self.doc, node, el, self.doc.tag_name(el))
+        {
             return false;
         }
         let mut ok = true;
@@ -922,11 +938,16 @@ impl Builder<'_> {
                 }
                 NodeKind::Comment | NodeKind::DocumentType | NodeKind::ProcessingInstruction => {}
                 NodeKind::Element => {
-                    let Some(el) = doc.element(child) else {
+                    let Some(child_el) = doc.element(child) else {
                         ok = false;
                         return;
                     };
-                    if is_replaced_tag(doc, el) || &**doc.tag_name(el) == "br" {
+                    let tag: &str = doc.tag_name(child_el);
+                    if is_replaced_name(tag) || tag == "br" {
+                        ok = false;
+                        return;
+                    }
+                    if closed_details_name(doc, child, child_el, tag) {
                         ok = false;
                         return;
                     }
@@ -934,24 +955,18 @@ impl Builder<'_> {
                         ok = false;
                         return;
                     }
-                    if doc.with_computed_style(child, |_| ()).is_none() {
-                        ok = false;
-                        return;
+                    let check = doc.with_computed_style(child, |computed| {
+                        computed_inline_check(doc, child_el, computed)
+                    });
+                    match check {
+                        Some(InlineCheck::Skip) => return,
+                        Some(InlineCheck::Inline) => saw_content = true,
+                        _ => {
+                            ok = false;
+                            return;
+                        }
                     }
-                    let sid = self.element_style(child, el);
-                    let st = self.tree.style_by_id(sid);
-                    if st.display == DisplayMode::None {
-                        return;
-                    }
-                    if st.display != DisplayMode::Inline
-                        || st.position != PositionKind::Static
-                        || st.float != FloatSide::None
-                    {
-                        ok = false;
-                        return;
-                    }
-                    saw_content = true;
-                    if !self.is_pure_inline_dom_subtree(child, depth + 1) {
+                    if !self.is_pure_inline_dom_subtree(child, child_el, depth + 1) {
                         ok = false;
                     }
                 }
@@ -996,8 +1011,13 @@ impl Builder<'_> {
         self.tree.push_meta(meta)
     }
 
-    fn element_style(&mut self, node: NodeId, el: &ElementData) -> StyleId {
-        if let Some(id) = self.doc.with_computed_style(node, |computed| {
+    fn element_style(&mut self, node: NodeId, el: &ElementData) -> ElementStyle {
+        if let Some(info) = self.doc.with_computed_style(node, |computed| {
+            let display = *computed.get_box().get_display();
+            let counters = computed.get_counters();
+            let has_counters = !counters.counter_reset.is_empty()
+                || !counters.counter_increment.is_empty()
+                || !counters.counter_set.is_empty();
             if *computed.get_content_visibility()
                 == style::values::computed::ContentVisibility::Auto
             {
@@ -1009,17 +1029,31 @@ impl Builder<'_> {
                         style.apply_remembered_size(size);
                     }
                 }
-                return self.tree.push_style(style);
+                return ElementStyle {
+                    id: self.tree.push_style(style),
+                    display: Some(display),
+                    has_counters,
+                };
             }
             let key = computed as *const _ as usize;
-            if let Some(id) = self.tree.style_id_for_computed(key) {
-                return id;
+            let id = match self.tree.style_id_for_computed(key) {
+                Some(id) => id,
+                None => add_element_style(&mut self.tree, self.doc, node, el, computed),
+            };
+            ElementStyle {
+                id,
+                display: Some(display),
+                has_counters,
             }
-            add_element_style(&mut self.tree, self.doc, node, el, computed)
         }) {
-            return id;
+            return info;
         }
-        self.default_display_style(default_display_for_element(self.doc, el))
+        let display = default_display_for_element(self.doc, el);
+        ElementStyle {
+            id: self.default_display_style(display),
+            display: None,
+            has_counters: false,
+        }
     }
 
     #[inline(never)]
@@ -1220,10 +1254,16 @@ impl Builder<'_> {
             let mut has_block = self.tree.style_by_id(style).is_multicol();
             let mut has_inline = false;
             for &id in children {
-                if self.box_is_oof(id) {
+                let Some(node) = self.tree.get(id) else {
+                    has_block = true;
+                    continue;
+                };
+                let child = self.tree.style_by_id(node.style_id);
+                if matches!(child.position, PositionKind::Absolute | PositionKind::Fixed) {
                     continue;
                 }
-                if self.is_float(id) || !self.is_inline_level_box(id) {
+                if child.float != FloatSide::None || !is_inline_level_box(node.kind, child.display)
+                {
                     has_block = true;
                 } else {
                     has_inline = true;
@@ -1627,11 +1667,17 @@ impl Builder<'_> {
         let mut read = 0usize;
         while read < children.len() {
             let child = children[read];
-            if self.box_is_oof(child) {
+            let Some(node) = self.tree.get(child) else {
+                has_block = true;
+                read += 1;
+                continue;
+            };
+            let style = self.tree.style_by_id(node.style_id);
+            if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) {
                 read += 1;
                 continue;
             }
-            if self.is_float(child) || !self.is_inline_level_box(child) {
+            if style.float != FloatSide::None || !is_inline_level_box(node.kind, style.display) {
                 has_block = true;
                 read += 1;
                 continue;
@@ -1672,15 +1718,19 @@ impl Builder<'_> {
 
     #[inline]
     fn box_is_oof(&self, id: BoxId) -> bool {
-        self.tree.get(id).is_some_and(|node| {
-            matches!(
-                self.tree.style_by_id(node.style_id).position,
-                PositionKind::Absolute | PositionKind::Fixed
-            )
-        })
+        let Some(node) = self.tree.get(id) else {
+            return false;
+        };
+        matches!(
+            self.tree.style_by_id(node.style_id).position,
+            PositionKind::Absolute | PositionKind::Fixed
+        )
     }
 
     fn has_generated_pseudo(&self, node: NodeId) -> bool {
+        if !self.may_have_pseudos {
+            return false;
+        }
         let Some(data) = self.doc.stylo_data(node) else {
             return false;
         };
@@ -1730,7 +1780,10 @@ impl Builder<'_> {
 
     #[inline(never)]
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        if self.is_math_container(node) || self.tree.skips_auto_children(node) {
+        if !self.may_have_pseudos
+            || self.is_math_container(node)
+            || (self.has_auto_skipped && self.tree.skips_auto_children(node))
+        {
             return;
         }
         let Some(style) = self.pseudo_style(node, pseudo) else {
@@ -2270,8 +2323,54 @@ fn is_editing_host(doc: &Document, node: NodeId) -> bool {
 
 pub(crate) fn is_closed_details(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
-        .is_some_and(|el| el.ns().is_html() && *doc.tag_name(el) == local_name!("details"))
-        && doc.attr(node, &local_name!("open")).is_none()
+        .is_some_and(|el| closed_details_name(doc, node, el, doc.tag_name(el)))
+}
+
+/// Whether `el` is a `<details>` without the `open` attribute, given its tag name.
+fn closed_details_name(doc: &Document, node: NodeId, el: &ElementData, tag: &str) -> bool {
+    el.ns().is_html() && tag == "details" && doc.attr(node, &local_name!("open")).is_none()
+}
+
+/// How the pure inline subtree test classifies a child element. `Other` covers anything this
+/// does not decide, so the caller takes its normal path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineCheck {
+    Skip,
+    Inline,
+    Other,
+}
+
+/// Classify a computed style for the pure inline test without extracting its box style.
+fn computed_inline_check(
+    doc: &Document,
+    el: &ElementData,
+    computed: &ComputedValues,
+) -> InlineCheck {
+    let box_style = computed.get_box();
+    let display = *box_style.get_display();
+    if matches!(display, StyloDisplay::None) {
+        return InlineCheck::Skip;
+    }
+    let in_flow = box_style.position == style::values::computed::PositionProperty::Static
+        && box_style.float == style::values::computed::Float::None
+        && *computed.get_content_visibility() != style::values::computed::ContentVisibility::Auto;
+    let ruby = matches!(
+        display,
+        StyloDisplay::RubyBase | StyloDisplay::RubyBaseContainer | StyloDisplay::RubyTextContainer
+    );
+    let inline = display == StyloDisplay::Inline
+        || (ruby
+            && !is_replaced_tag(doc, el)
+            && default_display_for_element(doc, el) == DisplayMode::Inline);
+    let html_control = el.ns().is_html()
+        && matches!(
+            &**doc.tag_name(el),
+            "button" | "fieldset" | "meter" | "progress" | "legend"
+        );
+    if in_flow && inline && !html_control {
+        return InlineCheck::Inline;
+    }
+    InlineCheck::Other
 }
 
 pub(crate) fn default_display_for_element(doc: &Document, el: &ElementData) -> DisplayMode {
@@ -2351,7 +2450,10 @@ fn shows_no_children(doc: &Document, el: &ElementData) -> bool {
 }
 
 pub(crate) fn is_replaced_tag(doc: &Document, el: &ElementData) -> bool {
-    let name: &str = doc.tag_name(el);
+    is_replaced_name(doc.tag_name(el))
+}
+
+fn is_replaced_name(name: &str) -> bool {
     matches!(
         name,
         "img" | "svg" | "canvas" | "video" | "iframe" | "input" | "textarea" | "select" | "object"
@@ -4589,5 +4691,65 @@ mod tests {
             child_kinds(&tree, r2_cells[1]),
             [BoxKind::Text, BoxKind::Inline, BoxKind::Text]
         );
+    }
+
+    #[test]
+    fn a_counter_still_runs_when_the_common_path_skips_it() {
+        let doc = parse_resolved(
+            "<style>body{counter-reset:n} #b{counter-increment:n}\
+             #b::before{content:counter(n)}</style><p id=\"b\">x</p>",
+        );
+        let tree = build_box_tree(&doc);
+        assert_eq!(pseudo_text(&tree, &doc, "b").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_before_pseudo_still_builds_its_box() {
+        let doc = parse_resolved("<style>#a::before{content:\"hi\"}</style><div id=\"a\">x</div>");
+        let tree = build_box_tree(&doc);
+        assert_eq!(pseudo_text(&tree, &doc, "a").as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn a_closed_details_still_hides_its_content() {
+        let doc =
+            parse_resolved("<details id=\"d\"><summary>s</summary><p id=\"body\">x</p></details>");
+        let tree = build_box_tree(&doc);
+        let closed = box_for(&tree, &doc, "d");
+        assert!(tree
+            .children(closed)
+            .any(|id| tree.style(id).is_some_and(|style| style.skips_contents())));
+    }
+
+    #[test]
+    fn a_float_still_keeps_its_side() {
+        let doc = parse_resolved("<style>#a{float:left}</style><div id=\"a\">x</div>");
+        let tree = build_box_tree(&doc);
+        let host = box_for(&tree, &doc, "a");
+        assert_eq!(
+            tree.style(host).expect("float style").float,
+            FloatSide::Left
+        );
+    }
+
+    #[test]
+    fn nested_rtl_spans_keep_their_visual_order() {
+        let doc = parse_resolved(
+            "<!doctype html><style>body,p{margin:0;font:20px/30px monospace}\
+             #x{width:400px}</style><p id=\"x\" style=\"direction:rtl\">\
+             <span id=\"a\">abc</span> <span id=\"b\"><span id=\"c\">def</span></span> \
+             <span id=\"d\">ghi</span></p>",
+        );
+        let mut text = wave_text::TextContext::new();
+        let mut engine = crate::LayoutEngine::new();
+        engine.layout_document(&doc, &mut text);
+        let x_of = |id: &str| {
+            let host = find_by_id(&doc, id);
+            let node = doc.children(host).into_iter().next().expect("text node");
+            let rects = engine.text_rects(&doc, &text, node, 0..usize::MAX);
+            rects.first().expect("text rect").x
+        };
+        assert!(x_of("a") > x_of("c"), "abc right of def");
+        assert!(x_of("c") > x_of("d"), "def right of ghi");
     }
 }

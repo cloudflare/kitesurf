@@ -11,8 +11,8 @@ use wave_dom::NodeId;
 
 use super::Builder;
 use crate::box_tree::{
-    BoxKind, BoxNode, StyleId, BOX_FLAG_INLINE_CONTENT, BOX_FLAG_INLINE_DOM_DIRECT,
-    BOX_FLAG_PIECE_CUT_END, BOX_FLAG_PIECE_CUT_START,
+    is_inline_level_box, BoxKind, BoxNode, StyleId, BOX_FLAG_INLINE_CONTENT,
+    BOX_FLAG_INLINE_DOM_DIRECT, BOX_FLAG_PIECE_CUT_END, BOX_FLAG_PIECE_CUT_START,
 };
 use crate::geometry::{LogicalEdges, PhysicalEdges};
 use crate::style_extract::{BoxStyle, DisplayMode, FloatSide, LengthPct, LengthPctAuto, PositionKind};
@@ -237,7 +237,8 @@ impl Builder<'_> {
         let Some(node) = self.tree.get(child) else {
             return false;
         };
-        if self.box_is_oof(child) || self.is_float(child) {
+        let style = self.tree.style_by_id(node.style_id);
+        if is_out_of_flow(style) || style.float != FloatSide::None {
             return false;
         }
         match node.kind {
@@ -245,7 +246,7 @@ impl Builder<'_> {
             BoxKind::Inline => {
                 node.flags & (BOX_FLAG_INLINE_CONTENT | BOX_FLAG_INLINE_DOM_DIRECT) != 0
             }
-            _ => self.is_inline_level_box(child),
+            _ => is_inline_level_box(node.kind, style.display),
         }
     }
 
@@ -259,15 +260,21 @@ impl Builder<'_> {
     }
 
     pub(super) fn is_float(&self, id: BoxId) -> bool {
-        !self.box_is_oof(id)
-            && self
-                .tree
-                .style(id)
-                .is_some_and(|style| style.float != FloatSide::None)
+        let Some(node) = self.tree.get(id) else {
+            return false;
+        };
+        let style = self.tree.style_by_id(node.style_id);
+        style.float != FloatSide::None && !is_out_of_flow(style)
     }
 
     fn splits_inline(&self, child: BoxId) -> bool {
-        !self.box_is_oof(child) && !self.is_float(child) && !self.is_inline_level_box(child)
+        let Some(node) = self.tree.get(child) else {
+            return true;
+        };
+        let style = self.tree.style_by_id(node.style_id);
+        !is_out_of_flow(style)
+            && style.float == FloatSide::None
+            && !is_inline_level_box(node.kind, style.display)
     }
 
     /// Whether a line of only `run` can be left out: it holds pieces of split elements, which
@@ -293,17 +300,34 @@ impl Builder<'_> {
     pub(super) fn inline_run_end(&self, children: &[BoxId], start: usize) -> usize {
         let (mut end, mut has_content) = (start, false);
         while let Some(&child) = children.get(end) {
-            let joins_line = self.box_is_oof(child) || self.is_float(child);
+            let Some(node) = self.tree.get(child) else {
+                break;
+            };
+            let style = self.tree.style_by_id(node.style_id);
+            let is_oof = is_out_of_flow(style);
+            let joins_line = is_oof || style.float != FloatSide::None;
             if joins_line {
                 if !has_content {
                     break;
                 }
-            } else if !self.is_inline_level_box(child) {
+            } else if !is_inline_level_box(node.kind, style.display) {
                 break;
+            } else {
+                has_content |= match node.kind {
+                    BoxKind::Text => !self.is_blank_text(child),
+                    BoxKind::Inline => {
+                        node.flags & (BOX_FLAG_INLINE_CONTENT | BOX_FLAG_INLINE_DOM_DIRECT) != 0
+                    }
+                    _ => true,
+                };
             }
-            has_content |= self.has_inline_content(child);
             end += 1;
         }
         end
     }
+}
+
+/// Whether the box is positioned out of flow, so that a line does not hold it.
+fn is_out_of_flow(style: &BoxStyle) -> bool {
+    matches!(style.position, PositionKind::Absolute | PositionKind::Fixed)
 }

@@ -34,7 +34,7 @@ impl Builder<'_> {
             if !el.ns().is_html() || &**doc.tag_name(el) != "legend" {
                 return false;
             }
-            let style = self.element_style(child, el);
+            let style = self.element_style(child, el).id;
             let style = self.tree.style_by_id(style);
             !matches!(style.display, DisplayMode::None | DisplayMode::Contents)
                 && !is_out_of_flow(style)
