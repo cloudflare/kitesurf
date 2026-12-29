@@ -9,6 +9,8 @@ pub mod container;
 pub mod declaration_block;
 pub mod easing;
 pub mod property_reg;
+mod shorthand_text;
+pub mod timing;
 
 pub use animation::{parse_keyframes, KeyframeStop, KeyframesRule};
 pub use container::{eval_container_query, ContainerMetrics};
