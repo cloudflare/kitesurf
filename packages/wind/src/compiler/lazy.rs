@@ -6,15 +6,21 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
+use crate::compiler::bytecode::{ChunkArena, ChunkMark};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as CError;
+use crate::parser::ast::{ClassElementAst, ExprKind, FnId, Program, PropAst, StmtKind};
 
 /// Parent compiler scope snapshot recorded when a function body was deferred.
 #[derive(Clone, Debug)]
 pub(crate) struct LazyParentSnapshot {
     pub(crate) strict: bool,
     pub(crate) class_init: bool,
+    pub(crate) super_call: bool,
+    pub(crate) scopes: Vec<alloc::sync::Arc<crate::compiler::scope::ScopeSnapshot>>,
     pub(crate) dynamic_scopes: Vec<crate::compiler::dynamic_scope::DynamicScope>,
     pub(crate) eval: crate::compiler::dynamic_scope::EvalState,
     pub(crate) const_regs: Vec<(u8, crate::value::Value)>,
@@ -24,11 +30,13 @@ pub(crate) struct LazyParentSnapshot {
     pub(crate) checks_uninitialized_this: bool,
     pub(crate) this_initialized: bool,
     pub(crate) prove_this_initialized: bool,
+    pub(crate) origin_shift: i64,
 }
 
 /// Compiler context for a deferred function: ancestor scopes, private names, and binding ids.
 #[derive(Clone, Debug)]
 pub struct LazyCompilerSnapshot {
+    pub(crate) parents: Vec<alloc::sync::Arc<LazyParentSnapshot>>,
     pub(crate) private_scopes: Vec<Vec<(Atom, Atom)>>,
     pub(crate) next_binding_id: u32,
 }
@@ -37,6 +45,12 @@ pub(crate) fn skip_trivia(bytes: &[u8], mut pos: usize) -> usize {
     loop {
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
             pos += 1;
+        }
+        let Some(&b) = bytes.get(pos) else {
+            return pos;
+        };
+        if b != b'/' && b != b'<' {
+            return pos;
         }
         if bytes
             .get(pos..)
@@ -120,11 +134,20 @@ pub(crate) fn method_params_offset(source: &str) -> Option<usize> {
             b'(' => return Some(pos),
             b'[' => pos = skip_computed_key(bytes, pos)?,
             b'\'' | b'"' | b'`' => pos = skip_quoted(bytes, pos)?,
+            byte if is_method_name_byte(byte) => {
                 pos += 1;
+                while pos < bytes.len() && is_method_name_byte(bytes[pos]) {
+                    pos += 1;
+                }
             }
             _ => return None,
         }
     }
+}
+
+#[inline]
+fn is_method_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#' | b'.' | b'\\' | b'*') || b >= 0x80
 }
 
 pub(crate) fn wrapper_offset(source: &str, flags: u16) -> u32 {
@@ -175,6 +198,13 @@ pub(crate) fn find_function_id(program: &Program) -> Option<FnId> {
                         }
                     });
                 }
+                if let ExprKind::Class(class) = kind {
+                    let elems = arena.classes[class.0 as usize].elems;
+                    return arena.class_elems(elems).iter().find_map(|elem| match elem {
+                        ClassElementAst::Method { func, .. } => Some(*func),
+                        _ => None,
+                    });
+                }
             }
             _ => {}
         }
@@ -186,15 +216,29 @@ fn shift_span(span: Span, delta: i64) -> Result<Span, CError> {
     let start = i64::from(span.start) + delta;
     let end = i64::from(span.end) + delta;
     if !(0..=i64::from(u32::MAX)).contains(&start) || !(0..=i64::from(u32::MAX)).contains(&end) {
+        return Err(shift_overflow());
     }
     Ok(Span::new(start as u32, end as u32))
 }
 
+fn shift_overflow() -> CError {
+    CError::new(ErrorKind::InternalError, "lazy span shift overflow")
+}
+
 pub(crate) fn shift_chunk_spans(
     chunks: &mut ChunkArena,
+    mark: ChunkMark,
     delta: i64,
 ) -> Result<(), CError> {
+    for id in chunks.since(mark).to_vec() {
+        let Some(body) = chunks.get_mut(id).and_then(|chunk| chunk.as_verified_mut()) else {
+            continue;
+        };
+        body.set_source_span(shift_span(body.source_span, delta)?);
+        if !body.shift_spans(delta) {
+            return Err(shift_overflow());
         }
     }
+    chunks.shift_text_spans(mark, |span| shift_span(span, delta))?;
     Ok(())
 }

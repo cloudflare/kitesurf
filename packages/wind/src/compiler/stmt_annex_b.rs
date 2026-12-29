@@ -4,14 +4,19 @@
 
 //! Annex B block-level function declarations and switch lexical scoping.
 
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use super::Ctx;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::{branches::type_operand, unwrap_paren};
+use crate::compiler::scope::{Resolved, analyze_switch_lexicals, collect_block_lexicals};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 impl Compiler<'_> {
     /// Copies a block-scoped function value to its Annex B outer var binding.
@@ -74,8 +79,57 @@ impl Compiler<'_> {
         result
     }
 
+    /// Whether every test is a constant, so that no test can change the value they compare with.
+    /// A test that is missing marks the default clause.
     #[optimize(size)]
+    fn has_constant_cases(&mut self, cases: Range) -> bool {
+        let arena = self.arena;
+        arena.cases(cases).iter().all(|case| {
+            case.test.is_none()
+                || matches!(arena.expr(case.test).kind, ExprKind::String(_))
+                || self.const_expr_value(case.test).is_some()
+        })
+    }
+
+    #[optimize(size)]
+    fn typeof_switch_arg(
+        &mut self,
+        discriminant: ExprId,
+        cases: Range,
+    ) -> Result<Option<ExprId>, JsError> {
+        let disc_id = unwrap_paren(self.arena, discriminant);
+        let ExprKind::Unary {
+            op: UnaryOp::Typeof,
+            arg,
+        } = self.arena.expr(disc_id).kind
+        else {
+            return Ok(None);
+        };
+        let arg_id = unwrap_paren(self.arena, arg);
+        if let ExprKind::Identifier(atom) = self.arena.expr(arg_id).kind
+            && matches!(
+                self.resolve_name(atom)?,
+                Resolved::Global | Resolved::Dynamic { .. }
+            )
+        {
+            return Ok(None);
+        }
+        for case in self.arena.cases(cases).iter() {
+            if case.test.is_none() {
+                continue;
+            }
+            let test_id = unwrap_paren(self.arena, case.test);
+            if !matches!(self.arena.expr(test_id).kind, ExprKind::String(_))
+                && self.const_expr_value(case.test).is_none()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(arg))
+    }
+
     /// Compiles a switch statement with its shared case-clause lexical scope.
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_switch_scoped(
         &mut self,
@@ -84,6 +138,22 @@ impl Compiler<'_> {
         span: Span,
         ctx: &mut Ctx,
     ) -> Result<(), JsError> {
+        let typeof_arg = self.typeof_switch_arg(discriminant, cases)?;
+        let local = match typeof_arg {
+            Some(arg) => self.try_direct_local(arg)?,
+            None => match self.has_constant_cases(cases) {
+                true => self.try_direct_local(discriminant)?,
+                false => None,
+            },
+        };
+        let disc = match local {
+            Some(reg) => reg,
+            None => {
+                let reg = self.alloc_hidden_local(span)?;
+                self.compile_expr_to(typeof_arg.unwrap_or(discriminant), reg)?;
+                reg
+            }
+        };
         let arena = self.arena;
         let case_items: Vec<(ExprId, Range)> = arena
             .cases(cases)
@@ -101,6 +171,10 @@ impl Compiler<'_> {
             None
         } else {
             Some(self.enter_lexical_scope(&flat, &mut decls, span)?)
+        };
+        let result = match typeof_arg {
+            Some(_) => self.compile_typeof_switch_cases(disc, &case_items, span, ctx),
+            None => self.compile_switch_cases(disc, &case_items, span, ctx),
         };
         if let Some(exit) = exit {
             self.leave_lexical_scope(exit, span);
@@ -137,8 +211,90 @@ impl Compiler<'_> {
     ) -> Result<(), JsError> {
         let (labels, end) = self.switch_labels(case_items);
         let default_label = Self::default_case_label(case_items, &labels);
+        // Constants run no code, so a row of them can be tested at once. Any other test has to
+        // wait until all the cases above it have failed.
+        let mut constants: Vec<(Value, usize)> = Vec::new();
+        for (&(test, _), &label) in case_items.iter().zip(&labels) {
+            if test.is_none() {
+                continue;
+            }
+            if let Some(constant) = self.strict_constant(test)? {
+                constants.push((constant, label));
+                continue;
+            }
+            if !constants.is_empty() {
+                let next = self.new_label();
+                self.emit_constant_cases(disc, &constants, next, span);
+                self.bind_label(next);
+                constants.clear();
+            }
+            let mark = self.temp_mark();
+            let value = self.operand_reg(test)?.0;
+            self.emit_register_test(CompareTest::StrictEq, (disc, value), label, true, span);
+            self.free_temps(mark);
+        }
+        let otherwise = default_label.unwrap_or(end);
+        if self.emit_constant_cases(disc, &constants, otherwise, span) {
+            self.emit_jmp_label(otherwise, span);
+        }
+        self.emit_switch_bodies(case_items, &labels, end, ctx)
+    }
+
+    #[optimize(size)]
+    fn compile_typeof_switch_cases(
+        &mut self,
+        disc: u8,
+        case_items: &[(ExprId, Range)],
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
         let (labels, end) = self.switch_labels(case_items);
         let default_label = Self::default_case_label(case_items, &labels);
+        let otherwise = default_label.unwrap_or(end);
+        let mut targets = [otherwise; 8];
+        let mut seen = 0u8;
+        let mut single: Option<(u16, usize)> = None;
+        for (&(test, _), &label) in case_items.iter().zip(&labels) {
+            if test.is_none() {
+                continue;
+            }
+            let test_id = unwrap_paren(self.arena, test);
+            let ExprKind::String(name) = self.arena.expr(test_id).kind else {
+                continue;
+            };
+            let Some(prim) = type_operand(self.strings.slice(name)) else {
+                continue;
+            };
+            let index = usize::from(prim - PRIM_TYPE);
+            let bit = 1u8 << index;
+            if seen & bit != 0 {
+                continue;
+            }
+            seen |= bit;
+            targets[index] = label;
+            single = Some((prim, label));
+        }
+        if seen.count_ones() >= 2 {
+            self.ctx_mut().emit_typeof_table(disc, targets, span);
+        } else {
+            if let Some((prim, label)) = single {
+                let header = encode_abx(Opcode::CmpPrimJmp, disc, prim);
+                self.ctx_mut()
+                    .emit_test(header, CompareTest::StrictEq, label, true, span);
+            }
+            self.emit_jmp_label(otherwise, span);
+        }
+        self.emit_switch_bodies(case_items, &labels, end, ctx)
+    }
+
+    #[optimize(size)]
+    fn emit_switch_bodies(
+        &mut self,
+        case_items: &[(ExprId, Range)],
+        labels: &[usize],
+        end: usize,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
         self.push_break_target(None, end, usize::MAX);
         let arena = self.arena;
         for (index, (_, consequent)) in case_items.iter().enumerate() {
@@ -153,5 +309,16 @@ impl Compiler<'_> {
         self.bind_label(end);
         Ok(())
     }
+
     #[optimize(size)]
+    fn emit_constant_cases(
+        &mut self,
+        disc: u8,
+        cases: &[(Value, usize)],
+        miss: usize,
+        span: Span,
+    ) -> bool {
+        let strings = &mut self.heap.strings;
+        self.funcs[self.cur].emit_constant_cases(strings, disc, cases, miss, span)
+    }
 }

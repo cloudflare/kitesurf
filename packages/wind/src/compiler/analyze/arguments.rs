@@ -2,6 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! Decides how a function gets its `arguments`: from its registers, as an object, or as an object
+//! that shares its elements with the parameters.
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::compiler::function::ParamPlan;
 use super::walk::{AstScan, scan_class, scan_expr, scan_function, scan_stmt};
@@ -13,20 +18,42 @@ use crate::parser::PError as JsError;
 use crate::small_map::SmallSet;
 use crate::parser::ast::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArgumentsUse {
+    /// Something may change a parameter, change the object, or keep it. A sloppy function has to
+    /// connect the two.
+    Mapped,
+    Object,
+    /// Reads `arguments` only through non-optional `arguments.length` in the function itself,
+    /// with no declarations or mutations, so the caller's argument count is all it needs.
+    LengthOnly,
+    /// Reads `arguments` only via non-optional `arguments.length` and `arguments[key]` in the
+    /// function itself, with unmodified parameters and no declarations or other uses.
+    Indexed,
+    /// Every use is `x.apply(y, arguments)` in the function itself, and the parameters keep
+    /// their values, so the registers always hold what the object would.
+    Applied,
+}
+
 impl Compiler<'_> {
     pub(crate) fn arguments_use(
         &mut self,
         fn_id: FnId,
         plans: &[ParamPlan],
     ) -> Result<ArgumentsUse, JsError> {
+        let arena = self.arena;
+        let Some(params) = simple_names(arena, plans) else {
             return Ok(ArgumentsUse::Object);
+        };
+        let Some(func) = arena.functions.get(fn_id.0 as usize) else {
             return Ok(ArgumentsUse::Object);
+        };
         let length_atom = self.atoms.intern("length");
         let apply_atom = self.atoms.intern("apply");
         let call_atom = self.atoms.intern("call");
         let slice_atom = self.atoms.intern("slice");
         let scan = Scan {
+            compiler: self,
             arena,
             params: &params,
             args_atom: self.atom_arguments,
@@ -34,10 +61,42 @@ impl Compiler<'_> {
             apply_atom,
             call_atom,
             slice_atom,
+            param_written: false,
+            unsafe_args: false,
+            declared_args: false,
+            applied: false,
+            length_read: false,
+            indexed_read: false,
+            iterated: false,
+            read: false,
+            nested: 0,
             branch_depth: 0,
         };
+        scan.run(func)
+    }
+
+    /// Returns the `CreateArguments` payload of a mapped object, `(const_index << 1) | 1`, or 0
+    /// when there is no parameter to map.
     pub(crate) fn arguments_map_payload(&mut self, plans: &[ParamPlan]) -> Result<u32, JsError> {
+        let params = simple_names(self.arena, plans).unwrap_or_default();
+        if params.is_empty() {
+            return Ok(0);
+        }
         let mut units: Vec<u16> = vec![0; params.len()];
+        if params.len() <= 16 {
+            for (index, atom) in params.iter().enumerate() {
+                let slot = plans[index].slot;
+                if slot != 0 && !params[index + 1..].contains(atom) {
+                    units[index] = u16::from(slot);
+                }
+            }
+        } else {
+            let mut seen: SmallSet<Atom> = SmallSet::default();
+            for (index, atom) in params.iter().enumerate().rev() {
+                let slot = plans[index].slot;
+                if seen.insert(*atom) && slot != 0 {
+                    units[index] = u16::from(slot);
+                }
             }
         }
         if units.iter().all(|&unit| unit == 0) {
@@ -53,6 +112,14 @@ impl Compiler<'_> {
     }
 }
 
+fn simple_names(arena: &AstArena, plans: &[ParamPlan]) -> Option<Vec<Atom>> {
+    let name = |plan: &ParamPlan| match arena.pat(plan.pat).kind {
+        PatKind::Ident(atom) => Some(atom),
+        _ => None,
+    };
+    plans.iter().map(name).collect()
+}
+
 struct Scan<'a, 'b> {
     compiler: &'a Compiler<'b>,
     arena: &'b AstArena,
@@ -62,16 +129,48 @@ struct Scan<'a, 'b> {
     apply_atom: Atom,
     call_atom: Atom,
     slice_atom: Atom,
+    param_written: bool,
+    unsafe_args: bool,
+    declared_args: bool,
+    applied: bool,
+    length_read: bool,
+    indexed_read: bool,
+    iterated: bool,
+    /// Reads the object in a way that works the same whether it is mapped or not, but does not
+    /// work without one.
+    read: bool,
+    /// Counts the functions and classes around the current node, because the registers belong to
+    /// the scanned function alone.
+    nested: u32,
     /// Tracked by the shared walker; this scan does not read it.
     branch_depth: u32,
 }
 
 impl Scan<'_, '_> {
     fn run(mut self, func: &FunctionAst) -> Result<ArgumentsUse, JsError> {
+        if self.is_param(self.args_atom) || func.name == Some(self.args_atom) {
+            self.declared_args = true;
+        }
         let arena = self.arena;
         scan_function(&mut self, arena, func, true)?;
+        if !self.unsafe_args && !self.declared_args && !self.read && !self.applied {
+            if self.length_read && !self.indexed_read && !self.iterated {
                 return Ok(ArgumentsUse::LengthOnly);
+            }
+            if (self.indexed_read || (self.iterated && self.length_read)) && !self.param_written {
                 return Ok(ArgumentsUse::Indexed);
+            }
+        }
+        let mapped = self.param_written || self.unsafe_args;
+        let needs_object = self.read
+            || self.length_read
+            || self.indexed_read
+            || (self.declared_args && self.iterated);
+        Ok(match (mapped, needs_object) {
+            (true, _) => ArgumentsUse::Mapped,
+            (false, true) => ArgumentsUse::Object,
+            (false, false) => ArgumentsUse::Applied,
+        })
     }
 
     fn is_param(&self, atom: Atom) -> bool {
@@ -89,8 +188,19 @@ impl Scan<'_, '_> {
 
     fn note_write(&mut self, atom: Atom, visible: bool) {
         if self.is_param(atom) {
+            self.param_written = true;
         }
         if visible && atom == self.args_atom {
+            self.unsafe_args = true;
+        }
+    }
+
+    fn note_decl(&mut self, atom: Atom, visible: bool) {
+        if visible && atom == self.args_atom {
+            self.declared_args = true;
+        }
+    }
+
     #[optimize(size)]
     fn safe_call(&mut self, call: ExprId, callee: ExprId, args: Range) -> Result<bool, JsError> {
         let arena = self.arena;
@@ -117,8 +227,14 @@ impl Scan<'_, '_> {
             {
                 return Ok(false);
             }
+            // An optional chain is compiled elsewhere, and `super.apply` is not a method call.
+            // Those get an object, like everything that `applied_arguments` refuses.
+            self.read |= self.nested > 0
+                || !self.compiler.is_method_call(callee)
+                || self.compiler.chain_needs_optional(call);
             self.expr(object, true, false)?;
             self.expr(first, true, false)?;
+            self.applied = true;
             return Ok(true);
         }
         if property_atom == self.call_atom {
@@ -138,6 +254,7 @@ impl Scan<'_, '_> {
                 return Ok(false);
             }
             let slice_object = *slice_object;
+            self.read = true;
             self.expr(slice_object, true, false)?;
             return Ok(true);
         }
@@ -321,6 +438,7 @@ impl<'a, 'b> AstScan for Scan<'a, 'b> {
         match &arena.expr(id).kind {
             ExprKind::Identifier(atom) => {
                 if ctx && *atom == self.args_atom {
+                    self.unsafe_args = true;
                 }
                 Ok(())
             }
@@ -329,6 +447,8 @@ impl<'a, 'b> AstScan for Scan<'a, 'b> {
             } => {
                 let (object, property) = (*object, *property);
                 if ctx && self.is_args(object) {
+                    self.unsafe_args = true;
+                }
                 self.expr(object, ctx, false)?;
                 if let MemberProp::Expr(key) = property {
                     self.expr(key, ctx, false)?;

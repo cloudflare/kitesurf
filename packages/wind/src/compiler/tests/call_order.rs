@@ -2,6 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! A call reads its method before its arguments, a template converts each value before the next
+//! one is evaluated, and an iterator that fails is not closed.
+
+use alloc::format;
 
 fn check(rows: &[(&str, &str)]) {
     for (source, expected) in rows {
@@ -105,6 +109,26 @@ fn a_method_is_read_before_an_argument_that_throws() {
 }
 
 #[test]
+fn a_template_converts_each_value_before_it_evaluates_the_next() {
+    let object = "var o = { toString() { l.push('o'); return 's'; }, valueOf() { return 1; } };";
+    check(&[
+        ("var a = [1]; `${a}|${a.push(2)}|${a}`", "1|2|1,2"),
+        ("var a = [1]; `${a}|${a[0] = 5}`", "1|5"),
+        (
+            &format!("var l = []; {object} `${{o}}${{l.push('x')}}`; l.join()"),
+            "o,x",
+        ),
+        (&format!("var l = []; {object} `${{o}}-${{o}}`"), "s-s"),
+        // So many parts do not fit into registers, and are added one by one instead.
+        // An addition would call `valueOf`, which is wrong for a template.
+        (
+            &format!("var l = []; {object} `{}`", "${o}".repeat(300)),
+            &"s".repeat(300),
+        ),
+    ]);
+}
+
+#[test]
 fn a_template_converts_before_a_later_getter_or_operator() {
     let object = "var l = []; \
         var a = { toString() { l.push('a'); return 'a'; } };";
@@ -196,4 +220,31 @@ fn template_conversions_stay_bounded() {
     );
     assert_eq!(count("function f(a, c) { return `${1 + 2}${a.b}`; }"), 0);
     assert_eq!(count("function f(a, c) { return `${a.b}${c}`; }"), 0);
+}
+
+#[test]
+fn template_conversion_runs_before_captured_reads_and_throws_on_symbol() {
+    check(&[
+        (
+            "(() => { let x = 1; const o = { toString() { x = 2; return 'o'; } }; \
+             return `${o}${x}`; })()",
+            "o2",
+        ),
+        (
+            "(() => { let x = 1; const o = { toString() { x = 2; return 'o'; } }; \
+             function f() { return `${o}${x}`; } return f(); })()",
+            "o2",
+        ),
+        (
+            "(() => { let ran = false; const s = Symbol('s'); \
+             try { `${s}${ran = true}`; } catch (e) { return e.name + ':' + ran; } })()",
+            "TypeError:false",
+        ),
+        (
+            "(() => { let ran = false; \
+             const o = { [Symbol.toPrimitive]() { return Symbol('s'); } }; \
+             try { `${o}${ran = true}`; } catch (e) { return e.name + ':' + ran; } })()",
+            "TypeError:false",
+        ),
+    ]);
 }

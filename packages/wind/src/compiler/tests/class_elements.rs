@@ -2,6 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use alloc::{format, vec};
+use alloc::string::ToString;
+
 fn check(cases: &[(&str, &str)]) {
     for (body, expected) in cases {
         let source = format!(
@@ -185,4 +188,23 @@ fn a_parent_from_another_script_keeps_its_private_members() {
     engine.eval_script(parent).expect("parent");
     let child = "class B extends A { last; constructor() { super() } } String(new B().n)";
     assert_eq!(engine.eval_script(child).expect("child"), "1");
+}
+
+#[test]
+fn atom_key_const_ascii_non_ascii_and_surrogate_roundtrip() {
+    let source = r#"
+        class K {
+          getWorldMatrix() { return 1; }
+          café() { return 2; }
+          "\uD800"() { return 3; }
+        }
+        const k = new K();
+        const tag = "getWorldMatrix";
+        [k[tag](), k.café(), k["\uD800"](), k.café.name,
+         k["\uD800"].name.charCodeAt(0)].join(",")
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("atom key constants"),
+        "1,2,3,café,55296"
+    );
 }

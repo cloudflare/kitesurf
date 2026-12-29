@@ -5,6 +5,9 @@
 //! A function declaration can run before a `let` that stands above it in the source, so the
 //! position of a reference does not show that the `let` has its value.
 
+use core::cmp::Reverse;
+use alloc::collections::BinaryHeap;
+use alloc::vec::Vec;
 
 use crate::small_map::SmallMap;
 
@@ -55,6 +58,7 @@ pub(super) fn keep_checks(
         }
         visit_stmt(arena, function, eval_atom, &mut tracker);
         let found = match &mut tracker {
+            RefTracker::Found(found) => core::mem::take(&mut found.found),
             _ => Vec::new(),
         };
         for name in found {

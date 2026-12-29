@@ -21,6 +21,7 @@ pub(crate) enum Folded {
     Bool(bool),
     Null,
     Undefined,
+    Str(SmallVec<[u16; 16]>),
 }
 
 #[optimize(size)]
@@ -146,6 +147,7 @@ pub(crate) fn eval_const_unary(op: UnaryOp, value: Value) -> Option<Value> {
     }
 }
 
+pub(crate) fn const_truthy(value: Value) -> bool {
     if let Some(int) = const_i32(value) {
         return int != 0;
     }
@@ -266,6 +268,7 @@ impl<'a> Compiler<'a> {
                     && binding.wide_slot.is_none()
                 {
                     set_const_reg(&mut self.funcs[owner].const_regs, binding.reg, value);
+                    self.invalidate_snapshot(owner);
                 }
             }
             if !pure {
@@ -335,6 +338,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     use crate::error::ErrorKind;
 
     fn eval(source: &str) -> String {

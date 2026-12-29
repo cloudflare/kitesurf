@@ -4,9 +4,15 @@
 
 //! Regression tests for local register reuse and loop-head lexical resets.
 
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::compile_source;
 use crate::DefaultHost;
 use crate::atom::AtomTable;
+use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op};
+use crate::compiler::emit::MAX_FAST_LOCAL;
 use crate::compiler::verify_chunk;
 use crate::parser::parse_script;
 use crate::realm::Realm;
@@ -685,6 +691,7 @@ fn row53_complex_parameters_unchanged() {
 
 #[test]
 fn spilled_parameters_bind_wide_slots() {
+    let source = format!("function f({}){{return a199;}}", params_names(200));
     let (chunks, atoms, _root) = compile_source(&source).expect("compile");
     let mut found = None;
     for index in 1..=chunks.len() {
@@ -693,9 +700,11 @@ fn spilled_parameters_bind_wide_slots() {
         if let Some(body) = chunks.get(id).and_then(|chunk| chunk.as_resident())
             && atoms.resolve(body.name) == Some("f")
         {
+            found = Some(body);
             break;
         }
     }
+    let body = found.expect("function f chunk");
     let mut set_wide = 0;
     let mut pc = 0;
     while pc < body.code.len() {
@@ -710,6 +719,8 @@ fn spilled_parameters_bind_wide_slots() {
             pc += 1;
         }
     }
+    assert_eq!(set_wide, 200 - (MAX_FAST_LOCAL - 1));
+    assert!(reads_wide_slot(body));
 }
 
 #[test]
@@ -817,11 +828,22 @@ fn fast_local_limit_spills_only_large_frames() {
         }
     }
     let mut wide = String::from("function g(){");
+    for index in 0..MAX_FAST_LOCAL {
         wide.push_str(&format!("let v{index}={index};"));
     }
+    wide.push_str(&format!("return v{};}}", MAX_FAST_LOCAL - 1));
     let (chunks, atoms, _root) = compile_source(&wide).expect("compile");
     let body = function_body(&chunks, &atoms, "g");
+    assert!(reads_wide_slot(body));
     assert!(body.max_regs >= 257);
+}
+
+fn reads_wide_slot(body: &ChunkBody) -> bool {
+    body.code.iter().any(|&word| match decode_op(word) {
+        Opcode::Mov => decode_bx(word) >= 256,
+        Opcode::Ext => decode_a(word) == ExtOp::GetWideLocal as u8,
+        _ => false,
+    })
 }
 
 fn close_upvals(body: &ChunkBody) -> usize {

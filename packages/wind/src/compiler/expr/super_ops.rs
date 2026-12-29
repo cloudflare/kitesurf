@@ -4,14 +4,19 @@
 
 //! `super` operations, function name inference, and shared call helpers.
 
+use alloc::boxed::Box;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::{Binding, BindingKind, Resolved};
 use crate::compiler::spill::{reg_count, reg_index};
+use super::TargetUse;
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+
+mod update;
 
 pub(crate) use update::update_imm;
 
@@ -68,6 +73,8 @@ impl<'a> Compiler<'a> {
         Ok(true)
     }
 
+    // SetFunctionName is an internal definition, not a call through the page's
+    // replaceable Object.defineProperty. Only the name itself needs a temporary.
     #[optimize(size)]
     pub(crate) fn emit_define_function_name(
         &mut self,
@@ -75,7 +82,28 @@ impl<'a> Compiler<'a> {
         name: Atom,
         span: Span,
     ) -> Result<(), JsError> {
+        let child = self.ctx().last_closure(value_reg);
+        if let Some(chunk) = child.and_then(|child| self.chunks.get_mut(child)) {
+            let inferred = match &mut chunk.storage {
+                ChunkStorage::Resident(body) => body.infer_name(name),
+                ChunkStorage::Lazy(id) => self
+                    .lazy_store
+                    .as_mut()
+                    .and_then(|store| store.entry_mut(*id))
+                    .is_some_and(|entry| entry.infer_name(name)),
+                _ => false,
+            };
+            if inferred {
+                return Ok(());
+            }
+        }
         let mark = self.temp_mark();
+        let text = self.alloc_temp(span)?;
+        self.emit_atom_key_const(name, text, span)?;
+        let key = self.atoms.intern("name");
+        let index = self.chunk_atom_idx(key)?;
+        let payload = u32::from(value_reg) | (u32::from(text) << 8) | (u32::from(index) << 16);
+        self.emit_ext(ExtOp::DefineDataProp, DEFINE_FUNCTION_NAME, payload, span);
         self.free_temps(mark);
         Ok(())
     }
@@ -109,8 +137,14 @@ impl<'a> Compiler<'a> {
         self.emit_this(recv, span)
     }
 
+    fn emit_super_get(&mut self, dst: u8, base: u8, key: u8, recv: u8, span: Span) {
+        let payload = u32::from(base) | (u32::from(key) << 8) | (u32::from(recv) << 16);
+        self.emit_ext(ExtOp::GetSuperElem, u16::from(dst), payload, span);
     }
 
+    fn emit_super_set(&mut self, base: u8, key: u8, value: u8, recv: u8, span: Span) {
+        let payload = u32::from(base) | (u32::from(key) << 8) | (u32::from(recv) << 16);
+        self.emit_ext(ExtOp::SetSuperElem, u16::from(value), payload, span);
     }
 
     #[optimize(size)]
@@ -118,6 +152,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         property: MemberProp,
         span: Span,
+    ) -> Result<(u8, u8, u8), JsError> {
         let recv = self.alloc_temp(span)?;
         self.emit_super_receiver(recv, span)?;
         let key = self.alloc_temp(span)?;
@@ -131,8 +166,12 @@ impl<'a> Compiler<'a> {
             MemberProp::Private(_) => {
                 return Err(JsError::syntax("invalid super private name", span));
             }
+        }
         let base = self.alloc_temp(span)?;
+        self.emit_ext(ExtOp::GetSuperBase, base as u16, 0, span);
+        Ok((recv, base, key))
     }
+
     #[optimize(size)]
     pub(crate) fn emit_super_member_get(
         &mut self,
@@ -141,12 +180,15 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
+        if let MemberProp::Ident(atom) = property {
             let recv = self.alloc_temp(span)?;
             self.emit_super_receiver(recv, span)?;
             let idx = self.chunk_atom_idx(atom)?;
             let payload = recv as u32 | ((idx as u32) << 8);
             self.emit_ext(ExtOp::GetSuperProp, dst as u16, payload, span);
         } else {
+            let (recv, base, key) = self.emit_super_lvalue(property, span)?;
+            self.emit_super_get(dst, base, key, recv, span);
         }
         self.free_temps(mark);
         Ok(())
@@ -191,6 +233,18 @@ impl<'a> Compiler<'a> {
         }
         let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
         self.emit_super_callee(base, property, span)?;
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
+        if has_spread && let Some((prefix, tail)) = self.trailing_spread(arg_ids) {
+            self.emit_tail_spread_call(base, prefix, tail, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
         self.emit_call_args(base + 2, arg_ids, has_spread, span)?;
         if has_spread {
             let payload = u32::from(base + 2) | (u32::from(reg_count(argc)?) << 8);
@@ -203,6 +257,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    pub(crate) fn lookup_binding_from(&self, start: usize, atom: Atom) -> Option<Binding> {
+        let mut cursor = Some(start);
         while let Some(index) = cursor {
             if let Some(binding) = self.find_in_func_scopes(index, atom) {
                 return Some(binding);
@@ -210,6 +266,10 @@ impl<'a> Compiler<'a> {
             cursor = self.funcs.get(index).and_then(|ctx| ctx.parent);
         }
         None
+    }
+
+    pub(crate) fn lookup_binding_info(&self, atom: Atom) -> Option<Binding> {
+        self.lookup_binding_from(self.cur, atom)
     }
 
     pub(crate) fn global_lexical_tdz(&self, atom: Atom, at: u32) -> bool {
@@ -231,8 +291,18 @@ impl<'a> Compiler<'a> {
         let Some(binding) = self.lookup_binding_info(atom) else {
             return Ok(());
         };
+        // Modules leave out the positions of their bindings. An import among them cannot be
+        // assigned even before it has a value, so the error has to stay a `TypeError`.
+        let of_module = binding.kind == BindingKind::Const && binding.init_pos == 0;
+        if !binding.global || !binding.kind.is_lexical() || of_module || binding.owner == self.cur {
             return Ok(());
         }
+        self.emit_global_check(atom, span)
+    }
+
+    /// Reads a global, which throws if it has no value yet. The position alone cannot tell: the
+    /// default in `let {a, b = (a = 1)} = x` stands before the end of the declaration of `a`.
+    pub(crate) fn emit_global_check(&mut self, atom: Atom, span: Span) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
         let target = self.global_atom(atom);
@@ -249,8 +319,34 @@ impl<'a> Compiler<'a> {
         excluded: &[ExcludedKey],
         span: Span,
     ) -> Result<u8, JsError> {
+        // The second largest size, since most patterns leave only a few properties.
+        // Both objects would otherwise need a second allocation for the first one.
+        const ROOM: u16 = 2 << 13;
         let rest = self.alloc_temp(span)?;
+        self.emit_abx(Opcode::NewObject, rest, ROOM, span);
+        let mark = self.temp_mark();
+        let mut payload = u32::from(source);
+        if !excluded.is_empty() {
+            // A pattern can exclude more names than fit in a register window.
+            // This private set only needs own keys, so each key doubles as its value.
+            let set = self.alloc_temp(span)?;
+            self.emit_abx(Opcode::NewObject, set, ROOM, span);
+            let literal = self.alloc_temp(span)?;
+            for item in excluded {
+                let key = match *item {
+                    ExcludedKey::Atom(atom) => {
+                        self.emit_atom_key_const(atom, literal, span)?;
+                        literal
+                    }
+                    ExcludedKey::Reg(reg) => reg,
+                };
+                let data = u32::from(set) | (u32::from(key) << 8) | (u32::from(key) << 16);
+                self.emit_ext(ExtOp::DefineComputedProp, 0, data, span);
+            }
+            payload |= u32::from(set) << 8;
         }
+        self.emit_ext(ExtOp::CopyDataProps, u16::from(rest), payload, span);
+        self.free_temps(mark);
         Ok(rest)
     }
 
@@ -284,19 +380,23 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
+        let (recv, base, key) = self.emit_super_lvalue(property, span)?;
         if op == AssignOp::Assign {
             let rhs = self.alloc_temp(span)?;
             self.compile_expr_to(value, rhs)?;
+            self.emit_super_set(base, key, rhs, recv, span);
             self.emit_mov(dst, rhs, span);
             self.free_temps(mark);
             return Ok(());
         }
         if let Some(logical) = super::logical_assign(op) {
             let old = self.alloc_temp(span)?;
+            self.emit_super_get(old, base, key, recv, span);
             let end = self.new_label();
             self.emit_logical_jump(logical, old, end, span);
             let rhs = self.alloc_temp(span)?;
             self.compile_expr_to(value, rhs)?;
+            self.emit_super_set(base, key, rhs, recv, span);
             self.emit_mov(dst, rhs, span);
             let done = self.new_label();
             self.emit_jmp_label(done, span);
@@ -310,10 +410,12 @@ impl<'a> Compiler<'a> {
             JsError::new(ErrorKind::InternalError, "unsupported super assignment")
         })?;
         let old = self.alloc_temp(span)?;
+        self.emit_super_get(old, base, key, recv, span);
         let rhs = self.alloc_temp(span)?;
         self.compile_expr_to(value, rhs)?;
         let new_reg = self.alloc_temp(span)?;
         self.emit_binary_regs(new_reg, binary, old, rhs, span);
+        self.emit_super_set(base, key, new_reg, recv, span);
         self.emit_mov(dst, new_reg, span);
         self.free_temps(mark);
         Ok(())
@@ -325,6 +427,11 @@ impl<'a> Compiler<'a> {
         Ok(match key {
             PropKey::Ident(atom) | PropKey::Private(atom) => Some(atom),
             PropKey::String(id) => {
+                let text = self.strings.name(id);
+                Some(self.atoms.intern(&text))
+            }
+            PropKey::Number(n) => {
+                let text = crate::builtins::number_ops::number_to_string(n, 10);
                 Some(self.atoms.intern(&text))
             }
             PropKey::Computed(_) => None,
@@ -361,6 +468,7 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         match key {
+            ExcludedKey::Atom(atom) => self.emit_get_prop_atom(dst, obj, atom, span),
             ExcludedKey::Reg(reg) => {
                 self.emit_abc(Opcode::GetElem, dst, obj, reg, span);
                 Ok(())
@@ -375,19 +483,30 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
+        let lv = self.prepare_lvalue(target, span, TargetUse::Unknown)?;
         let result = self.store_lvalue(&lv, value_reg, span);
         self.free_temps(mark);
         result
     }
 
+    /// Evaluates the parts of an assignment target. `usage` tells which code runs before the
+    /// store, so that a part whose local cannot change until then needs no copy.
     #[optimize(size)]
     pub(crate) fn prepare_lvalue(
         &mut self,
         target: ExprId,
         span: Span,
+        usage: TargetUse,
     ) -> Result<super::LValue, JsError> {
         let node = self.arena.expr(super::unwrap_paren(self.arena, target));
         match &node.kind {
+            ExprKind::Identifier(atom) => self.prepare_name(*atom, node.span.start, span),
+            ExprKind::Member {
+                object, property, ..
+            } if matches!(self.arena.expr(*object).kind, ExprKind::Super) => {
+                let (recv, base, key) = self.emit_super_lvalue(*property, span)?;
+                Ok(super::LValue::Super { recv, base, key })
+            }
             ExprKind::Member {
                 object, property, ..
             } => {
@@ -402,9 +521,16 @@ impl<'a> Compiler<'a> {
                     MemberProp::Expr(key) => self.may_change_local(*object, key)?,
                     _ => false,
                 };
+                let stays = match usage.value() {
+                    Some(value) => !self.may_change_local(*object, value)?,
+                    None => false,
+                };
+                let direct = !key_changes_object && stays;
+                let obj = match direct || immutable_object {
                     true => self.try_direct_local(*object)?,
                     false => None,
                 };
+                let obj = self.reg_or_temp(obj, *object, span)?;
                 match property {
                     MemberProp::Ident(atom) => {
                         if let Some(slot) = self.ic_slot(*atom) {
@@ -420,13 +546,46 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     MemberProp::Private(atom) => Ok(super::LValue::Private { obj, atom: *atom }),
+                    MemberProp::Expr(key) => self.prepare_element(obj, *key, usage, span),
                 }
             }
             _ => Err(JsError::syntax("invalid assignment target", node.span)),
         }
     }
 
+    /// Finds the variable that an assignment in front of position `at` names.
+    /// One that has no value yet cannot be assigned either.
     #[optimize(size)]
+    pub(crate) fn prepare_name(
+        &mut self,
+        atom: Atom,
+        at: u32,
+        span: Span,
+    ) -> Result<super::LValue, JsError> {
+        let Resolved::Dynamic { depth } = self.resolve_name(atom)? else {
+            return self.prepare_static_name(atom, at, span);
+        };
+        let scope = self.alloc_temp(span)?;
+        self.emit_find_scope(atom, depth, scope, span)?;
+        let mut fallback = None;
+        self.emit_scope_branch(
+            scope,
+            span,
+            |_| Ok(()),
+            |this| {
+                fallback = Some(this.prepare_static_name(atom, at, span)?);
+                Ok(())
+            },
+        )?;
+        let fallback = fallback
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "missing static fallback"))?;
+        Ok(super::LValue::Dynamic {
+            scope,
+            atom,
+            fallback: Box::new(fallback),
+        })
+    }
+
     #[optimize(size)]
     fn prepare_static_name(
         &mut self,
@@ -475,6 +634,7 @@ impl<'a> Compiler<'a> {
             }
             Resolved::Global => {
                 if self.global_lexical_tdz(atom, at) {
+                    self.emit_global_check(atom, span)?;
                 }
                 let immutable = self
                     .lookup_binding_info(atom)
@@ -532,9 +692,19 @@ impl<'a> Compiler<'a> {
                 }
             },
             super::LValue::Elem { obj, key } => {
+                self.emit_abc(Opcode::GetElemRef, dst, *obj, *key, span);
+            }
+            super::LValue::ElemAt { .. } => {
+                return Err(JsError::new(
+                    ErrorKind::InternalError,
+                    "computed index prepared for a write only",
+                ));
             }
             super::LValue::Private { obj, atom } => {
                 self.emit_private_get(dst, *obj, *atom, span)?;
+            }
+            super::LValue::Super { recv, base, key } => {
+                self.emit_super_get(dst, *base, *key, *recv, span);
             }
         }
         Ok(())
@@ -554,6 +724,9 @@ impl<'a> Compiler<'a> {
             | super::LValue::Global { immutable, .. } => *immutable,
             _ => super::ImmutableAssign::Mutable,
         };
+        if let super::LValue::Global { atom, .. } = lv {
+            self.emit_global_lexical_tdz_check(*atom, span)?;
+        }
         if immutable == super::ImmutableAssign::Const
             || (immutable == super::ImmutableAssign::FunctionName && self.ctx().strict)
         {
@@ -595,8 +768,15 @@ impl<'a> Compiler<'a> {
             super::LValue::Elem { obj, key } => {
                 self.emit_abc(Opcode::SetElem, *obj, *key, value, span);
             }
+            super::LValue::ElemAt { obj, key, index } => {
+                self.emit_abc(Opcode::SetElemAt, *obj, *key, value, span);
+                self.emit(index.word(), span);
+            }
             super::LValue::Private { obj, atom } => {
                 self.emit_private_set(*obj, *atom, value, span)?;
+            }
+            super::LValue::Super { recv, base, key } => {
+                self.emit_super_set(*base, *key, value, *recv, span);
             }
         }
         Ok(())

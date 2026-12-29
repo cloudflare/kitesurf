@@ -7,6 +7,10 @@
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, MAX_LOCAL_REG};
+use crate::compiler::expr::unwrap_paren;
+use crate::compiler::ic_slots::OWNED_IC_SLOT_LIMIT;
+use crate::compiler::private_names::PRIVATE_ACCESS;
+use crate::compiler::scope::BindingKind;
 use crate::compiler::spill::{out_of_registers, reg_count, reg_index, too_many_arguments};
 use crate::error::{ErrorKind, Span, error};
 use crate::parser::PError as JsError;
@@ -147,15 +151,35 @@ impl<'a> Compiler<'a> {
 
     /// Reuses an existing inline cache slot for `atom` before allocating another.
     pub(crate) fn reusable_ic_slot(&mut self, atom: Atom) -> Option<u8> {
+        let f = self.ctx_mut();
+        if let Some(slot) = f.shared_ic_slot(atom) {
+            return Some(slot);
         }
+        if f.ic_atoms.len() >= OWNED_IC_SLOT_LIMIT {
             return None;
         }
+        Some(f.push_shared_ic(atom))
     }
 
     /// Wraps a non-spread call argument so spread flattening keeps it as one value.
     pub(crate) fn wrap_spread_argument(&mut self, reg: u8, span: Span) {
         let payload = u32::from(reg) | (1u32 << 8);
         self.emit_ext(ExtOp::NewArray, u16::from(reg), payload, span);
+    }
+
+    #[optimize(size)]
+    pub(super) fn emit_const_array_expr(
+        &mut self,
+        dst: u8,
+        ast_idx: u32,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let const_array = self.arena.const_arrays[ast_idx as usize].clone();
+        let index = u32::try_from(self.ctx().const_arrays.len())
+            .map_err(|_| JsError::from(error(ErrorKind::RangeError, "Too many constant arrays")))?;
+        self.ctx_mut().const_arrays.push(const_array);
+        self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
+        Ok(())
     }
 
     /// Compiles an array literal, chunking large literals below the register cap.
@@ -178,6 +202,10 @@ impl<'a> Compiler<'a> {
         if has_spread {
             return self.emit_spread_array_chunked(dst, items, span);
         }
+        if items.len() >= CONST_ARRAY_MIN_LEN
+            && items.len() <= crate::builtins::MAX_DENSE_ARRAY_LEN as usize
+        {
+            let packed = pack_const_array(arena, items, &mut |id| self.pool_str_const_value(id));
             if let Some(const_array) = packed {
                 if let ConstArray::Values(values) = &const_array {
                     for &value in values.iter().filter(|value| value.is_string()) {
@@ -190,6 +218,8 @@ impl<'a> Compiler<'a> {
                     self.emit_ext(ExtOp::NewConstArray, u16::from(dst), index, span);
                     return Ok(());
                 }
+            }
+        }
         let used = usize::from(self.ctx().locals_next + self.ctx().temp_live);
         if self.window_allowed(items.len())
             && used + items.len() + ARRAY_WINDOW_HEADROOM <= usize::from(MAX_LOCAL_REG)
@@ -282,9 +312,21 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let target = self.array_target_reg(dst, span)?;
         let index = self.alloc_temp(span)?;
+        // A copy such as `[...list]` is complete after one instruction. Any later element is
+        // stored on its own.
         let items = if let Some(ArrayElem::Expr(id)) = items.first()
             && let ExprKind::Spread { arg } = self.arena.expr(*id).kind
         {
+            self.emit_spread_array(target, arg, span)?;
+            if items.len() > 1 {
+                self.emit_array_length(index, target, span)?;
+            }
+            &items[1..]
+        } else {
+            self.emit_empty_array(target, span)?;
+            self.emit_number(index, 0.0, span)?;
+            items
+        };
         for elem in items {
             let elem_mark = self.temp_mark();
             if let ArrayElem::Expr(id) = elem
@@ -303,12 +345,33 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn emit_spread_array(&mut self, dst: u8, arg: ExprId, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
         let win = self.alloc_temps(1, span)?;
         self.compile_expr_to(arg, win)?;
         let payload = u32::from(win) | (1u32 << 8);
+        self.emit_ext(ExtOp::NewArrayWithSpread, u16::from(dst), payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn emit_array_length(&mut self, dst: u8, array: u8, span: Span) -> Result<(), JsError> {
         let length_atom = self.atoms.intern("length");
         self.emit_atom_get(dst, array, length_atom, true, span)
+    }
+
     #[optimize(size)]
+    fn emit_spread_append(
+        &mut self,
+        dst: u8,
+        index: u8,
+        arg: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let chunk = self.alloc_temp(span)?;
+        self.emit_spread_array(chunk, arg, span)?;
+        let length = self.alloc_temp(span)?;
+        self.emit_array_length(length, chunk, span)?;
         let cursor = self.alloc_temp(span)?;
         self.emit_number(cursor, 0.0, span)?;
         let cond = self.alloc_temp(span)?;
@@ -327,6 +390,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    pub(crate) fn is_scratch_reg(&self, reg: u8) -> bool {
         u16::from(reg) >= self.ctx().locals_next
     }
 
@@ -441,9 +505,68 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Returns the register of the `arguments` object that `x.apply(y, arguments)` may have to
+    /// make. `Scan` has to refuse every function with a use that this does not recognize.
     #[optimize(size)]
+    pub(crate) fn applied_arguments(&self, callee: ExprId, args: &[ExprId]) -> Option<u8> {
+        if self.ctx().kept_arguments == 0
+            || self.ctx().arguments_length_reg.is_some()
+            || !self.is_method_call(callee)
+        {
+            return None;
+        }
+        let &[this, list] = args else { return None };
+        let ExprKind::Member {
+            property: MemberProp::Ident(name),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
+            return None;
+        };
+        let list = unwrap_paren(self.arena, list);
+        let applied = self.atoms.resolve(name) == Some("apply")
+            && !matches!(self.arena.expr(this).kind, ExprKind::Spread { .. })
+            && matches!(self.arena.expr(list).kind,
+                ExprKind::Identifier(atom) if atom == self.atom_arguments);
+        let binding = self
+            .local_binding(self.atom_arguments)
+            .filter(|_| applied)?;
+        (binding.kind == BindingKind::Arguments).then_some(binding.reg)
+    }
+
+    /// Reads `apply` before `this` is evaluated, like any call whose arguments can run code. The
+    /// last register of the window is for the object, if the call turns out to need one.
     #[optimize(size)]
+    pub(crate) fn emit_apply_arguments(
+        &mut self,
+        base: u8,
+        list: u8,
+        callee: ExprId,
+        this: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let ExprKind::Member {
+            object,
+            property: MemberProp::Ident(name),
+            ..
+        } = self.arena.expr(callee).kind
+        else {
             return Err(error(ErrorKind::InternalError, "not a method call").into());
+        };
+        let window = self.alloc_temps(3, span)?;
+        debug_assert_eq!(window, base + 1);
+        self.compile_expr_to(object, base + 1)?;
+        if let Some(slot) = self.reusable_ic_slot(name) {
+            self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
+        } else {
+            self.emit_atom_key_const(name, base + 2, span)?;
+            self.emit_abc(Opcode::GetElem, base, base + 1, base + 2, span);
+        }
+        self.compile_expr_to(this, base + 2)?;
+        self.emit_abc(Opcode::ApplyArguments, base, list, 0, span);
+        Ok(())
+    }
+
     /// Large `o.m(args...)` (Member Ident, non-optional, non-super).
     #[optimize(size)]
     pub(crate) fn emit_large_method_call(
@@ -489,6 +612,7 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
         self.compile_expr_to(object, base + 1)?;
+        self.emit_element_of(base, (base + 1, key_expr), false, span, span)?;
         self.emit_call_tail(dst, base, reg_index(argc)?, arg_ids, None, span)?;
         self.free_temps(mark);
         Ok(())
@@ -513,6 +637,11 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(reg_count(2 + argc)?, span)?;
         self.compile_expr_to(object, base + 1)?;
+        let slot = self.private_slot(raw, PRIVATE_ACCESS)?;
+        if slot.is_none() {
+            self.emit_private_get(base, base + 1, raw, span)?;
+        }
+        let slot = self.load_method_before(base, slot, arg_ids, span)?;
         self.emit_call_tail(dst, base, reg_index(argc)?, arg_ids, slot, span)?;
         self.free_temps(mark);
         Ok(())
@@ -544,6 +673,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     use crate::eval_fresh;
 
     #[test]
@@ -792,12 +924,18 @@ mod tests {
     }
 
     #[test]
+    fn wide_locals_eval_captures_the_caller_slot() {
         let mut source = String::from("var v299 = 42; (() => {");
         for index in 0..300 {
             source.push_str(&format!("let v{index} = {index};"));
         }
+        source.push_str(
+            "const read = eval('() => v299'); const before = eval('v299'); \
+             eval('v299 += v1'); return [before, v299, read(), v0]; })().concat(v299).join()",
+        );
         assert_eq!(
             eval_fresh(&source).expect("wide local eval descriptor"),
+            "299,300,300,0,42"
         );
     }
 

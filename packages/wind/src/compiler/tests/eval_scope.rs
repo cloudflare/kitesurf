@@ -4,6 +4,9 @@
 
 //! Direct eval resolves the caller's variables and declarations.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+
 fn run_eval(source: &str) -> String {
     crate::eval_fresh(source).unwrap_or_else(|error| error.to_string())
 }

@@ -4,6 +4,8 @@
 
 //! Shared expression operand and operator helpers.
 
+use alloc::boxed::Box;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ElemIndex, ExtOp, Opcode};
 use crate::compiler::emit::Compiler;
@@ -54,6 +56,7 @@ pub(crate) enum LValue {
     Dynamic { scope: u8, atom: Atom, fallback: Box<LValue> },
     Prop { obj: u8, ic: Option<u8>, atom: Atom },
     Elem { obj: u8, key: u8 },
+    ElemAt { obj: u8, key: u8, index: ElemIndex },
     Private { obj: u8, atom: Atom },
     Super { recv: u8, base: u8, key: u8 },
 }

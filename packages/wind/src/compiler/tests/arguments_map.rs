@@ -4,6 +4,10 @@
 
 //! Parameter-mapped `arguments` object selection and semantics.
 
+use alloc::vec;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
 use super::compile_source;
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
 use crate::value::ChunkId;
@@ -56,6 +60,8 @@ fn check(cases: &[(&str, &str)]) {
 fn payload_cases() {
     let cases: &[(&str, &str, &str)] = &[
         ("function f(a){ return a } f", "f", "none"),
+        ("function f(a){ return arguments[0] } f", "f", "none"),
+        ("function f(a){ return arguments.length } f", "f", "none"),
         (
             "function f(a){ return [].slice.call(arguments) } f",
             "f",
@@ -64,10 +70,12 @@ fn payload_cases() {
         (
             "function f(a){ return f.apply(null, arguments) } f",
             "f",
+            "none",
         ),
         (
             "function f(a){ return arguments[0] + arguments.length } f",
             "f",
+            "none",
         ),
         (
             "function f(a){ a = 2; return arguments[0] } f",
@@ -134,6 +142,7 @@ fn payload_cases() {
         (
             "function f(a){ \"use strict\"; return arguments[0] } f",
             "f",
+            "none",
         ),
         (
             "function f(a){ var b = function inner(){ a = 2; return arguments[0] } } f",
@@ -143,6 +152,7 @@ fn payload_cases() {
         (
             "function f(a){ var b = function inner(){ a = 2; return arguments[0] } } f",
             "inner",
+            "none",
         ),
     ];
     for (source, chunk, expected) in cases {

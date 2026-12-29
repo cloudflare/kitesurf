@@ -6,6 +6,10 @@
 
 use std::thread;
 use std::time::{Duration, Instant};
+use alloc::{format, vec};
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::atom::AtomTable;
@@ -149,6 +153,7 @@ fn jumps_within_range_do_not_expand() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
         f.code = vec![0, 0, 0];
+        f.spans = crate::compiler::bytecode::SpanWriter::from_slice(&[Span::default(); 3]);
         f.labels.push(Some(2));
         f.fixups.push(Fixup {
             pc: 0,
@@ -168,6 +173,7 @@ fn jumps_within_range_do_not_expand() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
         f.code = vec![0, 0, 0];
+        f.spans = crate::compiler::bytecode::SpanWriter::from_slice(&[Span::default(); 3]);
         f.labels.push(Some(2));
         f.fixups.push(Fixup {
             pc: 0,
@@ -801,11 +807,141 @@ fn deep_source_shapes_return_errors_without_overflow() {
     }
 }
 
+/// The use of a rest parameter decides whether the function creates an array for it. The scan for
+/// that reads the whole function, so it has to survive the same code as the rest of the compiler.
+#[test]
+fn deep_code_around_a_rest_parameter_compiles_and_runs() {
+    let run = |code: String| {
+        let source = format!("(function (x, ...a) {{ {code} }})(0, 1, 2)");
+        run_on_stack(NESTING_TEST_STACK, move || {
+            super::run_with(&source, false).expect("deep script result")
+        })
+    };
+    for count in [560usize, 10_000, 30_000] {
+        let conditional = format!("return {}a.length", "x?0:".repeat(count));
+        assert_eq!(run(conditional), "2", "conditional {count}");
+        let arms = "else if(x)return 'b';".repeat(count);
+        let else_if = format!("if(x)return 'a';{arms}else return a.length");
+        assert_eq!(run(else_if), "2", "else if {count}");
+    }
+    let logical = format!("return {}a.length", "x||".repeat(10_000));
+    assert_eq!(run(logical), "2");
+    let members = format!(
+        "(function (x, ...a) {{ return [x{}, a.length] }})",
+        ".a".repeat(70_000)
+    );
+    compile_on_stack(NESTING_TEST_STACK, members).expect("a scan that gives up is no error");
+}
+
+#[test]
+fn deep_source_working_depths_compile_and_run() {
+    let shapes: [(&str, String, &str); 14] = [
+        (
+            "parens",
+            format!("{}1{}", "(".repeat(509), ")".repeat(509)),
+            "1",
+        ),
+        (
+            "arrays",
+            format!("{}1{}.length", "[".repeat(252), "]".repeat(252)),
+            "1",
+        ),
+        (
+            "objects",
+            format!(
+                "{}1{}.a.a !== undefined",
+                "({a:".repeat(251),
+                "})".repeat(251)
+            ),
+            "true",
+        ),
+        (
+            "blocks",
+            format!("{}1{}", "{".repeat(659), "}".repeat(659)),
+            "1",
+        ),
+        (
+            "functions",
+            format!(
+                "{}1{}",
+                "(function(){return ".repeat(158),
+                "})()".repeat(158)
+            ),
+            "1",
+        ),
+        (
+            "arrows",
+            format!("{}1{}", "(()=>".repeat(221), ")()".repeat(221)),
+            "1",
+        ),
+        (
+            "classes",
+            format!(
+                "typeof ({}Object{})",
+                "(class extends ".repeat(250),
+                " {})".repeat(250)
+            ),
+            "function",
+        ),
+        ("unary", format!("{}1", "!".repeat(1024)), "true"),
+        (
+            "new",
+            format!(
+                "function C(){{return C;}} typeof ({}C())",
+                "new ".repeat(253)
+            ),
+            "function",
+        ),
+        (
+            "templates",
+            format!("{}1{}", "`${".repeat(107), "}`".repeat(107)),
+            "1",
+        ),
+        (
+            "ifs",
+            format!("{}1;{}", "if (1) {".repeat(406), "}".repeat(406)),
+            "1",
+        ),
+        (
+            "loops",
+            format!("{}1;{}", "for (;;) {".repeat(356), "break;}".repeat(356)),
+            "1",
+        ),
+        (
+            "destr",
+            format!(
+                "function g({}x{}) {{ return x; }} g({}7{})",
+                "[".repeat(9),
+                "]".repeat(9),
+                "[".repeat(9),
+                "]".repeat(9)
+            ),
+            "7",
+        ),
+        (
+            "calls",
+            format!(
+                "function f(x){{return x;}} {}1{}",
+                "f(".repeat(126),
+                ")".repeat(126)
+            ),
+            "1",
+        ),
+    ];
+    for (name, source, expected) in shapes {
+        let result = run_on_stack(NESTING_TEST_STACK, move || {
+            super::run_with(&source, false).expect("deep script result")
+        });
+        assert_eq!(result, expected, "{name}");
+    }
+}
+
 #[test]
 fn impossible_24_bit_jump_reports_the_existing_error() {
     with_test_ctx(|compiler| {
         let f = compiler.ctx_mut();
         f.code = vec![0];
+        f.spans = crate::compiler::bytecode::SpanWriter::from_slice(&[Span::default()]);
         f.labels.push(Some((1 << 23) + 1));
         f.fixups.push(Fixup {
             pc: 0,
@@ -816,4 +952,47 @@ fn impossible_24_bit_jump_reports_the_existing_error() {
         assert_eq!(error.kind, ErrorKind::InternalError);
         assert_eq!(error.message, "jump delta out of 24-bit range");
     });
+}
+
+#[test]
+fn a_full_name_table_keeps_room_for_global_names_and_then_fails() {
+    with_test_ctx(|compiler| {
+        let mut taken = 0;
+        while compiler.property_atom_idx(Atom(taken)).is_some() {
+            taken += 1;
+        }
+        assert_eq!(taken, 0xC000);
+        assert_eq!(compiler.property_atom_idx(Atom(9)), Some(9));
+        let limit = u32::from(u16::MAX);
+        for raw in taken..limit {
+            assert!(compiler.chunk_atom_idx(Atom(raw)).is_ok(), "{raw}");
+        }
+        assert_eq!(compiler.property_atom_idx(Atom(taken)), Some(0xC000));
+        assert_eq!(compiler.property_atom_idx(Atom(limit)), None);
+        let error = compiler
+            .chunk_atom_idx(Atom(limit))
+            .unwrap_err()
+            .into_inner();
+        assert_eq!(error.kind, ErrorKind::InternalError);
+        assert_eq!(error.message, "chunk atom table overflow");
+    });
+}
+
+#[test]
+fn a_function_after_a_large_one_starts_with_empty_tables() {
+    let writes: String = (0..40)
+        .map(|index| format!("o.p{index} = 'text {index}'; o[{index}.5] = {index};"))
+        .collect();
+    let source = format!(
+        "function large(o) {{
+            next: for (let i = 0; i < 3; i++) {{
+                const read = () => i;
+                try {{ {writes} if (i) continue next; }} catch (e) {{ return read() + e }}
+            }}
+            return o;
+        }}
+        function small(o) {{ return o.p39 + o.other + [1.25, 'text'].length }}
+        small(large({{ other: '!' }}))"
+    );
+    assert_eq!(run_deep_source(source), "text 39!2");
 }

@@ -4,6 +4,10 @@
 
 //! Direct eval variable bindings survive across calls, suspensions, and frames.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 const PRELUDE: &str = r#"
     function check(label, expected, run) {
         var bad = [];

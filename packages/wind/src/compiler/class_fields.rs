@@ -4,13 +4,17 @@
 
 //! Class field, static-entry, metadata, and constructor bytecode helpers.
 
+use alloc::string::String;
+
 use crate::atom::Atom;
+use crate::builtins::object::parse_index_string;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::scope::Resolved;
 use crate::error::{ErrorKind, Span, push_u64};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::shape::PropertyFlags;
 use crate::value::ChunkId;
 
 use super::private_atom;
@@ -284,12 +288,15 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    pub(super) fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
         Some(match key {
             PropKey::Ident(atom) => atom,
             PropKey::String(id) => {
+                let text = self.strings.name(id);
                 self.atoms.intern(&text)
             }
             PropKey::Number(number) => {
+                let name = crate::builtins::number_ops::number_to_string(number, 10);
                 self.atoms.intern(&name)
             }
             _ => return None,
@@ -312,8 +319,20 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    pub(crate) fn finalize_function(&mut self, params: Range) -> Result<ChunkId, JsError> {
         let length = u16::try_from(self.function_length(params))
             .map_err(|_| JsError::new(ErrorKind::InternalError, "too many function parameters"))?;
+        let id = self.finalize_current()?;
+        if let Some(body) = self
+            .chunks
+            .get_mut(id)
+            .and_then(|entry| entry.as_verified_mut())
+        {
+            body.set_length(length);
+        }
+        Ok(id)
+    }
+
     #[optimize(size)]
     pub(crate) fn function_length(&self, params: Range) -> usize {
         let mut length = 0usize;
@@ -396,8 +415,28 @@ impl<'a> Compiler<'a> {
         if let PropKey::Private(raw) = key {
             return self.emit_private_define(0, raw, value_reg, 0, span);
         }
+        self.emit_named_field(0, key, value_reg, span)
+    }
+
+    /// Defines a field like a property of an object literal, which can remember where it went.
+    /// Indices are elements instead, and have to be told apart when they are defined.
     #[optimize(size)]
+    fn emit_named_field(
+        &mut self,
+        obj: u8,
+        key: PropKey,
+        value: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
         let atom = self.key_atom(key)?;
+        let index = self.atoms.resolve(atom).and_then(parse_index_string);
+        if index.is_none()
+            && let Some(slot) = self.ctx_mut().literal_ic_slot(atom)
+        {
+            self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
         let key_reg = self.alloc_temp(span)?;
         let result = self.emit_atom_key_const(atom, key_reg, span).and_then(|_| {
             let attributes = PropertyFlags::DEFAULT.0;
@@ -435,6 +474,7 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let key_reg = self.load_hidden_key(atom, span)?;
                 let result = if accessor {
+                    self.emit_accessor(obj, key_reg, kind, value, false, span)
                 } else {
                     let payload = obj as u32 | ((key_reg as u32) << 8) | ((value as u32) << 16);
                     self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
@@ -451,6 +491,9 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let atom = self.key_atom(key)?;
                 let key_reg = self.alloc_temp(span)?;
+                let result = self
+                    .emit_atom_key_const(atom, key_reg, span)
+                    .and_then(|_| self.emit_accessor(obj, key_reg, kind, value, false, span));
                 self.free_temps(mark);
                 result?;
             }
@@ -484,25 +527,45 @@ impl<'a> Compiler<'a> {
                 self.free_temps(mark);
                 result
             }
+            FieldKey::Literal(prop_key) => self.emit_named_field(obj, prop_key, value, span),
         }
     }
 
     #[optimize(size)]
+    fn emit_descriptor(
         &mut self,
         target: u8,
+        key: u8,
+        value: u8,
+        attributes: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        let payload = u32::from(target)
+            | (u32::from(key) << 8)
+            | (u32::from(value) << 16)
+            | (u32::from(DEFINE_OWN | attributes) << 24);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
         Ok(())
     }
 
     #[optimize(size)]
+    pub(crate) fn emit_accessor(
         &mut self,
         target: u8,
+        key: u8,
         kind: MethodKind,
         value: u8,
         enumerable: bool,
         span: Span,
     ) -> Result<(), JsError> {
+        let mut attributes = PropertyFlags::ACCESSOR.union(PropertyFlags::CONFIGURABLE).0;
+        if enumerable {
+            attributes |= PropertyFlags::ENUMERABLE.0;
+        }
+        if kind == MethodKind::Set {
+            attributes |= DEFINE_SETTER;
+        }
+        self.emit_descriptor(target, key, value, attributes, span)
     }
 
     #[optimize(size)]
@@ -518,8 +581,108 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::String;
+
     fn run(source: &str) -> String {
         crate::eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"))
+    }
+
+    #[test]
+    fn class_definitions_do_not_call_page_descriptor_helpers() {
+        let src = r#"
+            var calls = [], dp = Object.defineProperty, keys = Reflect.ownKeys;
+            var s = Symbol("n"), count = 0;
+            var k = { [Symbol.toPrimitive]() { count++; return s; } };
+            function define(o, k, d) { calls.push(String(k)); return dp(o, k, d); }
+            function ownKeys(o) { calls.push("keys"); return keys(o); }
+            Reflect.ownKeys = ownKeys;
+            Object.defineProperty = define;
+            class C {
+                [k] = 1;
+                static tag = 2;
+                get n() { return this[s]; }
+                set n(value) { this[s] = value; }
+            }
+            var a = new C(), b = new C();
+            a.n = 3;
+            var d = Object.getOwnPropertyDescriptor(C.prototype, "n");
+            [calls.join("/"), count, C.name, C.tag, a.n, b.n, d.enumerable, d.configurable].join()
+        "#;
+        assert_eq!(run(src), ",1,C,2,3,1,false,true");
+    }
+
+    /// Constructors get more arguments here than they have registers, and the fields are set
+    /// before some of them have looked at any.
+    #[test]
+    fn setting_the_fields_leaves_all_arguments_in_place() {
+        const SETUP: &str = "class Rest { constructor(...a) { this.a = a.join('') } } \
+            class List { constructor() { this.a = [...arguments].join('') } } \
+            const nine = [1, 2, 3, 4, 5, 6, 7, 8, 9], twelve = [...nine, 'a', 'b', 'c']; \
+            const show = (o) => o.a + '/' + Object.keys(o).join('');";
+        for (classes, call, expected) in [
+            (
+                "class B extends Rest { f = 7 }",
+                "new B(...nine)",
+                "123456789/af",
+            ),
+            (
+                "class B extends List { f = 7 }",
+                "new B(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "123456789/af",
+            ),
+            (
+                "class B extends List { f = 7; #p = 1; m = () => this.#p } class C extends B { g = [1, 2].map((v) => v * 2) }",
+                "new C(...twelve)",
+                "123456789abc/afmg",
+            ),
+            (
+                "class B extends Rest { f = 7 } class C extends B { g = 8; constructor(...args) { super(...args, 'z') } }",
+                "new C(...twelve)",
+                "123456789abcz/afg",
+            ),
+            (
+                "class B { f = [1, 2, 3].map((v) => v + 1); constructor(...a) { this.a = a.join('') } }",
+                "new B(1, 2, 3, 4, 5, 6, 7, 8, 9)",
+                "123456789/fa",
+            ),
+            (
+                "class B { f = 7; g = this.f; constructor() { this.a = [...arguments].join('') } }",
+                "new B(...twelve)",
+                "123456789abc/fga",
+            ),
+            (
+                "class B { f = 7; constructor(x, y = this.f, ...r) { this.a = [x, y, ...r].join('') } }",
+                "new B(1, undefined, 3, 4, 5, 6, 7, 8, 9)",
+                "173456789/fa",
+            ),
+            (
+                "class P { set(...a) { this.a = a.join('') } } class B extends P { f = 7; constructor() { super(); super.set.apply(this, arguments) } }",
+                "new B(...twelve)",
+                "123456789abc/fa",
+            ),
+            (
+                "class B { f = 7; constructor() { this.set.apply(this, arguments) } set(...a) { this.a = a.join('') } }",
+                "new B(...twelve)",
+                "123456789abc/fa",
+            ),
+        ] {
+            let source = format!(
+                "(() => {{ {SETUP} {classes} let r; for (let i = 0; i < 3; i++) r = show({call}); return r }})()"
+            );
+            assert_eq!(run(&source), expected, "{classes} {call}");
+        }
+    }
+
+    #[test]
+    fn errors_in_a_field_reach_the_caller_of_the_constructor() {
+        let src = "const seen = []; class A { f = (() => { throw 'base' })() } \
+            class B extends Object { f = (() => { throw 'derived' })(); \
+                constructor() { try { super() } catch (e) { seen.push('inner ' + e); throw e } } } \
+            class D { f = new D } \
+            for (const C of [A, B, D]) try { new C(1, 2, 3) } catch (e) { seen.push(e.name ?? e) } \
+            seen.join()";
+        assert_eq!(run(src), "base,inner derived,derived,RangeError");
     }
 
     #[test]
@@ -530,6 +693,24 @@ mod tests {
                 try { super(b); } catch (e) { x.push(e.name); } return { x }; } } \
             var p = {}, q = {}; var r = new B(p, q); [p.f, q.f, n, r.x].join()";
         assert_eq!(run(src), "1,,1,2,4,6,ReferenceError");
+    }
+
+    #[test]
+    fn class_fields_define_through_proxies_and_throw_on_rejection() {
+        let src = r#"
+            var log = [];
+            class Base { constructor() { return new Proxy({}, {
+                defineProperty(t, k, d) {
+                    log.push(k, d.value, d.writable, d.enumerable, d.configurable);
+                    return false;
+                }
+            }); } }
+            class Child extends Base { x = 4; }
+            Object.defineProperty = function () { log.push("intercepted"); };
+            try { new Child(); } catch (e) { log.push(e.name); }
+            log.join()
+        "#;
+        assert_eq!(run(src), "x,4,true,true,true,TypeError");
     }
 
     #[test]

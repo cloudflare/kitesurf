@@ -4,6 +4,8 @@
 
 //! Tagged template object caching, freezing, cooked/raw values, receiver, and construction.
 
+use alloc::string::String;
+
 fn eval(source: &str) -> String {
     super::eval_both(source)
 }

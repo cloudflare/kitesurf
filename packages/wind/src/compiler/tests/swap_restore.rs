@@ -8,10 +8,15 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::{
     ChunkBody, ChunkStorage, ExtOp, Opcode, SpanTable, SwappedChunk, VerifiedChunkBody, decode_op,
+    encode_abx, encode_sjx,
 };
 use crate::compiler::{deserialize_chunk, restore_chunk, serialize_chunk, verify_chunk};
 use crate::error::{ErrorKind, JsError};
@@ -111,6 +116,7 @@ fn global_chunk(vm: &Vm, name: &str) -> ChunkId {
         .unwrap_or_else(|| panic!("no global {name}"))
         .value;
     let id = value.as_object().expect("global is not an object");
+    crate::vm::upvalue::closure_chunk(vm.heap.header(id))
         .unwrap_or_else(|| panic!("{name} has no chunk"))
 }
 
@@ -205,6 +211,79 @@ fn an_evicted_async_generator_resumes_on_next() {
         "it.next(41).then((r) => { b = r.value + ':' + r.done }); 0",
     );
     assert_eq!(run(&mut engine, "[a, b].join('|')"), "1|42:true");
+}
+
+#[test]
+fn an_evicted_generator_prologue_with_body_try_restores() {
+    let (mut engine, store) = engine_with_store();
+    run(
+        &mut engine,
+        "var closed = 0;
+         function makeIter() {
+           return {
+             [Symbol.iterator]() {
+               return {
+                 next() { return { value: 1, done: false } },
+                 return() { closed++; return { done: true } },
+               };
+             },
+           };
+         }
+         function* gen([a] = makeIter(), b = (() => 2)()) {
+           try { yield a + b; } catch (e) { return 'caught:' + e; }
+         }
+         function* genFail([a] = makeIter(), b = (() => { throw 'param'; })()) {
+           try { yield a; } catch (e) { return 'caught:' + e; }
+         }
+         var g1 = gen();
+         var closedAfterGen = closed;
+         var err1 = '', err2 = '';
+         var closedBeforeFail2 = 0;
+         try { genFail(); } catch (e) { err1 = e; }
+         var closedFirst = closed;
+         0",
+    );
+    assert_eq!(run(&mut engine, "g1.next().value"), "3");
+    let vm = &mut engine.realm_mut().vm;
+    let chunk = global_chunk(vm, "gen");
+    let prologue_id = vm
+        .chunks
+        .prologue(chunk)
+        .and_then(|p| p.chunk)
+        .expect("prologue chunk");
+    assert!(
+        verify_chunk(
+            vm.chunks
+                .get(prologue_id)
+                .and_then(|c| c.as_resident())
+                .expect("resident")
+        )
+        .is_ok()
+    );
+    evict(vm, prologue_id, store.as_ref());
+    assert_eq!(run(&mut engine, "gen().next().value"), "3");
+    let vm = &mut engine.realm_mut().vm;
+    let fail_chunk = global_chunk(vm, "genFail");
+    let fail_prologue_id = vm
+        .chunks
+        .prologue(fail_chunk)
+        .and_then(|p| p.chunk)
+        .expect("genFail prologue chunk");
+    evict(vm, fail_prologue_id, store.as_ref());
+    assert_eq!(
+        run(
+            &mut engine,
+            "closedBeforeFail2 = closed; try { genFail(); } catch (e) { err2 = e; } 0"
+        ),
+        "0"
+    );
+    assert_eq!(
+        run(
+            &mut engine,
+            "[err1, err2, closedFirst - closedAfterGen, closed - closedBeforeFail2].join('|')"
+        ),
+        "param|param|1|1"
+    );
 }
 
 #[test]
@@ -344,6 +423,28 @@ fn an_evicted_global_read_works_after_resolve_globals_by_name() {
 }
 
 #[test]
+fn vm_restore_chunk_names_globals_after_resolve_globals_by_name() {
+    let (mut engine, store) = engine_with_store();
+    run(
+        &mut engine,
+        "var g = 5; function readG() { return g } readG(); readG(); 0",
+    );
+    let vm = &mut engine.realm_mut().vm;
+    let chunk = global_chunk(vm, "readG");
+    evict(vm, chunk, store.as_ref());
+    vm.resolve_globals_by_name();
+    vm.restore_chunk(chunk, store.as_ref()).expect("restore");
+    assert!(
+        vm.chunks
+            .get(chunk)
+            .and_then(|entry| entry.as_resident())
+            .is_some()
+    );
+    assert_eq!(run(&mut engine, "readG()"), "5");
+    assert_eq!(run(&mut engine, "readG()"), "5");
+}
+
+#[test]
 fn evicted_chunks_do_not_loop_through_pressure_rounds() {
     let (mut engine, store) = engine_with_store();
     run(&mut engine, "function steady() { return 1 } steady()");
@@ -406,10 +507,18 @@ fn swapped_meta(key: [u64; 2], bytes: &[u8], roots: Vec<Value>) -> SwappedChunk 
         inferred_name: Atom::INVALID,
         length: 0,
         flags: 0,
+        source_id: 0,
+        source_span: Default::default(),
     }
 }
 
 fn forged_chunk(vm: &mut Vm, bytes: Vec<u8>, roots: Vec<Value>) -> ChunkId {
+    let id = vm
+        .chunks
+        .push(VerifiedChunkBody::verified_for_test(ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ..ChunkBody::default()
+        }));
     let meta = swapped_meta(vm.chunks.swap_key(), &bytes, roots);
     vm.chunks.get_mut(id).expect("chunk").storage = ChunkStorage::Swapped(Box::new(meta));
     id
@@ -425,6 +534,7 @@ fn restore_forged(vm: &mut Vm, body: ChunkBody, roots: Vec<Value>) -> Result<(),
 #[test]
 fn restore_rejects_constants_that_are_not_roots_or_not_valid() {
     let mut vm = Vm::new();
+    let code: Box<[u32]> = Box::from([encode_abx(Opcode::Return, 0, 0)]);
     let text = Value::from_string(vm.heap.strings.intern_str("swapped"));
     let body = |pieces: Vec<Value>| ChunkBody {
         code: code.clone(),
@@ -453,12 +563,17 @@ fn restore_rejects_constants_that_are_not_roots_or_not_valid() {
 fn verify_rejects_code_that_does_not_end_and_a_bad_body_start() {
     let mut body = ChunkBody {
         max_regs: 1,
+        code: Box::from([encode_abx(Opcode::Mov, 0, 0)]),
         ..ChunkBody::default()
     };
     assert!(verify_chunk(&body).is_err());
+    body.code = Box::from([encode_abx(Opcode::Return, 0, 0)]);
     verify_chunk(&body).expect("returning code verifies");
+    body.set_body_start(body.code.len() as u32);
     assert!(verify_chunk(&body).is_err());
+    body.set_body_start(1);
     assert!(verify_chunk(&body).is_err());
+    body.set_body_start(0);
     verify_chunk(&body).expect("body start zero verifies");
 }
 
@@ -467,11 +582,13 @@ fn verify_rejects_a_switch_jump_before_the_code() {
     let mut body = ChunkBody {
         max_regs: 1,
         consts: vec![Value::from_i32(1)],
+        code: Box::from([
             encode_abx(Opcode::Switch, 0, 0),
             0,
             encode_sjx(Opcode::Jmp, 1),
             encode_sjx(Opcode::Jmp, 0),
             encode_abx(Opcode::Return, 0, 0),
+        ]),
         ..ChunkBody::default()
     };
     verify_chunk(&body).expect("switch verifies");
@@ -489,6 +606,7 @@ fn verify_rejects_unbounded_span_runs() {
     assert!(run_table.unpack().is_empty());
     let body = ChunkBody {
         max_regs: 1,
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         spans: run_table,
         ..ChunkBody::default()
     };

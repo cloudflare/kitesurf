@@ -4,15 +4,22 @@
 
 //! Explicit Resource Management lowering: `using` and `await using`.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::builtins::symbol::{SYMBOL_ASYNC_DISPOSE, SYMBOL_DISPOSE};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, PendingHandler};
 use crate::compiler::module::ModItem;
+use crate::compiler::scope::collect_block_lexicals;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
+use super::{
+    BlockExit, Ctx, FinalizerFrame, R, STATE_JUMP_BASE, STATE_NORMAL, STATE_RETURN, STATE_THROW,
+    stmt_terminates,
+};
 
 const USING_TYPES: &[&str] = &["object", "function"];
 const CALLABLE: &[&str] = &["function"];
@@ -118,6 +125,7 @@ impl<'a> Compiler<'a> {
                 }
                 ModItem::DefaultClass(class, name) => {
                     let target = name.unwrap_or(default_atom);
+                    self.emit_module_class(*class, target, span)?;
                 }
                 ModItem::DefaultFunction | ModItem::Skip => {}
             }
@@ -194,6 +202,7 @@ impl<'a> Compiler<'a> {
         let try_end = self.new_label();
         let trap_label = self.new_label();
         let finally_label = self.new_label();
+        self.push_finalizer(ctx, state_reg, value_reg, finally_label);
         self.push_handler(try_start, try_end, trap_label, throw_reg);
         Ok((try_start, try_end, trap_label, finally_label))
     }
@@ -225,6 +234,7 @@ impl<'a> Compiler<'a> {
 
     #[optimize(size)]
     pub(super) fn finish_using_scope(&mut self, ctx: &mut Ctx, enter: UsingEnter, span: Span) -> R {
+        let frame = self.pop_finalizer(ctx).ok_or_else(|| {
             JsError::new(
                 crate::error::ErrorKind::InternalError,
                 "missing using finalizer frame",
@@ -483,6 +493,7 @@ impl<'a> Compiler<'a> {
                 self.emit_jmp_if_true_label(resource.async_hint_reg, keep_result, span);
                 self.emit_undefined(result_reg, span);
                 self.bind_label(keep_result);
+                self.emit_await_op(result_reg, result_reg, span);
             } else {
                 self.emit_call_zero(result_reg, resource.method_reg, resource.value_reg, span)?;
             }
@@ -567,9 +578,70 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    #[optimize(size)]
+    fn enter_block_lexical_scope(
+        &mut self,
+        stmts: &[StmtId],
+        span: Span,
+    ) -> Result<Option<BlockExit>, JsError> {
+        let mut decls = collect_block_lexicals(self.arena, stmts);
+        if decls.is_empty() {
+            return Ok(None);
+        }
+        self.enter_lexical_scope(stmts, &mut decls, span).map(Some)
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    pub(super) fn compile_scoped_block_with(
+        &mut self,
+        stmts: &[StmtId],
+        span: Span,
+        ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        let using_entries = collect_using_stmt_entries(self.arena, stmts);
+        let exit = self.enter_block_lexical_scope(stmts, span)?;
+        if exit.is_none() && using_entries.is_empty() {
+            return self.compile_statements_with(stmts, ctx);
+        }
+        let using_enter = if using_entries.is_empty() {
+            None
+        } else {
+            Some(self.enter_using_scope(ctx, &using_entries, span)?)
+        };
+        let result = self.compile_statements_with(stmts, ctx);
+        let result = match using_enter {
+            Some(using_enter) if result.is_ok() => self.finish_using_scope(ctx, using_enter, span),
+            _ => result,
+        };
+        if let Some(exit) = exit {
+            let terminated = stmts
+                .last()
+                .is_some_and(|&stmt| stmt_terminates(self.arena, stmt));
+            if terminated {
+                self.pop_scope_frame();
+            } else {
+                self.leave_lexical_scope(exit, span);
+            }
+        }
+        result
+    }
+
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_return(&mut self, arg: ExprId, span: Span, ctx: &Ctx) -> R {
         let finalized = ctx.finalizers.last().map(|frame| frame.value_reg);
+        if arg.is_none() && finalized.is_none() {
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
+            return Ok(());
+        }
+        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
+            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
+        if !arg.is_none() && finalized.is_none() && !async_gen {
+            return self.compile_return_expr(arg, span);
+        }
+        let mark = self.temp_mark();
         let reg = match finalized {
             Some(reg) => reg,
             None => self.alloc_temp(span)?,
@@ -577,9 +649,11 @@ impl<'a> Compiler<'a> {
         if arg.is_none() {
             self.emit_undefined(reg, span);
         } else if !async_gen && let Some(local) = self.try_direct_local(arg)? {
+            self.emit_mov(reg, local, span);
         } else {
             self.compile_expr_to(arg, reg)?;
             if async_gen {
+                self.emit_await_op(reg, reg, span);
             }
         }
         self.free_temps(mark);
@@ -590,6 +664,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn compile_break_continue(
         &mut self,
@@ -667,6 +742,9 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::string::String;
+
     use crate::eval_fresh;
 
     fn run(source: &str) -> String {

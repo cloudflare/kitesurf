@@ -4,8 +4,11 @@
 
 //! Template literal and tagged-template lowering.
 
+use alloc::vec::Vec;
+
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -29,6 +32,7 @@ impl<'a> Compiler<'a> {
         {
             return self.emit_template(dst, parts, span);
         }
+        let arena = self.arena;
         let mark = self.temp_mark();
         let start = self.alloc_temps(count as u16, span)?;
         let items = arena.template_parts(parts);
@@ -38,6 +42,7 @@ impl<'a> Compiler<'a> {
             match part {
                 TemplatePart::Quasi(quasi) => {
                     let id = quasi.cooked.unwrap_or(quasi.raw);
+                    self.emit_pool_str(target, id, span)?;
                 }
                 TemplatePart::Expr(expr) => {
                     self.compile_expr_to(*expr, target)?;
@@ -71,10 +76,12 @@ impl<'a> Compiler<'a> {
                 TemplatePart::Quasi(quasi) => {
                     let id = quasi.cooked.unwrap_or(quasi.raw);
                     if first {
+                        self.emit_pool_str(dst, id, span)?;
                         first = false;
                     } else {
                         let mark = self.temp_mark();
                         let rhs = self.alloc_temp(span)?;
+                        self.emit_pool_str(rhs, id, span)?;
                         self.emit_abc(Opcode::Add, dst, dst, rhs, span);
                         self.free_temps(mark);
                     }
@@ -83,6 +90,9 @@ impl<'a> Compiler<'a> {
                     let mark = self.temp_mark();
                     let rhs = self.alloc_temp(span)?;
                     self.compile_expr_to(*expr, rhs)?;
+                    if !self.is_primitive(*expr) {
+                        self.emit_template_primitive(rhs, span);
+                    }
                     if first {
                         self.emit_undefined(dst, span);
                         first = false;
@@ -95,8 +105,20 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Converts an object as a string conversion would, before any other code can change it.
+    /// An addition would prefer `valueOf`, which gives a date library's objects their number.
     #[optimize(size)]
+    pub(crate) fn emit_template_primitive(&mut self, reg: u8, span: Span) {
+        self.emit_ext(
+            ExtOp::ToPropertyKey,
+            u16::from(reg),
+            u32::from(reg) | (1 << 8),
+            span,
+        );
+    }
+
     /// The last part that can run page code, so every object before it is converted early.
+    /// Joining all parts at once is faster, and right as long as the later ones only read.
     #[optimize(size)]
     pub(crate) fn last_template_effect(
         &mut self,
@@ -110,7 +132,24 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(None)
+    }
+
     #[optimize(size)]
+    pub(crate) fn is_primitive(&self, expr: ExprId) -> bool {
+        matches!(
+            self.arena.expr(unwrap_paren(self.arena, expr)).kind,
+            ExprKind::Number(_)
+                | ExprKind::BigInt(_)
+                | ExprKind::String(_)
+                | ExprKind::Boolean(_)
+                | ExprKind::Null
+                | ExprKind::Template { .. }
+                | ExprKind::Unary { .. }
+                | ExprKind::Update { .. }
+                | ExprKind::Binary { .. }
+        )
+    }
+
     /// Whether `expr` runs no page code and cannot throw before its value is converted.
     #[optimize(size)]
     fn only_reads(&mut self, mut expr: ExprId) -> Result<bool, JsError> {
@@ -125,6 +164,38 @@ impl<'a> Compiler<'a> {
                 UnaryOp::Not => expr = arg,
                 _ => return Ok(false),
             }
+        }
+    }
+
+    fn template_unaffected(&mut self, expr: ExprId) -> Result<bool, JsError> {
+        let inner = unwrap_paren(self.arena, expr);
+        Ok(match self.arena.expr(inner).kind {
+            ExprKind::Identifier(atom) => {
+                self.locals_are_private()
+                    && matches!(
+                        self.resolve_name(atom)?,
+                        crate::compiler::scope::Resolved::Local {
+                            needs_tdz: false,
+                            ..
+                        } | crate::compiler::scope::Resolved::WideLocal {
+                            needs_tdz: false,
+                            ..
+                        }
+                    )
+            }
+            ExprKind::This => !self.ctx().checks_uninitialized_this,
+            ExprKind::Number(_)
+            | ExprKind::String(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::Null
+            | ExprKind::BigInt(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::Function(_)
+            | ExprKind::Arrow(_) => true,
+            _ => false,
+        })
+    }
+
     #[optimize(size)]
     pub(crate) fn emit_tagged_template(
         &mut self,
@@ -224,8 +295,10 @@ impl<'a> Compiler<'a> {
         self.ctx_mut().consts.push(Value::UNDEFINED);
         for &(cooked, raw) in quasi_ids {
             let cooked_value = match cooked {
+                Some(id) => self.pool_str_const_value(id),
                 None => Value::UNDEFINED,
             };
+            let raw_value = self.pool_str_const_value(raw);
             self.ctx_mut().consts.push(cooked_value);
             self.ctx_mut().consts.push(raw_value);
         }

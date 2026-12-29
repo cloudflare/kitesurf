@@ -4,6 +4,9 @@
 
 //! Per-iteration lexical environments for `for-in` and classic `for` loops.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use super::compile_source;
 use crate::atom::AtomTable;
 use crate::compiler::bytecode::{ChunkArena, ChunkBody, ExtOp, Opcode, decode_a, decode_op};
@@ -51,6 +54,28 @@ fn for_in_has_a_fresh_binding_per_iteration() {
     ];
     for (source, expected) in cases {
         check(source, expected);
+    }
+}
+
+#[test]
+fn a_body_that_ends_in_a_jump_target_still_closes_its_variables() {
+    // An update that makes closures closes the variables of the round before it. A body whose end
+    // is the target of a jump, or which is empty, has to reach that as well.
+    for body in [
+        "",
+        "{ if (i > 9) f.pop() }",
+        "{ if (i === 1) continue }",
+        "{ while (0); }",
+        "{ switch (i) { case 1: break } }",
+        "{ i > 9 && f.pop() }",
+    ] {
+        for update in ["f.push(() => i), i++", "i = (f.push(() => i), i + 1)"] {
+            let source = format!(
+                "(function () {{ var f = []; for (let i = 0; i < 3; {update}) {body};
+                 return f.map(g => g()).join() }})()"
+            );
+            check(&source, "1,2,3");
+        }
     }
 }
 
@@ -122,6 +147,7 @@ fn uncaptured_loop_heads_emit_no_extra_instructions() {
     let cases = [
         "function f(o,n){ var s=0; for (let k in o) s+=n; return s; } f({a:1},2);",
         "function f(n){ var s=0; for (let i=0;i<3;i++) s+=i; return s; } f(3);",
+        "function f(n){ var s=0; for (let i=0;i<3;i++) { let g=()=>n; s+=g(); } return s; } f(3);",
     ];
     for source in cases {
         let (chunks, atoms, _) = compile_source(source).expect("compile");

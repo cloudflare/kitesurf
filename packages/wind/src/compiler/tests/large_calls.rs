@@ -4,6 +4,10 @@
 
 //! Call forms crossing the 255-register window fall back to array arguments.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 const COUNTS: [usize; 7] = [3, 252, 253, 254, 255, 256, 260];
 
 fn args(count: usize) -> String {

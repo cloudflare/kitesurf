@@ -5,6 +5,12 @@
 //! Class declaration and expression codegen using `CreateClass` and property ops.
 
 #[path = "class_fields.rs"]
+pub(crate) mod class_fields;
+
+#[path = "class_def.rs"]
+mod class_def;
+
+use alloc::vec::Vec;
 
 use smallvec::SmallVec;
 
@@ -14,6 +20,7 @@ use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{
     BindingKind, analyze_lexicals, collect_block_lexicals, collect_function_vars,
+    reads_class_name_early,
 };
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -36,6 +43,9 @@ impl Drop for ClassBuild {
     #[inline(never)]
     fn drop(&mut self) {
         // Outline the Vec deallocations so unwind pads stay small.
+        drop(core::mem::take(&mut self.instance_fields));
+        drop(core::mem::take(&mut self.instance_private_methods));
+        drop(core::mem::take(&mut self.static_entries));
     }
 }
 
@@ -51,6 +61,10 @@ impl<'a> Compiler<'a> {
         class_id: ClassId,
         dst: u8,
         span: Span,
+    ) -> Result<(), JsError> {
+        self.compile_named_class_into(class_id, dst, None, span)
+    }
+
     /// Compiles an initializer, passing a NamedEvaluation name into an anonymous class before its
     /// static elements run. Other expressions keep the runtime name definition.
     #[optimize(size)]
@@ -75,7 +89,15 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    // NamedEvaluation names an anonymous class before its static elements run, so a static
+    // `name` member still overrides `fn_name` and static initializers already observe it.
     #[optimize(size)]
+    pub(crate) fn compile_named_class_into(
+        &mut self,
+        class_id: ClassId,
+        dst: u8,
+        fn_name: Option<Atom>,
+        span: Span,
     ) -> Result<(), JsError> {
         let parent = self.cur;
         let arena = self.arena;
@@ -92,6 +114,31 @@ impl<'a> Compiler<'a> {
         let mut class_name_reg = None;
         if let Some(atom) = class_name {
             let (reg, wide) = self.alloc_local_slot(span)?;
+            let has_computed = arena.class_elems(elems).iter().any(|elem| {
+                matches!(
+                    elem,
+                    ClassElementAst::Method {
+                        key: PropKey::Computed(_),
+                        ..
+                    } | ClassElementAst::Field {
+                        key: PropKey::Computed(_),
+                        ..
+                    }
+                )
+            });
+            let early = if !derived && !has_computed {
+                false
+            } else if !has_computed
+                && let ExprKind::Identifier(name) = &arena.expr(unwrap_paren(arena, heritage)).kind
+            {
+                *name == atom
+            } else {
+                reads_class_name_early(arena, class_id, atom, self.atom_eval)
+            };
+            self.bind_local_slot(atom, BindingKind::Const, reg, wide, class_end, early, false)?;
+            if early {
+                self.emit_reset_local(reg, wide, span)?;
+            }
             class_name_reg = Some((reg, wide));
         }
         let mut ctor_func: Option<FnId> = None;
@@ -201,6 +248,13 @@ impl<'a> Compiler<'a> {
             &build,
         );
         drop(build);
+        if self
+            .private_scopes
+            .pop()
+            .is_some_and(|frame| !frame.is_empty())
+        {
+            self.private_epoch = self.private_epoch.wrapping_add(1);
+        }
         if result.is_ok() && self.ctx().capture_events != capture_base {
             self.close_upvalues_from(saved_locals, saved_wide, span);
         }
@@ -252,9 +306,35 @@ impl<'a> Compiler<'a> {
         } else {
             ChunkFlags::CONSTRUCTOR
         };
+        let has_fields = hidden_fields.is_some();
         let ctor_chunk = match ctor_func {
+            Some(id) => self.compile_constructor_function(id, parent, flags, has_fields)?,
+            None => self.compile_empty_constructor(parent, derived, has_fields, span)?,
         };
         // A class is its constructor, so its text is the text of the whole class.
+        self.chunks
+            .set_text_span(ctor_chunk, self.arena.classes[class_id.0 as usize].span);
+        if let Some(folded_statics) = self.try_emit_define_class(
+            dst,
+            elems,
+            build,
+            name,
+            heritage_reg,
+            ctor_func,
+            ctor_chunk,
+            ctor_length,
+            field_chunk,
+            hidden_fields,
+            span,
+        )? {
+            if let Some((reg, wide)) = class_name_reg {
+                match wide {
+                    Some(slot) => self.emit_set_wide_local(dst, slot, span),
+                    None => self.emit_mov(reg, dst, span),
+                }
+            }
+            return self.emit_static_ops(&build.static_entries[folded_statics..], dst, span);
+        }
         let ctor_idx = self.push_child_chunk(ctor_chunk)?;
         let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
         self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);
@@ -352,6 +432,7 @@ impl<'a> Compiler<'a> {
                 let child_idx = self.push_child_chunk(child_id)?;
                 let result = (|| {
                     self.emit_new_closure(value, child_idx, span);
+                    self.emit_ext(ExtOp::SetHomeObject, value as u16, target as u32, span);
                     self.apply_method_metadata(field_key, kind, value, span)?;
                     if let PropKey::Private(raw_atom) = prop_key {
                         let params = self.arena.functions[func.0 as usize].params;
@@ -484,6 +565,7 @@ impl<'a> Compiler<'a> {
     fn fail_child<T>(&mut self, parent: usize, result: Result<T, JsError>) -> Result<T, JsError> {
         if result.is_err() {
             self.funcs.truncate(parent + 1);
+            self.snapshot_cache.truncate(self.funcs.len());
             self.cur = parent;
         }
         result
@@ -579,6 +661,7 @@ impl<'a> Compiler<'a> {
             self.begin_synthetic_function(parent, span)?;
             for (atom, kind) in collect_function_vars(self.arena, &stmts, false) {
                 if self.local_binding(atom).is_none() {
+                    self.declare_undefined_var(atom, kind, span)?;
                 }
             }
             let mut lexicals = collect_block_lexicals(self.arena, &stmts);

@@ -4,6 +4,11 @@
 
 //! Direct emission for names that resolve through dynamic `with` scopes.
 
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::{Compiler, FuncCtx};
@@ -20,6 +25,7 @@ enum ScopeAction {
     Typeof { dst: u8, arg_span: Span },
     Callee { base: u8 },
     Delete { dst: u8 },
+    Set { value: u8 },
 }
 
 /// One active dynamic `with` scope in a function frame.
@@ -69,7 +75,10 @@ fn eval_kind(kind: BindingKind) -> EvalKind {
 }
 
 impl<'a> Compiler<'a> {
+    #[inline(always)]
     pub(crate) fn has_dynamic_scopes(&self) -> bool {
+        let ctx = self.ctx();
+        !ctx.dynamic_scopes.is_empty() || ctx.ancestor_has_dynamic
     }
 
     pub(crate) fn dynamic_shadows(&self, atom: Atom) -> bool {
@@ -101,6 +110,9 @@ impl<'a> Compiler<'a> {
         if let Some(scope) = self.ctx().dynamic_scopes.last() {
             return Some(scope.reg);
         }
+        self.ctx()
+            .ancestor_has_dynamic
+            .then_some(SCOPE_FROM_CLOSURE)
     }
 
     #[optimize(size)]
@@ -207,9 +219,13 @@ impl<'a> Compiler<'a> {
             Some(scope) => scope,
             None => self.alloc_temp(span)?,
         };
+        let find_pc = self.ctx().code.len();
         self.emit_find_scope(atom, depth, scope, span)?;
         let end = self.new_label();
+        let found_start = self.ctx().code.len();
         match action {
+            ScopeAction::Read { dst, .. } => self.emit_scope_get(dst, scope, atom, span)?,
+            ScopeAction::Typeof { dst, .. } => {
                 self.emit_scope_get(dst, scope, atom, span)?;
                 self.emit_ext(ExtOp::TypeOf, u16::from(dst), u32::from(dst), span);
             }
@@ -217,7 +233,23 @@ impl<'a> Compiler<'a> {
                 self.emit_scope_get(base, scope, atom, span)?;
                 self.emit_scope_this(scope, span);
             }
+            ScopeAction::Delete { dst } => self.emit_scope_delete(dst, scope, atom, span)?,
+            ScopeAction::Set { value } => self.emit_scope_set(value, scope, atom, span)?,
+        }
+        self.emit_jmp_label(end, span);
+        let skip = self.ctx().code.len() - found_start;
+        debug_assert!(skip > 0 && skip <= u8::MAX as usize);
+        self.ctx_mut().code[find_pc + 1] |= (skip as u32) << 24;
+        match action {
+            ScopeAction::Read { dst, at } => self.emit_static_identifier(atom, at, span, dst)?,
+            ScopeAction::Typeof { dst, arg_span } => {
+                self.emit_static_typeof(atom, arg_span.start, arg_span, dst)?;
             }
+            ScopeAction::Callee { base } => {
+                self.emit_static_identifier(atom, span.start, span, base)?;
+            }
+            ScopeAction::Delete { dst } => self.emit_static_delete_name(atom, dst, span)?,
+            ScopeAction::Set { value } => self.store_static_name(atom, value, span)?,
         }
         self.bind_label(end);
         self.free_temps(mark);
@@ -334,8 +366,50 @@ impl<'a> Compiler<'a> {
         value_reg: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        if let Resolved::Dynamic { depth } = self.resolve_name(atom)? {
+            return self.emit_dynamic_action(
+                atom,
+                depth,
+                span,
+                ScopeAction::Set { value: value_reg },
+            );
+        }
+        self.store_static_name(atom, value_reg, span)
+    }
+
+    /// Loads the scope that holds `atom` now, because evaluating a value for it can delete or
+    /// add the name. `None` means that the compiler already knows the binding.
     #[optimize(size)]
+    pub(crate) fn find_target_scope(
+        &mut self,
+        atom: Atom,
+        span: Span,
+    ) -> Result<Option<u8>, JsError> {
+        let Resolved::Dynamic { depth } = self.resolve_name(atom)? else {
+            return Ok(None);
+        };
+        let scope = self.alloc_temp(span)?;
+        self.emit_find_scope(atom, depth, scope, span)?;
+        Ok(Some(scope))
+    }
+
     #[optimize(size)]
+    pub(crate) fn store_in_scope(
+        &mut self,
+        atom: Atom,
+        scope: Option<u8>,
+        value_reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let Some(scope) = scope else {
+            return self.store_static_name(atom, value_reg, span);
+        };
+        self.emit_scope_branch(
+            scope,
+            span,
+            |this| this.emit_scope_set(value_reg, scope, atom, span),
+            |this| this.store_static_name(atom, value_reg, span),
+        )
     }
 
     #[optimize(size)]
@@ -412,11 +486,15 @@ impl<'a> Compiler<'a> {
             for (frame_idx, frame) in ctx.scopes.iter().enumerate().rev() {
                 let depth = scope_depth(ctx, frame_idx, base_depth);
                 let own = is_own(fi, frame.own_vars);
+                frame.for_each_binding(|binding| {
                     if binding.global {
+                        return;
                     }
                     let Some(name) = self.atoms.resolve(binding.atom) else {
+                        return;
                     };
                     if name.starts_with('\0') || seen.contains(&binding.atom) {
+                        return;
                     }
                     seen.push(binding.atom);
                     let var_like = matches!(
@@ -431,12 +509,14 @@ impl<'a> Compiler<'a> {
                             .any(|outer| outer.find(binding.atom).is_some());
                     entries.push(Entry {
                         name: name.to_owned(),
+                        binding,
                         fi,
                         depth,
                         own,
                         var_like,
                         hides_no_var,
                     });
+                });
             }
             base_depth += ctx.dynamic_scopes.len();
             func = ctx.parent;

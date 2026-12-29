@@ -4,15 +4,24 @@
 
 //! Compiler, verifier, and swap tests.
 
+mod add_join;
+mod applied_arguments;
 mod arguments_map;
+mod arrow_arguments;
 mod assignment_aliasing;
 mod boa_cases;
+mod builtin_iteration;
 mod call_order;
+mod branches;
 mod class_elements;
+mod class_fields;
 mod class_scope;
+mod completion;
 mod const_pool;
+mod declared_arguments;
 mod derived_this;
 mod dynamic_scope;
+mod early_reads;
 mod eval_scope;
 mod eval_slots;
 mod extra_arguments;
@@ -20,6 +29,7 @@ mod features;
 mod function_names;
 mod global_tdz;
 mod hoisting;
+mod init_order;
 mod large_calls;
 mod limits;
 mod branch_limits;
@@ -27,20 +37,29 @@ mod loop_lexical;
 mod new_class_expr;
 mod nesting_chains;
 mod new_target;
+mod numeric_code;
+mod ordinary_code;
 mod optional_calls;
 mod private_names;
 mod register_reuse;
+mod rest_params;
 mod spill;
+mod super_home;
 mod swap_restore;
+mod switch_tables;
 mod syntax_order;
 mod tagged_template;
 mod generated;
 mod typeof_parens;
 mod undefined_vars;
+mod unwritten_registers;
+mod updates;
 mod verifier_edges;
 mod wide_local_calls;
 
 use super::*;
+use alloc::string::String;
+
 use crate::DefaultHost;
 use crate::atom::AtomTable;
 use crate::heap::Heap;
@@ -92,6 +111,7 @@ fn eval_both(source: &str) -> String {
 }
 
 fn compile_source(source: &str) -> Result<(ChunkArena, AtomTable, ChunkId), crate::error::JsError> {
+    let mut atoms = AtomTable::with_known_names();
     let program = parse_script(source, &mut atoms, false)?;
     let mut heap = Heap::new();
     let mut chunks = ChunkArena::new();

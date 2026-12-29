@@ -5,6 +5,10 @@
 //! Scope, fusion, verifier, swap, and module regression tests.
 
 use std::cell::RefCell;
+use alloc::{format, vec};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use super::super::{
     compile_script, deserialize_chunk, evict_chunk, restore_chunk, serialize_chunk, verify_chunk,
@@ -16,6 +20,8 @@ use crate::compiler::tests::compile_source;
 use crate::error::ErrorKind;
 use crate::host::CodeStore;
 use crate::parser::parse_script;
+use crate::value::{ObjectId, Value};
+use crate::vm::CallFrame;
 
 fn compile_chunks(source: &str) -> (ChunkArena, AtomTable) {
     let (chunks, atoms, _) = compile_source(source).expect("compile");
@@ -67,6 +73,18 @@ fn count_op(body: &ChunkBody, op: Opcode) -> usize {
 }
 
 #[test]
+fn script_hoists_the_last_declaration_of_each_function() {
+    let source = r#"
+        var before = f() + g();
+        function f() { return 1; }
+        function g() { return 2; }
+        function \u0066() { return 3; }
+        [before, f(), g()].join(',');
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "5,3,2");
+}
+
+#[test]
 fn destination_driven_assignment_emits_zero_movs() {
     let (chunks, atoms) = compile_chunks("function f(a, b, x) { x = a + b; }");
     let f = body_named(&chunks, &atoms, "f");
@@ -85,10 +103,85 @@ fn destination_driven_assignment_emits_zero_movs() {
 }
 
 #[test]
+fn updates_and_constants_keep_distinct_immediate_operations() {
     let (chunks, atoms) =
+        compile_chunks("function f(i){i++;i--;++i;let x=i+1;let y=x-2;let z=y-200;return z;}");
     let f = body_named(&chunks, &atoms, "f");
+    assert_eq!(count_op(f, Opcode::UpdateNumeric), 4, "code={:?}", f.code);
+    assert_eq!(count_op(f, Opcode::AddIntImm), 1, "code={:?}", f.code);
+    assert_eq!(count_op(f, Opcode::BinaryConst), 1, "code={:?}", f.code);
     assert!(!has_op(f, Opcode::Add), "constant add should fuse");
     assert!(!has_op(f, Opcode::Sub), "constant sub should fuse");
+}
+
+#[test]
+fn delete_name_does_not_read_the_binding_or_invoke_a_getter() {
+    let source = r#"
+        var x = 1, calls = 0;
+        let y = 2;
+        Object.defineProperty(globalThis, "getter", {
+            get() { calls++; return 1; }, configurable: true
+        });
+        implicit = 3;
+        function f(a) { return [delete a, delete arguments, delete x, delete y].join(); }
+        [delete absent, delete getter, calls, delete implicit, typeof implicit, f(4),
+         delete NaN, eval("delete x")].join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "true,true,0,true,undefined,false,false,false,false,false,false"
+    );
+}
+
+#[test]
+fn delete_name_uses_the_innermost_with_binding_or_lexical_fallback() {
+    let source = r#"
+        function f(x) {
+            var env = { x: 2 }, remove;
+            with (env) { with ({}) { remove = function () { return delete x; }; } }
+            var a = remove();
+            var b = remove();
+            with (env) { var c = delete x; }
+            return [a, b, c, x, Object.hasOwn(env, "x")].join();
+        }
+        f(1)
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "true,false,false,1,false"
+    );
+}
+
+#[test]
+fn deleting_a_property_distinguishes_nullish_bases_from_optional_chains() {
+    let src = r#"
+        var log = [], o = { child: { x: 1 } };
+        var key = { toString() { log.push("key"); return "x"; } };
+        try { delete null[(log.push("expr"), key)]; } catch (e) { log.push(e.name); }
+        try { delete (null?.child).x; } catch (e) { log.push(e.name); }
+        log.push(delete null?.[log.push("bad")], delete null?.child.x);
+        log.push(delete o?.child[key], "x" in o.child);
+        log.join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(src).unwrap(),
+        "expr,TypeError,TypeError,true,true,key,true,false"
+    );
+}
+
+#[test]
+fn deleting_virtual_string_properties_respects_strictness() {
+    let src = r#"
+        var s = "abc";
+        var log = [delete s[0], delete s["1"], delete s.length, delete s[3], delete s["01"]];
+        try { (function () { "use strict"; delete s[2]; })(); }
+        catch (e) { log.push(e.name); }
+        log.join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(src).unwrap(),
+        "false,false,false,true,true,TypeError"
+    );
 }
 
 #[test]
@@ -114,6 +207,20 @@ fn compare_jump_fuses_lt_le_eq() {
 }
 
 #[test]
+fn destructuring_reads_after_the_inline_cache_table_is_full() {
+    let keys = (0..280)
+        .map(|i| format!("p{i}: x"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "var o = {{ p279: 3, keep: 4 }}; var {{ {keys}, ...r }} = o; \
+         [x, Object.keys(r).join(), r.keep].join()"
+    );
+    assert_eq!(crate::eval_fresh(&source).unwrap(), "3,keep,4");
+}
+
+#[test]
+fn far_compare_jump_stays_one_instruction() {
     let mut source = String::from("function f(a, b) { if (a < b) { ");
     for _ in 0..200 {
         source.push_str("a = a + 1; ");
@@ -122,6 +229,8 @@ fn compare_jump_fuses_lt_le_eq() {
     let (chunks, atoms) = compile_chunks(&source);
     let f = body_named(&chunks, &atoms, "f");
     assert!(!has_op(f, Opcode::LtJmpFalse), "expected fallback");
+    assert!(!has_op(f, Opcode::Lt) && !has_op(f, Opcode::JmpIfFalse));
+    assert_eq!(count_op(f, Opcode::CmpJmp), 1, "code={:?}", f.code);
     verify_chunk(f).expect("fallback verifies");
 }
 
@@ -135,6 +244,7 @@ fn method_call_uses_call_method_ic_window() {
             found = true;
             assert_eq!(decode_b(word), 2, "argc");
             let slot = decode_c(word) as usize;
+            let atom = f.ic_atom(slot).expect("ic atom");
             assert_eq!(atoms.resolve(atom), Some("m"));
         }
     }
@@ -153,13 +263,70 @@ fn method_call_uses_call_method_ic_window() {
 }
 
 #[test]
+fn full_cache_tables_do_not_share_literal_transitions_with_assignment() {
+    let props = (0..260)
+        .map(|i| format!("k{i}: {i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "var a = {{ x: 1 }}, b = {{ {props} }}, n = 0; \
+         var p = {{ set x(v) {{ n += v; }} }}, o = {{ __proto__: p }}; \
+         o.x = 5; [a.x, b.k259, n, Object.hasOwn(o, 'x')].join()"
+    );
+    assert_eq!(crate::eval_fresh(&source).unwrap(), "1,259,5,false");
+}
+
+#[test]
+fn object_literal_defines_own_properties_without_assignment() {
+    let source = "var log = '', p = {}; \
+        Object.defineProperty(p, 'x', { set: function (v) { log += 'set'; } }); \
+        Object.defineProperty(p, 'y', { value: 0 }); \
+        var o = { __proto__: p, x: 2, y: 3 }; \
+        [log, o.x, o.y, Object.keys(o).join(), Object.getPrototypeOf(o) === p].join('|')";
+    assert_eq!(crate::eval_fresh(source).unwrap(), "|2|3|x,y|true");
+}
+
+#[test]
+fn object_literal_initializers_bypass_inherited_proxy_traps() {
+    let source = r#"
+        var log = [];
+        var p = new Proxy({}, { set(t, k) { log.push(k); return false; } });
+        var o = { __proto__: p, x: 2, m() { return this.x; } };
+        var r = [log.length, o.m(), Object.keys(o).join()];
+        o.y = 4;
+        r.concat(log).join()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "0,2,x,m,y");
+}
+
+#[test]
+fn object_literal_proto_syntax_is_not_an_ordinary_set() {
+    let source = r#"
+        delete Object.prototype.__proto__;
+        var a = { "__proto__": null }, b = { __proto__: 3 }, c = { ["__proto__"]: 7 };
+        [Object.getPrototypeOf(a) === null, Object.keys(a).length, Object.keys(b).length,
+            Object.getPrototypeOf(b) === Object.prototype, c.__proto__].join()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "true,0,0,true,7");
+}
+
+#[test]
 fn object_literals_encode_presized_slab_classes() {
     for (source, expected_class) in [
+        ("function f() { return {}; }", 2u16),
         ("function f() { return {a: 1}; }", 1),
         ("function f() { return {a: 1, b: 2}; }", 1),
         ("function f() { return {a: 1, b: 2, c: 3}; }", 2),
         ("function f() { return {a: 1, b: 2, c: 3, d: 4}; }", 2),
         ("function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5}; }", 3),
+        (
+            "function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6}; }",
+            3,
+        ),
+        (
+            "function f() { return {a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7}; }",
+            4,
+        ),
     ] {
         let (chunks, atoms) = compile_chunks(source);
         let f = body_named(&chunks, &atoms, "f");
@@ -169,6 +336,7 @@ fn object_literals_encode_presized_slab_classes() {
             .copied()
             .find(|&w| decode_op(w) == Opcode::NewObject)
             .expect("NewObject");
+        assert_eq!(decode_bx(word) >> 13, expected_class, "source {source}");
     }
 }
 
@@ -187,6 +355,21 @@ fn constant_folding_handles_numeric_boolean_and_string_literals() {
     assert!(has_op(f, Opcode::LoadPrim));
     assert!(f.consts.iter().filter(|v| v.is_string()).count() >= 2);
     let _ = atoms;
+}
+
+#[test]
+fn primitive_string_keys_use_utf16_indices_before_the_prototype() {
+    let source = r#"
+        String.prototype[0] = "wrong";
+        String.prototype["01"] = "inherited";
+        var { 0: first, ...r } = "abc";
+        var s = "A😀Z";
+        [first, r[1], s["0"], s["1"].charCodeAt(0), s["2"].charCodeAt(0), s["01"]].join()
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "a,b,A,55357,56832,inherited"
+    );
 }
 
 #[test]
@@ -209,6 +392,24 @@ fn tdz_check_only_on_use_before_init() {
         }
     }
     assert_eq!(tdz_bad, 1, "pre-init use must check TDZ");
+}
+
+fn tdz_checks(body: &ChunkBody) -> usize {
+    let mut count = 0;
+    for word in body.code.windows(2) {
+        if decode_op(word[0]) == Opcode::Ext && decode_a(word[0]) == ExtOp::CheckTdz as u8 {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[test]
+fn parameter_tdz_checks_only_names_read_before_their_parameter() {
+    let source = "function prior(a, b = a, ...c) { return b; } function later(a = b, b) {}";
+    let (chunks, atoms) = compile_chunks(source);
+    assert_eq!(tdz_checks(body_named(&chunks, &atoms, "prior")), 0);
+    assert_eq!(tdz_checks(body_named(&chunks, &atoms, "later")), 1);
 }
 
 /// Functions that nothing calls early must not cost their variables the checks.
@@ -275,6 +476,54 @@ fn upvalue_capture_chains_through_three_levels() {
 }
 
 #[test]
+fn object_rest_uses_intrinsics_and_defines_own_data() {
+    let source = r#"
+        var log = [], marker = {};
+        var src = { ["__proto__"]: marker, x: 1, y: 2 };
+        Object.defineProperty(Object.prototype, "y", { set(v) { log.push("setter"); } });
+        Reflect.ownKeys = function () { log.push("keys"); return []; };
+        Object.getOwnPropertyDescriptor = function () { log.push("desc"); };
+        var { x, ...r } = src;
+        [x, r.y, r.__proto__ === marker, Object.getPrototypeOf(r) === Object.prototype,
+         Object.hasOwn(r, "y"), log.length].join()
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1,2,true,true,true,0");
+}
+
+#[test]
+fn object_rest_excludes_before_descriptor_lookup_and_rechecks_after_getters() {
+    let source = r#"
+        var log = [], s = Symbol(), k = { [Symbol.toPrimitive]() { log.push("key"); return s; } };
+        var data = { [s]: 7, get a() { delete this.b; return 1; }, b: 2 };
+        var p = new Proxy(data, {
+            getOwnPropertyDescriptor(o, name) {
+                log.push(name === s ? "symbol" : name);
+                return Reflect.getOwnPropertyDescriptor(o, name);
+            }
+        });
+        var v, r;
+        ({ [k]: v, ...r } = p);
+        [v, r.a, Object.hasOwn(r, "b"), Object.hasOwn(r, s), log.join()].join("|")
+    "#;
+    assert_eq!(
+        crate::eval_fresh(source).unwrap(),
+        "7|1|false|false|key,a,b"
+    );
+}
+
+#[test]
+fn object_rest_keeps_string_units_and_rejects_null() {
+    let source = r#"
+        var { 0: first, ...r } = "abc";
+        var { ...whole } = "xyz";
+        var error = "";
+        try { ({ ...r } = null); } catch (e) { error = e.name; }
+        [Object.keys(r).join(), r[1], r[2], whole[0], error].join("|")
+    "#;
+    assert_eq!(crate::eval_fresh(source).unwrap(), "1,2|b|c|x|TypeError");
+}
+
+#[test]
 fn module_compiles_and_verifies() {
     let (chunks, id) = compile_module_source(
         "import def from 'm.js'; export const y = 1; export default function f() {} await y;",
@@ -282,6 +531,21 @@ fn module_compiles_and_verifies() {
     .expect("module compile");
     let body = chunks.get(id).and_then(|c| c.as_resident()).expect("body");
     verify_chunk(body).expect("verify module");
+}
+
+#[test]
+fn verifier_rejects_a_missing_generator_return_path() {
+    let (chunks, atoms) = compile_chunks("function* f() { try { yield 1; } finally { done(); } }");
+    let mut body = body_named(&chunks, &atoms, "f").clone();
+    verify_chunk(&body).expect("generator verifies");
+    let pc = body
+        .code
+        .iter()
+        .position(|&word| decode_op(word) == Opcode::Ext && decode_a(word) == ExtOp::Yield as u8)
+        .expect("yield");
+    assert_ne!(decode_bx(body.code[pc]) & YIELD_RETURN_PATH, 0);
+    body.code[pc + 2] = encode_abx(Opcode::Mov, 0, 0);
+    assert!(verify_chunk(&body).is_err());
 }
 
 #[test]
@@ -336,9 +600,13 @@ fn verifier_rejects_corrupted_register_const_ic_jump_and_handler() {
     assert!(verify_chunk(&bad_jump).is_err());
 
     let mut bad_handler = base.clone();
+    bad_handler.handlers_mut()[0].handler_pc = (bad_handler.code.len() + 1) as u32;
     assert!(verify_chunk(&bad_handler).is_err());
 
     let mut bad_span = base;
+    let mut spans = bad_span.spans.unpack();
+    spans.pop();
+    bad_span.set_spans(&spans);
     assert!(verify_chunk(&bad_span).is_err());
 }
 
@@ -440,6 +708,7 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
     );
     let decoded = deserialize_chunk(&bytes).expect("decode");
     assert_eq!(decoded.name, body.name);
+    assert_eq!(decoded.flags.0, body.flags.0 & !ChunkFlags::SCAN_MASK);
     assert_eq!(decoded.param_count, body.param_count);
     assert_eq!(decoded.max_regs, body.max_regs);
     assert_eq!(decoded.code, body.code);
@@ -451,7 +720,11 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
             .collect::<Vec<_>>(),
         body.consts.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
+    assert_eq!(decoded.atoms(), body.atoms());
+    assert_eq!(decoded.ic_count(), body.ic_count());
     assert_eq!(decoded.upvalues, body.upvalues);
+    assert_eq!(decoded.handlers(), body.handlers());
+    assert_eq!(decoded.child_chunks(), body.child_chunks());
     assert_eq!(decoded.spans, body.spans);
     verify_chunk(&decoded).expect("decoded verifies");
 
@@ -468,11 +741,81 @@ fn swap_roundtrip_determinism_and_crc_corruption() {
 }
 
 #[test]
+fn swap_preserves_heap_constants_across_collection() {
+    let mut vm = crate::vm::Vm::new();
+    let store = MemStore::new(1);
+    let text = vm.heap.strings.intern_str("swapped literal");
+    let integer = vm.heap.alloc_bigint(123.into());
+    let id = vm.register_chunk(VerifiedChunkBody::verified_for_test(ChunkBody {
+        code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+        consts: vec![Value::from_string(text), Value::from_bigint(integer)],
+        ..ChunkBody::default()
+    }));
+    assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
+    vm.collect_garbage(&mut crate::DefaultHost);
+    restore_chunk(&mut vm.chunks, id, &store).expect("restore");
+    assert_eq!(vm.heap.bigint(integer), Some(&123.into()));
+    assert_eq!(
+        vm.heap.strings.to_rust_string_lossy(text),
+        "swapped literal"
+    );
+}
+
+#[test]
+fn swap_preserves_atom_ids_until_restore() {
+    let mut vm = crate::vm::Vm::new();
+    let store = MemStore::new(1);
+    let name = vm.atoms.intern("swappedFunction");
+    let binding = vm.atoms.intern("swappedBinding");
+    let property = vm.atoms.intern("swappedProperty");
+    let unused = vm.atoms.intern("unrelated");
+    let id = vm
+        .chunks
+        .push(VerifiedChunkBody::verified_for_test(ChunkBody {
+            name,
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ic_atoms: Box::from([property]),
+            cold: ChunkBody::pack_cold(
+                vec![binding],
+                Box::default(),
+                Vec::new(),
+                Box::default(),
+                Box::default(),
+                0,
+            ),
+            ..ChunkBody::default()
+        }));
+    assert!(evict_chunk(&mut vm.chunks, &[], id, &store).expect("evict"));
+    vm.reclaim_atoms(0);
+    assert_eq!(vm.atoms.resolve(unused), None);
+    restore_chunk(&mut vm.chunks, id, &store).expect("restore");
+    assert_eq!(vm.atoms.resolve(name), Some("swappedFunction"));
+    assert_eq!(vm.atoms.resolve(binding), Some("swappedBinding"));
+    assert_eq!(vm.atoms.resolve(property), Some("swappedProperty"));
+}
+
+#[test]
 fn swap_evict_restore_pin_guard_and_corruption_error() {
     let (mut chunks, _, id) =
         compile_source("function f(a) { let x = a + 1; return x * 2; } f(3);").expect("compile");
     let store = MemStore::new(1);
+    let running = CallFrame::new(
+        id,
+        ObjectId::from_raw(1).expect("object"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::MAX,
+        1,
+        0,
+        0,
+        0,
+    );
+    assert!(!evict_chunk(&mut chunks, &[running], id, &store).expect("pinned evict"));
     assert_eq!(*store.puts.borrow(), 0);
+    assert!(evict_chunk(&mut chunks, &[], id, &store).expect("evict"));
     assert!(*store.puts.borrow() >= 1);
     assert!(chunks.get(id).and_then(|c| c.as_resident()).is_none());
     restore_chunk(&mut chunks, id, &store).expect("restore");
@@ -481,20 +824,41 @@ fn swap_evict_restore_pin_guard_and_corruption_error() {
     restore_chunk(&mut chunks, id, &store).expect("resident restore is no-op");
 
     let small = MemStore::new(usize::MAX);
+    assert!(!evict_chunk(&mut chunks, &[], id, &small).expect("below min_bytes"));
     assert_eq!(*small.puts.borrow(), 0);
 
     let missing = MemStore::new(1);
+    assert!(evict_chunk(&mut chunks, &[], id, &missing).expect("evict2"));
     missing.entries.borrow_mut().clear();
     let err = restore_chunk(&mut chunks, id, &missing).expect_err("missing bytes");
     assert_eq!(err.kind, ErrorKind::InternalError);
 
     restore_chunk(&mut chunks, id, &store).expect("restore from original store");
     let corrupt = MemStore::new(1);
+    assert!(evict_chunk(&mut chunks, &[], id, &corrupt).expect("evict3"));
     if let Some(Some(bytes)) = corrupt.entries.borrow_mut().first_mut() {
         bytes[0] ^= 0xFF;
     }
     let err = restore_chunk(&mut chunks, id, &corrupt).expect_err("corrupt bytes");
     assert_eq!(err.kind, ErrorKind::InternalError);
+}
+
+#[test]
+fn code_that_comes_back_can_be_called_again() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let source = "function f(a) { return a + 1 } var g = () => f(2); g() + g()";
+    assert_eq!(engine.eval_script(source).expect("calls"), "6");
+    let vm = &mut engine.realm_mut().vm;
+    let atom = vm.intern("f");
+    let closure = vm.global_binding(atom).expect("f").value.as_object();
+    let id = crate::vm::upvalue::closure_chunk(vm.heap.header(closure.expect("function")))
+        .expect("chunk");
+    let store = MemStore::new(1);
+    assert!(evict_chunk(&mut vm.chunks, &vm.frames, id, &store).expect("evict"));
+    let error = engine.eval_script("g()").expect_err("evicted code");
+    assert_eq!(error.message, "chunk is not resident");
+    restore_chunk(&mut engine.realm_mut().vm.chunks, id, &store).expect("restore");
+    assert_eq!(engine.eval_script("g() + g()").expect("restored"), "6");
 }
 
 #[test]
@@ -516,6 +880,7 @@ fn name_and_length_survive_eviction() {
         .expect("function");
     let header = vm.heap.header(target);
     assert_eq!(header.flags & crate::builtins::object::CLOSURE_META_FLAG, 0);
+    let chunk = crate::vm::upvalue::closure_chunk(header).expect("chunk");
     let store = MemStore::new(1);
     assert!(evict_chunk(&mut vm.chunks, &vm.frames, chunk, &store).expect("evict"));
     assert_eq!(

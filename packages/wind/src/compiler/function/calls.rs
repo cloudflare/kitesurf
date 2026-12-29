@@ -4,16 +4,39 @@
 
 //! Call and super-call lowering.
 
+use alloc::vec::Vec;
+
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::LargeCall;
+use crate::compiler::scope::Resolved;
 use crate::compiler::spill::{out_of_registers, reg_count, reg_index};
 use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
+use crate::value::Value;
 
 impl<'a> Compiler<'a> {
+    /// Ends a function whose last statement does not. `prologue_end_pc` tells the end of a
+    /// generator from its parameters by the instruction before the return, so that one stays.
+    pub(super) fn emit_implicit_return(
+        &mut self,
+        is_generator: bool,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if !is_generator {
+            self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        self.emit_undefined(dst, span);
+        self.emit_abx(Opcode::Return, dst, 0, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     #[optimize(size)]
     pub(super) fn prepare_window_base(
         &mut self,
@@ -24,12 +47,18 @@ impl<'a> Compiler<'a> {
         let ctx = self.ctx();
         let temp_start = usize::from(ctx.locals_next) + usize::from(ctx.temp_live);
         if usize::from(dst) + 1 == temp_start {
+            let max = usize::from(crate::compiler::emit::MAX_LOCAL_REG);
+            if temp_start > max || after > max - temp_start {
                 return Err(out_of_registers());
             }
+            let needed = (temp_start + after) as u16;
             let f = self.ctx_mut();
+            f.temp_live += (1 + after) as u16;
+            f.max_regs = f.max_regs.max(needed);
             let _ = span;
             return Ok(dst);
         }
+        self.alloc_temps(reg_count(after.saturating_add(1))?, span)
     }
 
     pub(super) fn stmt_is_direct_super_call(arena: &AstArena, stmt: StmtId) -> bool {
@@ -47,6 +76,59 @@ impl<'a> Compiler<'a> {
         };
         let callee = crate::compiler::expr::unwrap_paren(arena, callee);
         matches!(arena.expr(callee).kind, ExprKind::Super)
+    }
+
+    /// Compiles a returned expression, pushing `Return` into conditional arms so short branches
+    /// avoid a move and jump. Caps nested consequent recursion so Wasm stack depth stays bounded.
+    #[optimize(size)]
+    pub(crate) fn compile_return_expr(&mut self, expr: ExprId, span: Span) -> Result<(), JsError> {
+        self.compile_return_conditional(expr, span, 0)
+    }
+
+    #[optimize(size)]
+    fn compile_return_conditional(
+        &mut self,
+        mut expr: ExprId,
+        span: Span,
+        depth: u8,
+    ) -> Result<(), JsError> {
+        loop {
+            let id = crate::compiler::expr::unwrap_paren(self.arena, expr);
+            let ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } = self.arena.expr(id).kind
+            else {
+                return self.compile_return_leaf(expr, span);
+            };
+            if depth >= 8 {
+                return self.compile_return_leaf(expr, span);
+            }
+            let else_label = self.new_label();
+            self.emit_branch_false(test, else_label, span)?;
+            self.compile_return_conditional(consequent, span, depth + 1)?;
+            self.bind_label(else_label);
+            expr = alternate;
+        }
+    }
+
+    fn compile_return_leaf(&mut self, expr: ExprId, span: Span) -> Result<(), JsError> {
+        if self.try_compile_return_iter_result(expr, span)? {
+            return Ok(());
+        }
+        if let Some(local) = self.try_direct_local(expr)? {
+            self.emit_abx(Opcode::Return, local, 0, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        let result = self.compile_expr_to(expr, dst);
+        if result.is_ok() {
+            self.emit_abx(Opcode::Return, dst, 0, span);
+        }
+        self.free_temps(mark);
+        result
     }
 
     #[optimize(size)]
@@ -89,6 +171,14 @@ impl<'a> Compiler<'a> {
             return self.emit_spread_call_into(dst, callee, arg_ids, span);
         }
         if self.is_method_call(callee) {
+            if let Some(list) = self.applied_arguments(callee, arg_ids) {
+                let mark = self.temp_mark();
+                let base = self.prepare_call_base(dst, span)?;
+                self.emit_apply_arguments(base, list, callee, arg_ids[0], span)?;
+                self.emit_mov(dst, base, span);
+                self.free_temps(mark);
+                return Ok(());
+            }
             if self.window_fits(dst, 1 + argc)
                 && self.try_emit_method_chain(dst, callee, args, span)?
             {
@@ -132,12 +222,17 @@ impl<'a> Compiler<'a> {
             self.compile_expr_to(callee, base)?;
             let window = self.alloc_temps(1, span)?;
             debug_assert_eq!(window, base + 1);
+            let direct_eval = self.is_direct_eval_callee(callee);
+            if direct_eval {
+                self.emit_undefined(base + 1, span);
+            }
             for (offset, &arg) in arg_ids.iter().enumerate() {
                 let reg = self.alloc_temp(span)?;
                 debug_assert_eq!(usize::from(reg), usize::from(base) + 2 + offset);
                 self.compile_expr_to(arg, reg)?;
             }
             let count = reg_index(argc)?;
+            if direct_eval {
                 self.emit_direct_eval(base, count, false, span)?;
             } else {
                 self.emit_abc(Opcode::Call, base, count, NO_RECEIVER, span);
@@ -184,6 +279,22 @@ impl<'a> Compiler<'a> {
             }
         } else {
             self.emit_callee(callee, base, span)?;
+        }
+        if !self.is_direct_eval_callee(callee)
+            && let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids)
+        {
+            self.emit_rest_spread_call(base, prefix, rest, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
+        }
+        if !self.is_direct_eval_callee(callee)
+            && let Some((prefix, tail)) = self.trailing_spread(arg_ids)
+        {
+            self.emit_tail_spread_call(base, prefix, tail, false, span)?;
+            self.emit_mov(dst, base, span);
+            self.free_temps(mark);
+            return Ok(());
         }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         if self.is_direct_eval_callee(callee) {
@@ -269,22 +380,50 @@ impl<'a> Compiler<'a> {
         let arg_ids = arena.expr_items(args);
         let argc = arg_ids.len();
         let mark = self.temp_mark();
+        let (this, new_target) = self.emit_captured_constructor(span)?;
+        let payload = if self.args_have_spread(args) || !self.temps_fit(argc.max(1)) {
             let flat = self.alloc_temp(span)?;
             self.emit_argument_array(flat, arg_ids, span)?;
+            u32::from(flat) | (1u32 << 16)
         } else {
             let base = self.alloc_temps(reg_count(argc.max(1))?, span)?;
             self.emit_call_args(base, arg_ids, false, span)?;
             u32::from(base) | (u32::from(reg_count(argc)?) << 8)
+        };
+        let dest = u16::from(dst) | (u16::from(this) << 8);
+        let payload = payload | (u32::from(new_target) << 24);
+        self.emit_ext(ExtOp::SuperConstruct, dest, payload, span);
         if self.ctx().prove_this_initialized {
+            let cur = self.cur;
             let ctx = self.ctx_mut();
             ctx.this_initialized = true;
             ctx.prove_this_initialized = false;
+            self.invalidate_snapshot(cur);
         }
+        // Derived constructors run field init immediately after their own super() call.
+        // Arrow and direct-eval frames keep init_fields false so super_construct runs it.
+        if self.ctx().init_fields && self.ctx().flags & ChunkFlags::DERIVED_CTOR != 0 {
+            self.emit_ext(ExtOp::InitFields, 0, 0, span);
         }
         self.free_temps(mark);
         Ok(())
     }
 
+    /// An arrow can call `super()` after its constructor has returned. So it brings what it
+    /// captured: the number of `this` plus one, and a register with `new.target`. Else zeros.
+    fn emit_captured_constructor(&mut self, span: Span) -> Result<(u8, u8), JsError> {
+        let Resolved::Upval { index: this, .. } = self.resolve_static(self.atom_this)? else {
+            return Ok((0, 0));
+        };
+        let target = self.resolve_static(self.atom_new_target)?;
+        let (Ok(this), Resolved::Upval { index: target, .. }) = (u8::try_from(this + 1), target)
+        else {
+            return Ok((0, 0));
+        };
+        let reg = self.alloc_temp(span)?;
+        self.emit_abx(Opcode::GetUpval, reg, target, span);
+        Ok((this, reg))
+    }
 }
 
 impl<'a> Compiler<'a> {
@@ -327,6 +466,7 @@ impl<'a> Compiler<'a> {
         let base = self.alloc_temp(span)?;
         self.fill_method_two_phase(base, callee, arg_ids, span)
     }
+
     fn finish_window(
         &mut self,
         dst: u8,
@@ -372,10 +512,90 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let (object, atom) = self.method_target(callee)?;
+        if self.try_emit_regexp_test_lit(base, object, atom, arg_ids, span)? {
+            return Ok(());
+        }
         let receiver = self.alloc_temps(1, span)?;
         debug_assert_eq!(receiver, base + 1);
         self.compile_expr_to(object, base + 1)?;
+        if self.try_emit_regexp_replace_lit(base, atom, arg_ids, span)? {
+            return Ok(());
+        }
         self.emit_method_call_from_receiver(base, atom, arg_ids, span)
+    }
+
+    fn regexp_literal_const(
+        &mut self,
+        object: ExprId,
+    ) -> Result<Option<(u16, RegExpFlags)>, JsError> {
+        let object = crate::compiler::expr::unwrap_paren(self.arena, object);
+        let ExprKind::RegExp { pattern, flags } = self.arena.expr(object).kind else {
+            return Ok(None);
+        };
+        let pattern_id = self.intern_pool_str(pattern);
+        let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
+        Ok(u16::try_from(pat_idx).ok().map(|pat| (pat, flags)))
+    }
+
+    fn try_emit_regexp_test_lit(
+        &mut self,
+        base: u8,
+        object: ExprId,
+        atom: Atom,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.atoms.resolve(atom) != Some("test") || arg_ids.len() != 1 {
+            return Ok(false);
+        }
+        let object = crate::compiler::expr::unwrap_paren(self.arena, object);
+        if !matches!(self.arena.expr(object).kind, ExprKind::RegExp { .. }) {
+            return Ok(false);
+        }
+        if !self.is_inert(arg_ids[0])? {
+            return Ok(false);
+        }
+        let Some((pat, flags)) = self.regexp_literal_const(object)? else {
+            return Ok(false);
+        };
+        let rx_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(rx_reg, base + 1);
+        let arg_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(arg_reg, base + 2);
+        self.compile_expr_to(arg_ids[0], arg_reg)?;
+        let arg0 = u16::from(base) | (u16::from(REGEXP_TEST_LIT) << 8);
+        let payload = u32::from(pat) | (u32::from(flags.0) << 16);
+        self.emit_ext(ExtOp::NewRegExp, arg0, payload, span);
+        Ok(true)
+    }
+
+    fn try_emit_regexp_replace_lit(
+        &mut self,
+        base: u8,
+        atom: Atom,
+        arg_ids: &[ExprId],
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.atoms.resolve(atom) != Some("replace") || arg_ids.len() != 2 {
+            return Ok(false);
+        }
+        let object = crate::compiler::expr::unwrap_paren(self.arena, arg_ids[0]);
+        if !matches!(self.arena.expr(object).kind, ExprKind::RegExp { .. }) {
+            return Ok(false);
+        }
+        let Some((pat, flags)) = self.regexp_literal_const(object)? else {
+            return Ok(false);
+        };
+        self.emit_atom_get(base, base + 1, atom, true, span)?;
+        let rx_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(rx_reg, base + 2);
+        let repl_reg = self.alloc_temp(span)?;
+        debug_assert_eq!(repl_reg, base + 3);
+        self.compile_expr_to(arg_ids[1], repl_reg)?;
+        let arg0 = u16::from(base) | (u16::from(REGEXP_REPLACE_LIT) << 8);
+        let payload = u32::from(pat) | (u32::from(flags.0) << 16);
+        self.emit_ext(ExtOp::NewRegExp, arg0, payload, span);
+        Ok(true)
     }
 
     /// Calls the method named `atom` whose receiver is already in `base + 1`.
@@ -418,6 +638,7 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         };
         for &arg in args {
+            if !self.is_pure(arg)? {
                 self.emit_abc(Opcode::GetPropIc, base, base + 1, slot, span);
                 return Ok(None);
             }
@@ -436,6 +657,12 @@ impl<'a> Compiler<'a> {
         let (object, atom) = self.method_target(callee)?;
         self.compile_expr_to(object, base + 1)?;
         self.emit_atom_get(base, base + 1, atom, true, span)?;
+        if let Some((prefix, rest)) = self.trailing_virtual_rest(arg_ids) {
+            return self.emit_rest_spread_call(base, prefix, rest, false, span);
+        }
+        if let Some((prefix, tail)) = self.trailing_spread(arg_ids) {
+            return self.emit_tail_spread_call(base, prefix, tail, false, span);
+        }
         self.emit_call_args(base + 2, arg_ids, true, span)?;
         let argc = reg_count(arg_ids.len())?;
         let payload = u32::from(base + 2) | (u32::from(argc) << 8);
@@ -512,6 +739,9 @@ impl<'a> Compiler<'a> {
                 };
                 let span = self.arena.expr(step_callee).span;
                 let arg_ids = self.arena.expr_items(step_args);
+                if !self.try_emit_regexp_replace_lit(base_reg, atom, arg_ids, span)? {
+                    self.emit_method_call_from_receiver(base_reg, atom, arg_ids, span)?;
+                }
                 self.free_temps(window_mark);
                 if index + 1 == count {
                     self.emit_mov(dst, base_reg, span);
@@ -564,6 +794,12 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         self.compile_expr_to(callee, base)?;
+        if has_spread && let Some((prefix, rest)) = self.trailing_virtual_rest(args) {
+            return self.emit_rest_spread_call(base, prefix, rest, true, span);
+        }
+        if has_spread && let Some((prefix, tail)) = self.trailing_spread(args) {
+            return self.emit_tail_spread_call(base, prefix, tail, true, span);
+        }
         self.emit_call_args(base + 1, args, has_spread, span)?;
         if has_spread {
             let payload = u32::from(base + 1) | (u32::from(argc) << 8);

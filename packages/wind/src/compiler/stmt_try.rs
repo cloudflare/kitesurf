@@ -5,11 +5,13 @@
 //! `try`/`catch`/`finally` lowering.
 
 use super::{Ctx, R, STATE_NORMAL, STATE_THROW};
+use crate::compiler::scope::{BindingKind, LexDecls, analyze_params, declare_param_names};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{CatchClause, PatKind, StmtId};
 
 impl<'a> crate::compiler::emit::Compiler<'a> {
+    #[inline(never)]
     pub(super) fn compile_try(
         &mut self,
         block: StmtId,
@@ -17,7 +19,21 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
         finalizer: StmtId,
         span: Span,
         ctx: &mut Ctx,
+    ) -> Result<(), JsError> {
+        self.ctx_mut().locals.open_handlers += 1;
+        let result = self.compile_try_parts(block, handler, finalizer, span, ctx);
+        self.ctx_mut().locals.open_handlers -= 1;
+        result
+    }
+
     #[optimize(size)]
+    fn compile_try_parts(
+        &mut self,
+        block: StmtId,
+        handler: Option<&CatchClause>,
+        finalizer: StmtId,
+        span: Span,
+        ctx: &mut Ctx,
     ) -> Result<(), JsError> {
         let try_locals = self.ctx().locals_next;
         let try_wide = self.ctx().wide_locals_next;
@@ -116,7 +132,17 @@ impl<'a> crate::compiler::emit::Compiler<'a> {
             if let PatKind::Ident(atom) = node.kind {
                 self.bind_local(atom, BindingKind::Catch, reg, 0, false, false)?;
             } else {
+                let mut decls = LexDecls::new();
+                declare_param_names(self.arena, pat, BindingKind::Catch, &mut decls);
+                let param = core::iter::once(pat);
+                analyze_params(self.arena, param, &mut decls, self.atom_eval);
+                for decl in decls {
                     let (local, wide) = self.alloc_local_slot(span)?;
+                    let (at, early) = (decl.init_pos, decl.needs_tdz);
+                    self.bind_local_slot(decl.atom, decl.kind, local, wide, at, early, false)?;
+                    if early {
+                        self.emit_reset_local(local, wide, span)?;
+                    }
                 }
                 self.bind_pattern_from_reg(pat, reg, node.span)?;
             }

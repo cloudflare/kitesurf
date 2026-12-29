@@ -4,6 +4,10 @@
 
 //! List-backed compiler indexes that spill to hashing above a small size.
 
+use alloc::vec::Vec;
+#[cfg(test)]
+use std::thread_local;
+
 use smallvec::SmallVec;
 
 use crate::small_map::SmallMap;
@@ -51,6 +55,15 @@ impl UpvalueCache {
         if self.get(id).is_none() {
             self.insert(id, value);
         }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.list.clear();
+        self.index = None;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.index.is_none()
     }
 
     pub(crate) fn from_pairs(pairs: Vec<(u32, u16)>) -> Self {

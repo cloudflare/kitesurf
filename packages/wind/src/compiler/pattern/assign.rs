@@ -6,6 +6,7 @@
 
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::{TargetUse, compound_binary, unwrap_paren};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
@@ -99,8 +100,14 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let mark = self.temp_mark();
+        let lv = self.prepare_lvalue(target, span, self.update_use(value))?;
         let old = self.alloc_temp(span)?;
         self.load_lvalue(&lv, old, span)?;
+        let new_reg = match self.is_scratch_reg(dst) {
+            true => dst,
+            false => self.alloc_temp(span)?,
+        };
+        self.emit_binary_value(new_reg, binary, old, value, span)?;
         self.store_lvalue(&lv, new_reg, span)?;
         self.emit_mov(dst, new_reg, span);
         self.free_temps(mark);
@@ -137,6 +144,7 @@ impl<'a> Compiler<'a> {
             && let Some(reg) = self.writable_local(target)?
         {
             if op == AssignOp::Assign {
+                self.note_local_string_init(reg, value);
                 let name = (matches!(self.arena.expr(raw_target).kind, ExprKind::Identifier(_))
                     && self.is_anonymous_function_definition(value))
                 .then_some(atom);
@@ -154,6 +162,9 @@ impl<'a> Compiler<'a> {
                     self.emit_abci(Opcode::AddIntImm, reg, reg, imm, span);
                     return Ok(());
                 }
+                if binary == BinaryOp::Add && self.ctx().tail_append_reg == Some(reg) {
+                    return self.emit_tail_append(reg, value, span);
+                }
                 return self.compile_local_compound((target, reg), binary, value, span);
             }
         }
@@ -168,6 +179,7 @@ impl<'a> Compiler<'a> {
         }
         if op == AssignOp::Assign {
             let mark = self.temp_mark();
+            let lv = self.prepare_lvalue(target, span, TargetUse::Store(value))?;
             let result = match self.try_direct_local(value)? {
                 Some(reg) => self.store_lvalue(&lv, reg, span),
                 None => {
@@ -188,5 +200,20 @@ impl<'a> Compiler<'a> {
         let result = self.emit_assign(dst, op, raw_target, value, span);
         self.free_temps(mark);
         result
+    }
+
+    fn emit_tail_append(&mut self, reg: u8, value: ExprId, span: Span) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let rhs = match self.try_direct_local(value)? {
+            Some(src) if src != reg => src,
+            _ => {
+                let tmp = self.alloc_temp(span)?;
+                self.compile_expr_to(value, tmp)?;
+                tmp
+            }
+        };
+        self.emit_ext(ExtOp::AppendLocal, u16::from(reg), u32::from(rhs), span);
+        self.free_temps(mark);
+        Ok(())
     }
 }

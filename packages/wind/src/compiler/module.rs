@@ -6,11 +6,15 @@
 
 const MAX_FOLD_DEPTH: u32 = 512;
 
+use alloc::format;
+use alloc::vec::Vec;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
+use crate::compiler::expr::unwrap_paren;
 use crate::compiler::scope::{pattern_names, BindingKind, NameList};
 use crate::parser::PError as JsError;
 use crate::error::Span;
@@ -249,6 +253,7 @@ pub(crate) fn module_root_bindings(
         &mut functions,
     )
     .map_err(JsError::into_inner)?;
+    let mut seen = crate::collections::FxHashSet::default();
     Ok(decls
         .into_iter()
         .filter(|(atom, _)| seen.insert(*atom))
@@ -343,6 +348,7 @@ impl<'a> Compiler<'a> {
             let tmp = self.alloc_temp(span)?;
             self.compile_closure_into(func, tmp, span)?;
             if let Some(name) = display_name {
+                self.emit_define_function_name(tmp, name, span)?;
             }
             let target = self.global_atom(atom);
             let idx = self.chunk_atom_idx(target)?;
@@ -361,6 +367,16 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
+        let name = self.atoms.intern("default");
+        let node = self.arena.expr(unwrap_paren(self.arena, expr));
+        if let ExprKind::Class(class) = node.kind {
+            let class_span = node.span;
+            self.compile_named_class_into(class, tmp, Some(name), class_span)?;
+        } else {
+            self.compile_expr_to(expr, tmp)?;
+            if self.is_anonymous_function_definition(expr) {
+                self.emit_define_function_name(tmp, name, span)?;
+            }
         }
         let target = self.global_atom(target);
         let idx = self.chunk_atom_idx(target)?;
@@ -476,6 +492,8 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let tmp = self.alloc_temp(span)?;
+        let name = self.atoms.intern("default");
+        self.compile_named_class_into(class, tmp, Some(name), span)?;
         let target = self.global_atom(target);
         let idx = self.chunk_atom_idx(target)?;
         self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
@@ -523,11 +541,25 @@ impl<'a> Compiler<'a> {
             ExprKind::Number(n) => Some(Folded::Number(*n)),
             ExprKind::Boolean(b) => Some(Folded::Bool(*b)),
             ExprKind::Null => Some(Folded::Null),
+            ExprKind::String(id) => match self.strings.slice(*id) {
+                PoolStr::Ascii(bytes) => {
+                    if bytes.len() > 4096 {
+                        return None;
+                    }
+                    Some(Folded::Str(bytes.iter().map(|&b| u16::from(b)).collect()))
                 }
+                PoolStr::Utf16(units) => {
+                    if units.len() > 4096 {
+                        return None;
+                    }
+                    Some(Folded::Str(SmallVec::from_slice(units)))
+                }
+            },
             ExprKind::Paren { inner } => self.fold_expr_depth(*inner, depth + 1),
             ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg, depth),
             ExprKind::Binary { op, left, right } => {
                 let a = self.fold_expr_depth(*left, depth + 1)?;
+                let b = self.fold_expr_depth(*right, depth + 1)?;
                 apply_binary_const(*op, &a, &b)
             }
             _ => None,
@@ -601,7 +633,10 @@ impl<'a> Compiler<'a> {
         flags: RegExpFlags,
         span: Span,
     ) -> Result<(), JsError> {
+        let pattern_id = self.intern_pool_str(pattern);
         let pat_idx = self.intern_const(Value::from_string(pattern_id))?;
+        if let Ok(pat) = u16::try_from(pat_idx) {
+            let payload = u32::from(pat) | (u32::from(flags.0) << 16);
             self.emit_ext(ExtOp::NewRegExp, dst as u16, payload, span);
             return Ok(());
         }
@@ -609,6 +644,7 @@ impl<'a> Compiler<'a> {
         let pat = self.alloc_temp(span)?;
         self.emit_const_value(pat, Value::from_string(pattern_id), span)?;
         let arg0 = u16::from(dst) | (u16::from(pat) << 8);
+        self.emit_ext(ExtOp::NewRegExpRegs, arg0, u32::from(flags.0), span);
         self.free_temps(mark);
         Ok(())
     }
@@ -677,14 +713,39 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<(), JsError> {
         let entries = self.arena.prop_items(props);
+        // How many properties a spread adds is unknown. Assuming a few keeps the most common
+        // copies in one allocation.
+        let expected = |id: &PropId| match self.arena.props[id.0 as usize] {
+            PropAst::Spread { .. } => 3,
+            _ => 1,
+        };
+        let key_count: usize = entries.iter().map(expected).sum();
+        let class = match key_count {
+            0 | 3..=4 => 2u16,
+            1..=2 => 1,
+            5..=6 => 3,
+            _ => 4,
+        };
+        let entries = if let Some((&first_id, rest)) = entries.split_first()
+            && let PropAst::Spread { arg } = self.arena.props[first_id.0 as usize]
+        {
+            let (src, mark) = self.operand_reg(arg)?;
+            let arg0 = u16::from(dst) | ((class + 1) << 8);
+            self.emit_ext(ExtOp::CopyDataProps, arg0, u32::from(src), span);
+            self.free_temps(mark);
+            rest
+        } else {
             let presize = (9..=0x0FFF).contains(&key_count);
             let count = if presize { key_count as u16 } else { 0 };
             let flag = if presize {
                 crate::compiler::bytecode::NEW_OBJECT_PRESIZE
+            } else if key_count <= 2 {
+                crate::compiler::bytecode::NEW_OBJECT_LEARN
             } else {
                 0
             };
             self.emit_abx(Opcode::NewObject, dst, (class << 13) | flag | count, span);
+            entries
         };
         for &prop_id in entries {
             self.emit_object_prop(dst, prop_id, span)?;
@@ -705,7 +766,18 @@ impl<'a> Compiler<'a> {
         let parent = self.cur;
         let child = self.compile_child_function(func, parent, extra_flags)?;
         if let Some(atom) = name
+            && let Some(chunk) = self.chunks.get_mut(child)
         {
+            match &mut chunk.storage {
+                ChunkStorage::Resident(body) => body.set_name(atom),
+                ChunkStorage::Lazy(id) => {
+                    if let Some(store) = self.lazy_store.as_mut()
+                        && let Some(entry) = store.entry_mut(*id)
+                    {
+                        entry.set_name(atom);
+                    }
+                }
+                ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => {}
             }
         }
         let idx = self.push_child_chunk(child)?;
@@ -736,16 +808,27 @@ impl<'a> Compiler<'a> {
     fn emit_object_prop(&mut self, obj: u8, prop_id: PropId, span: Span) -> Result<(), JsError> {
         let prop = &self.arena.props[prop_id.0 as usize];
         match prop {
+            PropAst::Init {
+                key,
+                value,
+                shorthand,
+            } => self.emit_define_prop_value(obj, *key, *value, *shorthand, span),
             PropAst::Method { key, kind, func } => {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
                 let name = self.method_name_atom(*key, *kind)?;
+                let func_ast = &self.arena.functions[func.0 as usize];
+                let needs_home = func_ast.mentions_super || func_ast.has_direct_eval;
                 self.compile_named_closure(*func, value_reg, ChunkFlags::METHOD, name, span)?;
+                if needs_home {
+                    self.emit_ext(ExtOp::SetHomeObject, value_reg as u16, obj as u32, span);
+                }
                 let result = self.emit_method_define(obj, *key, *kind, value_reg, span);
                 self.free_temps(mark);
                 result
             }
             PropAst::Spread { arg } => {
+                let (src, mark) = self.operand_reg(*arg)?;
                 self.emit_ext(ExtOp::CopyDataProps, obj as u16, src as u32, span);
                 self.free_temps(mark);
                 Ok(())
@@ -754,6 +837,7 @@ impl<'a> Compiler<'a> {
                 let mark = self.temp_mark();
                 let value_reg = self.alloc_temp(span)?;
                 self.compile_expr_to(*init, value_reg)?;
+                let result = self.emit_literal_data(obj, value_reg, *name, span);
                 self.free_temps(mark);
                 result
             }
@@ -761,12 +845,38 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
+    fn emit_literal_data(
+        &mut self,
+        obj: u8,
+        value: u8,
+        atom: Atom,
+        span: Span,
+    ) -> Result<(), JsError> {
+        if let Some(slot) = self.ctx_mut().literal_ic_slot(atom) {
+            self.emit_abc(Opcode::DefinePropIc, obj, value, slot, span);
+            return Ok(());
+        }
+        if let Some(idx) = self.property_atom_idx(atom) {
+            let payload = u32::from(obj) | (u32::from(value) << 8) | (u32::from(idx) << 16);
+            self.emit_ext(ExtOp::DefineDataProp, 0, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.emit_name_const(atom, key, span)?;
+        let payload = u32::from(obj) | (u32::from(key) << 8) | (u32::from(value) << 16);
+        self.emit_ext(ExtOp::DefineComputedProp, 0, payload, span);
+        self.free_temps(mark);
+        Ok(())
+    }
+
     #[optimize(size)]
     fn emit_define_prop_value(
         &mut self,
         obj: u8,
         key: PropKey,
         value: ExprId,
+        shorthand: bool,
         span: Span,
     ) -> Result<(), JsError> {
         if let PropKey::Computed(key_expr) = key {
@@ -818,6 +928,12 @@ impl<'a> Compiler<'a> {
             tmp
         };
         let result = if is_proto {
+            let scratch = self.alloc_temp(span)?;
+            let payload = u32::from(obj) | (u32::from(value_reg) << 8);
+            self.emit_ext(ExtOp::SetProto, u16::from(scratch), payload, span);
+            Ok(())
+        } else {
+            self.emit_literal_data(obj, value_reg, atom, span)
         };
         self.free_temps(mark);
         result
@@ -839,6 +955,7 @@ impl<'a> Compiler<'a> {
             self.emit_ext(ExtOp::ToPropertyKey, key_reg as u16, key_reg as u32, span);
             self.apply_computed_member_name(value_reg, key_reg, kind, span)?;
             let result = if matches!(kind, MethodKind::Get | MethodKind::Set) {
+                self.emit_accessor(obj, key_reg, kind, value_reg, true, span)
             } else {
                 let kind_bits = computed_property_kind(kind);
                 let payload = obj as u32
@@ -857,7 +974,18 @@ impl<'a> Compiler<'a> {
         let op = match kind {
             MethodKind::Get => ExtOp::DefineGetter,
             MethodKind::Set => ExtOp::DefineSetter,
+            _ => return self.emit_literal_data(obj, value_reg, atom, span),
         };
+        if let Some(atom_idx) = self.property_atom_idx(atom) {
+            let payload = obj as u32 | ((value_reg as u32) << 8) | ((atom_idx as u32) << 16);
+            self.emit_ext(op, 0, payload, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let key = self.alloc_temp(span)?;
+        self.emit_name_const(atom, key, span)?;
+        self.emit_accessor(obj, key, kind, value_reg, true, span)?;
+        self.free_temps(mark);
         Ok(())
     }
 

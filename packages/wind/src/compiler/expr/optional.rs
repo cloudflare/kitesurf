@@ -12,6 +12,28 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 impl Compiler<'_> {
+    #[inline]
+    pub(super) fn call_needs_optional(&self, expr: ExprId, callee: ExprId, optional: bool) -> bool {
+        if optional {
+            return true;
+        }
+        match self.arena.expr(callee).kind {
+            ExprKind::Identifier(_) => false,
+            ExprKind::Member {
+                object,
+                optional: false,
+                ..
+            } if !matches!(
+                self.arena.expr(object).kind,
+                ExprKind::Member { .. } | ExprKind::Call { .. }
+            ) =>
+            {
+                false
+            }
+            _ => self.chain_needs_optional(expr),
+        }
+    }
+
     #[optimize(size)]
     pub(crate) fn chain_needs_optional(&self, expr: ExprId) -> bool {
         let mut id = expr;
@@ -75,6 +97,13 @@ impl Compiler<'_> {
         let _guard = crate::nesting::guard()?;
         let node = self.arena.expr(expr);
         let span = node.span;
+        if self.is_arguments_length(expr)
+            || self.is_indexed_arguments(expr)
+            || self.virtual_rest_length(expr).is_some()
+            || self.is_indexed_rest(expr)
+        {
+            return self.compile_expr_to(expr, dst);
+        }
         match node.kind {
             ExprKind::Member {
                 object,
@@ -215,6 +244,8 @@ impl Compiler<'_> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+
     use crate::eval_fresh;
 
     fn check(setup: &str, cases: &[(&str, &str)]) {

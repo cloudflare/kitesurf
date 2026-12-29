@@ -18,12 +18,18 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) {
         if let Some(frame) = self.ctx().scopes.get(scope_idx)
+            && frame
+                .owned_bindings()
+                .iter()
+                .any(|binding| binding.captured)
         {
             let wide_start = u32::from(frame.wide_start);
             self.emit_ext(ExtOp::CloseUpvals, u16::from(start_reg), wide_start, span);
         }
     }
 
+    /// Inserts a `CloseUpvals` at `at`.
+    /// Everything that jumps there runs it first.
     #[optimize(size)]
     pub(crate) fn insert_close_upvals_at(
         &mut self,
@@ -103,6 +109,11 @@ impl<'a> Compiler<'a> {
             .enumerate()
             .skip(depth)
             .find(|(index, frame)| {
+                frame
+                    .owned_bindings()
+                    .iter()
+                    .any(|binding| binding.captured)
+                    || (*index < inner_loop_depth && !frame.is_empty())
             })
         else {
             return;

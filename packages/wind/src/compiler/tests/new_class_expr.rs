@@ -4,6 +4,9 @@
 
 //! `new` with a class expression callee and private members.
 
+use alloc::format;
+use alloc::string::ToString;
+
 fn check(cases: &[(&str, &str)]) {
     for (script, expected) in cases {
         // The single-pass compiler rejects array spread, which selects the AST compiler.

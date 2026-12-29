@@ -5,6 +5,9 @@
 //! Deep conditional and else-if chains through the public engine, including lazy functions.
 
 use std::thread;
+use alloc::format;
+use alloc::borrow::ToOwned;
+use alloc::string::{String, ToString};
 
 use crate::Engine;
 

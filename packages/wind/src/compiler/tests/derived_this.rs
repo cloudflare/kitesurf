@@ -4,6 +4,9 @@
 
 //! Derived constructor `this` initialization checks.
 
+use alloc::format;
+use alloc::string::ToString;
+
 use super::compile_source;
 use crate::compiler::bytecode::{ExtOp, Opcode, decode_a, decode_op};
 
