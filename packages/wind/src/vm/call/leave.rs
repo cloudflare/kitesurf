@@ -263,7 +263,7 @@ pub(crate) fn finish_method_call(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, a: u
 
 #[inline(always)]
 fn finish_unusual(vm: &mut Vm, value: Value) -> Value {
-    if core::ptr::eq(vm, super::super::slot::addr()) {
+    if super::super::slot::is_active_slot!(vm) {
         finish_unusual_slot(vm, value)
     } else {
         Value::EMPTY

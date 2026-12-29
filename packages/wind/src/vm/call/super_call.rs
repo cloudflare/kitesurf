@@ -157,7 +157,7 @@ pub(crate) fn push_construct_fast(
     argc: u8,
     resume_pc: u32,
 ) -> PackedResume {
-    if core::ptr::eq(vm, super::super::slot::addr()) {
+    if super::super::slot::is_active_slot!(vm) {
         let site = u64::from(a) | (u64::from(argc) << 8) | (u64::from(resume_pc) << 32);
         push_construct_fast_slot(vm, callee, site)
     } else {
@@ -652,7 +652,7 @@ pub(crate) fn push_class_ext_resume(
     payload: u32,
     instr_pc: u32,
 ) -> PackedResume {
-    if core::ptr::eq(vm, super::super::slot::addr()) {
+    if super::super::slot::is_active_slot!(vm) {
         push_class_ext_resume_slot(vm, op_byte, word, payload, instr_pc)
     } else {
         PackedResume::NONE

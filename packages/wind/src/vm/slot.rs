@@ -131,6 +131,34 @@ pub(crate) fn addr() -> *mut Vm {
     SLOT.with(|cell| cell.as_ptr().cast::<Vm>())
 }
 
+/// Reports `true` on native release builds where `SLOT` cannot constant-fold.
+/// Kept as a function so `else` slow-path branches stay reachable to dead-code lints.
+#[cfg(not(any(target_arch = "wasm32", test)))]
+#[inline(always)]
+pub(crate) fn native_slot_active(_vm: *const Vm) -> bool {
+    true
+}
+
+/// Checks whether `$vm` is the Wasm fixed-address slot, expanding to raw `ptr::eq`.
+/// Preserves byte-identical Wasm codegen and keeps dual-path `slot` tests exercised.
+#[cfg(any(target_arch = "wasm32", test))]
+macro_rules! is_active_slot {
+    ($vm:expr) => {
+        core::ptr::eq($vm, $crate::vm::slot::addr())
+    };
+}
+
+/// Reports the slot check as always true on native release builds where `SLOT` is TLS.
+/// Drops per-site TLS destructor registrations and duplicate slow branches from `run_u32`.
+#[cfg(not(any(target_arch = "wasm32", test)))]
+macro_rules! is_active_slot {
+    ($vm:expr) => {
+        $crate::vm::slot::native_slot_active($vm)
+    };
+}
+
+pub(crate) use is_active_slot;
+
 /// Generates a `ptr::eq` dispatcher to a constant-address `*_slot` copy and a cold `*_slow` copy.
 /// Callers already on `SLOT` fold the check to `true` and omit the `vm` parameter entirely.
 macro_rules! slot_dispatch {
@@ -141,7 +169,7 @@ macro_rules! slot_dispatch {
     ) => {
         #[inline(always)]
         $vis fn $name($vm: &mut $vm_ty $(, $arg: $ty)*) -> $ret {
-            if core::ptr::eq($vm, crate::vm::slot::addr()) {
+            if $crate::vm::slot::is_active_slot!($vm) {
                 $slot_fn($vm $(, $arg)*)
             } else {
                 $slow_fn($vm $(, $arg)*)

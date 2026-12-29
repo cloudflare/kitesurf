@@ -2,14 +2,24 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-/// Runs a helper and re-derives `pin.regs` from `vm.regs` using its byte offset, so an in-place
-/// reallocation during the helper still leaves `pin.regs` with fresh provenance.
+/// Runs a slow helper and refreshes `pin.regs` with fresh provenance after any `vm.regs` move.
+/// Native marks the branch cold and reloads from `top_reg_base` so no offset crosses the call.
 macro_rules! with_registers {
     ($vm:expr, $pin:expr, $result:expr) => {{
-        let offset = $pin.regs.addr().wrapping_sub($vm.regs.as_ptr().addr());
-        let result = $result;
-        $pin.regs = $vm.regs.as_mut_ptr().wrapping_byte_add(offset);
-        result
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            core::hint::cold_path();
+            let result = $result;
+            $pin.regs = $vm.regs.as_mut_ptr().wrapping_add($vm.top_reg_base());
+            result
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let offset = $pin.regs.addr().wrapping_sub($vm.regs.as_ptr().addr());
+            let result = $result;
+            $pin.regs = $vm.regs.as_mut_ptr().wrapping_byte_add(offset);
+            result
+        }
     }};
 }
 macro_rules! apply_op_result {
@@ -58,6 +68,8 @@ macro_rules! finish_call_hint {
 
 macro_rules! bail_fuel {
     ($vm:expr, $pin:expr, $ipc:expr) => {{
+        #[cfg(not(target_arch = "wasm32"))]
+        core::hint::cold_path();
         return if raise_fuel_error($vm, $pin.index($ipc)) {
             None
         } else {
@@ -72,11 +84,15 @@ macro_rules! strict_eq_or_bail {
         let right = $right;
         match strict_eq_fast(left, right) {
             Some(equal) => equal,
-            None => match strict_eq_slow($vm, left, right) {
-                PureEq::False => false,
-                PureEq::True => true,
-                PureEq::OutOfFuel => bail_fuel!($vm, $pin, $ipc),
-            },
+            None => {
+                #[cfg(not(target_arch = "wasm32"))]
+                core::hint::cold_path();
+                match strict_eq_slow($vm, left, right) {
+                    PureEq::False => false,
+                    PureEq::True => true,
+                    PureEq::OutOfFuel => bail_fuel!($vm, $pin, $ipc),
+                }
+            }
         }
     }};
 }
@@ -92,6 +108,8 @@ macro_rules! backward_jump {
             $vm.fuel -= u64::from($vm.fuel != u64::MAX);
             $pc = target;
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            core::hint::cold_path();
             let (ipc, to) = ($pin.index($ipc), $pin.index(target));
             let outcome = backward_slow($vm, $host, ipc, to, *$rounds, $back_edges);
             *$rounds = $back_edges.left;

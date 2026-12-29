@@ -459,6 +459,8 @@ impl Vm {
                             continue;
                         }
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    core::hint::cold_path();
                     if let Some(callee) = super::call::enter_prop_get_fast(
                         self,
                         c,
@@ -492,6 +494,8 @@ impl Vm {
                     if fast_set_prop(self, view, c, slot_aux, target, value, defines) {
                         continue;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    core::hint::cold_path();
                     if !defines
                         && let Some(callee) = super::call::enter_prop_set_fast(
                             self,
@@ -1068,12 +1072,15 @@ impl Vm {
                     let payload = second_word(ipc);
                     pc = ipc.wrapping_add(2);
                     let equal = left.to_bits() == right.to_bits()
-                        || ((left.is_string() || left.is_f64())
-                            && match equals_constant(self, left, right) {
+                        || ((left.is_string() || left.is_f64()) && {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            core::hint::cold_path();
+                            match equals_constant(self, left, right) {
                                 PureEq::False => false,
                                 PureEq::True => true,
                                 PureEq::OutOfFuel => bail_fuel!(self, pin, ipc),
-                            });
+                            }
+                        });
                     if equal == (payload & JUMP_WHEN_TRUE != 0) {
                         pc = pc.wrapping_add((payload & !JUMP_WHEN_TRUE) as usize);
                     }
@@ -1090,6 +1097,8 @@ impl Vm {
                     if first != TYPEOF_SWITCH_TABLE
                         && pin.const_at(self, (first + slot) as usize).to_bits() != value.to_bits()
                     {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        core::hint::cold_path();
                         slot = find_clause(self, first, mask, value);
                         if slot == u32::MAX {
                             bail_fuel!(self, pin, ipc);

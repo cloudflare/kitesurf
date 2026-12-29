@@ -605,7 +605,7 @@ pub(crate) fn call_known(
     callee: Value,
     site_bits: u64,
 ) -> Ran {
-    if core::ptr::eq(vm, super::slot::addr()) {
+    if super::slot::is_active_slot!(vm) {
         known::call_known_via_slot(vm, host, callee, site_bits)
     } else {
         call_known_slow(vm, host, callee, site_bits)
@@ -614,7 +614,7 @@ pub(crate) fn call_known(
 
 #[inline(always)]
 pub(super) fn call_leaf_hint(vm: &Vm, window: u32, argc_sc: u32) -> Value {
-    if core::ptr::eq(vm, super::slot::addr()) {
+    if super::slot::is_active_slot!(vm) {
         call_leaf_slot(vm, window, argc_sc)
     } else {
         Value::EMPTY
@@ -628,7 +628,7 @@ pub(super) fn call_leaf_slot(vm: &Vm, window: u32, argc_sc: u32) -> Value {
 
 #[inline(always)]
 pub(super) fn call_map_hint(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
-    if core::ptr::eq(vm, super::slot::addr()) {
+    if super::slot::is_active_slot!(vm) {
         call_map_slot(vm, window, argc_sc)
     } else {
         Value::EMPTY
@@ -648,7 +648,7 @@ pub(super) fn call_known_hint(
     site_bits: u64,
     win_sc: u64,
 ) -> Packed {
-    if core::ptr::eq(vm, super::slot::addr()) {
+    if super::slot::is_active_slot!(vm) {
         call_known_slot(vm, host, callee, site_bits, win_sc)
     } else {
         known::call_known_hint_slow(vm, host, callee, site_bits)

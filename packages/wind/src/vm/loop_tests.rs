@@ -189,3 +189,125 @@ fn allocating_loop_after_quiet_loop_still_collects() {
         assert!(collections >= 10, "only {collections} collections");
     }
 }
+
+#[test]
+fn slow_path_in_nested_frame_reloads_nonzero_reg_base_after_move() {
+    let setup = "
+        const deep = (n) => n === 0 ? 0 : deep(n - 1) + 1;
+        const Ctor = { [Symbol.hasInstance]() { return deep(3000) === 3000; } };
+        const big = {
+            valueOf() { return deep(3000) },
+            get field() { return deep(3000) },
+            set slot(value) { deep(value) },
+            get 0() { return deep(3000) },
+            set 1(value) { deep(value) },
+        };";
+    for (expression, expected) in [
+        ("big + 1", "3001"),
+        ("big.field", "3000"),
+        ("(big.slot = 3000)", "3000"),
+        ("big['fie' + 'ld']", "3000"),
+        ("big < 5", "false"),
+        ("big[0]", "3000"),
+        ("(big[1] = 3000)", "3000"),
+        ("({} instanceof Ctor)", "true"),
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.eval_script(setup).expect("setup");
+        let source = format!(
+            "function outer() {{
+                const outer_local = 'outer';
+                return middle(outer_local);
+            }}
+            function middle(outer_local) {{
+                const middle_local = 'mid';
+                return inner(outer_local, middle_local);
+            }}
+            function inner(outer_local, middle_local) {{
+                const in_a = 'in_a';
+                const in_b = 'in_b';
+                const result = {expression};
+                const in_c = 'in_c';
+                return [outer_local, middle_local, in_a, in_b, result, in_c].join(':');
+            }}
+            outer()"
+        );
+        let before = engine.realm().vm.regs.capacity();
+        let actual = engine.eval_script(&source).expect(expression);
+        assert_eq!(
+            actual,
+            format!("outer:mid:in_a:in_b:{expected}:in_c"),
+            "{expression}"
+        );
+        let after = engine.realm().vm.regs.capacity();
+        assert!(after > before, "{expression} moved nothing");
+    }
+}
+
+#[test]
+fn slow_path_exceptions_unwind_through_with_registers_cleanly() {
+    for (source, tag) in [
+        (
+            "({ valueOf() { throw new TypeError('boom_add'); } }) + 1",
+            "boom_add",
+        ),
+        (
+            "({ get x() { throw new RangeError('boom_get'); } }).x",
+            "boom_get",
+        ),
+        (
+            "({ set x(v) { throw new Error('boom_set'); } }).x = 1",
+            "boom_set",
+        ),
+        (
+            "({ get 0() { throw new Error('boom_elem'); } })[0]",
+            "boom_elem",
+        ),
+        (
+            "({ valueOf() { throw new Error('boom_cmp'); } }) < 1",
+            "boom_cmp",
+        ),
+        (
+            "({} instanceof { [Symbol.hasInstance]() { throw new Error('boom_inst'); } })",
+            "boom_inst",
+        ),
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        let error = engine.eval_script(source).expect_err(source);
+        assert!(error.to_string().contains(tag), "{source}: {error}");
+    }
+
+    let caught = "
+        function inner(fn) {
+            const nested = 'nested';
+            return fn();
+        }
+        function outer() {
+            const before = 'outer';
+            const caught = [];
+            const ops = [
+                () => ({ valueOf() { throw new Error('boom_add'); } }) + 1,
+                () => ({ get x() { throw new Error('boom_get'); } }).x,
+                () => ({ set x(v) { throw new Error('boom_set'); } }).x = 1,
+                () => ({ get 0() { throw new Error('boom_elem'); } })[0],
+                () => ({ valueOf() { throw new Error('boom_cmp'); } }) < 1,
+                () => ({} instanceof { [Symbol.hasInstance]() { throw new Error('boom_inst'); } }),
+            ];
+            for (const op of ops) {
+                try {
+                    inner(op);
+                } catch (e) {
+                    caught.push(e.message);
+                }
+            }
+            const after = 'kept';
+            return [before, caught.join(','), after].join(':');
+        }
+        outer()";
+    let mut engine = crate::Engine::new().expect("engine");
+    let actual = engine.eval_script(caught).expect("caught");
+    assert_eq!(
+        actual,
+        "outer:boom_add,boom_get,boom_set,boom_elem,boom_cmp,boom_inst:kept"
+    );
+}
