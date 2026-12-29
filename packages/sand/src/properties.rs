@@ -84,8 +84,9 @@ pub(crate) fn packed_find_ci(
     let needle = needle.as_bytes();
     let mut index = 0usize;
     while index < lens.len() {
-        let matched = packed_bytes(bytes, offsets, lens, index)
-            .is_some_and(|entry| entry.eq_ignore_ascii_case(needle));
+        let matched = usize::from(lens[index]) == needle.len()
+            && packed_bytes(bytes, offsets, lens, index)
+                .is_some_and(|entry| entry.eq_ignore_ascii_case(needle));
         if matched {
             return Some(index);
         }
@@ -1342,6 +1343,11 @@ packed_values!(
 /// Parse a CSS-wide keyword such as initial, inherit, unset, revert, or revert-layer.
 pub fn parse_css_wide(value: &str) -> Option<CssWideKeyword> {
     let trimmed = value.trim_ascii();
+    // Every value is checked, and most start with another letter.
+    let first = trimmed.as_bytes().first()? | 0x20;
+    if !matches!(first, b'i' | b'u' | b'r') {
+        return None;
+    }
     let index = packed_find_ci(CSS_WIDE_NAMES, &CSS_WIDE_OFFSETS, &CSS_WIDE_LENS, trimmed)?;
     CSS_WIDE_VALUES.get(index).copied()
 }
