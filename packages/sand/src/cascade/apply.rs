@@ -4451,12 +4451,25 @@ fn copy_extras(
     let mut fx = pool.effects(p.effects).clone();
     crate::computed::serialize::unzoom_cold(&mut fx, &mut grid, z);
     match prop {
-        GridTemplateColumns => s.grid_mut(pool).template_columns = grid.template_columns.clone(),
-        GridTemplateRows => s.grid_mut(pool).template_rows = grid.template_rows.clone(),
+        GridTemplateColumns => {
+            let g = s.grid_mut(pool);
+            g.template_columns = grid.template_columns.clone();
+            g.template_column_names = grid.template_column_names.clone();
+        }
+        GridTemplateRows => {
+            let g = s.grid_mut(pool);
+            g.template_rows = grid.template_rows.clone();
+            g.template_row_names = grid.template_row_names.clone();
+        }
         GridAutoColumns => s.grid_mut(pool).auto_columns = grid.auto_columns.clone(),
         GridAutoRows => s.grid_mut(pool).auto_rows = grid.auto_rows.clone(),
         GridAutoFlow => s.grid_mut(pool).auto_flow = grid.auto_flow,
-        GridTemplateAreas => s.grid_mut(pool).areas = grid.areas.clone(),
+        GridTemplateAreas => {
+            let g = s.grid_mut(pool);
+            g.areas = grid.areas.clone();
+            g.area_rows = grid.area_rows;
+            g.area_cols = grid.area_cols;
+        }
         GridRowStart => s.grid_mut(pool).row_start = grid.row_start.clone(),
         GridRowEnd => s.grid_mut(pool).row_end = grid.row_end.clone(),
         GridColumnStart => s.grid_mut(pool).col_start = grid.col_start.clone(),
@@ -4937,8 +4950,8 @@ fn apply_extras(
             let computed = parse::content_computed(&normalized, ctx, limits, pool);
             apply_compiled_content(s, &computed, pool)
         }
-        GridTemplateColumns | GridTemplateRows => match grid::parse_track_list(v, ctx, limits) {
-            Some(tracks) => {
+        GridTemplateColumns | GridTemplateRows => match grid::parse_track_named(v, ctx, limits) {
+            Some((tracks, names)) => {
                 let grid = s.grid_mut(pool);
                 let slot = pick(
                     prop,
@@ -4947,6 +4960,13 @@ fn apply_extras(
                     &mut grid.template_rows,
                 );
                 *slot = tracks;
+                let names_slot = pick(
+                    prop,
+                    GridTemplateColumns,
+                    &mut grid.template_column_names,
+                    &mut grid.template_row_names,
+                );
+                *names_slot = names;
                 true
             }
             None => false,
@@ -4966,10 +4986,14 @@ fn apply_extras(
             None => false,
         },
         GridTemplateAreas => {
-            assign_some!(
-                s.grid_mut(pool).areas,
-                grid::parse_grid_template_areas(v, limits)
-            )
+            let Some((areas, rows, cols)) = grid::parse_grid_template_areas(v, limits) else {
+                return false;
+            };
+            let grid = s.grid_mut(pool);
+            grid.areas = areas;
+            grid.area_rows = rows;
+            grid.area_cols = cols;
+            true
         }
         GridRowStart | GridRowEnd | GridColumnStart | GridColumnEnd => {
             set_grid_line(s, pool, prop, v, ctx, limits)

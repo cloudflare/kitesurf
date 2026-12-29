@@ -10,7 +10,7 @@ use crate::computed::bg_filters::{
 use crate::computed::legacy_gradients;
 use crate::computed::grid::{
     GridLine, GridTrackBreadth, GridTrackList, TrackLength, TrackListItem, TrackRepeatCount,
-    TrackSize, MAX_EXPANDED_TRACKS,
+    TrackSize,
 };
 use crate::computed::shapes::write_clip_path;
 use crate::computed::shadows_transforms::{
@@ -219,16 +219,20 @@ impl StylePool {
             "grid-auto-flow" => match grid.auto_flow {
                 crate::computed::grid::GridAutoFlow::Row => "row".to_owned(),
                 crate::computed::grid::GridAutoFlow::Column => "column".to_owned(),
-                crate::computed::grid::GridAutoFlow::RowDense => "row dense".to_owned(),
+                crate::computed::grid::GridAutoFlow::RowDense => "dense".to_owned(),
                 crate::computed::grid::GridAutoFlow::ColumnDense => "column dense".to_owned(),
             },
             "grid-column-start" => fmt_grid_line(&grid.col_start),
             "grid-column-end" => fmt_grid_line(&grid.col_end),
             "grid-row-start" => fmt_grid_line(&grid.row_start),
             "grid-row-end" => fmt_grid_line(&grid.row_end),
-            "grid-template-areas" => fmt_grid_areas(&grid.areas),
-            "grid-template-columns" => fmt_grid_tracks(self, &grid.template_columns),
-            "grid-template-rows" => fmt_grid_tracks(self, &grid.template_rows),
+            "grid-template-areas" => fmt_grid_areas(&grid.areas, grid.area_rows, grid.area_cols),
+            "grid-template-columns" => {
+                fmt_grid_tracks(self, &grid.template_columns, &grid.template_column_names)
+            }
+            "grid-template-rows" => {
+                fmt_grid_tracks(self, &grid.template_rows, &grid.template_row_names)
+            }
             "letter-spacing" => {
                 if is_zero_len(rare.letter_spacing) {
                     "normal".to_owned()
@@ -934,78 +938,65 @@ fn fmt_track(track: &TrackSize, _pool: &StylePool) -> String {
     }
 }
 
-fn fmt_expanded_repeat(out: &mut String, n: usize, sizes: &[TrackSize], pool: &StylePool) -> usize {
-    let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
-    for _ in 0..n {
-        for part in &unit {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(part);
-        }
+fn push_grid_sep(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
     }
-    unit.len().saturating_mul(n)
+}
+
+fn write_line_names(out: &mut String, names: &[String], index: &mut usize) {
+    let Some(group) = names.get(*index) else {
+        return;
+    };
+    *index += 1;
+    if group.is_empty() {
+        return;
+    }
+    push_grid_sep(out);
+    out.push('[');
+    out.push_str(group);
+    out.push(']');
 }
 
 #[inline(never)]
-fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
+fn fmt_track_items(items: &[TrackListItem], names: &[String], pool: &StylePool) -> String {
     let mut out = String::new();
-    let mut tracks = 0usize;
+    let mut name_index = 0;
     for item in items {
+        write_line_names(&mut out, names, &mut name_index);
         match item {
             TrackListItem::Track(size) => {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
+                push_grid_sep(&mut out);
                 out.push_str(&fmt_track(size, pool));
-                tracks += 1;
-            }
-            TrackListItem::Repeat(TrackRepeatCount::Count(n), sizes) => {
-                let expanded = (*n as usize).saturating_mul(sizes.len().max(1));
-                if tracks.saturating_add(expanded) >= MAX_EXPANDED_TRACKS {
-                    if !out.is_empty() {
-                        out.push(' ');
-                    }
-                    write_repeat(&mut out, &n.to_string(), sizes, pool);
-                    tracks = MAX_EXPANDED_TRACKS;
-                } else {
-                    tracks += fmt_expanded_repeat(&mut out, *n as usize, sizes, pool);
-                }
             }
             TrackListItem::Repeat(kind, sizes) => {
-                if !out.is_empty() {
-                    out.push(' ');
+                push_grid_sep(&mut out);
+                out.push_str("repeat(");
+                match kind {
+                    TrackRepeatCount::Count(n) => out.push_str(&n.to_string()),
+                    TrackRepeatCount::AutoFill => out.push_str("auto-fill"),
+                    TrackRepeatCount::AutoFit => out.push_str("auto-fit"),
                 }
-                let keyword = pick_str(
-                    matches!(kind, TrackRepeatCount::AutoFill),
-                    "auto-fill",
-                    "auto-fit",
-                );
-                write_repeat(&mut out, keyword, sizes, pool);
+                out.push_str(", ");
+                for size in sizes {
+                    write_line_names(&mut out, names, &mut name_index);
+                    push_grid_sep(&mut out);
+                    out.push_str(&fmt_track(size, pool));
+                }
+                write_line_names(&mut out, names, &mut name_index);
+                out.push(')');
             }
         }
     }
+    write_line_names(&mut out, names, &mut name_index);
     out
 }
 
-fn write_repeat(out: &mut String, prefix: &str, sizes: &[TrackSize], pool: &StylePool) {
-    out.push_str("repeat(");
-    out.push_str(prefix);
-    out.push_str(", ");
-    for (index, size) in sizes.iter().enumerate() {
-        if index > 0 {
-            out.push(' ');
-        }
-        out.push_str(&fmt_track(size, pool));
-    }
-    out.push(')');
-}
-
-pub(crate) fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList) -> String {
+pub(crate) fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList, names: &[String]) -> String {
     match list {
         GridTrackList::None => "none".to_owned(),
         GridTrackList::Subgrid => "subgrid".to_owned(),
-        GridTrackList::Tracks(items) => fmt_track_items(items, pool),
+        GridTrackList::Tracks(items) => fmt_track_items(items, names, pool),
     }
 }
 
@@ -1022,15 +1013,14 @@ fn fmt_auto_tracks(pool: &StylePool, tracks: &[TrackSize]) -> String {
 }
 
 #[inline(never)]
-fn fmt_grid_areas(areas: &[crate::computed::grid::GridTemplateArea]) -> String {
-    if areas.is_empty() {
-        return "none".to_owned();
-    }
-    let max_row = areas.iter().map(|a| a.row_end).max().unwrap_or(1) as usize;
-    let max_col = areas.iter().map(|a| a.col_end).max().unwrap_or(1) as usize;
-    let (rows, cols) = (max_row.saturating_sub(1), max_col.saturating_sub(1));
+fn fmt_grid_areas(
+    areas: &[crate::computed::grid::GridTemplateArea],
+    area_rows: u32,
+    area_cols: u32,
+) -> String {
+    let (rows, cols) = (area_rows as usize, area_cols as usize);
     if rows == 0 || cols == 0 {
-        return String::new();
+        return "none".to_owned();
     }
     let mut grid = vec![vec!["."; cols]; rows];
     for area in areas {
@@ -2084,6 +2074,16 @@ mod tests {
             get("grid-row-start: span 2 foo", "grid-row-start").as_deref(),
             Some("span 2 foo")
         );
+        let columns = "grid-template-columns";
+        assert_eq!(get("[a] 1px [b]", columns).as_deref(), Some("[a] 1px [b]"));
+        let repeated = "1px [a] repeat(1, [b] 2px [c]) [d] 3px";
+        assert_eq!(get(repeated, columns).as_deref(), Some(repeated));
+        let areas = "grid-template-areas";
+        assert_eq!(get("\"first ...\"", areas).as_deref(), Some("\"first .\""));
+        assert_eq!(get("\"a\" \".\"", areas).as_deref(), Some("\"a\" \".\""));
+        let flow = "grid-auto-flow";
+        assert_eq!(get("row dense", flow).as_deref(), Some("dense"));
+        assert_eq!(get("dense row", flow).as_deref(), Some("dense"));
     }
 
     #[test]
@@ -2137,6 +2137,6 @@ mod tests {
             TrackRepeatCount::Count(10_000_000),
             vec![TrackSize::Single(GridTrackBreadth::Px(10.0))],
         )]);
-        assert_eq!(fmt_grid_tracks(&pool, &list), "repeat(10000000, 10px)");
+        assert_eq!(fmt_grid_tracks(&pool, &list, &[]), "repeat(10000000, 10px)");
     }
 }
