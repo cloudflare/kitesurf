@@ -784,7 +784,7 @@ fn fmt_track_length(value: &TrackLength) -> String {
     }
 }
 
-fn fmt_track(track: &TrackSize, pool: &StylePool) -> String {
+fn fmt_track(track: &TrackSize, _pool: &StylePool) -> String {
     match track {
         TrackSize::Single(b) => fmt_breadth(b),
         TrackSize::MinMax(a, b) => {

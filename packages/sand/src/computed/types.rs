@@ -14,7 +14,7 @@ use crate::values::color::{Color, ColorSpace};
 
 use super::bg_filters::{BgImage, FilterOp, GradientStop, InterpMethod, LineDir, SideDir, StopPos};
 use super::shapes::{BorderRadius, ClipPathSpec, ShapeCommand, ShapeControl, ShapeRadius};
-use super::shadows_transforms::{BoxShadow, TextShadow, TransformOp};
+use super::shadows_transforms::{BoxShadow, TextShadow, TransformLength, TransformOp};
 
 /// Canonical float for structural hashing: -0.0 becomes +0.0 and NaN becomes 0.0.
 pub(crate) fn canon_f32(value: f32) -> f32 {
@@ -756,6 +756,21 @@ field_hash!(struct BoxShadow; BoxShadow { offset_x, offset_y, blur, spread, colo
     [offset_x, offset_y, blur, spread, color, inset]);
 field_hash!(struct TextShadow; TextShadow { offset_x, offset_y, blur, color } =>
     [offset_x, offset_y, blur, color]);
+impl FieldOps for TransformLength {
+    fn hash_field<H: Hasher>(&self, state: &mut H) -> bool {
+        match self {
+            Self::Lp(value) => {
+                state.write_u8(0);
+                value.hash_field(state)
+            }
+            Self::Expr(node) => {
+                state.write_u8(1);
+                node.hash(state);
+                true
+            }
+        }
+    }
+}
 field_hash!(TransformOp;
     TransformOp::Translate(x, y) => [x, y],
     TransformOp::TranslateX(v) | TransformOp::TranslateY(v) => [v],

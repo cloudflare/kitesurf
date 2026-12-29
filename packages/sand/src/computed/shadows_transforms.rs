@@ -6,7 +6,7 @@
 
 use crate::inline_vec::InlineVec;
 
-use super::serialize::write_lp;
+use super::serialize::{write_calc_node, write_lp};
 use super::shapes::{
     finite_f32, parse_angle_deg, parse_px_length, parse_px_nonneg, single_arg, split_tokens, Sep,
 };
@@ -14,9 +14,7 @@ use crate::cascade::apply::parse::resolve_color_ref;
 use crate::computed::types::{canon_f32, finite, is_zero_len, ColorRef, LengthPct};
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
-use crate::values::calc::{
-    eval_number, parse_length_or_pct, parse_length_or_pct_tree, CalcLength, EvalContext,
-};
+use crate::values::calc::{eval_number, parse_length_or_pct_tree, CalcLength, CalcNode, EvalContext};
 use crate::values::color::serialize::push_f32_css;
 
 /// One parsed box-shadow layer.
@@ -50,14 +48,21 @@ impl From<BoxShadow> for TextShadow {
     }
 }
 
+/// A translate argument: a resolved length-percentage or an unresolved tree.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformLength {
+    Lp(LengthPct),
+    Expr(Box<CalcNode>),
+}
+
 /// One transform function in a transform list.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
-    Translate(LengthPct, LengthPct),
-    TranslateX(LengthPct),
-    TranslateY(LengthPct),
+    Translate(TransformLength, TransformLength),
+    TranslateX(TransformLength),
+    TranslateY(TransformLength),
     TranslateZ(f32),
-    Translate3D(LengthPct, LengthPct, f32),
+    Translate3D(TransformLength, TransformLength, f32),
     Scale(f32, f32),
     ScaleX(f32),
     ScaleY(f32),
@@ -77,8 +82,24 @@ pub enum TransformOp {
 }
 
 #[inline(never)]
-fn parse_length_pct_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<LengthPct> {
-    parse_length_or_pct(input.trim_ascii(), ctx, limits).map(LengthPct::from)
+fn parse_length_pct_arg(
+    input: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<TransformLength> {
+    let s = input.trim_ascii();
+    if s == "0" || s == "-0" {
+        return Some(TransformLength::Lp(LengthPct::Px(0.0)));
+    }
+    Some(match parse_length_or_pct_tree(s, ctx, limits)? {
+        CalcLength::Px(px) if px.is_finite() => TransformLength::Lp(LengthPct::Px(px)),
+        CalcLength::Pct(pct) if pct.is_finite() => TransformLength::Lp(LengthPct::Pct(pct)),
+        CalcLength::Calc { px, pct } if px.is_finite() && pct.is_finite() => {
+            TransformLength::Lp(LengthPct::Calc { px, pct })
+        }
+        CalcLength::Expr(node) => TransformLength::Expr(Box::new(node)),
+        _ => return None,
+    })
 }
 
 fn parse_finite(input: &str) -> Option<f32> {
@@ -445,7 +466,7 @@ fn parse_multi_op(
             let x = parse_length_pct_arg(x, ctx, limits)?;
             let y = match y {
                 Some(v) => parse_length_pct_arg(v, ctx, limits)?,
-                None => LengthPct::Px(0.0),
+                None => TransformLength::Lp(LengthPct::Px(0.0)),
             };
             Some(TransformOp::Translate(x, y))
         }
@@ -549,11 +570,12 @@ pub fn parse_transform_list(
 }
 
 fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
-    let len = |value: LengthPct, basis: f32| match value {
-        LengthPct::Px(px) => px,
-        LengthPct::Pct(pct) => pct * 0.01 * basis,
-        LengthPct::Calc { px, pct } => px + pct * 0.01 * basis,
-        LengthPct::Expr(_) => 0.0,
+    let len = |value: &TransformLength, basis: f32| match value {
+        TransformLength::Lp(LengthPct::Px(px)) => *px,
+        TransformLength::Lp(LengthPct::Pct(pct)) => *pct * 0.01 * basis,
+        TransformLength::Lp(LengthPct::Calc { px, pct }) => *px + *pct * 0.01 * basis,
+        TransformLength::Lp(LengthPct::Expr(_)) => 0.0,
+        TransformLength::Expr(node) => node.resolve(basis, 0.0),
     };
     let translate = |x: f32, y: f32| [1.0, 0.0, 0.0, 1.0, x, y];
     let skew = |ax: f32, ay: f32| {
@@ -572,7 +594,7 @@ fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
         [c, s, -s, c, 0.0, 0.0]
     };
     let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    match *op {
+    match op {
         TransformOp::Translate(x, y) => translate(len(x, box_w), len(y, box_h)),
         TransformOp::TranslateX(x) => translate(len(x, box_w), 0.0),
         TransformOp::TranslateY(y) => translate(0.0, len(y, box_h)),
@@ -582,22 +604,22 @@ fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
         | TransformOp::RotateX(_)
         | TransformOp::RotateY(_)
         | TransformOp::Perspective(_) => identity,
-        TransformOp::Scale(x, y) => [x, 0.0, 0.0, y, 0.0, 0.0],
-        TransformOp::ScaleX(x) => [x, 0.0, 0.0, 1.0, 0.0, 0.0],
-        TransformOp::ScaleY(y) => [1.0, 0.0, 0.0, y, 0.0, 0.0],
-        TransformOp::Scale3D(x, y, _) => [x, 0.0, 0.0, y, 0.0, 0.0],
-        TransformOp::Rotate(deg) | TransformOp::RotateZ(deg) => rotate(deg),
+        TransformOp::Scale(x, y) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
+        TransformOp::ScaleX(x) => [*x, 0.0, 0.0, 1.0, 0.0, 0.0],
+        TransformOp::ScaleY(y) => [1.0, 0.0, 0.0, *y, 0.0, 0.0],
+        TransformOp::Scale3D(x, y, _) => [*x, 0.0, 0.0, *y, 0.0, 0.0],
+        TransformOp::Rotate(deg) | TransformOp::RotateZ(deg) => rotate(*deg),
         TransformOp::Rotate3D(ax, ay, az, deg) => {
-            if ax == 0.0 && ay == 0.0 {
-                rotate(if az < 0.0 { -deg } else { deg })
+            if *ax == 0.0 && *ay == 0.0 {
+                rotate(if *az < 0.0 { -*deg } else { *deg })
             } else {
                 identity
             }
         }
-        TransformOp::Skew(ax, ay) => skew(ax, ay),
-        TransformOp::SkewX(ax) => skew(ax, 0.0),
-        TransformOp::SkewY(ay) => skew(0.0, ay),
-        TransformOp::Matrix(matrix) => matrix,
+        TransformOp::Skew(ax, ay) => skew(*ax, *ay),
+        TransformOp::SkewX(ax) => skew(*ax, 0.0),
+        TransformOp::SkewY(ay) => skew(0.0, *ay),
+        TransformOp::Matrix(matrix) => *matrix,
         TransformOp::Matrix3D(m) => [m[0], m[1], m[4], m[5], m[12], m[13]],
     }
 }
@@ -636,74 +658,90 @@ pub fn write_transform(ops: &[TransformOp]) -> String {
     out
 }
 
+fn transform_length_is_zero(value: &TransformLength) -> bool {
+    match value {
+        TransformLength::Lp(lp) => is_zero_len(*lp) && !matches!(lp, LengthPct::Pct(_)),
+        TransformLength::Expr(_) => false,
+    }
+}
+
+fn write_transform_length(value: &TransformLength, out: &mut String) {
+    match value {
+        TransformLength::Lp(lp) => write_lp(*lp, out),
+        TransformLength::Expr(node) => write_calc_node(node, out),
+    }
+}
+
+fn push_length_pair(
+    out: &mut String,
+    name: &str,
+    x: &TransformLength,
+    y: Option<&TransformLength>,
+) {
+    out.push_str(name);
+    out.push('(');
+    write_transform_length(x, out);
+    if let Some(y) = y {
+        out.push_str(", ");
+        write_transform_length(y, out);
+    }
+    out.push(')');
+}
+
 fn write_transform_op(op: &TransformOp, out: &mut String) {
-    let mut length_pair = |name: &str, x: LengthPct, y: Option<LengthPct>| {
-        out.push_str(name);
-        out.push('(');
-        write_lp(x, out);
-        if let Some(y) = y {
-            out.push_str(", ");
-            write_lp(y, out);
-        }
-        out.push(')');
-    };
-    match *op {
+    match op {
         TransformOp::Translate(x, y) => {
-            let y = if is_zero_len(y) && !matches!(y, LengthPct::Pct(_)) {
-                None
-            } else {
-                Some(y)
-            };
-            length_pair("translate", x, y);
+            let y = (!transform_length_is_zero(y)).then_some(y);
+            push_length_pair(out, "translate", x, y);
         }
-        TransformOp::TranslateX(x) => length_pair("translateX", x, None),
-        TransformOp::TranslateY(y) => length_pair("translateY", y, None),
-        TransformOp::TranslateZ(z) => push_fn_vals(out, "translateZ", &[z], "px"),
+        TransformOp::TranslateX(x) => push_length_pair(out, "translateX", x, None),
+        TransformOp::TranslateY(y) => push_length_pair(out, "translateY", y, None),
+        TransformOp::TranslateZ(z) => push_fn_vals(out, "translateZ", &[*z], "px"),
         TransformOp::Translate3D(x, y, z) => {
             out.push_str("translate3d(");
-            write_lp(x, out);
+            write_transform_length(x, out);
             out.push_str(", ");
-            write_lp(y, out);
+            write_transform_length(y, out);
             out.push_str(", ");
-            push_num(out, z);
+            push_num(out, *z);
             out.push_str("px)");
         }
         TransformOp::Scale(x, y) => {
             if x == y {
-                push_fn_vals(out, "scale", &[x], "");
+                push_fn_vals(out, "scale", &[*x], "");
             } else {
-                push_fn_vals(out, "scale", &[x, y], "");
+                push_fn_vals(out, "scale", &[*x, *y], "");
             }
         }
-        TransformOp::ScaleX(x) => push_fn_vals(out, "scaleX", &[x], ""),
-        TransformOp::ScaleY(y) => push_fn_vals(out, "scaleY", &[y], ""),
-        TransformOp::ScaleZ(z) => push_fn_vals(out, "scaleZ", &[z], ""),
-        TransformOp::Scale3D(x, y, z) => push_fn_vals(out, "scale3d", &[x, y, z], ""),
-        TransformOp::Rotate(deg) => push_fn_vals(out, "rotate", &[deg], "deg"),
-        TransformOp::RotateX(deg) => push_fn_vals(out, "rotateX", &[deg], "deg"),
-        TransformOp::RotateY(deg) => push_fn_vals(out, "rotateY", &[deg], "deg"),
-        TransformOp::RotateZ(deg) => push_fn_vals(out, "rotateZ", &[deg], "deg"),
+        TransformOp::ScaleX(x) => push_fn_vals(out, "scaleX", &[*x], ""),
+        TransformOp::ScaleY(y) => push_fn_vals(out, "scaleY", &[*y], ""),
+        TransformOp::ScaleZ(z) => push_fn_vals(out, "scaleZ", &[*z], ""),
+        TransformOp::Scale3D(x, y, z) => push_fn_vals(out, "scale3d", &[*x, *y, *z], ""),
+        TransformOp::Rotate(deg) => push_fn_vals(out, "rotate", &[*deg], "deg"),
+        TransformOp::RotateX(deg) => push_fn_vals(out, "rotateX", &[*deg], "deg"),
+        TransformOp::RotateY(deg) => push_fn_vals(out, "rotateY", &[*deg], "deg"),
+        TransformOp::RotateZ(deg) => push_fn_vals(out, "rotateZ", &[*deg], "deg"),
         TransformOp::Rotate3D(x, y, z, deg) => {
-            push_fn_vals(out, "rotate3d", &[x, y, z, deg], "deg")
+            push_fn_vals(out, "rotate3d", &[*x, *y, *z, *deg], "deg")
         }
         TransformOp::Skew(x, y) => {
-            if y == 0.0 {
-                push_fn_vals(out, "skew", &[x], "deg");
+            if *y == 0.0 {
+                push_fn_vals(out, "skew", &[*x], "deg");
             } else {
                 out.push_str("skew(");
-                push_num(out, x);
+                push_num(out, *x);
                 out.push_str("deg, ");
-                push_num(out, y);
+                push_num(out, *y);
                 out.push_str("deg)");
             }
         }
-        TransformOp::SkewX(deg) => push_fn_vals(out, "skewX", &[deg], "deg"),
-        TransformOp::SkewY(deg) => push_fn_vals(out, "skewY", &[deg], "deg"),
-        TransformOp::Matrix(m) => push_fn_vals(out, "matrix", &m, ""),
-        TransformOp::Matrix3D(m) => push_fn_vals(out, "matrix3d", &m, ""),
+        TransformOp::SkewX(deg) => push_fn_vals(out, "skewX", &[*deg], "deg"),
+        TransformOp::SkewY(deg) => push_fn_vals(out, "skewY", &[*deg], "deg"),
+        TransformOp::Matrix(m) => push_fn_vals(out, "matrix", m, ""),
+        TransformOp::Matrix3D(m) => push_fn_vals(out, "matrix3d", m, ""),
         TransformOp::Perspective(distance) => {
             if distance.is_finite() {
-                push_fn_vals(out, "perspective", &[distance], "px");
+                push_fn_vals(out, "perspective", &[*distance], "px");
             } else {
                 out.push_str("perspective(none)");
             }
@@ -890,12 +928,19 @@ mod tests {
         assert!(matches!(ops[2], TransformOp::Matrix3D(_)));
         assert_eq!(
             ops[3],
-            TransformOp::Translate(LengthPct::Px(1.0), LengthPct::Pct(0.0))
+            TransformOp::Translate(
+                TransformLength::Lp(LengthPct::Px(1.0)),
+                TransformLength::Lp(LengthPct::Pct(0.0))
+            )
         );
         assert_eq!(ops[4], TransformOp::Rotate3D(1.0, 0.0, 0.0, 45.0));
         assert_eq!(
             ops[5],
-            TransformOp::Translate3D(LengthPct::Px(1.0), LengthPct::Px(2.0), 3.0)
+            TransformOp::Translate3D(
+                TransformLength::Lp(LengthPct::Px(1.0)),
+                TransformLength::Lp(LengthPct::Px(2.0)),
+                3.0
+            )
         );
         assert_eq!(ops[6], TransformOp::Skew(45.0, 0.0));
         assert_eq!(ops[7], TransformOp::Perspective(f32::INFINITY));
@@ -905,6 +950,12 @@ mod tests {
         );
         assert_eq!(write_transform(&ops[3..4]), "translate(1px, 0%)");
         assert_eq!(write_transform(&ops[7..8]), "perspective(none)");
+        let mixed = parse_transform_list("translateX(min(100%, 20px))", &ctx(), &limits()).unwrap();
+        assert_eq!(write_transform(&mixed), "translateX(min(100%, 20px))");
+        assert_eq!(
+            compose_2d_matrix(&mixed, 200.0, 100.0),
+            [1.0, 0.0, 0.0, 1.0, 20.0, 0.0]
+        );
     }
 
     #[test]
