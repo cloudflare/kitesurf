@@ -174,6 +174,18 @@ fn layouts_made_without_a_pass_give_their_table_back() {
 }
 
 #[test]
+fn a_pass_starts_without_the_layouts_of_an_attempt_that_gave_up() {
+    let mut cache = cache_of(&[(1, 7, 3), (2, 7, 4)]);
+    cache.insert(box_id(1), entry(9, 5));
+    cache.begin_pass();
+    assert_eq!(found(&cache, 1, 7), Some(fragment(3)));
+    finish(&mut cache, &[(3, 0), (4, 1)]);
+    assert_eq!(found(&cache, 1, 9), None);
+    assert_eq!(found(&cache, 1, 7), Some(fragment(0)));
+    assert_eq!(found(&cache, 2, 7), Some(fragment(1)));
+}
+
+#[test]
 fn only_boxes_with_a_layout_take_memory() {
     let far = 100 * 256;
     let mut cache = cache_of(&[(1, 7, 3), (far, 7, 4)]);

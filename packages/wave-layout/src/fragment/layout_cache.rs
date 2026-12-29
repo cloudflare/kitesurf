@@ -65,14 +65,17 @@ impl LayoutCache {
     }
 
     /// Start a layout pass. If the last one did not end, its layouts have fragments in a tree that
-    /// nobody has any more.
+    /// nobody has any more. A layout without a pass that gave up leaves some too, for boxes that
+    /// can have other ids by now.
     pub(crate) fn begin_pass(&mut self) {
         if self.is_open {
             self.last = LayoutTable::default();
+        }
+        if !self.laid_out.is_empty() {
             self.current = LayoutTable::default();
             self.laid_out = Vec::new();
-            self.trial_copies = Vec::new();
         }
+        self.trial_copies = Vec::new();
         self.is_open = true;
     }
 
