@@ -63,13 +63,7 @@ const SVG_OPACITY: Syntax = Syntax::OneOf(&[
 const PAINT_FALLBACK: Syntax = Syntax::OneOf(&[NONE, COLOR]);
 const PAINT: Syntax = Syntax::OneOf(&[
     NONE,
-    Syntax::Seq(
-        Sep::Space,
-        &[
-            Syntax::Keywords(&["context-fill", "context-stroke"]),
-            Syntax::Opt(&PAINT_FALLBACK),
-        ],
-    ),
+    Syntax::Keywords(&["context-fill", "context-stroke"]),
     Syntax::Seq(Sep::Space, &[URL, Syntax::Opt(&PAINT_FALLBACK)]),
     COLOR,
 ]);
@@ -265,6 +259,7 @@ mod tests {
             ("fill", "none", Some("none")),
             ("fill", "red", Some("rgb(255, 0, 0)")),
             ("fill", "context-fill", Some("context-fill")),
+            ("fill", "context-fill red", None),
             ("fill", "url(a.svg) none", Some("url(\"a.svg\") none")),
             (
                 "fill",
@@ -369,11 +364,9 @@ mod tests {
             ("stroke", "red", Some("rgb(255, 0, 0)")),
             ("stroke", "context-stroke", Some("context-stroke")),
             ("stroke", "url(s.svg)", Some("url(\"s.svg\")")),
-            (
-                "stroke",
-                "context-stroke blue",
-                Some("context-stroke rgb(0, 0, 255)"),
-            ),
+            ("stroke", "context-fill", Some("context-fill")),
+            ("stroke", "context-fill turquoise", None),
+            ("stroke", "context-stroke blue", None),
             ("stroke", "blue none", None),
             ("stroke", "none blue", None),
             ("stroke-dasharray", "none", Some("none")),
