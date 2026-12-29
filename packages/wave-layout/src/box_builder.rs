@@ -2773,8 +2773,8 @@ pub(crate) fn populate_replaced_metadata(
             false
         }
         Some(ReplacedData::Canvas { width, height, .. }) => {
-            set_u32_dimensions(meta, *width, *height);
-            *width > 0 && *height > 0
+            set_canvas_size(meta, *width as f32, *height as f32);
+            true
         }
         Some(ReplacedData::Iframe { width, height }) => {
             set_u32_dimensions(meta, *width, *height);
@@ -2791,7 +2791,7 @@ pub(crate) fn populate_replaced_metadata(
             let mut size = (Some(CANVAS_SIZE.0 as f32), Some(CANVAS_SIZE.1 as f32));
             apply_dimension_attr(doc, node, "width", &mut size.0);
             apply_dimension_attr(doc, node, "height", &mut size.1);
-            set_natural_dimensions(meta, size.0.unwrap_or(0.0), size.1.unwrap_or(0.0));
+            set_canvas_size(meta, size.0.unwrap_or(0.0), size.1.unwrap_or(0.0));
             true
         }
         None if &**doc.tag_name(el) == "object" => {
@@ -2987,14 +2987,20 @@ fn set_u32_dimensions(meta: &mut BoxMetadata, width: u32, height: u32) {
     set_natural_dimensions(meta, width as f32, height as f32);
 }
 
+/// A canvas can be empty, and then has no ratio.
+fn set_canvas_size(meta: &mut BoxMetadata, width: f32, height: f32) {
+    meta.natural_width = Some(width);
+    meta.natural_height = Some(height);
+    meta.aspect_ratio = (width > 0.0 && height > 0.0).then(|| width / height);
+}
+
 fn apply_dimension_attr(doc: &Document, node: NodeId, name: &str, target: &mut Option<f32>) {
     let attr = LocalName::from(name);
     let raw = doc.attr(node, &attr).unwrap_or("");
     let raw = raw.trim().trim_end_matches("px").trim_end_matches("PX");
-    let parsed = raw.parse::<f32>().unwrap_or(0.0);
-    *target = (parsed.is_finite() && parsed > 0.0)
-        .then_some(parsed)
-        .or(*target);
+    let parsed = raw.parse::<f32>().ok();
+    let size = parsed.filter(|size| size.is_finite() && *size >= 0.0);
+    *target = size.or(*target);
 }
 
 #[cold]
