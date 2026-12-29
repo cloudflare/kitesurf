@@ -18,6 +18,7 @@ mod fuzz;
 #[cfg(test)]
 mod growth_tests;
 pub mod hash;
+pub mod hints;
 pub mod inline_vec;
 pub mod limits;
 pub mod properties;

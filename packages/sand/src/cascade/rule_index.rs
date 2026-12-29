@@ -59,6 +59,7 @@ pub use compiled_val::{compile_value, CompiledValue};
 #[repr(u8)]
 pub enum Origin {
     UserAgent = 0,
+    PresentationalHint = 1,
     Author = 2,
     Inline = 3,
 }
@@ -78,10 +79,12 @@ impl CascadeKey {
     ) -> Self {
         let origin_band: u128 = match (important, origin) {
             (false, Origin::UserAgent) => 0,
+            (false, Origin::PresentationalHint) => 1,
             (false, Origin::Author) => 2,
             (false, Origin::Inline) => 3,
             (true, Origin::Author) => 4,
             (true, Origin::Inline) => 5,
+            (true, Origin::PresentationalHint) => 6,
             (true, Origin::UserAgent) => 7,
         };
         let layer_key = (if important { !layer_rank } else { layer_rank }) as u128;

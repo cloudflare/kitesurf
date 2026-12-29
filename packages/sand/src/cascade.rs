@@ -19,14 +19,15 @@ use crate::ascii::{fnv_bytes, fnv_bytes_lower, FNV_OFFSET};
 use crate::atom::{AtomId, AtomTable};
 use crate::cascade::apply::{
     apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
-    ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_INLINE, SRC_LAZY,
+    ElementAttrs, ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE,
+    SRC_LAZY,
 };
 pub use crate::cascade::rule_index::build_rule_index;
 use crate::cascade::rule_index::{
     build_rule_index_with_presence, decl_is_parent_dependent, expand_raw_decl_into,
-    with_ascii_lower, AttrTests, CascadeKey, CustomNameSink, CustomNames, IndexedDecl, IndexedRule,
-    Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta, ScopeDef, TextSpan,
-    ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
+    with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink, CustomNames,
+    IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta, ScopeDef,
+    TextSpan, ATOM_FLAG_ANCESTOR_CLASS, ATOM_FLAG_ANCESTOR_TAG, ATOM_FLAG_REFERENCED_ID,
     ATOM_FLAG_STRUCTURAL_ATTR,
 };
 use crate::computed::{ComputedBox, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool};
@@ -35,8 +36,11 @@ use crate::cssom::container::{
     ContainerRequirement,
 };
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
+use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
-use crate::properties::{property_meta, ExpandedDecl, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE};
+use crate::properties::{
+    property_meta, ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE,
+};
 use crate::selectors::matcher::{
     matches_selector_presence_checked, ops_refer_to_scope, subject_can_match,
 };
@@ -72,6 +76,7 @@ struct RestyleCache {
     custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
+    hints: Vec<(PropertyId, String)>,
     equiv_cache: Box<[Option<EquivEntry>]>,
     cold_apply: Box<ColdApplyState>,
     share_cache: Box<[Option<ShareEntry>]>,
@@ -166,6 +171,7 @@ impl RestyleCache {
         self.custom_atoms = CustomAtoms::default();
         self.scratch_shorthand.clear();
         self.tag_buf.clear();
+        self.hints.clear();
         reset_cache_slots(&mut self.equiv_cache, caps.equiv, None);
         self.cold_apply.clear();
         reset_cache_slots(&mut self.share_cache, caps.share, None);
@@ -257,7 +263,7 @@ impl DocumentStyles {
 
     /// Restyles after an attribute mutation. `class` and `id` changes carry no old value
     /// to diff, so they restyle the document scope; `style` restyles the element and its
-    /// descendants; any other attribute uses the rules and inline attr() that read it.
+    /// descendants; any other attribute uses the rules, hints and inline attr() that read it.
     pub fn restyle_for_attr_change<D: DomView>(
         &mut self,
         dom: &D,
@@ -291,7 +297,7 @@ impl DocumentStyles {
                             .any(|name| name.eq_ignore_ascii_case(attr_name))
                     }
                 });
-                if inline_reads {
+                if is_presentational_hint_attr(attr_name) || inline_reads {
                     scope.merge(InvalidationScope {
                         self_dirty: true,
                         descendants: true,
@@ -724,6 +730,7 @@ impl MissFlags {
     const IS_DOCUMENT_ROOT: u8 = 1 << 0;
     const EQUIV_SHAREABLE: u8 = 1 << 1;
     const SHAREABLE: u8 = 1 << 2;
+    const HAS_HINTS: u8 = 1 << 3;
     const HAS_CHILDREN: u8 = 1 << 4;
     const SIBLING_VALUES: u8 = 1 << 5;
     const INLINE_ATTR: u8 = 1 << 6;
@@ -733,6 +740,7 @@ impl MissFlags {
         is_document_root: bool,
         equiv_shareable: bool,
         shareable: bool,
+        has_hints: bool,
         has_children: bool,
         sibling_values: bool,
         inline_attr: bool,
@@ -740,6 +748,7 @@ impl MissFlags {
         let bits = u8::from(is_document_root)
             | (u8::from(equiv_shareable) << 1)
             | (u8::from(shareable) << 2)
+            | (u8::from(has_hints) << 3)
             | (u8::from(has_children) << 4)
             | (u8::from(sibling_values) << 5)
             | (u8::from(inline_attr) << 6);
@@ -776,6 +785,8 @@ impl<D: DomView> ElementAttrs for ElementAttrLookup<'_, D> {
 struct NodeAttrScan {
     inline_hash: u64,
     attr_key: Option<u64>,
+    has_hints: bool,
+    has_cellpadding: bool,
     /// The inline style calls sibling-index() or sibling-count().
     has_sibling: bool,
     /// The inline style calls attr(), so its declarations depend on attributes.
@@ -982,6 +993,7 @@ struct Frame {
     container_undo_len: usize,
     anc_structural: bool,
     parent_structural: bool,
+    table_has_cellpadding: bool,
     /// One-based index of `next` among its element siblings; zero means unknown.
     elem_index: u32,
     /// Element child count of the frame's parent; zero means unknown.
@@ -1004,6 +1016,7 @@ impl Frame {
             0,
             false,
             false,
+            false,
             0,
             false,
         )
@@ -1022,6 +1035,7 @@ impl Frame {
         container_undo_len: usize,
         anc_structural: bool,
         parent_structural: bool,
+        table_has_cellpadding: bool,
         elem_count: u32,
         in_shadow_tree: bool,
     ) -> Self {
@@ -1037,6 +1051,7 @@ impl Frame {
             container_undo_len,
             anc_structural,
             parent_structural,
+            table_has_cellpadding,
             elem_index: 0,
             elem_count,
             in_shadow_tree,
@@ -1057,6 +1072,7 @@ fn push_frame(
     scope_undo_len: usize,
     container_undo_len: usize,
     anc_structural: bool,
+    table_has_cellpadding: bool,
     parent_structural: bool,
     elem_count: u32,
     in_shadow_tree: bool,
@@ -1072,6 +1088,7 @@ fn push_frame(
         container_undo_len,
         anc_structural,
         parent_structural,
+        table_has_cellpadding,
         elem_count,
         in_shadow_tree,
     ));
@@ -1105,6 +1122,7 @@ struct RestyleRoot {
     depth: u32,
     anc_structural: bool,
     parent_structural: bool,
+    table_has_cellpadding: bool,
     in_shadow_tree: bool,
 }
 
@@ -1599,6 +1617,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.container_chain_id = 0;
         let mut filter = AncestorFilter::new();
         let mut lower = String::new();
+        let mut table_has_cellpadding = false;
         let mut chain_structural = false;
         let mut parent_structural = false;
         let mut chain_in_shadow = false;
@@ -1620,9 +1639,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     parent_structural = scan.triggers_parent_structural;
                 }
                 push_ancestor_keys(dom, node, &mut filter, &mut lower);
+                if is_table_element(dom, node) {
+                    table_has_cellpadding = dom.attr_value(node, "cellpadding").is_some();
+                }
             } else if is_shadow_root {
                 filter = AncestorFilter::new();
                 chain_structural = false;
+                table_has_cellpadding = false;
                 if self.has_scopes {
                     self.clear_scopes();
                 }
@@ -1640,6 +1663,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             depth,
             anc_structural,
             parent_structural,
+            table_has_cellpadding,
             in_shadow_tree: chain_in_shadow,
         }
     }
@@ -1782,6 +1806,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             container_base,
             prepared.anc_structural,
             prepared.parent_structural,
+            prepared.table_has_cellpadding,
             0,
             prepared.in_shadow_tree,
         )];
@@ -1833,6 +1858,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             filter,
             depth,
             anc_structural,
+            table_has_cellpadding,
             in_shadow_tree,
         ) = (
             frame.parent_style,
@@ -1841,6 +1867,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.filter,
             frame.depth,
             frame.anc_structural,
+            frame.table_has_cellpadding,
             frame.in_shadow_tree,
         );
         if !self.dom.is_element(node) {
@@ -1860,7 +1887,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let build_bloom =
             (first_child.is_some() && self.track_ancestor_filter) || self.index.has_sibling_cond;
         let class_scan = self.scan_node_classes(node, filter, sib_bloom, build_bloom);
-        let attr_scan = scan_node_attrs(&mut self.attr_memo, self.dom, self.index, node);
+        let is_table = first_child.is_some() && is_table_element(self.dom, node);
+        let attr_scan = scan_node_attrs(
+            &mut self.attr_memo,
+            self.dom,
+            self.index,
+            node,
+            table_has_cellpadding,
+            is_table,
+        );
         let is_document_root = parent_style == StyleId::INITIAL && self.is_document_root(node);
         let mut pos_bits =
             self.position_bits(node, known_siblings) | (u8::from(in_shadow_tree) * POS_SHADOW_BIT);
@@ -1888,7 +1923,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && attr_scan.attr_key.is_some()
             && !has_referenced_id
             && !class_scan.structural;
-        let shareable = base_shareable;
+        let shareable = base_shareable && !attr_scan.has_hints;
         let equiv_shareable = base_shareable
             || (!scoped
                 && !self.index.has_non_rightmost_structural
@@ -1930,6 +1965,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 is_document_root,
                 equiv_shareable,
                 shareable,
+                attr_scan.has_hints,
                 first_child.is_some(),
                 sibling_values,
                 attr_scan.inline_attr,
@@ -1942,7 +1978,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         self.push_container(node, &styles.pool, style);
         if let Some(child) = first_child {
-            self.push_child_frame(stack, styles, style, child_equiv, child, &class_scan);
+            self.push_child_frame(
+                stack,
+                styles,
+                style,
+                child_equiv,
+                child,
+                is_table,
+                &class_scan,
+                &attr_scan,
+            );
         }
         class_scan.bloom
     }
@@ -1965,7 +2010,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.filter,
             frame.depth,
         );
-        let (anc_structural, parent_in_shadow) = (frame.anc_structural, frame.in_shadow_tree);
+        let (anc_structural, table_has_cellpadding, parent_in_shadow) = (
+            frame.anc_structural,
+            frame.table_has_cellpadding,
+            frame.in_shadow_tree,
+        );
         if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
             *slot = StyleId::INITIAL;
         }
@@ -1980,10 +2029,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.clear_scopes();
             }
             let undo_len = self.cache.scope_undo.len();
-            let (filter, anc_structural) = if enters_shadow {
-                (AncestorFilter::new(), false)
+            let (filter, anc_structural, table_has_cellpadding) = if enters_shadow {
+                (AncestorFilter::new(), false, false)
             } else {
-                (filter, anc_structural)
+                (filter, anc_structural, table_has_cellpadding)
             };
             push_frame(
                 stack,
@@ -1996,6 +2045,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 undo_len,
                 self.cache.container_stack.len(),
                 anc_structural,
+                table_has_cellpadding,
                 false,
                 count_element_siblings(self.dom, child),
                 in_shadow_tree,
@@ -2014,7 +2064,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         style: StyleId,
         child_equiv: u32,
         child: NodeId,
+        is_table: bool,
         class_scan: &NodeClassScan,
+        attr_scan: &NodeAttrScan,
     ) {
         let Some(frame) = stack.last() else {
             return;
@@ -2025,12 +2077,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.depth,
             frame.in_shadow_tree,
         );
-        let anc_structural = frame.anc_structural;
+        let (anc_structural, table_has_cellpadding) =
+            (frame.anc_structural, frame.table_has_cellpadding);
         let child_filter = filter.union(class_scan.bloom);
         let child_anc_structural = anc_structural
             || class_scan.triggers_anc_structural
             || (!self.index.structural_ancestor_masks.is_empty()
                 && self.ancestor_triggers_structural(child_filter));
+        let child_table_has_cellpadding = if is_table {
+            attr_scan.has_cellpadding
+        } else {
+            table_has_cellpadding
+        };
         let undo_len = self.cache.scope_undo.len();
         let child_flex_grid = flex_grid_for_child(&styles.pool, style, parent_flex_grid);
         push_frame(
@@ -2044,6 +2102,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             undo_len,
             self.cache.container_stack.len(),
             child_anc_structural,
+            child_table_has_cellpadding,
             class_scan.triggers_parent_structural,
             count_element_siblings(self.dom, child),
             in_shadow_tree,
@@ -2088,6 +2147,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             && self.dom.inline_style(node).is_some_and(contains_cq_unit)
         {
             self.parent_dependent_non_inherited = true;
+        }
+        self.cache.hints.clear();
+        if flags.has(MissFlags::HAS_HINTS) {
+            self.collect_hints(node);
         }
         self.env.is_root = flags.has(MissFlags::IS_DOCUMENT_ROOT);
         let style = self.resolve_uncached(
@@ -2139,6 +2202,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.store_miss_share(node, key, styles, style, my_equiv);
         }
         u64::from(style.0) | (u64::from(my_equiv) << 32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_hints(&mut self, node: NodeId) {
+        collect_presentational_hints_into(self.dom, node, &mut self.cache.hints);
     }
 
     #[cold]
@@ -2739,8 +2808,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let reads_attr = self.matched_reads_attr();
         self.saw_attr |= reads_attr;
         let container_chain = self.container_chain_id;
-        let post_cacheable =
-            !sibling_values && !inline_attr && self.cache.matched.len() <= 64 && !reads_attr;
+        let post_cacheable = !sibling_values
+            && !inline_attr
+            && self.cache.hints.is_empty()
+            && self.cache.matched.len() <= 64
+            && !reads_attr;
         let post_hash = post_match_hash(
             parent_style,
             parent_flex_grid,
@@ -2967,6 +3039,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if PSEUDO && self.cache.winners.is_empty() {
             return None;
         }
+        if !PSEUDO {
+            for (order, (property, _)) in self.cache.hints.iter().enumerate() {
+                let key = simple_key(Origin::PresentationalHint, false, order as u32);
+                self.cache.winners.push(WinnerEntry {
+                    key,
+                    compiled: CompiledValue::Raw,
+                    src: src_handle(SRC_HINT, order as u32),
+                    property: *property,
+                    border_image_reset: false,
+                });
+            }
+        }
         let saved_names = self.cache.lazy_custom_names.len();
         let saved_arena = self.cache.decl_arena.len();
         let mut inline_overflow = false;
@@ -2997,11 +3081,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 push_winner(&mut self.cache.winners, key, src, decl);
             }
         }
+        let hints: &[(PropertyId, String)] = if PSEUDO { &[] } else { &self.cache.hints };
         let inline_arena: &str = if PSEUDO { "" } else { &self.cache.decl_arena };
         let attr_lookup = ElementAttrLookup { dom, node };
         let sources = WinnerSources {
             eager: &index.decls,
             lazy: &self.cache.lazy_decls,
+            hints,
             inline,
             eager_arena: &index.decl_arena,
             lazy_arena: &self.cache.decl_arena,
@@ -4352,6 +4438,11 @@ fn same_referenced_attrs<D: DomView>(dom: &D, index: &RuleIndex, a: NodeId, b: N
     attrs_match_one_way(dom, index, a, b) && attrs_match_one_way(dom, index, b, a)
 }
 
+fn is_table_element<D: DomView>(dom: &D, node: NodeId) -> bool {
+    dom.tag_name(node)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("table"))
+}
+
 const ATTR_MEMO_SLOTS: usize = 256;
 
 /// Attributes with fewer tests are cheaper to test than to look up.
@@ -4415,24 +4506,35 @@ fn join_attr_keys(index: &RuleIndex, key: u64, other: u64) -> u64 {
     key | other
 }
 
+fn is_cell_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th")
+}
+
 #[inline(never)]
 fn scan_node_attrs<'a, D: DomView>(
     memo: &mut AttrMemo<'a>,
     dom: &'a D,
     index: &'a RuleIndex,
     node: NodeId,
+    table_has_cellpadding: bool,
+    is_table: bool,
 ) -> NodeAttrScan {
     let fast = index.attr_tests.is_empty() && !index.has_any_atom_flag(ATOM_FLAG_STRUCTURAL_ATTR);
     if fast {
+        let cell_hint = table_has_cellpadding && dom.tag_name(node).is_some_and(is_cell_tag);
+        let has_hints = cell_hint || dom.has_any_attr_matching(node, is_presentational_hint_attr);
+        let has_cellpadding = is_table && dom.attr_value(node, "cellpadding").is_some();
         let (inline_hash, has_sibling, inline_attr) = inline_style_scan(dom, node);
         return NodeAttrScan {
             inline_hash,
             attr_key: Some(0),
+            has_hints,
+            has_cellpadding,
             has_sibling,
             inline_attr,
         };
     }
-    scan_node_attrs_slow(memo, dom, index, node)
+    scan_node_attrs_slow(memo, dom, index, node, table_has_cellpadding, is_table)
 }
 
 /// Attributes with selectors or sharing tests; cold, most pages have neither.
@@ -4443,10 +4545,17 @@ fn scan_node_attrs_slow<'a, D: DomView>(
     dom: &'a D,
     index: &'a RuleIndex,
     node: NodeId,
+    table_has_cellpadding: bool,
+    _is_table: bool,
 ) -> NodeAttrScan {
+    let is_cell = dom.tag_name(node).is_some_and(is_cell_tag);
+    let mut has_hints = is_cell && table_has_cellpadding;
+    let mut has_cellpadding = false;
     let mut key = 0u64;
     let mut rejected = false;
     let supported = dom.for_each_attr_name(node, |name| {
+        has_hints |= is_presentational_hint_attr(name);
+        has_cellpadding |= name.eq_ignore_ascii_case("cellpadding");
         if rejected {
             return;
         }
@@ -4473,6 +4582,8 @@ fn scan_node_attrs_slow<'a, D: DomView>(
         return NodeAttrScan {
             inline_hash,
             attr_key,
+            has_hints: true,
+            has_cellpadding: dom.attr_value(node, "cellpadding").is_some(),
             has_sibling,
             inline_attr,
         };
@@ -4482,6 +4593,8 @@ fn scan_node_attrs_slow<'a, D: DomView>(
     NodeAttrScan {
         inline_hash,
         attr_key,
+        has_hints,
+        has_cellpadding,
         has_sibling,
         inline_attr,
     }
@@ -4531,7 +4644,6 @@ mod tests {
         TextAlign,
     };
     use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, NamespaceId, TestDom};
-    use crate::properties::PropertyId;
 
     fn element(dom: &mut TestDom, parent: NodeId, tag: &str, attrs: &[(&str, &str)]) -> NodeId {
         let node = dom.create_element(tag);
@@ -4634,9 +4746,9 @@ mod tests {
         let mut key = |attrs: &[(&str, &str)]| {
             let node = element(&mut dom, root, "p", attrs);
             let mut memo = AttrMemo::default();
-            let scan = scan_node_attrs(&mut memo, &dom, &index, node);
+            let scan = scan_node_attrs(&mut memo, &dom, &index, node, false, false);
             let first = scan.attr_key.expect("no structural attributes");
-            let again = scan_node_attrs(&mut memo, &dom, &index, node);
+            let again = scan_node_attrs(&mut memo, &dom, &index, node, false, false);
             assert_eq!(again.attr_key, Some(first));
             (node, first)
         };
@@ -4831,9 +4943,10 @@ mod tests {
     }
 
     #[test]
-    fn inheritance_and_logical() {
+    fn hints_inheritance_and_logical() {
         let mut dom = TestDom::new();
         let root = dom.root();
+        let cell = element(&mut dom, root, "td", &[("width", "50%")]);
         let parent = element(&mut dom, root, "div", &[]);
         let child = element(&mut dom, parent, "span", &[]);
         let reset = element(&mut dom, parent, "span", &[("class", "reset")]);
@@ -4841,6 +4954,7 @@ mod tests {
                    background-color: rgb(1, 2, 3); } \
                    .reset { font-size: initial; color: inherit; }";
         let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, cell).width, LengthPctAuto::Pct(50.0));
         let child_box = computed(&styles, child);
         assert_eq!(color_of(&styles, child), Rgba8::rgba(10, 20, 30, 255));
         assert_eq!(child_box.font_size, 20.0);
@@ -4851,6 +4965,8 @@ mod tests {
             Rgba8::TRANSPARENT
         );
         assert_eq!(computed(&styles, reset).font_size, 16.0);
+        let styles = resolve(&dom, "", &["td { width: 80px; }"]);
+        assert_eq!(computed(&styles, cell).width, LengthPctAuto::Px(80.0));
         let ltr = element(&mut dom, root, "div", &[("class", "ltr")]);
         let rtl = element(&mut dom, root, "div", &[("class", "rtl")]);
         let logical = ".ltr { margin-inline-start: 10px; padding-inline-end: 4px; } \
@@ -4893,6 +5009,12 @@ mod tests {
         let styles = resolve(&dom, "", &[structural]);
         assert_eq!(color_of(&styles, first), Rgba8::rgba(9, 9, 9, 255));
         assert_eq!(color_of(&styles, second), Rgba8::BLACK);
+        let row = element(&mut dom, root, "tr", &[]);
+        let hinted = element(&mut dom, row, "td", &[("width", "50%")]);
+        let plain = element(&mut dom, row, "td", &[]);
+        let styles = resolve(&dom, "", &[]);
+        assert_eq!(computed(&styles, hinted).width, LengthPctAuto::Pct(50.0));
+        assert_eq!(computed(&styles, plain).width, LengthPctAuto::Auto);
         let container = element(&mut dom, root, "div", &[("class", "box")]);
         let a = element(&mut dom, container, "span", &[("class", "a")]);
         let b = element(&mut dom, container, "span", &[("class", "b")]);
@@ -6270,7 +6392,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_and_pseudo_winners_resolve_through_sources() {
+    fn hint_inline_and_pseudo_winners_resolve_through_sources() {
         let mut dom = TestDom::new();
         let root = dom.root();
         let table = element(&mut dom, root, "table", &[]);
@@ -6278,11 +6400,15 @@ mod tests {
             &mut dom,
             table,
             "td",
-            &[("style", "--pad: 3px; margin-top: 2px; margin-top: 5px")],
+            &[
+                ("width", "50%"),
+                ("style", "--pad: 3px; margin-top: 2px; margin-top: 5px"),
+            ],
         );
-        let css = "td { color: rgb(9, 8, 7); color: rgb(6, 5, 4); } \
+        let css = "td { width: 80px; color: rgb(9, 8, 7); color: rgb(6, 5, 4); } \
                    td::before { content: \"a\"; color: rgb(1, 1, 1); color: rgb(2, 2, 2); }";
         let styles = resolve(&dom, "", &[css]);
+        assert_eq!(computed(&styles, cell).width, LengthPctAuto::Px(80.0));
         assert_eq!(color_of(&styles, cell), Rgba8::rgba(6, 5, 4, 255));
         assert_eq!(computed(&styles, cell).margin[0], LengthPctAuto::Px(5.0));
         let pool = &styles.pool;
@@ -8125,6 +8251,31 @@ mod tests {
     }
 
     #[test]
+    fn cellpadding_walk_is_bounded_outside_a_table() {
+        let mut dom = TestDom::new();
+        let mut cur = dom.root();
+        for _ in 0..200 {
+            cur = element(&mut dom, cur, "div", &[]);
+        }
+        for _ in 0..100 {
+            element(&mut dom, cur, "td", &[("width", "1")]);
+        }
+        let view = CountDom::new(dom);
+        let _ = resolve_document(
+            &view,
+            &DefaultMediaEnv::default(),
+            &DefaultFontMetrics,
+            &SandConfig::default(),
+            &[""],
+        );
+        assert!(
+            view.parents.get() < 10_000,
+            "parents={}",
+            view.parents.get()
+        );
+    }
+
+    #[test]
     fn retained_pool_bytes_stay_bounded_across_restyles() {
         let mut dom = TestDom::new();
         let root = dom.root();
@@ -8622,18 +8773,42 @@ mod tests {
     }
 
     #[test]
-    fn descendant_work_inside_one_tree() {
+    fn table_cellpadding_does_not_leak_into_shadow_tree() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let table = element(&mut inner, root, "table", &[("cellpadding", "27")]);
+        let host = element(&mut inner, table, "x-host", &[]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let shadow_td = inner.create_element("td");
+        inner.append_child(shadow_root, shadow_td);
+        let view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child: shadow_td,
+            light_child: NodeId(0),
+        };
+        let styles = resolve_shadow(&view, "", &[]);
+        assert_eq!(computed(&styles, shadow_td).padding[0], LengthPct::Px(0.0));
+    }
+
+    #[test]
+    fn descendant_and_cellpadding_work_inside_one_tree() {
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
         let mut dom = TestDom::new();
         let root = dom.root();
         let outer_ul = element(&mut dom, root, "ul", &[]);
         let li = element(&mut dom, outer_ul, "li", &[]);
         let inner_ul = element(&mut dom, li, "ul", &[]);
+        let table = element(&mut dom, root, "table", &[("cellpadding", "27")]);
+        let td = element(&mut dom, table, "td", &[]);
         let styles = resolve(&dom, ua, &[]);
         assert_eq!(
             computed(&styles, inner_ul).margin[0],
             LengthPctAuto::Px(0.0)
         );
+        assert_eq!(computed(&styles, td).padding[0], LengthPct::Px(27.0));
 
         let mut inner = TestDom::new();
         let root = inner.root();
@@ -8643,6 +8818,8 @@ mod tests {
         let shadow_ul = element(&mut inner, shadow_root, "ul", &[]);
         let shadow_li = element(&mut inner, shadow_ul, "li", &[]);
         let nested_ul = element(&mut inner, shadow_li, "ul", &[]);
+        let shadow_table = element(&mut inner, shadow_root, "table", &[("cellpadding", "27")]);
+        let shadow_td = element(&mut inner, shadow_table, "td", &[]);
         let view = ShadowDom {
             inner,
             host,
@@ -8655,6 +8832,7 @@ mod tests {
             computed(&styles, nested_ul).margin[0],
             LengthPctAuto::Px(0.0)
         );
+        assert_eq!(computed(&styles, shadow_td).padding[0], LengthPct::Px(27.0));
     }
 
     #[test]
@@ -8880,8 +9058,31 @@ mod tests {
     }
 
     #[test]
-    fn attr_change_updates_inline_attr() {
+    fn attr_change_updates_hints_and_inline_attr() {
         let limits = StyleLimits::default();
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let img = element(&mut dom, root, "img", &[("width", "10")]);
+        let (index, mut styles, env) = restyle_fixture(&dom, "");
+        assert_eq!(computed(&styles, img).width, LengthPctAuto::Px(10.0));
+        dom.set_attr(img, "width", "200");
+        let count = styles.restyle_for_attr_change(&dom, &index, img, "width", env, &limits);
+        assert!(count > 0, "width hint restyled nothing");
+        assert_eq!(
+            computed(&styles, img).width,
+            computed(&fresh_with(&dom, &index), img).width
+        );
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let table = element(&mut dom, root, "table", &[("cellpadding", "1")]);
+        let cell = element(&mut dom, table, "td", &[]);
+        let (index, mut styles, env) = restyle_fixture(&dom, "");
+        dom.set_attr(table, "cellpadding", "7");
+        styles.restyle_for_attr_change(&dom, &index, table, "cellpadding", env, &limits);
+        assert_eq!(
+            computed(&styles, cell).padding,
+            computed(&fresh_with(&dom, &index), cell).padding
+        );
         let mut dom = TestDom::new();
         let root = dom.root();
         let el = element(
@@ -8905,11 +9106,21 @@ mod tests {
     }
 
     #[test]
-    fn unread_attribute_restyles_nothing() {
+    fn every_hint_attribute_invalidates_element_and_descendants() {
         let media = DefaultMediaEnv::default();
         let limits = StyleLimits::default();
         let index = build_rule_index("", &[], &media, &limits);
         let env = resolve_env(&media, &DefaultFontMetrics);
+        for &attr in crate::hints::PRESENTATIONAL_HINT_ATTRS {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let el = element(&mut dom, root, "div", &[(attr, "1")]);
+            element(&mut dom, el, "span", &[]);
+            let mut styles = resolve(&dom, "", &[]);
+            dom.set_attr(el, attr, "2");
+            let count = styles.restyle_for_attr_change(&dom, &index, el, attr, env, &limits);
+            assert!(count >= 2, "{attr} restyled {count} nodes");
+        }
         let mut dom = TestDom::new();
         let root = dom.root();
         let el = element(&mut dom, root, "div", &[("data-x", "1")]);

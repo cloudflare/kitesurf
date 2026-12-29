@@ -177,6 +177,7 @@ pub struct WinnerEntry {
 /// [`WinnerEntry::src`] arena tags; the low 30 bits hold the declaration index.
 pub const SRC_EAGER: u32 = 0;
 pub const SRC_LAZY: u32 = 1 << 30;
+pub const SRC_HINT: u32 = 2 << 30;
 pub const SRC_INLINE: u32 = 3 << 30;
 const SRC_INDEX_MASK: u32 = (1 << 30) - 1;
 
@@ -190,6 +191,7 @@ pub const fn src_handle(kind: u32, index: u32) -> u32 {
 pub struct WinnerSources<'a> {
     pub eager: &'a [IndexedDecl],
     pub lazy: &'a [IndexedDecl],
+    pub hints: &'a [(PropertyId, String)],
     pub inline: &'a [IndexedDecl],
     pub eager_arena: &'a str,
     pub lazy_arena: &'a str,
@@ -203,21 +205,24 @@ impl<'a> WinnerSources<'a> {
     /// Rebuild the declaration view behind a winner entry.
     pub fn decl(&self, entry: WinnerEntry) -> Option<WinnerDecl<'a>> {
         let index = (entry.src & SRC_INDEX_MASK) as usize;
-        let kind = entry.src & !SRC_INDEX_MASK;
-        let (custom_id, value, pending_shorthand, has_substitution) = {
-            let (decl, arena) = match kind {
-                SRC_LAZY => (self.lazy.get(index)?, self.lazy_arena),
-                SRC_INLINE => (self.inline.get(index)?, self.inline_arena),
-                _ => (self.eager.get(index)?, self.eager_arena),
+        let (custom_id, value, pending_shorthand, has_substitution) =
+            match entry.src & !SRC_INDEX_MASK {
+                SRC_HINT => (0, self.hints.get(index)?.1.as_str(), None, false),
+                kind => {
+                    let (decl, arena) = match kind {
+                        SRC_LAZY => (self.lazy.get(index)?, self.lazy_arena),
+                        SRC_INLINE => (self.inline.get(index)?, self.inline_arena),
+                        _ => (self.eager.get(index)?, self.eager_arena),
+                    };
+                    let value = decl.value.get(arena)?;
+                    (
+                        decl.custom_id,
+                        value,
+                        decl.pending_shorthand,
+                        matches!(decl.compiled, CompiledValue::Raw),
+                    )
+                }
             };
-            let value = decl.value.get(arena)?;
-            (
-                decl.custom_id,
-                value,
-                decl.pending_shorthand,
-                matches!(decl.compiled, CompiledValue::Raw),
-            )
-        };
         Some(WinnerDecl {
             key: entry.key,
             property: entry.property,
@@ -6108,9 +6113,11 @@ mod tests {
         let eager = [indexed(&mut eager_arena, PropertyId::Color, "red")];
         let lazy = [indexed(&mut lazy_arena, PropertyId::Width, "10px")];
         let inline = [indexed(&mut inline_arena, PropertyId::MarginTop, "1px")];
+        let hints = [(PropertyId::Width, "50%".to_owned())];
         let sources = WinnerSources {
             eager: &eager,
             lazy: &lazy,
+            hints: &hints,
             inline: &inline,
             eager_arena: &eager_arena,
             lazy_arena: &lazy_arena,
@@ -6121,6 +6128,7 @@ mod tests {
         let cases = [
             (src_handle(SRC_EAGER, 0), PropertyId::Color, "red", 7),
             (src_handle(SRC_LAZY, 0), PropertyId::Width, "10px", 7),
+            (src_handle(SRC_HINT, 0), PropertyId::Width, "50%", 0),
             (src_handle(SRC_INLINE, 0), PropertyId::MarginTop, "1px", 7),
         ];
         for (src, property, value, custom_id) in cases {
@@ -6134,6 +6142,7 @@ mod tests {
         let out_of_range = [
             src_handle(SRC_EAGER, 1),
             src_handle(SRC_LAZY, 1),
+            src_handle(SRC_HINT, 1),
             src_handle(SRC_INLINE, 1),
         ];
         for src in out_of_range {
@@ -6143,6 +6152,7 @@ mod tests {
         let short = WinnerSources {
             eager: &eager,
             lazy: &lazy,
+            hints: &hints,
             inline: &inline,
             eager_arena: "",
             lazy_arena: "",
@@ -6786,6 +6796,7 @@ mod tests {
         let sources = WinnerSources {
             eager: &[],
             lazy: &[],
+            hints: &[],
             inline: &[],
             eager_arena: "",
             lazy_arena: "",
