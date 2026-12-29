@@ -557,15 +557,14 @@ pub(super) fn parse_float(v: &str, direction: Direction) -> Option<FloatSide> {
 }
 
 #[inline(never)]
-pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
+pub(super) fn parse_clear(v: &str) -> Option<ClearSide> {
     let trimmed = v.trim_ascii();
     if let Some(start) = inline_side(trimmed) {
-        let side = if inline_left(start, direction) {
-            ClearSide::Left
+        return Some(if start {
+            ClearSide::InlineStart
         } else {
-            ClearSide::Right
-        };
-        return Some(side);
+            ClearSide::InlineEnd
+        });
     }
     parse_clear_physical(trimmed)
 }

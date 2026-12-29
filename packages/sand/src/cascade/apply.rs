@@ -4620,10 +4620,7 @@ fn apply_one(
             s.box_style.float,
             parse::parse_float(v, s.box_style.direction)
         ),
-        Clear => assign_some!(
-            s.box_style.clear,
-            parse::parse_clear(v, s.box_style.direction)
-        ),
+        Clear => assign_some!(s.box_style.clear, parse::parse_clear(v)),
         BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
             set_specified_width(&mut s.specified_border_w[side_idx(prop)], v, ctx, limits)
         }
@@ -6223,11 +6220,20 @@ mod tests {
     fn logical_float_and_clear_follow_direction() {
         let css = "div { float: inline-start; clear: inline-end; }";
         let b = style(css).2;
-        assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::Right));
+        assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::InlineEnd));
+        assert_eq!(b.clear.resolved(b.direction), ClearSide::Right);
         let css = "div { direction: rtl; float: inline-end; clear: inline-start; }";
-        let b = style(css).2;
+        let (styles, id, b) = style(css);
         assert_eq!(b.direction, Direction::Rtl);
-        assert_eq!((b.float, b.clear), (FloatSide::Left, ClearSide::Right));
+        assert_eq!(
+            (b.float, b.clear),
+            (FloatSide::Left, ClearSide::InlineStart)
+        );
+        assert_eq!(b.clear.resolved(b.direction), ClearSide::Right);
+        assert_eq!(
+            styles.pool.serialize_property(id, "clear").as_deref(),
+            Some("inline-start")
+        );
         let css = "div { direction: rtl; float: left; }";
         assert_eq!(style(css).2.float, FloatSide::Left);
     }
