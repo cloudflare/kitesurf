@@ -328,7 +328,10 @@ impl LayoutCtx<'_> {
         }
         // Columns cut the fragments in them after this, and an `auto` box skips its contents by
         // where it is, so neither would come back the same.
-        if self.columns_depth > 0 || !self.boxes.auto_nodes().is_empty() {
+        if self.columns_depth > 0
+            || self.column_trial.is_some()
+            || !self.boxes.auto_nodes().is_empty()
+        {
             return;
         }
         if self.oof_candidates.len() != oof_mark {
@@ -349,7 +352,7 @@ impl LayoutCtx<'_> {
             && style.position != PositionKind::Sticky
             && !space.orthogonal
             && space.fragmentainer_block_size.is_none();
-        if !is_plain || style.writing_mode.is_vertical() {
+        if !is_plain || style.writing_mode.is_vertical() || style.is_multicol() {
             return;
         }
         let Some(block) = self.fragments.get(fragment).copied() else {
