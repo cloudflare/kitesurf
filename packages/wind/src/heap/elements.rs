@@ -585,6 +585,7 @@ pub struct ElementsArena {
     pub(super) has_values: super::bits::BitSet,
     pub(super) spares: super::spare_elements::SpareElements,
     layout_epoch: u32,
+    detach_epoch: u32,
 }
 
 impl ElementsArena {
@@ -604,6 +605,7 @@ impl ElementsArena {
             has_values: super::bits::BitSet::default(),
             spares: super::spare_elements::SpareElements::default(),
             layout_epoch: 0,
+            detach_epoch: 0,
         }
     }
 
@@ -615,6 +617,16 @@ impl ElementsArena {
     #[inline(always)]
     pub(crate) fn bump_layout_epoch(&mut self) {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub(crate) fn detach_epoch(&self) -> u32 {
+        self.detach_epoch
+    }
+
+    #[inline(always)]
+    pub(crate) fn bump_detach_epoch(&mut self) {
+        self.detach_epoch = self.detach_epoch.wrapping_add(1);
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -665,6 +677,24 @@ impl ElementsArena {
     #[inline(always)]
     pub fn get_dense(&self, id: ElementsId) -> Option<DenseView<'_>> {
         self.get(id).and_then(ElementsKind::as_dense)
+    }
+
+    /// Reads a packed element directly from a cached slot without an inline jump table.
+    /// Returns None for holes, out-of-bounds indices, or inline storage so rounds fall back.
+    #[inline(always)]
+    pub(crate) fn get_dense_elem_raw(&self, raw: u32, index: u32) -> Option<Value> {
+        let slot = self.slots.get_raw(raw)?;
+        let pos = index as usize;
+        if let ElementsKind::PackedI32(data) = slot {
+            return data.get(pos).map(|&v| Value::from_i32(v));
+        }
+        if let ElementsKind::PackedValues(data) = slot {
+            return data.get(pos).copied().filter(|v| !v.is_empty());
+        }
+        if let ElementsKind::PackedF64(data) = slot {
+            return data.get(pos).map(|&v| Value::from_f64(v));
+        }
+        None
     }
 
     /// Mutably borrows the elements buffer at `id`.
@@ -827,6 +857,7 @@ impl ElementsArena {
         let freed = self.slots.free_raw(id.raw());
         if freed.is_some() {
             self.bump_layout_epoch();
+            self.bump_detach_epoch();
         }
         freed
     }

@@ -472,6 +472,7 @@ pub(super) fn write_length(
             let mut header = vm.heap.header(id);
             header.elements = Some(holes);
             vm.heap.set_header(id, &header);
+            vm.heap.elements.bump_detach_epoch();
         }
         let header = vm.heap.header(id);
         if header.shape == ShapeId::DICT
@@ -878,8 +879,19 @@ fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
             && let Some(id) = charged_dense_range(vm, this, end - start, 0..0)?
             && proto_range_clear(vm, id, start32, end32 - start32)
             && let Some(elements) = vm.heap.elements_of(id)
-            && let Some(mut kind) = vm.heap.elements.get_mut(elements)
-            && array_ops::fill_dense(&mut kind, start32, end32, value)
+            && {
+                let count = end32 - start32;
+                if count >= 16384 && value.is_number() {
+                    let bytes = (count as usize).saturating_mul(core::mem::size_of::<f64>());
+                    vm.heap.ensure_room_below(bytes);
+                }
+                vm.heap
+                    .elements
+                    .with_mut(elements, |kind| {
+                        array_ops::fill_dense(kind, start32, end32, value)
+                    })
+                    .unwrap_or(false)
+            }
         {
             return Ok(this);
         }

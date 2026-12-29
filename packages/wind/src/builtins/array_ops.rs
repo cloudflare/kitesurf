@@ -5,6 +5,7 @@
 //! Pure dense-array operations and stable fallible sort kernels.
 
 use core::cmp::Ordering;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::JsError;
@@ -125,6 +126,16 @@ pub fn fill_dense(elements: &mut ElementsKind, start: u32, end: u32, value: Valu
             true
         }
         ElementsKind::PackedValues(data) => {
+            if begin == 0 && finish == data.len() {
+                if let Some(integer) = value.as_i32() {
+                    *elements = ElementsKind::PackedI32(vec![integer; finish]);
+                    return true;
+                }
+                if value.is_number() {
+                    *elements = ElementsKind::PackedF64(vec![number_to_f64(value); finish]);
+                    return true;
+                }
+            }
             data[begin..finish].fill(value);
             true
         }
@@ -788,6 +799,36 @@ mod tests {
         assert!(fill_dense(&mut values, 0, 1, Value::TRUE));
         assert!(matches!(values, ElementsKind::PackedValues(_)));
         assert!(!fill_dense(&mut sparse(), 0, 1, Value::NULL));
+    }
+
+    #[test]
+    fn fill_dense_packs_full_numeric_packed_values() {
+        let mut values = packed(&[Value::EMPTY, Value::EMPTY, Value::EMPTY, Value::EMPTY]);
+        assert!(fill_dense(&mut values, 0, 4, Value::from_i32(7)));
+        assert_i32(&values, &[7, 7, 7, 7]);
+
+        let mut values = packed(&[Value::EMPTY, Value::EMPTY, Value::EMPTY, Value::EMPTY]);
+        assert!(fill_dense(&mut values, 0, 4, Value::from_f64(-0.0)));
+        let data = f64_data(&values);
+        assert_eq!(data.len(), 4);
+        assert!(data[0].is_sign_negative());
+        assert!(data.iter().all(|value| value.is_sign_negative()));
+
+        let mut values = packed(&[Value::EMPTY, Value::EMPTY, Value::EMPTY, Value::EMPTY]);
+        assert!(fill_dense(&mut values, 1, 3, Value::from_i32(7)));
+        assert_values(
+            &values,
+            &[
+                Value::EMPTY,
+                Value::from_i32(7),
+                Value::from_i32(7),
+                Value::EMPTY,
+            ],
+        );
+
+        let mut values = packed(&[Value::EMPTY, Value::EMPTY, Value::EMPTY, Value::EMPTY]);
+        assert!(fill_dense(&mut values, 0, 4, Value::TRUE));
+        assert_values(&values, &[Value::TRUE; 4]);
     }
 
     #[test]
