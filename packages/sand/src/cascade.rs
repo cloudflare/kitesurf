@@ -2686,20 +2686,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let quirks = self.quirks;
         let mut candidates = std::mem::take(&mut self.cache.scope_candidates);
         candidates.clear();
-        let buckets = &index.scope_buckets;
-        let atoms = &index.atoms;
-        if let Some(tag) = dom.tag_name(node) {
-            with_ascii_lower(tag, |lower| {
-                extend_bucket(&mut candidates, buckets.rules_for_tag(atoms, lower));
-            });
+        if quirks {
+            // Class and id buckets are case-sensitive; matching handles quirks mode.
+            candidates.extend(0..index.scopes.len() as u32);
+        } else {
+            extend_scope_buckets(&mut candidates, dom, node, index);
         }
-        if let Some(id) = dom.id_str(node) {
-            extend_bucket(&mut candidates, buckets.rules_for_id(atoms, id));
-        }
-        dom.for_each_class(node, &mut |class| {
-            extend_bucket(&mut candidates, buckets.rules_for_class(atoms, class));
-        });
-        extend_bucket(&mut candidates, buckets.universal_rules());
         // An outer scope has a lower id and must be entered before the scopes inside it.
         candidates.sort_unstable();
         candidates.dedup();
@@ -4324,6 +4316,28 @@ fn extend_bucket(out: &mut Candidates, bucket: &[u32]) {
     out.extend_from_slice(bucket);
 }
 
+fn extend_scope_buckets<D: DomView>(
+    out: &mut Candidates,
+    dom: &D,
+    node: NodeId,
+    index: &RuleIndex,
+) {
+    let buckets = &index.scope_buckets;
+    let atoms = &index.atoms;
+    if let Some(tag) = dom.tag_name(node) {
+        with_ascii_lower(tag, |lower| {
+            extend_bucket(out, buckets.rules_for_tag(atoms, lower));
+        });
+    }
+    if let Some(id) = dom.id_str(node) {
+        extend_bucket(out, buckets.rules_for_id(atoms, id));
+    }
+    dom.for_each_class(node, &mut |class| {
+        extend_bucket(out, buckets.rules_for_class(atoms, class));
+    });
+    extend_bucket(out, buckets.universal_rules());
+}
+
 /// One-based element sibling index of `node` and the parent's element child count.
 fn sibling_index_and_count<D: DomView>(dom: &D, node: NodeId) -> (u32, u32) {
     let (mut before, mut after) = (0u32, 0u32);
@@ -4813,6 +4827,45 @@ mod tests {
         assert!(same_referenced_attrs(&dom, &index, icon, menu));
         assert!(!same_referenced_attrs(&dom, &index, icon, plain));
         assert!(!same_referenced_attrs(&dom, &index, plain, icon));
+    }
+
+    #[test]
+    fn substring_attr_tests_do_not_merge_styles() {
+        for css in [
+            "[data-a=\"1\"]{color:rgb(255,0,0)}[data-b*=\"foo\" i]{color:rgb(0,0,255)}",
+            "[data-b*=\"foo\" i]{color:rgb(0,0,255)}[data-a=\"1\"]{color:rgb(255,0,0)}",
+        ] {
+            let mut dom = TestDom::new();
+            let root = dom.root();
+            let first = element(&mut dom, root, "p", &[("data-b", "bar")]);
+            let second = element(&mut dom, root, "p", &[("data-a", "1"), ("data-b", "bar")]);
+            let styles = resolve(&dom, "", &[css]);
+            assert_eq!(color_of(&styles, first), Rgba8::BLACK, "{css}");
+            assert_eq!(color_of(&styles, second), Rgba8([255, 0, 0, 255]), "{css}");
+        }
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let first = element(&mut dom, root, "p", &[("data-b", "bar")]);
+        let first_i = element(&mut dom, first, "i", &[]);
+        let second = element(&mut dom, root, "p", &[("data-a", "1"), ("data-b", "bar")]);
+        let second_i = element(&mut dom, second, "i", &[]);
+        let css = "[data-a=\"1\"] i { color: rgb(255, 0, 0) } \
+                   [data-b*=\"foo\" i] { color: rgb(0, 0, 255) }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, first_i), Rgba8::BLACK);
+        assert_eq!(color_of(&styles, second_i), Rgba8([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn quirks_mode_scope_matches_classes_case_insensitively() {
+        let mut dom = TestDom::new();
+        dom.quirks_mode = true;
+        let root = dom.root();
+        let scope = element(&mut dom, root, "div", &[("class", "foo")]);
+        let child = element(&mut dom, scope, "p", &[]);
+        let css = "@scope (.Foo) { p { color: rgb(255, 0, 0) } }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(color_of(&styles, child), Rgba8([255, 0, 0, 255]));
     }
 
     fn index_of(css: &str) -> RuleIndex {
