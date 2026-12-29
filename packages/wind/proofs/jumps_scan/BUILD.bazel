@@ -1,0 +1,356 @@
+load("//bazel/kani:defs.bzl", "kani_proof_test")
+
+_COMMON_SRCS = [
+    "bytecode_shim.rs",
+    "common.inc.rs",
+    "support.rs",
+    "//packages/wind:src/compiler/bytecode/body.rs",
+    "//packages/wind:src/compiler/bytecode/cache.rs",
+    "//packages/wind:src/compiler/bytecode/class_def.rs",
+    "//packages/wind:src/compiler/bytecode/cold.rs",
+    "//packages/wind:src/compiler/bytecode/const_array.rs",
+    "//packages/wind:src/compiler/bytecode/entry.rs",
+    "//packages/wind:src/compiler/bytecode/isa.rs",
+    "//packages/wind:src/compiler/bytecode/known_error.rs",
+    "//packages/wind:src/compiler/bytecode/layout.rs",
+    "//packages/wind:src/compiler/bytecode/number.rs",
+    "//packages/wind:src/compiler/bytecode/operands.rs",
+    "//packages/wind:src/compiler/bytecode/spans.rs",
+    "//packages/wind:src/error.rs",
+    "//packages/wind:src/tuning.rs",
+    "//packages/wind:src/value.rs",
+]
+
+_JUMPS_SRCS = _COMMON_SRCS + ["base_jumps.inc.rs", "ext_jumps.inc.rs"]
+
+_REAL_ENV_PATHS = {
+    "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+    "WIND_DECODE_SRC": ":decode_real.inc.rs",
+    "WIND_STRICT_KEY_SRC": ":strict_key_real.inc.rs",
+    "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+}
+
+genrule(
+    name = "verify_real_rs",
+    srcs = [
+        "//packages/wind:src/compiler/verify.rs",
+        "//packages/wind:src/compiler/verify/const_arrays.rs",
+    ],
+    outs = [
+        "verify_real.inc.rs",
+        "const_arrays_real.inc.rs",
+    ],
+    cmd = """
+grep -Fq 'if u16::from(a.max(b).max(c)) < max_regs {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_real.inc.rs)
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "decode_real_rs",
+    srcs = ["//packages/wind:src/compiler/bytecode/decode.rs"],
+    outs = ["decode_real.inc.rs"],
+    cmd = """
+sed '/^\\/\\/!/d' $(location //packages/wind:src/compiler/bytecode/decode.rs) > $(location decode_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "strict_key_real_rs",
+    srcs = ["//packages/wind:src/compiler/case_table.rs"],
+    outs = ["strict_key_real.inc.rs"],
+    cmd = """
+grep -Fq 'pub(crate) fn strict_key(value: Value) -> Option<Value> {' $(location //packages/wind:src/compiler/case_table.rs)
+sed -n '/^pub(crate) fn strict_key(value: Value) -> Option<Value> {/,/^}/p' \
+    $(location //packages/wind:src/compiler/case_table.rs) > $(location strict_key_real.inc.rs)
+grep -Fq 'Value::from_number(number + 0.0)' $(location strict_key_real.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "verify_mutant_nonboundary_rs",
+    srcs = ["//packages/wind:src/compiler/verify.rs"],
+    outs = ["verify_mutant_nonboundary.inc.rs"],
+    cmd = """
+grep -Fq 'if !is_boundary(target as usize) {' $(location //packages/wind:src/compiler/verify.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/^mod const_arrays;/mod const_arrays { include!(env!("WIND_CONST_ARRAYS")); }/' \
+    -e 's/if !is_boundary(target as usize) {/if false \\&\\& !is_boundary(target as usize) {/' \
+    $(location //packages/wind:src/compiler/verify.rs) > $(location verify_mutant_nonboundary.inc.rs)
+grep -Fq 'if false && !is_boundary(target as usize) {' $(location verify_mutant_nonboundary.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "const_arrays_mutant_switch_oob_rs",
+    srcs = ["//packages/wind:src/compiler/verify/const_arrays.rs"],
+    outs = ["const_arrays_mutant_switch_oob.inc.rs"],
+    cmd = """
+grep -Fq 'body.consts.get(start..start.checked_add(slots)?)' $(location //packages/wind:src/compiler/verify/const_arrays.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/body\\.consts\\.get(start\\.\\.start\\.checked_add(slots)?)/body.consts.get(start..start.checked_add(slots - 1)?)/' \
+    $(location //packages/wind:src/compiler/verify/const_arrays.rs) > $(location const_arrays_mutant_switch_oob.inc.rs)
+grep -Fq 'body.consts.get(start..start.checked_add(slots - 1)?)' $(location const_arrays_mutant_switch_oob.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+kani_proof_test(
+    name = "verify_d1a_base_jmp",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_uncond_jmp",
+        "prove_cond_jmp_if_false",
+        "prove_cond_jmp_if_true",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d1b_fused_cmp_jmp",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_fused_lt_jmp_false",
+        "prove_fused_le_jmp_false",
+        "prove_fused_eq_jmp_false",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d2a_imm_cmp_jmp",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_imm_lt_jmp_false",
+        "prove_imm_le_jmp_false",
+        "prove_imm_eq_jmp_false",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d2b_add_jmp",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_add_int_imm_jmp",
+        "prove_update_numeric_jmp",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d2c_step_lt_jmp",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "1 of 1 cover properties satisfied",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_step_lt_jmp"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d3a_cmp_jumps",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_cmp_reg_jmp",
+        "prove_cmp_imm_jmp",
+        "prove_cmp_prim_jmp",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d3b_cmp_const_jmp",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "1 of 1 cover properties satisfied",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_cmp_const_jmp"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d4a_switch_const",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 2 successfully verified harnesses, 0 failures, 2 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_switch_const_table",
+        "prove_switch_is_strict_key",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d4b_switch_typeof",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "1 of 1 cover properties satisfied",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_switch_typeof_table"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d4c_switch_direct",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "1 of 1 cover properties satisfied",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_switch_direct_rejects"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d5a_ext_nullish_scope",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_ext_jmp_if_nullish",
+        "prove_ext_jmp_if_not_nullish",
+        "prove_ext_find_scope",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d5b_ext_yield",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "1 of 1 cover properties satisfied",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_ext_yield_plain"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d5c_ext_yield_star",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "1 of 1 cover properties satisfied",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_ext_yield_star"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d6a_ext_forin_iter",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 4 successfully verified harnesses, 0 failures, 4 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_ext_for_in_next",
+        "prove_ext_iter_open",
+        "prove_ext_iter_skip_close",
+        "prove_ext_iter_step_pair",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_d6b_ext_async_unpack",
+    env_paths = _REAL_ENV_PATHS,
+    expect_output = "Complete - 3 successfully verified harnesses, 0 failures, 3 total.",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = [
+        "prove_ext_async_iter_open",
+        "prove_ext_async_iter_step",
+        "prove_ext_unpack_array",
+    ],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_mutant_nonboundary_jump_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_real.inc.rs",
+        "WIND_DECODE_SRC": ":decode_real.inc.rs",
+        "WIND_STRICT_KEY_SRC": ":strict_key_real.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_mutant_nonboundary.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_uncond_jmp"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
+
+kani_proof_test(
+    name = "verify_mutant_switch_const_oob_fails",
+    concrete_playback = True,
+    env_paths = {
+        "WIND_CONST_ARRAYS": ":const_arrays_mutant_switch_oob.inc.rs",
+        "WIND_DECODE_SRC": ":decode_real.inc.rs",
+        "WIND_STRICT_KEY_SRC": ":strict_key_real.inc.rs",
+        "WIND_VERIFY_SRC": ":verify_real.inc.rs",
+    },
+    expect_fail = True,
+    expect_output = "Concrete playback unit test for",
+    extern_crates = {"smallvec": "smallvec_stub.rs"},
+    harnesses = ["prove_switch_const_table"],
+    kani_args = ["-Z", "stubbing"],
+    size = "large",
+    src = "verify_jumps.rs",
+    srcs = _JUMPS_SRCS,
+)
