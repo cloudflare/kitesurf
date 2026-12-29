@@ -326,6 +326,7 @@ mod tests {
         };
         let vm = &mut engine.realm_mut().vm;
         let setter = vm.alloc_host_object(crate::host::HostHandle::new(2), true);
+        vm.root_temp(setter);
         let outer = vm.alloc_host_object(crate::host::HostHandle::new(1), true);
         vm.root_temp(outer);
         let setter_atom = vm.atoms.intern("ksSetterHook");
