@@ -262,8 +262,9 @@ impl DocumentStyles {
     }
 
     /// Restyles after an attribute mutation. `class` and `id` changes carry no old value
-    /// to diff, so they restyle the document scope; `style` restyles the element and its
-    /// descendants; any other attribute uses the rules, hints and inline attr() that read it.
+    /// to diff, so they restyle the document scope; `style` restyles the element, its
+    /// descendants and the rules that read the attribute; any other attribute uses the
+    /// rules, hints and inline attr() that read it.
     pub fn restyle_for_attr_change<D: DomView>(
         &mut self,
         dom: &D,
@@ -281,11 +282,13 @@ impl DocumentStyles {
                     ..InvalidationScope::default()
                 }
             } else if attr_name.eq_ignore_ascii_case("style") {
-                InvalidationScope {
+                let mut scope = features.scope_for_attr("style");
+                scope.merge(InvalidationScope {
                     self_dirty: true,
                     descendants: true,
                     ..InvalidationScope::default()
-                }
+                });
+                scope
             } else {
                 let mut scope = features.scope_for_attr(attr_name);
                 let inline_reads = dom.inline_style(changed).is_some_and(|text| {

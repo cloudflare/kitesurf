@@ -727,6 +727,61 @@ fn has_class_change_restyles_document() {
 }
 
 #[test]
+fn style_attribute_change_restyles_style_selectors() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let section = dom.create_element("section");
+    dom.append_child(root, section);
+    let first = dom.create_element("div");
+    dom.append_child(section, first);
+    let next = dom.create_element("p");
+    dom.append_child(section, next);
+    let (media, fonts, cfg) = (
+        DefaultMediaEnv::default(),
+        DefaultFontMetrics,
+        SandConfig::default(),
+    );
+    let css = "div[style] + p { color: rgb(255, 0, 0) } \
+               section:has(> div[style]) { color: rgb(0, 0, 255) }";
+    let mut styles = resolve_document(&dom, &media, &fonts, &cfg, &[css]);
+    dom.set_attr(first, "style", "color: green");
+    let index = build_rule_index(&cfg.ua_stylesheet, &[css], &media, &cfg.limits);
+    let env = resolve_env(&media, &fonts);
+    styles.restyle_for_attr_change(&dom, &index, first, "style", env, &cfg.limits);
+    let fresh = resolve_document(&dom, &media, &fonts, &cfg, &[css]);
+    compare_styles(&dom, &[], &styles, &fresh).unwrap();
+    let color = |node: NodeId| {
+        styles
+            .pool
+            .serialize_property(styles.style_for(node.as_usize()), "color")
+    };
+    assert_eq!(color(next).as_deref(), Some("rgb(255, 0, 0)"));
+    assert_eq!(color(section).as_deref(), Some("rgb(0, 0, 255)"));
+}
+
+#[test]
+fn style_attribute_change_without_style_rules_restyles_the_subtree() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let div = dom.create_element("div");
+    dom.append_child(root, div);
+    let child = dom.create_element("span");
+    dom.append_child(div, child);
+    let (media, fonts, cfg) = (
+        DefaultMediaEnv::default(),
+        DefaultFontMetrics,
+        SandConfig::default(),
+    );
+    let css = "div { color: rgb(255, 0, 0) }";
+    let mut styles = resolve_document(&dom, &media, &fonts, &cfg, &[css]);
+    dom.set_attr(div, "style", "color: green");
+    let index = build_rule_index(&cfg.ua_stylesheet, &[css], &media, &cfg.limits);
+    let env = resolve_env(&media, &fonts);
+    let count = styles.restyle_for_attr_change(&dom, &index, div, "style", env, &cfg.limits);
+    assert_eq!(count, 2);
+}
+
+#[test]
 fn part_attribute_change_restyles_part() {
     let mut dom = TestDom::new();
     let root = dom.root();
