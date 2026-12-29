@@ -1093,7 +1093,6 @@ struct FragmentExtras {
     /// Baseline records a subgrid hands to the grid that holds its shared tracks.
     subgrid_baselines: Option<Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
     ruby_extents: Option<RubyExtents>,
-    inline_bottom_gap: Option<f32>,
     /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
     /// because a long text would cost more to copy than the page around it.
     field_text: Option<Rc<FieldText>>,
@@ -1108,7 +1107,6 @@ impl FragmentExtras {
         self.perspective.is_none()
             && self.subgrid_baselines.is_none()
             && self.ruby_extents.is_none()
-            && self.inline_bottom_gap.is_none()
             && self.field_text.is_none()
             && self.anchor_link.is_none()
             && !self.columns_checked
@@ -1328,6 +1326,8 @@ pub struct FragmentTree {
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
     pub(crate) evicted_layouts: ChunkedMap<EvictedLayout>,
+    /// Empty space below the last line, for each box that holds lines on a page with ruby.
+    inline_bottom_gaps: ChunkedMap<f32>,
     flows: ChunkedMap<BlockFlow>,
     /// The kept rows of the very large texts that are partial. Almost none of the evicted texts
     /// have any, so they are kept apart.
@@ -1601,6 +1601,7 @@ impl FragmentTree {
 
     /// Drop the whole cold record of a fragment that left the tree, and its perspective flag.
     fn drop_extras(&mut self, id: FragmentId) {
+        self.inline_bottom_gaps.remove(id);
         if !self.collapsed_margins.is_empty() {
             self.collapsed_margins.remove(&id);
         }
@@ -1808,13 +1809,12 @@ impl FragmentTree {
 
     /// Record the empty space below the last line of an inline formatting context.
     pub fn set_inline_bottom_gap(&mut self, id: FragmentId, gap: f32) {
-        self.extras_entry(id).inline_bottom_gap = Some(gap);
+        self.inline_bottom_gaps.insert(id, gap);
     }
 
     /// Empty space below the last line of `id`, when it holds lines.
     pub fn inline_bottom_gap(&self, id: FragmentId) -> Option<f32> {
-        self.extras_of(id)
-            .and_then(|record| record.inline_bottom_gap)
+        self.inline_bottom_gaps.get(id).copied()
     }
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
@@ -2217,14 +2217,14 @@ impl FragmentTree {
         let root = self.copy_node_from(src, src_id, &mut mapping)?;
         self.copy_inline_extra_mappings(src, &mapping);
         for (old, new) in &mapping {
+            if let Some(&gap) = src.inline_bottom_gaps.get(*old) {
+                self.inline_bottom_gaps.insert(*new, gap);
+            }
             let Some(record) = src.extras_of(*old) else {
                 continue;
             };
             if let Some(extents) = record.ruby_extents {
                 self.extras_entry(*new).ruby_extents = Some(extents);
-            }
-            if let Some(gap) = record.inline_bottom_gap {
-                self.extras_entry(*new).inline_bottom_gap = Some(gap);
             }
         }
         self.copy_left_behind(src, &mapping);
