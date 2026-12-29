@@ -157,6 +157,23 @@ fn srcdoc_paints_inside_the_content_box_until_a_frame_bitmap_arrives() {
 }
 
 #[test]
+fn a_srcdoc_frame_paints_the_srcdoc_frame_inside_it() {
+    let dom = DomHandle::new(
+        r#"<!doctype html><style>body{margin:0}iframe{display:block;border:0}</style>
+        <iframe width=30 height=20 srcdoc="<body style='margin:0'><iframe style='display:block;border:0' width=20 height=20 srcdoc='<body style=background:blue>'></iframe>"></iframe>"#,
+        "https://page.test/",
+    );
+    dom.set_viewport(80, 60);
+    dom.resolve_layout();
+    let raster = crate::paint::scene_replay::SceneRasterizer::new();
+    let scene = dom.render_scene_raw(0, 0, 0, 0, false, false);
+    let rgba = raster.rasterize(&scene, "rgba", 80, false);
+    let pixel = |x: usize| 8 + (10 * 80 + x) * 4; // Skip the RGBA width and height.
+    assert_eq!(&rgba[pixel(10)..pixel(11)], &[0, 0, 255, 255]);
+    assert_eq!(&rgba[pixel(25)..pixel(26)], &[255, 255, 255, 255]);
+}
+
+#[test]
 fn set_iframe_image_matching_resolved_box_skips_relayout_and_paints() {
     let dom = DomHandle::new(
         "<!doctype html><style>body{margin:0}iframe{border:0;display:block}</style><iframe width=20 height=10></iframe>",

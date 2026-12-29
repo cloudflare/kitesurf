@@ -361,7 +361,8 @@ impl<'a> SvgShape<'a> {
 pub(crate) struct WaveRecordingSink<'a> {
     scene: &'a mut RecordingScene,
     doc: &'a WaveDoc,
-    in_srcdoc: bool,
+    /// How many `srcdoc` frames of this sink are inside each other.
+    srcdoc_depth: u8,
     transforms: smallvec::SmallVec<[Affine; 8]>,
     pending_layer_filter: Option<Arc<anyrender::Filter>>,
     part_stack: Vec<ActivePart>,
@@ -411,7 +412,7 @@ impl<'a> WaveRecordingSink<'a> {
         Self {
             scene,
             doc,
-            in_srcdoc: false,
+            srcdoc_depth: 0,
             transforms: smallvec::SmallVec::from_slice(&[Affine::IDENTITY]),
             pending_layer_filter: None,
             part_stack: Vec::new(),
@@ -790,9 +791,11 @@ impl<'a> WaveRecordingSink<'a> {
     }
 
     fn paint_srcdoc(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
-        // A srcdoc without a frame bitmap has no renderer of its own. Keep this fallback
-        // to one level so nested markup cannot recurse on the Wasm stack.
-        if self.in_srcdoc || !(rect.width > 0.0 && rect.height > 0.0) {
+        // A srcdoc without a frame bitmap has no renderer of its own. Each level parses and
+        // paints inside the paint of the one around it, all on the small Wasm stack.
+        const MAX_SRCDOC_DEPTH: u8 = 8;
+        let is_too_deep = self.srcdoc_depth >= MAX_SRCDOC_DEPTH;
+        if is_too_deep || !(rect.width > 0.0 && rect.height > 0.0) {
             return false;
         }
         let Some(html) = self.doc.attr(node, &html5ever::LocalName::from("srcdoc")) else {
@@ -813,7 +816,7 @@ impl<'a> WaveRecordingSink<'a> {
             self.current_transform() * Affine::translate((f64::from(rect.x), f64::from(rect.y)));
         self.push_clip(ClipShape::Rect(rect));
         let mut sink = WaveRecordingSink::new(self.scene, &child);
-        sink.in_srcdoc = true;
+        sink.srcdoc_depth = self.srcdoc_depth + 1;
         sink.frame = self.frame.filter(|_| self.filter_depths.is_empty());
         sink.transforms[0] = transform;
         builder.paint_document_with_resources(
@@ -2128,7 +2131,7 @@ impl PaintSink for WaveRecordingSink<'_> {
         // The parent frame already owns these drawing operations. Child node IDs belong
         // to a different document and could alias an unrelated node in the embedding page.
         let scene_part_emitted = match scene_part(part) {
-            Some(scene_part) if !self.in_srcdoc => {
+            Some(scene_part) if self.srcdoc_depth == 0 => {
                 self.scene.begin_part(u64::from(node.raw()), scene_part);
                 true
             }
