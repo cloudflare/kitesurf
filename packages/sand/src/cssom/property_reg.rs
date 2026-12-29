@@ -1308,9 +1308,8 @@ mod tests {
         assert!(parse_registry(imp, &limits).get("--x").is_none());
         let imp_initial = "@property --x { syntax: \"*\"; inherits: false; \
                            initial-value: 1px !important; }";
-        let reg = parse_registry(imp_initial, &limits)
-            .get("--x")
-            .expect("universal registration kept");
+        let registry = parse_registry(imp_initial, &limits);
+        let reg = registry.get("--x").expect("universal registration kept");
         assert_eq!(reg.initial_value, None);
     }
 
