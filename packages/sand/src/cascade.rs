@@ -5084,7 +5084,7 @@ mod tests {
         let emphasis = |node| ext_text(&styles, node, "text-emphasis-style");
         assert_eq!(emphasis(vertical).as_deref(), Some("sesame"));
         assert_eq!(emphasis(inherited).as_deref(), Some("sesame"));
-        assert_eq!(emphasis(own).as_deref(), Some("dot"));
+        assert_eq!(emphasis(own).as_deref(), Some("circle"));
     }
 
     #[test]
