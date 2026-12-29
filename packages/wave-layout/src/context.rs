@@ -945,153 +945,100 @@ impl ConstraintSpace {
             None
         }
     }
-    /// Whether `known` is these constraints as `without_position` (`place` false) or
-    /// `without_place` (true) leaves them. Mirrors both; a changed field needs changing here too.
-    fn matches_normalized(&self, known: &Self, place: bool) -> bool {
-        let hot = known.available
-            == LogicalSize {
-                block: self.normalized_block(),
-                ..self.available
-            }
-            && known.pct_inline == self.pct_inline
-            && known.pct_block == self.pct_block
-            && known.fixed_inline == self.fixed_inline
-            && known.fixed_block == self.fixed_block
-            && known.writing_mode == self.writing_mode
-            && known.cb_writing_mode == self.cb_writing_mode
-            && known.direction == self.direction
-            && known.is_new_bfc == self.is_new_bfc
-            && known.quirks_mode == self.quirks_mode
-            && known.top_strut == self.normalized_top_strut(place)
-            && known.abs_block_y == 0.0
-            && known.bfc_inline_offset == self.bfc_inline_offset
-            && known.bfc_container_inline == self.bfc_container_inline
-            && known.used_inline == self.used_inline
-            && known.used_block == self.used_block
-            && known.keep_inline_band == self.normalized_band(place)
-            && known.definite_block == self.definite_block
-            && known.stretch_collapses == self.stretch_collapses
-            && known.quirk_pct_block == self.quirk_pct_block
-            && known.pct_block_from_cell == self.pct_block_from_cell
-            && known.empties_scrollers == self.empties_scrollers
-            && known.orthogonal == self.orthogonal
-            && known.ignore_preferred_inline == self.ignore_preferred_inline
-            && known.keep_inline_extent == self.normalized_extent(place)
-            && known.grown_box == self.grown_box
-            && known.content_sized == self.content_sized;
-        if !hot {
-            return false;
-        }
-        if self.rare.is_none() && known.rare.is_none() {
-            return true;
-        }
-        known.fragmentainer_block_size == self.fragmentainer_block_size
-            && known.fragmentainer_offset == self.normalized_offset()
-            && known.span_inline == self.span_inline
-            && known.border_override == self.border_override
-            && known.replaced_block == self.replaced_block
-            && known.annotation_space == self.annotation_space
-            && known.trim_start == self.trim_start
-            && known.trim_end == self.trim_end
-            && known.tab_origin == self.tab_origin
-            && known.ruby_keeps_space == self.ruby_keeps_space
-            && known.ruby_under == self.ruby_under
-            && known.ruby_ends_line == self.ruby_ends_line
-            && known.ruby_extra == self.ruby_extra
-            && known.ruby_grows == self.ruby_grows
-            && known.subgrid_cols == self.subgrid_cols
-            && known.subgrid_rows == self.subgrid_rows
-            && known.subgrid_gaps == self.subgrid_gaps
-    }
-    /// equal fingerprints; a collision only costs a comparison.
-    fn shared_hash(&self, place: bool) -> u64 {
+    /// Fingerprint of a space in the form `without_position` or `without_place` gives it. Equal
+    /// spaces have equal fingerprints; a collision only costs a comparison.
+    fn shared_hash(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |bits: u64| {
-            hash = (hash.rotate_left(11) ^ bits).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        };
-        mix(canonical_f32_bits(self.available.inline));
-        let uses_block = self.definite_block
-            || self.quirks_mode
-            || self.writing_mode.is_vertical()
-            || self.orthogonal
-            || self.pct_block.is_some()
-            || self.fixed_block.is_some()
-            || self.replaced_block.is_some()
-            || self.content_sized.is_some();
-        let block = if uses_block {
-            self.available.block
-        } else {
-            0.0
-        };
-        mix(canonical_f32_bits(block));
-        for value in [
-            self.pct_inline,
-            self.pct_block,
-            self.fixed_inline,
-            self.fixed_block,
-            self.used_inline,
-            self.used_block,
-        ] {
-            mix(value.map_or(0, |value| canonical_f32_bits(value) | 1));
-        }
-        let offset = self.normalized_offset();
-        let extent = self.normalized_extent(place);
-        mix(canonical_f32_bits(offset));
-        mix(u64::from(self.writing_mode as u8)
-            | (u64::from(self.cb_writing_mode as u8) << 8)
-            | (u64::from(self.direction as u8) << 16));
-        let strut = self.normalized_top_strut(place);
-        mix(canonical_f32_bits(strut.positive));
-        mix(canonical_f32_bits(strut.negative));
-        mix(canonical_f32_bits(strut.quirky));
-        mix(u64::from(strut.ignores_quirky));
-        mix(canonical_f32_bits(self.bfc_inline_offset));
-        mix(canonical_f32_bits(self.bfc_container_inline));
-        let (top, bottom) = self.normalized_band(place);
-        mix(canonical_f32_bits(top));
-        mix(canonical_f32_bits(bottom));
-        mix(extent.map_or(0, |(top, bottom)| {
-            canonical_f32_bits(top).wrapping_add(canonical_f32_bits(bottom).rotate_left(17)) | 1
-        }));
-        mix(u64::from(self.definite_block)
-            | (u64::from(self.quirks_mode) << 1)
-            | (u64::from(self.is_new_bfc) << 2)
-            | (u64::from(self.orthogonal) << 3)
-            | (u64::from(self.quirk_pct_block) << 4)
-            | (u64::from(self.pct_block_from_cell) << 5)
-            | (u64::from(self.empties_scrollers) << 6)
-            | (u64::from(self.ignore_preferred_inline) << 7)
-            | (u64::from(self.stretch_collapses.0) << 10)
-            | (u64::from(self.stretch_collapses.1) << 11));
-        for value in [
-            self.span_inline,
-            self.replaced_block,
-            self.fragmentainer_block_size,
-        ] {
-            mix(value.map_or(0, |value| canonical_f32_bits(value) | 1));
-        }
-        mix(match self.border_override {
-            Some(border) => border
-                .iter()
-                .fold(1u64, |hash, value| hash ^ canonical_f32_bits(*value)),
-            None => 0,
-        });
-        mix(u64::from(self.content_sized.is_some())
-            | (u64::from(self.grown_box.is_some()) << 1)
-            | (u64::from(self.subgrid_cols.is_some()) << 2)
-            | (u64::from(self.subgrid_rows.is_some()) << 3)
-            | (u64::from(self.subgrid_gaps.is_some()) << 4));
-        mix(canonical_f32_bits(self.annotation_space)
-            ^ canonical_f32_bits(self.tab_origin).rotate_left(13)
-            ^ canonical_f32_bits(self.ruby_extra).rotate_left(29));
-        mix(u64::from(self.trim_start)
-            | (u64::from(self.trim_end) << 1)
-            | (u64::from(self.ruby_keeps_space) << 2)
-            | (u64::from(self.ruby_under.unwrap_or(false)) << 3)
-            | (u64::from(self.ruby_ends_line) << 4)
-            | (u64::from(self.ruby_grows.0) << 5)
-            | (u64::from(self.ruby_grows.1) << 6)
-            | (u64::from(self.ruby_under.is_some()) << 7));
+        mix_word(
+            &mut hash,
+            canonical_f32_bits(self.available.inline)
+                | canonical_f32_bits(self.available.block) << 32,
+        );
+        mix_word(&mut hash, option_pair(self.pct_inline, self.pct_block));
+        mix_word(&mut hash, option_pair(self.fixed_inline, self.fixed_block));
+        mix_word(&mut hash, option_pair(self.used_inline, self.used_block));
+        mix_word(
+            &mut hash,
+            u64::from(self.writing_mode as u8)
+                | u64::from(self.cb_writing_mode as u8) << 8
+                | u64::from(self.direction as u8) << 16
+                | u64::from(self.definite_block) << 24
+                | u64::from(self.quirks_mode) << 25
+                | u64::from(self.is_new_bfc) << 26
+                | u64::from(self.orthogonal) << 27
+                | u64::from(self.quirk_pct_block) << 28
+                | u64::from(self.pct_block_from_cell) << 29
+                | u64::from(self.empties_scrollers) << 30
+                | u64::from(self.ignore_preferred_inline) << 31
+                | u64::from(self.stretch_collapses.0) << 32
+                | u64::from(self.stretch_collapses.1) << 33
+                | u64::from(self.content_sized.is_some()) << 34
+                | u64::from(self.grown_box.is_some()) << 35
+                | u64::from(self.subgrid_cols.is_some()) << 36
+                | u64::from(self.subgrid_rows.is_some()) << 37
+                | u64::from(self.subgrid_gaps.is_some()) << 38,
+        );
+        mix_word(
+            &mut hash,
+            canonical_f32_bits(self.top_strut.positive)
+                ^ canonical_f32_bits(self.top_strut.negative).rotate_left(21)
+                ^ canonical_f32_bits(self.top_strut.quirky).rotate_left(42)
+                ^ u64::from(self.top_strut.ignores_quirky).rotate_left(63),
+        );
+        mix_word(
+            &mut hash,
+            canonical_f32_bits(self.bfc_inline_offset)
+                ^ canonical_f32_bits(self.bfc_container_inline).rotate_left(32),
+        );
+        mix_word(
+            &mut hash,
+            canonical_f32_bits(self.keep_inline_band.0)
+                ^ canonical_f32_bits(self.keep_inline_band.1).rotate_left(32),
+        );
+        mix_word(
+            &mut hash,
+            option_pair(
+                self.keep_inline_extent.map(|extent| extent.0),
+                self.keep_inline_extent.map(|extent| extent.1),
+            ),
+        );
+        mix_word(
+            &mut hash,
+            option_pair(self.span_inline, self.replaced_block),
+        );
+        mix_word(
+            &mut hash,
+            option_pair(
+                self.fragmentainer_block_size,
+                Some(self.fragmentainer_offset),
+            ),
+        );
+        mix_word(
+            &mut hash,
+            match self.border_override {
+                Some(border) => border
+                    .iter()
+                    .fold(1u64, |hash, value| hash ^ canonical_f32_bits(*value)),
+                None => 0,
+            },
+        );
+        mix_word(
+            &mut hash,
+            canonical_f32_bits(self.annotation_space)
+                ^ canonical_f32_bits(self.tab_origin).rotate_left(13)
+                ^ canonical_f32_bits(self.ruby_extra).rotate_left(29),
+        );
+        mix_word(
+            &mut hash,
+            u64::from(self.trim_start)
+                | u64::from(self.trim_end) << 1
+                | u64::from(self.ruby_keeps_space) << 2
+                | u64::from(self.ruby_under.is_some()) << 3
+                | u64::from(self.ruby_under.unwrap_or(false)) << 4
+                | u64::from(self.ruby_ends_line) << 5
+                | u64::from(self.ruby_grows.0) << 6
+                | u64::from(self.ruby_grows.1) << 7,
+        );
         hash
     }
     fn write_common_constraints(&self, hasher: &mut KeyHasher, heights: OuterHeights) {
@@ -1106,33 +1053,37 @@ impl ConstraintSpace {
         hasher.write_option_f32(self.pct_inline);
         hasher.write_option_f32(self.fixed_inline);
         hasher.write_option_f32(self.fixed_block);
-        hasher.write_u64(self.writing_mode as u64);
-        hasher.write_u64(self.cb_writing_mode as u64);
-        hasher.write_u64(self.direction as u64);
-        hasher.write_bool(self.is_new_bfc);
-        hasher.write_bool(self.quirks_mode);
-        hasher.write_bool(self.stretch_collapses.0);
-        hasher.write_bool(self.stretch_collapses.1);
-        hasher.write_bool(self.pct_block_from_cell);
-        hasher.write_bool(self.empties_scrollers);
-        hasher.write_bool(self.orthogonal);
-        hasher.write_bool(self.ignore_preferred_inline);
+        hasher.write_u64(
+            u64::from(self.writing_mode as u8)
+                | u64::from(self.cb_writing_mode as u8) << 8
+                | u64::from(self.direction as u8) << 16
+                | u64::from(self.is_new_bfc) << 24
+                | u64::from(self.quirks_mode) << 25
+                | u64::from(self.stretch_collapses.0) << 26
+                | u64::from(self.stretch_collapses.1) << 27
+                | u64::from(self.pct_block_from_cell) << 28
+                | u64::from(self.empties_scrollers) << 29
+                | u64::from(self.orthogonal) << 30
+                | u64::from(self.ignore_preferred_inline) << 31
+                | u64::from(self.content_sized.is_some()) << 32
+                | u64::from(self.grown_box.is_some()) << 33,
+        );
         hasher.write_f32(self.bfc_inline_offset);
         hasher.write_f32(self.bfc_container_inline);
         hasher.write_option_f32(self.span_inline);
         hasher.write_option_f32(self.replaced_block);
-        hasher.write_bool(self.content_sized.is_some());
-        hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
-        hasher.write_bool(self.trim_start);
-        hasher.write_bool(self.trim_end);
         hasher.write_f32(self.tab_origin);
-        hasher.write_bool(self.ruby_keeps_space);
-        hasher.write_u64(self.ruby_under.map_or(2, u64::from));
-        hasher.write_bool(self.ruby_ends_line);
         hasher.write_f32(self.ruby_extra);
-        hasher.write_bool(self.ruby_grows.0);
-        hasher.write_bool(self.ruby_grows.1);
+        hasher.write_u64(
+            u64::from(self.trim_start)
+                | u64::from(self.trim_end) << 1
+                | u64::from(self.ruby_keeps_space) << 2
+                | u64::from(self.ruby_under.map_or(2, u64::from)) << 3
+                | u64::from(self.ruby_ends_line) << 5
+                | u64::from(self.ruby_grows.0) << 6
+                | u64::from(self.ruby_grows.1) << 7,
+        );
     }
     /// Whether an inline block at `abs_block_y` must keep its shaped lines.
     pub fn keeps_inline_block(&self, abs_block_y: f32, block_size: f32) -> bool {
@@ -1308,6 +1259,16 @@ fn canonical_f32_bits(value: f32) -> u64 {
     u64::from(value.to_bits())
 }
 
+fn mix_word(hash: &mut u64, bits: u64) {
+    *hash = (hash.rotate_left(11) ^ bits).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+}
+
+/// Two optional constraint floats in one word: an absent one is zero, a present one has bit 0 set.
+fn option_pair(a: Option<f32>, b: Option<f32>) -> u64 {
+    let bits = |value: Option<f32>| value.map_or(0, |value| canonical_f32_bits(value) | 1);
+    bits(a) | bits(b) << 32
+}
+
 /// Distinct constraints one table shares. A page with more than this has more to save by keeping
 /// its memory than by sharing every one.
 const MAX_SHARED_SPACES: usize = 256;
@@ -1322,25 +1283,27 @@ pub(crate) struct SharedSpaces {
 }
 
 impl SharedSpaces {
-    /// Share `space` without the fields that only say where its box is, without copying it first.
+    /// Share `space` without the fields that only say where its box is.
     pub(crate) fn share_without_position(
         &mut self,
         space: &ConstraintSpace,
     ) -> Rc<ConstraintSpace> {
-        let hash = space.shared_hash(false);
-        if let Some(known) = self.find(hash, |known| space.matches_normalized(known, false)) {
+        let normalized = space.without_position();
+        let hash = normalized.shared_hash();
+        if let Some(known) = self.find(hash, |known| *known == normalized) {
             return known;
         }
-        self.insert(hash, Rc::new(space.without_position()))
+        self.insert(hash, Rc::new(normalized))
     }
 
-    /// Share `space` as far as the size of its box can depend on it, without copying it first.
+    /// Share `space` as far as the size of its box can depend on it.
     pub(crate) fn share_without_place(&mut self, space: &ConstraintSpace) -> Rc<ConstraintSpace> {
-        let hash = space.shared_hash(true);
-        if let Some(known) = self.find(hash, |known| space.matches_normalized(known, true)) {
+        let normalized = space.without_place();
+        let hash = normalized.shared_hash();
+        if let Some(known) = self.find(hash, |known| *known == normalized) {
             return known;
         }
-        self.insert(hash, Rc::new(space.without_place()))
+        self.insert(hash, Rc::new(normalized))
     }
 
     fn find(
@@ -1785,18 +1748,24 @@ mod tests {
         })));
         let positioned = base.without_position();
         let placed = base.without_place();
-        assert!(base.matches_normalized(&positioned, false));
-        assert!(base.matches_normalized(&placed, true));
+        assert_eq!(base.without_position(), positioned);
+        assert_eq!(base.without_place(), placed);
         let mut shifted = base.clone();
         shifted.abs_block_y = 90.0;
         shifted.set_fragmentainer_offset(11.0);
-        assert!(shifted.matches_normalized(&positioned, false));
-        assert_eq!(shifted.shared_hash(false), base.shared_hash(false));
+        assert_eq!(shifted.without_position(), positioned);
+        assert_eq!(
+            shifted.without_position().shared_hash(),
+            base.without_position().shared_hash()
+        );
         let mut wider = base.clone();
         wider.available.inline = 801.0;
-        assert!(!wider.matches_normalized(&positioned, false));
-        assert!(!wider.matches_normalized(&placed, true));
-        assert_ne!(wider.shared_hash(false), base.shared_hash(false));
+        assert_ne!(wider.without_position(), positioned);
+        assert_ne!(wider.without_place(), placed);
+        assert_ne!(
+            wider.without_position().shared_hash(),
+            base.without_position().shared_hash()
+        );
         let mut shared = SharedSpaces::default();
         let first = shared.share_without_position(&base);
         let again = shared.share_without_position(&shifted);
@@ -1985,7 +1954,7 @@ mod tests {
         let mut right = base.clone();
         right.set_trim_start(true);
         assert_eq!(left, right);
-        assert_eq!(left.shared_hash(false), right.shared_hash(false));
+        assert_eq!(left.shared_hash(), right.shared_hash());
         assert_eq!(left.cache_key(7), right.cache_key(7));
         assert_eq!(left.constraint_hash(), right.constraint_hash());
 
@@ -2002,15 +1971,15 @@ mod tests {
             other.rare.as_ref().unwrap()
         ));
         assert_ne!(left, other);
-        assert_ne!(left.shared_hash(false), other.shared_hash(false));
+        assert_ne!(left.shared_hash(), other.shared_hash());
 
         assert_ne!(base, left);
-        assert_ne!(base.shared_hash(false), left.shared_hash(false));
+        assert_ne!(base.shared_hash(), left.shared_hash());
         assert_ne!(base.cache_key(0), left.cache_key(0));
         left.set_trim_start(false);
         assert!(left.rare.is_none());
         assert_eq!(left, base);
-        assert_eq!(left.shared_hash(false), base.shared_hash(false));
+        assert_eq!(left.shared_hash(), base.shared_hash());
         assert_eq!(left.cache_key(0), base.cache_key(0));
     }
 }

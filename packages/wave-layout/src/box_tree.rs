@@ -645,6 +645,7 @@ impl BoxTree {
         // Not `clear`, which keeps the capacity of the first build: every later restyle would
         // then sweep a map as large as the page instead of the styles it touched.
         self.computed_style_ids = FxHashMap::default();
+        crate::style_extract::clear_extract_cache();
     }
 
     /// Look up a cached inline text override for `base`.

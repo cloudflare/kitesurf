@@ -3003,7 +3003,10 @@ fn pe([top, right, bottom, left]: E4) -> PhysicalEdges { PhysicalEdges { top, ri
 #[rustfmt::skip]
 pub(crate) fn edges(values: E4) -> E4 { values.map(|v| v.max(0.0)) }
 #[rustfmt::skip]
-pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding().map(|v| v.resolve(basis).max(0.0)) }
+pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 {
+    let Some(rare) = style.rare.as_deref() else { return [0.0; 4]; };
+    rare.padding.map(|v| v.resolve(basis).max(0.0))
+}
 #[rustfmt::skip]
 pub(crate) fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
 #[rustfmt::skip]

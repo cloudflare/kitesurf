@@ -430,8 +430,8 @@ impl Sides {
 }
 
 /// How far the em box of a font reaches over and under its baseline, at most as far as the
-/// font's own ascent and descent. The central baseline is
-/// halfway, so there the two halves need no rounding.
+/// font's own ascent and descent. The central baseline is halfway, so the two halves need no
+/// rounding. The answer is kept for the face data it came from, because lines ask for it per run.
 pub(super) fn em_box(
     fonts: &wave_text::fonts::FontRegistry,
     font: wave_text::fonts::FontId,
@@ -441,9 +441,41 @@ pub(super) fn em_box(
     if central {
         return (size * 0.5, size * 0.5);
     }
+    let key = em_box_key(fonts, font, size);
+    let (known, answer) = EM_BOX.with(Cell::get);
+    if key[0] != 0 && known == key {
+        return answer;
+    }
     let (over, under) = fonts.em_box(font, size);
     let metrics = super::inline::rounded_metrics(fonts, Some(font), size);
-    (over.min(metrics.ascent), under.min(metrics.descent))
+    let answer = (over.min(metrics.ascent), under.min(metrics.descent));
+    if key[0] != 0 {
+        EM_BOX.with(|cell| cell.set((key, answer)));
+    }
+    answer
+}
+
+thread_local! {
+    /// What the last em box answer depended on, and that answer.
+    static EM_BOX: Cell<([u64; 5], (f32, f32))> = const { Cell::new(([0; 5], (0.0, 0.0))) };
+}
+
+/// What an em box answer depends on, or zeros when the font is not registered.
+fn em_box_key(
+    fonts: &wave_text::fonts::FontRegistry,
+    font: wave_text::fonts::FontId,
+    size: f32,
+) -> [u64; 5] {
+    let Some((data, face)) = fonts.font_data(font) else {
+        return [0; 5];
+    };
+    [
+        fonts as *const _ as usize as u64,
+        data.as_ptr() as usize as u64,
+        data.len() as u64 | u64::from(face) << 32,
+        u64::from(font.index()) | u64::from(size.to_bits()) << 32,
+        u64::from(fonts.generation()) << 32 | fonts.len() as u64,
+    ]
 }
 
 /// Em box of a laid out box: the tallest text em box and the tallest atomic box around the
@@ -1024,5 +1056,36 @@ fn synthesize_empty_base_line(
             start: line_start,
             len: line_len,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::em_box;
+    use wave_text::fonts::{FontId, FontRegistry};
+
+    fn registry() -> FontRegistry {
+        let path = format!(
+            "{}/../engine/public/fonts/Arimo.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(&path)
+            .or_else(|_| std::fs::read("packages/engine/public/fonts/Arimo.ttf"))
+            .expect("font file");
+        let mut fonts = FontRegistry::new();
+        fonts
+            .register_font_bytes(bytes, Some("Arimo"), Vec::new())
+            .expect("font registers");
+        fonts
+    }
+
+    #[test]
+    fn em_box_memo_keeps_other_sizes_and_baselines_apart() {
+        let fonts = registry();
+        let font = FontId::from_index(0).expect("face");
+        let small = em_box(&fonts, font, 16.0, false);
+        assert_eq!(small, em_box(&fonts, font, 16.0, false));
+        assert_ne!(small, em_box(&fonts, font, 32.0, false));
+        assert_ne!(small, em_box(&fonts, font, 16.0, true));
     }
 }

@@ -1538,23 +1538,22 @@ impl BoxStyle {
 
     /// Hash of every field that decides which font a piece of text gets.
     pub fn font_choice_key(&self) -> u64 {
-        use wave_text::font_choice::fnv1a;
         let (slant, degrees) = match self.font_style {
-            FontStyle::Normal => (0, 0.0),
+            FontStyle::Normal => (0u64, 0.0f32),
             FontStyle::Italic => (1, 0.0),
             FontStyle::Oblique(degrees) => (2, degrees),
         };
-        let mut key = fnv1a(
-            0xcbf2_9ce4_8422_2325,
-            [slant, self.generic_family as u8].into_iter(),
-        );
-        for value in [degrees, self.font_weight, self.font_stretch()] {
-            key = fnv1a(key, value.to_bits().to_le_bytes().into_iter());
+        let mut key =
+            0xcbf2_9ce4_8422_2325u64 ^ (slant | u64::from(self.generic_family as u8) << 8);
+        for word in [
+            u64::from(degrees.to_bits()),
+            u64::from(self.font_weight.to_bits()),
+            u64::from(self.font_stretch().to_bits()),
+            self.font_families.families_hash(),
+        ] {
+            key = (key ^ word).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        fnv1a(
-            key,
-            self.font_families.families_hash().to_le_bytes().into_iter(),
-        )
+        key
     }
 
     rare_flags! {
@@ -2367,8 +2366,110 @@ pub(crate) fn is_relative_inline(cv: &ComputedValues) -> bool {
     cv.get_box().position == PositionProperty::Relative && is_inline(cv)
 }
 
-/// Extract concrete layout style values from a Stylo computed style.
+/// Slots of the extracted-style memo. A page has a few hundred distinct styles, so a direct-mapped
+/// table this size holds them and a miss only costs one extraction.
+const EXTRACT_SLOTS: usize = 512;
+
+/// One extracted style and the computed style its key names. The entry keeps the computed style
+/// alive, so no other style can take the addresses of its structs while it is here.
+struct ExtractSlot {
+    key: StyleKey,
+    _held: ComputedValues,
+    style: BoxStyle,
+}
+
+thread_local! {
+    static EXTRACTED: RefCell<Vec<Option<Box<ExtractSlot>>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXTRACTIONS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Drop the extracted styles, so they do not keep style structs alive that the page let go of.
+pub(crate) fn clear_extract_cache() {
+    EXTRACTED.with(|cache| cache.borrow_mut().clear());
+}
+
+/// The address of every Stylo style struct that extraction reads, plus the flags. Two computed
+/// styles with the same addresses extract to equal box styles.
+type StyleKey = [usize; 24];
+
+fn style_key(cv: &ComputedValues) -> StyleKey {
+    [
+        cv.get_background() as *const _ as usize,
+        cv.get_border() as *const _ as usize,
+        cv.get_box() as *const _ as usize,
+        cv.get_column() as *const _ as usize,
+        cv.get_counters() as *const _ as usize,
+        cv.get_effects() as *const _ as usize,
+        cv.get_font() as *const _ as usize,
+        cv.get_inherited_box() as *const _ as usize,
+        cv.get_inherited_svg() as *const _ as usize,
+        cv.get_inherited_table() as *const _ as usize,
+        cv.get_inherited_text() as *const _ as usize,
+        cv.get_inherited_ui() as *const _ as usize,
+        cv.get_list() as *const _ as usize,
+        cv.get_margin() as *const _ as usize,
+        cv.get_outline() as *const _ as usize,
+        cv.get_padding() as *const _ as usize,
+        cv.get_page() as *const _ as usize,
+        cv.get_position() as *const _ as usize,
+        cv.get_svg() as *const _ as usize,
+        cv.get_table() as *const _ as usize,
+        cv.get_text() as *const _ as usize,
+        cv.get_ui() as *const _ as usize,
+        cv.get_xul() as *const _ as usize,
+        cv.flags.bits() as usize,
+    ]
+}
+
+fn slot_of(key: &StyleKey) -> usize {
+    let hash = key.iter().fold(0u64, |hash, &part| {
+        (hash.rotate_left(11) ^ part as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    });
+    (hash >> 32) as usize & (EXTRACT_SLOTS - 1)
+}
+
+fn cached_style(key: &StyleKey) -> Option<BoxStyle> {
+    EXTRACTED.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(slot_of(key))?.as_ref()?;
+        (slot.key == *key).then(|| slot.style.clone())
+    })
+}
+
+fn cache_style(key: StyleKey, cv: &ComputedValues, style: &BoxStyle) {
+    EXTRACTED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.resize_with(EXTRACT_SLOTS, || None);
+        }
+        cache[slot_of(&key)] = Some(Box::new(ExtractSlot {
+            key,
+            _held: cv.clone(),
+            style: style.clone(),
+        }));
+    });
+}
+
+/// The box style of a computed style, reusing the last extraction of the same style structs.
 pub fn extract_box_style(cv: &ComputedValues) -> BoxStyle {
+    let key = style_key(cv);
+    if let Some(known) = cached_style(&key) {
+        return known;
+    }
+    #[cfg(test)]
+    EXTRACTIONS.with(|count| count.set(count.get() + 1));
+    let style = extract_box_style_uncached(cv);
+    cache_style(key, cv, &style);
+    style
+}
+
+/// Extract concrete layout style values from a Stylo computed style.
+#[inline(never)]
+fn extract_box_style_uncached(cv: &ComputedValues) -> BoxStyle {
     let box_style = cv.get_box();
     let display = display_mode(box_style.display);
     let pos = cv.get_position();
@@ -5370,5 +5471,61 @@ mod tests {
         assert_eq!(first.hash64(), same.hash64());
         assert_ne!(first, other);
         assert_ne!(first.hash64(), other.hash64());
+    }
+
+    /// A style and its memo key from one document.
+    fn style_and_key(declarations: &str) -> (BoxStyle, StyleKey) {
+        TEST_CALCS.with(|store| {
+            let _calcs = store.enter();
+            let mut doc = Document::new();
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let attr = LocalName::from("style");
+            doc.set_attr(div, attr, NamespaceId::None, None, declarations);
+            doc.append_child(doc.root(), div);
+            doc.resolve_styles();
+            let computed = doc.computed_style(div).expect("computed style");
+            (extract_box_style(&computed), style_key(&computed))
+        })
+    }
+
+    #[test]
+    fn a_style_that_differs_in_one_field_gets_another_key_and_style() {
+        let base_declarations = "padding: 1px; opacity: 0.5; min-width: 3px";
+        let (base, base_key) = style_and_key(base_declarations);
+        for declarations in [
+            "padding: 1px; opacity: 0.5; min-width: 4px",
+            "padding: 1px; opacity: 0.25; min-width: 3px",
+            "padding: 2px; opacity: 0.5; min-width: 3px",
+            "padding: 1px; opacity: 0.5; min-width: 3px; border: 2px solid",
+            "padding: 1px; opacity: 0.5; min-width: 3px; display: flex",
+            "padding: 1px; opacity: 0.5; min-width: 3px; content: 'x'",
+            "padding: 1px; opacity: 0.5; min-width: 3px; z-index: 2",
+            "padding: 1px; opacity: 0.5; min-width: 3px; font-size: 20px",
+            "padding: 1px; opacity: 0.5; min-width: 3px; visibility: hidden",
+        ] {
+            let (other, other_key) = style_and_key(declarations);
+            assert_ne!(base_key, other_key, "{declarations} kept the key");
+            assert_ne!(base, other, "{declarations} kept the style");
+        }
+    }
+
+    #[test]
+    fn a_second_extraction_of_one_style_reads_no_fields() {
+        TEST_CALCS.with(|store| {
+            let _calcs = store.enter();
+            let mut doc = Document::new();
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            let attr = LocalName::from("style");
+            let declarations = "padding: 2px; opacity: 0.5";
+            doc.set_attr(div, attr, NamespaceId::None, None, declarations);
+            doc.append_child(doc.root(), div);
+            doc.resolve_styles();
+            let computed = doc.computed_style(div).expect("computed style");
+            let first = extract_box_style(&computed);
+            let extracted = EXTRACTIONS.with(|count| count.get());
+            let again = extract_box_style(&computed);
+            assert_eq!(first, again);
+            assert_eq!(EXTRACTIONS.with(|count| count.get()), extracted);
+        });
     }
 }
