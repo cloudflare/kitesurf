@@ -87,54 +87,76 @@ pub(crate) fn closure_parts(vm: &Vm, callee: ObjectId) -> Option<(u32, ChunkId, 
 #[inline(never)]
 pub(super) fn push_bound_args(
     vm: &mut Vm,
-    index: u32,
+    callee: ObjectId,
     caller_base: usize,
     a: u8,
     argc: u8,
     resume_pc: u32,
 ) -> PackedResume {
-    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
+    let Some(&[payload, word]) = vm.heap.cells.get(callee.raw() as usize + 1) else {
         return PackedResume::NONE;
     };
-    let Some(target_id) = data.env else {
-        return PackedResume::NONE;
-    };
-    let Some(own) = data
-        .upvalues
-        .small_len()
-        .and_then(|len| len.checked_sub(BOUND_CELLS))
-    else {
-        return PackedResume::NONE;
-    };
-    if own == 0 || own > 2 {
-        return PackedResume::NONE;
-    }
-    let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
-    let (this_raw, c0_raw, c1_raw) = match (own, upvalues) {
-        (1, [_, this_cell, _, c0]) => (this_cell.raw(), c0.raw(), None),
-        (2, [_, this_cell, _, c0, c1]) => (this_cell.raw(), c0.raw(), Some(c1.raw())),
-        _ => return PackedResume::NONE,
-    };
-    let this = match data.home {
-        Some(object) => Value::from_object(object),
-        None => {
-            let Some(upval) = vm.heap.upvalues.get_raw(this_raw) else {
-                return PackedResume::NONE;
-            };
-            upval.value()
+    let index = payload as u32;
+    let marks = word as u16;
+    let (target_id, own, this, b0, b1) = if marks & crate::heap::FLAG_INLINE_UPVALS != 0 {
+        let Some(target_id) = ObjectId::from_raw(index) else {
+            return PackedResume::NONE;
+        };
+        let Some(&[this_bits, b0_bits]) = vm.heap.cells.get(callee.raw() as usize + 2) else {
+            return PackedResume::NONE;
+        };
+        (
+            target_id,
+            1,
+            Value(this_bits),
+            Value(b0_bits),
+            Value::UNDEFINED,
+        )
+    } else {
+        let Some(data) = vm.heap.closures.get_raw(index).copied() else {
+            return PackedResume::NONE;
+        };
+        let Some(target_id) = data.env else {
+            return PackedResume::NONE;
+        };
+        let Some(own) = data
+            .upvalues
+            .small_len()
+            .and_then(|len| len.checked_sub(BOUND_CELLS))
+        else {
+            return PackedResume::NONE;
+        };
+        if own == 0 || own > 2 {
+            return PackedResume::NONE;
         }
-    };
-    let Some(b0) = vm.heap.upvalues.get_raw(c0_raw).map(|u| u.value()) else {
-        return PackedResume::NONE;
-    };
-    let b1 = match c1_raw {
-        Some(c1_raw) => {
-            let Some(b1) = vm.heap.upvalues.get_raw(c1_raw).map(|u| u.value()) else {
-                return PackedResume::NONE;
-            };
-            b1
-        }
-        None => Value::UNDEFINED,
+        let upvalues = vm.heap.upval_lists.slice_small(data.upvalues);
+        let (this_raw, c0_raw, c1_raw) = match (own, upvalues) {
+            (1, [_, this_cell, _, c0]) => (this_cell.raw(), c0.raw(), None),
+            (2, [_, this_cell, _, c0, c1]) => (this_cell.raw(), c0.raw(), Some(c1.raw())),
+            _ => return PackedResume::NONE,
+        };
+        let this = match data.home {
+            Some(object) => Value::from_object(object),
+            None => {
+                let Some(upval) = vm.heap.upvalues.get_raw(this_raw) else {
+                    return PackedResume::NONE;
+                };
+                upval.value()
+            }
+        };
+        let Some(b0) = vm.heap.upvalues.get_raw(c0_raw).map(|u| u.value()) else {
+            return PackedResume::NONE;
+        };
+        let b1 = match c1_raw {
+            Some(c1_raw) => {
+                let Some(b1) = vm.heap.upvalues.get_raw(c1_raw).map(|u| u.value()) else {
+                    return PackedResume::NONE;
+                };
+                b1
+            }
+            None => Value::UNDEFINED,
+        };
+        (target_id, own, this, b0, b1)
     };
     let Some((target, this)) = resolve_bound_callee(vm, target_id, this) else {
         return PackedResume::NONE;

@@ -35,8 +35,8 @@ pub(crate) const FLAG_VAR_OBJECT: u16 = 1 << 11;
 /// Header flag on `ObjectKind::Array`: `elements` is shared with `payload`'s owner array.
 /// Every write must copy the buffer, clear this bit and zero `payload` before mutating.
 pub(crate) const FLAG_SHARED_ELEMENTS: u16 = 1 << 12;
-/// Header flag on `ObjectKind::Closure`: low 32 bits of `payload` hold `UpvalListId` directly.
-/// Only set when `env` and `home` are `None` and `FLAG_BOUND` is clear; spills on mutation.
+/// Header flag on `ObjectKind::Closure`: `payload` bits hold `UpvalListId`, or with `FLAG_BOUND`
+/// a target `ObjectId` and `[this, arg0]` in granule +2; `inline_cap = 0` keeps writes off it.
 pub(crate) const FLAG_INLINE_UPVALS: u16 = 1 << 13;
 /// Header flag on `ObjectKind::NativeFn`: `payload` low 32 bits hold a promise `ObjectId`
 /// directly (no `NativeSlots` arena slot), armed while the promise has `uses == 0`.
@@ -373,5 +373,64 @@ impl super::Heap {
         header.payload = payload;
         header.aux_u32 = aux_u32;
         self.alloc_object(super::SlabClass::Class0, header)
+    }
+
+    /// Allocates an inline bound closure (`Class1` cell, `inline_cap = 0`) from `free_heads[1]`.
+    /// Callers must keep `proto`, `target`, `this`, and `arg0` rooted across the cold fallback.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_inline_bound_fast(
+        &mut self,
+        proto: Option<ObjectId>,
+        payload: u64,
+        flags: u16,
+        length: u32,
+        this_val: crate::value::Value,
+        arg0: crate::value::Value,
+    ) -> ObjectId {
+        let head = self.free_heads[1];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1, g2]) = self.cells.get_mut(head as usize..head as usize + 3)
+        {
+            let proto_raw = proto.map_or(0, ObjectId::raw);
+            let word0 = u64::from(ShapeId::EMPTY.0) | (u64::from(proto_raw) << 32);
+            let word3 = u64::from(flags)
+                | (u64::from(ObjectKind::Closure.as_u8()) << 16)
+                | (u64::from(length) << 32);
+            self.free_heads[1] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [payload, word3];
+            *g2 = [this_val.to_bits(), arg0.to_bits()];
+            self.live_bytes += super::SlabClass::Class1.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[1] = self.allocs_since_gc[1].saturating_add(1);
+            return id;
+        }
+        self.alloc_inline_bound_slow(proto, payload, flags, length, this_val, arg0)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_inline_bound_slow(
+        &mut self,
+        proto: Option<ObjectId>,
+        payload: u64,
+        flags: u16,
+        length: u32,
+        this_val: crate::value::Value,
+        arg0: crate::value::Value,
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(ObjectKind::Closure);
+        header.proto = proto;
+        header.payload = payload;
+        header.flags = flags;
+        header.aux_u32 = length;
+        let id = self.alloc_object(super::SlabClass::Class1, header);
+        if let Some([_, g1, g2]) = self.cells.get_mut(id.raw() as usize..id.raw() as usize + 3) {
+            g1[1] &= !(0xFFu64 << 24);
+            *g2 = [this_val.to_bits(), arg0.to_bits()];
+        }
+        id
     }
 }

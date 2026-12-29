@@ -148,6 +148,7 @@ impl super::Heap {
                 let [payload, word3] = self.cells[g + 1];
                 if ((word3 >> 16) & 0xFF) as u8 == super::ObjectKind::Closure.as_u8()
                     && (word3 as u16) & super::FLAG_INLINE_UPVALS != 0
+                    && (word3 as u16) & crate::builtins::function::FLAG_BOUND == 0
                     && let Some(id) = super::UpvalListId::from_raw(payload as u32)
                 {
                     total += size_of_val(self.upval_lists.slice(id));

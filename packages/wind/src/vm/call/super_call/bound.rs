@@ -8,7 +8,7 @@
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::builtins::function::{BOUND_CELLS, FLAG_BOUND, FLAG_BOUND_ARGS};
 use crate::compiler::bytecode::Entry;
-use crate::heap::{FLAG_DYNAMIC_CTOR, ObjectKind, SlabClass, UpvalListId};
+use crate::heap::{FLAG_DYNAMIC_CTOR, FLAG_INLINE_UPVALS, ObjectKind, SlabClass, UpvalListId};
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
@@ -27,10 +27,17 @@ use super::{ctor_ways, set_caller_pc};
 const MAX_FAST_BOUND_ARGS: usize = 64;
 
 #[derive(Clone, Copy)]
+enum BoundArgs {
+    None,
+    Inline(Value),
+    List(UpvalListId),
+}
+
+#[derive(Clone, Copy)]
 struct BoundSite {
     base: usize,
     own: usize,
-    upvalues: UpvalListId,
+    args: BoundArgs,
     site: u64,
 }
 
@@ -39,6 +46,7 @@ struct BoundSite {
 #[inline(never)]
 pub(super) fn push_construct_bound_slot(
     vm: &mut Vm,
+    callee: ObjectId,
     index: u32,
     marks: u16,
     site: u64,
@@ -50,34 +58,55 @@ pub(super) fn push_construct_bound_slot(
     if depth >= caller.call_depth(vm.heap.call_limit()) {
         return PackedResume::NONE;
     }
-    let Some(data) = vm.heap.closures.get_raw(index).copied() else {
-        return PackedResume::NONE;
-    };
-    let Some(target_id) = data.env else {
-        return PackedResume::NONE;
-    };
     let argc = (site >> 8) as u8;
-    let own = if marks & FLAG_BOUND_ARGS == 0 {
-        0
-    } else {
-        let Some(own) = vm
-            .heap
-            .upval_lists
-            .slice(data.upvalues)
-            .len()
-            .checked_sub(BOUND_CELLS)
-        else {
+    let (target_id, own, args) = if marks & FLAG_INLINE_UPVALS != 0 {
+        let Some(target_id) = ObjectId::from_raw(index) else {
             return PackedResume::NONE;
         };
-        if own == 0 || own > MAX_FAST_BOUND_ARGS || own + usize::from(argc) > usize::from(u8::MAX) {
-            return PackedResume::NONE;
+        if marks & FLAG_BOUND_ARGS == 0 {
+            (target_id, 0, BoundArgs::None)
+        } else {
+            if 1 + usize::from(argc) > usize::from(u8::MAX) {
+                return PackedResume::NONE;
+            }
+            let Some(&[_, arg0_bits]) = vm.heap.cells.get(callee.raw() as usize + 2) else {
+                return PackedResume::NONE;
+            };
+            (target_id, 1, BoundArgs::Inline(Value(arg0_bits)))
         }
-        own
+    } else {
+        let Some(data) = vm.heap.closures.get_raw(index).copied() else {
+            return PackedResume::NONE;
+        };
+        let Some(target_id) = data.env else {
+            return PackedResume::NONE;
+        };
+        let own = if marks & FLAG_BOUND_ARGS == 0 {
+            0
+        } else {
+            let Some(own) = vm
+                .heap
+                .upval_lists
+                .slice(data.upvalues)
+                .len()
+                .checked_sub(BOUND_CELLS)
+            else {
+                return PackedResume::NONE;
+            };
+            if own == 0
+                || own > MAX_FAST_BOUND_ARGS
+                || own + usize::from(argc) > usize::from(u8::MAX)
+            {
+                return PackedResume::NONE;
+            }
+            own
+        };
+        (target_id, own, BoundArgs::List(data.upvalues))
     };
     let bound = BoundSite {
         base: caller.reg_base() as usize + usize::from(site as u8),
         own,
-        upvalues: data.upvalues,
+        args,
         site,
     };
     if let Some((cache_slot, proto_bits, slot_class)) = cached_ctor_slot(vm, target_id) {
@@ -136,7 +165,7 @@ fn push_bound_cached(
         bound.base,
         bound.own,
         usize::from(argc),
-        bound.upvalues,
+        bound.args,
         Value::from_object(inst),
     );
     PackedResume::some(Resume::at_code(vm, &frame, code))
@@ -215,7 +244,7 @@ fn push_bound_miss(vm: &mut Vm, target_id: ObjectId, bound: BoundSite) -> Packed
         bound.base,
         bound.own,
         usize::from(argc),
-        bound.upvalues,
+        bound.args,
         this,
     );
     PackedResume::some(Resume::at_code(vm, &frame, target.code))
@@ -227,7 +256,7 @@ fn write_bound_ctor_regs(
     base: usize,
     own: usize,
     argc: usize,
-    upvalues: UpvalListId,
+    args: BoundArgs,
     this: Value,
 ) {
     if own > 0 {
@@ -244,14 +273,20 @@ fn write_bound_ctor_regs(
                 .regs
                 .copy_within(base + 1..base + 1 + argc, base + 1 + own),
         }
-        let cells = vm.heap.upval_lists.slice(upvalues);
-        for (i, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
-            let value = vm
-                .heap
-                .upvalues
-                .get_raw(cell.raw())
-                .map_or(Value::UNDEFINED, |upval| upval.value());
-            vm.regs[base + 1 + i] = value;
+        match args {
+            BoundArgs::None => {}
+            BoundArgs::Inline(value) => vm.regs[base + 1] = value,
+            BoundArgs::List(upvalues) => {
+                let cells = vm.heap.upval_lists.slice(upvalues);
+                for (i, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
+                    let value = vm
+                        .heap
+                        .upvalues
+                        .get_raw(cell.raw())
+                        .map_or(Value::UNDEFINED, |upval| upval.value());
+                    vm.regs[base + 1 + i] = value;
+                }
+            }
         }
     }
     vm.regs[base] = this;
