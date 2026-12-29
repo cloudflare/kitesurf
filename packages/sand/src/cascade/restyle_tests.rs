@@ -782,6 +782,38 @@ fn style_attribute_change_without_style_rules_restyles_the_subtree() {
 }
 
 #[test]
+fn dir_change_away_from_rtl_restyles_siblings() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let wrap = dom.create_element("div");
+    dom.append_child(root, wrap);
+    let a = dom.create_element("div");
+    dom.set_attr(a, "dir", "rtl");
+    dom.append_child(wrap, a);
+    let b = dom.create_element("div");
+    dom.append_child(wrap, b);
+    let (media, fonts, cfg) = (
+        DefaultMediaEnv::default(),
+        DefaultFontMetrics,
+        SandConfig::default(),
+    );
+    let css = "div:dir(rtl) + div { color: rgb(255, 0, 0) }";
+    let mut styles = resolve_document(&dom, &media, &fonts, &cfg, &[css]);
+    dom.set_attr(a, "dir", "ltr");
+    let index = build_rule_index(&cfg.ua_stylesheet, &[css], &media, &cfg.limits);
+    restyle_subtree(&dom, a, &mut styles, &media, &fonts, &index, &cfg);
+    let fresh = resolve_document(&dom, &media, &fonts, &cfg, &[css]);
+    compare_styles(&dom, &[], &styles, &fresh).unwrap();
+    assert_eq!(
+        styles
+            .pool
+            .serialize_property(styles.style_for(b.as_usize()), "color")
+            .as_deref(),
+        Some("rgb(0, 0, 0)")
+    );
+}
+
+#[test]
 fn part_attribute_change_restyles_part() {
     let mut dom = TestDom::new();
     let root = dom.root();

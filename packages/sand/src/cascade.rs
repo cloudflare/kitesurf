@@ -567,7 +567,7 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
     let root = if index.has_has_rules {
         dom.root()
     } else if index.has_dir_rules {
-        auto_direction_root(dom, root)
+        widen_dir_root(dom, root)
     } else {
         root
     };
@@ -600,6 +600,15 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
         return;
     }
     sweep_pseudo_styles_if_needed(dom, styles);
+}
+
+/// A `:dir()` change can flip a sibling's direction, so restyle at least the parent.
+fn widen_dir_root<D: DomView>(dom: &D, root: NodeId) -> NodeId {
+    let widest = auto_direction_root(dom, root);
+    if widest != root {
+        return widest;
+    }
+    dom.parent_in_tree(root).unwrap_or(root)
 }
 
 pub(crate) fn line_height_or_fallback(boxed: &ComputedBox, zoom: f32) -> f32 {
