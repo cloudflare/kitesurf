@@ -23,15 +23,17 @@ use crate::values::calc::{
 use super::value::{ExtValue, Sep};
 use super::CENTER;
 
-/// Row table macro: one row per line, shared by every family.
 macro_rules! rows {
-    ($($id:ident => $initial:literal, $syntax:expr;)*) => {
+    ($($id:ident => $initial:literal, $syntax:expr $(, $init_syntax:expr)?;)*) => {
         &[$($crate::properties::ext::ExtRow {
             id: $crate::properties::PropertyId::$id,
             initial: $initial,
             syntax: &$syntax,
+            initial_syntax: rows!(@initial $syntax $(, $init_syntax)?),
         },)*]
     };
+    (@initial $syntax:expr) => { &$syntax };
+    (@initial $_syntax:expr, $init:expr) => { &$init };
 }
 pub(super) use rows;
 

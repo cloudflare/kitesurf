@@ -40,6 +40,7 @@ pub struct ExtRow {
     pub id: PropertyId,
     pub initial: &'static str,
     pub syntax: &'static Syntax,
+    pub initial_syntax: &'static Syntax,
 }
 
 /// Shared primitive syntax nodes used across families.
@@ -168,12 +169,12 @@ pub fn initial_value(pool: &StylePool, id: PropertyId) -> Option<ExtValue> {
         writing_mode: crate::computed::WritingMode::HorizontalTb,
         parent_ext: ExtId(0),
     };
-    let value = match syntax::parse_bare(row.syntax, row.initial, &ctx) {
+    let value = match syntax::parse_bare(row.initial_syntax, row.initial, &ctx) {
         syntax::BareParse::Value(value) => value,
         syntax::BareParse::NoMatch => return None,
         syntax::BareParse::Bail => {
             let mut scratch = StylePool::new();
-            parse(row.syntax, row.initial, &mut scratch, &ctx)?
+            parse(row.initial_syntax, row.initial, &mut scratch, &ctx)?
         }
     };
     pool.cache_ext_initial(id, value.clone());
@@ -265,7 +266,8 @@ mod wiring_tests {
                 };
                 let mut pool = StylePool::new();
                 let name = property_meta(entry.id).name();
-                let Some(value) = parse(entry.syntax, entry.initial, &mut pool, &ctx) else {
+                let Some(value) = parse(entry.initial_syntax, entry.initial, &mut pool, &ctx)
+                else {
                     panic!("initial parse failed for {name}");
                 };
                 // `initial_value` parses in a scratch pool, so initials must hold no table ids.
