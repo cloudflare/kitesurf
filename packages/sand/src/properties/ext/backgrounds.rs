@@ -227,17 +227,19 @@ fn webkit_size_value(value: ExtValue) -> Option<ExtValue> {
 }
 
 fn webkit_last_layer(value: ExtValue) -> Option<ExtValue> {
-    let ExtValue::List { items, .. } = &value else {
-        return Some(value);
-    };
-    if items.len() != 1 {
-        return size_value(value);
+    match value {
+        ExtValue::List { sep, items } => {
+            if items.len() != 1 {
+                return size_value(ExtValue::List { sep, items });
+            }
+            let width = items.first()?.clone();
+            if width == ExtValue::Keyword("auto") {
+                return size_value(ExtValue::List { sep, items });
+            }
+            Some(space_list(vec![width.clone(), width]))
+        }
+        other => Some(other),
     }
-    let width = items.first()?.clone();
-    if width == ExtValue::Keyword("auto") {
-        return size_value(value);
-    }
-    Some(space_list(vec![width.clone(), width]))
 }
 
 /// Canonical `background-size` layer: `auto auto` collapses to `auto`.
