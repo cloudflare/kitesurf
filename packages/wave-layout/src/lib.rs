@@ -20,6 +20,8 @@ mod fragment_visits;
 pub mod geometry;
 mod in_place;
 #[cfg(test)]
+mod hostile_edit_tests;
+#[cfg(test)]
 mod incremental_random_tests;
 #[cfg(test)]
 mod lookup_steps;

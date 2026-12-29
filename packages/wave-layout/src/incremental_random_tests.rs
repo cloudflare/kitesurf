@@ -41,7 +41,7 @@ impl Rng {
     pub(super) fn new(seed: u64) -> Self {
         Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -49,14 +49,14 @@ impl Rng {
         self.0 = x;
         x
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
             (self.next() % n as u64) as usize
         }
     }
-    fn range(&mut self, lo: usize, hi: usize) -> usize {
+    pub(super) fn range(&mut self, lo: usize, hi: usize) -> usize {
         if hi <= lo {
             lo
         } else {
@@ -88,7 +88,7 @@ pub(super) fn tag(doc: &Document, node: NodeId) -> String {
         .unwrap_or_default()
 }
 
-fn nodes(doc: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
+pub(super) fn nodes(doc: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
     fn walk(doc: &Document, node: NodeId, elements: &mut Vec<NodeId>, texts: &mut Vec<NodeId>) {
         let Some(links) = doc.links(node) else { return };
         if links.kind == NodeKind::Element {
