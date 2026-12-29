@@ -3827,8 +3827,10 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
     let bytes = text.as_bytes();
     let mut found = DeclFuncs::default();
     let mut from = ATTR.len() - 1;
+    let mut has_call = false;
     while let Some(paren) = find_byte(bytes, b'(', from) {
         from = paren + 1;
+        has_call = true;
         match bytes[paren - 1] | 0x20 {
             b'r' => {
                 found.attr |= bytes[paren + 1 - ATTR.len()..=paren].eq_ignore_ascii_case(ATTR);
@@ -3841,13 +3843,27 @@ fn scan_decl_funcs(text: &str) -> DeclFuncs {
             _ => {}
         }
     }
-    if crate::cascade::has_either_byte(bytes, b'\\', 0) {
-        return DeclFuncs {
-            sibling: true,
-            attr: true,
-        };
+    if has_call && has_either_byte(bytes, b'\\', 0) {
+        find_escaped_funcs(bytes, &mut found);
     }
     found
+}
+
+/// Backslashes are common in icon font strings, so only escaped function names count.
+#[cold]
+#[inline(never)]
+fn find_escaped_funcs(bytes: &[u8], found: &mut DeclFuncs) {
+    let mut from = 0;
+    while let Some(paren) = find_byte(bytes, b'(', from) {
+        from = paren + 1;
+        let Some(raw) = crate::values::var::escaped_name_at(bytes, paren) else {
+            continue;
+        };
+        let name = crate::syntax::tokenizer::unescape_css(raw);
+        found.attr |= name.eq_ignore_ascii_case("attr");
+        found.sibling |= name.eq_ignore_ascii_case("sibling-index")
+            || name.eq_ignore_ascii_case("sibling-count");
+    }
 }
 
 /// Whether declaration text may use a container query length unit such as `cqw`.
@@ -6808,7 +6824,15 @@ mod tests {
         assert!(contains_sibling_func("calc(10px * sibling-index())"));
         assert!(contains_sibling_func("calc(10px * SIBLING-COUNT())"));
         assert!(contains_sibling_func("sibling-index("));
-        assert!(contains_sibling_func("a\\74 tr(x)"));
+        assert!(contains_sibling_func("sibling-\\69 ndex()"));
+        for (text, attr) in [
+            ("a\\74 tr(x)", true),
+            ("content: \"\\f101\"; color: rgb(0, 0, 0)", false),
+            ("width: calc(1px); width: 1px\\9", false),
+        ] {
+            let funcs = scan_decl_funcs(text);
+            assert_eq!((funcs.sibling, funcs.attr), (false, attr), "{text}");
+        }
         assert!(!contains_sibling_func("sibling-index"));
         assert!(!contains_sibling_func(""));
         assert!(!contains_sibling_func("color: red"));

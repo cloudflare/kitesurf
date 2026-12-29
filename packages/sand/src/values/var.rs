@@ -435,6 +435,18 @@ fn call_kind_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
 
 /// Kind and raw length of an escaped var(), env() or attr() name ending at `open`.
 pub(crate) fn escaped_call_at(bytes: &[u8], open: usize) -> Option<(CallKind, usize)> {
+    let raw = escaped_name_at(bytes, open)?;
+    let kind = match unescape_css(raw).to_ascii_lowercase().as_str() {
+        "var" => CallKind::Var,
+        "env" => CallKind::Env,
+        "attr" => CallKind::Attr,
+        _ => return None,
+    };
+    Some((kind, raw.len()))
+}
+
+/// Raw text of the function name ending at `open`, when it is written with escapes.
+pub(crate) fn escaped_name_at(bytes: &[u8], open: usize) -> Option<&str> {
     let mut start = open;
     while start > 0 {
         let b = bytes[start - 1];
@@ -460,16 +472,7 @@ pub(crate) fn escaped_call_at(bytes: &[u8], open: usize) -> Option<(CallKind, us
         return None;
     }
     let raw = std::str::from_utf8(bytes.get(start..open)?).ok()?;
-    if !raw.contains('\\') {
-        return None;
-    }
-    let kind = match unescape_css(raw).to_ascii_lowercase().as_str() {
-        "var" => CallKind::Var,
-        "env" => CallKind::Env,
-        "attr" => CallKind::Attr,
-        _ => return None,
-    };
-    Some((kind, open - start))
+    raw.contains('\\').then_some(raw)
 }
 
 fn call_reference(text: &str) -> &str {
