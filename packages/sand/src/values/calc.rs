@@ -1391,6 +1391,9 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
 
 fn lex_at(input: &str, rest: &[u8], start: usize) -> Option<(Tok, usize)> {
     let (&c, tail) = rest.split_first()?;
+    if c == b'-' && matches!(tail.first(), Some(b'w' | b'W')) {
+        return lex_ident(input, start);
+    }
     if c == b'-' && tail.first() == Some(&b'-') {
         return lex_dashed(rest, start);
     }
