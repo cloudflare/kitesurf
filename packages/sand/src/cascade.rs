@@ -16,8 +16,10 @@ mod value_rewrite;
 
 use std::cell::Cell;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use value_rewrite::Context;
+
+use self::changes::Restyled;
 
 use crate::hash::TextMap;
 use crate::inline_vec::InlineVec;
@@ -220,6 +222,13 @@ pub struct ProbedPseudo {
     pub sets_color: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RestyleReport {
+    active: bool,
+    first_old: FxHashMap<(u32, Option<PseudoElement>), StyleId>,
+    visited: FxHashSet<NodeId>,
+}
+
 /// Resolved per-document styles indexed by flat node index.
 #[derive(Clone, Debug, Default)]
 pub struct DocumentStyles {
@@ -235,6 +244,7 @@ pub struct DocumentStyles {
     restyle_cache: RestyleSlot,
     poisoned: bool,
     generation: u64,
+    report: RestyleReport,
 }
 
 impl DocumentStyles {
@@ -263,6 +273,78 @@ impl DocumentStyles {
 
     pub fn pseudo_style_for(&self, node_idx: usize, pseudo: PseudoElement) -> Option<StyleId> {
         self.pseudo_styles.get(&(node_idx as u32, pseudo)).copied()
+    }
+
+    fn write_style(&mut self, node: u32, pseudo: Option<PseudoElement>, new: Option<StyleId>) {
+        if self.report.active {
+            let old = self.current_style(node, pseudo);
+            self.report.first_old.entry((node, pseudo)).or_insert(old);
+        }
+        let value = new.unwrap_or(StyleId::INITIAL);
+        match pseudo {
+            None => {
+                if let Some(slot) = self.node_styles.get_mut(node as usize) {
+                    *slot = value;
+                }
+            }
+            Some(p) => match new {
+                Some(style) => {
+                    self.pseudo_styles.insert((node, p), style);
+                }
+                None => {
+                    self.pseudo_styles.remove(&(node, p));
+                }
+            },
+        }
+    }
+    fn current_style(&self, node: u32, pseudo: Option<PseudoElement>) -> StyleId {
+        match pseudo {
+            None => self
+                .node_styles
+                .get(node as usize)
+                .copied()
+                .unwrap_or(StyleId::INITIAL),
+            Some(p) => self
+                .pseudo_styles
+                .get(&(node, p))
+                .copied()
+                .unwrap_or(StyleId::INITIAL),
+        }
+    }
+
+    fn begin_report(&mut self) {
+        self.report.active = true;
+        self.report.first_old.clear();
+        self.report.visited.clear();
+    }
+
+    fn finish_report(&mut self, restyled: &mut Vec<Restyled>) {
+        self.report.active = false;
+        self.report.visited.clear();
+        restyled.clear();
+        let mut touched = std::mem::take(&mut self.report.first_old);
+        for ((node, pseudo), old) in touched.drain() {
+            let new = self.current_style(node, pseudo);
+            if old != new {
+                restyled.push(Restyled {
+                    node: NodeId(node),
+                    pseudo,
+                    old,
+                    new,
+                });
+            }
+        }
+        self.report.first_old = touched;
+    }
+
+    fn note_visited(&mut self, node: NodeId) {
+        if self.report.active {
+            self.report.visited.insert(node);
+        }
+    }
+
+    fn was_visited(&self, node: NodeId) -> bool {
+        self.report.active && self.report.visited.contains(&node)
     }
 
     /// Resolves `node` against `parent` instead of its DOM parent, leaving the document's
@@ -2519,9 +2601,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let packed = self.resolve_node_miss(node, styles, &key, filter, flags, known_siblings);
             (StyleId(packed as u32), (packed >> 32) as u32)
         };
-        if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
-            *slot = style;
-        }
+        styles.write_style(node.as_usize() as u32, None, Some(style));
+        styles.note_visited(node);
         self.push_container(node, &styles.pool, style);
         if let Some(child) = first_child {
             self.push_child_frame(
@@ -2561,9 +2642,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.table_has_cellpadding,
             frame.in_shadow_tree,
         );
-        if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
-            *slot = StyleId::INITIAL;
-        }
+        styles.write_style(node.as_usize() as u32, None, Some(StyleId::INITIAL));
         drop_all_pseudo_styles(styles, node, self.is_restyle);
         if let Some(child) = self.dom.first_child(node) {
             let enters_shadow = self
@@ -4112,9 +4191,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         );
         match resolved {
             Some(style) => {
-                styles
-                    .pseudo_styles
-                    .insert((node.as_usize() as u32, pseudo), style);
+                styles.write_style(node.as_usize() as u32, Some(pseudo), Some(style));
             }
             None => drop_pseudo_style(styles, node, pseudo, self.is_restyle),
         }
@@ -4706,11 +4783,10 @@ fn apply_shared_pseudos(
         (PseudoElement::Marker, entry.marker),
     ];
     for (pseudo, style) in pseudos {
-        let key = (node.as_usize() as u32, pseudo);
         if style == NO_STYLE {
             drop_pseudo_style(styles, node, pseudo, is_restyle);
         } else {
-            styles.pseudo_styles.insert(key, style);
+            styles.write_style(node.as_usize() as u32, Some(pseudo), Some(style));
         }
     }
 }
@@ -4724,9 +4800,7 @@ fn drop_pseudo_style(
     is_restyle: bool,
 ) {
     if is_restyle {
-        styles
-            .pseudo_styles
-            .remove(&(node.as_usize() as u32, pseudo));
+        styles.write_style(node.as_usize() as u32, Some(pseudo), None);
     }
 }
 
@@ -4753,9 +4827,15 @@ fn sweep_pseudo_styles_if_needed<D: DomView>(dom: &D, styles: &mut DocumentStyle
             stack.push(child);
         }
     }
-    styles
+    let dead: Vec<(u32, PseudoElement)> = styles
         .pseudo_styles
-        .retain(|&(idx, _), _| live.get(idx as usize).copied().unwrap_or(false));
+        .keys()
+        .copied()
+        .filter(|&(idx, _)| !live.get(idx as usize).copied().unwrap_or(false))
+        .collect();
+    for (idx, pseudo) in dead {
+        styles.write_style(idx, Some(pseudo), None);
+    }
     if styles.pseudo_styles.capacity() > styles.pseudo_styles.len().saturating_mul(4).max(32) {
         styles.pseudo_styles.shrink_to_fit();
     }
@@ -4772,7 +4852,7 @@ fn drop_all_pseudo_styles(styles: &mut DocumentStyles, node: NodeId, is_restyle:
         PseudoElement::After,
         PseudoElement::Marker,
     ] {
-        styles.pseudo_styles.remove(&(idx, pseudo));
+        styles.write_style(idx, Some(pseudo), None);
     }
 }
 

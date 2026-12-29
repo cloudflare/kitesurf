@@ -503,3 +503,174 @@ fn random_changes_match_fresh() {
         }
     }
 }
+
+fn restyle_marked(
+    dom: &TestDom,
+    styles: &mut DocumentStyles,
+    css: &str,
+    marked: &[(NodeId, Reach)],
+    env: &Env,
+) -> Vec<Restyled> {
+    let sheets = [css];
+    let index = build_rule_index(
+        &env.config.ua_stylesheet,
+        &sheets,
+        &env.media,
+        &env.config.limits,
+    );
+    let resolve = resolve_env(&env.media, &env.fonts);
+    let mut out = Vec::new();
+    styles.restyle_marked(dom, &index, marked, resolve, &env.config.limits, &mut out);
+    let fresh = resolve_document(dom, &env.media, &env.fonts, &env.config, &sheets);
+    assert!(
+        same_styles(dom, styles, &fresh),
+        "incremental differs from fresh"
+    );
+    out
+}
+
+#[test]
+fn marked_siblings_match_fresh() {
+    let e = env();
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let css = ".a { color: red } .b { color: blue } div:nth-child(2n) { padding-top: 2px }";
+    let mut nodes = Vec::new();
+    for _ in 0..1000 {
+        let node = dom.create_element("div");
+        dom.set_attr(node, "class", "a");
+        dom.append_child(root, node);
+        nodes.push(node);
+    }
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    for &node in &nodes {
+        dom.set_attr(node, "class", "b");
+    }
+    let marked: Vec<(NodeId, Reach)> = nodes.iter().map(|&node| (node, Reach::SelfOnly)).collect();
+    let out = restyle_marked(&dom, &mut styles, css, &marked, &e);
+    assert_eq!(out.len(), nodes.len());
+}
+
+#[test]
+fn marked_parent_and_child_match_fresh() {
+    let e = env();
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let parent = dom.create_element("div");
+    dom.set_attr(parent, "class", "p");
+    dom.append_child(root, parent);
+    let child = dom.create_element("span");
+    dom.set_attr(child, "class", "c");
+    dom.append_child(parent, child);
+    let css = ".p { color: red } .q { color: blue; font-size: 20px } \
+                   .p .c { padding-top: 3px } .d { width: 10px }";
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(parent, "class", "p q");
+    dom.set_attr(child, "class", "c d");
+    let marked = [(parent, Reach::SelfOnly), (child, Reach::SelfOnly)];
+    let out = restyle_marked(&dom, &mut styles, css, &marked, &e);
+    assert!(out.iter().any(|r| r.node == parent && r.pseudo.is_none()));
+    assert!(out.iter().any(|r| r.node == child && r.pseudo.is_none()));
+    let mut keys: Vec<_> = out.iter().map(|r| (r.node, r.pseudo)).collect();
+    keys.sort_unstable_by_key(|&(node, pseudo)| (node.as_usize(), pseudo.map(|p| p as u8)));
+    keys.dedup();
+    assert_eq!(keys.len(), out.len(), "duplicate report entries");
+    dom.set_attr(child, "class", "c");
+    let marked = [(parent, Reach::Subtree), (child, Reach::SelfOnly)];
+    let out = restyle_marked(&dom, &mut styles, css, &marked, &e);
+    let child_reports = out.iter().filter(|r| r.node == child).count();
+    assert_eq!(child_reports, 1, "child reported once");
+}
+
+#[test]
+fn inherited_change_skips_child_with_own_value() {
+    let e = env();
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let parent = dom.create_element("div");
+    dom.set_attr(parent, "class", "a");
+    dom.append_child(root, parent);
+    let own = dom.create_element("span");
+    dom.set_attr(own, "class", "c");
+    dom.append_child(parent, own);
+    let inherited = dom.create_element("p");
+    dom.append_child(parent, inherited);
+    let css = ".a { color: red } .b { color: blue } .c { color: green }";
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(parent, "class", "b");
+    let out = restyle_marked(&dom, &mut styles, css, &[(parent, Reach::SelfOnly)], &e);
+    assert!(out.iter().any(|r| r.node == parent && r.pseudo.is_none()));
+    assert!(out
+        .iter()
+        .any(|r| r.node == inherited && r.pseudo.is_none()));
+    assert!(!out.iter().any(|r| r.node == own));
+}
+
+#[test]
+fn pseudo_styles_appear_and_go() {
+    let e = env();
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let node = dom.create_element("div");
+    dom.append_child(root, node);
+    let css = ".a::before { content: \"x\"; color: red } .a::after { content: \"y\" }";
+    let mut styles = resolve_document(&dom, &e.media, &e.fonts, &e.config, &[css]);
+    dom.set_attr(node, "class", "a");
+    let out = restyle_marked(&dom, &mut styles, css, &[(node, Reach::SelfOnly)], &e);
+    let before = out
+        .iter()
+        .find(|r| r.node == node && r.pseudo == Some(PseudoElement::Before))
+        .expect("before appears");
+    assert_eq!(before.old, StyleId::INITIAL);
+    assert_ne!(before.new, StyleId::INITIAL);
+    assert!(styles
+        .pseudo_style_for(node.as_usize(), PseudoElement::Before)
+        .is_some());
+    dom.set_attr(node, "class", "");
+    let out = restyle_marked(&dom, &mut styles, css, &[(node, Reach::SelfOnly)], &e);
+    let before = out
+        .iter()
+        .find(|r| r.node == node && r.pseudo == Some(PseudoElement::Before))
+        .expect("before goes");
+    assert_ne!(before.old, StyleId::INITIAL);
+    assert_eq!(before.new, StyleId::INITIAL);
+    assert!(styles
+        .pseudo_style_for(node.as_usize(), PseudoElement::Before)
+        .is_none());
+}
+
+fn tree_without(removed: bool) -> (TestDom, NodeId, NodeId, NodeId) {
+    let mut dom = TestDom::new();
+    for name in ["div", "span", "p"] {
+        dom.atoms.intern(name);
+    }
+    let root = dom.root();
+    let parent = dom.create_element("div");
+    dom.set_attr(parent, "class", "p");
+    dom.append_child(root, parent);
+    let removed_node = dom.create_element("span");
+    dom.set_attr(removed_node, "class", "x");
+    let kept = dom.create_element("p");
+    dom.set_attr(kept, "class", "x");
+    if !removed {
+        dom.append_child(parent, removed_node);
+    }
+    dom.append_child(parent, kept);
+    (dom, parent, removed_node, kept)
+}
+
+#[test]
+fn removed_node_mark_is_skipped() {
+    let e = env();
+    let css = ".x { color: red } .p > .x:first-child { color: blue } \
+                   .p > .x::before { content: \"y\" }";
+    let (first, _, _, _) = tree_without(false);
+    let mut styles = resolve_document(&first, &e.media, &e.fonts, &e.config, &[css]);
+    let (dom, parent, removed_node, kept) = tree_without(true);
+    let marked = [(parent, Reach::Subtree), (removed_node, Reach::SelfOnly)];
+    let out = restyle_marked(&dom, &mut styles, css, &marked, &e);
+    assert!(out
+        .iter()
+        .any(|r| r.node == kept && r.pseudo.is_none() && r.old != r.new));
+    assert!(!out.iter().any(|r| r.node == removed_node));
+}
