@@ -217,6 +217,9 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         (Out::Inline, In::FlowRoot) => Some(DisplayMode::InlineBlock),
         (Out::Inline, In::Math) => Some(DisplayMode::Inline),
         (Out::Inline, In::Flex) => Some(DisplayMode::InlineFlex),
+        (Out::Inline, In::Grid) => Some(DisplayMode::InlineGrid),
+        (Out::Inline, In::Table) => Some(DisplayMode::InlineTable),
+        (Out::Inline, In::Ruby) => Some(DisplayMode::Ruby),
     }
 }
 
@@ -2843,6 +2846,7 @@ mod tests {
     }
     #[test]
     fn comments_and_shared_scanners_in_value_parsers() {
+        let mut pool = StylePool::new();
         let c = ctx();
         let l = limits();
         assert_eq!(
