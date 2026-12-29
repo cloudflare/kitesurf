@@ -2484,6 +2484,7 @@ pub(crate) fn registered_value<'a>(
                     | SyntaxType::Integer
                     | SyntaxType::Percentage
                     | SyntaxType::Angle
+                    | SyntaxType::Resolution
             );
             if !computed_kind {
                 return CustomValue::Borrowed(value);
@@ -2541,6 +2542,13 @@ fn compute_item(
             let default_ctx = EvalContext::default();
             let ctx = ctx.unwrap_or(&default_ctx);
             compute_math_item(kind, trimmed, ctx, limits)
+        }
+        SyntaxType::Resolution => {
+            let resolution = crate::conditional::parse_resolution(value.trim_ascii(), limits)?;
+            let mut out = String::new();
+            crate::values::color::serialize::write_f32(&mut out, resolution);
+            out.push_str("dppx");
+            Some(out)
         }
         _ => None,
     }
@@ -8144,6 +8152,30 @@ mod tests {
             );
             let (styles, id, _) = style(&css);
             assert_eq!(custom_prop(&styles, id, "--x"), Some(expected), "{css}");
+        }
+    }
+
+    #[test]
+    fn registered_resolution_computed_values() {
+        let cases = [
+            ("1e2dppx", Some("100dppx")),
+            ("calc(200dppx / 2)", Some("100dppx")),
+            ("min(1dppx, 2dppx)", Some("1dppx")),
+            ("100dpi", Some("1.04167dppx")),
+            ("1dpcm", Some("0.0264583dppx")),
+            ("1x", Some("1dppx")),
+            ("calc(-1dppx)", Some("0dppx")),
+            ("calc(1dppx + 1)", None),
+            ("calc(1dppx * 1dppx)", None),
+            ("-1dppx", None),
+        ];
+        for (initial, expected) in cases {
+            let css = format!(
+                "@property --x {{ syntax: \"<resolution>\"; inherits: false; initial-value: {initial} }} \
+                 div {{ color: red }}"
+            );
+            let (styles, id, _) = style(&css);
+            assert_eq!(custom_prop(&styles, id, "--x"), expected, "{initial}");
         }
     }
 

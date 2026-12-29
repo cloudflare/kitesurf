@@ -10,7 +10,9 @@ use crate::dom::{MediaEnv, MediaType};
 use crate::limits::StyleLimits;
 use crate::properties::{lookup_property, lookup_shorthand};
 use crate::selectors::parse_selector_list_strict;
-use crate::values::calc::{eval_calc, EvalContext, ResolvedLengthPct};
+use crate::values::calc::{
+    eval_calc, is_math_function, split_number_unit, EvalContext, ResolvedLengthPct,
+};
 
 const EPS: f32 = 0.001;
 
@@ -764,7 +766,7 @@ fn compare_feature(
     let actual = feature_actual(known, media)?;
     let target = match known {
         "aspect-ratio" | "device-aspect-ratio" => parse_ratio(raw)?,
-        "resolution" => parse_resolution(raw)?,
+        "resolution" => parse_resolution(raw, limits)?,
         "grid" => match crate::ascii::parse_css_f32(raw) {
             Some(number) if number == 0.0 || number == 1.0 => number,
             _ => return None,
@@ -811,20 +813,87 @@ pub(crate) fn parse_ratio(s: &str) -> Option<f32> {
     valid.then_some(left / right)
 }
 
-pub(crate) fn parse_resolution(s: &str) -> Option<f32> {
-    let (num, unit) = split_number_unit(s)?;
-    if num < 0.0 {
-        return None;
-    }
+fn resolution_unit_factor(unit: &str) -> Option<f64> {
     if crate::ascii::eq_ci(unit, "dppx") || crate::ascii::eq_ci(unit, "x") {
-        Some(num)
+        Some(1.0)
     } else if crate::ascii::eq_ci(unit, "dpi") {
-        Some(num / 96.0)
+        Some(1.0 / 96.0)
     } else if crate::ascii::eq_ci(unit, "dpcm") {
-        Some(num * 2.54 / 96.0)
+        Some(2.54 / 96.0)
     } else {
         None
     }
+}
+
+/// Rewrite resolution dimensions inside a math expression as pixel numbers.
+fn fold_resolution_units(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
+        {
+            let ch = s.get(i..)?.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+            let mut j = i + 1;
+            if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_digit() {
+                i = j + 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        let num_end = i;
+        let unit_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+        {
+            i += 1;
+        }
+        let unit = s.get(unit_start..i)?;
+        let Some(factor) = resolution_unit_factor(unit) else {
+            out.push_str(s.get(start..i)?);
+            continue;
+        };
+        let num: f64 = s.get(start..num_end)?.parse().ok()?;
+        let px = num * factor;
+        out.push_str(&format!("{px:e}"));
+        out.push_str("px");
+    }
+    Some(out)
+}
+
+pub(crate) fn parse_resolution(s: &str, limits: &StyleLimits) -> Option<f32> {
+    let trimmed = s.trim_ascii();
+    if is_math_function(trimmed) {
+        let folded = fold_resolution_units(trimmed)?;
+        let ctx = EvalContext::default();
+        let ResolvedLengthPct::Px(px) = eval_calc(&folded, &ctx, limits)? else {
+            return None;
+        };
+        if px.is_nan() || px < 0.0 {
+            return Some(0.0);
+        }
+        return Some(px);
+    }
+    let (num, unit) = split_number_unit(trimmed)?;
+    let factor = resolution_unit_factor(unit)?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    Some((num * factor) as f32)
 }
 
 /// Shared numeric comparison used by media features and container size queries.
@@ -1245,6 +1314,49 @@ mod tests {
             "(min-width: 600pt) and (min-width: 50pc) and (min-width: 21cm)"
         ));
         assert!(!mq("(unknown-feature: 1px)"));
+    }
+
+    #[test]
+    fn resolution_exponents_and_math_match_chrome() {
+        let limits = StyleLimits::default();
+        let media = DefaultMediaEnv {
+            width: 800.0,
+            height: 600.0,
+            dpr: 2.0,
+            ..Default::default()
+        };
+        let eval = |query: &str| eval_media_query_list(query, &media, &limits);
+        assert!(eval("(max-resolution: 1e2dppx)"));
+        assert!(eval("(min-resolution: 1e-2dppx)"));
+        assert!(eval("(max-resolution: calc(200dppx / 2))"));
+        assert!(eval("(min-resolution: calc(1dppx + 1dpi))"));
+        assert!(eval("(min-resolution: min(1dppx, 2dppx))"));
+        assert!(eval("(min-resolution: max(1dppx, 2dppx))"));
+        assert!(eval("(min-resolution: clamp(1dppx, 2dppx, 3dppx))"));
+        assert!(eval("(max-resolution: 200dpi)"));
+        assert!(eval("(min-resolution: calc(2.54dpcm))"));
+        assert!(eval("(min-resolution: 1X)"));
+        assert!(eval("(min-resolution: 0dppx)"));
+        assert!(eval("(min-resolution: calc(-1dppx))"));
+        assert!(!eval("(max-resolution: calc(-1dppx))"));
+        assert!(!eval("(max-resolution: calc(1dppx + 1))"));
+        assert!(!eval("(min-resolution: calc(1dppx * 1dppx))"));
+        assert!(!eval("(min-resolution: -1dppx)"));
+        let cases = [
+            ("1e2dppx", 100.0),
+            ("1e2dpi", 100.0 / 96.0),
+            ("calc(200dppx / 2)", 100.0),
+            ("min(1dppx, 2dppx)", 1.0),
+            ("clamp(1dppx, 2dppx, 3dppx)", 2.0),
+            ("calc(-1dppx)", 0.0),
+        ];
+        for (value, expected) in cases {
+            let got = parse_resolution(value, &limits).unwrap();
+            assert!((got - expected as f32).abs() < 1e-4, "{value}: {got}");
+        }
+        assert_eq!(parse_resolution("calc(1dppx + 1)", &limits), None);
+        assert_eq!(parse_resolution("calc(1dppx * 1dppx)", &limits), None);
+        assert_eq!(parse_resolution("-1dppx", &limits), None);
     }
 
     #[test]

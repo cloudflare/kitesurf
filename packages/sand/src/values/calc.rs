@@ -1279,7 +1279,7 @@ const POW10: [u64; 16] = [
     1_000_000_000_000_000,
 ];
 
-fn split_number_unit(s: &str) -> Option<(f64, &str)> {
+pub(crate) fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     let mut rest = s.as_bytes();
     let mut consumed = 0usize;
     let mut neg = false;

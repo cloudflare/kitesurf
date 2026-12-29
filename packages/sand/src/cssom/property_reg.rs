@@ -702,7 +702,7 @@ fn valid_type(kind: SyntaxType, value: &str, limits: &StyleLimits) -> bool {
         }
         SyntaxType::Angle => valid_angle(value),
         SyntaxType::Time => eval_time(value, &ctx, limits).is_some(),
-        SyntaxType::Resolution => parse_resolution(value).is_some(),
+        SyntaxType::Resolution => parse_resolution(value, limits).is_some(),
         SyntaxType::TransformFunction => {
             parse_transform_list(value, &ctx, limits).is_some_and(|ops| ops.len() == 1)
         }
