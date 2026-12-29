@@ -2668,7 +2668,11 @@ mod tests {
             ("[class~='']", false),
         ] {
             let attr = parse(selector);
-            assert_eq!(matches_selector(&dom, node, &attr, &ctx), want, "{selector}");
+            assert_eq!(
+                matches_selector(&dom, node, &attr, &ctx),
+                want,
+                "{selector}"
+            );
         }
     }
 }
