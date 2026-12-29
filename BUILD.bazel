@@ -153,6 +153,8 @@ js_test(
         "//packages/wave-dom:Cargo.toml",
         "//packages/wave-layout:Cargo.toml",
         "//packages/wave-paint:Cargo.toml",
+        "//packages/sand:Cargo.toml",
+        "//packages/sand-oracle:Cargo.toml",
         "//packages/wave-text:Cargo.toml",
         "//scripts/wasm-bindgen:Cargo.toml",
         "@cargo_vendor//:vendor",
