@@ -1207,6 +1207,67 @@ fn typed_map_and_filter_survive_mid_loop_gc_with_exact_accounting() {
 }
 
 #[test]
+fn array_fill_packs_full_numeric_storage_and_updates_accounting() {
+    fn kind_of(engine: &mut Engine, source: &str) -> Option<ElementsKind> {
+        let list = engine.eval_value(source).expect(source).as_object();
+        let heap = &engine.realm().vm.heap;
+        list.and_then(|id| heap.elements_of(id))
+            .and_then(|elements| heap.elements.get(elements))
+            .cloned()
+    }
+
+    let mut engine = Engine::new().expect("engine");
+    assert!(matches!(
+        kind_of(&mut engine, "Array(1000).fill(1)"),
+        Some(ElementsKind::PackedI32(data)) if data.len() == 1000 && data[0] == 1 && data[999] == 1
+    ));
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const a = Array(128).fill(-0.0); return Object.is(a[0], -0); })()"
+        ),
+        "true"
+    );
+    assert!(matches!(
+        kind_of(&mut engine, "Array(128).fill(-0.0)"),
+        Some(ElementsKind::PackedF64(_))
+    ));
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const a = Array(10).fill(1, 2, 8); return (0 in a) + ':' + (2 in a); })()"
+        ),
+        "false:true"
+    );
+    assert!(matches!(
+        kind_of(&mut engine, "Array(10).fill(1, 2, 8)"),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 10
+    ));
+    assert!(matches!(
+        kind_of(&mut engine, "new Array(16).fill(0)"),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 16
+            && data[0] == Value::from_i32(0)
+            && data[15] == Value::from_i32(0)
+    ));
+    assert!(matches!(
+        kind_of(&mut engine, "Array(128).fill(7)"),
+        Some(ElementsKind::PackedI32(data)) if data.len() == 128 && data[0] == 7 && data[127] == 7
+    ));
+    assert_eq!(
+        run(
+            &mut engine,
+            "(() => { const a = Array(200).fill(1, 10, 190); return (0 in a) + ':' + (10 in a); })()"
+        ),
+        "false:true"
+    );
+    assert!(matches!(
+        kind_of(&mut engine, "Array(200).fill(1, 10, 190)"),
+        Some(ElementsKind::PackedValues(data)) if data.len() == 200
+    ));
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
 fn tiny_map_and_filter_results_use_lazy_minimal_storage() {
     fn kind_of(engine: &mut Engine, source: &str) -> Option<ElementsKind> {
         let list = engine.eval_value(source).expect(source).as_object();
@@ -1372,5 +1433,122 @@ fn tiny_map_and_filter_results_use_lazy_minimal_storage() {
         Some(ElementsKind::PackedValues(data)) if data.len() == 2 && data.capacity() <= 8
     ));
 
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
+
+#[test]
+fn cached_source_elements_survive_unshare_detach_and_external_pushes() {
+    let mut engine = Engine::new().expect("engine");
+    let source = r#"(() => {
+        const methods = ['forEach', 'find', 'findIndex', 'some', 'every', 'reduce', 'map', 'filter'];
+        const shared = (name) => {
+            const arr = 'a,b,c,d,e'.split(',');
+            const seen = [];
+            const mutate = (i) => { if (i === 1) arr[3] = 'Z'; };
+            if (name === 'forEach') { arr.forEach((v, i) => { mutate(i); seen.push(v); }); return seen.join(''); }
+            if (name === 'find') { const r = arr.find((v, i) => { mutate(i); seen.push(v); return v === 'Z'; }); return seen.join('') + ':' + r; }
+            if (name === 'findIndex') { const r = arr.findIndex((v, i) => { mutate(i); seen.push(v); return v === 'Z'; }); return seen.join('') + ':' + r; }
+            if (name === 'some') { const r = arr.some((v, i) => { mutate(i); seen.push(v); return v === 'Z'; }); return seen.join('') + ':' + r; }
+            if (name === 'every') { const r = arr.every((v, i) => { mutate(i); seen.push(v); return v !== 'Z'; }); return seen.join('') + ':' + r; }
+            if (name === 'reduce') { return arr.reduce((a, v, i) => { mutate(i); seen.push(v); return a + v; }, ''); }
+            if (name === 'map') { return arr.map((v, i) => { mutate(i); seen.push(v); return v; }).join(''); }
+            return arr.filter((v, i) => { mutate(i); seen.push(v); return true; }).join('');
+        };
+        const dict = (name) => {
+            const arr = [10, 20, 30, 40, 50];
+            const seen = [];
+            const mutate = (i) => {
+                if (i === 1) Object.defineProperty(arr, 3, { get() { return 99; }, configurable: true });
+            };
+            if (name === 'forEach') { arr.forEach((v, i) => { mutate(i); seen.push(v); }); return seen.join(','); }
+            if (name === 'find') { const r = arr.find((v, i) => { mutate(i); seen.push(v); return v === 99; }); return seen.join(',') + ':' + r; }
+            if (name === 'findIndex') { const r = arr.findIndex((v, i) => { mutate(i); seen.push(v); return v === 99; }); return seen.join(',') + ':' + r; }
+            if (name === 'some') { const r = arr.some((v, i) => { mutate(i); seen.push(v); return v === 99; }); return seen.join(',') + ':' + r; }
+            if (name === 'every') { const r = arr.every((v, i) => { mutate(i); seen.push(v); return v !== 99; }); return seen.join(',') + ':' + r; }
+            if (name === 'reduce') { const r = arr.reduce((a, v, i) => { mutate(i); seen.push(v); return a + v; }, 0); return seen.join(',') + ':' + r; }
+            if (name === 'map') { return arr.map((v, i) => { mutate(i); seen.push(v); return v; }).join(','); }
+            return arr.filter((v, i) => { mutate(i); seen.push(v); return true; }).join(',');
+        };
+        const resized = (name) => {
+            const arr = [10, 20, 30, 40, 50];
+            const seen = [];
+            const mutate = (i) => {
+                if (i === 1) { arr.length = 2; arr.length = 5; arr[4] = 50; }
+            };
+            if (name === 'forEach') { arr.forEach((v, i) => { mutate(i); seen.push(v); }); return seen.join(','); }
+            if (name === 'find') { const r = arr.find((v, i) => { mutate(i); seen.push(v); return v === 50; }); return seen.join(',') + ':' + r; }
+            if (name === 'findIndex') { const r = arr.findIndex((v, i) => { mutate(i); seen.push(v); return v === 50; }); return seen.join(',') + ':' + r; }
+            if (name === 'some') { const r = arr.some((v, i) => { mutate(i); seen.push(v); return v === 50; }); return seen.join(',') + ':' + r; }
+            if (name === 'every') { const r = arr.every((v, i) => { mutate(i); seen.push(v); return v !== 50; }); return seen.join(',') + ':' + r; }
+            if (name === 'reduce') { const r = arr.reduce((a, v, i) => { mutate(i); seen.push(v); return a + v; }, 0); return seen.join(',') + ':' + r; }
+            if (name === 'map') { const r = arr.map((v, i) => { mutate(i); seen.push(v); return v; }); return r.length + ':' + r.join('-'); }
+            return arr.filter((v, i) => { mutate(i); seen.push(v); return true; }).join(',');
+        };
+        const external = (arr, target) => {
+            const run = (name) => {
+                const out = [];
+                if (name === 'forEach') { arr.forEach((v) => out.push(v)); return out.join(','); }
+                if (name === 'find') { const r = arr.find((v) => { out.push(v); return v === target; }); return out.join(',') + ':' + r; }
+                if (name === 'findIndex') { const r = arr.findIndex((v) => { out.push(v); return v === target; }); return out.join(',') + ':' + r; }
+                if (name === 'some') { const r = arr.some((v) => { out.push(v); return v === target; }); return out.join(',') + ':' + r; }
+                if (name === 'every') { const r = arr.every((v) => { out.push(v); return v !== target; }); return out.join(',') + ':' + r; }
+                if (name === 'reduce') { arr.reduce((a, v) => { out.push(v); return a; }, 0); return out.join(','); }
+                if (name === 'map') { const r = arr.map((v) => { out.push(v); return v; }); return out.join(',') + ':' + r.length; }
+                const r = arr.filter((v) => { out.push(v); return true; }); return out.join(',') + ':' + r.length;
+            };
+            return methods.map(run).join(';');
+        };
+        const arities = () => {
+            const arr = [10, 20, 30];
+            const out = [];
+            out.push(arr.map(() => 7).join(','));
+            out.push(arr.map((v) => v * 2).join(','));
+            out.push(arr.map((v, i) => v + i).join(','));
+            out.push(arr.map((v, i, a) => v + i + (a === arr ? 100 : 0)).join(','));
+            out.push(arr.filter(() => true).length);
+            out.push(arr.filter((v) => v > 10).join(','));
+            out.push(arr.filter((v, i) => i > 0).join(','));
+            out.push(arr.filter((v, i, a) => a === arr && i !== 1).join(','));
+            out.push(arr.findIndex(() => true));
+            out.push(arr.findIndex((v) => v === 20));
+            out.push(arr.findIndex((v, i) => i === 2 && v === 30));
+            out.push(arr.findIndex((v, i, a) => a === arr && v === 30 && i === 2));
+            out.push(arr.reduce(() => 5, 1));
+            out.push(arr.reduce((a) => a + 1, 0));
+            out.push(arr.reduce((a, v) => a + v, 0));
+            out.push(arr.reduce((a, v, i) => a + v * i, 0));
+            out.push(arr.reduce((a, v, i, src) => a + (src === arr ? v * i : 0), 0));
+            let count = 0; arr.forEach(() => { count++; }); out.push(count);
+            let one = ''; arr.forEach((v) => { one += v + '-'; }); out.push(one);
+            let two = ''; arr.forEach((v, i) => { two += v + ':' + i + ';'; }); out.push(two);
+            let three = ''; arr.forEach((v, i, a) => { three += v + ':' + i + ':' + (a === arr) + ';'; }); out.push(three);
+            return out.join('|');
+        };
+        const sharedOut = methods.map(shared).join('|');
+        const dictOut = methods.map(dict).join('|');
+        const resizedOut = methods.map(resized).join('|');
+        const extOut = [
+            external([1, 2, 3, 4], 3),
+            external([1.5, 2.5, 3.5, 4.5], 3.5),
+            external(['a', 'b', 'c', 'd'], 'c'),
+        ].join('#');
+        return [sharedOut, dictOut, resizedOut, extOut, arities()].join('$');
+    })()"#;
+    let expected = concat!(
+        "abcZe|abcZ:Z|abcZ:3|abcZ:true|abcZ:false|abcZe|abcZe|abcZe",
+        "$",
+        "10,20,30,99,50|10,20,30,99:99|10,20,30,99:3|10,20,30,99:true|10,20,30,99:false|10,20,30,99,50:209|10,20,30,99,50|10,20,30,99,50",
+        "$",
+        "10,20,50|10,20,,,50:50|10,20,,,50:4|10,20,50:true|10,20,50:false|10,20,50:80|5:10-20---50|10,20,50",
+        "$",
+        "1,2,3,4;1,2,3:3;1,2,3:2;1,2,3:true;1,2,3:false;1,2,3,4;1,2,3,4:4;1,2,3,4:4",
+        "#",
+        "1.5,2.5,3.5,4.5;1.5,2.5,3.5:3.5;1.5,2.5,3.5:2;1.5,2.5,3.5:true;1.5,2.5,3.5:false;1.5,2.5,3.5,4.5;1.5,2.5,3.5,4.5:4;1.5,2.5,3.5,4.5:4",
+        "#",
+        "a,b,c,d;a,b,c:c;a,b,c:2;a,b,c:true;a,b,c:false;a,b,c,d;a,b,c,d:4;a,b,c,d:4",
+        "$",
+        "7,7,7|20,40,60|10,21,32|110,121,132|3|20,30|20,30|10,30|0|1|2|2|5|3|60|80|80|3|10-20-30-|10:0;20:1;30:2;|10:0:true;20:1:true;30:2:true;"
+    );
+    assert_eq!(run(&mut engine, source), expected);
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
