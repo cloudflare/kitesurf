@@ -8,6 +8,7 @@ pub mod animation;
 pub mod container;
 pub mod declaration_block;
 pub mod easing;
+pub mod interpolate;
 pub mod property_reg;
 mod shorthand_text;
 pub mod timing;
