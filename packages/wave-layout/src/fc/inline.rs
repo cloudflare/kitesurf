@@ -3012,23 +3012,28 @@ pub(crate) fn node_language(
     let mut cache = LanguageCache::new();
     find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut cache)
 }
-/// Answers of the `lang` walk, by the element the walk starts from. Four direct-mapped slots
+/// Answers of the `lang` walk, by the element the walk starts from. Direct-mapped slots
 /// that live only for one call of `shape_items`, so a DOM change cannot make them stale.
 struct LanguageCache<'a> {
-    slots: [Option<(NodeId, Option<&'a str>)>; 4],
+    slots: [Option<(NodeId, Option<&'a str>)>; 8],
+    last: Option<(NodeId, Option<&'a str>)>,
 }
 impl<'a> LanguageCache<'a> {
     fn new() -> Self {
-        Self { slots: [None; 4] }
+        Self { slots: [None; 8], last: None }
     }
     #[inline]
     fn get(&self, node: NodeId) -> Option<Option<&'a str>> {
-        let (last, answer) = self.slots[node.index() as usize & 3]?;
+        if let Some((last, answer)) = self.last.filter(|(last, _)| *last == node) {
+            return Some(answer);
+        }
+        let (last, answer) = self.slots[node.index() as usize & 7]?;
         (last == node).then_some(answer)
     }
     #[inline]
     fn put(&mut self, node: NodeId, answer: Option<&'a str>) {
-        self.slots[node.index() as usize & 3] = Some((node, answer));
+        self.last = Some((node, answer));
+        self.slots[node.index() as usize & 7] = Some((node, answer));
     }
 }
 /// The language of `node_id`. Every element the walk passes through gets the same answer.
@@ -6559,13 +6564,16 @@ pub(crate) fn text_field_box(
 }
 
 pub(crate) fn resolve_style_font(fonts: &wave_text::fonts::FontRegistry, style: &BoxStyle, ch: Option<char>) -> Option<ResolvedFont> {
-    let mut buf = [0u8; 4];
-    let text: &str = match ch {
-        Some(c) => &*c.encode_utf8(&mut buf),
-        None => "",
+    let Some(ch) = ch else {
+        let key = style.font_choice_key();
+        return fonts.cached_style_font(key, || resolve_style_font_text(fonts, style, "", None));
     };
+    let mut buf = [0u8; 4];
+    let text: &str = &*ch.encode_utf8(&mut buf);
     resolve_style_font_text(fonts, style, text, None)
 }
+#[cfg(test)]
+thread_local! { static RESOLVE_CORE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 fn resolve_style_font_text(
     fonts: &wave_text::fonts::FontRegistry,
     style: &BoxStyle,
@@ -6575,6 +6583,8 @@ fn resolve_style_font_text(
     if fonts.is_empty() {
         return None;
     }
+    #[cfg(test)]
+    RESOLVE_CORE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let options = FontResolveOptions {
         language,
         emoji_presentation: None,
@@ -7100,6 +7110,64 @@ mod tests {
         assert_eq!(choose(&mut cache, &multi, 'a').map(FontId::index), Some(0));
         assert_eq!(choose(&mut cache, &multi, 'b').map(FontId::index), Some(1));
         assert_eq!(choose(&mut cache, &multi, ' ').map(FontId::index), None);
+        assert_eq!(choose(&mut cache, &multi, 'c').map(FontId::index), None);
+    }
+    #[test] fn font_choices_pick_the_face_for_each_font_style_field() {
+        use wave_text::fonts::{FontFaceDescriptors, FontStyle, FontRegistry};
+        let bytes = real_font_bytes("Arimo.ttf");
+        let mut fonts = FontRegistry::new();
+        let faces = [
+            FontFaceDescriptors { family: Some("Mix".into()), ..Default::default() },
+            FontFaceDescriptors { family: Some("Mix".into()), weight_min: Some(700.0), weight_max: Some(700.0), ..Default::default() },
+            FontFaceDescriptors { family: Some("Mix".into()), style: Some(FontStyle::Italic), ..Default::default() },
+            FontFaceDescriptors { family: Some("Mix".into()), stretch: Some(75.0), ..Default::default() },
+            FontFaceDescriptors { family: Some("Other".into()), ..Default::default() },
+        ];
+        for face in faces { fonts.register_font_with_descriptors(bytes.clone(), face).expect("face"); }
+        let named = |name: &str| BoxStyle { font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from(name))].into(), ..BoxStyle::default() };
+        let base = named("Mix");
+        let mut choices = FontChoices::default();
+        let mut pick = |style: &BoxStyle| {
+            choices.sync(&fonts);
+            choose_font(&mut choices, &fonts, style.font_choice_key(), style, "word", None).map(|(font, _)| font.index())
+        };
+        assert_eq!(pick(&base), Some(0));
+        assert_eq!(pick(&BoxStyle { font_weight: 700.0, ..base.clone() }), Some(1));
+        assert_eq!(pick(&BoxStyle { font_style: FontStyle::Italic, ..base.clone() }), Some(2));
+        assert_eq!(pick(&BoxStyle { ..base.clone() }.with_rare_field(|rare| { rare.font_stretch = 75.0; })), Some(3));
+        assert_eq!(pick(&named("Other")), Some(4));
+        assert_eq!(pick(&base), Some(0));
+    }
+    #[test] fn registering_a_face_after_layout_changes_the_next_choice() {
+        use wave_text::fonts::FontRegistry;
+        let bytes = real_font_bytes("Arimo.ttf");
+        let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Later"))].into(), ..BoxStyle::default() };
+        let mut tree = BoxTree::new(); let root = root(&mut tree, style.clone()); text(&mut tree, root, "abc", style);
+        let mut tx = TextContext::new();
+        tx.fonts.register_font_bytes(bytes.clone(), Some("Later"), Vec::new()).expect("font");
+        let font_of = |tx: &mut TextContext| {
+            let (frags, id) = run_with_text(&tree, root, 100.0, &mut ExclusionSpace::new(), tx);
+            frags.line_items(&lines(&frags, id)[0]).iter().find_map(|item| if let LineItem::TextRun { font_id, .. } = item { Some(*font_id) } else { None })
+        };
+        assert_eq!(font_of(&mut tx), Some(0));
+        tx.fonts.register_font_bytes(bytes, Some("Later"), Vec::new()).expect("font");
+        assert_eq!(font_of(&mut tx), Some(1), "a later face of the family wins at the next layout");
+    }
+    #[test] fn one_style_paragraphs_resolve_the_font_a_fixed_number_of_times() {
+        use wave_text::fonts::{FontRegistry, GenericFamily};
+        let bytes = real_font_bytes("Arimo.ttf");
+        let style = BoxStyle { font_size: 10.0, line_height: Some(12.0), font_families: vec![FontFamilyEntry::Named(std::sync::Arc::from("Body"))].into(), ..BoxStyle::default() };
+        let line = "word ".repeat(60);
+        let mut tree = BoxTree::new(); let root = root(&mut tree, style.clone());
+        for _ in 0..200 { text(&mut tree, root, &line, style.clone()); }
+        let mut tx = TextContext::new();
+        tx.fonts.register_font_bytes(bytes, Some("Body"), Vec::new()).expect("font");
+        tx.fonts.set_generic_family(GenericFamily::Serif, "Body");
+        RESOLVE_CORE_CALLS.with(|calls| calls.set(0));
+        let (frags, id) = run_with_text(&tree, root, 400.0, &mut ExclusionSpace::new(), &mut tx);
+        let calls = RESOLVE_CORE_CALLS.with(|calls| calls.get());
+        assert!(!lines(&frags, id).is_empty());
+        assert!(calls > 0 && calls <= 32, "resolve_core ran {calls} times for 200 paragraphs in one style");
     }
     #[test] fn font_choices_do_not_leak_between_styles_languages_or_registries() {
         use wave_text::fonts::GenericFamily;

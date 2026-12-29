@@ -6,7 +6,7 @@
 
 use crate::fonts::{FontId, FontRegistry};
 
-const SLOTS: usize = 256;
+const SLOTS: usize = 1024;
 const NO_FONT: u32 = u32::MAX;
 
 const INLINE_TEXT_BYTES: usize = 24;

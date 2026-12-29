@@ -663,6 +663,8 @@ struct FontStyleData {
     feature_settings: Box<[([u8; 4], u32)]>,
     /// Stylo's shared family list; one allocation means equal families with no scan.
     stylo_families: Option<FontFamilyList>,
+    /// FNV-1a of the family list, so a style's font key needs no scan of the names.
+    families_hash: u64,
 }
 
 /// Font family list plus the caps and feature settings that shape its text.
@@ -690,11 +692,13 @@ impl FontFamilies {
         {
             return Self(None);
         }
+        let families_hash = family_list_hash(&families);
         Self(Some(Arc::new(FontStyleData {
             families: families.into_boxed_slice(),
             variant_caps,
             feature_settings: feature_settings.into_boxed_slice(),
             stylo_families,
+            families_hash,
         })))
     }
 
@@ -708,6 +712,13 @@ impl FontFamilies {
         self.0
             .as_ref()
             .map_or(&[], |data| data.feature_settings.as_ref())
+    }
+
+    /// FNV-1a of the family list, the same for every style that shares it.
+    pub fn families_hash(&self) -> u64 {
+        self.0
+            .as_ref()
+            .map_or(0xcbf2_9ce4_8422_2325, |data| data.families_hash)
     }
 }
 
@@ -762,6 +773,18 @@ fn hash_font_data<H: Hasher>(
     (variant_caps as u8).style_hash(state);
     feature_settings.hash(state);
     families.hash(state);
+}
+
+/// FNV-1a over the family entries, in declaration order.
+fn family_list_hash(families: &[FontFamilyEntry]) -> u64 {
+    use wave_text::font_choice::fnv1a;
+    families
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |key, family| match family {
+            // No UTF-8 name contains 0xff.
+            FontFamilyEntry::Named(name) => fnv1a(key, name.bytes().chain([0xff])),
+            FontFamilyEntry::Generic(generic) => fnv1a(key, [0xfe, *generic as u8].into_iter()),
+        })
 }
 
 fn font_data_hash(
@@ -1528,14 +1551,10 @@ impl BoxStyle {
         for value in [degrees, self.font_weight, self.font_stretch()] {
             key = fnv1a(key, value.to_bits().to_le_bytes().into_iter());
         }
-        for family in self.font_families.iter() {
-            key = match family {
-                // No UTF-8 name contains 0xff.
-                FontFamilyEntry::Named(name) => fnv1a(key, name.bytes().chain([0xff])),
-                FontFamilyEntry::Generic(generic) => fnv1a(key, [0xfe, *generic as u8].into_iter()),
-            };
-        }
-        key
+        fnv1a(
+            key,
+            self.font_families.families_hash().to_le_bytes().into_iter(),
+        )
     }
 
     rare_flags! {
