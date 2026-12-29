@@ -219,7 +219,7 @@ impl StylePool {
             "grid-auto-flow" => match grid.auto_flow {
                 crate::computed::grid::GridAutoFlow::Row => "row".to_owned(),
                 crate::computed::grid::GridAutoFlow::Column => "column".to_owned(),
-                crate::computed::grid::GridAutoFlow::RowDense => "row dense".to_owned(),
+                crate::computed::grid::GridAutoFlow::RowDense => "dense".to_owned(),
                 crate::computed::grid::GridAutoFlow::ColumnDense => "column dense".to_owned(),
             },
             "grid-column-start" => fmt_grid_line(&grid.col_start),
@@ -2081,6 +2081,9 @@ mod tests {
         let areas = "grid-template-areas";
         assert_eq!(get("\"first ...\"", areas).as_deref(), Some("\"first .\""));
         assert_eq!(get("\"a\" \".\"", areas).as_deref(), Some("\"a\" \".\""));
+        let flow = "grid-auto-flow";
+        assert_eq!(get("row dense", flow).as_deref(), Some("dense"));
+        assert_eq!(get("dense row", flow).as_deref(), Some("dense"));
     }
 
     #[test]
