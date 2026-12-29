@@ -1769,7 +1769,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     let mut last_baseline = None;
     let mut visible_line_count = 0u32;
     let mut evicted_pieces: Vec<FragmentId> = Vec::new();
-    let (mut has_inline_edge, mut has_stand_in_edge) = (s.has_inline_edges, s.has_stand_in_edge);
+    let (has_inline_edge, has_stand_in_edge) = (s.has_inline_edges, s.has_stand_in_edge);
     if !retain_lines && !has_atomic_or_oof {
         let (mut first_plan, mut last_plan) = (None, None);
         for plan in &s.plans {
