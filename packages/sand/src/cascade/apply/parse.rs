@@ -135,6 +135,7 @@ fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
         ("-webkit-inline-box", (DisplayMode::InlineFlex, true)),
         ("-webkit-inline-flex", (DisplayMode::InlineFlex, false)),
     ];
+    find_str(ALIASES, trimmed).or_else(|| parse_display_keyword(trimmed).map(|mode| (mode, false)))
 }
 
 #[inline(never)]
