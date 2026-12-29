@@ -109,6 +109,24 @@ fn a_rollback_forgets_the_records_that_it_drops() {
 }
 
 #[test]
+fn records_are_shared_across_the_whole_page() {
+    let mut tree = FragmentTree::new();
+    let ids: Vec<FragmentId> = (0..2000)
+        .map(|index| padded(&mut tree, 20.0, 1.0 + (index % 20) as f32))
+        .collect();
+    assert_eq!(tree.rare.len(), 20);
+    tree.set_padding(ids[0], edges(9.0));
+    for (index, &id) in ids.iter().enumerate() {
+        let expected = if index == 0 {
+            9.0
+        } else {
+            1.0 + (index % 20) as f32
+        };
+        assert_eq!(padding(&tree, id), edges(expected), "fragment {index}");
+    }
+}
+
+#[test]
 fn copies_share_the_records_that_their_originals_do() {
     let mut old = FragmentTree::new();
     let parent = padded(&mut old, 90.0, 0.0);

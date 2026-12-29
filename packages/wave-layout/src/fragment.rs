@@ -12,12 +12,13 @@ mod compact;
 mod layout_cache;
 mod look;
 
+use std::hash::Hasher;
 use std::rc::Rc;
 
 use wave_dom::arena::ChunkedArena;
 use wave_dom::NodeId;
 use wave_text::shape::ShapedGlyph;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
 use crate::context::{ConstraintSpace, MarginStrut, OofCandidate, SharedSpaces};
@@ -1059,17 +1060,41 @@ pub(crate) struct EvictedLayout {
     pub(crate) shift: (f32, f32),
 }
 
-/// A record of cold data that new fragments are compared with. Its owner may still change it, until
-/// another fragment shares it.
+/// The latest record of cold data for one hash of it. Its owner may still change it, until another
+/// fragment shares it. A stale entry is harmless, as a match is confirmed by comparing records.
 #[derive(Clone, Copy, Debug)]
-struct RecentRare {
+struct RareEntry {
     slot: u32,
     owner: Option<FragmentId>,
 }
 
-/// The boxes in a row of a list mostly have a few styles that take turns, so this many records are
-/// enough to find nearly all that are the same.
-const RECENT_RARE: usize = 8;
+/// Hash of a record's content, with `-0.0` hashing as `0.0` like `PartialEq` treats it.
+fn rare_hash(rare: &FragmentRare) -> u64 {
+    let mut hash = FxHasher::default();
+    let mut add = |value: f32| {
+        hash.write_u32(if value == 0.0 { 0 } else { value.to_bits() });
+    };
+    for edges in [rare.padding, rare.border, rare.margin] {
+        for value in [edges.top, edges.right, edges.bottom, edges.left] {
+            add(value);
+        }
+    }
+    let ink = rare.ink_overflow;
+    for value in [ink.x, ink.y, ink.width, ink.height] {
+        add(value);
+    }
+    add(rare.scroll_overflow.width);
+    add(rare.scroll_overflow.height);
+    drop(add);
+    match rare.z_index {
+        Some(z_index) => {
+            hash.write_u8(1);
+            hash.write_i32(z_index);
+        }
+        None => hash.write_u8(0),
+    }
+    hash.finish()
+}
 
 /// Entries of the undo log kept for the next mark once the last one closes.
 const INLINE_LOG_KEEP: usize = 64;
@@ -1347,7 +1372,7 @@ impl<V, K: ArenaId> ChunkedMap<V, K> {
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
     rare: Vec<FragmentRare>,
-    recent_rare: Vec<RecentRare>,
+    rare_index: FxHashMap<u64, RareEntry>,
     lines: Vec<LineBox>,
     line_items: Vec<LineItem>,
     shaped_glyphs: Vec<FragmentGlyph>,
@@ -1424,7 +1449,7 @@ impl FragmentTree {
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
     pub fn shrink_to_fit(&mut self) {
         self.rare.shrink_to_fit();
-        self.recent_rare.shrink_to_fit();
+        self.rare_index.shrink_to_fit();
         self.lines.shrink_to_fit();
         self.line_items.shrink_to_fit();
         self.shaped_glyphs.shrink_to_fit();
@@ -1511,17 +1536,23 @@ impl FragmentTree {
     /// Give a new fragment its cold data. Boxes of one style mostly have the same, and then they
     /// share the record, which nothing may change from there on.
     fn put_rare(&mut self, id: FragmentId, rare: FragmentRare) {
-        let mut recent = self.recent_rare.iter_mut().rev();
-        let same = recent.find(|recent| self.rare.get(recent.slot as usize) == Some(&rare));
-        let Some((slot, owner)) = same.map(|same| (same.slot, same.owner.take())) else {
+        let hash = rare_hash(&rare);
+        let Some(entry) = self.rare_index.get(&hash).copied() else {
             self.push_rare(id, rare);
             return;
         };
-        if let Some(owner) = owner.and_then(|owner| self.get_mut(owner)) {
+        if self.rare.get(entry.slot as usize) != Some(&rare) {
+            self.push_rare(id, rare);
+            return;
+        }
+        if let Some(owner) = entry.owner.and_then(|owner| self.get_mut(owner)) {
             owner.set_flag(FLAG_OWNS_RARE, false);
         }
+        if let Some(stored) = self.rare_index.get_mut(&hash) {
+            stored.owner = None;
+        }
         if let Some(fragment) = self.get_mut(id) {
-            fragment.rare_idx = slot;
+            fragment.rare_idx = entry.slot;
         }
     }
     fn push_rare(&mut self, id: FragmentId, rare: FragmentRare) {
@@ -1532,11 +1563,9 @@ impl FragmentTree {
             return;
         }
         self.rare.push(rare);
-        if self.recent_rare.len() == RECENT_RARE {
-            self.recent_rare.remove(0);
-        }
         let owner = Some(id);
-        self.recent_rare.push(RecentRare { slot, owner });
+        self.rare_index
+            .insert(rare_hash(&rare), RareEntry { slot, owner });
         if let Some(fragment) = self.get_mut(id) {
             fragment.rare_idx = slot;
             fragment.set_flag(FLAG_OWNS_RARE, true);
@@ -2232,8 +2261,8 @@ impl FragmentTree {
             }
         }
         self.rare.truncate(mark.rare);
-        self.recent_rare
-            .retain(|recent| (recent.slot as usize) < mark.rare);
+        self.rare_index
+            .retain(|_, entry| (entry.slot as usize) < mark.rare);
         self.lines.truncate(mark.lines);
         self.line_items.truncate(mark.line_items);
         self.shaped_glyphs.truncate(mark.glyphs);
