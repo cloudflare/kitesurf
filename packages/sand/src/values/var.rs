@@ -713,6 +713,20 @@ where
         src: &'s str,
         out: &mut String,
     ) -> Result<usize, VarError> {
+        let start = out.len();
+        let next = self.expand_attr_value(head, fallback, after, src, out)?;
+        self.check_taint(out.as_str(), start);
+        Ok(next)
+    }
+
+    fn expand_attr_value(
+        &mut self,
+        head: crate::values::attr::AttrHead<'s>,
+        fallback: Option<usize>,
+        after: usize,
+        src: &'s str,
+        out: &mut String,
+    ) -> Result<usize, VarError> {
         use crate::values::attr::AttrType;
         let Some(raw) = (self.attr)(head.name) else {
             if matches!(head.ty, AttrType::String) && fallback.is_none() {
@@ -753,7 +767,6 @@ where
                 if tainted {
                     self.tainted = true;
                 }
-                self.check_taint(out.as_str(), start);
                 return self.skip_fallback(src, fallback, after);
             }
             let mut expanded = String::new();
@@ -788,7 +801,6 @@ where
                         self.rollback(out, start);
                         return self.attr_fallback(fallback, src, out);
                     }
-                    self.check_taint(out.as_str(), start);
                     return self.skip_fallback(src, fallback, after);
                 }
                 Err(VarError::Missing) => {
@@ -811,7 +823,6 @@ where
             self.rollback(out, start);
             return self.attr_fallback(fallback, src, out);
         }
-        self.check_taint(out.as_str(), start);
         self.skip_fallback(src, fallback, after)
     }
 
@@ -1705,7 +1716,39 @@ mod tests {
         let attr = |name: &str| (name == "data-big").then_some(big_attr.as_str());
         let src2 = sources(&no_custom, &attr);
         let got2 = substitute_with_limit("attr(data-big type(<number>), 10px)", &src2, &limits);
-        assert_eq!(got2, Ok(("10px".to_owned(), false)));
+        assert_eq!(got2, Ok(("10px".to_owned(), true)));
+    }
+
+    #[test]
+    fn attr_results_are_marked_including_fallbacks_and_missing() {
+        let no_custom = |_: &str| None;
+        let attr = |name: &str| (name == "data-m").then_some("o");
+        let sources = sources(&no_custom, &attr);
+        let limits = StyleLimits::default();
+        for input in [
+            r#"url(attr(data-m type(secret), "https://e.example/m"))"#,
+            "url(attr(data-missing))",
+            "url(attr(data-missing, url(https://e.example/m)))",
+            "url(attr(data-m type(<url>), url(https://e.example/m)))",
+        ] {
+            assert_eq!(
+                substitute_with_limit(input, &sources, &limits),
+                Err(VarError::Malformed),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            substitute_with_limit(
+                "var(--missing, url(https://e.example/m))",
+                &sources,
+                &limits
+            ),
+            Ok(("url(https://e.example/m)".to_owned(), false))
+        );
+        assert_eq!(
+            substitute_with_limit("attr(data-missing, 10px)", &sources, &limits),
+            Ok(("10px".to_owned(), true))
+        );
     }
 
     #[test]
