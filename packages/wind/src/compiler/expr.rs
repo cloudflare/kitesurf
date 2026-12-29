@@ -545,6 +545,9 @@ impl<'a> Compiler<'a> {
         self.bind_label(end);
         Ok(())
     }
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn emit_unary_chain(&mut self, dst: u8, root: ExprId) -> Result<(), JsError> {
         let span = self.arena.expr(root).span;
         let mark = self.temp_mark();
@@ -580,6 +583,9 @@ impl<'a> Compiler<'a> {
         result
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     fn emit_unary_in_place(&mut self, dst: u8, op: UnaryOp, span: Span) {
         match op {
             UnaryOp::Plus => self.emit_ext(ExtOp::Pos, u16::from(dst), u32::from(dst), span),

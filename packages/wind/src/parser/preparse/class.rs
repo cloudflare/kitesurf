@@ -153,9 +153,9 @@ impl Parser<'_> {
             ) {
                 return Ok(false);
             }
+            let key_bytes = self.span_bytes(self.cur.span);
             let escaped_key = self.cur.kind == TokenKind::IdentEsc
-                || (self.cur.kind == TokenKind::String
-                    && self.slice(self.cur.span).as_bytes().contains(&b'\\'));
+                || (self.cur.kind == TokenKind::String && key_bytes.contains(&b'\\'));
             if escaped_key
                 && self
                     .escaped_key_text(self.cur.span)
@@ -166,15 +166,12 @@ impl Parser<'_> {
             let is_name_tok = matches!(self.cur.kind, TokenKind::Ident | TokenKind::String);
             let key_is_ctor = is_name_tok
                 && matches!(
-                    self.slice(self.cur.span),
-                    "constructor" | "\"constructor\"" | "'constructor'"
+                    key_bytes,
+                    b"constructor" | b"\"constructor\"" | b"'constructor'"
                 );
             let key_is_proto = is_static
                 && is_name_tok
-                && matches!(
-                    self.slice(self.cur.span),
-                    "prototype" | "\"prototype\"" | "'prototype'"
-                );
+                && matches!(key_bytes, b"prototype" | b"\"prototype\"" | b"'prototype'");
             if key_is_proto {
                 return Ok(false);
             }

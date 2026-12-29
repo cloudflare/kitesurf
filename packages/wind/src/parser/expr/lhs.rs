@@ -189,7 +189,7 @@ impl Parser<'_> {
             }
             k if k.is_keyword() => {
                 self.bump()?;
-                let atom = self.atoms.intern(self.slice(token.span));
+                let atom = self.intern_plain_ident(token.span);
                 Ok((MemberProp::Ident(atom), token.span.end))
             }
             k @ (TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc) => {

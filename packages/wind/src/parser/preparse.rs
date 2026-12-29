@@ -297,34 +297,63 @@ fn is_binary_op(kind: TokenKind, allow_in: bool) -> bool {
     kind.is_binary_op(allow_in)
 }
 
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn check_lex_large(
+    atoms: &crate::atom::AtomTable,
+    lex: &[BoundName],
+    vars: &[Atom],
+    extra: &[BoundName],
+) -> PResult<()> {
+    let mut extra_set: SmallSet<Atom> = SmallSet::default();
+    if extra.len() > FEW_NAMES {
+        for &(atom, _) in extra {
+            extra_set.insert(atom);
+        }
+    }
+    let mut var_set: SmallSet<Atom> = SmallSet::default();
+    if vars.len() > FEW_NAMES {
+        for &atom in vars {
+            var_set.insert(atom);
+        }
+    }
+    let mut seen: SmallSet<Atom> = SmallSet::default();
+    for &(atom, span) in lex {
+        let in_extra = if extra.len() > FEW_NAMES {
+            extra_set.contains(&atom)
+        } else {
+            extra.iter().any(|&(o, _)| o == atom)
+        };
+        let in_vars = if vars.len() > FEW_NAMES {
+            var_set.contains(&atom)
+        } else {
+            vars.contains(&atom)
+        };
+        if !seen.insert(atom) || in_extra || in_vars {
+            return Err(super::messages::redeclared(atoms, atom, span));
+        }
+    }
+    Ok(())
+}
+
 fn check_lex(
     atoms: &crate::atom::AtomTable,
     lex: &[BoundName],
     vars: &[Atom],
     extra: &[BoundName],
 ) -> PResult<()> {
-    if lex.len() <= FEW_NAMES {
-        for (i, &(atom, span)) in lex.iter().enumerate() {
-            if lex[..i].iter().any(|&(o, _)| o == atom)
-                || extra.iter().any(|&(o, _)| o == atom)
-                || vars.contains(&atom)
-            {
-                return Err(super::messages::redeclared(atoms, atom, span));
-            }
-        }
+    if lex.is_empty() {
         return Ok(());
     }
-    let mut extra_set: SmallSet<Atom> = SmallSet::default();
-    for &(atom, _) in extra {
-        extra_set.insert(atom);
+    if lex.len() > FEW_NAMES {
+        return check_lex_large(atoms, lex, vars, extra);
     }
-    let mut var_set: SmallSet<Atom> = SmallSet::default();
-    for &atom in vars {
-        var_set.insert(atom);
-    }
-    let mut seen: SmallSet<Atom> = SmallSet::default();
-    for &(atom, span) in lex {
-        if !seen.insert(atom) || extra_set.contains(&atom) || var_set.contains(&atom) {
+    for (i, &(atom, span)) in lex.iter().enumerate() {
+        if lex[..i].iter().any(|&(o, _)| o == atom)
+            || extra.iter().any(|&(o, _)| o == atom)
+            || vars.contains(&atom)
+        {
             return Err(super::messages::redeclared(atoms, atom, span));
         }
     }
@@ -527,6 +556,9 @@ impl Parser<'_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
     pub(super) fn escaped_key_text(&self, span: Span) -> Option<String> {
         if self.cur.kind == TokenKind::IdentEsc {
             return super::lexer::decode_identifier(self.source, span).ok();

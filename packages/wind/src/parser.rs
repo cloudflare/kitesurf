@@ -869,7 +869,7 @@ impl<'a> Parser<'a> {
         let end = span.end as usize;
         self.source.as_bytes().get(start..end).unwrap_or(&[])
     }
-    #[inline(always)]
+    #[inline]
     pub(crate) fn slice(&self, span: Span) -> &'a str {
         let start = span.start as usize;
         let end = span.end as usize;

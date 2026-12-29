@@ -594,9 +594,9 @@ impl Parser<'_> {
         if let Err(err) = self.check_identifier_reference(Atom::INVALID, sp, false) {
             return pp.fail_none(err);
         }
-        Some(match self.slice(sp) {
-            "eval" => Lhs::Eval,
-            "arguments" => Lhs::Arguments,
+        Some(match self.span_bytes(sp) {
+            b"eval" => Lhs::Eval,
+            b"arguments" => Lhs::Arguments,
             _ => Lhs::Ident,
         })
     }
@@ -642,9 +642,9 @@ impl Parser<'_> {
                     if let Err(err) = self.check_identifier_reference(Atom::INVALID, sp, false) {
                         return pp.fail_none(err);
                     }
-                    match self.slice(sp) {
-                        "eval" => Lhs::Eval,
-                        "arguments" => Lhs::Arguments,
+                    match self.span_bytes(sp) {
+                        b"eval" => Lhs::Eval,
+                        b"arguments" => Lhs::Arguments,
                         _ => Lhs::Ident,
                     }
                 } else {

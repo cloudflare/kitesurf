@@ -169,56 +169,68 @@ pub(crate) const fn fold_u64_nonzero(hash: u64) -> u32 {
 }
 
 #[inline(always)]
-fn read_u32_le(bytes: &[u8], pos: usize) -> u64 {
-    u64::from(u32::from_le_bytes(
-        bytes[pos..pos + 4].try_into().unwrap_or([0; 4]),
-    ))
+fn pair_u64_le(chunk: &[u8; 16]) -> (u64, u64) {
+    let a = u64::from_le_bytes([
+        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+    ]);
+    let b = u64::from_le_bytes([
+        chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+    ]);
+    (a, b)
 }
 
-#[inline(always)]
-fn read_u64_le(bytes: &[u8], pos: usize) -> u64 {
-    u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap_or([0; 8]))
+// Outlines the >16-byte loop so the hot short-identifier path stays small and
+// free of panicking slice bounds checks.
+#[cold]
+#[inline(never)]
+fn hash_bytes_long(k0: u64, k1: u64, bytes: &[u8]) -> u64 {
+    let mut acc = k0 ^ SECRET2;
+    let mut rest = bytes;
+    while rest.len() > 16 {
+        let Some((chunk, tail)) = rest.split_first_chunk::<16>() else {
+            break;
+        };
+        let (a, b) = pair_u64_le(chunk);
+        acc = mum(a ^ k0, b ^ acc) ^ k1;
+        rest = tail;
+    }
+    if let Some(last) = bytes.last_chunk::<16>() {
+        let (a, b) = pair_u64_le(last);
+        acc = mum(a ^ k0, b ^ acc) ^ k1;
+    }
+    mum(acc ^ (bytes.len() as u64), k0 ^ SECRET0)
 }
 
-/// Keyed hash over arbitrary byte slices, optimized for short JS identifiers and keys.
+// Uses fixed-size chunk loads so 1..16 byte identifiers hash without bounds-check
+// panics while keeping full two-round keyed mixing.
 #[inline]
 pub(crate) fn hash_bytes(seed: u64, bytes: &[u8]) -> u64 {
     let len = bytes.len();
     let (k0, k1) = (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES);
-    if len == 0 {
-        return mum(k0 ^ SECRET2, k1);
-    }
-    if len <= 3 {
-        let packed = (u64::from(bytes[0]) << 16)
-            | (u64::from(bytes[len >> 1]) << 8)
-            | u64::from(bytes[len - 1])
-            | ((len as u64) << 24);
-        return mum(mum(packed ^ k0, k1) ^ SECRET2, k0 | ODD_HALVES);
-    }
+    let k0_odd = k0 | ODD_HALVES;
     if len <= 8 {
-        let packed = read_u32_le(bytes, 0) | (read_u32_le(bytes, len - 4) << 32);
-        return mum(
-            mum(packed ^ k0, (len as u64) ^ k1) ^ SECRET2,
-            k0 | ODD_HALVES,
-        );
+        if let (Some(&head), Some(&tail)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+            let packed =
+                u64::from(u32::from_le_bytes(head)) | (u64::from(u32::from_le_bytes(tail)) << 32);
+            return mum(mum(packed ^ k0, (len as u64) ^ k1) ^ SECRET2, k0_odd);
+        }
+        let packed = match bytes {
+            [] => return mum(k0 ^ SECRET2, k1),
+            [a] => u64::from(*a) | (1u64 << 24),
+            [a, b] => u64::from(*a) | (u64::from(*b) << 8) | (2u64 << 24),
+            [a, b, c, ..] => {
+                u64::from(*a) | (u64::from(*b) << 8) | (u64::from(*c) << 16) | ((len as u64) << 24)
+            }
+        };
+        return mum(mum(packed ^ k0, k1) ^ SECRET2, k0_odd);
     }
-    if len <= 16 {
-        let (a, b) = (read_u64_le(bytes, 0), read_u64_le(bytes, len - 8));
+    if len <= 16
+        && let (Some(&head), Some(&tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>())
+    {
+        let (a, b) = (u64::from_le_bytes(head), u64::from_le_bytes(tail));
         return mum(mum(a ^ k0, b ^ k1) ^ (len as u64), k0 ^ SECRET2);
     }
-    let (mut acc, mut pos) = (k0 ^ SECRET2, 0usize);
-    while pos + 16 < len {
-        acc = mum(
-            read_u64_le(bytes, pos) ^ k0,
-            read_u64_le(bytes, pos + 8) ^ acc,
-        ) ^ k1;
-        pos += 16;
-    }
-    let mixed = mum(
-        read_u64_le(bytes, len - 16) ^ k0,
-        read_u64_le(bytes, len - 8) ^ acc,
-    ) ^ k1;
-    mum(mixed ^ (len as u64), k0 ^ SECRET0)
+    hash_bytes_long(k0, k1, bytes)
 }
 
 #[inline(always)]
@@ -235,54 +247,69 @@ fn pack_tail(iter: impl Iterator<Item = u64>, count: usize) -> (u64, u64) {
 }
 
 #[inline(always)]
-fn pack4<T: Copy + Into<u64>>(items: &[T], pos: usize) -> u64 {
-    items[pos].into()
-        | (items[pos + 1].into() << 16)
-        | (items[pos + 2].into() << 32)
-        | (items[pos + 3].into() << 48)
+fn pack4_arr<T: Copy + Into<u64>>(items: &[T; 4]) -> u64 {
+    items[0].into() | (items[1].into() << 16) | (items[2].into() << 32) | (items[3].into() << 48)
 }
 
-/// Packs up to seven units into two 64-bit lanes, four per lane, without an iterator.
 #[inline(always)]
-fn pack_short<T: Copy + Into<u64>>(items: &[T]) -> (u64, u64) {
+fn pack_up_to_4<T: Copy + Into<u64>>(items: &[T]) -> u64 {
     match items {
-        [] => (0, 0),
-        [a] => ((*a).into(), 0),
-        [a, b] => ((*a).into() | ((*b).into() << 16), 0),
-        [a, b, c] => ((*a).into() | ((*b).into() << 16) | ((*c).into() << 32), 0),
-        [a, b, c, d] => (
-            (*a).into() | ((*b).into() << 16) | ((*c).into() << 32) | ((*d).into() << 48),
-            0,
-        ),
-        [a, b, c, d, e] => (
-            (*a).into() | ((*b).into() << 16) | ((*c).into() << 32) | ((*d).into() << 48),
-            (*e).into(),
-        ),
-        [a, b, c, d, e, f] => (
-            (*a).into() | ((*b).into() << 16) | ((*c).into() << 32) | ((*d).into() << 48),
-            (*e).into() | ((*f).into() << 16),
-        ),
-        [a, b, c, d, e, f, g] => (
-            (*a).into() | ((*b).into() << 16) | ((*c).into() << 32) | ((*d).into() << 48),
-            (*e).into() | ((*f).into() << 16) | ((*g).into() << 32),
-        ),
-        _ => pack_tail(items.iter().map(|&x| x.into()), items.len()),
+        [] => 0,
+        [a] => (*a).into(),
+        [a, b] => (*a).into() | ((*b).into() << 16),
+        [a, b, c] => (*a).into() | ((*b).into() << 16) | ((*c).into() << 32),
+        [a, b, c, d, ..] => {
+            (*a).into() | ((*b).into() << 16) | ((*c).into() << 32) | ((*d).into() << 48)
+        }
     }
 }
 
-#[inline(always)]
-fn hash_u16_slice<T: Copy + Into<u64>>(seed: u64, items: &[T]) -> u64 {
-    let (k0, k1) = (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES);
-    let (mut acc, mut pos) = (k0 ^ SECRET2, 0usize);
-    while pos + 8 <= items.len() {
-        acc = mum(pack4(items, pos) ^ k0, pack4(items, pos + 4) ^ acc) ^ k1;
-        pos += 8;
+// Outlines the >=8-unit loop so short string map lookups stay compact when inlined
+// into collection hashing while matching `hash_u16_iter` bit for bit.
+#[inline(never)]
+fn hash_u16_slice_long<T: Copy + Into<u64>>(k0: u64, k1: u64, items: &[T]) -> u64 {
+    let mut acc = k0 ^ SECRET2;
+    let mut rest = items;
+    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+        let a = chunk[0].into()
+            | (chunk[1].into() << 16)
+            | (chunk[2].into() << 32)
+            | (chunk[3].into() << 48);
+        let b = chunk[4].into()
+            | (chunk[5].into() << 16)
+            | (chunk[6].into() << 32)
+            | (chunk[7].into() << 48);
+        acc = mum(a ^ k0, b ^ acc) ^ k1;
+        rest = tail;
     }
-    if pos < items.len() {
-        let (a, b) = pack_short(&items[pos..]);
+    if !rest.is_empty() {
+        let (a, b) = match rest.split_first_chunk::<4>() {
+            Some((head, tail)) => (pack4_arr(head), pack_up_to_4(tail)),
+            None => (pack_up_to_4(rest), 0),
+        };
         acc = mum(a ^ k0, b ^ acc) ^ k1;
     }
     mum(acc ^ (items.len() as u64), k0 ^ SECRET0)
+}
+
+#[inline]
+fn hash_u16_slice<T: Copy + Into<u64>>(seed: u64, items: &[T]) -> u64 {
+    let (k0, k1) = (seed ^ SECRET0, seed.wrapping_add(SECRET1) | ODD_HALVES);
+    let len = items.len();
+    if len == 0 {
+        return mum(k0 ^ SECRET2, k0 ^ SECRET0);
+    }
+    if len <= 4 {
+        let acc = mum(pack_up_to_4(items) ^ k0, k0 ^ SECRET2) ^ k1;
+        return mum(acc ^ (len as u64), k0 ^ SECRET0);
+    }
+    if len < 8
+        && let Some((head, tail)) = items.split_first_chunk::<4>()
+    {
+        let acc = mum(pack4_arr(head) ^ k0, pack_up_to_4(tail) ^ k0 ^ SECRET2) ^ k1;
+        return mum(acc ^ (len as u64), k0 ^ SECRET0);
+    }
+    hash_u16_slice_long(k0, k1, items)
 }
 
 /// Keyed hash over UTF-16 code units; agrees bit-for-bit with `hash_latin1_as_u16s`.

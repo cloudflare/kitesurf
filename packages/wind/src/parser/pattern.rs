@@ -498,14 +498,32 @@ impl Parser<'_> {
         names: &[BoundName],
         span: Span,
     ) -> Result<(), JsError> {
-        let mut seen: SmallSet<Atom> = SmallSet::default();
+        if names.len() > FEW_NAMES {
+            return self.check_duplicate_names_large(names, span);
+        }
         for (index, &(atom, name_span)) in names.iter().enumerate() {
-            let duplicate = if names.len() <= FEW_NAMES {
-                names[..index].iter().any(|&(other, _)| other == atom)
-            } else {
-                !seen.insert(atom)
-            };
-            if duplicate {
+            if names[..index].iter().any(|&(other, _)| other == atom) {
+                let err_span = if name_span.start == name_span.end {
+                    span
+                } else {
+                    name_span
+                };
+                return Err(JsError::syntax(
+                    "Duplicate parameter name not allowed in this context",
+                    err_span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    fn check_duplicate_names_large(&self, names: &[BoundName], span: Span) -> Result<(), JsError> {
+        let mut seen: SmallSet<Atom> = SmallSet::default();
+        for &(atom, name_span) in names {
+            if !seen.insert(atom) {
                 let err_span = if name_span.start == name_span.end {
                     span
                 } else {

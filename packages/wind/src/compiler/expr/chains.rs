@@ -234,6 +234,8 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     pub(super) fn emit_exp_chain(&mut self, dst: u8, root: ExprId) -> Result<(), JsError> {
         let mut lefts: Vec<(ExprId, Span)> = Vec::new();

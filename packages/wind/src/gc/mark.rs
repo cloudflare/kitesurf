@@ -57,7 +57,7 @@ pub(crate) struct Work {
     /// Set while a full collection also finds out which code is alive.
     /// Otherwise all of it is, and its constants are among the roots.
     pub(super) code: Option<ReachedCode>,
-    pub(super) waiting: Option<WaitingTable>,
+    pub(super) waiting: Option<Box<WaitingTable>>,
     /// How many of `weak_maps` have been read. Marking comes back to them after it has read some
     /// code, and there can be more of them then.
     pub(super) maps_read: usize,
@@ -144,6 +144,7 @@ impl Work {
     }
 
     /// Empties the lists for the next collection, keeping their room.
+    #[inline(never)]
     pub(super) fn clear(&mut self) {
         self.values.clear();
         self.gray.clear();
@@ -202,7 +203,7 @@ impl Work {
         if !value.is_gc_managed() {
             return;
         }
-        let table = self.waiting.get_or_insert_with(WaitingTable::default);
+        let table = self.waiting.get_or_insert_with(Box::default);
         let idx = u32::try_from(table.entries.len()).unwrap_or(NO_WAIT_ENTRY);
         // Skipping an entry would free a value that is still in use.
         assert!(idx != NO_WAIT_ENTRY, "too many waiting weak map entries");
@@ -297,6 +298,13 @@ thread_local! {
     static MARK_WORK: RefCell<Work> = const { RefCell::new(Work::new()) };
 }
 
+// Keeps the whole-struct swap out of `drain` so marking avoids extra stack/heap traffic
+// and code bloat on entry, exit, and unwind.
+#[inline(never)]
+fn swap_work(a: &mut Work, b: &mut Work) {
+    core::mem::swap(a, b);
+}
+
 // Swaps the caller's work list back out of `MARK_WORK` on unwind so panics never leave
 // retained buffers stranded in the thread-local slot.
 struct RestoreWork<'a> {
@@ -306,7 +314,7 @@ struct RestoreWork<'a> {
 
 impl Drop for RestoreWork<'_> {
     fn drop(&mut self) {
-        core::mem::swap(self.slot, self.caller);
+        swap_work(self.slot, self.caller);
     }
 }
 
@@ -326,7 +334,7 @@ enum PopOutcome {
 pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
     MARK_WORK.with(|slot| {
         let mut guard = slot.borrow_mut();
-        core::mem::swap(&mut *guard, work);
+        swap_work(&mut guard, work);
         let restore = RestoreWork {
             slot: &mut guard,
             caller: work,

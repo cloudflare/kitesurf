@@ -76,13 +76,24 @@ impl Compiler<'_> {
     /// when there is no parameter to map.
     pub(crate) fn arguments_map_payload(&mut self, plans: &[ParamPlan]) -> Result<u32, JsError> {
         let params = simple_names(self.arena, plans).unwrap_or_default();
+        if params.is_empty() {
+            return Ok(0);
+        }
         let mut units: Vec<u16> = vec![0; params.len()];
-        let mut seen: SmallSet<Atom> = SmallSet::default();
-        for (index, atom) in params.iter().enumerate().rev() {
-            let duplicated_later = !seen.insert(*atom);
-            let slot = plans[index].slot;
-            if !duplicated_later && slot != 0 {
-                units[index] = u16::from(slot);
+        if params.len() <= 16 {
+            for (index, atom) in params.iter().enumerate() {
+                let slot = plans[index].slot;
+                if slot != 0 && !params[index + 1..].contains(atom) {
+                    units[index] = u16::from(slot);
+                }
+            }
+        } else {
+            let mut seen: SmallSet<Atom> = SmallSet::default();
+            for (index, atom) in params.iter().enumerate().rev() {
+                let slot = plans[index].slot;
+                if seen.insert(*atom) && slot != 0 {
+                    units[index] = u16::from(slot);
+                }
             }
         }
         if units.iter().all(|&unit| unit == 0) {

@@ -239,10 +239,27 @@ impl FuncCtx {
                 None => overflow.push((key, label)),
             }
         }
-        if overflow.is_empty() {
-            self.emit_raw_switch_table(reg, slots, labels, span);
+        if !overflow.is_empty() {
+            self.emit_case_table_overflow(strings, reg, slots, labels, overflow, miss, span);
             return;
         }
+        self.emit_raw_switch_table(reg, slots, labels, span);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_case_table_overflow(
+        &mut self,
+        strings: &StringArena,
+        reg: u8,
+        slots: Vec<Value>,
+        mut labels: Vec<usize>,
+        overflow: Vec<(Value, usize)>,
+        miss: usize,
+        span: Span,
+    ) {
         let overflow_label = self.labels.len();
         self.labels.push(None);
         for (idx, target) in labels.iter_mut().enumerate() {

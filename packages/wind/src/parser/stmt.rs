@@ -77,7 +77,10 @@ impl Parser<'_> {
             let directive_candidate = in_prologue && self.current_is_string_token();
             let dir_span = self.cur.span;
             let raw_use_strict = directive_candidate
-                && matches!(self.slice(dir_span), "\"use strict\"" | "'use strict'");
+                && matches!(
+                    self.span_bytes(dir_span),
+                    b"\"use strict\"" | b"'use strict'"
+                );
             let stmt = self.parse_statement(false)?;
             if directive_candidate && self.is_directive_stmt(stmt, dir_span) {
                 directive_spans.push(dir_span);

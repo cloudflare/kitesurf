@@ -56,6 +56,7 @@ pub(crate) enum ParenArrow {
 #[derive(Default)]
 pub(crate) struct ArrowCache {
     pub(crate) no_arrow_range: (u32, u32),
+    max_scanned_end: u32,
     scans: SmallMap<u32, ParenArrow>,
 }
 
@@ -65,7 +66,7 @@ impl ArrowCache {
         if self.no_arrow_range.0 <= open && open < self.no_arrow_range.1 {
             return Some(ParenArrow::No);
         }
-        if self.scans.is_empty() {
+        if open >= self.max_scanned_end {
             return None;
         }
         self.scans.get(&open).copied()
@@ -73,6 +74,7 @@ impl ArrowCache {
 
     #[inline]
     pub(crate) fn record_scan(&mut self, open: u32, res: ParenArrow) {
+        self.max_scanned_end = self.max_scanned_end.max(open.saturating_add(1));
         self.scans.insert(open, res);
     }
 
@@ -89,6 +91,7 @@ impl ArrowCache {
     #[inline]
     pub(crate) fn clear_scans(&mut self) {
         self.no_arrow_range = (0, 0);
+        self.max_scanned_end = 0;
         if !self.scans.is_empty() {
             self.scans.clear();
         }
@@ -224,19 +227,71 @@ fn cannot_start_paren_arrow(bytes: &[u8], open: usize) -> bool {
     false
 }
 
-// Caches nested open parens on close so inner opens are answered in O(1) without rescanning.
+// Handles flat `(...)` without allocating stack vectors; nested `(` delegates
+// to `paren_arrow_scan_nested` so deep nesting still scans linearly.
 #[optimize(size)]
 fn paren_arrow_scan(bytes: &[u8], open: u32, cache: &mut ArrowCache) -> ParenArrow {
     if let Some(cached) = cache.lookup_scan(open) {
         return cached;
     }
-    if cannot_start_paren_arrow(bytes, open as usize) {
+    if bytes.get(open as usize) != Some(&b'(') || cannot_start_paren_arrow(bytes, open as usize) {
         return ParenArrow::No;
     }
-    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
-    let mut inner: SmallVec<[(u32, ParenArrow); 8]> = SmallVec::new();
-    let mut pos = open as usize;
+    let mut pos = open as usize + 1;
     let mut saw_arrow = false;
+    while let Some(&b) = bytes.get(pos) {
+        match PAREN_SCAN[b as usize] {
+            0 => pos += 1,
+            1 => return paren_arrow_scan_nested(bytes, open, pos, saw_arrow, cache),
+            2 => {
+                let res = after_paren_arrow_possible(bytes, pos + 1);
+                #[cfg(test)]
+                add_arrow_scan_bytes(pos + 1 - open as usize);
+                return res;
+            }
+            3 | 4 => match skip_simple_string(bytes, pos + 1, b) {
+                Some(next) => pos = next,
+                None => {
+                    #[cfg(test)]
+                    add_arrow_scan_bytes(pos + 1 - open as usize);
+                    return ParenArrow::Maybe;
+                }
+            },
+            6 => {
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    saw_arrow = true;
+                }
+                pos += 1;
+            }
+            _ => {
+                #[cfg(test)]
+                add_arrow_scan_bytes(pos + 1 - open as usize);
+                return ParenArrow::Maybe;
+            }
+        }
+    }
+    #[cfg(test)]
+    add_arrow_scan_bytes(pos - open as usize);
+    ParenArrow::No
+}
+
+// Records nested open parens into `ArrowCache` so later inner visits answer in O(1)
+// without re-scanning deeply nested parameter lists.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn paren_arrow_scan_nested(
+    bytes: &[u8],
+    open: u32,
+    nested_open: usize,
+    mut saw_arrow: bool,
+    cache: &mut ArrowCache,
+) -> ParenArrow {
+    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
+    opens.push(open);
+    opens.push(nested_open as u32);
+    let mut inner: SmallVec<[(u32, ParenArrow); 8]> = SmallVec::new();
+    let mut pos = nested_open + 1;
     let mut out = ParenArrow::No;
     let mut range_set = false;
     while let Some(&b) = bytes.get(pos) {
@@ -289,8 +344,6 @@ fn paren_arrow_scan(bytes: &[u8], open: u32, cache: &mut ArrowCache) -> ParenArr
     let _ = pos;
     #[cfg(test)]
     add_arrow_scan_bytes(pos - open as usize);
-    // The range already answers every open inside it, so inner entries are only worth
-    // recording when the scan proved no such range.
     if !range_set {
         for (inner_open, res) in inner {
             cache.record_inner(bytes, inner_open, res);

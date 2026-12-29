@@ -322,6 +322,7 @@ pub(super) fn scan_class<S: AstScan>(
     Ok(())
 }
 
+#[optimize(size)]
 pub(super) fn scan_expr<S: AstScan>(
     s: &mut S,
     arena: &AstArena,
@@ -406,6 +407,8 @@ pub(super) fn scan_expr<S: AstScan>(
     result
 }
 
+#[inline(never)]
+#[optimize(size)]
 fn walk_operand<S: AstScan>(
     s: &mut S,
     arena: &AstArena,
@@ -826,6 +829,13 @@ impl<'a> BodyScanner<'a> {
         }
     }
 
+    #[inline(never)]
+    fn push_task(&mut self, task: ScanTask) {
+        self.tasks.push(task);
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
     fn drain(&mut self, arena: &AstArena) {
         while let Some(task) = self.tasks.pop() {
             self.step(arena, task);
@@ -861,6 +871,7 @@ impl AstVisitor for BodyScanner<'_> {
 }
 
 impl BodyScanner<'_> {
+    #[optimize(size)]
     fn step(&mut self, arena: &AstArena, task: ScanTask) {
         match task {
             ScanTask::Stmt(id) => self.step_stmt(arena, id),
@@ -874,14 +885,17 @@ impl BodyScanner<'_> {
             ScanTask::CaseList { cases, index } => self.step_case_list(arena, cases, index),
             ScanTask::CatchBody { param, body } => {
                 self.tracker.catch_param(arena, param);
-                self.tasks.push(ScanTask::Stmt(body));
-                self.tasks.push(ScanTask::Pat(param));
+                self.push_task(ScanTask::Stmt(body));
+                if !param.is_none() && !matches!(arena.pat(param).kind, PatKind::Ident(_)) {
+                    self.push_task(ScanTask::Pat(param));
+                }
             }
             ScanTask::EnterLoop => self.tracker.enter_loop(),
             ScanTask::LeaveLoop => self.tracker.leave_loop(),
         }
     }
 
+    #[optimize(size)]
     fn step_stmt(&mut self, arena: &AstArena, id: StmtId) {
         if id.is_none() {
             return;
@@ -893,7 +907,7 @@ impl BodyScanner<'_> {
         match &node.kind {
             StmtKind::Block { body } => {
                 if body.len != 0 {
-                    self.tasks.push(ScanTask::StmtList {
+                    self.push_task(ScanTask::StmtList {
                         range: *body,
                         next: 0,
                     });
@@ -909,9 +923,9 @@ impl BodyScanner<'_> {
                 alternate,
             } => {
                 if !alternate.is_none() {
-                    self.tasks.push(ScanTask::Stmt(*alternate));
+                    self.push_task(ScanTask::Stmt(*alternate));
                 }
-                self.tasks.push(ScanTask::Stmt(*consequent));
+                self.push_task(ScanTask::Stmt(*consequent));
                 self.expr_loop(arena, *test);
             }
             StmtKind::For {
@@ -920,33 +934,37 @@ impl BodyScanner<'_> {
                 update,
                 body,
             } => {
-                self.tasks.push(ScanTask::LeaveLoop);
-                self.tasks.push(ScanTask::Stmt(*body));
-                self.tasks.push(ScanTask::Expr(*update));
-                self.tasks.push(ScanTask::Expr(*test));
-                self.tasks.push(ScanTask::EnterLoop);
+                self.push_task(ScanTask::LeaveLoop);
+                self.push_task(ScanTask::Stmt(*body));
+                if !update.is_none() {
+                    self.push_task(ScanTask::Expr(*update));
+                }
+                if !test.is_none() {
+                    self.push_task(ScanTask::Expr(*test));
+                }
+                self.push_task(ScanTask::EnterLoop);
                 self.for_init(arena, init);
             }
             StmtKind::ForIn { left, right, body }
             | StmtKind::ForOf {
                 left, right, body, ..
             } => {
-                self.tasks.push(ScanTask::LeaveLoop);
-                self.tasks.push(ScanTask::Stmt(*body));
-                self.tasks.push(ScanTask::EnterLoop);
-                self.tasks.push(ScanTask::Expr(*right));
+                self.push_task(ScanTask::LeaveLoop);
+                self.push_task(ScanTask::Stmt(*body));
+                self.push_task(ScanTask::EnterLoop);
+                self.push_task(ScanTask::Expr(*right));
                 self.head(arena, left);
             }
             StmtKind::While { test, body } => {
-                self.tasks.push(ScanTask::LeaveLoop);
-                self.tasks.push(ScanTask::Stmt(*body));
+                self.push_task(ScanTask::LeaveLoop);
+                self.push_task(ScanTask::Stmt(*body));
                 self.tracker.enter_loop();
                 self.expr_loop(arena, *test);
             }
             StmtKind::DoWhile { body, test } => {
-                self.tasks.push(ScanTask::LeaveLoop);
-                self.tasks.push(ScanTask::Expr(*test));
-                self.tasks.push(ScanTask::Stmt(*body));
+                self.push_task(ScanTask::LeaveLoop);
+                self.push_task(ScanTask::Expr(*test));
+                self.push_task(ScanTask::Stmt(*body));
                 self.tracker.enter_loop();
             }
             StmtKind::Switch {
@@ -954,7 +972,7 @@ impl BodyScanner<'_> {
                 cases,
             } => {
                 if cases.len != 0 {
-                    self.tasks.push(ScanTask::CaseList {
+                    self.push_task(ScanTask::CaseList {
                         cases: *cases,
                         index: 0,
                     });
@@ -966,14 +984,16 @@ impl BodyScanner<'_> {
                 handler,
                 finalizer,
             } => {
-                self.tasks.push(ScanTask::Stmt(*finalizer));
+                if !finalizer.is_none() {
+                    self.push_task(ScanTask::Stmt(*finalizer));
+                }
                 if let Some(clause) = handler {
-                    self.tasks.push(ScanTask::CatchBody {
+                    self.push_task(ScanTask::CatchBody {
                         param: clause.param,
                         body: clause.body,
                     });
                 }
-                self.tasks.push(ScanTask::Stmt(*block));
+                self.push_task(ScanTask::Stmt(*block));
             }
             StmtKind::Throw { arg } | StmtKind::Return { arg } => {
                 if !arg.is_none() {
@@ -982,7 +1002,7 @@ impl BodyScanner<'_> {
             }
             StmtKind::With { object, body } => {
                 self.tracker.with_statement();
-                self.tasks.push(ScanTask::Stmt(*body));
+                self.push_task(ScanTask::Stmt(*body));
                 self.expr_loop(arena, *object);
             }
             StmtKind::Labeled { .. } => self.push_labeled(arena, id),
@@ -1058,14 +1078,16 @@ impl BodyScanner<'_> {
                 }
                 ExprKind::Object { props } => self.object_props(arena, *props, &mut pending),
                 ExprKind::Function(func) | ExprKind::Arrow(func) => {
-                    self.tasks.push(ScanTask::Function(*func));
+                    self.push_task(ScanTask::Function(*func));
                 }
-                ExprKind::Class(class) => self.tasks.push(ScanTask::Class(*class)),
+                ExprKind::Class(class) => self.push_task(ScanTask::Class(*class)),
                 _ => push_expr_children(arena, id, &mut pending),
             }
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn step_pat(&mut self, arena: &AstArena, id: PatId) {
         if id.is_none() {
             return;
@@ -1075,7 +1097,7 @@ impl BodyScanner<'_> {
             PatKind::Array { elems } => {
                 for &elem in arena.pat_items(*elems).iter().rev() {
                     if !elem.is_none() {
-                        self.tasks.push(ScanTask::Pat(elem));
+                        self.push_task(ScanTask::Pat(elem));
                     }
                 }
             }
@@ -1083,26 +1105,27 @@ impl BodyScanner<'_> {
                 for prop in arena.pat_props(*props).iter().rev() {
                     match prop {
                         PatProp::KeyValue { key, value } => {
-                            self.tasks.push(ScanTask::Pat(*value));
+                            self.push_task(ScanTask::Pat(*value));
                             self.push_prop_key(key);
                         }
                         PatProp::Shorthand { init, .. } => {
                             if !init.is_none() {
-                                self.tasks.push(ScanTask::Expr(*init));
+                                self.push_task(ScanTask::Expr(*init));
                             }
                         }
-                        PatProp::Rest(inner) => self.tasks.push(ScanTask::Pat(*inner)),
+                        PatProp::Rest(inner) => self.push_task(ScanTask::Pat(*inner)),
                     }
                 }
             }
             PatKind::Default { pat, init } => {
-                self.tasks.push(ScanTask::Expr(*init));
-                self.tasks.push(ScanTask::Pat(*pat));
+                self.push_task(ScanTask::Expr(*init));
+                self.push_task(ScanTask::Pat(*pat));
             }
-            PatKind::Rest(inner) => self.tasks.push(ScanTask::Pat(*inner)),
+            PatKind::Rest(inner) => self.push_task(ScanTask::Pat(*inner)),
         }
     }
 
+    #[optimize(size)]
     fn step_function(&mut self, arena: &AstArena, id: FnId) {
         self.tracker.closure();
         let func = &arena.functions[id.0 as usize];
@@ -1128,33 +1151,40 @@ impl BodyScanner<'_> {
         }
     }
 
+    #[optimize(size)]
     fn push_function_body(&mut self, arena: &AstArena, id: FnId) {
         let func = &arena.functions[id.0 as usize];
         match func.body(arena) {
-            FunctionBody::Expr(expr) => self.tasks.push(ScanTask::Expr(expr)),
+            FunctionBody::Expr(expr) => self.push_task(ScanTask::Expr(expr)),
             FunctionBody::Stmts { range, .. } if range.len != 0 => {
-                self.tasks.push(ScanTask::StmtList { range, next: 0 });
+                self.push_task(ScanTask::StmtList { range, next: 0 });
             }
             _ => {}
         }
 
         for &param in arena.pat_items(func.params).iter().rev() {
-            self.tasks.push(ScanTask::Pat(param));
+            if !param.is_none() && !matches!(arena.pat(param).kind, PatKind::Ident(_)) {
+                self.push_task(ScanTask::Pat(param));
+            }
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn step_class(&mut self, arena: &AstArena, id: ClassId) {
         self.tracker.closure();
         let class = &arena.classes[id.0 as usize];
         let elems = arena.class_elems(class.elems);
         for index in (0..elems.len()).rev() {
-            self.tasks.push(ScanTask::ClassElem(id, index));
+            self.push_task(ScanTask::ClassElem(id, index));
         }
         if !class.heritage.is_none() {
-            self.tasks.push(ScanTask::Expr(class.heritage));
+            self.push_task(ScanTask::Expr(class.heritage));
         }
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn step_class_elem(&mut self, arena: &AstArena, id: ClassId, index: usize) {
         let class = &arena.classes[id.0 as usize];
         let Some(elem) = arena.class_elems(class.elems).get(index) else {
@@ -1162,18 +1192,18 @@ impl BodyScanner<'_> {
         };
         match elem {
             ClassElementAst::Method { key, func, .. } => {
-                self.tasks.push(ScanTask::Function(*func));
+                self.push_task(ScanTask::Function(*func));
                 self.push_prop_key(key);
             }
             ClassElementAst::Field { key, value, .. } => {
                 if !value.is_none() {
-                    self.tasks.push(ScanTask::Expr(*value));
+                    self.push_task(ScanTask::Expr(*value));
                 }
                 self.push_prop_key(key);
             }
             ClassElementAst::StaticBlock { body, .. } => {
                 if body.len != 0 {
-                    self.tasks.push(ScanTask::StmtList {
+                    self.push_task(ScanTask::StmtList {
                         range: *body,
                         next: 0,
                     });
@@ -1184,21 +1214,24 @@ impl BodyScanner<'_> {
 
     fn push_prop_key(&mut self, key: &PropKey) {
         if let PropKey::Computed(expr) = key {
-            self.tasks.push(ScanTask::Expr(*expr));
+            self.push_task(ScanTask::Expr(*expr));
         }
     }
 }
 
 impl BodyScanner<'_> {
+    #[optimize(size)]
     fn declarators(&mut self, arena: &AstArena, kind: VarKind, decls: Range) {
         for decl in arena.declarators(decls) {
             self.tracker.declarator(arena, kind, decl);
         }
         for decl in arena.declarators(decls).iter().rev() {
             if !decl.init.is_none() {
-                self.tasks.push(ScanTask::Expr(decl.init));
+                self.push_task(ScanTask::Expr(decl.init));
             }
-            self.tasks.push(ScanTask::Pat(decl.pat));
+            if !decl.pat.is_none() && !matches!(arena.pat(decl.pat).kind, PatKind::Ident(_)) {
+                self.push_task(ScanTask::Pat(decl.pat));
+            }
         }
     }
 
@@ -1210,42 +1243,84 @@ impl BodyScanner<'_> {
         }
     }
 
+    // Processes expression and empty statements inline so flat statement lists
+    // avoid pushing and popping `ScanTask::StmtList` on every item.
+    #[optimize(size)]
     fn step_stmt_list(&mut self, arena: &AstArena, range: Range, next: u32) {
         let stmts = arena.stmt_items(range);
-        let Some(&stmt) = stmts.get(next as usize) else {
-            return;
-        };
-        if (next as usize) + 1 < stmts.len() {
-            self.tasks.push(ScanTask::StmtList {
-                range,
-                next: next + 1,
-            });
+        let mut index = next as usize;
+        while let Some(&stmt) = stmts.get(index) {
+            index += 1;
+            if stmt.is_none() {
+                continue;
+            }
+            let node = arena.stmt(stmt);
+            if node.span.start >= self.max_pos {
+                continue;
+            }
+            let base = self.tasks.len();
+            match &node.kind {
+                StmtKind::Empty
+                | StmtKind::Break { .. }
+                | StmtKind::Continue { .. }
+                | StmtKind::Debugger => continue,
+                StmtKind::Expr { expr } => self.expr_loop(arena, *expr),
+                StmtKind::Throw { arg } | StmtKind::Return { arg } => {
+                    if !arg.is_none() {
+                        self.expr_loop(arena, *arg);
+                    }
+                }
+                _ => {
+                    if index < stmts.len() {
+                        self.push_task(ScanTask::StmtList {
+                            range,
+                            next: index as u32,
+                        });
+                    }
+                    self.step_stmt(arena, stmt);
+                    return;
+                }
+            }
+            if self.tasks.len() != base {
+                if index < stmts.len() {
+                    self.tasks.insert(
+                        base,
+                        ScanTask::StmtList {
+                            range,
+                            next: index as u32,
+                        },
+                    );
+                }
+                return;
+            }
         }
-        self.step_stmt(arena, stmt);
     }
 
+    #[inline(never)]
+    #[optimize(size)]
     fn step_case_list(&mut self, arena: &AstArena, cases: Range, index: u32) {
         let list = arena.cases(cases);
         let Some(case) = list.get(index as usize) else {
             return;
         };
         if (index as usize) + 1 < list.len() {
-            self.tasks.push(ScanTask::CaseList {
+            self.push_task(ScanTask::CaseList {
                 cases,
                 index: index + 1,
             });
         }
         if case.consequent.len != 0 {
-            self.tasks.push(ScanTask::StmtList {
+            self.push_task(ScanTask::StmtList {
                 range: case.consequent,
                 next: 0,
             });
         }
         if !case.test.is_none() {
-            self.tasks.push(ScanTask::Expr(case.test));
+            self.push_task(ScanTask::Expr(case.test));
         }
     }
 
+    #[optimize(size)]
     fn push_labeled(&mut self, arena: &AstArena, first: StmtId) {
         let mut cur = first;
         loop {
@@ -1264,18 +1339,22 @@ impl BodyScanner<'_> {
         }
     }
 
+    #[optimize(size)]
     fn head(&mut self, arena: &AstArena, head: &ForHead) {
         self.tracker.loop_head(arena, head);
         match head {
             ForHead::Var(_, decls) => {
                 for decl in arena.declarators(*decls).iter().rev() {
-                    self.tasks.push(ScanTask::Pat(decl.pat));
+                    if !decl.pat.is_none() && !matches!(arena.pat(decl.pat).kind, PatKind::Ident(_))
+                    {
+                        self.push_task(ScanTask::Pat(decl.pat));
+                    }
                     if !decl.init.is_none() {
-                        self.tasks.push(ScanTask::Expr(decl.init));
+                        self.push_task(ScanTask::Expr(decl.init));
                     }
                 }
             }
-            ForHead::Expr(e) => self.tasks.push(ScanTask::Expr(*e)),
+            ForHead::Expr(e) => self.push_task(ScanTask::Expr(*e)),
         }
     }
 
@@ -1289,7 +1368,7 @@ impl BodyScanner<'_> {
                     }
                 }
                 PropAst::Method { key, func, .. } => {
-                    self.tasks.push(ScanTask::Function(*func));
+                    self.push_task(ScanTask::Function(*func));
                     if let PropKey::Computed(e) = key {
                         pending.push(*e);
                     }

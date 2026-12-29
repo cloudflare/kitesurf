@@ -36,7 +36,7 @@ impl Parser<'_> {
                     let sp = self.bump()?;
                     let _ = self.eat_punct(Punct::Semicolon)?;
                     dirs.push(sp);
-                    if matches!(self.slice(sp), "\"use strict\"" | "'use strict'") {
+                    if matches!(self.span_bytes(sp), b"\"use strict\"" | b"'use strict'") {
                         self.apply_use_strict(&dirs)?;
                         had_use_strict = true;
                     }
@@ -347,7 +347,7 @@ impl Parser<'_> {
                 || (self.at_contextual("await")
                     && !next.line_terminator_before
                     && matches!(next.kind, TokenKind::Ident)
-                    && self.slice(next.span) == "using")
+                    && self.span_bytes(next.span) == b"using")
             {
                 return false;
             }
@@ -499,8 +499,10 @@ impl Parser<'_> {
             return false;
         }
         if is_in || is_of {
-            let bad_async_of =
-                is_of && mode.is_none() && lhs == Lhs::Ident && self.slice(head_start) == "async";
+            let bad_async_of = is_of
+                && mode.is_none()
+                && lhs == Lhs::Ident
+                && self.span_bytes(head_start) == b"async";
             if bad_async_of
                 || (mode.is_some() && (count != 1 || init))
                 || (mode.is_none()

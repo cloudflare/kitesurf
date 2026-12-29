@@ -40,21 +40,35 @@ pub(super) fn compile_or_spill<T>(
 }
 
 /// Error for a register count that no longer fits the 255-register file.
+#[cold]
+#[inline(never)]
 pub(crate) fn out_of_registers() -> PError {
     PError::new(ErrorKind::SyntaxError, OUT_OF_REGISTERS)
 }
 
+// Outlines error construction so inlined `alloc_hidden_locals` callers keep one
+// branch and no `PError` setup on their hot path.
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_locals() -> PError {
+    PError::new(ErrorKind::InternalError, OUT_OF_LOCALS)
+}
+
 /// Error for a call whose argument count no longer fits the 16-bit frame count.
+#[cold]
+#[inline(never)]
 pub(crate) fn too_many_arguments() -> PError {
     PError::new(ErrorKind::SyntaxError, "too many call arguments")
 }
 
 /// Converts a checked register count into a `u16` instruction operand.
+#[inline]
 pub(crate) fn reg_count(count: usize) -> Result<u16, PError> {
     u16::try_from(count).map_err(|_| out_of_registers())
 }
 
 /// Converts a checked register index into a `u8` register operand.
+#[inline]
 pub(crate) fn reg_index(index: usize) -> Result<u8, PError> {
     u8::try_from(index).map_err(|_| out_of_registers())
 }

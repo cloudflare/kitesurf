@@ -123,7 +123,7 @@ impl super::ShapeTable {
             return ShapeId::DICT;
         }
         cold.computed_branches += 1;
-        self.add_transition(parent, offset, atom, flags)
+        self.push_transition(parent, offset, atom, flags)
     }
 
     #[cfg(test)]

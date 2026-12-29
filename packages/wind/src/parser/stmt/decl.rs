@@ -20,6 +20,44 @@ use crate::parser::skip_scan::is_immediately_invoked;
 use crate::error::Span;
 use crate::small_map::SmallSet;
 
+// Keeps common short `let`/`const` declarations off the heap; spills to `SmallSet`
+// past eight bindings so large declaration lists stay linear.
+#[inline]
+fn record_lexical_atom(
+    small: &mut SmallVec<[Atom; 8]>,
+    large: &mut Option<SmallSet<Atom>>,
+    atom: Atom,
+) -> bool {
+    if let Some(set) = large.as_mut() {
+        return set.insert(atom);
+    }
+    if small.contains(&atom) {
+        return false;
+    }
+    if small.len() < 8 {
+        small.push(atom);
+        return true;
+    }
+    record_lexical_atom_spill(small, large, atom)
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn record_lexical_atom_spill(
+    small: &mut SmallVec<[Atom; 8]>,
+    large: &mut Option<SmallSet<Atom>>,
+    atom: Atom,
+) -> bool {
+    let mut set: SmallSet<Atom> = SmallSet::default();
+    for &prev in small.iter() {
+        set.insert(prev);
+    }
+    let fresh = set.insert(atom);
+    *large = Some(set);
+    fresh
+}
+
 /// Context for parsing a function header and body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FunctionMode {
@@ -151,7 +189,7 @@ impl Parser<'_> {
     }
 
     fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
-        matches!(token.kind, TokenKind::Ident) && self.slice(token.span) == name
+        matches!(token.kind, TokenKind::Ident) && self.span_bytes(token.span) == name.as_bytes()
     }
 
     /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
@@ -280,7 +318,8 @@ impl Parser<'_> {
         in_for_head: bool,
     ) -> Result<Range, JsError> {
         let mut decls: Vec<VarDeclarator> = Vec::new();
-        let mut lexical_names: SmallSet<Atom> = SmallSet::default();
+        let mut lexical_small: SmallVec<[Atom; 8]> = SmallVec::new();
+        let mut lexical_large: Option<SmallSet<Atom>> = None;
         loop {
             let pat = self.parse_binding_pattern(kind != VarKind::Var)?;
             if kind.is_using() && !matches!(self.arena.pat(pat).kind, PatKind::Ident(_)) {
@@ -290,13 +329,7 @@ impl Parser<'_> {
                 ));
             }
             if kind != VarKind::Var {
-                let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
-                collect_pat_names(&self.arena, pat, None, &mut names);
-                for &(atom, span) in &names {
-                    if !lexical_names.insert(atom) {
-                        return Err(self.redeclared(atom, span));
-                    }
-                }
+                self.record_lexical_pat(pat, &mut lexical_small, &mut lexical_large)?;
             } else {
                 if self.lazy_depth > 0 {
                     self.declare_lazy_pattern_var(pat);
@@ -317,6 +350,29 @@ impl Parser<'_> {
             }
         }
         Ok(self.arena.append_declarators(decls))
+    }
+
+    fn record_lexical_pat(
+        &self,
+        pat: super::super::ast::PatId,
+        small: &mut SmallVec<[Atom; 8]>,
+        large: &mut Option<SmallSet<Atom>>,
+    ) -> Result<(), JsError> {
+        let node = self.arena.pat(pat);
+        if let PatKind::Ident(atom) = node.kind {
+            if !record_lexical_atom(small, large, atom) {
+                return Err(self.redeclared(atom, node.span));
+            }
+            return Ok(());
+        }
+        let mut names: SmallVec<[BoundName; 8]> = SmallVec::new();
+        collect_pat_names(&self.arena, pat, None, &mut names);
+        for &(atom, span) in &names {
+            if !record_lexical_atom(small, large, atom) {
+                return Err(self.redeclared(atom, span));
+            }
+        }
+        Ok(())
     }
 
     #[optimize(size)]
@@ -513,7 +569,7 @@ impl Parser<'_> {
         } else if let ForHead::Expr(expr) = &left
             && !is_await
             && matches!(self.arena.expr(*expr).kind, ExprKind::Identifier(_))
-            && self.slice(self.arena.expr(*expr).span) == "async"
+            && self.span_bytes(self.arena.expr(*expr).span) == b"async"
         {
             return Err(JsError::syntax(
                 "The left-hand side of a for-of loop may not be 'async'",

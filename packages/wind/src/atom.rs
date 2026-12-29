@@ -614,28 +614,26 @@ impl AtomTable {
     }
 
     #[cold]
+    #[optimize(size)]
     fn insert_entry(&mut self, hash: u64, s: &str) -> Result<Atom, JsError> {
         let bytes = s.as_bytes();
-        let new_end = self.buf.len().checked_add(bytes.len());
-        let Some(new_end) = new_end else {
+        let Some(new_end) = self.buf.len().checked_add(bytes.len()) else {
             return Err(atom_limit_error("atom buffer offset overflow"));
         };
         if new_end > self.buf_offset_limit() {
             return Err(atom_limit_error("atom buffer offset overflow"));
         }
-        let offset = u32::try_from(self.buf.len())
-            .map_err(|_| atom_limit_error("atom buffer offset overflow"))?;
-        let byte_len = u32::try_from(bytes.len())
-            .map_err(|_| atom_limit_error("atom string length overflow"))?;
-        let raw_id = self.free.last().copied().map_or_else(
-            || u32::try_from(self.offsets.len()).map_err(|_| atom_limit_error("atom id overflow")),
-            Ok,
-        )?;
-        if raw_id > self.atom_id_limit() {
+        let offset = self.buf.len() as u32;
+        let byte_len = bytes.len() as u32;
+        let raw_id = match self.free.last().copied() {
+            Some(id) => id,
+            None => u32::try_from(self.offsets.len())
+                .map_err(|_| atom_limit_error("atom id overflow"))?,
+        };
+        let Some(atom) = Atom::from_string_id(raw_id).filter(|a| a.0 <= self.atom_id_limit())
+        else {
             return Err(atom_limit_error("atom table id space exhausted"));
-        }
-        let atom = Atom::from_string_id(raw_id)
-            .ok_or_else(|| atom_limit_error("atom table id space exhausted"))?;
+        };
         let (
             seed,
             Self {
@@ -675,6 +673,15 @@ impl AtomTable {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn add_span(&mut self, hash: u64, source: &str, start: usize, end: usize) -> Atom {
+        match source.get(start..end) {
+            Some(s) => self.add(hash, s),
+            None => Atom::INVALID,
+        }
+    }
+
     pub(crate) const USER_DECL_BIT: u32 = 1 << 31;
 
     pub(crate) fn new_user(&mut self) -> u32 {
@@ -701,11 +708,20 @@ impl AtomTable {
         &mut self.last_users
     }
 
+    // Probes by raw bytes first so existing identifiers avoid UTF-8 boundary
+    // checks; misses still validate `&source[start..end]` before insertion.
     #[inline(never)]
-    pub(crate) fn intern_multi(&mut self, s: &str) -> Atom {
+    pub(crate) fn intern_multi_span(&mut self, source: &str, start: usize, end: usize) -> Atom {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Intern);
-        self.intern_slow(s)
+        let Some(bytes) = source.as_bytes().get(start..end) else {
+            return Atom::INVALID;
+        };
+        let hash = hash_bytes(self.seed, bytes);
+        match self.find_hashed(hash, bytes) {
+            Some(atom) => atom,
+            None => self.add_span(hash, source, start, end),
+        }
     }
 
     #[inline]
@@ -819,13 +835,15 @@ impl AtomTable {
         if freed > 0 {
             *reclaims += 1;
         }
-        let live_bytes: usize = offsets
-            .iter()
-            .filter(|(offset, _)| *offset != FREE_OFFSET)
-            .map(|(_, len)| *len as usize)
-            .sum();
-        if buf.len() > 128 * 1024 && buf.len().saturating_sub(live_bytes) > 64 * 1024 {
-            compact_buf_in_place(buf, offsets, *live_count);
+        if buf.len() > 128 * 1024 {
+            let live_bytes: usize = offsets
+                .iter()
+                .filter(|(offset, _)| *offset != FREE_OFFSET)
+                .map(|(_, len)| *len as usize)
+                .sum();
+            if buf.len().saturating_sub(live_bytes) > 64 * 1024 {
+                compact_buf_in_place(buf, offsets, *live_count);
+            }
         }
         *text_after_reclaim = buf.len();
         freed

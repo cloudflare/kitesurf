@@ -306,7 +306,10 @@ pub(super) fn prescan_should_preparse(
     if bytes.get(open_brace) != Some(&b'{') {
         return false;
     }
-    if can_be_iife && let Some(&end) = cache.get(&(open_brace as u32)) {
+    if can_be_iife
+        && !cache.is_empty()
+        && let Some(&end) = cache.get(&(open_brace as u32))
+    {
         let end = end as usize;
         return end - open_brace >= min && !is_immediately_invoked(source, end);
     }
@@ -315,7 +318,7 @@ pub(super) fn prescan_should_preparse(
     } else {
         bytes.len().min(open_brace.saturating_add(min))
     };
-    let mut opens: SmallVec<[u32; 16]> = smallvec::smallvec![open_brace as u32];
+    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
     let (mut pos, mut depth, mut tpl_mask, mut in_tpl) = (open_brace + 1, 1u32, 0u64, false);
     while pos < limit {
         if in_tpl {
@@ -347,6 +350,12 @@ pub(super) fn prescan_should_preparse(
             b'}' => {
                 depth -= 1;
                 pos += 1;
+                if depth == 0 {
+                    #[cfg(test)]
+                    super::add_prescan_bytes(pos - open_brace);
+                    return pos - open_brace >= min
+                        && !(can_be_iife && is_immediately_invoked(source, pos));
+                }
                 if depth < 64 && (tpl_mask & (1u64 << depth)) != 0 {
                     tpl_mask &= !(1u64 << depth);
                     in_tpl = true;
@@ -355,12 +364,6 @@ pub(super) fn prescan_should_preparse(
                     && pos - open as usize >= min
                 {
                     cache.insert(open, pos as u32);
-                }
-                if depth == 0 {
-                    #[cfg(test)]
-                    super::add_prescan_bytes(pos - open_brace);
-                    return pos - open_brace >= min
-                        && !(can_be_iife && is_immediately_invoked(source, pos));
                 }
             }
             b'\'' | b'"' => pos = skip_string_bytes(bytes, pos),
@@ -556,7 +559,8 @@ fn arrow_after_close_paren(bytes: &[u8], mut pos: usize) -> Option<bool> {
     Some(false)
 }
 
-/// Checks if `(` at `open` closes right before `=>` without an intervening line terminator.
+// Fast flat-paren scan avoids `SmallVec` overhead on the common case; nested `(`
+// after an expression delegates to `paren_is_arrow_nested` to stay linear.
 pub(super) fn paren_is_arrow(bytes: &[u8], open: usize, cache: &mut ArrowCache) -> Option<bool> {
     if let Some(cached) = cache.lookup_scan(open as u32) {
         match cached {
@@ -565,43 +569,24 @@ pub(super) fn paren_is_arrow(bytes: &[u8], open: usize, cache: &mut ArrowCache) 
             ParenArrow::Maybe => {}
         }
     }
-    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
-    let mut inner: SmallVec<[(u32, ParenArrow); 8]> = SmallVec::new();
-    let (mut pos, mut has_expr, mut saw_arrow) = (open, false, false);
-    let mut res = Some(false);
-    let mut range_set = false;
+    if bytes.get(open) != Some(&b'(') {
+        return Some(false);
+    }
+    let (mut pos, mut has_expr, mut saw_arrow) = (open + 1, false, false);
     while let Some(&b) = bytes.get(pos) {
         match b {
             b'(' => {
-                if !opens.is_empty() && !has_expr {
-                    pos += 1;
-                    break;
+                if !has_expr {
+                    #[cfg(test)]
+                    super::super::expr::add_arrow_scan_bytes(pos + 1 - open);
+                    return Some(false);
                 }
-                opens.push(pos as u32);
-                pos += 1;
+                return paren_is_arrow_nested(bytes, open, pos, saw_arrow, cache);
             }
             b')' => {
-                let Some(inner_open) = opens.pop() else {
-                    break;
-                };
-                pos += 1;
-                let arrow = arrow_after_close_paren(bytes, pos);
-                if opens.is_empty() {
-                    if arrow == Some(false) && !saw_arrow {
-                        cache.no_arrow_range = (open as u32, (pos - 1) as u32);
-                        range_set = true;
-                    }
-                    res = arrow;
-                    break;
-                }
-                match arrow {
-                    Some(false) => inner.push((inner_open, ParenArrow::No)),
-                    Some(true) => {
-                        saw_arrow = true;
-                        inner.push((inner_open, ParenArrow::Definite));
-                    }
-                    None => saw_arrow = true,
-                }
+                #[cfg(test)]
+                super::super::expr::add_arrow_scan_bytes(pos + 1 - open);
+                return arrow_after_close_paren(bytes, pos + 1);
             }
             b'"' | b'\'' => pos = skip_string_bytes(bytes, pos),
             b'.' if !has_expr => {
@@ -643,8 +628,9 @@ pub(super) fn paren_is_arrow(bytes: &[u8], open: usize, cache: &mut ArrowCache) 
                 }
                 saw_arrow = true;
                 let Some(next) = skip_template_bytes(bytes, pos) else {
-                    res = None;
-                    break;
+                    #[cfg(test)]
+                    super::super::expr::add_arrow_scan_bytes(pos - open);
+                    return None;
                 };
                 pos = next;
             }
@@ -661,8 +647,79 @@ pub(super) fn paren_is_arrow(bytes: &[u8], open: usize, cache: &mut ArrowCache) 
     let _ = pos;
     #[cfg(test)]
     super::super::expr::add_arrow_scan_bytes(pos - open);
-    // A proven no-arrow range answers every open inside it, so inner entries only help
-    // when the scan did not prove one.
+    Some(false)
+}
+
+// Entered only after `has_expr` is true, so all `!has_expr` bails are unreachable
+// and inner opens are cached in `ArrowCache` to prevent quadratic re-scans.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn paren_is_arrow_nested(
+    bytes: &[u8],
+    open: usize,
+    nested_open: usize,
+    mut saw_arrow: bool,
+    cache: &mut ArrowCache,
+) -> Option<bool> {
+    let mut opens: SmallVec<[u32; 16]> = SmallVec::new();
+    opens.push(open as u32);
+    opens.push(nested_open as u32);
+    let mut inner: SmallVec<[(u32, ParenArrow); 8]> = SmallVec::new();
+    let mut pos = nested_open + 1;
+    let mut res = Some(false);
+    let mut range_set = false;
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b'(' => {
+                opens.push(pos as u32);
+                pos += 1;
+            }
+            b')' => {
+                let Some(inner_open) = opens.pop() else {
+                    break;
+                };
+                pos += 1;
+                let arrow = arrow_after_close_paren(bytes, pos);
+                if opens.is_empty() {
+                    if arrow == Some(false) && !saw_arrow {
+                        cache.no_arrow_range = (open as u32, (pos - 1) as u32);
+                        range_set = true;
+                    }
+                    res = arrow;
+                    break;
+                }
+                match arrow {
+                    Some(false) => inner.push((inner_open, ParenArrow::No)),
+                    Some(true) => {
+                        saw_arrow = true;
+                        inner.push((inner_open, ParenArrow::Definite));
+                    }
+                    None => saw_arrow = true,
+                }
+            }
+            b'"' | b'\'' => pos = skip_string_bytes(bytes, pos),
+            b'=' => {
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    saw_arrow = true;
+                }
+                pos += 1;
+            }
+            b'`' => {
+                saw_arrow = true;
+                let Some(next) = skip_template_bytes(bytes, pos) else {
+                    res = None;
+                    break;
+                };
+                pos = next;
+            }
+            b'/' => pos = skip_slash_bytes(bytes, open, pos),
+            _ => pos += 1,
+        }
+    }
+    let _ = pos;
+    #[cfg(test)]
+    super::super::expr::add_arrow_scan_bytes(pos - open);
     if !range_set {
         for (inner_open, tag) in inner {
             match tag {

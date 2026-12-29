@@ -210,9 +210,9 @@ impl Parser<'_> {
                 return Some(());
             }
         }
+        let key_bytes = self.span_bytes(self.cur.span);
         let escaped_key = self.cur.kind == TokenKind::IdentEsc
-            || (self.cur.kind == TokenKind::String
-                && self.slice(self.cur.span).as_bytes().contains(&b'\\'));
+            || (self.cur.kind == TokenKind::String && key_bytes.contains(&b'\\'));
         if escaped_key
             && self
                 .escaped_key_text(self.cur.span)
@@ -220,11 +220,8 @@ impl Parser<'_> {
         {
             return None;
         }
-        let is_proto = !has_mod
-            && matches!(
-                self.slice(self.cur.span),
-                "__proto__" | "\"__proto__\"" | "'__proto__'"
-            );
+        let is_proto =
+            !has_mod && matches!(key_bytes, b"__proto__" | b"\"__proto__\"" | b"'__proto__'");
         match self.pp_prop_key(pp) {
             Ok(true) => {}
             Ok(false) => return None,
@@ -251,7 +248,7 @@ impl Parser<'_> {
                 pp.error = Some(err);
                 return None;
             }
-            return Some(matches!(self.slice(sp), "eval" | "arguments"));
+            return Some(matches!(self.span_bytes(sp), b"eval" | b"arguments"));
         }
         let atom = match self.intern_ident_span(sp, has_escape) {
             Ok(atom) => atom,

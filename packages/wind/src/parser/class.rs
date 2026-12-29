@@ -317,6 +317,8 @@ impl Parser<'_> {
         Err(self.unexpected())
     }
 
+    #[cold]
+    #[inline(never)]
     #[optimize(size)]
     fn record_private_name(
         &self,

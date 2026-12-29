@@ -45,26 +45,18 @@ impl<'a> Compiler<'a> {
         let ctx = self.ctx();
         let temp_start = usize::from(ctx.locals_next) + usize::from(ctx.temp_live);
         if usize::from(dst) + 1 == temp_start {
-            let needed = usize::from(dst)
-                .checked_add(1)
-                .and_then(|value| value.checked_add(after))
-                .ok_or_else(out_of_registers)?;
-            if needed > usize::from(crate::compiler::emit::MAX_LOCAL_REG) {
+            let max = usize::from(crate::compiler::emit::MAX_LOCAL_REG);
+            if temp_start > max || after > max - temp_start {
                 return Err(out_of_registers());
             }
-            let count = reg_count(1 + after)?;
-            let temp_live = ctx
-                .temp_live
-                .checked_add(count)
-                .ok_or_else(out_of_registers)?;
-            let max_regs = ctx.max_regs.max(reg_count(needed)?);
+            let needed = (temp_start + after) as u16;
             let f = self.ctx_mut();
-            f.temp_live = temp_live;
-            f.max_regs = max_regs;
+            f.temp_live += (1 + after) as u16;
+            f.max_regs = f.max_regs.max(needed);
             let _ = span;
             return Ok(dst);
         }
-        self.alloc_temps(reg_count(1 + after)?, span)
+        self.alloc_temps(reg_count(after.saturating_add(1))?, span)
     }
 
     pub(super) fn stmt_is_direct_super_call(arena: &AstArena, stmt: StmtId) -> bool {

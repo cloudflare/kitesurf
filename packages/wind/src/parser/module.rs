@@ -88,14 +88,24 @@ impl Parser<'_> {
                 },
             }
         }
-        let mut seen_lex: SmallSet<Atom> = SmallSet::default();
-        let mut var_set: SmallSet<Atom> = SmallSet::default();
-        for &(atom, _) in &vars {
-            var_set.insert(atom);
-        }
-        for &(atom, span) in &lex {
-            if !seen_lex.insert(atom) || var_set.contains(&atom) {
-                return Err(self.redeclared(atom, span));
+        if lex.len() <= FEW_NAMES && vars.len() <= FEW_NAMES {
+            for (index, &(atom, span)) in lex.iter().enumerate() {
+                if lex[..index].iter().any(|&(other, _)| other == atom)
+                    || vars.iter().any(|&(other, _)| other == atom)
+                {
+                    return Err(self.redeclared(atom, span));
+                }
+            }
+        } else {
+            let mut seen_lex: SmallSet<Atom> = SmallSet::default();
+            let mut var_set: SmallSet<Atom> = SmallSet::default();
+            for &(atom, _) in &vars {
+                var_set.insert(atom);
+            }
+            for &(atom, span) in &lex {
+                if !seen_lex.insert(atom) || var_set.contains(&atom) {
+                    return Err(self.redeclared(atom, span));
+                }
             }
         }
         if exports.len() <= FEW_NAMES {
@@ -455,7 +465,7 @@ impl Parser<'_> {
                         import_span,
                     ));
                 }
-                let has_escape = self.slice(import_span).as_bytes().contains(&b'\\');
+                let has_escape = self.span_bytes(import_span).contains(&b'\\');
                 self.check_binding_identifier(atom, import_span, true, has_escape)?;
                 names.push((atom, import_span));
                 atom
@@ -560,7 +570,7 @@ impl Parser<'_> {
             }
             k if k.is_keyword() => {
                 self.bump()?;
-                let atom = self.atoms.intern(self.slice(token.span));
+                let atom = self.intern_plain_ident(token.span);
                 Ok((ModuleExportName::Ident(atom), token.span, false))
             }
             _ => Err(self.unexpected_token(token)),

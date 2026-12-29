@@ -4,6 +4,8 @@
 
 //! Decides when a left operand must be copied before the right side is evaluated.
 
+use smallvec::SmallVec;
+
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
@@ -88,17 +90,18 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
         return Ok(false);
     }
     let _guard = crate::nesting::guard()?;
-    let mut pending: Vec<ExprId> = vec![expr];
-    while let Some(expr) = pending.pop() {
-        if expr.is_none() {
-            continue;
-        }
-        match &arena.expr(expr).kind {
+    let mut pending: SmallVec<[ExprId; 8]> = SmallVec::new();
+    let mut cur = expr;
+    loop {
+        match &arena.expr(cur).kind {
             ExprKind::Assign { target, value, .. } => {
                 if assigns(arena, *target, name, shared)? {
                     return Ok(true);
                 }
-                pending.push(*value);
+                if !value.is_none() {
+                    cur = *value;
+                    continue;
+                }
             }
             ExprKind::Update { arg, .. } => {
                 if assigns(arena, *arg, name, shared)? {
@@ -106,34 +109,64 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
                 }
             }
             ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } if !shared => {
-                pending.push(*callee);
-                pending.extend(arena.expr_items(*args).iter().copied());
+                pending.extend_from_slice(arena.expr_items(*args));
+                if !callee.is_none() {
+                    cur = *callee;
+                    continue;
+                }
             }
-            ExprKind::Spread { arg } if !shared => pending.push(*arg),
+            ExprKind::Spread { arg } if !shared => {
+                if !arg.is_none() {
+                    cur = *arg;
+                    continue;
+                }
+            }
             ExprKind::Member {
                 object, property, ..
             } => {
-                pending.push(*object);
-                if let MemberProp::Expr(key) = property {
+                if let MemberProp::Expr(key) = property
+                    && !key.is_none()
+                {
                     pending.push(*key);
+                }
+                if !object.is_none() {
+                    cur = *object;
+                    continue;
                 }
             }
             ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                pending.push(*left);
-                pending.push(*right);
+                if !right.is_none() {
+                    pending.push(*right);
+                }
+                if !left.is_none() {
+                    cur = *left;
+                    continue;
+                }
             }
-            ExprKind::Unary { arg, .. } | ExprKind::Paren { inner: arg } => pending.push(*arg),
+            ExprKind::Unary { arg, .. } | ExprKind::Paren { inner: arg } => {
+                if !arg.is_none() {
+                    cur = *arg;
+                    continue;
+                }
+            }
             ExprKind::Conditional {
                 test,
                 consequent,
                 alternate,
             } => {
-                pending.push(*test);
-                pending.push(*consequent);
-                pending.push(*alternate);
+                if !alternate.is_none() {
+                    pending.push(*alternate);
+                }
+                if !consequent.is_none() {
+                    pending.push(*consequent);
+                }
+                if !test.is_none() {
+                    cur = *test;
+                    continue;
+                }
             }
             ExprKind::Sequence { items } => {
-                pending.extend(arena.expr_items(*items).iter().copied());
+                pending.extend_from_slice(arena.expr_items(*items));
             }
             ExprKind::Identifier(_)
             | ExprKind::Number(_)
@@ -147,8 +180,17 @@ fn may_assign(arena: &AstArena, expr: ExprId, name: Atom, shared: bool) -> Resul
             | ExprKind::Arrow(_) => {}
             _ => return Ok(true),
         }
+        loop {
+            match pending.pop() {
+                Some(next) if !next.is_none() => {
+                    cur = next;
+                    break;
+                }
+                Some(_) => {}
+                None => return Ok(false),
+            }
+        }
     }
-    Ok(false)
 }
 
 fn assigns(arena: &AstArena, target: ExprId, name: Atom, shared: bool) -> Result<bool, JsError> {

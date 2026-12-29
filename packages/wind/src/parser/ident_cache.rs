@@ -138,10 +138,10 @@ impl Parser<'_> {
     pub(crate) fn intern_ident_multi(&mut self, span: Span) -> Atom {
         let len = span.end - span.start;
         let epoch = self.ident_cache_epoch;
+        let start = span.start as usize;
+        let end = span.end as usize;
         if epoch != 0 && len <= u32::from(u16::MAX) {
             let bytes = self.source.as_bytes();
-            let start = span.start as usize;
-            let end = span.end as usize;
             let head = ident_head_u32(bytes, start, len);
             let last = u32::from(bytes[end - 1]);
             let hash =
@@ -150,7 +150,7 @@ impl Parser<'_> {
             if let Some(atom) = lookup_ident_cache(bytes, start, end, len, head, slot, epoch) {
                 return atom;
             }
-            let atom = self.atoms.intern_multi(self.slice(span));
+            let atom = self.atoms.intern_multi_span(self.source, start, end);
             store_ident_cache(
                 slot,
                 IdentCacheEntry {
@@ -163,7 +163,7 @@ impl Parser<'_> {
             );
             return atom;
         }
-        self.atoms.intern_multi(self.slice(span))
+        self.atoms.intern_multi_span(self.source, start, end)
     }
 }
 

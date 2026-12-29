@@ -123,6 +123,7 @@ pub fn walk_for_head(v: &mut dyn AstVisitor, arena: &AstArena, head: &ForHead) {
     }
 }
 
+#[optimize(size)]
 pub fn walk_stmt(v: &mut dyn AstVisitor, arena: &AstArena, id: StmtId) {
     if id.is_none() {
         return;
@@ -237,6 +238,7 @@ pub fn walk_stmt(v: &mut dyn AstVisitor, arena: &AstArena, id: StmtId) {
     }
 }
 
+#[optimize(size)]
 pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
     if id.is_none() {
         return;
@@ -292,22 +294,19 @@ pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
                 v.visit_expr(arena, *arg);
             }
         }
-        ExprKind::Binary { .. } | ExprKind::Logical { .. } => {
-            let mut pending: SmallVec<[ExprId; 8]> = SmallVec::new();
-            pending.push(id);
-            while let Some(root) = pending.pop() {
-                let mut rights: SmallVec<[ExprId; 8]> = SmallVec::new();
-                let mut cursor = root;
-                while let ExprKind::Binary { left, right, .. }
-                | ExprKind::Logical { left, right, .. } = &arena.expr(cursor).kind
-                {
-                    rights.push(*right);
-                    cursor = *left;
-                }
-                v.visit_expr(arena, cursor);
-                for &right in rights.iter() {
-                    pending.push(right);
-                }
+        ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+            let chained = |expr: ExprId| {
+                !expr.is_none()
+                    && matches!(
+                        arena.expr(expr).kind,
+                        ExprKind::Binary { .. } | ExprKind::Logical { .. }
+                    )
+            };
+            if chained(*left) || chained(*right) {
+                walk_binary_chain(v, arena, id);
+            } else {
+                v.visit_expr(arena, *left);
+                v.visit_expr(arena, *right);
             }
         }
         ExprKind::Assign { target, value, .. } => {
@@ -337,36 +336,34 @@ pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
         ExprKind::Sequence { items } | ExprKind::ImportCall { args: items } => {
             walk_exprs(v, arena, *items);
         }
-        ExprKind::Member { .. } | ExprKind::Call { .. } => {
-            let mut spine: SmallVec<[ExprId; 8]> = SmallVec::new();
-            let mut cursor = id;
-            loop {
-                match &arena.expr(cursor).kind {
-                    ExprKind::Member { object, .. } => {
-                        spine.push(cursor);
-                        cursor = *object;
-                    }
-                    ExprKind::Call { callee, .. } => {
-                        spine.push(cursor);
-                        cursor = *callee;
-                    }
-                    _ => break,
+        ExprKind::Member {
+            object, property, ..
+        } => {
+            let chained = !object.is_none()
+                && matches!(
+                    arena.expr(*object).kind,
+                    ExprKind::Member { .. } | ExprKind::Call { .. }
+                );
+            if chained {
+                walk_member_call_chain(v, arena, id);
+            } else {
+                v.visit_expr(arena, *object);
+                if let MemberProp::Expr(expr) = property {
+                    v.visit_expr(arena, *expr);
                 }
             }
-            v.visit_expr(arena, cursor);
-            for &link in spine.iter().rev() {
-                match &arena.expr(link).kind {
-                    ExprKind::Member {
-                        property: MemberProp::Expr(expr),
-                        ..
-                    } => {
-                        v.visit_expr(arena, *expr);
-                    }
-                    ExprKind::Call { callee, args, .. } => {
-                        v.visit_call_link(arena, *callee, *args);
-                    }
-                    _ => {}
-                }
+        }
+        ExprKind::Call { callee, args, .. } => {
+            let chained = !callee.is_none()
+                && matches!(
+                    arena.expr(*callee).kind,
+                    ExprKind::Member { .. } | ExprKind::Call { .. }
+                );
+            if chained {
+                walk_member_call_chain(v, arena, id);
+            } else {
+                v.visit_expr(arena, *callee);
+                v.visit_call_link(arena, *callee, *args);
             }
         }
         ExprKind::New { callee, args } => {
@@ -374,6 +371,64 @@ pub fn walk_expr(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
             walk_exprs(v, arena, *args);
         }
         ExprKind::Paren { inner } => v.visit_expr(arena, *inner),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn walk_binary_chain(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
+    let mut pending: SmallVec<[ExprId; 8]> = SmallVec::new();
+    pending.push(id);
+    while let Some(root) = pending.pop() {
+        let mut rights: SmallVec<[ExprId; 8]> = SmallVec::new();
+        let mut cursor = root;
+        while let ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } =
+            &arena.expr(cursor).kind
+        {
+            rights.push(*right);
+            cursor = *left;
+        }
+        v.visit_expr(arena, cursor);
+        for &right in rights.iter() {
+            pending.push(right);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn walk_member_call_chain(v: &mut dyn AstVisitor, arena: &AstArena, id: ExprId) {
+    let mut spine: SmallVec<[ExprId; 8]> = SmallVec::new();
+    let mut cursor = id;
+    loop {
+        match &arena.expr(cursor).kind {
+            ExprKind::Member { object, .. } => {
+                spine.push(cursor);
+                cursor = *object;
+            }
+            ExprKind::Call { callee, .. } => {
+                spine.push(cursor);
+                cursor = *callee;
+            }
+            _ => break,
+        }
+    }
+    v.visit_expr(arena, cursor);
+    for &link in spine.iter().rev() {
+        match &arena.expr(link).kind {
+            ExprKind::Member {
+                property: MemberProp::Expr(expr),
+                ..
+            } => {
+                v.visit_expr(arena, *expr);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                v.visit_call_link(arena, *callee, *args);
+            }
+            _ => {}
+        }
     }
 }
 

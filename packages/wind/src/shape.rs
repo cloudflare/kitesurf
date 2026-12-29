@@ -503,7 +503,7 @@ impl ShapeTable {
         }
         match self.hot.get(parent.0 as usize) {
             Some(shape) if shape.prop_count < MAX_SHAPE_PROPS => {
-                self.add_transition(parent, shape.prop_count, atom, flags)
+                self.push_transition(parent, shape.prop_count, atom, flags)
             }
             _ => ShapeId::DICT,
         }
@@ -531,7 +531,7 @@ impl ShapeTable {
             && self.lookup(parent, atom).is_none()
             && self.find_transition(parent, atom, flags).is_none()
         {
-            self.add_transition(parent, count, atom, flags);
+            self.push_transition(parent, count, atom, flags);
         }
     }
 
@@ -557,7 +557,7 @@ impl ShapeTable {
             && count < MAX_NAMED_SHAPE_PROPS
             && self.lookup(parent, atom).is_none()
         {
-            return self.add_transition(parent, count, atom, flags);
+            return self.push_transition(parent, count, atom, flags);
         }
         ShapeId::DICT
     }
@@ -735,19 +735,6 @@ impl ShapeTable {
                 .saturating_mul(2)
                 .saturating_mul(BLOOM_SLOT);
         (new_bytes >= 256 * 1024).then_some((self.hot.as_ptr() as usize, old_bytes, new_bytes))
-    }
-
-    fn add_transition(
-        &mut self,
-        parent: ShapeId,
-        offset: u16,
-        atom: Atom,
-        flags: PropertyFlags,
-    ) -> ShapeId {
-        if self.hot.len() >= MAX_TOTAL_SHAPES || !self.symbol_allowed_in_shape(atom) {
-            return ShapeId::DICT;
-        }
-        self.push_transition(parent, offset, atom, flags)
     }
 
     fn push_transition(

@@ -158,7 +158,7 @@ impl Parser<'_> {
             }
             k if k.is_keyword() => {
                 self.bump()?;
-                PropKey::Ident(self.atoms.intern(self.slice(token.span)))
+                PropKey::Ident(self.intern_plain_ident(token.span))
             }
             _ => return Err(self.unexpected_token(token)),
         };

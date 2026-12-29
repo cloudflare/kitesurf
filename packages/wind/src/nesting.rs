@@ -37,16 +37,12 @@ const BUDGET: usize = STACK_BUDGET - UNPROBED_LEVEL_BYTES;
 struct Stage {
     base: usize,
     incoming: usize,
-    depth: u32,
-    floor: u32,
     initial_safe: u32,
 }
 
 const NO_STAGE: Stage = Stage {
     base: 0,
     incoming: 0,
-    depth: 0,
-    floor: u32::MAX,
     initial_safe: u32::MAX,
 };
 
@@ -63,9 +59,13 @@ const NO_ANCHOR: Anchor = Anchor {
     depth: 0,
 };
 
+// Keeps hot depth and floor counters in standalone cells so `guard()` avoids
+// copying the full `Stage` struct on every recursive entry and exit.
 thread_local! {
     /// Highest depth known to be inside the budget; `u32::MAX` when no stage is active.
     static SAFE: Cell<u32> = const { Cell::new(u32::MAX) };
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static FLOOR: Cell<u32> = const { Cell::new(u32::MAX) };
     static STAGE: Cell<Stage> = const { Cell::new(NO_STAGE) };
     static ANCHOR: Cell<Anchor> = const { Cell::new(NO_ANCHOR) };
 }
@@ -95,14 +95,79 @@ fn stage_floor(incoming: usize) -> u32 {
 /// Restores the previous stage state when the parse or compile returns.
 pub(crate) struct StageGuard {
     previous_safe: u32,
+    previous_depth: u32,
+    previous_floor: u32,
     previous_stage: Stage,
 }
 
 impl Drop for StageGuard {
     fn drop(&mut self) {
-        SAFE.with(|cell| cell.set(self.previous_safe));
-        STAGE.with(|cell| cell.set(self.previous_stage));
+        SAFE.set(self.previous_safe);
+        DEPTH.set(self.previous_depth);
+        FLOOR.set(self.previous_floor);
+        STAGE.set(self.previous_stage);
     }
+}
+
+// Checks the thread-wide stack budget and pushes one anchor entry in a single
+// thread-local read-modify-write so guarded native entries avoid double lookups.
+pub(crate) fn try_push_anchor(
+    addr: usize,
+    stack_base: usize,
+    native_depth: u32,
+    stack_weight: u32,
+    weight: u32,
+    reserve: u32,
+) -> Option<usize> {
+    let current = ANCHOR.get();
+    let (anchor_base, incoming_bytes) = if current.depth == 0 {
+        (addr, 0)
+    } else {
+        let base = if current.addr == 0 {
+            addr
+        } else {
+            current.addr
+        };
+        (base, current.weight)
+    };
+    let needed_bytes = 512usize.saturating_mul(weight.saturating_add(reserve) as usize);
+    let next_base = if native_depth == 0 {
+        if incoming_bytes > 0 {
+            let total = anchor_base
+                .abs_diff(addr)
+                .saturating_add(incoming_bytes)
+                .saturating_add(needed_bytes);
+            if total > STACK_BUDGET {
+                return None;
+            }
+        }
+        addr
+    } else {
+        let needed = stack_weight.saturating_add(weight).saturating_add(reserve);
+        let self_estimate = stack_base
+            .abs_diff(addr)
+            .saturating_add(512usize.saturating_mul(needed as usize));
+        let total_estimate = anchor_base
+            .abs_diff(addr)
+            .saturating_add(incoming_bytes)
+            .saturating_add(needed_bytes);
+        if self_estimate.max(total_estimate) > STACK_BUDGET {
+            return None;
+        }
+        stack_base
+    };
+    let delta = 512usize.saturating_mul(weight as usize);
+    let next_addr = if current.depth == 0 || current.addr == 0 || next_base > current.addr {
+        next_base
+    } else {
+        current.addr
+    };
+    ANCHOR.set(Anchor {
+        addr: next_addr,
+        weight: current.weight.saturating_add(delta),
+        depth: current.depth.saturating_add(1),
+    });
+    Some(next_base)
 }
 
 /// Pushes one guarded stack entry onto the thread-wide anchor, accumulating weight across realms.
@@ -172,6 +237,7 @@ pub(crate) fn remove_anchor_weight(weight_delta: u32) {
 }
 
 /// Returns `(base_addr, cumulative_weight_bytes)` for the active thread-wide stack anchor.
+#[cfg(test)]
 pub(crate) fn active_anchor(fallback_addr: usize) -> (usize, usize) {
     ANCHOR.with(|cell| {
         let current = cell.get();
@@ -210,14 +276,16 @@ pub(crate) fn start() -> StageGuard {
     let stage = Stage {
         base: probe,
         incoming,
-        depth: 0,
-        floor,
         initial_safe,
     };
-    let previous_safe = SAFE.with(|cell| cell.replace(floor));
-    let previous_stage = STAGE.with(|cell| cell.replace(stage));
+    let previous_safe = SAFE.replace(floor);
+    let previous_depth = DEPTH.replace(0);
+    let previous_floor = FLOOR.replace(floor);
+    let previous_stage = STAGE.replace(stage);
     StageGuard {
         previous_safe,
+        previous_depth,
+        previous_floor,
         previous_stage,
     }
 }
@@ -229,7 +297,7 @@ pub(crate) fn safe_limit() -> u32 {
 
 #[inline]
 pub(crate) fn stage_floor_limit() -> u32 {
-    STAGE.get().floor
+    FLOOR.get()
 }
 
 #[inline]
@@ -271,14 +339,21 @@ pub(crate) fn check_level_slow(level: u32) -> bool {
     true
 }
 
+#[inline(always)]
 fn enter_depth() -> bool {
-    let stage = STAGE.get();
-    let depth = stage.depth.saturating_add(1);
+    let depth = DEPTH.get().saturating_add(1);
     if depth <= SAFE.get() {
-        STAGE.set(Stage { depth, ..stage });
+        DEPTH.set(depth);
         return true;
     }
+    enter_depth_slow(depth)
+}
+
+#[cold]
+#[inline(never)]
+fn enter_depth_slow(depth: u32) -> bool {
     let probe = probe_addr();
+    let stage = STAGE.get();
     let estimate = stage
         .incoming
         .saturating_add(stage.base.abs_diff(probe))
@@ -286,27 +361,29 @@ fn enter_depth() -> bool {
     if estimate > BUDGET {
         return false;
     }
-    STAGE.set(Stage { depth, ..stage });
+    DEPTH.set(depth);
     SAFE.set(safe_depth(estimate, depth));
     true
 }
 
 #[cold]
 #[inline(never)]
-fn clamp_leave_safe(depth: u32, stage: Stage) {
-    let cap = stage.floor.max(depth.saturating_add(stage.initial_safe));
+fn clamp_leave_safe(depth: u32, floor: u32) {
+    let cap = floor.max(depth.saturating_add(STAGE.get().initial_safe));
     if SAFE.get() > cap {
         SAFE.set(cap);
     }
 }
 
+#[inline(always)]
 fn leave_depth() {
-    let stage = STAGE.get();
-    if stage.depth > 0 {
-        let depth = stage.depth - 1;
-        STAGE.set(Stage { depth, ..stage });
-        if SAFE.get() > stage.floor {
-            clamp_leave_safe(depth, stage);
+    let depth = DEPTH.get();
+    if depth > 0 {
+        let next = depth - 1;
+        DEPTH.set(next);
+        let floor = FLOOR.get();
+        if SAFE.get() > floor {
+            clamp_leave_safe(next, floor);
         }
     }
 }
@@ -315,6 +392,7 @@ fn leave_depth() {
 pub(crate) struct NestingGuard;
 
 impl Drop for NestingGuard {
+    #[inline(always)]
     fn drop(&mut self) {
         leave_depth();
     }
@@ -332,7 +410,7 @@ pub(crate) fn guard() -> Result<NestingGuard, JsError> {
 
 /// The error kind reported when a recursive walk reaches the stack budget.
 pub(crate) fn limit_error_kind() -> ErrorKind {
-    if ANCHOR.with(|cell| cell.get().weight) > 0 {
+    if ANCHOR.get().weight > 0 {
         ErrorKind::RangeError
     } else {
         ErrorKind::SyntaxError
@@ -340,6 +418,8 @@ pub(crate) fn limit_error_kind() -> ErrorKind {
 }
 
 /// The error reported when a recursive walk reaches the stack budget.
+#[cold]
+#[inline(never)]
 pub(crate) fn limit_error() -> JsError {
     JsError::new(limit_error_kind(), "Maximum parser nesting depth exceeded")
 }
@@ -474,7 +554,7 @@ mod tests {
         drop(inner);
         drop(nested);
         assert_eq!(SAFE.get(), outer_safe);
-        assert_eq!(STAGE.get().depth, 0);
+        assert_eq!(DEPTH.get(), 0);
         drop(outer);
         assert_eq!(SAFE.get(), u32::MAX);
     }
