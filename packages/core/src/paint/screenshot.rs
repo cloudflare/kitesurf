@@ -287,6 +287,8 @@ pub(crate) fn rasterize_recording(
     let height = size.height();
 
     #[cfg(feature = "blitz")]
+    let mut recording = recording;
+    #[cfg(feature = "blitz")]
     let fonts = recording.drain_font_bytes();
     let framed = recording.finish_framed();
     #[cfg(feature = "blitz")]
