@@ -10,7 +10,7 @@ use std::cell::Cell;
 use crate::cascade::apply::parse::resolve_color_ref;
 use crate::computed::bg_filters::parse_background_images;
 use crate::computed::types::{ColorRef, LengthPct};
-use crate::computed::{StylePool, WritingMode};
+use crate::computed::{ExtId, StylePool, WritingMode};
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
 use crate::syntax::tokenizer::{tokenize_into, unescape_css, with_tokens};
@@ -40,6 +40,8 @@ pub struct ExtCtx<'a> {
     pub dark_mode: bool,
     pub limits: &'a StyleLimits,
     pub writing_mode: WritingMode,
+    /// Parent style's ext map, for values computed from the parent.
+    pub parent_ext: ExtId,
 }
 
 /// Static grammar for one `Ext` property value.
@@ -527,6 +529,10 @@ impl FlagSpec {
             keep: u32::MAX,
             output,
         }
+    }
+    pub(super) const fn singles(mut self, singles: &'static [&'static str]) -> Self {
+        self.singles = singles;
+        self
     }
     pub(super) const fn groups(mut self, groups: &'static [u32]) -> Self {
         self.groups = groups;
@@ -1170,6 +1176,18 @@ pub(super) fn length_pct_part(
     match try_part(&super::LENGTH_PCT, input, pool, ctx)? {
         ExtValue::LengthPct(value) => Some(value),
         _ => None,
+    }
+}
+
+/// Consume the next identifier when it equals `word`, ignoring case.
+pub(super) fn take_keyword(input: &mut Input<'_>, word: &str) -> bool {
+    let mark = input.save();
+    match next_ident(input) {
+        Some(ident) if crate::ascii::eq_ci(&ident, word) => true,
+        _ => {
+            input.restore(mark);
+            false
+        }
     }
 }
 
@@ -1978,6 +1996,7 @@ mod tests {
             dark_mode: false,
             limits: &limits,
             writing_mode: WritingMode::HorizontalTb,
+            parent_ext: ExtId(0),
         };
         let mut pool = StylePool::new();
         parse(syntax, text, &mut pool, &ctx)
@@ -2072,6 +2091,7 @@ mod tests {
             dark_mode: false,
             limits: &limits,
             writing_mode: WritingMode::HorizontalTb,
+            parent_ext: ExtId(0),
         };
         assert_eq!(
             parse(syntax, "inline", &mut pool, &h),

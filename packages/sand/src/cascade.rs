@@ -4238,6 +4238,50 @@ mod tests {
             .color_rgba8(styles.pool.paint(boxed.paint).color)
     }
 
+    fn ext_text(styles: &DocumentStyles, node: NodeId, prop: &str) -> Option<String> {
+        styles
+            .pool
+            .serialize_property(styles.style_for(node.as_usize()), prop)
+    }
+
+    #[test]
+    fn math_depth_resolves_against_its_parent() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let normal = element(&mut dom, root, "div", &[("class", "normal")]);
+        let compact = element(&mut dom, root, "div", &[("class", "compact")]);
+        let first = element(&mut dom, normal, "span", &[("class", "child")]);
+        let second = element(&mut dom, compact, "span", &[("class", "child")]);
+        let inherited = element(&mut dom, first, "b", &[]);
+        let css = ".normal { math-depth: 2 } .compact { math-depth: 2; math-style: compact } .child { math-depth: auto-add }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            ext_text(&styles, normal, "math-depth").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            ext_text(&styles, compact, "math-depth").as_deref(),
+            Some("2")
+        );
+        assert_eq!(ext_text(&styles, first, "math-depth").as_deref(), Some("2"));
+        assert_eq!(
+            ext_text(&styles, second, "math-depth").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            ext_text(&styles, inherited, "math-depth").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            ext_text(&styles, normal, "math-style").as_deref(),
+            Some("normal")
+        );
+        assert_eq!(
+            ext_text(&styles, second, "math-style").as_deref(),
+            Some("compact")
+        );
+    }
+
     #[test]
     fn attributes_share_by_the_tests_they_pass() {
         let mut css = String::from("[class^=\"x-\"] b { color: red } ");

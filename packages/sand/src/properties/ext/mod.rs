@@ -24,7 +24,7 @@ mod tests;
 pub use syntax::{parse, parse_part, ExtCtx, Syntax};
 pub use value::{ExtValue, Sep};
 
-use crate::computed::StylePool;
+use crate::computed::{ExtId, StylePool};
 use crate::limits::StyleLimits;
 use crate::properties::{PropertyId, PROPERTY_ID_COUNT};
 use crate::values::calc::EvalContext;
@@ -57,6 +57,10 @@ pub(crate) static INTEGER_ANY: Syntax = Syntax::Integer {
 pub(crate) static NUMBER_ANY: Syntax = Syntax::Number {
     min: f32::MIN,
     max: f32::MAX,
+};
+pub(crate) static NUMBER_UNBOUNDED: Syntax = Syntax::Number {
+    min: f32::NEG_INFINITY,
+    max: f32::INFINITY,
 };
 pub(crate) static NUMBER_NON_NEGATIVE: Syntax = Syntax::Number {
     min: 0.0,
@@ -152,6 +156,7 @@ pub fn initial_value(pool: &StylePool, id: PropertyId) -> Option<ExtValue> {
         dark_mode: false,
         limits: &limits,
         writing_mode: crate::computed::WritingMode::HorizontalTb,
+        parent_ext: ExtId(0),
     };
     let value = match syntax::parse_bare(row.syntax, row.initial, &ctx) {
         syntax::BareParse::Value(value) => value,
@@ -185,6 +190,7 @@ pub(super) fn render_text_mode(
         dark_mode: false,
         limits: &limits,
         writing_mode,
+        parent_ext: ExtId(0),
     };
     let mut pool = StylePool::new();
     let value = parse(row.syntax, input, &mut pool, &ctx)?;
@@ -245,6 +251,7 @@ mod wiring_tests {
                     dark_mode: false,
                     limits: &limits,
                     writing_mode: crate::computed::WritingMode::HorizontalTb,
+                    parent_ext: ExtId(0),
                 };
                 let mut pool = StylePool::new();
                 let name = property_meta(entry.id).name();

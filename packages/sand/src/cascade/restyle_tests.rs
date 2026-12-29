@@ -81,6 +81,7 @@ const CASES: &[Case] = &[
     case! { "before-ancestor-added", ".a .b::before { content: \"x\"; color: red }", &[n("div", 0, &[]), n("span", 1, &[("class", "b")])], Change::Class(1, "a"), Handler::Class("a") },
     case! { "before-ancestor-removed", ".a .b::before { content: \"x\"; color: red }", &[n("div", 0, &[("class", "a")]), n("span", 1, &[("class", "b")])], Change::Class(1, ""), Handler::Class("a") },
     case! { "subtree-class", ".a .b { color: red }", &[n("div", 0, &[]), n("span", 1, &[("class", "b")])], Change::Class(1, "a"), Handler::Subtree },
+    case! { "math-depth-parent-style", ".a { math-depth: 4; math-style: compact } .c { math-depth: auto-add }", &[n("div", 0, &[]), n("span", 1, &[("class", "c")])], Change::Class(1, "a"), Handler::Class("a") },
     case! { "zoom-add-descendants", ".z { zoom: 2 } .c { width: 10px; font-size: 10px; margin-left: 5px }", &[n("div", 0, &[]), n("span", 1, &[("class", "c")])], Change::Class(1, "z"), Handler::Class("z") },
     case! { "zoom-remove-descendants", ".z { zoom: 2 } .c { width: 10px; font-size: 10px; margin-left: 5px }", &[n("div", 0, &[("class", "z")]), n("span", 1, &[("class", "c")])], Change::Class(1, ""), Handler::Class("z") },
     case! { "attr-decl-before", "div::before { content: attr(data-label) }", &[n("div", 0, &[("data-label", "a")])], Change::Attr(1, "data-label", "b"), Handler::Attr("data-label") },

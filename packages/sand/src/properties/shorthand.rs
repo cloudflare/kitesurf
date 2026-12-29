@@ -299,6 +299,8 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         PageBreakBefore => Spec::Fn(expand_page_break_before),
         PageBreakInside => Spec::Fn(expand_page_break_inside),
         VerticalAlign => Spec::VerticalAlign,
+        FontSynthesis => Spec::Fn(expand_font_synthesis),
+        FontVariant => Spec::Fn(expand_font_variant),
         Mask => Spec::Fn(expand_mask),
         BorderImage => Spec::Fn(expand_border_image),
         ContainIntrinsicSize => Spec::Fn(expand_contain_intrinsic_size),
@@ -1464,6 +1466,129 @@ fn expand_slots(
     }
     Some(())
 }
+fn expand_font_synthesis(
+    tokens: &[&str],
+    _limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    const KEYS: [(&str, usize, &str); 5] = [
+        ("weight", 0, "auto"),
+        ("style", 1, "auto"),
+        ("oblique-only", 1, "oblique-only"),
+        ("small-caps", 2, "auto"),
+        ("position", 3, "auto"),
+    ];
+    let props = longhands_for(FontSynthesis);
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "none") {
+        out.reserve(4);
+        for &prop in props {
+            push_decl(out, prop, "none");
+        }
+        return Some(());
+    }
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let mut values = ["none"; 4];
+    let mut seen = [false; 4];
+    for &tok in tokens {
+        let (slot, value) = KEYS
+            .iter()
+            .find(|(key, _, _)| crate::ascii::eq_ci(tok, key))
+            .map(|&(_, slot, value)| (slot, value))?;
+        if seen[slot] {
+            return None;
+        }
+        seen[slot] = true;
+        values[slot] = value;
+    }
+    out.reserve(4);
+    for (i, &prop) in props.iter().enumerate() {
+        push_decl(out, prop, values[i]);
+    }
+    Some(())
+}
+fn expand_font_variant(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let props = longhands_for(FontVariant);
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "normal") {
+        for &p in props {
+            push_decl(out, p, "normal");
+        }
+        return Some(());
+    }
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "none") {
+        let values = [
+            "normal", "normal", "normal", "none", "normal", "normal", "normal",
+        ];
+        out.reserve(7);
+        for (i, &prop) in props.iter().enumerate() {
+            push_decl(out, prop, values[i]);
+        }
+        return Some(());
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let (mut caps, mut pos, mut emoji) = (None, None, None);
+    let mut groups: [Vec<&str>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for &tok in tokens {
+        if crate::ascii::eq_ci(tok, "normal") || crate::ascii::eq_ci(tok, "none") {
+            return None;
+        }
+        if caps.is_none() && longhand_accepts(FontVariantCaps, tok, limits) {
+            caps = Some(tok);
+        } else if pos.is_none() && longhand_accepts(FontVariantPosition, tok, limits) {
+            pos = Some(tok);
+        } else if emoji.is_none() && longhand_accepts(FontVariantEmoji, tok, limits) {
+            emoji = Some(tok);
+        } else if longhand_accepts(FontVariantLigatures, tok, limits) {
+            groups[0].push(tok);
+        } else if longhand_accepts(FontVariantNumeric, tok, limits) {
+            groups[1].push(tok);
+        } else if longhand_accepts(FontVariantEastAsian, tok, limits) {
+            groups[2].push(tok);
+        } else if longhand_accepts(FontVariantAlternates, tok, limits) {
+            groups[3].push(tok);
+        } else {
+            return None;
+        }
+    }
+    let joined: [String; 4] = std::array::from_fn(|i| {
+        if groups[i].is_empty() {
+            "normal".to_owned()
+        } else {
+            groups[i].join(" ")
+        }
+    });
+    for &(prop, idx) in &[
+        (FontVariantAlternates, 3),
+        (FontVariantEastAsian, 2),
+        (FontVariantLigatures, 0),
+        (FontVariantNumeric, 1),
+    ] {
+        if !longhand_accepts(prop, &joined[idx], limits) {
+            return None;
+        }
+    }
+    let values = [
+        joined[3].as_str(),
+        caps.unwrap_or("normal"),
+        joined[2].as_str(),
+        joined[0].as_str(),
+        joined[1].as_str(),
+        pos.unwrap_or("normal"),
+        emoji.unwrap_or("normal"),
+    ];
+    out.reserve(7);
+    for (i, &prop) in props.iter().enumerate() {
+        push_decl(out, prop, values[i]);
+    }
+    Some(())
+}
 
 #[inline(never)]
 fn is_mask_box(tok: &str) -> bool {
@@ -2242,7 +2367,8 @@ fn is_font_stretch(tok: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    let (mut style, mut weight, mut width, mut normals, mut i) = (None, None, None, 0u8, 0);
+    let (mut style, mut weight, mut caps, mut width, mut normals, mut i) =
+        (None, None, false, None, 0u8, 0);
     loop {
         let tok = *tokens.get(i)?;
         if crate::ascii::eq_ci(tok, "normal") {
@@ -2261,6 +2387,11 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         }
         if weight.is_none() && longhand_accepts(FontWeight, tok, limits) {
             weight = Some(tok);
+            i += 1;
+            continue;
+        }
+        if !caps && crate::ascii::eq_ci(tok, "small-caps") {
+            caps = true;
             i += 1;
             continue;
         }
@@ -2285,8 +2416,12 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         line_height = v;
         i += 2;
     }
-    if normals + u8::from(style.is_some()) + u8::from(weight.is_some()) + u8::from(width.is_some())
-        > 3
+    if normals
+        + u8::from(style.is_some())
+        + u8::from(weight.is_some())
+        + u8::from(caps)
+        + u8::from(width.is_some())
+        > 4
     {
         return None;
     }
@@ -2300,15 +2435,29 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         Some((tok, None)) => tok.to_owned(),
         None => "normal".to_owned(),
     };
+    let caps_text = if caps { "small-caps" } else { "normal" };
     push_decls(
         out,
         &[
             (FontStyle, &style_text),
+            (FontVariantAlternates, "normal"),
+            (FontVariantCaps, caps_text),
+            (FontVariantEastAsian, "normal"),
+            (FontVariantLigatures, "normal"),
+            (FontVariantNumeric, "normal"),
+            (FontVariantPosition, "normal"),
             (FontWeight, weight.unwrap_or("normal")),
             (FontWidth, width.unwrap_or("normal")),
             (FontSize, size),
             (LineHeight, line_height),
             (FontFamily, &family_text),
+            (FontOpticalSizing, "auto"),
+            (FontVariationSettings, "normal"),
+            (FontKerning, "auto"),
+            (FontFeatureSettings, "normal"),
+            (FontLanguageOverride, "normal"),
+            (FontSizeAdjust, "none"),
+            (FontVariantEmoji, "normal"),
         ],
     );
     Some(())
@@ -2693,10 +2842,31 @@ mod tests {
         assert_eq!(values(Flex, "1"), ["1", "1", "0%"]);
         assert_eq!(values(FlexFlow, "wrap column"), ["column", "wrap"]);
         let font_props = [
-            FontStyle, FontWeight, FontWidth, FontSize, LineHeight, FontFamily,
+            FontStyle,
+            FontVariantAlternates,
+            FontVariantCaps,
+            FontVariantEastAsian,
+            FontVariantLigatures,
+            FontVariantNumeric,
+            FontVariantPosition,
+            FontWeight,
+            FontWidth,
+            FontSize,
+            LineHeight,
+            FontFamily,
+            FontOpticalSizing,
+            FontVariationSettings,
+            FontKerning,
+            FontFeatureSettings,
+            FontLanguageOverride,
+            FontSizeAdjust,
+            FontVariantEmoji,
         ];
         assert_eq!(props(Font, "italic bold 12px/1.5 Arial"), font_props);
-        let font_values = ["italic", "bold", "normal", "12px", "1.5", "Arial"];
+        let font_values = [
+            "italic", "normal", "normal", "normal", "normal", "normal", "normal", "bold", "normal",
+            "12px", "1.5", "Arial", "auto", "normal", "auto", "normal", "normal", "none", "normal",
+        ];
         assert_eq!(values(Font, "italic bold 12px/1.5 Arial"), font_values);
         assert_eq!(values(Gap, "10px 20px"), ["10px", "20px"]);
         assert_eq!(values(GridGap, "5px"), ["5px", "5px"]);
@@ -2977,19 +3147,56 @@ mod tests {
 
     #[test]
     fn font_shorthand_rules_from_font_parsing() {
-        // Stylo shorthands.rs font: order of style/weight/stretch/normal.
+        // Stylo shorthands.rs font: order of style/weight/small-caps/stretch/normal.
         assert_eq!(
             values(
                 Font,
-                "normal normal italic larger/calc(120% + 1.2em) monospace"
+                "normal normal italic small-caps larger/calc(120% + 1.2em) monospace"
             ),
             [
                 "italic",
+                "normal",
+                "small-caps",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
                 "normal",
                 "normal",
                 "larger",
                 "calc(120% + 1.2em)",
                 "monospace",
+                "auto",
+                "normal",
+                "auto",
+                "normal",
+                "normal",
+                "none",
+                "normal",
+            ]
+        );
+        assert_eq!(
+            values(Font, "small-caps medium/normal FB Armada"),
+            [
+                "normal",
+                "normal",
+                "small-caps",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "normal",
+                "medium",
+                "normal",
+                "FB Armada",
+                "auto",
+                "normal",
+                "auto",
+                "normal",
+                "normal",
+                "none",
+                "normal",
             ]
         );
         assert!(expanded(
@@ -3004,7 +3211,7 @@ mod tests {
     #[test]
     fn font_shorthand_expands_all_sub_properties() {
         // WPT css-fonts/parsing/font-computed.html and font-valid.html.
-        let full = "italic ultra-condensed bold \
+        let full = "italic small-caps ultra-condensed bold \
             calc(30% - 40px)/calc(120% + 1.2em) Non-Generic Example Family Name";
         let got = expanded(Font, full);
         let find = |prop: PropertyId| {
@@ -3012,13 +3219,15 @@ mod tests {
                 .find(|(p, _)| *p == prop)
                 .map(|(_, v)| v.as_str())
         };
-        assert_eq!(got.len(), 6);
+        assert_eq!(got.len(), 19);
         assert_eq!(find(FontStyle), Some("italic"));
+        assert_eq!(find(FontVariantCaps), Some("small-caps"));
         assert_eq!(find(FontWeight), Some("bold"));
         assert_eq!(find(FontWidth), Some("ultra-condensed"));
         assert_eq!(find(FontSize), Some("calc(30% - 40px)"));
         assert_eq!(find(LineHeight), Some("calc(120% + 1.2em)"));
         assert_eq!(find(FontFamily), Some("Non-Generic Example Family Name"));
+        assert_eq!(find(FontVariantEmoji), Some("normal"));
         let oblique = expanded(Font, "oblique 10deg 12px Arial");
         assert_eq!(
             oblique.first().map(|(_, v)| v.as_str()),
@@ -3034,10 +3243,14 @@ mod tests {
         );
         assert_eq!(
             values(Font, "italic 12px Arial"),
-            ["italic", "normal", "normal", "12px", "normal", "Arial"]
+            [
+                "italic", "normal", "normal", "normal", "normal", "normal", "normal", "normal",
+                "normal", "12px", "normal", "Arial", "auto", "normal", "auto", "normal", "normal",
+                "none", "normal",
+            ]
         );
-        assert_eq!(values(Font, "inherit"), ["inherit"; 6]);
-        assert_eq!(values(Font, "revert-layer"), ["revert-layer"; 6]);
+        assert_eq!(values(Font, "inherit"), ["inherit"; 19]);
+        assert_eq!(values(Font, "revert-layer"), ["revert-layer"; 19]);
         assert!(expanded(Font, "italic italic 12px Arial").is_empty());
         assert!(expanded(Font, "small-caps small-caps 12px Arial").is_empty());
         assert!(expanded(Font, "condensed expanded 12px Arial").is_empty());

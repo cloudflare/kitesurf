@@ -638,7 +638,7 @@ mod tests {
     #[test]
     fn ext_shadow_lists_keep_items_and_zoom_clamps_extremes() {
         use crate::computed::types::MIN_ZOOM;
-        use crate::computed::{StylePool, WritingMode};
+        use crate::computed::{ExtId, StylePool, WritingMode};
         use crate::limits::StyleLimits;
         use crate::properties::ext::{self, ExtCtx, ExtValue};
         use crate::properties::PropertyId;
@@ -652,6 +652,7 @@ mod tests {
             dark_mode: false,
             limits: &limits,
             writing_mode: WritingMode::HorizontalTb,
+            parent_ext: ExtId(0),
         };
         let row = ext::row(PropertyId::BoxShadowBlur).unwrap();
         let count = 16_385;

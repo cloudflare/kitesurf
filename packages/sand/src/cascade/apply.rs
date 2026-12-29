@@ -30,8 +30,8 @@ use crate::computed::shadows_transforms::{parse_box_shadows, parse_text_shadows,
 use crate::computed::types::{clamp_length_px, clamp_zoom, finite, MAX_FONT_SIZE_PX};
 use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CornerRadius, CustomPropsId, DisplayMode, EffectsStyle,
-    INITIAL_ROOT_LINE_HEIGHT, EffectsStyleId, ExtStyle, FlexDirection, FloatSide, FontFamilyId,
-    GenericFamily, GapValue, GridStyleId, LengthPct, LengthPctAuto, LineHeightValue,
+    INITIAL_ROOT_LINE_HEIGHT, EffectsStyleId, ExtId, ExtStyle, FlexDirection, FloatSide,
+    FontFamilyId, GenericFamily, GapValue, GridStyleId, LengthPct, LengthPctAuto, LineHeightValue,
     OutlineStyle as OutlineStyleValue, only_transforms, ColorRef, OverflowMode, PaintStyle,
     PositionKind, RareLayout, StyleId, StylePool, TabSize as TabSizeValue,
     TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
@@ -3201,6 +3201,7 @@ fn apply_early_resolved(
                 dark_mode: false,
                 limits,
                 writing_mode: state.box_style.writing_mode,
+                parent_ext: ExtId(0),
             };
             let Some(value) = parse_ext(PropertyId::Zoom, resolved, pool, &ext_ctx) else {
                 return false;
@@ -4227,11 +4228,17 @@ fn apply_one(
             s.clear_ext(prop, pool);
             return true;
         }
+        let parent_ext = if prop == MathDepth {
+            s.parent_box(pool).ext
+        } else {
+            ExtId(0)
+        };
         let ext_ctx = ext::ExtCtx {
             eval: ctx,
             dark_mode: env.dark_mode,
             limits,
             writing_mode: s.box_style.writing_mode,
+            parent_ext,
         };
         let Some(value) = parse_ext(prop, v, pool, &ext_ctx) else {
             return false;
@@ -4882,6 +4889,7 @@ fn accept_on_scratch(
             dark_mode: ctx.env.dark_mode,
             limits: ctx.limits,
             writing_mode: crate::computed::WritingMode::HorizontalTb,
+            parent_ext: ExtId(0),
         };
         return parse_ext(physical, trimmed, pool, &ext_ctx).is_some();
     }

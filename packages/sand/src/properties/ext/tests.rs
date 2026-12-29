@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use super::syntax::{parse, ComponentKind, ExtCtx, Input, Syntax};
 use super::value::{ExtValue, Sep};
 use crate::computed::types::{ColorRef, LengthPct, Rgba8};
-use crate::computed::StylePool;
+use crate::computed::{ExtId, StylePool};
 use crate::limits::StyleLimits;
 use crate::values::calc::EvalContext;
 
@@ -40,6 +40,7 @@ fn run(syntax: &'static Syntax, text: &str, limits: &StyleLimits) -> Option<(Ext
         dark_mode: false,
         limits,
         writing_mode: crate::computed::WritingMode::HorizontalTb,
+        parent_ext: ExtId(0),
     };
     let mut pool = StylePool::new();
     let value = parse(syntax, text, &mut pool, &ctx)?;
