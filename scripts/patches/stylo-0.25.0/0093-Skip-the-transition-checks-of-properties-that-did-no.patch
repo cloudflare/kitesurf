@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Tue, 29 Dec 2026 19:46:09 +0000
+Subject: [PATCH] Skip the transition checks of properties that did not change
+
+transition: all converted and compared each longhand of every restyled element. Comparing the style structs first leaves only the longhands of those that differ, and none if the styles are equal.
+---
+ properties/mod.rs             |  8 ++++++++
+ properties/properties.mako.rs | 16 ++++++++++++++++
+ servo/animation.rs            | 22 ++++++++++++++++++++--
+ 3 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/properties/mod.rs b/properties/mod.rs
+index 954a197..b0a3a18 100644
+--- a/properties/mod.rs
++++ b/properties/mod.rs
+@@ -1448,6 +1448,14 @@ impl<Id: IndexedId, const W: usize> IdSet<Id, W> {
+         false
+     }
+
++    /// Insert all the given ids in the set.
++    #[inline]
++    pub fn insert_all(&mut self, other: &Self) {
++        for (self_cell, other_cell) in self.storage.iter_mut().zip(other.storage.iter()) {
++            *self_cell |= *other_cell;
++        }
++    }
++
+     /// Remove all the given ids from the set.
+     #[inline]
+     pub fn remove_all(&mut self, other: &Self) {
+diff --git a/properties/properties.mako.rs b/properties/properties.mako.rs
+index b310bc8..146dee6 100644
+--- a/properties/properties.mako.rs
++++ b/properties/properties.mako.rs
+@@ -1707,6 +1707,22 @@ impl ComputedValues {
+         &self.custom_properties
+     }
+
++    /// The longhands of the style structs that differ from those of `other`, or `None` if all
++    /// lengths may differ.
++    pub fn longhands_that_may_differ(&self, other: &Self) -> Option<LonghandIdSet> {
++        if self.effective_zoom != other.effective_zoom {
++            return None;
++        }
++        let mut longhands = LonghandIdSet::new();
++        % for style_struct in data.active_style_structs():
++        if self.${style_struct.ident} != other.${style_struct.ident} {
++            static OF_STRUCT: LonghandIdSet = ${longhand_id_set(lambda p: p.style_struct.name == style_struct.name)};
++            longhands.insert_all(&OF_STRUCT);
++        }
++        % endfor
++        Some(longhands)
++    }
++
+     /// Gets a mutable reference to the custom properties map.
+     pub fn custom_properties_mut(
+         &mut self,
+diff --git a/servo/animation.rs b/servo/animation.rs
+index 55c3bc6..462bf35 100644
+--- a/servo/animation.rs
++++ b/servo/animation.rs
+@@ -19,8 +19,8 @@ use crate::properties::longhands::animation_direction::computed_value::single_va
+ use crate::properties::longhands::animation_fill_mode::computed_value::single_value::T as AnimationFillMode;
+ use crate::properties::longhands::animation_play_state::computed_value::single_value::T as AnimationPlayState;
+ use crate::properties::{
+-    ComputedValues, Importance, LonghandId, PropertyDeclarationBlock, PropertyDeclarationId,
+-    PropertyDeclarationIdSet,
++    ComputedValues, Importance, LonghandId, LonghandIdSet, PropertyDeclarationBlock,
++    PropertyDeclarationId, PropertyDeclarationIdSet,
+ };
+ use crate::rule_tree::{CascadeLevel, CascadeOrigin, RuleCascadeFlags, StrongRuleNode};
+ use crate::selector_parser::PseudoElement;
+@@ -1951,6 +1951,17 @@ pub fn start_transitions_if_applicable(
+     if animation_state.transitions.is_empty() && !new_style.get_ui().specifies_transitions() {
+         return PropertyDeclarationIdSet::default();
+     }
++    // `transition: all` names every property, and most have the same value in both styles. A
++    // running transition also has to see those, as it can go back to its start.
++    let mut may_differ = None;
++    if animation_state.transitions.is_empty() {
++        may_differ = old_style.longhands_that_may_differ(new_style);
++        if may_differ.as_ref().is_some_and(LonghandIdSet::is_empty)
++            && old_style.custom_properties() == new_style.custom_properties()
++        {
++            return PropertyDeclarationIdSet::default();
++        }
++    }
+
+     // See <https://www.w3.org/TR/css-transitions-1/#transitions>
+     // "If a property is specified multiple times in the value of transition-property
+@@ -1967,6 +1978,13 @@ pub fn start_transitions_if_applicable(
+             .property
+             .as_borrowed()
+             .to_physical(new_style.writing_mode);
++        if let (Some(longhands), PropertyDeclarationId::Longhand(id)) =
++            (&may_differ, physical_property)
++        {
++            if !longhands.contains(id) {
++                continue;
++            }
++        }
+         if properties_that_transition.contains(physical_property) {
+             continue;
+         }
