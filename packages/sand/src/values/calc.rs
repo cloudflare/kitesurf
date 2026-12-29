@@ -537,13 +537,13 @@ impl CalcNode {
     }
 
     fn is_number_expr(&self) -> bool {
-        match self {
+        matches!(
+            self,
             Self::Call {
                 kind: CalcCall::Sign,
                 ..
-            } => true,
-            _ => false,
-        }
+            }
+        )
     }
 
     /// Clamp to zero, for properties that do not allow negative values.
@@ -2316,8 +2316,8 @@ fn eval_abs(args: Vec<Quantity>) -> Option<Quantity> {
     }
     match q {
         Quantity::Scalar(dim, v) => scalar(dim, v.abs()),
-        Quantity::Len { px, pct, prov } if pct == 0.0 => len_with(px.abs(), 0.0, prov),
-        Quantity::Len { px, pct, prov } if px == 0.0 => len_with(0.0, pct.abs(), prov),
+        Quantity::Len { px, pct: 0.0, prov } => len_with(px.abs(), 0.0, prov),
+        Quantity::Len { px: 0.0, pct, prov } => len_with(0.0, pct.abs(), prov),
         Quantity::Len { px, pct, .. } if px.is_nan() || pct.is_nan() => finite_len(f64::NAN, 0.0),
         Quantity::Len { px, pct, .. } => {
             let node = linear_node(px, pct)?;
@@ -2342,8 +2342,8 @@ fn eval_sign(args: Vec<Quantity>) -> Option<Quantity> {
     }
     match q {
         Quantity::Scalar(_, v) => finite_num(css_sign(v)),
-        Quantity::Len { px, pct, .. } if pct == 0.0 => finite_num(css_sign(px)),
-        Quantity::Len { px, pct, .. } if px == 0.0 => finite_num(css_sign(pct)),
+        Quantity::Len { px, pct: 0.0, .. } => finite_num(css_sign(px)),
+        Quantity::Len { px: 0.0, pct, .. } => finite_num(css_sign(pct)),
         Quantity::Len { px, pct, .. } if px.is_nan() || pct.is_nan() => finite_num(f64::NAN),
         Quantity::Len { px, pct, .. } => {
             let node = linear_node(px, pct)?;
@@ -2413,7 +2413,7 @@ fn random_base(ctx: &EvalContext, key: &RandomKey) -> f64 {
 }
 
 fn random_value(base: f64, min: f64, max: f64, step: Option<f64>) -> f64 {
-    if !(max > min) {
+    if max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
         return min;
     }
     let mut value = min + base * (max - min);

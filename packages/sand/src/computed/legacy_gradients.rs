@@ -254,8 +254,8 @@ fn webkit_gradient(args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImag
     let parts = split_tokens(args, Sep::Comma, env.2, true)?;
     let kind = *parts.first()?;
     if crate::ascii::eq_ci(kind, "linear") {
-        let start = legacy_point(*parts.get(1)?, env)?;
-        let end = legacy_point(*parts.get(2)?, env)?;
+        let start = legacy_point(parts.get(1)?, env)?;
+        let end = legacy_point(parts.get(2)?, env)?;
         let stops = webkit_stops(parts.get(3..)?, env, pool)?;
         let interp = InterpMethod::default_for(&stops);
         return Some(BgImage::LinearGradient {
@@ -271,10 +271,10 @@ fn webkit_gradient(args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImag
         });
     }
     if crate::ascii::eq_ci(kind, "radial") {
-        let start = legacy_point(*parts.get(1)?, env)?;
+        let start = legacy_point(parts.get(1)?, env)?;
         let r1 = crate::ascii::parse_css_f32(parts.get(2)?.trim_ascii())
             .filter(|v| v.is_finite() && *v >= 0.0)?;
-        let end = legacy_point(*parts.get(3)?, env)?;
+        let end = legacy_point(parts.get(3)?, env)?;
         let r2 = crate::ascii::parse_css_f32(parts.get(4)?.trim_ascii())
             .filter(|v| v.is_finite() && *v >= 0.0)?;
         let stops = webkit_stops(parts.get(5..)?, env, pool)?;
@@ -314,8 +314,8 @@ fn write_webkit_stops(
             let mut color_text = String::new();
             write_stop_color(*color, current, pool, &mut color_text);
             Some(match pct {
-                p if p == 0.0 => format!("from({color_text})"),
-                p if p == 100.0 => format!("to({color_text})"),
+                0.0 => format!("from({color_text})"),
+                100.0 => format!("to({color_text})"),
                 p => format!("color-stop({}, {color_text})", fmt_num(p / 100.0)),
             })
         })
