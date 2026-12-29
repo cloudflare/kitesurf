@@ -170,9 +170,10 @@ impl FragmentTree {
             self.free_fragment(id);
         }
         for &node in &nodes {
-            self.remove_freed_entries_of(node, has_letters, has_extra);
+            self.remove_freed_entries_of(node, has_letters, has_extra, has_parts);
         }
-        if has_parts {
+        // With no DOM walk, no node names a split inline, so every list is pruned.
+        if has_parts && nodes.is_empty() {
             let fragments = &self.fragments;
             self.split_parts.retain(|_, list| {
                 list.retain(|id| fragments.get(id.index()).is_some());
@@ -228,7 +229,13 @@ impl FragmentTree {
         }
     }
 
-    fn remove_freed_entries_of(&mut self, node: NodeId, has_letters: bool, has_extra: bool) {
+    fn remove_freed_entries_of(
+        &mut self,
+        node: NodeId,
+        has_letters: bool,
+        has_extra: bool,
+        has_parts: bool,
+    ) {
         let fragments = &self.fragments;
         let dead = |id: &FragmentId| fragments.get(id.index()).is_none();
         let inline_dead = self
@@ -255,6 +262,17 @@ impl FragmentTree {
                 if list.is_empty() {
                     extra.remove(&node);
                 }
+            }
+        }
+        if has_parts {
+            let empty = if let Some(list) = self.split_parts.get_mut(&node) {
+                list.retain(|id| !dead(id));
+                list.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.split_parts.remove(&node);
             }
         }
     }

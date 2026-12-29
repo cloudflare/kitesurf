@@ -6,8 +6,8 @@ use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
 use super::{
-    image_without_picture, is_html_img, object_natural_size, BUTTON_SIZE, CHECKBOX_SIZE,
-    COLOR_SIZE, RANGE_HEIGHT, RANGE_WIDTH, SELECT_SIZE,
+    image_without_picture, is_html_img, may_be_image_without_picture, object_natural_size,
+    BUTTON_SIZE, CHECKBOX_SIZE, COLOR_SIZE, RANGE_HEIGHT, RANGE_WIDTH, SELECT_SIZE,
 };
 use crate::box_tree::BoxMetadata;
 use crate::style_extract::BoxStyle;
@@ -119,7 +119,8 @@ pub(crate) fn populate_replaced_metadata(
     style: &BoxStyle,
     fonts: Option<&FontRegistry>,
 ) {
-    let image_no_picture = image_without_picture(doc, node, el);
+    let image_no_picture =
+        may_be_image_without_picture(doc, el) && image_without_picture(doc, node, el);
     let has_natural_size = match el.replaced() {
         Some(ReplacedData::Image(image)) if image_no_picture || image.failed => {
             populate_image_without_picture(doc, node, meta);

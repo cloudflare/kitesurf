@@ -12,8 +12,8 @@ use crate::geometry::IntrinsicSizes;
 use crate::style_extract::BoxStyle;
 use rustc_hash::FxHashMap;
 use super::{
-    ActiveSpan, Atomic, DomVisit, Edge, item_soa, Item, NodeId, Part, Plan, push_item_soa, Raw,
-    RelativeOwner, RubyMark, TextPiece, Visit, VisualItem,
+    ActiveSpan, Atomic, DomVisit, Edge, item_soa, Item, LanguageCache, NodeId, Part, Plan,
+    push_item_soa, Raw, RelativeOwner, RubyMark, TextPiece, Visit, VisualItem,
 };
 use super::line_break::clone_edge_widths_into;
 use super::justify;
@@ -58,6 +58,9 @@ pub struct InlineScratch {
     /// Advance and flags of each item, parallel to `items` for the hot scans.
     pub(super) item_advances: Vec<f32>,
     pub(super) item_flags: Vec<u8>,
+    /// Language answers of the pass, keyed by the element the walk starts from. The document
+    /// cannot change during a pass, and the scratch is dropped when the pass ends.
+    pub(super) language_cache: LanguageCache,
     /// Clone edge widths open at each gap between items, empty when no edge clones.
     pub(super) clone_start: Vec<f32>,
     pub(super) clone_end: Vec<f32>,

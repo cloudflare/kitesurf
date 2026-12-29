@@ -60,11 +60,18 @@ impl BoxTree {
     /// The pseudo source of `id`, wherever the box keeps it.
     pub(super) fn pseudo_source_of(&self, id: BoxId) -> Option<&PseudoSource> {
         let node = self.get(id)?;
+        // Generated boxes carry no DOM node; every other box has no pseudo source.
+        if node.node_id.is_some() {
+            return None;
+        }
         if let Some(index) = self.synthetic_text_index(id, node) {
             return self
                 .synthetic_texts
                 .get(index)
                 .and_then(|text| text.source.as_ref());
+        }
+        if self.pseudo_sources.is_empty() {
+            return None;
         }
         self.pseudo_sources.get(&id)
     }

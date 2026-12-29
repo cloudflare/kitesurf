@@ -1803,21 +1803,14 @@ impl FragmentTree {
         }
         self.set_ink_overflow(old_id, ink);
         self.set_scroll_overflow(old_id, scroll);
-        let became_sticky = matches!(new.payload(), FragmentPayload::Sticky(_))
-            && !matches!(old.payload(), FragmentPayload::Sticky(_));
-        if became_sticky || ink.y != old_ink.y || ink.height != old_ink.height {
-            // The bands that paint keeps for its ancestors are wrong too.
-            self.paint_stale = None;
-        } else {
-            self.note_paint_stale([old_id].into_iter());
-        }
+        self.note_paint_stale([old_id].into_iter());
         // Only its own child spans went stale, unless its band grew and its ancestors' too.
         if had_children && ink == old_ink {
             if let Some(index) = self.child_index.get_mut() {
                 index.forget_one(old_id);
             }
         } else if had_children {
-            self.invalidate_child_index();
+            self.child_index = std::cell::OnceCell::new();
         }
         let mut child = self.get(old_id).and_then(|f| f.first_child);
         while let Some(child_id) = child {
@@ -2059,22 +2052,12 @@ impl FragmentTree {
         }
     }
 
-    /// Write the rounded rect of `id`. A changed fragment that also moved gives its parent a new
-    /// band, so paint cannot keep its index.
+    /// Write the rounded rect of `id`.
     pub(crate) fn place_rounded(&mut self, id: FragmentId, rect: PhysicalRect) -> bool {
         let Some(fragment) = self.get_mut(id) else {
             return false;
         };
-        let old = std::mem::replace(&mut fragment.border_rect, rect);
-        let has_new_band = old.y != rect.y || old.height != rect.height;
-        if has_new_band
-            && self
-                .paint_stale
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&id))
-        {
-            self.paint_stale = None;
-        }
+        fragment.border_rect = rect;
         true
     }
 

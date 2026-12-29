@@ -28,7 +28,7 @@ use crate::style_extract::{
     OverflowMode, PositionKind, FLAG_HAS_CONTAIN_CB, FLAG_HAS_INLINE_SIZE_CONTAINMENT,
     FLAG_HAS_SIZE_CONTAINMENT, FLAG_SKIPS_CONTENTS,
 };
-use crate::BoxId;
+use crate::{BoxId, DenseBits};
 
 mod base_select;
 mod children;
@@ -173,6 +173,10 @@ struct Builder<'a> {
     may_have_pseudos: bool,
     /// Whether any `content-visibility: auto` element skips its children.
     has_auto_skipped: bool,
+    /// Nodes with something below them that is not inline, so that no walk visits them again.
+    impure_inline: DenseBits,
+    /// Whether the current walk stopped at its depth limit, which says nothing about the nodes.
+    inline_walk_depth_capped: bool,
     /// The legend of the fieldset whose children are being built.
     legend: Option<NodeId>,
     has_loose_items: bool,
@@ -226,6 +230,8 @@ impl<'a> Builder<'a> {
             has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
             may_have_pseudos,
             has_auto_skipped,
+            impure_inline: DenseBits::default(),
+            inline_walk_depth_capped: false,
             legend: None,
             has_loose_items: false,
             has_loose_numbers: false,
@@ -923,10 +929,19 @@ impl Builder<'_> {
     /// or a non-replaced, non-OOF `display: inline` element, so layout can read the DOM
     /// directly without materializing throwaway inline/text `BoxNode`s.
     fn is_pure_inline_dom_subtree(&mut self, node: NodeId, el: &ElementData, depth: usize) -> bool {
+        if self.impure_inline.contains(node.index()) {
+            return false;
+        }
+        if depth == 0 {
+            self.inline_walk_depth_capped = false;
+        }
         if depth > 24
             || (self.has_auto_skipped && self.tree.skips_auto_children(node))
             || closed_details_name(self.doc, node, el, self.doc.tag_name(el))
         {
+            if depth > 24 {
+                self.inline_walk_depth_capped = true;
+            }
             return false;
         }
         let mut ok = true;
@@ -986,6 +1001,9 @@ impl Builder<'_> {
                 }
             }
         });
+        if !ok && !self.inline_walk_depth_capped {
+            self.impure_inline.insert(node.index());
+        }
         ok && (depth > 0 || saw_content)
     }
 
@@ -1533,9 +1551,16 @@ fn object_child_shows_nothing(doc: &Document, child: NodeId) -> bool {
     }
 }
 
+/// Whether the tag can be an image without a picture, so other tags skip the check.
+fn may_be_image_without_picture(doc: &Document, el: &ElementData) -> bool {
+    el.ns().is_html() && matches!(&**doc.tag_name(el), "img" | "input")
+}
+
 /// An image with no picture and text to show renders an icon and that text, not a replaced box.
 pub(crate) fn shows_alt_text(doc: &Document, node: NodeId, el: &ElementData) -> bool {
-    image_without_picture(doc, node, el) && image_alt_text(doc, node).is_some()
+    may_be_image_without_picture(doc, el)
+        && image_without_picture(doc, node, el)
+        && image_alt_text(doc, node).is_some()
 }
 
 /// The kinds of box of an image without a picture.

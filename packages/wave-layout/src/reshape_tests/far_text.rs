@@ -211,7 +211,7 @@ fn cached_evicted_inlines_stay_right_after_dropping_far_lines() {
     let paragraph = format!("<p style='height:150px'>{words}<span>more</span></p>");
     let paragraphs = paragraph.repeat(24 * PARAGRAPHS_PER_SCREEN);
     let body = format!("<div style='width:400px'>{paragraphs}</div>");
-    let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+    let (mut page, kept) = (Page::new(&body, true), Page::new(&body, false));
     let nodes = page.select("p");
     let screens = nodes.chunks(PARAGRAPHS_PER_SCREEN);
     for (screen, visible) in screens.clone().enumerate() {

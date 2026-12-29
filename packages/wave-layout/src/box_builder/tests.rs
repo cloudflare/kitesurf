@@ -153,7 +153,57 @@ fn sync_dirty_pseudo_style_change_refuses_pseudo_box() {
     assert!(sync_after_attr_change(html, "host", "data-x", "").is_none());
 }
 
+/// An outline is not in the box style, so a split inline keeps its pieces and blocks. Padding
+/// adds edges to them, which rebuilds the boxes.
 #[test]
+fn sync_dirty_split_inline_outline_keeps_boxes_and_padding_rebuilds() {
+    let html = "<!doctype html><style>body{margin:0}</style><div id=\"host\">\
+        <span id=\"in\">before<div id=\"block\" style=\"height:20px\">block</div>after</span>\
+        </div>";
+    let (mut doc, mut text, mut engine) = crate::tests::incremental_layout(html);
+    let inline = find_by_id(&doc, "in");
+    let set_style = |doc: &mut Document, value: &str| {
+        assert!(doc.set_attr(
+            inline,
+            LocalName::from("style"),
+            wave_dom::element::NamespaceId::None,
+            None,
+            value
+        ));
+        doc.resolve_styles();
+    };
+    let builds = TREE_BUILDS.with(std::cell::Cell::get);
+    set_style(&mut doc, "outline:2px solid");
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    assert_eq!(
+        TREE_BUILDS.with(std::cell::Cell::get),
+        builds,
+        "outline keeps the boxes"
+    );
+    let mut fresh_text = wave_text::TextContext::new();
+    let mut fresh = crate::LayoutEngine::new();
+    let _ = fresh.layout_document(&doc, &mut fresh_text);
+    for id in ["host", "in", "block"] {
+        let node = find_by_id(&doc, id);
+        assert_eq!(
+            engine.bounding_client_rect(node),
+            fresh.bounding_client_rect(node),
+            "rects of {id}"
+        );
+    }
+    let builds = TREE_BUILDS.with(std::cell::Cell::get);
+    set_style(&mut doc, "outline:2px solid;padding:0 4px");
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    let padded = TREE_BUILDS.with(std::cell::Cell::get);
+    assert!(padded > builds, "padding builds the boxes again");
+    set_style(&mut doc, "outline:2px solid;padding:0 4px;border:1px solid");
+    let _ = engine.layout_document_incremental(&mut doc, &mut text);
+    assert!(
+        TREE_BUILDS.with(std::cell::Cell::get) > padded,
+        "a border builds the boxes again"
+    );
+}
+
 fn mixed_block_and_inline_children_get_anonymous_block_wrappers() {
     let doc = parse_resolved(
         "<div id=\"host\" style=\"display:block\">\
@@ -1273,4 +1323,30 @@ fn nested_rtl_spans_keep_their_visual_order() {
         x_of("c") > x_of("d"),
         "the second word is right of the third"
     );
+}
+
+#[test]
+fn a_block_deep_in_nested_inlines_keeps_the_boxes() {
+    let mut html = String::from("<div id=a>");
+    for _ in 0..12 {
+        html.push_str("<span>");
+    }
+    html.push_str("<div id=b>x</div>");
+    for _ in 0..12 {
+        html.push_str("</span>");
+    }
+    html.push_str("tail</div>");
+    let doc = parse_resolved(&html);
+    let tree = build_box_tree(&doc);
+    let host = box_for(&tree, &doc, "a");
+    assert_eq!(
+        tree.get(host).expect("box").flags & BOX_FLAG_INLINE_DOM_DIRECT,
+        0
+    );
+    assert_eq!(subtree_text(&tree, &doc, "a"), "tail");
+    assert!(find_box(&tree, find_by_id(&doc, "b")).is_some());
+    let doc = parse_resolved("<div id=a><span><span>x</span></span></div>");
+    let tree = build_box_tree(&doc);
+    let host = box_for(&tree, &doc, "a");
+    assert!(tree.get(host).expect("box").flags & BOX_FLAG_INLINE_DOM_DIRECT != 0);
 }

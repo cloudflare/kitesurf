@@ -564,6 +564,33 @@ fn random_changes_of_plain_lists_mostly_stay_in_place() {
     }
 }
 
+/// A first-letter rule on one block does not stop lists elsewhere from staying in place. A change
+/// in the block with the rule still has to build the boxes again.
+#[test]
+fn a_first_letter_rule_elsewhere_keeps_other_lists_in_place() {
+    let css = ".drop::first-letter,#inner::first-letter{font-size:20px}";
+    let body = "<div id='list'><p class='item'>one</p><p class='item'>two</p></div>\
+                <div class='drop'><div id='inner'>drop text</div></div>";
+    let mut page = Page::new(css, body);
+    let list = page.only("#list");
+    let new = page.create("p", "item", "three");
+    assert!(page.doc.append_child(list, new));
+    assert_eq!(page.work_of_layout().0, 0, "an append elsewhere");
+    page.assert_same_as_fresh("an append elsewhere");
+
+    let inner = page.only("#inner");
+    let new = page.create("p", "item", "first");
+    assert!(page.doc.insert_before(inner, new));
+    page.work_of_layout();
+    page.assert_same_as_fresh("an insert in the drop block");
+
+    let first = page.doc.children(inner)[0];
+    let new = page.create("p", "item", "first");
+    assert!(page.doc.insert_before(first, new));
+    page.work_of_layout();
+    page.assert_same_as_fresh("an insert in a child block");
+}
+
 /// The containers that a log mostly has around it ask for more than its height, and each of them in
 /// another way.
 #[test]

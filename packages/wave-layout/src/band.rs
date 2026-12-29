@@ -5,6 +5,7 @@
 //! Band frames and the frame walk that finds evicted text near the screen.
 
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 
 use crate::bits::DenseBits;
 use crate::evict::{EvictedInlines, ReshapeCandidate};
@@ -416,7 +417,7 @@ impl LayoutEngine {
     pub(super) fn frame_of(&self, id: FragmentId) -> Option<(BandFrame, bool)> {
         let root = self.fragments.root()?;
         let has_transforms = self.fragments.has_transforms();
-        let mut chain: Vec<FragmentId> = Vec::new();
+        let mut chain: SmallVec<[FragmentId; 16]> = SmallVec::new();
         let mut current = Some(id);
         while let Some(step) = current {
             chain.push(step);

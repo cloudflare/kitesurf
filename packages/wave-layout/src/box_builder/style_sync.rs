@@ -185,7 +185,22 @@ fn computed_style_id(tree: &mut BoxTree, doc: &Document, node: NodeId) -> Option
     })
 }
 
-/// Refresh styles of layout-dirty boxes in place for incremental layout.
+/// The style of the anonymous block that holds a split inline element's block children.
+pub(super) fn split_block_style_of(element: &BoxStyle) -> BoxStyle {
+    let mut block = BoxStyle::inherited_for_anonymous(element, DisplayMode::Block);
+    if matches!(
+        element.position,
+        PositionKind::Relative | PositionKind::Sticky
+    ) {
+        block.position = element.position;
+        block.set_rare(|rare| {
+            rare.inset = element.inset();
+            rare.z_index = element.z_index();
+        });
+    }
+    block
+}
+
 /// Whether any laid-out form control's intrinsic metadata disagrees with the DOM.
 pub fn form_control_metadata_changed(
     tree: &BoxTree,
@@ -327,9 +342,10 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
             {
                 return None;
             } else if dirty {
+                let sid = computed_style_id(tree, doc, nid);
                 // Each piece of a split element has its own edges, and edges decide which pieces
-                // and lines exist at all.
-                if tree.is_split_inline(nid) {
+                // and lines exist at all. A piece with the element's own style is unchanged.
+                if tree.is_split_inline(nid) && sid != Some(style_id) {
                     return None;
                 }
                 if tree.skips_auto_children(nid)
@@ -342,7 +358,6 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
                 {
                     return None;
                 }
-                let sid = computed_style_id(tree, doc, nid);
                 child_restyled |= sid != Some(style_id);
                 // Columns need boxes for inline content, which other blocks lay out directly.
                 let was_multicol = tree.style_by_id(style_id).is_multicol();
@@ -354,15 +369,23 @@ fn sync_dirty_styles_inner(tree: &mut BoxTree, doc: &Document) -> Option<Vec<Box
         } else if (ancestor_dirty
             && (ancestor_restyled || !anonymous_takes_parent_style(tree, id, kind)))
             || (dirty_subtree && kind.is_anonymous_table_box())
+            || tree
+                .generating_pseudo(id)
+                .is_some_and(|source| doc.is_layout_dirty(source.origin))
         {
             return None;
-        } else if tree
+        } else if let Some(node) = tree
             .split_block_node(id)
-            .is_some_and(|node| doc.is_layout_dirty(node))
+            .filter(|&node| doc.is_layout_dirty(node))
         {
             // Pieces of a split element that show nothing have no box, so the element can be
             // known by the box of its blocks alone.
-            return None;
+            let unchanged = computed_style_id(tree, doc, node).is_some_and(|sid| {
+                split_block_style_of(tree.style_by_id(sid)) == *tree.style_by_id(style_id)
+            });
+            if !unchanged {
+                return None;
+            }
         }
         if descend {
             stack.extend(

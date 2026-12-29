@@ -230,6 +230,17 @@ fn is_hidden(doc: &Document, node: NodeId, details_opened: bool) -> bool {
     })
 }
 
+/// Whether `node` or an element around it has a `::first-letter` or `::first-line`. The first
+/// letter or line can come from a child far below, and an edit can move it to another element.
+fn has_pseudo_around(doc: &Document, node: NodeId) -> bool {
+    let parent = |&node: &NodeId| flat_parent(doc, node);
+    std::iter::successors(Some(node), parent).any(|node| {
+        [PseudoElement::FirstLetter, PseudoElement::FirstLine]
+            .into_iter()
+            .any(|pseudo| doc.probe_pseudo_style(node, pseudo).is_some())
+    })
+}
+
 impl LayoutEngine {
     /// Build and lay out what changed in lists of children. Returns false if one of them is not a
     /// plain list of blocks. The boxes can be wrong then, and all have to be built again.
@@ -242,7 +253,7 @@ impl LayoutEngine {
         let has_far_rules = [PseudoElement::FirstLetter, PseudoElement::FirstLine]
             .iter()
             .any(|pseudo| doc.may_have_pseudo_rules(pseudo));
-        if has_far_rules || self.is_full_of_dropped() {
+        if self.is_full_of_dropped() {
             return false;
         }
         for change in std::mem::take(&mut edits.changes) {
@@ -254,11 +265,37 @@ impl LayoutEngine {
             if is_done || is_hidden(doc, change.parent, self.details_opened) {
                 continue;
             }
+            if has_far_rules && has_pseudo_around(doc, change.parent) {
+                return false;
+            }
             if self.lay_out_gap(text, edits, change).is_none() {
                 return false;
             }
         }
         true
+    }
+
+    /// Whether a new box or one in it has a `::first-line` style. Only a pass collects those.
+    fn new_has_first_line(&self, doc: &Document, boxes: &[BoxId]) -> bool {
+        if !doc.may_have_pseudo_rules(&PseudoElement::FirstLine) {
+            return false;
+        }
+        let mut stack = boxes.to_vec();
+        while let Some(id) = stack.pop() {
+            let has_style = self
+                .boxes
+                .get(id)
+                .and_then(|node| node.node_id)
+                .is_some_and(|node| {
+                    doc.probe_pseudo_style(node, PseudoElement::FirstLine)
+                        .is_some()
+                });
+            if has_style {
+                return true;
+            }
+            stack.extend(self.boxes.children(id));
+        }
+        false
     }
 
     /// Dropped boxes and fragments keep their memory until a pass, so there must not be more of
@@ -300,6 +337,9 @@ impl LayoutEngine {
         let goes_on_in = own_list.zip(number);
         let fonts = Some(&text.fonts);
         let new = build_children(&mut self.boxes, doc, fonts, block, &gap.nodes, goes_on_in)?;
+        if self.new_has_first_line(doc, &new.boxes) {
+            return None;
+        }
         for node in &gap.nodes {
             edits.rebuilt.remove(node);
         }

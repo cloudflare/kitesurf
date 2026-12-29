@@ -412,30 +412,34 @@ const ITEM_BREAK_CHANCE: u8 = 1 << 4;
 const ITEM_TEXT1: u8 = 1 << 5;
 const ITEM_DIRECT: u8 = 1 << 6;
 const ITEM_VISIBLE: u8 = 1 << 7;
+/// Advance and flags of a text item over `slice`, from the flags every item of its span shares.
+#[inline]
+fn text_item_soa(text: &TextAtom, slice: &[Part], base: u8) -> (f32, u8) {
+    let all_bidi = match slice {
+        [part] => part.bidi_only,
+        [] => false,
+        many => many.iter().all(|part| part.bidi_only),
+    };
+    let mut flags = base | if all_bidi { ITEM_BIDI } else { 0 };
+    if let [part] = slice {
+        if !text.conditional_hyphen && part.tab.is_none() {
+            return (part.run.advance, flags | ITEM_TEXT1);
+        }
+    }
+    let direct = text.conditional_hyphen;
+    let breaks = !direct && text.part_len == 0 && text.break_after && !text.mandatory;
+    flags |= if direct { ITEM_DIRECT } else if breaks { ITEM_BREAK_CHANCE } else { 0 };
+    (0.0, flags)
+}
 /// The cached advance and flags of one item for the width and line scans.
 #[inline]
 fn item_soa(item: Item, parts: &[Part], atomics: &[Atomic], edges: &[Edge]) -> (f32, u8) {
     match item {
         Item::Text(text) => {
-            let mut flags = if text.visible { ITEM_VISIBLE } else { 0 };
             let start = text.part_start as usize;
             let slice = parts.get(start..start.saturating_add(text.part_len as usize)).unwrap_or(&[]);
-            if slice.len() == 1 {
-                let part = &slice[0];
-                if part.bidi_only { flags |= ITEM_BIDI; }
-                if !text.conditional_hyphen && part.tab.is_none() {
-                    return (part.run.advance, flags | ITEM_TEXT1);
-                }
-            } else if !slice.is_empty() && slice.iter().all(|part| part.bidi_only) {
-                flags |= ITEM_BIDI;
-            }
-            if text.conditional_hyphen {
-                return (0.0, flags | ITEM_DIRECT);
-            }
-            if text.part_len == 0 && text.break_after && !text.mandatory {
-                flags |= ITEM_BREAK_CHANCE;
-            }
-            (0.0, flags)
+            let base = if text.visible { ITEM_VISIBLE } else { 0 };
+            text_item_soa(&text, slice, base)
         }
         Item::Edge(index) => {
             let edge = edges.get(index as usize);
@@ -451,6 +455,7 @@ fn item_soa(item: Item, parts: &[Part], atomics: &[Atomic], edges: &[Edge]) -> (
         Item::Oof(..) | Item::OofBlock(..) | Item::PendingFloat(..) | Item::Float(_) => (0.0, ITEM_DIRECT),
     }
 }
+#[inline]
 fn push_item_soa(items: &mut Vec<Item>, advances: &mut Vec<f32>, flags: &mut Vec<u8>, item: Item, parts: &[Part], atomics: &[Atomic], edges: &[Edge]) {
     let (advance, flag) = item_soa(item, parts, atomics, edges);
     items.push(item);
@@ -459,6 +464,14 @@ fn push_item_soa(items: &mut Vec<Item>, advances: &mut Vec<f32>, flags: &mut Vec
 }
 /// Push text items for `start..end` parts, splitting past `u16::MAX` so no part is lost.
 fn push_text_split(items: &mut Vec<Item>, advances: &mut Vec<f32>, flags: &mut Vec<u8>, parts: &[Part], template: TextAtom, start: u32, end: u32) {
+    let total = (end as usize).saturating_sub(start as usize);
+    let chunks = total.div_ceil(u16::MAX as usize).max(1);
+    if chunks > 1 {
+        items.reserve(chunks);
+        advances.reserve(chunks);
+        flags.reserve(chunks);
+    }
+    let base = if template.visible { ITEM_VISIBLE } else { 0 };
     let (mut at, mut first) = (start as usize, true);
     loop {
         let remaining = (end as usize).saturating_sub(at);
@@ -479,7 +492,11 @@ fn push_text_split(items: &mut Vec<Item>, advances: &mut Vec<f32>, flags: &mut V
             atom.break_metrics = (0.0, 0.0);
             atom.newline = None;
         }
-        push_item_soa(items, advances, flags, Item::Text(atom), parts, &[], &[]);
+        let slice = parts.get(at..at.saturating_add(take)).unwrap_or(&[]);
+        let (advance, flag) = text_item_soa(&atom, slice, base);
+        items.push(Item::Text(atom));
+        advances.push(advance);
+        flags.push(flag);
         if last { break; }
         at += take;
         first = false;
@@ -610,28 +627,29 @@ pub(crate) fn node_language(
     let mut cache = LanguageCache::new();
     find_language(doc, node_id, &markup5ever::LocalName::from("lang"), &mut cache)
 }
-/// Answers of the `lang` walk, by the element the walk starts from. Direct-mapped slots
-/// that live only for one call of `shape_items`, so a DOM change cannot make them stale.
-struct LanguageCache<'a> {
-    slots: [Option<(NodeId, Option<&'a str>)>; 8],
-    last: Option<(NodeId, Option<&'a str>)>,
+/// Answers of the `lang` walk, by the element the walk starts from. The scratch owns one for
+/// a whole layout pass; the document is immutable during it, and the next pass starts a new one.
+#[derive(Default)]
+struct LanguageCache {
+    slots: [Option<(NodeId, Option<NodeId>)>; 8],
+    last: Option<(NodeId, Option<NodeId>)>,
 }
-impl<'a> LanguageCache<'a> {
+impl LanguageCache {
     fn new() -> Self {
         Self { slots: [None; 8], last: None }
     }
     #[inline]
-    fn get(&self, node: NodeId) -> Option<Option<&'a str>> {
-        if let Some((_, answer)) = self.last.filter(|(last, _)| *last == node) {
-            return Some(answer);
+    fn get(&self, node: NodeId) -> Option<Option<NodeId>> {
+        if let Some((_, owner)) = self.last.filter(|(last, _)| *last == node) {
+            return Some(owner);
         }
-        let (last, answer) = self.slots[node.index() as usize & 7]?;
-        (last == node).then_some(answer)
+        let (last, owner) = self.slots[node.index() as usize & 7]?;
+        (last == node).then_some(owner)
     }
     #[inline]
-    fn put(&mut self, node: NodeId, answer: Option<&'a str>) {
-        self.last = Some((node, answer));
-        self.slots[node.index() as usize & 7] = Some((node, answer));
+    fn put(&mut self, node: NodeId, owner: Option<NodeId>) {
+        self.last = Some((node, owner));
+        self.slots[node.index() as usize & 7] = Some((node, owner));
     }
 }
 /// The language of `node_id`. Every element the walk passes through gets the same answer.
@@ -639,7 +657,7 @@ fn find_language<'a>(
     doc: Option<&'a wave_dom::Document>,
     node_id: Option<NodeId>,
     lang: &markup5ever::LocalName,
-    cache: &mut LanguageCache<'a>,
+    cache: &mut LanguageCache,
 ) -> Option<&'a str> {
     let (Some(doc), Some(node)) = (doc, node_id) else { return None };
     let start = if doc.element(node).is_some() {
@@ -650,7 +668,7 @@ fn find_language<'a>(
     let mut walked = [None; 4];
     let mut count = 0usize;
     let mut node = start;
-    let answer = loop {
+    let owner = loop {
         if let Some(known) = cache.get(node) {
             break known;
         }
@@ -658,9 +676,8 @@ fn find_language<'a>(
             *slot = Some(node);
             count += 1;
         }
-        if let Some(value) = doc.attr(node, lang) {
-            let trimmed = value.trim();
-            break (!trimmed.is_empty()).then_some(trimmed);
+        if doc.attr(node, lang).is_some() {
+            break Some(node);
         }
         match flat_parent(doc, node) {
             Some(parent) => node = parent,
@@ -669,9 +686,12 @@ fn find_language<'a>(
     };
     // The nearest nodes go in last: the next text is most likely to share one of them.
     for visited in walked.iter().take(count).rev().flatten() {
-        cache.put(*visited, answer);
+        cache.put(*visited, owner);
     }
-    answer
+    owner
+        .and_then(|owner| doc.attr(owner, lang))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 fn lang_is_ja_zh_text(language: Option<&str>) -> bool {
     language.is_some_and(|lang| {

@@ -5,7 +5,7 @@ use super::bidi::{
 use super::collect::resolve_dom_style;
 use super::fonts::{choose_font, RESOLVE_CORE_CALLS};
 use super::render::RENDER_LINE_CALLS;
-use super::shape::{shape_options, symbol_marker_advance};
+use super::shape::{ASCII_SPAN_SETUP_OFF, shape_options, symbol_marker_advance};
 use crate::box_tree::BoxTree;
 use crate::context::{FloatBandSide, FloatExclusion};
 use crate::fragment::{FragmentPayload, FragmentTree, LayoutCache, LineBox, LineItem};
@@ -671,6 +671,97 @@ fn one_style_paragraphs_resolve_the_font_a_fixed_number_of_times() {
     );
 }
 #[test]
+fn ascii_span_setup_matches_one_word_per_element() {
+    use crate::style_extract::{
+        FontFamilies, FontVariantCapsMode, FLAG_TEXT_TRANSFORM_CAPITALIZE,
+        FLAG_TEXT_TRANSFORM_LOWERCASE, FLAG_TEXT_TRANSFORM_UPPERCASE,
+    };
+    let (arimo, fallback) = (
+        real_font_bytes("Arimo.ttf"),
+        real_font_bytes("NotoSansDevanagari.ttf"),
+    );
+    let registry = || {
+        let mut tx = TextContext::new();
+        tx.fonts
+            .register_font_bytes(arimo.clone(), Some("Body"), Vec::new())
+            .expect("body");
+        tx.fonts
+            .register_font_bytes(fallback.clone(), Some("Fallback"), Vec::new())
+            .expect("fallback");
+        tx.fonts.set_fallback_families(&["Fallback"]);
+        tx
+    };
+    let families = |caps| {
+        FontFamilies::new(
+            vec![FontFamilyEntry::Named(std::sync::Arc::from("Body"))],
+            caps,
+            Vec::new(),
+        )
+    };
+    let base = BoxStyle {
+        font_size: 12.0,
+        line_height: Some(16.0),
+        font_families: families(FontVariantCapsMode::Normal),
+        ..BoxStyle::default()
+    };
+    let with_flag = |flag| BoxStyle {
+        flags: base.flags | flag,
+        ..base.clone()
+    };
+    let variants = [
+        base.clone(),
+        BoxStyle {
+            font_families: families(FontVariantCapsMode::SmallCaps),
+            ..base.clone()
+        },
+        base.clone()
+            .with_rare_field(|rare| rare.letter_spacing = 0.75),
+        with_flag(FLAG_TEXT_TRANSFORM_UPPERCASE),
+        with_flag(FLAG_TEXT_TRANSFORM_CAPITALIZE),
+        with_flag(FLAG_TEXT_TRANSFORM_LOWERCASE),
+    ];
+    let layout = |style: &BoxStyle, value: &str, with_setup: bool| {
+        ASCII_SPAN_SETUP_OFF.with(|off| off.set(!with_setup));
+        let mut tree = BoxTree::new();
+        let root_id = root(&mut tree, style.clone());
+        text(&mut tree, root_id, value, style.clone());
+        let mut tx = registry();
+        let (frags, id) = run_with_text(&tree, root_id, 110.0, &mut ExclusionSpace::new(), &mut tx);
+        ASCII_SPAN_SETUP_OFF.with(|off| off.set(false));
+        let mut out: Vec<(u32, u32, f32, f32)> = Vec::new();
+        for line in lines(&frags, id) {
+            out.push((u32::MAX, u32::MAX, line.rect.x, line.rect.width));
+            for item in frags.line_items(line) {
+                if let LineItem::TextRun {
+                    font_id,
+                    glyph_start,
+                    glyph_len,
+                    ..
+                } = item
+                {
+                    let start = *glyph_start as usize;
+                    for g in &frags.glyphs()[start..start + *glyph_len as usize] {
+                        out.push((*font_id, g.glyph_id, g.advance, g.y_offset));
+                    }
+                }
+            }
+        }
+        out
+    };
+    for style in &variants {
+        for value in ["alpha beta gamma delta", "alpha beta क gamma delta"] {
+            let (one, plain) = (layout(style, value, true), layout(style, value, false));
+            for (a, b) in one.iter().zip(&plain) {
+                assert_eq!((a.0, a.1), (b.0, b.1), "{value}: {a:?} vs {b:?}");
+                assert!(
+                    (a.2 - b.2).abs() < 1e-3 && (a.3 - b.3).abs() < 1e-3,
+                    "{value}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+}
+#[test]
 fn font_choices_do_not_leak_between_styles_languages_or_registries() {
     use wave_text::fonts::GenericFamily;
     let bytes = real_font_bytes("Arimo.ttf");
@@ -1207,6 +1298,15 @@ fn query(doc: &wave_dom::Document, selector: &str) -> NodeId {
     doc.query_selector(doc.root(), selector)
         .expect("selector")
         .expect("node")
+}
+fn line_count(doc: &wave_dom::Document, engine: &crate::LayoutEngine, selector: &str) -> usize {
+    let frag_id = *engine
+        .fragments()
+        .fragments_for_node(query(doc, selector))
+        .first()
+        .expect("root fragment");
+    let frag = engine.fragments().get(frag_id).expect("fragment");
+    engine.fragments().lines_for(frag).len()
 }
 #[test]
 fn direct_dom_restyled_span_stays_in_layout() {
@@ -2069,6 +2169,32 @@ fn ja_zh_lang_enables_locale_line_breaks() {
     assert_eq!((ja_lines, en_lines), (3, 2), "ja breaks after wave dash");
     assert!((ja_width - 10.0).abs() < 1e-3, "ja first width={ja_width}");
     assert!((en_width - 20.0).abs() < 1e-3, "en first width={en_width}");
+}
+#[test]
+fn paragraphs_keep_their_own_lang_across_a_pass() {
+    let html = "<div id='ja' lang='ja' style='width:8px;font-size:10px;line-height:12px'>\u{3042}\u{301c}\u{3044}</div><div id='en' lang='en' style='width:8px;font-size:10px;line-height:12px'>\u{3042}\u{301c}\u{3044}</div>";
+    let (doc, engine) = layout_document(html);
+    assert_eq!(line_count(&doc, &engine, "#ja"), 3);
+    assert_eq!(line_count(&doc, &engine, "#en"), 2);
+}
+#[test]
+fn lang_change_between_passes_updates_breaks() {
+    let mut doc = wave_dom::Document::from_html("<div id='root' lang='en' style='width:8px;font-size:10px;line-height:12px'>\u{3042}\u{301c}\u{3044}</div>");
+    doc.resolve_styles();
+    let (mut engine, mut tx) = (crate::LayoutEngine::new(), TextContext::new());
+    engine.layout_document(&doc, &mut tx);
+    assert_eq!(line_count(&doc, &engine, "#root"), 2);
+    let root = query(&doc, "#root");
+    assert!(doc.set_attr(
+        root,
+        markup5ever::LocalName::from("lang"),
+        wave_dom::element::NamespaceId::None,
+        None,
+        "ja",
+    ));
+    doc.resolve_styles();
+    engine.layout_document(&doc, &mut tx);
+    assert_eq!(line_count(&doc, &engine, "#root"), 3);
 }
 #[test]
 fn span_edges_preserve_space_break_opportunity() {
