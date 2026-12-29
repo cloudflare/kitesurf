@@ -11,7 +11,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::tty::ansi::{row_to_ansi, Buffer, Color, Modifier, Rect, Style};
 
 const DONE_LINGER_TICKS: u8 = 5;
-const MAX_OMNIBOX_INPUT_CHARS: usize = 2000;
 
 const FIELD: Color = Color::DarkGray;
 
@@ -224,7 +223,7 @@ impl Omni {
 
     pub fn push_char(&mut self, c: char) {
         if let Some(b) = self.editing.as_mut() {
-            if !c.is_control() && b.value().chars().count() < MAX_OMNIBOX_INPUT_CHARS {
+            if !c.is_control() {
                 let _ = b.handle(InputRequest::InsertChar(c));
             }
         }

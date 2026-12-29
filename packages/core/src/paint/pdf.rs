@@ -27,15 +27,8 @@ use crate::wave_doc::WaveDoc;
 use page_plan::{lay_out_for_width, shape_rows};
 pub(crate) use page_plan::{plan_pages, BandPlanner, PageSize, PageSizes, PlannedPage};
 
-const MAX_PAGES: u32 = 200;
 /// Pages a print stream shapes or records before dropping text far from the next page.
 pub(crate) const EVICT_PAGES: usize = 8;
-
-/// The document rows a print of pages `page_height` tall can reach: a band is
-/// at most a page tall, and there are at most [`MAX_PAGES`] of them.
-pub(crate) fn max_printed_height(page_height: u32) -> f64 {
-    MAX_PAGES as f64 * page_height as f64
-}
 
 pub(crate) fn record_doc_pdf_scenes(
     doc: &mut WaveDoc,
@@ -72,7 +65,7 @@ pub(crate) fn record_doc_pdf_scenes(
         }
     } else {
         let mut planner = BandPlanner::new(doc, sizes);
-        let total_height = planner.total_height().min(max_printed_height(content_h));
+        let total_height = planner.total_height();
         while let Some(page) = planner.next_page(doc) {
             let end = page.main.rows.1;
             let done = if planner.has_next() {
@@ -527,22 +520,7 @@ fn walk_band(
                             ));
                         }
                     });
-                    if let Some(list) = specials {
-                        for &child_index in list.iter().rev() {
-                            let Some(child_id) = FragmentId::from_index(child_index) else {
-                                continue;
-                            };
-                            let child = view.piece(child_id);
-                            if let Some(Rounded(child_border)) = view.border_box(child) {
-                                stack.push((
-                                    child,
-                                    abs_x + child_border.x,
-                                    abs_y + child_border.y,
-                                    child_border,
-                                ));
-                            }
-                        }
-                    }
+                    push_special_children(view, specials, abs_x, abs_y, &mut stack);
                     used_index = true;
                 }
             }
@@ -562,6 +540,34 @@ fn walk_band(
                 ));
             }
         }
+    }
+}
+
+/// Pushes the specials of a piece, in reverse order, below it.
+fn push_special_children(
+    view: LayoutView<'_>,
+    specials: Option<&[u32]>,
+    abs_x: f32,
+    abs_y: f32,
+    stack: &mut smallvec::SmallVec<[(Piece, f32, f32, PhysicalRect); 16]>,
+) {
+    let Some(list) = specials else {
+        return;
+    };
+    for &child_index in list.iter().rev() {
+        let Some(child_id) = FragmentId::from_index(child_index) else {
+            continue;
+        };
+        let child = view.piece(child_id);
+        let Some(Rounded(child_border)) = view.border_box(child) else {
+            continue;
+        };
+        stack.push((
+            child,
+            abs_x + child_border.x,
+            abs_y + child_border.y,
+            child_border,
+        ));
     }
 }
 
@@ -726,6 +732,7 @@ impl BreakIndex {
     }
 }
 
+/// Counts only finite fragment bottoms, so the height is finite and never NaN.
 fn document_height(doc: &WaveDoc) -> f64 {
     let view = doc.layout.view();
     let mut max_bottom = doc.dom.viewport().height;
@@ -775,16 +782,21 @@ fn select_band_end(
     if let Some(settled) = settled_band_end(y_cur, y_ideal, total_height, forced_breaks) {
         return settled;
     }
-    let progress_floor = (y_cur + 1.0) as f32;
-    let y1 = safe_break_above(author_unbreakable, y_ideal as f32, progress_floor);
-    let y2 = safe_break_above(heuristic_unbreakable, y1, progress_floor);
+    let floor = (y_cur + 1.0) as f32;
+    let y1 = safe_break_above(author_unbreakable, y_ideal as f32, floor);
+    let y2 = safe_break_above(heuristic_unbreakable, y1, floor);
     let y3 = if y2 < y1 {
-        safe_break_above(author_unbreakable, y2, progress_floor)
+        safe_break_above(author_unbreakable, y2, floor)
     } else {
         y2
     };
-    let y4 = orphan_break_above(orphan_guards, y3, progress_floor);
-    (y4 as f64).max(y_cur + 1.0)
+    let y4 = orphan_break_above(orphan_guards, y3, floor);
+    let cut = y4 as f64;
+    if cut > y_cur {
+        cut
+    } else {
+        y_ideal
+    }
 }
 
 fn collect_break_intents(doc: &WaveDoc) -> (Vec<f32>, Vec<(f32, f32)>) {
@@ -858,8 +870,8 @@ fn node_y_span(view: LayoutView<'_>, node: NodeId) -> Option<(f32, f32)> {
     span
 }
 
-/// Merges overlapping ranges. Height is not capped: a tall unbreakable range still
-/// moves the break to its start, and the band loop's progress floor slices it.
+/// Merges overlapping ranges. Height is not capped: a tall unbreakable range moves
+/// the break to its start, or the page keeps its full height when it starts first.
 fn merge_break_intervals(mut ranges: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     const EPSILON: f32 = 0.25;
     ranges.retain(|&(t, b)| b > t);
@@ -912,14 +924,52 @@ fn orphan_break_above(guards: &[(f32, f32)], ideal: f32, lower_bound: f32) -> f3
 mod band_tests {
     use smallvec::SmallVec;
 
-    use super::{max_printed_height, merge_break_intervals, select_band_end, BreakIndex, MAX_PAGES};
+    use crate::DomHandle;
+
+    use super::{merge_break_intervals, plan_pages, select_band_end, BreakIndex, PageSize, PageSizes};
 
     const PAGE: f64 = 1000.0;
     const TOTAL: f64 = 5000.0;
+    const PAGE_SIZE: PageSize = PageSize {
+        width: 816,
+        height: 1000,
+    };
+
+    fn printed_pages(html: &str) -> Vec<super::PlannedPage> {
+        let sizes = PageSizes {
+            first: PAGE_SIZE,
+            later: None,
+        };
+        let html = format!("<style>body{{margin:0}}</style>{html}");
+        let dom = DomHandle::new(&html, "https://test.example/");
+        dom.set_viewport(PAGE_SIZE.width, PAGE_SIZE.height);
+        dom.set_media_type("print");
+        dom.doc
+            .borrow_mut()
+            .layout
+            .set_inline_eviction_enabled(false);
+        dom.resolve_layout();
+        let plan = plan_pages(&mut dom.doc.borrow_mut(), &sizes);
+        plan
+    }
 
     #[test]
-    fn print_cap_bounds_reachable_rows() {
-        assert_eq!(max_printed_height(100), MAX_PAGES as f64 * 100.0);
+    fn every_forced_break_starts_a_page() {
+        let sections = format!(
+            "<div style='height:10px'></div>{}",
+            "<div style='height:10px;break-before:page'></div>".repeat(250)
+        );
+        assert_eq!(printed_pages(&sections).len(), 251);
+    }
+
+    #[test]
+    fn an_unbreakable_block_taller_than_a_page_is_cut_at_page_height() {
+        let pages = printed_pages("<div style='height:5000px;break-inside:avoid'></div>");
+        assert_eq!(pages.len(), 5);
+        for (index, page) in pages.iter().enumerate() {
+            let start = index as f64 * 1000.0;
+            assert_eq!(page.main.rows, (start, start + 1000.0));
+        }
     }
 
     #[test]

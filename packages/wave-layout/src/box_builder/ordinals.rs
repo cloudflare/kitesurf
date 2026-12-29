@@ -158,7 +158,7 @@ fn pseudo_is_item(doc: &Document, node: NodeId, pseudo: PseudoElement) -> bool {
         && (style.display == DisplayMode::ListItem || style.is_inline_list_item())
 }
 
-pub(crate) fn count_items(doc: &Document, list: NodeId, budget: &mut usize) -> i32 {
+pub(crate) fn count_items(doc: &Document, list: NodeId) -> i32 {
     let mut count = 0i32;
     for pseudo in [PseudoElement::Before, PseudoElement::After] {
         if pseudo_is_item(doc, list, pseudo) {
@@ -167,10 +167,6 @@ pub(crate) fn count_items(doc: &Document, list: NodeId, budget: &mut usize) -> i
     }
     let mut stack: Vec<NodeId> = flat_children(doc, list);
     while let Some(node) = stack.pop() {
-        if *budget == 0 {
-            break;
-        }
-        *budget -= 1;
         let Some(el) = doc.element(node) else {
             continue;
         };

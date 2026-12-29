@@ -81,6 +81,8 @@ pub enum CoreImageData {
         hash: u64,
         width: u32,
         height: u32,
+        natural_width: u32,
+        natural_height: u32,
         rgba: Arc<Vec<u8>>,
     },
     Svg {
@@ -100,9 +102,13 @@ pub enum CoreImageData {
 impl CoreImageData {
     pub(crate) fn natural_size(&self) -> NaturalSize {
         match self {
-            Self::Raster { width, height, .. } => NaturalSize {
-                width: Some(*width as f32),
-                height: Some(*height as f32),
+            Self::Raster {
+                natural_width,
+                natural_height,
+                ..
+            } => NaturalSize {
+                width: Some(*natural_width as f32),
+                height: Some(*natural_height as f32),
                 aspect_ratio: None,
             },
             Self::Svg {
@@ -945,9 +951,13 @@ impl WaveDoc {
     pub fn image_natural_size(&self, node: NodeId) -> Option<(u32, u32)> {
         let density = self.image_density(node);
         match self.images.get(&node)? {
-            CoreImageData::Raster { width, height, .. } => Some((
-                (f64::from(*width) / density) as u32,
-                (f64::from(*height) / density) as u32,
+            CoreImageData::Raster {
+                natural_width,
+                natural_height,
+                ..
+            } => Some((
+                (f64::from(*natural_width) / density) as u32,
+                (f64::from(*natural_height) / density) as u32,
             )),
             CoreImageData::Svg {
                 natural_width,
@@ -2782,6 +2792,8 @@ impl WaveDoc {
                 hash,
                 width,
                 height,
+                natural_width: width,
+                natural_height: height,
                 rgba: Arc::new(Vec::new()),
             });
         }
@@ -2809,23 +2821,24 @@ impl WaveDoc {
                 .ok()
                 .and_then(|reader| reader.into_dimensions().ok());
             if let Some((width, height)) = dimensions {
-                if rgba_fits((width, height), MAX_IMAGE_RGBA_BYTES) {
-                    return Some(CoreImageData::Raster {
-                        hash,
-                        width,
-                        height,
-                        rgba: Arc::new(bytes.to_vec()),
-                    });
-                }
-                return None;
+                return Some(CoreImageData::Raster {
+                    hash,
+                    width,
+                    height,
+                    natural_width: width,
+                    natural_height: height,
+                    rgba: Arc::new(bytes.to_vec()),
+                });
             }
         }
-        let (width, height, rgba) = decode_raster(bytes)?;
+        let decoded = decode_raster(bytes)?;
         Some(CoreImageData::Raster {
             hash,
-            width,
-            height,
-            rgba: Arc::new(rgba),
+            width: decoded.width,
+            height: decoded.height,
+            natural_width: decoded.natural_width,
+            natural_height: decoded.natural_height,
+            rgba: Arc::new(decoded.rgba),
         })
     }
 
@@ -3381,12 +3394,7 @@ impl WaveDoc {
                     let before = urls.len() + content_urls.len();
                     collect_background_urls(primary, &mut urls);
                     collect_content_urls(primary, &mut content_urls);
-                    if let Some(url) = marker_image_url(primary) {
-                        if !self.marker_image_urls.contains(url) {
-                            self.marker_image_urls.insert(url.to_string());
-                        }
-                        urls.push(url.to_string());
-                    }
+                    push_marker_image_url(primary, &mut urls, &mut self.marker_image_urls);
                     if urls.len() + content_urls.len() == before {
                         bare.insert(key);
                     }
@@ -3544,7 +3552,11 @@ impl WaveDoc {
         self.resource_nodes.insert(node);
         let density = self.image_density(node);
         let (natural_w, natural_h) = match &data {
-            CoreImageData::Raster { width, height, .. } => (*width as f32, *height as f32),
+            CoreImageData::Raster {
+                natural_width,
+                natural_height,
+                ..
+            } => (*natural_width as f32, *natural_height as f32),
             CoreImageData::Svg { width, height, .. } => {
                 (width.round().max(0.0), height.round().max(0.0))
             }
@@ -3898,6 +3910,21 @@ fn marker_image_url(styles: &ComputedValues) -> Option<&str> {
         return None;
     };
     Some(url.url()?.as_str())
+}
+
+/// Adds the style's marker image URL to `urls` and remembers it as a marker image.
+fn push_marker_image_url(
+    styles: &ComputedValues,
+    urls: &mut Vec<String>,
+    marker_image_urls: &mut FxHashSet<String>,
+) {
+    let Some(url) = marker_image_url(styles) else {
+        return;
+    };
+    if !marker_image_urls.contains(url) {
+        marker_image_urls.insert(url.to_string());
+    }
+    urls.push(url.to_string());
 }
 
 fn collect_image_urls(images: &[style::values::computed::Image], urls: &mut Vec<String>) {
@@ -4291,7 +4318,8 @@ fn pick_density(candidates: &[(&str, f64)], dpr: f64) -> Option<usize> {
     candidates.len().checked_sub(1)
 }
 
-const MAX_CALC_NESTING: u32 = 8;
+// CSS Values and Units Level 4 requires at least 32 nested function levels.
+const MAX_CALC_NESTING: u32 = 32;
 
 fn parse_css_length_px(token: &str, viewport_width: f32) -> Option<f32> {
     parse_css_length_px_depth(token, viewport_width, 0)
@@ -4610,18 +4638,15 @@ fn extract_css_import_urls(css: &str) -> Vec<String> {
     while let Some(index) = rest.find("@import") {
         let after = &rest[index + "@import".len()..];
         let trimmed = after.trim_start();
-        if let Some(after_url) = trimmed.strip_prefix("url(") {
-            if !no_paren {
-                if let Some(end) = after_url.find(')') {
-                    let inner = after_url[..end].trim().trim_matches('"').trim_matches('\'');
-                    if !inner.is_empty() {
-                        urls.push(inner.to_string());
-                    }
-                    rest = &after_url[end + 1..];
-                    continue;
-                }
-                no_paren = true;
+        let url_after = trimmed.strip_prefix("url(").filter(|_| !no_paren);
+        if let Some(after_url) = url_after {
+            if let Some(end) = after_url.find(')') {
+                let inner = after_url[..end].trim().trim_matches('"').trim_matches('\'');
+                push_import_url(&mut urls, inner);
+                rest = &after_url[end + 1..];
+                continue;
             }
+            no_paren = true;
         }
         let quote = trimmed
             .chars()
@@ -4636,10 +4661,7 @@ fn extract_css_import_urls(css: &str) -> Vec<String> {
             if !missing {
                 let after_quote = &trimmed[1..];
                 if let Some(end) = after_quote.find(quote) {
-                    let inner = &after_quote[..end];
-                    if !inner.is_empty() {
-                        urls.push(inner.to_string());
-                    }
+                    push_import_url(&mut urls, &after_quote[..end]);
                     rest = &after_quote[end + 1..];
                     continue;
                 }
@@ -4653,6 +4675,13 @@ fn extract_css_import_urls(css: &str) -> Vec<String> {
         rest = &rest[index + 1..];
     }
     urls
+}
+
+/// Adds an `@import` URL to `urls` unless it is empty.
+fn push_import_url(urls: &mut Vec<String>, inner: &str) {
+    if !inner.is_empty() {
+        urls.push(inner.to_string());
+    }
 }
 
 const STYLE_DIRTY_BITS: u8 = wave_dom::NODE_STYLE_DIRTY
@@ -4870,7 +4899,15 @@ fn rgba_fits((width, height): (u32, u32), max_rgba_bytes: u64) -> bool {
     u128::from(width) * u128::from(height) * 4 <= u128::from(max_rgba_bytes)
 }
 
-fn blank_raster((width, height): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
+struct DecodedRaster {
+    width: u32,
+    height: u32,
+    natural_width: u32,
+    natural_height: u32,
+    rgba: Vec<u8>,
+}
+
+fn blank_raster((width, height): (u32, u32)) -> Option<DecodedRaster> {
     if !rgba_fits((width, height), MAX_IMAGE_RGBA_BYTES) {
         return None;
     }
@@ -4887,10 +4924,16 @@ fn blank_raster((width, height): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
     let len = (out_w as usize)
         .checked_mul(out_h as usize)
         .and_then(|pixels| pixels.checked_mul(4))?;
-    Some((out_w, out_h, vec![0u8; len]))
+    Some(DecodedRaster {
+        width: out_w,
+        height: out_h,
+        natural_width: width,
+        natural_height: height,
+        rgba: vec![0u8; len],
+    })
 }
 
-fn decode_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_raster(bytes: &[u8]) -> Option<DecodedRaster> {
     let dimensions = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -4917,7 +4960,13 @@ fn decode_raster(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     };
     let final_w = scaled.width();
     let final_h = scaled.height();
-    Some((final_w, final_h, scaled.into_rgba8().into_raw()))
+    Some(DecodedRaster {
+        width: final_w,
+        height: final_h,
+        natural_width: width,
+        natural_height: height,
+        rgba: scaled.into_rgba8().into_raw(),
+    })
 }
 
 fn to_u32(value: f32) -> u32 {
@@ -4925,5 +4974,33 @@ fn to_u32(value: f32) -> u32 {
         value.round().min(u32::MAX as f32) as u32
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compressed_image_keeps_its_size_above_the_decode_cap() {
+        let dom = crate::DomHandle::new(
+            "<html><body><img src='https://test.example/big.png'></body></html>",
+            "https://test.example/",
+        );
+        let mut doc = dom.doc_for_test().borrow_mut();
+        doc.dims_only_images = true;
+        let mut png = Vec::new();
+        crate::paint::png_fast::write_png_header(&mut png, 9000, 9000);
+        crate::paint::png_fast::append_chunk(&mut png, b"IDAT", &[]);
+        crate::paint::png_fast::append_chunk(&mut png, b"IEND", &[]);
+        doc.deliver_image("https://test.example/big.png", None, &png);
+        let data = doc
+            .image_cache
+            .get("https://test.example/big.png")
+            .expect("the header gives a size");
+        let CoreImageData::Raster { width, height, .. } = data else {
+            panic!("a PNG header is a raster");
+        };
+        assert_eq!((*width, *height), (9000, 9000));
     }
 }

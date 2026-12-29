@@ -185,7 +185,7 @@ fn clip_bounds(clip: &ClipShape) -> PhysicalRect {
         ClipShape::Rect(rect) => *rect,
         ClipShape::RoundedRect { rect, .. } => *rect,
         ClipShape::RoundedRectElliptical { rect, .. } => *rect,
-        ClipShape::Path(path) => {
+        ClipShape::Path(path) | ClipShape::EvenOddPath(path) => {
             let bounds = kurbo::Shape::bounding_box(path);
             rect(
                 bounds.x0 as f32,
@@ -408,10 +408,29 @@ fn paint_gradient_tiles<S: PaintSink>(
         x: tile_rect.x,
         y: tile_rect.y,
     };
-    if let Some(grid) = tile_grid(tile_position, tile_size, visible, repeat, None) {
-        for_each_tile(grid, tile_position, tile_size, |tile, dx, dy| {
-            draw(sink, tile, dx, dy);
-        });
+    let caps = Some(MAX_TOTAL_TILES);
+    if let Some(grid) = tile_grid(tile_position, tile_size, visible, repeat, caps) {
+        let (x, y) = (tile_position.x, tile_position.y);
+        let origin = rect(x, y, tile_size.width, tile_size.height);
+        let area = repeat_area(visible, origin, repeat);
+        let hash = if grid.truncated {
+            sink.rasterize_gradient_tile(origin, &mut draw)
+        } else {
+            None
+        };
+        let filled = hash.is_some_and(|hash| sink.fill_image_repeat(area, origin, hash));
+        if !filled {
+            let grid = if grid.truncated {
+                tile_grid(tile_position, tile_size, visible, repeat, None)
+            } else {
+                Some(grid)
+            };
+            if let Some(grid) = grid {
+                for_each_tile(grid, tile_position, tile_size, |tile, dx, dy| {
+                    draw(sink, tile, dx, dy);
+                });
+            }
+        }
     }
     if clip.is_some() {
         sink.pop_clip();
@@ -483,7 +502,8 @@ fn paint_tiled_image<S: PaintSink>(
     tile: PhysicalSize,
     repeat: [bool; 2],
 ) {
-    let Some(grid) = tile_grid(tile_position, tile, visible, repeat, Some(MAX_TOTAL_TILES)) else {
+    let max_tiles = (MAX_TOTAL_TILES / sink.image_steps(image_hash)).max(1);
+    let Some(grid) = tile_grid(tile_position, tile, visible, repeat, Some(max_tiles)) else {
         return;
     };
     // Past the tile caps a sink that repeats images fills the layer in one draw; one that

@@ -313,6 +313,22 @@ fn is_js_whitespace(ch: char) -> bool {
     )
 }
 
+/// Pops the namespace scope `node` opened when it is the innermost one.
+fn close_xml_scope(
+    node: NodeId,
+    scope: &mut Vec<(String, String)>,
+    scope_lens: &mut Vec<(NodeId, usize)>,
+) {
+    let Some(&(open, len)) = scope_lens.last() else {
+        return;
+    };
+    if open != node {
+        return;
+    }
+    scope.truncate(len);
+    scope_lens.pop();
+}
+
 /// Writes the pending `StreamStep` stack in order, tracking XML namespace scopes.
 fn write_steps(
     cx: HtmlContext<'_>,
@@ -331,19 +347,14 @@ fn write_steps(
             }
             StreamStep::RawText(node) => out.push_str(doc.text(node).unwrap_or("")),
             StreamStep::Close(node) => {
-                if let Some(data) = doc.element(node) {
-                    if xml {
-                        if let Some(&(open, len)) = scope_lens.last() {
-                            if open == node {
-                                scope.truncate(len);
-                                scope_lens.pop();
-                            }
-                        }
-                    }
-                    write_end_tag(doc, data, out);
-                } else {
+                let Some(data) = doc.element(node) else {
                     out.push_str("</template>");
+                    continue;
+                };
+                if xml {
+                    close_xml_scope(node, &mut scope, &mut scope_lens);
                 }
+                write_end_tag(doc, data, out);
             }
         }
     }
@@ -518,7 +529,7 @@ fn write_node_open<'a>(
         NodeKind::Element => {
             let data = doc.element(node)?;
             if xml {
-                write_xml_element_open(doc, node, data, out, scope);
+                write_xml_element_open(doc, data, out, scope);
                 return Some(data);
             }
             write_html_element_open(cx, node, data, out);
@@ -581,7 +592,6 @@ fn write_html_element_open(
 
 fn write_xml_element_open(
     doc: &Document,
-    node: NodeId,
     data: &ElementData,
     out: &mut dyn HtmlSink,
     scope: &mut Vec<(String, String)>,

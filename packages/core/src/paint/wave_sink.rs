@@ -50,6 +50,8 @@ impl GlyphFields for PaintGlyph {
         self.y
     }
 }
+use crate::paint::canvas::raster_hash;
+use crate::paint::screenshot::{rasterize_recording, RenderSize};
 use crate::svg_snapshot::{decode_svg_raster, image_transform};
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
@@ -65,20 +67,23 @@ const SYNTHETIC_OBLIQUE_SKEW: f64 = 0.249_328_052_466_949_5;
 
 enum ResolvedClip {
     Rect(Rect),
-    Path(BezPath),
+    Path(BezPath, Fill),
 }
 
 impl ResolvedClip {
     fn from_clip(clip: ClipShape) -> Self {
         match clip {
             ClipShape::Rect(rect) => Self::Rect(to_kurbo_rect(rect)),
-            ClipShape::RoundedRect { rect, radii } => {
-                Self::Path(build_contour_path(rect, radii, CornerShape::Round))
-            }
+            ClipShape::RoundedRect { rect, radii } => Self::Path(
+                build_contour_path(rect, radii, CornerShape::Round),
+                Fill::NonZero,
+            ),
             ClipShape::RoundedRectElliptical { rect, radii } => Self::Path(
                 build_contour_path_elliptical(rect, radii, CornerShape::Round),
+                Fill::NonZero,
             ),
-            ClipShape::Path(path) => Self::Path(path),
+            ClipShape::Path(path) => Self::Path(path, Fill::NonZero),
+            ClipShape::EvenOddPath(path) => Self::Path(path, Fill::EvenOdd),
         }
     }
 
@@ -122,13 +127,13 @@ impl PaintResourceProvider for WaveResourceProvider<'_> {
         match self.doc.images.get(&node) {
             Some(CoreImageData::Raster {
                 hash,
-                width,
-                height,
+                natural_width,
+                natural_height,
                 ..
             }) => Some(ReplacedResource::Image(ImageResource {
                 image_hash: *hash,
-                natural_width: *width as f32,
-                natural_height: *height as f32,
+                natural_width: *natural_width as f32,
+                natural_height: *natural_height as f32,
                 object_fit: None,
             })),
             Some(CoreImageData::Svg {
@@ -209,10 +214,10 @@ fn background_image_entry(doc: &WaveDoc, url: &str) -> Option<(u64, f32, f32)> {
     match doc.image_cache.get(url)? {
         CoreImageData::Raster {
             hash,
-            width,
-            height,
+            natural_width,
+            natural_height,
             ..
-        } => Some((*hash, *width as f32, *height as f32)),
+        } => Some((*hash, *natural_width as f32, *natural_height as f32)),
         CoreImageData::Svg {
             hash,
             natural_width,
@@ -296,9 +301,10 @@ struct ActivePart {
 
 /// The image that a hash stands for.
 /// Backgrounds only name their image by that, and once more for each tile.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum HashedImage<'a> {
     Raster(u32, u32, &'a Arc<Vec<u8>>),
+    Generated(u32, u32, Arc<Vec<u8>>),
     Svg(&'a CoreImageData),
 }
 
@@ -491,7 +497,62 @@ impl<'a> WaveRecordingSink<'a> {
                 raster.map(|(width, height, rgba)| HashedImage::Raster(width, height, rgba));
             raster.or_else(|| find_svg_by_hash(doc, hash).map(HashedImage::Svg))
         };
-        *self.images_by_hash.entry(hash).or_insert_with(search)
+        self.images_by_hash
+            .entry(hash)
+            .or_insert_with(search)
+            .clone()
+    }
+
+    /// Rasterize `tile` into straight RGBA by painting it into a fresh scene.
+    fn rasterize_tile(
+        &mut self,
+        tile: PhysicalRect,
+        paint: impl FnOnce(&mut Self),
+    ) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        let [a, b, c, d, ..] = self.current_transform().as_coeffs();
+        let pixels = |size: f32, scale: f64| (f64::from(size) * scale).ceil().max(1.0) as u32;
+        let width = pixels(tile.width, a.hypot(b));
+        let height = pixels(tile.height, c.hypot(d));
+        let size = RenderSize::new(width, height).ok()?;
+        let saved_scene = std::mem::replace(self.scene, RecordingScene::for_replay());
+        let saved_transforms = std::mem::take(&mut self.transforms);
+        let saved_frame = self.frame.take();
+        // The picture has whole pixels, so a tile with a fraction is stretched to fill them.
+        let scale_x = f64::from(width) / f64::from(tile.width);
+        let scale_y = f64::from(height) / f64::from(tile.height);
+        self.transforms.push(
+            Affine::scale_non_uniform(scale_x, scale_y)
+                * Affine::translate((-f64::from(tile.x), -f64::from(tile.y))),
+        );
+        self.scene.set_viewport(width, height, 0, 0);
+        paint(self);
+        let tile_scene = std::mem::replace(self.scene, saved_scene);
+        self.transforms = saved_transforms;
+        self.frame = saved_frame;
+        let mut pixels = rasterize_recording(tile_scene, size).ok()?;
+        unpremultiply_rgba(&mut pixels);
+        Some((width, height, Arc::new(pixels)))
+    }
+
+    /// Rasterize the SVG at the size of `tile` once, and return the hash its pixels go by.
+    fn rasterize_svg_tile(&mut self, tile: PhysicalRect, image_hash: u64) -> Option<u64> {
+        let coeffs = self.current_transform().as_coeffs().map(f64::to_bits);
+        let mut hash = mix64(image_hash, tile.width.to_bits());
+        hash = mix64(hash, tile.height.to_bits());
+        for bits in &coeffs[..4] {
+            hash = mix64(mix64(hash, *bits as u32), (bits >> 32) as u32);
+        }
+        if self.images_by_hash.contains_key(&hash) {
+            return Some(hash);
+        }
+        let Some(HashedImage::Svg(image)) = self.image_by_hash(image_hash) else {
+            return None;
+        };
+        let (width, height, rgba) =
+            self.rasterize_tile(tile, |sink| sink.paint_image_data(tile, image))?;
+        self.images_by_hash
+            .insert(hash, Some(HashedImage::Generated(width, height, rgba)));
+        Some(hash)
     }
 
     fn current_transform(&self) -> Affine {
@@ -675,8 +736,8 @@ impl<'a> WaveRecordingSink<'a> {
             ResolvedClip::Rect(rect) => {
                 self.scene.push_clip_layer(Fill::NonZero, transform, &rect);
             }
-            ResolvedClip::Path(path) => {
-                self.scene.push_clip_layer(Fill::NonZero, transform, &path);
+            ResolvedClip::Path(path, fill) => {
+                self.scene.push_clip_layer(fill, transform, &path);
             }
         }
     }
@@ -705,16 +766,9 @@ impl<'a> WaveRecordingSink<'a> {
                     backdrop,
                 );
             }
-            ResolvedClip::Path(path) => {
-                self.scene.push_layer(
-                    Fill::NonZero,
-                    blend,
-                    alpha,
-                    transform,
-                    &path,
-                    filter,
-                    backdrop,
-                );
+            ResolvedClip::Path(path, fill) => {
+                self.scene
+                    .push_layer(fill, blend, alpha, transform, &path, filter, backdrop);
             }
         }
     }
@@ -1195,6 +1249,7 @@ impl<'a> WaveRecordingSink<'a> {
                 width,
                 height,
                 rgba,
+                ..
             } => self.paint_raster_image(rect, *width, *height, rgba, *hash),
             CoreImageData::Svg {
                 tree,
@@ -1562,9 +1617,9 @@ impl PaintSink for WaveRecordingSink<'_> {
                 self.scene
                     .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &rect);
             }
-            ResolvedClip::Path(path) => {
+            ResolvedClip::Path(path, fill) => {
                 self.scene
-                    .push_mask_layer(Fill::NonZero, MaskMode::Alpha, transform, &path);
+                    .push_mask_layer(fill, MaskMode::Alpha, transform, &path);
             }
         }
         self.mask_layer_depth = self.mask_layer_depth.saturating_add(1);
@@ -1816,8 +1871,20 @@ impl PaintSink for WaveRecordingSink<'_> {
             Some(HashedImage::Raster(width, height, rgba)) => {
                 self.paint_raster_image(rect, width, height, rgba, image_hash);
             }
+            Some(HashedImage::Generated(width, height, rgba)) => {
+                self.paint_raster_image(rect, width, height, &rgba, image_hash);
+            }
             Some(HashedImage::Svg(image)) => self.paint_image_data(rect, image),
             None => {}
+        }
+    }
+
+    fn image_steps(&mut self, image_hash: u64) -> usize {
+        match self.image_by_hash(image_hash) {
+            Some(HashedImage::Svg(CoreImageData::Svg { tree, .. })) => {
+                svg_path_steps(tree.root()).max(1)
+            }
+            _ => 1,
         }
     }
 
@@ -1827,9 +1894,17 @@ impl PaintSink for WaveRecordingSink<'_> {
         tile: PhysicalRect,
         image_hash: u64,
     ) -> bool {
-        let image = self.image_by_hash(image_hash);
-        let Some(HashedImage::Raster(width, height, rgba)) = image else {
-            return false;
+        let mut image_hash = image_hash;
+        if matches!(self.image_by_hash(image_hash), Some(HashedImage::Svg(_))) {
+            let Some(hash) = self.rasterize_svg_tile(tile, image_hash) else {
+                return false;
+            };
+            image_hash = hash;
+        }
+        let (width, height, rgba) = match self.image_by_hash(image_hash) {
+            Some(HashedImage::Raster(width, height, rgba)) => (width, height, Arc::clone(rgba)),
+            Some(HashedImage::Generated(width, height, rgba)) => (width, height, rgba),
+            Some(HashedImage::Svg(_)) | None => return false,
         };
         let Some(transform) = self.image_transform(tile, width, height) else {
             return true;
@@ -1846,7 +1921,7 @@ impl PaintSink for WaveRecordingSink<'_> {
         if !edges.iter().all(|edge| edge.is_finite()) {
             return true;
         }
-        let Some(data) = raster_blob(rgba, width, height, image_hash) else {
+        let Some(data) = raster_blob(&rgba, width, height, image_hash) else {
             return true;
         };
         let [x0, y0, x1, y1] = edges.map(f64::from);
@@ -1861,6 +1936,17 @@ impl PaintSink for WaveRecordingSink<'_> {
             AntiAliasing::Enabled,
         );
         true
+    }
+
+    fn rasterize_gradient_tile<F>(&mut self, tile: PhysicalRect, draw: &mut F) -> Option<u64>
+    where
+        F: FnMut(&mut Self, PhysicalRect, f32, f32),
+    {
+        let (width, height, rgba) = self.rasterize_tile(tile, |sink| draw(sink, tile, 0.0, 0.0))?;
+        let hash = raster_hash(width, height, rgba.as_slice());
+        self.images_by_hash
+            .insert(hash, Some(HashedImage::Generated(width, height, rgba)));
+        Some(hash)
     }
 
     fn draw_svg_node(&mut self, node: NodeId, rect: PhysicalRect) -> bool {
@@ -2098,9 +2184,9 @@ impl MaskPaintSink for WaveRecordingSink<'_> {
                 self.scene
                     .push_mask_layer(Fill::NonZero, mask_mode, transform, &rect);
             }
-            ResolvedClip::Path(path) => {
+            ResolvedClip::Path(path, fill) => {
                 self.scene
-                    .push_mask_layer(Fill::NonZero, mask_mode, transform, &path);
+                    .push_mask_layer(fill, mask_mode, transform, &path);
             }
         }
         self.mask_layer_depth = self.mask_layer_depth.saturating_add(1);
@@ -2120,9 +2206,9 @@ impl MaskPaintSink for WaveRecordingSink<'_> {
                 self.scene
                     .push_layer(Fill::NonZero, blend, 1.0, transform, &rect, None, None);
             }
-            ResolvedClip::Path(path) => {
+            ResolvedClip::Path(path, fill) => {
                 self.scene
-                    .push_layer(Fill::NonZero, blend, 1.0, transform, &path, None, None);
+                    .push_layer(fill, blend, 1.0, transform, &path, None, None);
             }
         }
     }
@@ -2264,6 +2350,29 @@ fn scene_part(part: PaintPartKind) -> Option<ScenePart> {
     }
 }
 
+/// Straight RGBA of premultiplied `pixels`.
+/// How many path segments the group draws. Its text counts by its outlines.
+fn svg_path_steps(group: &usvg::Group) -> usize {
+    let steps = |node: &usvg::Node| match node {
+        usvg::Node::Group(group) => svg_path_steps(group),
+        usvg::Node::Path(path) => path.data().len(),
+        usvg::Node::Image(_) => 1,
+        usvg::Node::Text(text) => svg_path_steps(text.flattened()),
+    };
+    group.children().iter().map(steps).sum()
+}
+
+fn unpremultiply_rgba(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha) as u8;
+            }
+        }
+    }
+}
+
 fn raster_blob(rgba: &Arc<Vec<u8>>, width: u32, height: u32, hash: u64) -> Option<Blob<u8>> {
     if !rgba.is_empty() {
         let blob = Blob::new(rgba.clone());
@@ -2304,6 +2413,7 @@ fn find_raster_by_hash(doc: &WaveDoc, hash: u64) -> Option<(u32, u32, &Arc<Vec<u
             width,
             height,
             rgba,
+            ..
         } = image
         {
             if *image_hash == hash {

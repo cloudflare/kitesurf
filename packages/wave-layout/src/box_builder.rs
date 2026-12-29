@@ -50,6 +50,7 @@ pub(crate) mod ordinals;
 mod ruby;
 
 const MAX_TABLE_SPAN: i64 = 1000;
+const MAX_ROWSPAN: i64 = 65534;
 const CHECKBOX_SIZE: (f32, f32) = (13.0, 13.0);
 const RANGE_WIDTH: f32 = 129.0;
 const RANGE_HEIGHT: f32 = 16.0;
@@ -59,7 +60,6 @@ const COLOR_SIZE: (f32, f32) = (50.0, 27.0);
 pub(crate) const IMAGE_MARKER_GAP: f32 = 7.0; // Between the image and the text, inside and outside.
 /// The parser keeps 512 levels of elements, as Chrome does, and the last one can hold text.
 const MAX_BOX_DEPTH: usize = 514;
-pub(crate) const PRESCAN_BUDGET: usize = 100_000;
 
 pub(crate) use children::{build_children, number_before_first, NewChildren};
 pub(crate) use ordinals::list_around;
@@ -160,7 +160,6 @@ struct Builder<'a> {
     ordinals: ordinals::ListOrdinals,
     current_ordinal: i32,
     quote_depth: u32,
-    prescan_budget: usize,
     first_letter: first_letter::FirstLetterState,
     inline_split: inline_split::InlineSplitState,
     has_first_line: bool,
@@ -208,7 +207,6 @@ impl<'a> Builder<'a> {
             ordinals: ordinals::ListOrdinals::default(),
             current_ordinal: 0,
             quote_depth: 0,
-            prescan_budget: PRESCAN_BUDGET,
             first_letter: first_letter::FirstLetterState::new(doc),
             inline_split: inline_split::InlineSplitState::default(),
             has_first_line: doc.may_have_pseudo_rules(&PseudoElement::FirstLine),
@@ -268,8 +266,7 @@ impl Builder<'_> {
                 let is_list = self.doc.element(node).is_some_and(ordinals::is_list)
                     && element_display(self.doc, node).is_some_and(|(is_none, _)| !is_none);
                 if is_list {
-                    let (before_first, reversed) =
-                        list_start(self.doc, node, &mut self.prescan_budget);
+                    let (before_first, reversed) = list_start(self.doc, node);
                     self.ordinals.enter_list(node, before_first, reversed);
                 }
                 let increments_list_item = state.is_list_item
@@ -986,14 +983,14 @@ impl Builder<'_> {
             ..BoxMetadata::default()
         };
         if kind == BoxKind::TableCell {
-            meta.col_span = parse_table_span(self.doc, node, "colspan");
+            meta.col_span = parse_table_span(self.doc, node, "colspan", MAX_TABLE_SPAN);
             // Zero reaches to the end of the section; `place_cell` cuts it there.
             let rows = self.doc.attr(node, &LocalName::from("rowspan"));
             let is_rest = rows.is_some_and(|rows| rows.trim().parse::<i64>() == Ok(0));
             meta.row_span = if is_rest {
                 u16::MAX
             } else {
-                parse_table_span(self.doc, node, "rowspan")
+                parse_table_span(self.doc, node, "rowspan", MAX_ROWSPAN)
             };
         } else {
             let style_data = self.tree.style_by_id(style).clone();
@@ -3187,7 +3184,7 @@ fn list_attrs(doc: &Document, node: NodeId) -> (Option<i32>, bool) {
 }
 
 #[inline(never)]
-pub(crate) fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i32, bool) {
+pub(crate) fn list_start(doc: &Document, node: NodeId) -> (i32, bool) {
     let is_ol = doc
         .element(node)
         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
@@ -3199,7 +3196,7 @@ pub(crate) fn list_start(doc: &Document, node: NodeId, budget: &mut usize) -> (i
     let before_first = match (reversed, start) {
         (false, start) => start.unwrap_or(1).saturating_sub(1),
         (true, Some(start)) => start.saturating_add(1),
-        (true, None) => ordinals::count_items(doc, node, budget).saturating_add(1),
+        (true, None) => ordinals::count_items(doc, node).saturating_add(1),
     };
     (before_first, reversed)
 }
@@ -3502,6 +3499,11 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId
                     return None;
                 }
                 if let Some(sid) = computed_style_id(tree, doc, nid) {
+                    // Columns need boxes for inline content, which other blocks lay out directly.
+                    let was_multicol = tree.style_by_id(style_id).is_multicol();
+                    if was_multicol != tree.style_by_id(sid).is_multicol() {
+                        return None;
+                    }
                     updates.push((id, sid));
                 }
             }
@@ -3539,11 +3541,11 @@ fn holds_fieldset_content(tree: &BoxTree, id: BoxId) -> bool {
     crate::fc::fieldset::content_container(tree, id).is_some()
 }
 
-pub(crate) fn parse_table_span(doc: &Document, node: NodeId, name: &str) -> u16 {
+pub(crate) fn parse_table_span(doc: &Document, node: NodeId, name: &str, max: i64) -> u16 {
     let attr = LocalName::from(name);
     let raw = doc.attr(node, &attr);
     let parsed = raw.and_then(|raw| raw.trim().parse::<i64>().ok());
-    let clamped = parsed.map_or(1, |value| value.clamp(1, MAX_TABLE_SPAN));
+    let clamped = parsed.map_or(1, |value| value.clamp(1, max));
     u16::try_from(clamped).unwrap_or(1)
 }
 
@@ -3757,7 +3759,8 @@ mod tests {
         let mut doc = parse_doc(
             "<div id=\"host\" style=\"display:block\"></div>\
              <table><tr><td id=\"cell\" style=\"display:table-cell\" \
-             colspan=\"2000\" rowspan=\"0\">x</td></tr></table>\
+             colspan=\"2000\" rowspan=\"0\">x</td></tr>\
+             <tr><td id=\"rs2\" rowspan=\"2000\">y</td><td id=\"rs7\" rowspan=\"70000\">z</td></tr></table>\
              <div style=\"display:block\">\
              <table id=\"table\" style=\"display:table\">\
              <tbody style=\"display:table-row-group\">\
@@ -3785,6 +3788,10 @@ mod tests {
         let meta = *tree.meta(cell_box);
         // A row span of zero goes on to the end of the section.
         assert_eq!((meta.col_span, meta.row_span), (1000, u16::MAX));
+        let rs2 = *tree.meta(box_for(&tree, &doc, "rs2"));
+        assert_eq!((rs2.col_span, rs2.row_span), (1, 2000));
+        let rs7 = *tree.meta(box_for(&tree, &doc, "rs7"));
+        assert_eq!((rs7.col_span, rs7.row_span), (1, 65534));
         let table_box = box_for(&tree, &doc, "table");
         let kinds = child_kinds(&tree, table_box);
         assert_eq!(kinds, [BoxKind::TableRowGroup, BoxKind::TableRow]);

@@ -135,11 +135,15 @@ impl DomHandle {
                 CoreImageData::Raster {
                     width,
                     height,
+                    natural_width,
+                    natural_height,
                     rgba,
                     ..
                 } if !rgba.is_empty() => Some(ResolvedImage::Raster(RasterImage {
                     width: *width,
                     height: *height,
+                    natural_width: *natural_width,
+                    natural_height: *natural_height,
                     bytes: rgba.clone(),
                 })),
                 image => SvgSource::new(doc_cell, image).map(ResolvedImage::Svg),

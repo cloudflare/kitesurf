@@ -15,8 +15,6 @@ const SEARCH_STEPS: u32 = 24;
 const MAX_BALANCED_LINES: usize = 6;
 /// Lines at the end of a block that change to give its last line more than one word.
 const PRETTY_LINES: usize = 4;
-/// Places to break in those lines beyond which they stay as they are.
-const MAX_PRETTY_STOPS: usize = 256;
 
 /// Redistribute the lines of a block that asks to balance them or to avoid an orphan.
 pub(super) fn apply(
@@ -80,7 +78,7 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
     let before = plans[..last].iter().rev().take_while(|plan| plan.wrapped);
     let first = last - before.take(PRETTY_LINES - 1).count();
     let end = plans[last].end;
-    let stops = line_stops(input, plans[first].start, end)?;
+    let stops = line_stops(input, plans[first].start, end);
     let is_orphan = stops[..stops.len() - 1].iter().all(|stop| {
         let before = input.items.get(plans[last].start..stop.item);
         !before.is_some_and(|items| items.iter().any(|item| item.visible(input.edges)))
@@ -161,8 +159,8 @@ impl Stop {
     }
 }
 
-/// The places from `start` to `end` where a line can end, or `None` when there are too many.
-fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop>> {
+/// The places from `start` to `end` where a line can end.
+fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Vec<Stop> {
     let (items, pool, atomics, edges) = (input.items, input.parts_pool, input.atomics, input.edges);
     let mut stops = vec![Stop {
         item: start,
@@ -188,9 +186,6 @@ fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop
             continue;
         }
         let (after, close) = after_end_edges(items, pool, edges, index + 1);
-        if stops.len() > MAX_PRETTY_STOPS {
-            return None;
-        }
         if after >= end && index + 1 != end {
             continue;
         }
@@ -214,7 +209,7 @@ fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop
         }
         has_content = false;
     }
-    Some(stops)
+    stops
 }
 
 fn narrowest_width(input: PlanInput<'_>, alignment: &Alignment, lines: usize) -> Option<Vec<Plan>> {

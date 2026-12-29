@@ -1439,11 +1439,12 @@ fn is_as_laid_out(prev: &FragmentTree, id: FragmentId, entry: &LayoutCacheEntry)
     let Some(fragment) = prev.get(id) else {
         return false;
     };
-    let is_sliced = fragment
+    let is_in_pieces = fragment
         .node_id
         .is_some_and(|node| prev.fragments_for_node(node).len() > 1);
     let is_close = |a: f32, b: f32| (a - b).abs() < LAYOUT_UNIT.0;
-    !is_sliced
+    !is_in_pieces
+        && !fragment.is_sliced()
         && !fragment.has_moved_content()
         && is_close(fragment.border_rect.width, entry.width)
         && is_close(fragment.border_rect.height, entry.height)

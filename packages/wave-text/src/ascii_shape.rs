@@ -234,6 +234,14 @@ impl AsciiTable {
         }
     }
 
+    fn add_kern_pair(&mut self, first: u8, second: u8, value: i16) {
+        if value == PAIR_NEW || value == PAIR_SLOW {
+            self.set_pair(first, second, PAIR_SLOW);
+        } else {
+            self.add_static_pair(first, second, value);
+        }
+    }
+
     fn finish_study(&mut self) {
         if let Some(kern) = &mut self.kern {
             for value in kern.iter_mut() {
@@ -400,12 +408,7 @@ fn study_ascii(
                         let (Some(first), Some(second)) = (first, second) else {
                             continue;
                         };
-                        let value = pair.value();
-                        if value == PAIR_NEW || value == PAIR_SLOW {
-                            table.set_pair(first, second, PAIR_SLOW);
-                        } else {
-                            table.add_static_pair(first, second, value);
-                        }
+                        table.add_kern_pair(first, second, pair.value());
                     }
                 }
                 SubtableKind::Format0(_) => {}

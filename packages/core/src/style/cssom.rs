@@ -448,7 +448,7 @@ fn parse_counter_style(
     complete: bool,
     context: &ParserContext,
 ) -> Result<ParsedCounterStyle, String> {
-    let mut body = |name: CustomIdent,
+    let body = |name: CustomIdent,
                     input: &mut Parser|
      -> Result<ParsedCounterStyle, ParseError> {
         if complete {
@@ -460,8 +460,8 @@ fn parse_counter_style(
                 context,
                 descriptors: &mut descriptors,
             };
-            // As in every declaration block, a descriptor that does not parse only drops itself. The
-            // others are what cssText shows.
+            // As in every declaration block, a descriptor that fails to parse only drops
+            // itself. The others are what cssText shows.
             RuleBodyParser::new(input, &mut parser).for_each(drop);
             Ok(ParsedCounterStyle::Parts(name, descriptors))
         }

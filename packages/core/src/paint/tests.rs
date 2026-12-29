@@ -54,6 +54,7 @@ mod scene_determinism;
 mod scroll_frames;
 mod picture_costs;
 mod pixel_snapping;
+mod repeated_gradient_background;
 mod select_label_paint;
 mod strip_edges_paint;
 mod shared_image_urls;

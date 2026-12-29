@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::box_tree::BoxKind;
 use crate::context::{
@@ -186,9 +187,12 @@ pub(crate) struct GridSize {
     pub(crate) rows: usize,
     pub(crate) cols: usize,
 }
+/// The occupied column intervals of a row, sorted and disjoint.
+type RowSpans = SmallVec<[(usize, usize); 2]>;
+
 struct Occupancy {
-    bits: Vec<u64>,
-    words_per_row: usize,
+    /// Rows grow on demand.
+    spans: Vec<RowSpans>,
     rows: usize,
     cols: usize,
 }
@@ -298,8 +302,8 @@ struct OofGridContext<'a> {
     padding_box: PhysicalRect,
     abs_cb: bool,
     fixed_cb: bool,
-    col_names: &'a [Vec<String>],
-    row_names: &'a [Vec<String>],
+    col_lines: LineIndex<'a>,
+    row_lines: LineIndex<'a>,
     explicit_cols: usize,
     explicit_rows: usize,
     col_offset: usize,
@@ -1458,8 +1462,8 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
         },
         abs_cb,
         fixed_cb: style.is_fixed_cb(),
-        col_names: &oof_col_names,
-        row_names: &oof_row_names,
+        col_lines: LineIndex::new(&oof_col_names),
+        row_lines: LineIndex::new(&oof_row_names),
         explicit_cols: oof_col_names.len().saturating_sub(1),
         explicit_rows: oof_row_names.len().saturating_sub(1),
         col_offset: co,
@@ -1878,6 +1882,8 @@ fn collect(
     row_names: &[Vec<String>],
     block_basis_fallback: Option<f32>,
 ) -> (Vec<Item>, Vec<Item>) {
+    let col_index = LineIndex::new(col_names);
+    let row_index = LineIndex::new(row_names);
     let boxes = ctx.boxes;
     let Some(parent) = boxes.get(id) else {
         return (Vec::new(), Vec::new());
@@ -1895,14 +1901,14 @@ fn collect(
             child_style.grid_column(),
             child_style.grid_rare(),
             Axis::Columns,
-            col_names,
+            &col_index,
             nc,
         );
         let row = resolve_axis(
             child_style.grid_row(),
             child_style.grid_rare(),
             Axis::Rows,
-            row_names,
+            &row_index,
             nr,
         );
         let subgridded = |list: &GridTrackList, inherited: Option<&SubgridTracks>| {
@@ -2627,6 +2633,39 @@ fn transferred_inline_min(s: &BoxStyle, space: &ConstraintSpace) -> Option<f32> 
     Some(inline_from_block(content_min_b, ratio, mode).max(0.0))
 }
 
+/// Line indices per name, in increasing order, built once per grid axis.
+#[derive(Default)]
+struct LineIndex<'a> {
+    lines: usize,
+    by_name: FxHashMap<&'a str, Vec<isize>>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(names: &'a [Vec<String>]) -> Self {
+        let mut index = Self {
+            lines: names.len(),
+            by_name: FxHashMap::default(),
+        };
+        for (line, list) in names.iter().enumerate() {
+            let line = line as isize;
+            for name in list {
+                let lines = index.by_name.entry(name.as_str()).or_default();
+                if lines.last() != Some(&line) {
+                    lines.push(line);
+                }
+            }
+        }
+        index
+    }
+
+    fn get(&self, name: &str) -> &[isize] {
+        match self.by_name.get(name) {
+            Some(lines) => lines,
+            None => &[],
+        }
+    }
+}
+
 enum AxisLine {
     Auto,
     Line(isize),
@@ -2637,7 +2676,7 @@ pub(crate) fn resolve_axis(
     lines: (GridLine, GridLine),
     rare: Option<&GridRareStyle>,
     axis: Axis,
-    names: &[Vec<String>],
+    names: &LineIndex<'_>,
     count: usize,
 ) -> Placement {
     let (named_start, named_end) = match (axis, rare) {
@@ -2708,7 +2747,7 @@ fn clamp_placed(items: &mut [Item], axis: Axis, count: usize) {
 fn axis_line(
     line: GridLine,
     named: Option<&NamedGridLine>,
-    names: &[Vec<String>],
+    names: &LineIndex<'_>,
     count: usize,
     is_start: bool,
 ) -> AxisLine {
@@ -2722,19 +2761,11 @@ fn axis_line(
         }
         if named.line_num == 0 {
             let target = format!("{}-{}", named.name, if is_start { "start" } else { "end" });
-            if let Some(index) = names
-                .iter()
-                .position(|list| list.iter().any(|n| n == &target))
-            {
-                return AxisLine::Line(index as isize);
+            if let Some(&index) = names.get(&target).first() {
+                return AxisLine::Line(index);
             }
         }
-        let occurrences: Vec<isize> = names
-            .iter()
-            .enumerate()
-            .filter(|(_, list)| list.iter().any(|name| name == &named.name))
-            .map(|(index, _)| index as isize)
-            .collect();
+        let occurrences = names.get(&named.name);
         let number = isize::from(named.line_num);
         let index = if number < 0 {
             let from_end = (-number) as usize;
@@ -2765,34 +2796,23 @@ fn axis_line(
     }
 }
 
-fn named_span_forward(start: isize, count: usize, name: &str, names: &[Vec<String>]) -> usize {
-    let mut seen = 0usize;
-    for (index, list) in names.iter().enumerate() {
-        let index = index as isize;
-        if index <= start || !list.iter().any(|value| value == name) {
-            continue;
-        }
-        seen += 1;
-        if seen == count {
-            return (index - start) as usize;
-        }
+fn named_span_forward(start: isize, count: usize, name: &str, names: &LineIndex<'_>) -> usize {
+    let occurrences = names.get(name);
+    let first = occurrences.partition_point(|&index| index <= start);
+    let seen = occurrences.len() - first;
+    if count <= seen {
+        return (occurrences[first + count - 1] - start) as usize;
     }
     // Lines after the explicit grid count as having every name.
-    let last = names.len() as isize - 1;
+    let last = names.lines as isize - 1;
     (last.max(start) - start) as usize + (count - seen)
 }
 
-fn named_span_backward(end: isize, count: usize, name: &str, names: &[Vec<String>]) -> usize {
-    let mut seen = 0usize;
-    for (index, list) in names.iter().enumerate().rev() {
-        let index = index as isize;
-        if index >= end || !list.iter().any(|value| value == name) {
-            continue;
-        }
-        seen += 1;
-        if seen == count {
-            return (end - index) as usize;
-        }
+fn named_span_backward(end: isize, count: usize, name: &str, names: &LineIndex<'_>) -> usize {
+    let occurrences = names.get(name);
+    let seen = occurrences.partition_point(|&index| index < end);
+    if count <= seen {
+        return (end - occurrences[seen - count]) as usize;
     }
     // Lines before the explicit grid count as having every name.
     end.max(0) as usize + (count - seen)
@@ -3202,10 +3222,8 @@ pub(crate) fn place(
 ) -> GridSize {
     let cols = (nc + co).max(1);
     let rows = (nr + ro).max(1);
-    let words_per_row = cols.div_ceil(64);
     let mut occ = Occupancy {
-        bits: vec![0; rows * words_per_row],
-        words_per_row,
+        spans: Vec::new(),
         rows,
         cols,
     };
@@ -3458,59 +3476,31 @@ fn minor_extent(
     needed.max().unwrap_or(1).max(placed).max(base).max(1)
 }
 
-fn low_mask(bits: usize) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
+/// Add `[start, end)` to a sorted, disjoint row of intervals, merging overlaps.
+fn insert_span(spans: &mut RowSpans, start: usize, end: usize) {
+    let first = spans.partition_point(|&(_, span_end)| span_end < start);
+    let mut last = first;
+    while last < spans.len() && spans[last].0 <= end {
+        last += 1;
     }
-}
-
-fn any_set(bits: &[u64], base: usize, start: usize, end: usize) -> bool {
-    let first = start / 64;
-    let last = (end - 1) / 64;
-    let start_bit = start % 64;
-    let end_bit = (end - 1) % 64 + 1;
     if first == last {
-        return bits[base + first] & low_mask(end_bit) & !low_mask(start_bit) != 0;
-    }
-    if bits[base + first] & !low_mask(start_bit) != 0 {
-        return true;
-    }
-    for word in &bits[base + first + 1..base + last] {
-        if *word != 0 {
-            return true;
-        }
-    }
-    bits[base + last] & low_mask(end_bit) != 0
-}
-
-fn set_bits(bits: &mut [u64], base: usize, start: usize, end: usize) {
-    let first = start / 64;
-    let last = (end - 1) / 64;
-    let start_bit = start % 64;
-    let end_bit = (end - 1) % 64 + 1;
-    if first == last {
-        bits[base + first] |= low_mask(end_bit) & !low_mask(start_bit);
+        spans.insert(first, (start, end));
         return;
     }
-    bits[base + first] |= !low_mask(start_bit);
-    for word in &mut bits[base + first + 1..base + last] {
-        *word = u64::MAX;
-    }
-    bits[base + last] |= low_mask(end_bit);
+    spans[first] = (spans[first].0.min(start), spans[last - 1].1.max(end));
+    spans.drain(first + 1..last);
 }
 
 impl Occupancy {
     fn fits(&self, r: usize, c: usize, rs: usize, cs: usize) -> bool {
-        let re = r.saturating_add(rs).min(self.rows);
-        let ce = c.saturating_add(cs).min(self.cols);
+        let re = r.saturating_add(rs).min(self.spans.len());
+        let ce = c.saturating_add(cs);
         if r >= re || c >= ce {
             return true;
         }
-        (r..re).all(|y| {
-            let base = y * self.words_per_row;
-            !any_set(&self.bits, base, c, ce)
+        self.spans[r..re].iter().all(|spans| {
+            let idx = spans.partition_point(|&(_, span_end)| span_end <= c);
+            spans.get(idx).is_none_or(|&(start, _)| start >= ce)
         })
     }
     fn mark(&mut self, r: usize, c: usize, rs: usize, cs: usize) {
@@ -3518,30 +3508,31 @@ impl Occupancy {
         if r >= re || c >= ce {
             return;
         }
-        if self.cols < ce {
-            self.cols = ce;
-            let needed = ce.div_ceil(64);
-            if needed > self.words_per_row {
-                let words = needed.max(self.words_per_row * 2);
-                let mut bits = vec![0u64; self.rows * words];
-                for row in 0..self.rows {
-                    let src = row * self.words_per_row;
-                    let dst = row * words;
-                    bits[dst..dst + self.words_per_row]
-                        .copy_from_slice(&self.bits[src..src + self.words_per_row]);
+        self.rows = self.rows.max(re);
+        self.cols = self.cols.max(ce);
+        if self.spans.len() < re {
+            self.spans.resize_with(re, RowSpans::new);
+        }
+        for spans in &mut self.spans[r..re] {
+            insert_span(spans, c, ce);
+        }
+    }
+
+    /// End of the furthest span blocking `[c, c + cs)` in rows `[r, r + rs)`.
+    fn block_end(&self, r: usize, c: usize, rs: usize, cs: usize) -> usize {
+        let re = r.saturating_add(rs).min(self.spans.len());
+        let ce = c.saturating_add(cs);
+        let mut end = c;
+        for spans in &self.spans[r.min(re)..re] {
+            let idx = spans.partition_point(|&(_, span_end)| span_end <= c);
+            for &(start, span_end) in &spans[idx..] {
+                if start >= ce {
+                    break;
                 }
-                self.bits = bits;
-                self.words_per_row = words;
+                end = end.max(span_end);
             }
         }
-        if self.rows < re {
-            self.bits.resize(re * self.words_per_row, 0);
-            self.rows = re;
-        }
-        for y in r..re {
-            let base = y * self.words_per_row;
-            set_bits(&mut self.bits, base, c, ce);
-        }
+        end
     }
 }
 
@@ -3559,10 +3550,12 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
     let (lr, lc) = (usize::MAX.saturating_sub(rs), usize::MAX.saturating_sub(cs));
     if let Some(r) = fr {
         let r = r.min(lr);
-        for c in start.1.min(lc)..=lc {
+        let mut c = start.1.min(lc);
+        while c <= lc {
             if occ.fits(r, c, rs, cs) {
                 return Some((r, c));
             }
+            c = occ.block_end(r, c, rs, cs).max(c.saturating_add(1));
         }
         return None;
     }
@@ -3589,10 +3582,12 @@ fn find_slot(occ: &Occupancy, input: SlotSearch) -> Option<(usize, usize)> {
         let end = minor.saturating_sub(cs).min(lc).max(origin.1.min(lc));
         for r in start.0.min(lr)..=lr {
             let first = if r == start.0 { start.1 } else { origin.1 };
-            for c in first.min(end)..=end {
+            let mut c = first.min(end);
+            while c <= end {
                 if occ.fits(r, c, rs, cs) {
                     return Some((r, c));
                 }
+                c = occ.block_end(r, c, rs, cs).max(c.saturating_add(1));
             }
         }
     }
@@ -5843,7 +5838,7 @@ fn col_inline_baselines(items: &[Laid], cols: usize, end: bool) -> Vec<Vec<(Writ
 fn oof_axis_lines(
     style: &BoxStyle,
     axis: Axis,
-    names: &[Vec<String>],
+    names: &LineIndex<'_>,
     explicit: usize,
     tracks: usize,
     offset: usize,
@@ -5987,7 +5982,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let col_lines = oof_axis_lines(
             &child_style,
             Axis::Columns,
-            grid.col_names,
+            &grid.col_lines,
             grid.explicit_cols,
             grid.cols.len(),
             grid.col_offset,
@@ -5995,7 +5990,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let row_lines = oof_axis_lines(
             &child_style,
             Axis::Rows,
-            grid.row_names,
+            &grid.row_lines,
             grid.explicit_rows,
             grid.rows.len(),
             grid.row_offset,
@@ -6199,7 +6194,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
         let col_lines = oof_axis_lines(
             &s,
             Axis::Columns,
-            grid.col_names,
+            &grid.col_lines,
             grid.explicit_cols,
             grid.cols.len(),
             grid.col_offset,
@@ -6207,7 +6202,7 @@ fn route_descendant_oof(ctx: &mut LayoutCtx<'_>, mark: usize, grid: &OofGridCont
         let row_lines = oof_axis_lines(
             &s,
             Axis::Rows,
-            grid.row_names,
+            &grid.row_lines,
             grid.explicit_rows,
             grid.rows.len(),
             grid.row_offset,
@@ -8680,7 +8675,13 @@ mod tests {
             line_num: 2,
             is_span: false,
         };
-        let line = axis_line(GridLine::Auto, Some(&named), &merged, 4, true);
+        let line = axis_line(
+            GridLine::Auto,
+            Some(&named),
+            &LineIndex::new(&merged),
+            4,
+            true,
+        );
         assert!(
             matches!(line, AxisLine::Line(2)),
             "duplicate on line 0 counts once"
@@ -8735,5 +8736,101 @@ mod tests {
         let (f, r) = layout(&t, root, &space(800.0, 600.0));
         close(find(&f, r, root).border_rect.height, 30000.0);
         close(find(&f, r, last).border_rect.y, 29990.0);
+    }
+
+    #[test]
+    fn occupancy_marks_beyond_32_bit_bitmap_size() {
+        let mut occ = Occupancy {
+            spans: Vec::new(),
+            rows: 10_000,
+            cols: 27_500_000,
+        };
+        occ.mark(10_000, 27_500_000, 1, 1);
+        assert!(!occ.fits(10_000, 27_500_000, 1, 1));
+        assert!(occ.fits(10_000, 27_500_001, 1, 1));
+        assert!(occ.fits(10_000, 27_499_999, 1, 1));
+        assert!(occ.fits(9_999, 27_500_000, 1, 1));
+        assert!(occ.fits(10_000, 27_500_000, 1, 0));
+        assert_eq!(occ.rows, 10_001);
+        assert_eq!(occ.cols, 27_500_001);
+    }
+
+    #[test]
+    fn named_line_occurrence_and_named_span_place_items() {
+        let mut t = BoxTree::new();
+        let named = |line_num: i16, is_span: bool| NamedGridLine {
+            name: "a".to_string(),
+            line_num,
+            is_span,
+        };
+        let root = grid(
+            &mut t,
+            BoxStyle {
+                width: LengthPctAuto::Px(200.0),
+                ..BoxStyle::default()
+            }
+            .with_rare_field(|rare| {
+                let grid = rare.grid.get_or_insert_with(Default::default);
+                grid.template_columns = GridTrackList::Tracks(vec![TrackSize::Px(40.0); 5].into());
+                grid.template_rows = GridTrackList::Tracks(vec![TrackSize::Px(20.0)].into());
+                let mut before = vec![Vec::new(); 6];
+                before[0].push("a".to_string());
+                before[2].push("a".to_string());
+                before[4].push("a".to_string());
+                grid.col_names = GridLineNameList {
+                    before,
+                    ..GridLineNameList::default()
+                };
+            }),
+        );
+        let item = |t: &mut BoxTree,
+                    start: Option<NamedGridLine>,
+                    end: Option<NamedGridLine>,
+                    line: (GridLine, GridLine)| {
+            child(
+                t,
+                root,
+                BoxStyle::default().with_rare_field(|rare| {
+                    let grid = rare.grid.get_or_insert_with(Default::default);
+                    grid.column_line = line;
+                    grid.col_start = start;
+                    grid.col_end = end;
+                    grid.row_line = (GridLine::Line(1), GridLine::Line(2));
+                }),
+            )
+        };
+        let third = item(
+            &mut t,
+            Some(named(3, false)),
+            None,
+            (GridLine::Auto, GridLine::Auto),
+        );
+        let last = item(
+            &mut t,
+            Some(named(-1, false)),
+            None,
+            (GridLine::Auto, GridLine::Auto),
+        );
+        let forward = item(
+            &mut t,
+            None,
+            Some(named(2, true)),
+            (GridLine::Line(1), GridLine::Auto),
+        );
+        let backward = item(
+            &mut t,
+            Some(named(2, true)),
+            Some(named(-1, false)),
+            (GridLine::Auto, GridLine::Auto),
+        );
+        let (f, r) = layout(&t, root, &space(800.0, 600.0));
+        for (id, x, width) in [(third, 160.0, 40.0), (last, 160.0, 40.0)] {
+            close(find(&f, r, id).border_rect.x, x);
+            close(find(&f, r, id).border_rect.width, width);
+        }
+        for (id, x, width) in [(forward, 0.0, 160.0), (backward, 0.0, 160.0)] {
+            close(find(&f, r, id).border_rect.x, x);
+            close(find(&f, r, id).border_rect.width, width);
+        }
     }
 }

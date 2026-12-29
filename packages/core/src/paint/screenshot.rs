@@ -7,6 +7,7 @@
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::ops::Range;
 use anyrender::PaintScene as _;
+#[cfg(feature = "blitz")]
 use kurbo::Shape as _;
 #[cfg(feature = "blitz")]
 use wasm_bindgen::prelude::*;
@@ -338,6 +339,7 @@ fn build_screenshot_scene(
         #[cfg(feature = "blitz")]
         pending_backdrop: None,
         aliased: false,
+        even_odd_clip: false,
     };
     scene_decode::decode(framed, &mut visitor).map_err(|e| e.to_string())?;
     Ok(scene)
@@ -356,6 +358,7 @@ struct ScreenshotReplay<'a> {
     #[cfg(feature = "blitz")]
     pending_backdrop: Option<Vec<crate::paint::scene_decode::DecodedFilterEffect>>,
     aliased: bool,
+    even_odd_clip: bool,
 }
 
 enum ResolvedPaint {
@@ -409,6 +412,14 @@ impl ScreenshotReplay<'_> {
         }
     }
 
+    fn take_fill(&mut self) -> peniko::Fill {
+        if std::mem::take(&mut self.even_odd_clip) {
+            peniko::Fill::EvenOdd
+        } else {
+            peniko::Fill::NonZero
+        }
+    }
+
     fn fill_with_paint(
         &mut self,
         rule: peniko::Fill,
@@ -445,7 +456,8 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         transform: crate::paint::scene_decode::DecodedTransform,
         clip_path: &[crate::paint::scene_decode::DecodedPathEl],
     ) {
-        use peniko::{BlendMode, Fill};
+        use peniko::BlendMode;
+        let fill = self.take_fill();
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
         fill_bez_path(&mut self.path, clip_path);
         #[cfg(feature = "blitz")]
@@ -468,7 +480,7 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
             Option<std::sync::Arc<anyrender::Filter>>,
         ) = (None, None);
         self.scene.push_layer(
-            Fill::NonZero,
+            fill,
             blend,
             alpha,
             affine(transform),
@@ -483,10 +495,10 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         transform: crate::paint::scene_decode::DecodedTransform,
         clip_path: &[crate::paint::scene_decode::DecodedPathEl],
     ) {
-        use peniko::Fill;
+        let fill = self.take_fill();
         fill_bez_path(&mut self.path, clip_path);
         self.scene
-            .push_clip_layer(Fill::NonZero, affine(transform), &self.path);
+            .push_clip_layer(fill, affine(transform), &self.path);
     }
 
     fn on_pop_layer(&mut self) {
@@ -631,18 +643,22 @@ impl crate::paint::scene_decode::SceneVisitor for ScreenshotReplay<'_> {
         clip_path: &[crate::paint::scene_decode::DecodedPathEl],
     ) {
         use crate::paint::scene_decode::DecodedMaskMode;
-        use peniko::Fill;
+        let fill = self.take_fill();
         let mode = match mode {
             DecodedMaskMode::Alpha => anyrender::MaskMode::Alpha,
             DecodedMaskMode::Luminance => anyrender::MaskMode::Luminance,
         };
         fill_bez_path(&mut self.path, clip_path);
         self.scene
-            .push_mask_layer(Fill::NonZero, mode, affine(transform), &self.path);
+            .push_mask_layer(fill, mode, affine(transform), &self.path);
     }
 
     fn on_aliased(&mut self) {
         self.aliased = true;
+    }
+
+    fn on_even_odd_clip(&mut self) {
+        self.even_odd_clip = true;
     }
 
     fn on_glyph_text(&mut self, _text: &str, _glyph_ranges: &[core::ops::Range<usize>]) {}

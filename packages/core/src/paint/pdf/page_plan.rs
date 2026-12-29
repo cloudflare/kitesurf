@@ -13,8 +13,8 @@ use wave_layout::style_extract::{BorderCollapse, BreakValue};
 use super::page_cut::{collect_landmarks, same_place, shared_cut, Landmark};
 use super::{
     collect_band_breaks_at, collect_break_intents, document_height, evict_outside_page,
-    max_printed_height, merge_break_intervals, safe_break_above, select_band_end, settled_band_end,
-    walk_band, walk_fragments, BandClips, BreakIndex, EVICT_PAGES, MAX_PAGES,
+    merge_break_intervals, safe_break_above, select_band_end, settled_band_end, walk_band,
+    walk_fragments, BandClips, BreakIndex, EVICT_PAGES,
 };
 use crate::wave_doc::WaveDoc;
 
@@ -159,10 +159,9 @@ struct PageLayout {
 impl PageLayout {
     fn collect(doc: &WaveDoc, width: u32, sizes: &PageSizes, has_other_widths: bool) -> Self {
         let facts = Self::facts(doc, width, sizes);
-        let limit = max_printed_height(sizes.tallest()) as f32;
         let clips = BandClips::collect(doc);
         let (node_ranges, mut guards) =
-            collect_band_breaks_at(doc, (f32::NEG_INFINITY, limit), &clips);
+            collect_band_breaks_at(doc, (f32::NEG_INFINITY, f32::INFINITY), &clips);
         // A page does not end with a header that has no row under it.
         guards.extend(facts.tables.iter().filter_map(TableGroups::header_guard));
         let contents = if facts.tables.is_empty() {
@@ -299,7 +298,7 @@ impl BandPlanner {
 
     /// Whether another page follows the one just planned.
     pub(crate) fn has_next(&self) -> bool {
-        (self.planned as u32) < MAX_PAGES && self.y < self.layout.total_height
+        self.y < self.layout.total_height
     }
 
     /// Plans the next page, shaping only the lines its break candidates meet. Returns none at
@@ -489,7 +488,12 @@ fn band_end_near(
         y2
     };
     let y4 = near_break(doc, query, y3, floor, true, &mut spans);
-    (y4 as f64).max(y_cur + 1.0)
+    let cut = y4 as f64;
+    if cut > y_cur {
+        cut
+    } else {
+        y_ideal
+    }
 }
 
 fn near_break(
@@ -661,7 +665,7 @@ pub(crate) fn plan_pages(doc: &mut WaveDoc, sizes: &PageSizes) -> Vec<PlannedPag
 
     let mut pages: Vec<PlannedPage> = Vec::new();
     let mut y = 0.0f64;
-    while (pages.len() as u32) < MAX_PAGES {
+    loop {
         let size = sizes.of_page(pages.len());
         let layout = layout_of(size);
         if y >= layout.total_height {

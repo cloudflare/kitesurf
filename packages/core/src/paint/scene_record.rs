@@ -30,12 +30,11 @@ const OP_KIND_COUNT: usize = 7;
 /// Largest box-shadow parameter written to KSC0; a CSS length can overflow f32.
 const MAX_SHADOW_PARAM: f64 = 1e5;
 const MAX_RAW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_GLYPH_OUTLINE_BYTES: usize = 32 * 1024 * 1024;
 const MIN_WEBP_IMAGE_BYTES: usize = 4096;
 
 pub const HEADER_MAGIC: [u8; 4] = *b"KSC0";
 /// Bump on any wire change; the decoder and the CLI's rasterizer manifest require an exact match.
-pub const WIRE_VERSION: u32 = 19;
+pub const WIRE_VERSION: u32 = 20;
 /// u32 fields after magic: version, viewport w/h, scroll x/y, op count (informational, excludes
 /// `Part`, `GlyphText`, and `SceneMeta`), resource offset (0 = none, else ends the op stream),
 /// render-band top y and height.
@@ -69,6 +68,8 @@ pub(crate) const TAG_GLYPH_RUN_COMPACT: u8 = 0x10;
 /// Untracked leading metadata op: `[flags: u32]` summarizing scene composition so replay can
 /// skip the pre-scan pass when no non-SourceOver compositing is present.
 pub(crate) const TAG_SCENE_META: u8 = 0x11;
+/// No payload: the next layer, clip or mask layer clips with the even-odd fill rule.
+pub(crate) const TAG_EVEN_ODD_CLIP: u8 = 0x12;
 pub(crate) const SCENE_FLAG_HAS_NON_SOURCE_OVER: u32 = 1 << 0;
 pub(crate) const SCENE_FLAG_HAS_FILTER: u32 = 1 << 1;
 pub(crate) const SCENE_FLAG_OPAQUE_BG: u32 = 1 << 2;
@@ -234,7 +235,6 @@ pub struct RecordingScene {
     fonts: Vec<(FontKey, FontMeta)>,
     images: FxHashMap<u64, ImageInfo>,
     image_rgba_bytes_total: usize,
-    glyph_outline_bytes: usize,
     glyph_outlines: FxHashMap<(u32, u32), Vec<u8>>,
     glyph_seen: GlyphSeen,
     font_bytes: FxHashMap<u64, (Blob<u8>, u32)>,
@@ -290,7 +290,6 @@ impl RecordingScene {
             fonts: Vec::new(),
             images: FxHashMap::default(),
             image_rgba_bytes_total: 0,
-            glyph_outline_bytes: 0,
             glyph_outlines: FxHashMap::default(),
             glyph_seen: GlyphSeen::default(),
             font_bytes: FxHashMap::default(),
@@ -496,7 +495,6 @@ impl RecordingScene {
         self.images.clear();
         self.image_rgba_bytes_total = 0;
         self.glyph_outlines.clear();
-        self.glyph_outline_bytes = 0;
         self.glyph_seen.fonts.clear();
         self.font_bytes.clear();
         self.font_tables.fonts.clear();
@@ -519,7 +517,6 @@ impl RecordingScene {
         }
         if self.glyph_outlines.capacity() > RETAINED_MAP_CAPACITY {
             self.glyph_outlines = FxHashMap::default();
-            self.glyph_outline_bytes = 0;
         }
         if self.images.capacity() > RETAINED_MAP_CAPACITY {
             self.images = FxHashMap::default();
@@ -560,7 +557,6 @@ impl RecordingScene {
     pub fn drain_glyph_outlines(&mut self) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.glyph_outlines.len());
         let outlines = std::mem::take(&mut self.glyph_outlines);
-        self.glyph_outline_bytes = 0;
         for ((font_id, glyph_id), path_bytes) in outlines {
             let stable = self.font_stable_hash(font_id);
             let wire_hash = mix64(stable, glyph_id);
@@ -1435,16 +1431,6 @@ impl RecordingScene {
             return;
         }
         let path_bytes = extract_glyph_outline(font, coords, glyph_id).unwrap_or_default();
-        self.store_glyph_outline(key, path_bytes);
-    }
-
-    fn store_glyph_outline(&mut self, key: (u32, u32), path_bytes: Vec<u8>) {
-        let total = self.glyph_outline_bytes.saturating_add(path_bytes.len());
-        if total > MAX_GLYPH_OUTLINE_BYTES {
-            self.glyph_outlines.insert(key, Vec::new());
-            return;
-        }
-        self.glyph_outline_bytes = total;
         self.glyph_outlines.insert(key, path_bytes);
     }
 
@@ -1962,13 +1948,11 @@ impl anyrender::PaintScene for RecordingScene {
         self.pending_text_ranges.clear();
     }
 
-    // The wire carries no clip fill rule, so clips replay non-zero.
-    // blitz-paint only clips non-zero; an SVG `clip-rule: evenodd`
-    // clip-path (anyrender_svg) loses its rule, as it did before
-    // anyrender 0.14 added the parameter.
+    // TAG_EVEN_ODD_CLIP carries an even-odd clip's fill rule; clips without it replay
+    // non-zero, and rectangles skip it because both rules fill them alike.
     fn push_layer(
         &mut self,
-        _fill: PenikoFill,
+        fill: PenikoFill,
         blend: impl Into<BlendMode>,
         alpha: f32,
         transform: Affine,
@@ -1976,6 +1960,9 @@ impl anyrender::PaintScene for RecordingScene {
         filter: Option<Arc<anyrender::Filter>>,
         backdrop_filter: Option<Arc<anyrender::Filter>>,
     ) {
+        if matches!(fill, PenikoFill::EvenOdd) && clip.as_rect().is_none() {
+            self.tag_untracked(TAG_EVEN_ODD_CLIP);
+        }
         if let Some(ref f) = filter {
             self.w_layer_filter(TAG_LAYER_FILTER, f);
         }
@@ -2001,9 +1988,11 @@ impl anyrender::PaintScene for RecordingScene {
         }
     }
 
-    fn push_clip_layer(&mut self, _fill: PenikoFill, transform: Affine, clip: &impl Shape) {
+    fn push_clip_layer(&mut self, fill: PenikoFill, transform: Affine, clip: &impl Shape) {
         if clip.as_rect().is_some() {
             self.tag_untracked(TAG_RECT_CLIP);
+        } else if matches!(fill, PenikoFill::EvenOdd) {
+            self.tag_untracked(TAG_EVEN_ODD_CLIP);
         }
         self.tag(TAG_PUSH_CLIP_LAYER, OP_PUSH_CLIP_LAYER);
         self.w_transform(transform);
@@ -2019,13 +2008,15 @@ impl anyrender::PaintScene for RecordingScene {
     // Counted with the compositing layers: a mask layer is one in every backend.
     fn push_mask_layer(
         &mut self,
-        _fill: PenikoFill,
+        fill: PenikoFill,
         mode: MaskMode,
         transform: Affine,
         clip: &impl Shape,
     ) {
         if clip.as_rect().is_some() {
             self.tag_untracked(TAG_RECT_CLIP);
+        } else if matches!(fill, PenikoFill::EvenOdd) {
+            self.tag_untracked(TAG_EVEN_ODD_CLIP);
         }
         self.non_source_over = true;
         self.tag(TAG_PUSH_MASK_LAYER, OP_PUSH_LAYER);
@@ -2717,7 +2708,6 @@ pub(crate) fn image_hash_u64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyrender::PaintScene as _;
     use kurbo::Rect;
     use wave_paint::PaintGlyph;
 
@@ -2767,23 +2757,6 @@ mod tests {
         let mut scene = RecordingScene::for_replay();
         scene.w_text_ranges(&ranges);
         assert_eq!(scene.buf, text, "text ranges");
-    }
-
-    #[test]
-    fn glyph_outline_bytes_refuses_past_the_limit_and_resets() {
-        let mut scene = RecordingScene::new();
-        scene.glyph_outline_bytes = MAX_GLYPH_OUTLINE_BYTES - 3;
-        scene.store_glyph_outline((1, 1), vec![0; 4]);
-        assert_eq!(scene.glyph_outlines.get(&(1, 1)).map(Vec::len), Some(0));
-        assert_eq!(scene.glyph_outline_bytes, MAX_GLYPH_OUTLINE_BYTES - 3);
-        scene.store_glyph_outline((1, 2), vec![0; 3]);
-        assert_eq!(scene.glyph_outlines.get(&(1, 2)).map(Vec::len), Some(3));
-        assert_eq!(scene.glyph_outline_bytes, MAX_GLYPH_OUTLINE_BYTES);
-        scene.drain_glyph_outlines();
-        assert_eq!(scene.glyph_outline_bytes, 0);
-        scene.glyph_outline_bytes = 5;
-        scene.reset_page();
-        assert_eq!(scene.glyph_outline_bytes, 0);
     }
 
     #[test]

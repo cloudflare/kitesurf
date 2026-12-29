@@ -1600,9 +1600,6 @@ pub(crate) fn subtree_contains_selectedcontent(doc: &Document, root: NodeId) -> 
     false
 }
 
-/// Nodes one sync may clone, shared by all targets, before it stops copying further children.
-const MAX_SELECTEDCONTENT_NODES: usize = 1024;
-
 pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected: Option<NodeId>) {
     if !doc.has_selectedcontent_elements() {
         return;
@@ -1630,12 +1627,8 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
             doc.remove_node(old);
         }
     }
-    let start_nodes = doc.live_node_count();
     for content in targets {
         for &child in &children {
-            if doc.live_node_count().saturating_sub(start_nodes) >= MAX_SELECTEDCONTENT_NODES {
-                break;
-            }
             if let Some(cloned) = doc.clone_subtree(child, CloneOptions::SELECTED_CONTENT) {
                 doc.append_fresh_child(content, cloned);
             }
@@ -2387,6 +2380,20 @@ mod tests {
         assert_eq!(runtime.inner_html(sc3), "One");
         assert!(runtime.set_attr(b3, LocalName::from("selected"), NamespaceId::None, None, ""));
         assert_eq!(runtime.inner_html(sc3), "Two");
+    }
+
+    #[test]
+    fn selectedcontent_clones_many_option_children() {
+        let mut html = String::from(
+            "<!doctype html><html><body><select><button><selectedcontent id=\"sc\"></selectedcontent></button><option id=\"o\" selected>",
+        );
+        for _ in 0..1200 {
+            html.push_str("<span></span>");
+        }
+        html.push_str("</option></select></body></html>");
+        let doc = parse(&html);
+        let sc = find_by_id(&doc, "selectedcontent", "sc").expect("sc");
+        assert_eq!(doc.inner_html(sc).matches("<span>").count(), 1200);
     }
 
     #[test]

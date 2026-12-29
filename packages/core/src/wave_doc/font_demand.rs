@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use servo_arc::Arc as ServoArc;
+use style::data::ElementDataRef;
 use style::properties::style_structs::Font;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
@@ -268,6 +269,72 @@ pub(super) fn marker_demand_for_item(
     Some((marker, style, demand))
 }
 
+/// Adds the font demands of an element's own style, its box pseudos and its list marker.
+#[allow(clippy::too_many_arguments)]
+fn add_element_demands(
+    dom: &Document,
+    id: NodeId,
+    data: Option<&ElementDataRef<'_>>,
+    primary: Option<&ComputedValues>,
+    demands: &mut Demands,
+    active_text: &mut CharSet,
+    marker_demands: &mut Vec<(FontDemand, CharSet)>,
+    marker_chars: &mut MarkerChars<'_>,
+    marker_scratch: &mut FxHashSet<char>,
+) {
+    if let Some(cv) = primary {
+        demands.add_cv(cv);
+    }
+    if let Some(data) = data {
+        for pseudo in BOX_PSEUDOS {
+            let Some(pseudo_style) = data.styles.pseudos.get(&pseudo) else {
+                continue;
+            };
+            if for_pseudo_text(&pseudo, pseudo_style, |value| {
+                active_text.extend_str(value);
+            }) {
+                demands.add_cv(pseudo_style);
+            }
+        }
+    }
+    if let Some(cv) = primary {
+        add_marker_demand(dom, id, cv, marker_demands, marker_chars, marker_scratch);
+    }
+}
+
+/// Adds the marker demand of a list item and the characters its marker can show.
+fn add_marker_demand(
+    dom: &Document,
+    id: NodeId,
+    cv: &ComputedValues,
+    marker_demands: &mut Vec<(FontDemand, CharSet)>,
+    marker_chars: &mut MarkerChars<'_>,
+    marker_scratch: &mut FxHashSet<char>,
+) {
+    if !cv.get_box().display.is_list_item() {
+        return;
+    }
+    let Some((marker, style, demand)) = marker_demand_for_item(dom, id, cv) else {
+        return;
+    };
+    let index = match marker_demands
+        .iter()
+        .position(|(other, _)| *other == demand)
+    {
+        Some(index) => index,
+        None => {
+            marker_demands.push((demand, CharSet::default()));
+            marker_demands.len() - 1
+        }
+    };
+    marker_scratch.clear();
+    marker_chars.add(id, cv, &marker, &style, marker_scratch);
+    let chars = &mut marker_demands[index].1;
+    for &ch in marker_scratch.iter() {
+        chars.insert(ch);
+    }
+}
+
 /// The demands of the page in the order it first makes them, and how often it makes each.
 #[derive(Default)]
 struct Demands {
@@ -366,52 +433,17 @@ impl WaveDoc {
                             | (if no_text { NO_TEXT } else { 0 });
                         child_inherited = flags;
                         if !no_text && flags & NO_BOX == 0 {
-                            if let Some(cv) = primary {
-                                demands.add_cv(cv);
-                            }
-                            for pseudo in BOX_PSEUDOS {
-                                let Some(pseudo_style) = data
-                                    .as_ref()
-                                    .and_then(|data| data.styles.pseudos.get(&pseudo))
-                                else {
-                                    continue;
-                                };
-                                if for_pseudo_text(&pseudo, pseudo_style, |value| {
-                                    active_text.extend_str(value);
-                                }) {
-                                    demands.add_cv(pseudo_style);
-                                }
-                            }
-                            if let Some(cv) = primary {
-                                if cv.get_box().display.is_list_item() {
-                                    if let Some((marker, style, demand)) =
-                                        marker_demand_for_item(dom, id, cv)
-                                    {
-                                        let index = match marker_demands
-                                            .iter()
-                                            .position(|(other, _)| *other == demand)
-                                        {
-                                            Some(index) => index,
-                                            None => {
-                                                marker_demands.push((demand, CharSet::default()));
-                                                marker_demands.len() - 1
-                                            }
-                                        };
-                                        marker_scratch.clear();
-                                        marker_chars.add(
-                                            id,
-                                            cv,
-                                            &marker,
-                                            &style,
-                                            &mut marker_scratch,
-                                        );
-                                        let chars = &mut marker_demands[index].1;
-                                        for &ch in &marker_scratch {
-                                            chars.insert(ch);
-                                        }
-                                    }
-                                }
-                            }
+                            add_element_demands(
+                                dom,
+                                id,
+                                data.as_ref(),
+                                primary.map(|style| &**style),
+                                &mut demands,
+                                &mut active_text,
+                                &mut marker_demands,
+                                &mut marker_chars,
+                                &mut marker_scratch,
+                            );
                         }
                     }
                 }

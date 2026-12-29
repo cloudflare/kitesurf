@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! A full-width fill must reach both edges of the frame: no tile column at either end may be skipped.
+//! A full-width fill must reach both frame edges: no tile column at either end is skipped.
 
 use crate::paint::scene_replay::SceneRasterizer;
 use crate::paint::screenshot::ks_render_html_to_png;

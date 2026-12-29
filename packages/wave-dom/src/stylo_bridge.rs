@@ -2640,7 +2640,7 @@ pub(crate) fn is_too_deep_to_invalidate(doc: &Document) -> bool {
 
 /// Find what the changed elements restyle before the traversal starts. That goes from slot to slot,
 /// so by the time it meets a change it may be past the slot of a sibling that depends on it.
-fn handle_snapshots(shared: &SharedStyleContext<'_>, doc: &Document) {
+fn handle_snapshots(shared: &SharedStyleContext<'_>) {
     let mut caches = SelectorCaches::default();
     // The guard the normal traversal gives its invalidation walks, so a deep tree stops safely.
     let stack_limit_checker =
@@ -3015,7 +3015,7 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
                 },
             );
             if doc_ref.has_shadow_roots() {
-                handle_snapshots(&shared, doc_ref);
+                handle_snapshots(&shared);
             }
             let recalc = RecalcStyle {
                 shared,

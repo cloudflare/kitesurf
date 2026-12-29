@@ -7,7 +7,9 @@ An element with both `filter` and `backdrop-filter` pushes its filter layer
 around its own backdrop-filter. That layer is still empty when the backdrop is
 recorded, so it must not become the backdrop root; otherwise the backdrop
 samples the empty layer instead of the page behind it and the filter applies to
-the element alone.
+the element alone. The record test that expected an empty own filter layer to
+isolate now asserts it is skipped, with a control that an ancestor filter layer
+which already recorded content still isolates.
 Also type-erase the reader in Pixmap::from_png so the PNG decoder monomorphizes once.
 ---
 diff --git a/src/pixmap.rs b/src/pixmap.rs
@@ -110,3 +112,55 @@ index 3a72dde..f301d4f 100644
  }
  
  /// Whether `layer` forms a CSS Backdrop Root for `backdrop-filter` layers painted inside it.
+@@ -1026,26 +1022,47 @@ mod tests {
+         recorder.pop_layer();
+ 
+         assert_eq!(backdrop_root(&recorder, 1), Some(0));
+     }
+ 
+     #[test]
+-    fn backdrop_filter_isolates_at_empty_filter_layer_with_clip_path() {
++    fn backdrop_filter_ignores_its_own_empty_filter_layer() {
+         let mut recorder = CommandRecorder::<TestDraw>::new(DEFAULT_SIZE, DEFAULT_SIZE);
+ 
+-        // Filter layers are pushed with the filter region as their clip path and
+-        // stay empty until their contents paint, but they still isolate.
++        // An element with both `filter` and `backdrop-filter` pushes its own
++        // filter layer around its backdrop-filter. It is still empty when the
++        // backdrop is recorded, so it must not become the backdrop root.
+         recorder.push_layer(
+             clip_layer_props(RectU16::new(4, 4, 8, 8)),
+             Some(filter_data(PaddingU16::ZERO, PaddingU16::ZERO)),
+         );
+         recorder.push_backdrop_filter_layer(
+             clip_layer_props(RectU16::new(4, 4, 8, 8)),
+             filter_data(PaddingU16::ZERO, PaddingU16::ZERO),
+         );
+         recorder.pop_layer();
+ 
+-        assert_eq!(backdrop_root(&recorder, 1), Some(0));
++        assert_eq!(backdrop_root(&recorder, 1), None);
++    }
++
++    #[test]
++    fn backdrop_filter_isolates_at_filter_layer_with_content() {
++        let mut recorder = CommandRecorder::<TestDraw>::new(DEFAULT_SIZE, DEFAULT_SIZE);
++
++        // An ancestor filter layer that already recorded content is a Backdrop
++        // Root even when it is the innermost open layer.
++        recorder.push_layer(
++            clip_layer_props(RectU16::new(0, 0, 8, 8)),
++            Some(filter_data(PaddingU16::ZERO, PaddingU16::ZERO)),
++        );
++        recorder.push_draw(TestDraw, &[]);
++        recorder.push_backdrop_filter_layer(
++            clip_layer_props(RectU16::new(4, 4, 8, 8)),
++            filter_data(PaddingU16::ZERO, PaddingU16::ZERO),
++        );
++        recorder.pop_layer();
++
++        assert_eq!(backdrop_root(&recorder, 1), Some(0));
+     }
+ 
+     #[test]
+     fn backdrop_filter_ignores_its_own_pure_mask_layer() {

@@ -3114,11 +3114,9 @@ fn fix_tabs(s: &mut InlineScratch, range: std::ops::Range<usize>) {
 /// The text next to a ruby column. `items` runs outwards from the column and starts with the
 /// item beside it. Text in a font larger than the base's never gives way.
 fn ruby_neighbour<'a>(s: &InlineScratch, items: impl Iterator<Item = &'a Item>, font_size: f32, before: bool) -> crate::fc::ruby::Neighbour {
-    /// Only the first few characters decide, so a long paragraph is not read again per column.
-    const MAX_ITEMS: usize = 16;
     let mut found = crate::fc::ruby::Neighbour::default();
     let mut blank_open = true;
-    for item in items.take(MAX_ITEMS) {
+    for item in items {
         let text = match item {
             Item::Text(text) => text,
             // The annotation of the column before may already reach over the same room.
@@ -4013,6 +4011,23 @@ fn shape_features_for(style: &BoxStyle) -> wave_text::shape::ShapeFeatures {
         language: None,
     }
 }
+fn trailing_glyph_metrics(glyphs: &[ShapedGlyph], is_vertical: bool, trim: usize, end: usize, trailing: &mut f32) -> (u16, u16, f32) {
+    let mut start = u16::MAX;
+    let mut len = 0u16;
+    let mut width = 0.0f32;
+    for (rel_idx, glyph) in glyphs.iter().enumerate() {
+        let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
+        let advance = if is_vertical { glyph.y_advance } else { glyph.x_advance };
+        if trim < end && cluster >= trim && cluster < end {
+            let rel = u16::try_from(rel_idx).unwrap_or(u16::MAX);
+            start = start.min(rel);
+            len = len.saturating_add(1);
+            *trailing += advance;
+            width += advance;
+        }
+    }
+    (start, len, width)
+}
 fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, tab: Option<Tab>, font: Option<FontId>, weight: f32) {
     let style = input.style;
     let level = input.level;
@@ -4140,17 +4155,8 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
                 .saturating_add(run.glyph_len as usize)
                 .min(glyphs.len());
             if let Some(slice) = glyphs.get(run_glyph_start..run_glyph_end) {
-                for (rel_idx, glyph) in slice.iter().enumerate() {
-                    let cluster = usize::try_from(glyph.cluster).unwrap_or(usize::MAX);
-                    let advance = if input.is_vertical { glyph.y_advance } else { glyph.x_advance };
-                    if input.trim < end && cluster >= input.trim && cluster < end {
-                        let rel = u16::try_from(rel_idx).unwrap_or(u16::MAX);
-                        trailing_start = trailing_start.min(rel);
-                        trailing_len = trailing_len.saturating_add(1);
-                        *input.trailing += advance;
-                        trailing_width += advance;
-                    }
-                }
+                (trailing_start, trailing_len, trailing_width) =
+                    trailing_glyph_metrics(slice, input.is_vertical, input.trim, end, &mut *input.trailing);
             }
         }
         *record = run;
@@ -5149,22 +5155,22 @@ fn emit_line_items(
         for visual in &s.visuals {
             match visual.item {
                 Visual::Text(item, part_idx) => {
-                    if let Some(Item::Text(text)) = s.items.get(item) {
-                        let Some(part) = text.parts(&s.parts_pool).get(part_idx) else {
-                            s.line_ranges.push((0, 0));
-                            continue;
-                        };
-                        if part.bidi_only {
-                            s.line_ranges.push((0, 0));
-                        } else {
-                            let base = part.text_base as usize;
-                            let start = base.saturating_add(part.run.source_start as usize).min(s.collapsed_buf.len());
-                            let end = base.saturating_add(part.run.source_end as usize).min(s.collapsed_buf.len());
-                            s.line_ranges.push((start, end.max(start)));
-                        }
-                    } else {
+                    let Some(Item::Text(text)) = s.items.get(item) else {
                         s.line_ranges.push((0, 0));
+                        continue;
+                    };
+                    let Some(part) = text.parts(&s.parts_pool).get(part_idx) else {
+                        s.line_ranges.push((0, 0));
+                        continue;
+                    };
+                    if part.bidi_only {
+                        s.line_ranges.push((0, 0));
+                        continue;
                     }
+                    let base = part.text_base as usize;
+                    let start = base.saturating_add(part.run.source_start as usize).min(s.collapsed_buf.len());
+                    let end = base.saturating_add(part.run.source_end as usize).min(s.collapsed_buf.len());
+                    s.line_ranges.push((start, end.max(start)));
                 }
                 Visual::Atomic(item) => {
                     let start = if let Some(Item::Atomic(index)) = s.items.get(item) { s.atomics_pool.get(*index as usize).map_or(0, |atom| atom.bidi_offset as usize) } else { 0 };

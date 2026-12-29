@@ -1972,9 +1972,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
 /// How many columns a `<col>` or a `<colgroup>` without any stands for.
 fn column_span(boxes: &BoxTree, doc: Option<&Document>, id: BoxId) -> usize {
     let node = boxes.get(id).and_then(|node| node.node_id);
-    let span = doc
-        .zip(node)
-        .map_or(1, |(doc, node)| parse_table_span(doc, node, "span"));
+    let span = doc.zip(node).map_or(1, |(doc, node)| {
+        parse_table_span(doc, node, "span", MAX_SPAN as i64)
+    });
     usize::from(span).max(1)
 }
 /// Take out the columns in which no cell starts, unless a `<col>` gives them a width. They have no
@@ -2166,7 +2166,7 @@ fn add_row_cells(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: us
 fn place_cell(boxes: &BoxTree, st: &mut Structure, occ: &mut OccGrid, row: usize, id: BoxId, row_limit: usize) {
     let Some(node) = boxes.get(id) else { return };
     let meta = boxes.meta_of(node);
-    let cs = usize::from(meta.col_span.max(1)).clamp(1, MAX_SPAN);
+    let cs = usize::from(meta.col_span);
     let rs = usize::from(meta.row_span.max(1)).min(row_limit.saturating_sub(row).max(1));
     let mut col = 0;
     while (col..col + cs).any(|c| occ.is_occupied(row, c)) { col += 1; }

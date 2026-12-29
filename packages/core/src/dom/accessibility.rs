@@ -1970,8 +1970,7 @@ impl<'a> Context<'a> {
 
     fn wrapping_label(&self, node_id: NodeId) -> String {
         let mut parent = self.parent(node_id);
-        for _ in 0..8 {
-            let Some(id) = parent else { break };
+        while let Some(id) = parent {
             let Some(links) = self.doc.links(id) else {
                 break;
             };

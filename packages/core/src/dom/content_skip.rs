@@ -12,13 +12,11 @@ use wave_dom::{Document, NodeId};
 
 use crate::DomHandle;
 
-const MAX_ANCESTOR_HOPS: u32 = 4096;
-
 /// Whether `node` lies inside contents that one of its flat-tree ancestors skips. Walks from the
 /// document down should ask `is_skipped_by_parent` instead, which looks at one level only.
 pub(crate) fn is_content_skipped(doc: &Document, node: NodeId) -> bool {
     let mut child = node;
-    for _ in 0..MAX_ANCESTOR_HOPS {
+    loop {
         if is_skipped_by_parent(doc, child) {
             return true;
         }
@@ -27,7 +25,6 @@ pub(crate) fn is_content_skipped(doc: &Document, node: NodeId) -> bool {
         };
         child = parent;
     }
-    false
 }
 
 /// Whether the flat-tree parent of `node` skips it.
@@ -45,10 +42,7 @@ pub(crate) fn is_auto_content_skipped(
     layout: &wave_layout::LayoutEngine,
 ) -> bool {
     let mut current = Some(node);
-    for _ in 0..MAX_ANCESTOR_HOPS {
-        let Some(id) = current else {
-            return false;
-        };
+    while let Some(id) = current {
         if layout.is_auto_skipped(id) {
             return true;
         }

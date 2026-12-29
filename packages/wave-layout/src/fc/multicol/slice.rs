@@ -25,6 +25,8 @@ pub(super) struct Breaks {
     pub(super) avoid: Vec<(f32, f32)>,
     pub(super) monolithic: Vec<(f32, f32)>,
     pub(super) avoid_before: Vec<f32>,
+    /// The cuts that nothing avoids, in order.
+    open_cuts: Vec<f32>,
     /// Borders and paddings of boxes at their start and end. None of them is cut.
     pub(super) edges: Vec<(f32, f32)>,
     /// Block size of the tallest line, uncut box or box edge. Balanced columns are as tall.
@@ -455,6 +457,7 @@ pub(super) fn sort_breaks(breaks: &mut Breaks) {
     let mut pair = |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0);
     stable_by(&mut breaks.edges, &mut pair);
     stable_by(&mut breaks.margins, &mut pair);
+    breaks.open_cuts = open_cuts(breaks);
 }
 
 /// Where the rows of a table are, in order, with the space around them left out.
@@ -832,42 +835,33 @@ fn visit_breaks(
     deepest
 }
 
-/// Scans of the unbreakable ranges in one search for an earlier cut.
-const MAX_RANGE_SCANS: usize = 64;
-
 fn is_avoided(breaks: &Breaks, y: f32) -> bool {
     has_position(&breaks.avoid_before, y)
 }
 
-/// Last allowed cut between `start` and `avoided`. A cut inside an unbreakable range skips to the
-/// start of that range.
+/// Last allowed cut between `start` and `avoided`.
 fn earlier_cut(breaks: &Breaks, start: f32, avoided: f32) -> Option<f32> {
-    let mut limit = avoided;
-    let mut scans = 0usize;
-    loop {
-        let index = breaks.cuts.partition_point(|&cut| cut < limit - EPS);
-        let cut = *breaks.cuts.get(index.checked_sub(1)?)?;
-        if cut <= start + EPS || scans == MAX_RANGE_SCANS {
-            return None;
+    let index = breaks.open_cuts.partition_point(|&cut| cut < avoided - EPS);
+    let cut = *breaks.open_cuts.get(index.checked_sub(1)?)?;
+    (cut > start + EPS).then_some(cut)
+}
+
+/// The cuts that no box avoids and that are not inside of an unbreakable range.
+fn open_cuts(breaks: &Breaks) -> Vec<f32> {
+    let ranges = breaks.avoid.iter().chain(&breaks.monolithic);
+    let mut ranges: Vec<(f32, f32)> = ranges.chain(&breaks.edges).copied().collect();
+    stable_by(&mut ranges, &mut |a: &(f32, f32), b: &(f32, f32)| {
+        a.0.total_cmp(&b.0)
+    });
+    let mut ranges = ranges.into_iter().peekable();
+    let mut covered_to = f32::NEG_INFINITY;
+    let is_open = |cut: &f32| {
+        while let Some((_, end)) = ranges.next_if(|range| range.0 < cut - EPS) {
+            covered_to = covered_to.max(end);
         }
-        if is_avoided(breaks, cut) {
-            limit = cut;
-            continue;
-        }
-        scans += 1;
-        let range_start = breaks
-            .avoid
-            .iter()
-            .chain(breaks.monolithic.iter())
-            .chain(breaks.edges.iter())
-            .filter(|&&(a, b)| a < cut - EPS && b > cut + EPS)
-            .map(|&(a, _)| a)
-            .min_by(f32::total_cmp);
-        match range_start {
-            Some(a) => limit = (a + 2.0 * EPS).min(cut),
-            None => return Some(cut),
-        }
-    }
+        covered_to <= cut + EPS && !is_avoided(breaks, *cut)
+    };
+    breaks.cuts.iter().copied().filter(is_open).collect()
 }
 
 /// Break position for a column of `height`: the column bottom, moved before any
@@ -1713,6 +1707,7 @@ fn split_fragment_at(
         }
     }
     if let Some(top) = tree.get_mut(frag_id) {
+        top.mark_sliced();
         if axis.vertical {
             if axis.reversed {
                 top.border_rect.x += old_extent - top_extent;

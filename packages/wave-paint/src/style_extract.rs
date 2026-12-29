@@ -22,8 +22,6 @@ use style::values::generics::basic_shape::{
     GenericShapeCommand,
 };
 use kurbo::{BezPath, PathEl, Point};
-use std::cell::RefCell;
-use std::hash::{Hash, Hasher};
 use style::values::generics::image::{
     Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
 };
@@ -833,224 +831,21 @@ fn append_svg_arc(
     }
 }
 
-fn signed_area(points: &[Point]) -> f64 {
-    let mut sum = 0.0;
-    for index in 0..points.len() {
-        let a = points[index];
-        let b = points[(index + 1) % points.len()];
-        sum += a.x * b.y - b.x * a.y;
-    }
-    sum * 0.5
-}
-
-fn cycle_bounds(cycle: &[Point]) -> [f64; 4] {
-    let mut bounds = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    for point in cycle {
-        bounds[0] = bounds[0].min(point.x);
-        bounds[1] = bounds[1].min(point.y);
-        bounds[2] = bounds[2].max(point.x);
-        bounds[3] = bounds[3].max(point.y);
-    }
-    bounds
-}
-fn point_in_bounds(bounds: [f64; 4], point: Point) -> bool {
-    point.x >= bounds[0] && point.y >= bounds[1] && point.x <= bounds[2] && point.y <= bounds[3]
-}
-
-fn point_in_polygon(point: Point, polygon: &[Point]) -> bool {
-    let mut inside = false;
-    let mut previous = polygon.len().saturating_sub(1);
-    for (index, current) in polygon.iter().enumerate() {
-        let a = *current;
-        let b = polygon[previous];
-        let crosses = (a.y > point.y) != (b.y > point.y);
-        let x = (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x;
-        if crosses && point.x < x {
-            inside = !inside;
-        }
-        previous = index;
-    }
-    inside
-}
-
-fn split_simple_cycles(points: Vec<Point>) -> Vec<Vec<Point>> {
-    let mut cycles = Vec::new();
-    let mut stack: Vec<Point> = Vec::new();
-    for point in points {
-        let existing = stack
-            .iter()
-            .position(|q| (q.x - point.x).abs() < 1e-6 && (q.y - point.y).abs() < 1e-6);
-        if let Some(index) = existing {
-            if stack.len().saturating_sub(index) >= 3 {
-                cycles.push(stack[index..].to_vec());
-            }
-            stack.truncate(index + 1);
-        } else {
-            stack.push(point);
-        }
-    }
-    if stack.len() >= 3 {
-        cycles.push(stack);
-    }
-    cycles
-}
-
 /// Coordinates beyond this make kurbo's 0.25px flattening subdivide without bound.
 const MAX_CLIP_PATH_COORD: f64 = 1e6;
-/// Normalized even-odd paths one thread keeps for the shapes that repeat across a paint.
-const EVENODD_CACHE_ENTRIES: usize = 16;
-/// Inputs above this element count are normalized without being cached.
-const EVENODD_CACHE_MAX_ELEMENTS: usize = 512;
 
-std::thread_local! {
-    static EVENODD_CACHE: RefCell<Vec<(u64, BezPath, BezPath)>> = RefCell::new(Vec::new());
-}
-
-fn hash_point(point: Point, tag: u8, hasher: &mut impl Hasher) {
-    tag.hash(hasher);
-    point.x.to_bits().hash(hasher);
-    point.y.to_bits().hash(hasher);
-}
-
-fn hash_path(path: &BezPath) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
-    path.elements().len().hash(&mut hasher);
-    for element in path.elements() {
-        match *element {
-            PathEl::MoveTo(point) => hash_point(point, 0, &mut hasher),
-            PathEl::LineTo(point) => hash_point(point, 1, &mut hasher),
-            PathEl::QuadTo(control, point) => {
-                hash_point(control, 2, &mut hasher);
-                hash_point(point, 2, &mut hasher);
-            }
-            PathEl::CurveTo(control1, control2, point) => {
-                hash_point(control1, 3, &mut hasher);
-                hash_point(control2, 3, &mut hasher);
-                hash_point(point, 3, &mut hasher);
-            }
-            PathEl::ClosePath => 4u8.hash(&mut hasher),
-        }
-    }
-    hasher.finish()
-}
-
-/// Normalize an even-odd path into disjoint subpaths, reusing the result for a repeated shape.
-fn normalize_evenodd(path: &mut BezPath) -> bool {
-    if path.elements().len() > EVENODD_CACHE_MAX_ELEMENTS {
-        return normalize_evenodd_uncached(path);
-    }
-    let key = hash_path(path);
-    let current: &BezPath = path;
-    let cached = EVENODD_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        cache
-            .iter()
-            .find(|(hash, input, _)| *hash == key && input == current)
-            .map(|(_, _, normalized)| normalized.clone())
-    });
-    if let Some(normalized) = cached {
-        *path = normalized;
-        return true;
-    }
-    let input = path.clone();
-    if !normalize_evenodd_uncached(path) {
-        return false;
-    }
-    let normalized = path.clone();
-    EVENODD_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= EVENODD_CACHE_ENTRIES {
-            cache.remove(0);
-        }
-        cache.push((key, input, normalized));
-    });
-    true
-}
-
-fn normalize_evenodd_uncached(path: &mut BezPath) -> bool {
-    let mut subpaths: Vec<Vec<Point>> = Vec::new();
-    let mut current: Vec<Point> = Vec::new();
-    let in_range = |p: Point| p.x.abs() <= MAX_CLIP_PATH_COORD && p.y.abs() <= MAX_CLIP_PATH_COORD;
-    let bounded = path.elements().iter().all(|element| match *element {
-        PathEl::MoveTo(p) | PathEl::LineTo(p) => in_range(p),
-        PathEl::QuadTo(control, p) => in_range(control) && in_range(p),
-        PathEl::CurveTo(control1, control2, p) => {
-            in_range(control1) && in_range(control2) && in_range(p)
-        }
+fn clip_path_shape(path: BezPath, fill: FillRule) -> Option<ClipShape> {
+    let ok = |p: Point| p.x.abs() <= MAX_CLIP_PATH_COORD && p.y.abs() <= MAX_CLIP_PATH_COORD;
+    let in_range = path.elements().iter().all(|el| match el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => ok(*p),
+        PathEl::QuadTo(c, p) => ok(*c) && ok(*p),
+        PathEl::CurveTo(a, b, p) => ok(*a) && ok(*b) && ok(*p),
         PathEl::ClosePath => true,
     });
-    if !bounded {
-        return false;
-    }
-    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| match el {
-        PathEl::MoveTo(point) => {
-            if current.len() >= 3 {
-                subpaths.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            current.push(point);
-        }
-        PathEl::LineTo(point) => {
-            let duplicate = current.last().is_some_and(|last| {
-                (last.x - point.x).abs() < 1e-9 && (last.y - point.y).abs() < 1e-9
-            });
-            if !duplicate {
-                current.push(point);
-            }
-        }
-        PathEl::ClosePath => {
-            if current.len() >= 3 {
-                subpaths.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-        _ => {}
-    });
-    if current.len() >= 3 {
-        subpaths.push(current);
-    }
-    let mut cycles: Vec<Vec<Point>> = Vec::new();
-    for subpath in subpaths {
-        cycles.extend(split_simple_cycles(subpath));
-    }
-    if cycles.is_empty() {
-        return true;
-    }
-    let areas: Vec<f64> = cycles.iter().map(|cycle| signed_area(cycle)).collect();
-    let boxes: Vec<[f64; 4]> = cycles.iter().map(|cycle| cycle_bounds(cycle)).collect();
-    let mut out = BezPath::new();
-    for (index, cycle) in cycles.iter().enumerate() {
-        let point = cycle[0];
-        let depth = cycles
-            .iter()
-            .enumerate()
-            .filter(|(other, polygon)| {
-                *other != index
-                    && point_in_bounds(boxes[*other], point)
-                    && point_in_polygon(point, polygon)
-            })
-            .count();
-        let reverse = (areas[index] > 0.0) != (depth % 2 == 0);
-        out.move_to(cycle[0]);
-        let points: Vec<Point> = if reverse {
-            cycle.iter().skip(1).rev().copied().collect()
-        } else {
-            cycle.iter().skip(1).copied().collect()
-        };
-        for point in points {
-            out.line_to(point);
-        }
-        out.close_path();
-    }
-    *path = out;
-    true
+    in_range.then(|| match fill {
+        FillRule::Nonzero => ClipShape::Path(path),
+        FillRule::Evenodd => ClipShape::EvenOddPath(path),
+    })
 }
 
 /// A coordinate of `path()`, in pixels, or of `shape()`, which can be a percentage.
@@ -1151,7 +946,6 @@ fn quad_controls(
 /// `abs_radii` keeps `path()`'s absolute-value rule for arc radii.
 fn commands_to_clip<A, L: PathLength>(
     commands: &[GenericShapeCommand<A, L, PathPosition<L>, L>],
-    fill: FillRule,
     rect: PhysicalRect,
     degrees: impl Fn(&A) -> f32,
     abs_radii: bool,
@@ -1254,22 +1048,25 @@ fn commands_to_clip<A, L: PathLength>(
         }
         last = curve;
     }
-    if fill == FillRule::Evenodd && !normalize_evenodd(&mut out) {
-        return None;
-    }
     (!out.elements().is_empty()).then_some(out)
 }
 
 fn path_shape_to_clip(
     path: &style::values::generics::basic_shape::Path,
     rect: PhysicalRect,
-) -> Option<BezPath> {
+) -> Option<ClipShape> {
     let normalized = path.path.normalize(true);
-    commands_to_clip(normalized.commands(), path.fill, rect, |a| *a, true)
+    clip_path_shape(
+        commands_to_clip(normalized.commands(), rect, |a| *a, true)?,
+        path.fill,
+    )
 }
 
-fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<BezPath> {
-    commands_to_clip(shape.commands(), shape.fill, rect, |a| a.degrees(), false)
+fn computed_shape_to_clip(shape: &ComputedShape, rect: PhysicalRect) -> Option<ClipShape> {
+    clip_path_shape(
+        commands_to_clip(shape.commands(), rect, |a| a.degrees(), false)?,
+        shape.fill,
+    )
 }
 
 enum LastCurve {
@@ -1370,20 +1167,14 @@ fn shape_to_clip(shape: &BasicShape, rect: PhysicalRect) -> Option<ClipShape> {
                 }
             }
             path.close_path();
-            if polygon.fill == FillRule::Evenodd && !normalize_evenodd(&mut path) {
-                return Some(empty_clip(rect));
-            }
-            Some(ClipShape::Path(path))
+            Some(clip_path_shape(path, polygon.fill).unwrap_or_else(|| empty_clip(rect)))
         }
         BasicShape::PathOrShape(function) => {
             let path = match function {
                 PathOrShapeFunction::Path(path) => path_shape_to_clip(path, rect),
                 PathOrShapeFunction::Shape(shape) => computed_shape_to_clip(shape, rect),
             };
-            Some(match path {
-                Some(path) => ClipShape::Path(path),
-                None => empty_clip(rect),
-            })
+            Some(path.unwrap_or_else(|| empty_clip(rect)))
         }
     }
 }
@@ -3465,68 +3256,6 @@ mod tests {
             panic!("expected linear gradient");
         };
         assert_close(*angle_deg, (cap - 1) as f32);
-    }
-
-    #[test]
-    fn normalize_evenodd_reuses_a_repeated_shape() {
-        let polygon = || {
-            let mut path = BezPath::new();
-            path.move_to(Point::new(0.0, 0.0));
-            path.line_to(Point::new(40.0, 0.0));
-            path.line_to(Point::new(40.0, 40.0));
-            path.line_to(Point::new(0.0, 40.0));
-            path.close_path();
-            path.move_to(Point::new(10.0, 10.0));
-            path.line_to(Point::new(10.0, 20.0));
-            path.line_to(Point::new(20.0, 20.0));
-            path.line_to(Point::new(20.0, 10.0));
-            path.close_path();
-            path
-        };
-        let mut first = polygon();
-        normalize_evenodd(&mut first);
-        let mut second = polygon();
-        normalize_evenodd(&mut second);
-        assert_eq!(first, second);
-        let mut third = polygon();
-        third.move_to(Point::new(50.0, 50.0));
-        third.line_to(Point::new(60.0, 50.0));
-        third.line_to(Point::new(50.0, 60.0));
-        third.close_path();
-        normalize_evenodd(&mut third);
-        assert_ne!(first, third, "a different shape must not hit the cache");
-    }
-
-    #[test]
-    fn normalize_evenodd_keeps_many_points_and_rejects_far_coordinates() {
-        let mut simple = BezPath::new();
-        simple.move_to(Point::new(0.0, 0.0));
-        simple.line_to(Point::new(10.0, 0.0));
-        simple.line_to(Point::new(0.0, 10.0));
-        simple.close_path();
-        assert!(normalize_evenodd(&mut simple));
-        assert!(simple.elements().len() >= 4);
-        assert_eq!(simple.elements().last(), Some(&PathEl::ClosePath));
-
-        let mut large = BezPath::new();
-        large.move_to(Point::new(0.0, 0.0));
-        for index in 1..=2560 {
-            let x = (index % 97) as f64;
-            let y = (index % 53) as f64;
-            large.line_to(Point::new(x, y));
-        }
-        large.close_path();
-        assert!(normalize_evenodd(&mut large));
-
-        let mut far = BezPath::new();
-        far.move_to(Point::new(0.0, 0.0));
-        far.curve_to(
-            Point::new(1e30, 1e30),
-            Point::new(1e30, 0.0),
-            Point::new(0.0, 0.0),
-        );
-        far.close_path();
-        assert!(!normalize_evenodd(&mut far));
     }
 
     #[test]

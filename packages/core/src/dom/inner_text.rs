@@ -27,7 +27,8 @@ enum Case {
     Capitalize,
 }
 
-const MAX_INNER_TEXT_DEPTH: usize = 256;
+/// Protects the 2 MiB stack from trees that scripts nest; the parser stops at 512 levels.
+const MAX_INNER_TEXT_DEPTH: usize = 1024;
 enum Item {
     Text {
         data: String,

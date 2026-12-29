@@ -212,6 +212,8 @@ const FLAG_OWNS_RARE: u32 = 1 << 21;
 const FLAG_CUT_OFF: u32 = 1 << 22;
 /// Placed by an anchor, which the record of cold fields names.
 const FLAG_ANCHORED: u32 = 1 << 23;
+/// Cut by a column, so the rest of its content is in another fragment.
+const FLAG_SLICED: u32 = 1 << 24;
 const PAYLOAD_SHIFT: u32 = 6;
 const PAYLOAD_MASK: u32 = 7 << PAYLOAD_SHIFT;
 const PAYLOAD_NONE: u32 = 0;
@@ -384,6 +386,15 @@ impl Fragment {
     #[inline]
     pub fn has_moved_content(&self) -> bool {
         self.flags & FLAG_CONTENT_MOVED != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_sliced(&self) -> bool {
+        self.flags & FLAG_SLICED != 0
+    }
+
+    pub(crate) fn mark_sliced(&mut self) {
+        self.set_flag(FLAG_SLICED, true);
     }
 
     #[inline]

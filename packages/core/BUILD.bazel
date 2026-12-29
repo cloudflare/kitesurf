@@ -128,6 +128,8 @@ rust_test(
         "//packages/engine:package.json",
     ],
     edition = "2021",
+    # The slowest remote machines need 400 s for it, the others 150 to 200 s.
+    timeout = "long",
     # CARGO_MANIFEST_DIR below resolves only in the main repository; see src/test_assets.rs.
     env = {"KITESURF_ENGINE_PACKAGE_JSON": "$(rootpath //packages/engine:package.json)"},
     exec_properties = RUST,

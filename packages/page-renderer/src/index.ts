@@ -173,9 +173,6 @@ const EMPTY_FONT_BYTES = new Uint8Array(0);
 const DEFAULT_PDF_PAPER_WIDTH_CSS_PX = 816;
 const DEFAULT_PDF_PAPER_HEIGHT_CSS_PX = 1056;
 const DEFAULT_PDF_MARGIN_CSS_PX = 0;
-const MAX_PDF_PAGES = 200;
-// Measured maxima: 84,268 B (TC39) and 650,114 B (dense SVG); 32 MiB leaves 51x headroom.
-const MAX_PDF_SCENE_BYTES = 32 * 1024 * 1024;
 const MAX_PDF_STREAM_ERROR_BYTES = 1_024;
 const PDF_PAGE_LENGTH_BYTES = 4;
 
@@ -196,9 +193,6 @@ class PdfSceneReader {
   async readPage(): Promise<PdfPageRead> {
     const length = readUint32LE(await this.take(PDF_PAGE_LENGTH_BYTES));
     if (length === 0) return { kind: "error", message: await this.readErrorMessage() };
-    if (length > MAX_PDF_SCENE_BYTES) {
-      throw new Error(`PDF scene exceeds 32 MiB limit (${length} bytes)`);
-    }
     return { kind: "page", bytes: await this.take(length) };
   }
 
@@ -934,7 +928,7 @@ export class PageRenderer extends WorkerEntrypoint<RendererEnv> implements PageR
 
     const pages = recordReply?.pages;
     const pageCount = recordReply?.pageCount ?? 0;
-    if (!pages || !Number.isSafeInteger(pageCount) || !pageCount || pageCount > MAX_PDF_PAGES) {
+    if (!pages || !Number.isSafeInteger(pageCount) || !pageCount) {
       if (pages) await pages.cancel("invalid PDF page count").catch(() => {});
       return {
         ok: false,

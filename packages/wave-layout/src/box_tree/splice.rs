@@ -27,7 +27,6 @@ type BoxStack = SmallVec<[BoxId; 16]>;
 pub(crate) struct Dropped {
     pub(crate) has_items: bool, // They can have counted for a list around the box.
     pub(crate) has_layers: bool,
-    pub(crate) counters: Counters,
 }
 
 /// A set of counters by name, as one bit for each. The last bit is for all names after the first
@@ -257,10 +256,7 @@ impl BoxTree {
     /// Forget boxes that were unlinked, with everything in them.
     /// The result is what others can still have from them.
     pub(crate) fn drop_boxes(&mut self, ids: &[BoxId]) -> Dropped {
-        let mut dropped = Dropped {
-            counters: self.changed_by_boxes(ids),
-            ..Dropped::default()
-        };
+        let mut dropped = Dropped::default();
         let mut stack = BoxStack::from_slice(ids);
         while let Some(id) = stack.pop() {
             #[cfg(test)]

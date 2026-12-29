@@ -266,7 +266,8 @@ fn expand_axis(list: &GridTrackList, basis: f32, gap: f32) -> Option<ExpandedAxi
                 let numerator =
                     basis - fixed_non_repeat - gap.max(0.0) * (fixed_count as f32 - 1.0);
                 let raw = (numerator / denominator).max(0.0);
-                (raw.floor() as usize).max(1).min(1024)
+                // Matches MAX_REPEAT_TRACKS in wave-layout/src/style_extract.rs.
+                (raw.floor() as usize).max(1).min(10_000)
             };
             let repeated_len = repeated.len().saturating_mul(count);
             Some(ExpandedAxis {

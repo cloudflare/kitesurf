@@ -74,11 +74,14 @@ const SHADOW_LAYERS_PER_FLUSH: u32 = 64;
 const MAX_SVG_BYTES_PER_FLUSH: usize = (MAX_CANVAS_DIM as usize) * (MAX_CANVAS_DIM as usize) * 4;
 
 /// An `<img>`'s bytes, shared with the document. They are straight RGBA when they fill `width`
-/// by `height`, and the encoded file otherwise.
+/// by `height`, and the encoded file otherwise. The natural size is what it draws at, which
+/// can be larger than the decoded pixels.
 #[derive(Clone)]
 pub struct RasterImage {
     pub width: u32,
     pub height: u32,
+    pub natural_width: u32,
+    pub natural_height: u32,
     pub bytes: Arc<Vec<u8>>,
 }
 
@@ -93,6 +96,15 @@ pub enum ResolvedImage {
 const MAX_CANVAS_IMAGE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 
 impl RasterImage {
+    /// The size to draw at: the natural size, or the pixels when it has none.
+    fn natural_size(&self, decoded: (f64, f64)) -> (f64, f64) {
+        if self.natural_width > 0 && self.natural_height > 0 {
+            (self.natural_width as f64, self.natural_height as f64)
+        } else {
+            decoded
+        }
+    }
+
     fn decode(&self) -> Option<Pixmap> {
         let rgba_len = (self.width as usize)
             .checked_mul(self.height as usize)
@@ -202,6 +214,7 @@ enum StyleData {
     Gradient(Gradient),
     Pattern {
         pixmap: Arc<Pixmap>,
+        tile: (f64, f64),
         x_extend: Extend,
         y_extend: Extend,
     },
@@ -474,9 +487,10 @@ impl CanvasSurface {
             &self.state.fill_style
         };
         let StyleData::Pattern {
-            pixmap,
+            tile,
             x_extend,
             y_extend,
+            ..
         } = style
         else {
             return None;
@@ -486,7 +500,7 @@ impl CanvasSurface {
         if x_repeat && y_repeat {
             return None;
         }
-        let (pw, ph) = (pixmap.width() as f64, pixmap.height() as f64);
+        let (pw, ph) = *tile;
         let bounds = self.canvas_bounds_in_user_space();
         let (x0, x1) = if x_repeat {
             (bounds.x0, bounds.x1)
@@ -562,6 +576,7 @@ impl CanvasSurface {
             }
             StyleData::Pattern {
                 pixmap,
+                tile,
                 x_extend,
                 y_extend,
             } => {
@@ -570,6 +585,8 @@ impl CanvasSurface {
                 } else {
                     ImageQuality::Low
                 };
+                let scale_x = tile.0 / f64::from(pixmap.width().max(1));
+                let scale_y = tile.1 / f64::from(pixmap.height().max(1));
                 self.rctx.set_paint(PaintType::Image(ImageBrush {
                     image: ImageSource::Pixmap(pixmap),
                     sampler: ImageSampler {
@@ -579,7 +596,8 @@ impl CanvasSurface {
                         alpha,
                     },
                 }));
-                self.rctx.set_paint_transform(paint_space);
+                self.rctx
+                    .set_paint_transform(paint_space * Affine::scale_non_uniform(scale_x, scale_y));
                 false
             }
         }
@@ -1866,19 +1884,20 @@ impl CanvasRegistry {
                             (self.transparent_pixmap(), (w as f64, h as f64))
                         }
                     },
-                    _ => {
-                        let src = match resolve_image(src_id) {
-                            Some(ResolvedImage::Svg(svg)) => {
-                                surf.draw_svg(&mut self.image_cache, &svg, a);
-                                return true;
-                            }
-                            Some(ResolvedImage::Raster(image)) => self.image_cache.pixmap(&image),
-                            None => None,
-                        };
-                        let Some(src) = src else { return false };
-                        let size = pixmap_size(&src);
-                        (src, size)
-                    }
+                    _ => match resolve_image(src_id) {
+                        Some(ResolvedImage::Svg(svg)) => {
+                            surf.draw_svg(&mut self.image_cache, &svg, a);
+                            return true;
+                        }
+                        Some(ResolvedImage::Raster(image)) => {
+                            let Some(src) = self.image_cache.pixmap(&image) else {
+                                return false;
+                            };
+                            let size = image.natural_size(pixmap_size(&src));
+                            (src, size)
+                        }
+                        None => return false,
+                    },
                 };
                 surf.draw_image(src, source_size, a);
             }
@@ -1904,7 +1923,7 @@ impl CanvasRegistry {
             "linear" | "radial" | "conic" => {
                 // peniko requires ascending offsets, while Canvas keeps the
                 // insertion order of equal offsets, so sort stably.
-                let mut sorted: Vec<ColorStop> = spec
+                let sorted: Vec<ColorStop> = spec
                     .stops
                     .iter()
                     .filter(|(off, _)| off.is_finite())
@@ -2002,22 +2021,27 @@ impl CanvasRegistry {
                 if !source_clean && !is_canvas_src {
                     return None;
                 }
-                let pixmap = match spec.rep.as_deref() {
+                let (pixmap, tile) = match spec.rep.as_deref() {
                     Some(r) if r.starts_with("canvas") && src_id == current_id => {
-                        Some(surf.ensure_raster())
+                        let pixmap = surf.ensure_raster();
+                        let tile = pixmap_size(&pixmap);
+                        (pixmap, tile)
                     }
                     // A canvas that never had a context still produces a pattern;
                     // it paints as transparent rather than leaving the previous
                     // fill style in place.
-                    Some(r) if r.starts_with("canvas") => Some(
-                        self.snapshot_canvas(src_id)
-                            .unwrap_or_else(transparent_pixmap),
-                    ),
+                    Some(r) if r.starts_with("canvas") => {
+                        let pixmap = self
+                            .snapshot_canvas(src_id)
+                            .unwrap_or_else(transparent_pixmap);
+                        let tile = pixmap_size(&pixmap);
+                        (pixmap, tile)
+                    }
                     _ => {
                         let canvas = (f64::from(surf.width), f64::from(surf.height));
-                        self.image_tile(resolve_image(src_id)?, canvas)
+                        self.image_tile(resolve_image(src_id)?, canvas)?
                     }
-                }?;
+                };
                 let repetition = spec
                     .rep
                     .as_deref()
@@ -2031,6 +2055,7 @@ impl CanvasRegistry {
                 };
                 Some(StyleData::Pattern {
                     pixmap,
+                    tile,
                     x_extend,
                     y_extend,
                 })
@@ -2219,9 +2244,17 @@ impl CanvasRegistry {
     }
 
     /// One tile of a pattern, which an SVG fills at its own size.
-    fn image_tile(&mut self, image: ResolvedImage, canvas: (f64, f64)) -> Option<Arc<Pixmap>> {
+    fn image_tile(
+        &mut self,
+        image: ResolvedImage,
+        canvas: (f64, f64),
+    ) -> Option<(Arc<Pixmap>, (f64, f64))> {
         let svg = match image {
-            ResolvedImage::Raster(image) => return self.image_cache.pixmap(&image),
+            ResolvedImage::Raster(image) => {
+                let pixmap = self.image_cache.pixmap(&image)?;
+                let tile = image.natural_size(pixmap_size(&pixmap));
+                return Some((pixmap, tile));
+            }
             ResolvedImage::Svg(svg) => svg,
         };
         let size = svg.size(canvas);
@@ -2235,9 +2268,10 @@ impl CanvasRegistry {
             width: size.0.ceil() as u32,
             height: size.1.ceil() as u32,
         };
-        self.image_cache
-            .svg_pixmap(&svg, &view)
-            .map(|(pixmap, _)| pixmap)
+        self.image_cache.svg_pixmap(&svg, &view).map(|(pixmap, _)| {
+            let tile = pixmap_size(&pixmap);
+            (pixmap, tile)
+        })
     }
 }
 
@@ -3719,6 +3753,8 @@ mod image_cache_tests {
         RasterImage {
             width,
             height,
+            natural_width: width,
+            natural_height: height,
             bytes: Arc::new(color.repeat((width * height) as usize)),
         }
     }
@@ -4174,6 +4210,35 @@ mod spec_tests {
         reg.apply_ops(1, ops, &mut no_images);
         let frame = flush(&mut reg);
         assert_eq!(pixel(&frame, 50, 25), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_downscaled_image_draws_and_crops_at_its_natural_size() {
+        let image = RasterImage {
+            width: 2,
+            height: 1,
+            natural_width: 4,
+            natural_height: 2,
+            bytes: Arc::new(vec![255, 0, 0, 255, 0, 0, 255, 255]),
+        };
+        let mut resolve = |_: u32| Some(ResolvedImage::Raster(image.clone()));
+        let mut reg = CanvasRegistry::default();
+        let ops = r#"[{"o":"resize","a":[4,2]},
+            {"o":"drawImage","s":"img","id":9,"oc":true,"a":[0,0]}]"#;
+        assert_eq!(reg.apply_ops(1, ops, &mut resolve), 2);
+        let frame = flush(&mut reg);
+        // The outer columns are past the middle of a decoded pixel, so smoothing leaves them.
+        assert_eq!(pixel(&frame, 0, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 3, 1), [0, 0, 255, 255]);
+        let ops = r#"[{"o":"resize","a":[2,2]},
+            {"o":"drawImage","s":"img","id":9,"oc":true,"a":[2,0,2,2,0,0,2,2]}]"#;
+        assert_eq!(reg.apply_ops(1, ops, &mut resolve), 2);
+        let frame = flush(&mut reg);
+        // Smoothing reads the pixels next to the crop, and Chrome's values are the same.
+        for y in 0..2 {
+            assert_eq!(pixel(&frame, 0, y), [64, 0, 191, 255], "(0,{y})");
+            assert_eq!(pixel(&frame, 1, y), [0, 0, 255, 255], "(1,{y})");
+        }
     }
 
     #[test]

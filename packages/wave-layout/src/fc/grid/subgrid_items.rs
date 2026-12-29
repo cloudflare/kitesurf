@@ -854,6 +854,8 @@ fn build_contribution_item(
 }
 
 fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &BoxTree) -> Vec<Item> {
+    let col_index = LineIndex::new(&frame.col_names);
+    let row_index = LineIndex::new(&frame.row_names);
     let mut raw: Vec<(i32, usize, Item)> = Vec::new();
     for (index, child_id) in boxes.children(frame.id).enumerate() {
         let Some(child_node) = boxes.get(child_id) else {
@@ -867,14 +869,14 @@ fn collect_frame_items(frame: &SubgridFrame, frame_style: &BoxStyle, boxes: &Box
             child_style.grid_column(),
             child_style.grid_rare(),
             Axis::Columns,
-            &frame.col_names,
+            &col_index,
             frame.nc,
         );
         let mut row = resolve_axis(
             child_style.grid_row(),
             child_style.grid_rare(),
             Axis::Rows,
-            &frame.row_names,
+            &row_index,
             frame.nr,
         );
         let col_unclamped = col.start;

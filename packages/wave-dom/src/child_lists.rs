@@ -14,7 +14,7 @@ use selectors::{Element as _, NthIndexCache};
 use style::invalidation::element::invalidation_map::TSStateForInvalidation;
 use style::invalidation::element::restyle_hints::RestyleHint;
 
-use crate::element::{ElementData, NamespaceId};
+use crate::element::NamespaceId;
 use crate::selector_features::{EndReach, SelectorFeatures};
 use crate::stylo_bridge::WaveNode;
 use crate::{Document, NodeId, SelectorImpl};

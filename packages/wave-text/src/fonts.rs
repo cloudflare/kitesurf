@@ -2328,7 +2328,7 @@ mod tests {
 
     #[test]
     fn woff2_precheck_rejects_oversized_header_and_table_sums() {
-        let mut header_bomb = woff2_header(1, 128 * 1024 * 1024, 0);
+        let mut header_bomb = woff2_header(1, MAX_FONT_BYTES as u32 + 1, 0);
         header_bomb.push(0x01);
         header_bomb.extend(encode_base128(1024));
         assert_eq!(

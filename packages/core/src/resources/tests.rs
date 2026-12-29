@@ -7,6 +7,7 @@
 mod checked_svg;
 mod container_query_image_flush;
 mod data_uri_bg;
+mod decoded_image_size;
 mod image_density;
 mod provider_drop;
 mod stylesheet_load_after_removal;

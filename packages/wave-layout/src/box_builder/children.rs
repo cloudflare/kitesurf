@@ -9,7 +9,7 @@ use wave_dom::flat_tree::flat_parent;
 use wave_dom::{Document, NodeId};
 use wave_text::fonts::FontRegistry;
 
-use super::{list_start, Builder};
+use super::{list_attrs, Builder};
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::BoxId;
 
@@ -23,8 +23,17 @@ pub(crate) struct NewChildren {
 /// The number in front of the first item of a list. `None` if the list counts down, because each
 /// number then follows from how many items there are.
 pub(crate) fn number_before_first(doc: &Document, list: NodeId) -> Option<i32> {
-    let (number, counts_down) = list_start(doc, list, &mut 0);
-    (!counts_down).then_some(number)
+    let is_ol = doc
+        .element(list)
+        .is_some_and(|el| el.ns.is_html() && &*el.local_name == "ol");
+    if !is_ol {
+        return Some(0);
+    }
+    let (start, reversed) = list_attrs(doc, list);
+    if reversed {
+        return None;
+    }
+    Some(start.unwrap_or(1).saturating_sub(1))
 }
 
 /// Build the children `nodes` of a block that also has children of block level next to them, and

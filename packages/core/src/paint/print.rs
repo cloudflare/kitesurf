@@ -11,9 +11,9 @@ use wasm_bindgen::prelude::*;
 use wave_dom::{Damage, Document};
 
 use crate::paint::pdf::{
-    evict_outside_page, evict_recorded_page_layouts, max_printed_height, plan_pages,
-    record_doc_pdf_page, record_doc_pdf_scenes, BandPlanner, PageSize, PageSizes, PdfPageBuffer,
-    PlannedPage, EVICT_PAGES,
+    evict_outside_page, evict_recorded_page_layouts, plan_pages, record_doc_pdf_page,
+    record_doc_pdf_scenes, BandPlanner, PageSize, PageSizes, PdfPageBuffer, PlannedPage,
+    EVICT_PAGES,
 };
 use crate::paint::scene_record::RecordingScene;
 use crate::paint::scene_replay::{content_box, later_page_boxes, PageBoxPx};
@@ -269,9 +269,10 @@ fn mentions_media_type(value: &str) -> bool {
 }
 
 /// Keep every printed row shaped, or evict rows far from the current page.
-fn apply_print_keep(doc: &mut WaveDoc, keep_all: bool, max_height: f32) {
+fn apply_print_keep(doc: &mut WaveDoc, keep_all: bool) {
     if keep_all {
-        doc.layout.set_inline_keep_extent(Some((0.0, max_height)));
+        doc.layout
+            .set_inline_keep_extent(Some((0.0, f32::INFINITY)));
         doc.layout.set_inline_eviction_enabled(false);
     } else {
         doc.layout.set_inline_keep_extent(None);
@@ -320,15 +321,14 @@ impl<'a> ScopedPrintMode<'a> {
 
     /// Keeps inline layouts shaped down to the last printed row. Returns false
     /// when the document is already borrowed.
-    fn hold_inline_keep(&self, content_h: u32) -> bool {
+    fn hold_inline_keep(&self) -> bool {
         let Ok(mut doc) = self.dom.doc.try_borrow_mut() else {
             return false;
         };
-        let max_height = max_printed_height(content_h) as f32;
         // Auto content must be kept laid out across the printed range before the pass.
         // Other pages evict the far rows after the pass and shape them again per page.
         let keep_all = keep_all_inline(&doc);
-        apply_print_keep(&mut doc, keep_all, max_height);
+        apply_print_keep(&mut doc, keep_all);
         true
     }
 
@@ -407,11 +407,7 @@ impl DomHandle {
             let multi_width = sizes
                 .later
                 .is_some_and(|later| later.iter().any(|size| size.width != sizes.first.width));
-            apply_print_keep(
-                &mut doc,
-                keep_all || multi_width,
-                max_printed_height(sizes.tallest()) as f32,
-            );
+            apply_print_keep(&mut doc, keep_all || multi_width);
             let viewport_changed = !viewport_matches(&doc, first.width, first.height);
             if viewport_changed {
                 doc.set_viewport_with_scale(
@@ -483,7 +479,7 @@ impl DomHandle {
         let Some(mode) = ScopedPrintMode::enter(self) else {
             return Vec::new();
         };
-        if !mode.hold_inline_keep(content_h) {
+        if !mode.hold_inline_keep() {
             return Vec::new();
         }
         let scenes = self.record_pdf_scenes_at(content_w, content_h);

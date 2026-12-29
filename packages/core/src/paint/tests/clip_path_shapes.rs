@@ -26,6 +26,16 @@ fn pixel_is_red(pixels: &[u8], line_size: usize, x: usize, y: usize) -> bool {
     pixels[idx] > 240 && pixels[idx + 1] < 16 && pixels[idx + 2] < 16
 }
 
+fn pixel_is_white(pixels: &[u8], line_size: usize, x: usize, y: usize) -> bool {
+    let idx = y * line_size + x * 4;
+    pixels[idx] > 240 && pixels[idx + 1] > 240 && pixels[idx + 2] > 240
+}
+
+const EVENODD_POLYGON: &str = "polygon(evenodd, 0 0, 100px 0, 100px 100px, 0 100px, 0 0, \
+    25px 25px, 75px 25px, 75px 75px, 25px 75px, 25px 25px)";
+const NONZERO_POLYGON: &str = "polygon(0 0, 100px 0, 100px 100px, 0 100px, 0 0, \
+    25px 25px, 75px 25px, 75px 75px, 25px 75px, 25px 25px)";
+
 #[test]
 fn circle_percentage_radius_uses_normalized_diagonal() {
     // 200x100 box -> normalized diagonal = sqrt(200^2 + 100^2) / sqrt(2) ~= 158.11px.
@@ -113,5 +123,55 @@ fn shape_percentage_coordinate_resolves_against_box() {
     assert!(
         !pixel_is_red(&pixels, line_size, 150, 50),
         "(150, 50) must be outside the clipped left half"
+    );
+}
+
+#[test]
+fn evenodd_polygon_clip_punches_a_hole() {
+    // Both contours wind the same way, so only even-odd clears the 25..75 inner square.
+    let render = |clip: &str| {
+        let html = format!(
+            r##"<!doctype html><html><head><style>
+      html, body {{ margin: 0; background: white; }}
+      #box {{ width: 100px; height: 100px; background: rgb(255, 0, 0); clip-path: {clip}; }}
+    </style></head><body><div id="box"></div></body></html>"##
+        );
+        render_rgba(&html, 100, 100)
+    };
+    let (evenodd, line_size) = render(EVENODD_POLYGON);
+    assert!(
+        pixel_is_red(&evenodd, line_size, 10, 10),
+        "(10, 10) must be inside the outer contour"
+    );
+    assert!(
+        pixel_is_white(&evenodd, line_size, 50, 50),
+        "(50, 50) must show the page background inside the even-odd hole"
+    );
+    let (nonzero, line_size) = render(NONZERO_POLYGON);
+    assert!(
+        pixel_is_red(&nonzero, line_size, 50, 50),
+        "(50, 50) must be red without evenodd"
+    );
+}
+
+#[test]
+fn evenodd_polygon_clip_with_opacity_keeps_the_hole() {
+    // opacity:0.5 records a push_layer with the same even-odd clip.
+    let html = format!(
+        r##"<!doctype html><html><head><style>
+      html, body {{ margin: 0; background: white; }}
+      #box {{ width: 100px; height: 100px; background: rgb(255, 0, 0);
+        opacity: 0.5; clip-path: {EVENODD_POLYGON}; }}
+    </style></head><body><div id="box"></div></body></html>"##
+    );
+    let (pixels, line_size) = render_rgba(&html, 100, 100);
+    let inside = 10 * line_size + 10 * 4;
+    assert!(
+        pixels[inside] > 240 && (80..=180).contains(&pixels[inside + 1]),
+        "(10, 10) must be half-opacity red"
+    );
+    assert!(
+        pixel_is_white(&pixels, line_size, 50, 50),
+        "(50, 50) must show the page background inside the even-odd hole"
     );
 }

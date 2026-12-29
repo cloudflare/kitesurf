@@ -1,9 +1,9 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Mon, 28 Dec 2026 18:32:57 +0000
-Subject: [PATCH] Limit conversion nesting and expanded nodes
+Subject: [PATCH] Limit conversion nesting
 
-A chain of clip-path, mask, pattern, marker or feImage links without a cycle recursed once per link and overflowed the wasm stack, and so did groups nested inside the linked elements. Count both against one limit of 1,024 levels. Lower the limit of expanded nodes from 1,000,000 to 200,000, because 1.5 KB of nested use elements reached about 250 MB.
+A chain of clip-path, mask, pattern, marker or feImage links without a cycle recursed once per link and overflowed the wasm stack, and so did groups nested inside the linked elements. Count both against one limit of 1,024 levels.
 
 Signed-off-by: bpereira <bpereira@cloudflare.com>
 ---
@@ -14,9 +14,8 @@ Signed-off-by: bpereira <bpereira@cloudflare.com>
  src/parser/mask.rs          |  2 +-
  src/parser/mod.rs           |  2 +-
  src/parser/paint_server.rs  |  9 ++++++++
- src/parser/svgtree/parse.rs |  4 +++-
  src/parser/use_node.rs      |  9 ++++++++
- 9 files changed, 80 insertions(+), 9 deletions(-)
+ 8 files changed, 77 insertions(+), 8 deletions(-)
 
 diff --git a/src/parser/clippath.rs b/src/parser/clippath.rs
 index 1dc1b43..e3fb3a4 100644
@@ -219,28 +218,6 @@ index e4c02b2..9b46377 100644
 +    cache: &mut converter::Cache,
  ) -> Option<ServerOrColor> {
      let node_with_children = find_pattern_with_children(node)?;
-
-diff --git a/src/parser/svgtree/parse.rs b/src/parser/svgtree/parse.rs
-index a7a6c07..3b34186 100644
---- a/src/parser/svgtree/parse.rs
-+++ b/src/parser/svgtree/parse.rs
-@@ -12,6 +12,8 @@ use super::{AId, Attribute, Document, EId, NodeData, NodeId, NodeKind, ShortRang
- const SVG_NS: &str = "http://www.w3.org/2000/svg";
- const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
- const XML_NAMESPACE_NS: &str = "http://www.w3.org/XML/1998/namespace";
-+/// Upper bound on the number of expanded nodes in a document.
-+const MAX_NODES: usize = 200_000;
-
- impl<'input> Document<'input> {
-     /// Parses a [`Document`] from a [`roxmltree::Document`].
-@@ -376,7 +378,7 @@ pub(crate) fn parse_svg_element<'input>(
-         }
-     }
-
--    if doc.nodes.len() > 1_000_000 {
-+    if doc.nodes.len() > MAX_NODES {
-         return Err(Error::NodesLimitReached);
-     }
 
 diff --git a/src/parser/use_node.rs b/src/parser/use_node.rs
 index 43e4246..121274c 100644

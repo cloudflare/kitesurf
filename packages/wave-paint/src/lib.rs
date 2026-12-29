@@ -92,6 +92,7 @@ pub enum ClipShape {
         radii: [borders_shadows::CornerRadius; 4],
     },
     Path(kurbo::BezPath),
+    EvenOddPath(kurbo::BezPath),
 }
 
 /// CSS compositing blend mode for isolated layers.
@@ -433,6 +434,11 @@ pub trait PaintSink {
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
         let _ = (rect, image_hash);
     }
+    /// How many drawing steps one tile of the image takes, at least 1.
+    fn image_steps(&mut self, image_hash: u64) -> usize {
+        let _ = image_hash;
+        1
+    }
     /// Fill `area` with `image_hash` drawn into `tile` and repeated on that tile's grid.
     /// Return false when the sink cannot repeat an image in one draw, so the caller draws tiles.
     fn fill_image_repeat(
@@ -443,6 +449,16 @@ pub trait PaintSink {
     ) -> bool {
         let _ = (area, tile, image_hash);
         false
+    }
+    /// Rasterize one tile of a gradient that `draw` paints into `tile`, and register it under a
+    /// content hash. Return that hash, or None when the sink cannot rasterize tiles.
+    fn rasterize_gradient_tile<F>(&mut self, tile: PhysicalRect, draw: &mut F) -> Option<u64>
+    where
+        Self: Sized,
+        F: FnMut(&mut Self, PhysicalRect, f32, f32),
+    {
+        let _ = (tile, draw);
+        None
     }
     fn draw_svg_node(&mut self, _node: NodeId, _rect: PhysicalRect) -> bool {
         false
@@ -1466,32 +1482,19 @@ fn paint_fragment_entry<S: PaintSink>(
                     Some(viewport_clip),
                 );
                 if !layers.is_empty() {
-                    let part_cells = if is_table_part {
-                        borders_shadows::table_part_cell_rects(doc, view, piece)
-                    } else {
-                        Vec::new()
-                    };
-                    if part_cells.is_empty() {
-                        backgrounds_text::paint_backgrounds(
-                            sink,
-                            node,
-                            bounds,
-                            radii,
-                            viewport_clip,
-                            &layers,
-                        );
-                    } else {
-                        paint_backgrounds_clipped_to_cells(
-                            sink,
-                            node,
-                            bounds,
-                            radii,
-                            viewport_clip,
-                            &layers,
-                            part_cells.into_iter(),
-                            paint_origin,
-                        );
-                    }
+                    paint_background_layers(
+                        sink,
+                        doc,
+                        view,
+                        piece,
+                        node,
+                        bounds,
+                        radii,
+                        viewport_clip,
+                        &layers,
+                        is_table_part,
+                        paint_origin,
+                    );
                 }
             }
         }
@@ -1892,6 +1895,41 @@ fn paint_backgrounds_clipped_to_cells<S: PaintSink>(
         sink.push_clip(ClipShape::Rect(clip));
         backgrounds_text::paint_backgrounds(sink, node, bounds, radii, viewport_clip, layers);
         sink.pop_clip();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_background_layers<S: PaintSink>(
+    sink: &mut S,
+    doc: &Document,
+    view: LayoutView,
+    piece: Piece,
+    node: Option<NodeId>,
+    bounds: PhysicalRect,
+    radii: [borders_shadows::CornerRadius; 4],
+    viewport_clip: PhysicalRect,
+    layers: &[backgrounds_text::BackgroundLayer],
+    is_table_part: bool,
+    paint_origin: PhysicalPoint,
+) {
+    let part_cells = if is_table_part {
+        borders_shadows::table_part_cell_rects(doc, view, piece)
+    } else {
+        Vec::new()
+    };
+    if part_cells.is_empty() {
+        backgrounds_text::paint_backgrounds(sink, node, bounds, radii, viewport_clip, layers);
+    } else {
+        paint_backgrounds_clipped_to_cells(
+            sink,
+            node,
+            bounds,
+            radii,
+            viewport_clip,
+            layers,
+            part_cells.into_iter(),
+            paint_origin,
+        );
     }
 }
 
@@ -3750,6 +3788,25 @@ mod tests {
             "span text must be clipped: {:?}",
             sink.events
         );
+    }
+
+    #[test]
+    fn evenodd_polygon_clip_reaches_the_sink_with_its_fill_rule() {
+        let star = "50% 0, 100% 100%, 0 100%, 61% 35%, 39% 35%";
+        let clip = |rule: &str| {
+            paint_html(
+                &format!("<p style='height:50px;clip-path:polygon({rule}{star})'></p>"),
+                viewport(),
+            )
+        };
+        assert!(clip("evenodd, ")
+            .clips
+            .iter()
+            .any(|c| matches!(c, ClipShape::EvenOddPath(_))));
+        assert!(clip("")
+            .clips
+            .iter()
+            .any(|c| matches!(c, ClipShape::Path(_))));
     }
 
     #[test]

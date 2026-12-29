@@ -1890,13 +1890,12 @@ impl DomHandle {
     /// Pairs of resource node ID and kind, in shadow-including tree order.
     #[wasm_bindgen(js_name = "insertedResourceDescendants")]
     pub fn inserted_resource_descendants(&self, root_id: u32) -> Vec<u32> {
-        const MAX_DEPTH: usize = 100_000;
         let Some((root, doc)) = self.read_node(root_id) else {
             return Vec::new();
         };
         let mut ancestor = root;
         let mut connected = false;
-        for _ in 0..MAX_DEPTH {
+        loop {
             if ancestor == doc.root() {
                 connected = true;
                 break;
@@ -1917,8 +1916,8 @@ impl DomHandle {
         }
         let mut handles = self.node_handles.borrow_mut();
         let mut out = Vec::new();
-        let mut stack = vec![(root, 0)];
-        while let Some((id, depth)) = stack.pop() {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
             if doc.links(id).is_none() {
                 continue;
             }
@@ -1938,17 +1937,12 @@ impl DomHandle {
                     continue;
                 }
             }
-            if depth < MAX_DEPTH {
-                let mut child = doc.last_child(id);
-                while let Some(cid) = child {
-                    child = doc.prev_sibling(cid);
-                    stack.push((cid, depth + 1));
-                }
-                stack.extend(
-                    doc.attached_shadow_root_id(id)
-                        .map(|child| (child, depth + 1)),
-                );
+            let mut child = doc.last_child(id);
+            while let Some(cid) = child {
+                child = doc.prev_sibling(cid);
+                stack.push(cid);
             }
+            stack.extend(doc.attached_shadow_root_id(id));
         }
         drop(handles);
         drop(doc);

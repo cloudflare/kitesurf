@@ -3623,6 +3623,40 @@ impl Document {
         self.mutate_attr(node, &local, ns, prefix, custom_ns, AttrOp::Set(value))
     }
 
+    /// True when `node`'s payload already carries this exact attribute value.
+    fn attr_value_unchanged(
+        &self,
+        idx: u32,
+        local: &LocalName,
+        ns: NamespaceId,
+        prefix: Option<&Prefix>,
+        custom_ns: Option<&Namespace>,
+        value: &str,
+    ) -> bool {
+        let Some(el) = self.elements.get(idx) else {
+            return false;
+        };
+        let start = el.attr_start as usize;
+        let len = el.attr_len() as usize;
+        for rel in 0..len {
+            let slot = (start + rel) as u32;
+            let attr = &self.attr_pool.attrs[start + rel];
+            if &attr.local != local || attr.ns != ns {
+                continue;
+            }
+            if ns == NamespaceId::Custom && self.attr_pool.custom_attr_ns(slot) != custom_ns {
+                continue;
+            }
+            let same_prefix = if self.attr_pool.prefixes.is_empty() {
+                prefix.is_none()
+            } else {
+                self.attr_pool.prefixes.get(&slot) == prefix
+            };
+            return same_prefix && self.strings.get(attr.value) == value;
+        }
+        false
+    }
+
     /// Set or remove one attribute and sync every piece of derived element state.
     fn mutate_attr(
         &mut self,
@@ -3638,32 +3672,10 @@ impl Document {
         };
         if let AttrOp::Set(value) = op {
             let is_style = ns == NamespaceId::None && local == &local_name!("style");
-            if !is_style {
-                if let Some(el) = self.elements.get(idx) {
-                    let start = el.attr_start as usize;
-                    let len = el.attr_len() as usize;
-                    for rel in 0..len {
-                        let slot = (start + rel) as u32;
-                        let attr = &self.attr_pool.attrs[start + rel];
-                        if &attr.local != local || attr.ns != ns {
-                            continue;
-                        }
-                        if ns == NamespaceId::Custom
-                            && self.attr_pool.custom_attr_ns(slot) != custom_ns
-                        {
-                            continue;
-                        }
-                        let same_prefix = if self.attr_pool.prefixes.is_empty() {
-                            prefix.is_none()
-                        } else {
-                            self.attr_pool.prefixes.get(&slot) == prefix.as_ref()
-                        };
-                        if same_prefix && self.strings.get(attr.value) == value {
-                            return SetAttrOutcome::Unchanged;
-                        }
-                        break;
-                    }
-                }
+            if !is_style
+                && self.attr_value_unchanged(idx, local, ns, prefix.as_ref(), custom_ns, value)
+            {
+                return SetAttrOutcome::Unchanged;
             }
         }
         let added = matches!(op, AttrOp::Set(_));
@@ -4699,29 +4711,6 @@ impl Document {
         self.edit_fragment_index(key, |index, doc| {
             index.remove(name, node, &|entry| doc.fragment_name(key, entry));
         });
-    }
-
-    fn index_remove_current(&mut self, key: FragmentKey, node: NodeId) {
-        let Some(rare) = self.rare_doc.as_mut() else {
-            return;
-        };
-        let mut index = std::mem::take(rare.fragment_index_mut(key));
-        let url_dirty = if let Some(name) = self.fragment_name(key, node) {
-            if !name.is_empty() {
-                index.remove(name, node, &|entry| self.fragment_name(key, entry));
-                self.rare_doc
-                    .as_deref()
-                    .is_some_and(|rare| rare.url_fragment_names.iter().any(|own| own == name))
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if let Some(rare) = self.rare_doc.as_mut() {
-            *rare.fragment_index_mut(key) = index;
-            rare.url_target_dirty |= url_dirty;
-        }
     }
 
     /// Run `edit` on the index for `key`, taken out so it can read the document's attributes.
@@ -9736,17 +9725,11 @@ fn option_is_selected(doc: &Document, option: NodeId) -> bool {
 }
 
 pub(crate) fn control_disabled_by_ancestor(doc: &Document, node: NodeId) -> bool {
-    const MAX_WALK: usize = 256;
     let is_option = doc
         .element(node)
         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "option");
     let mut current = doc.links(node).and_then(|links| links.parent);
-    let mut depth = 0;
     while let Some(id) = current {
-        if depth >= MAX_WALK {
-            break;
-        }
-        depth += 1;
         if let Some(el) = doc.element(id) {
             if el.ns.is_html() {
                 let name: &str = &el.local_name;
@@ -11239,6 +11222,34 @@ mod tests {
             .expect("span")
             .state()
             .contains(ElementState::READONLY));
+    }
+
+    #[test]
+    fn fieldset_disabled_reaches_deep_descendant() {
+        use stylo_dom::ElementState;
+        let mut doc = Document::new();
+        let fieldset = doc.create_element(LocalName::from("fieldset"), NamespaceId::Html, None);
+        let input = doc.create_element(LocalName::from("input"), NamespaceId::Html, None);
+        doc.append_child(doc.root(), fieldset);
+        let mut parent = fieldset;
+        for _ in 0..300 {
+            let div = doc.create_element(LocalName::from("div"), NamespaceId::Html, None);
+            doc.append_child(parent, div);
+            parent = div;
+        }
+        doc.append_child(parent, input);
+        doc.set_attr(
+            fieldset,
+            LocalName::from("disabled"),
+            NamespaceId::None,
+            None,
+            "",
+        );
+        assert!(doc
+            .element(input)
+            .expect("input")
+            .state()
+            .contains(ElementState::DISABLED));
     }
 
     #[test]

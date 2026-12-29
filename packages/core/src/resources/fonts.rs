@@ -345,7 +345,7 @@ fn fallback_families() -> Vec<String> {
         {
             push_family_unique(&mut families, name);
         }
-        // The monospace face also has symbols and fullwidth marks, but at the widths of its own grid.
+        // The monospace face also has symbols and fullwidth marks, at its own grid widths.
         if let Some(name) = s.wave_mono_family.borrow().as_deref() {
             push_family_unique(&mut families, name);
         }

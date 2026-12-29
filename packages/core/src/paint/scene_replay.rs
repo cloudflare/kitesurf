@@ -112,7 +112,7 @@ fn magic_hex(bytes: &[u8]) -> String {
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn mark_broken(keys: &mut std::collections::HashSet<u64>, key: u64) -> (bool, bool) {
-    let mut changed = keys.len() >= MAX_BROKEN_RESOURCE_KEYS;
+    let changed = keys.len() >= MAX_BROKEN_RESOURCE_KEYS;
     if changed {
         keys.clear();
     }
@@ -1034,6 +1034,8 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     aliased: bool,
     /// `on_rect_clip` marked the next clip or mask layer's clip as a rectangle.
     rect_clip: bool,
+    /// `on_even_odd_clip` marked the next layer, clip or mask layer as even-odd.
+    even_odd_clip: bool,
     /// The scene carries a CSS filter; rect clips stay layers so filter outputs stay clipped.
     has_filter: bool,
     /// CSS filter chain from `on_layer_filter` for the next `on_push_layer`, reused per layer.
@@ -1159,6 +1161,14 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         }
     }
 
+    fn take_fill(&mut self) -> Fill {
+        if std::mem::take(&mut self.even_odd_clip) {
+            Fill::EvenOdd
+        } else {
+            Fill::NonZero
+        }
+    }
+
     fn ensure_gradient(&mut self, g: &scene_decode::DecodedGradient) {
         let matches = self.gradient_cache.as_ref().is_some_and(|entry| {
             Arc::ptr_eq(&entry.stops, &g.stops)
@@ -1245,6 +1255,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         transform: DecodedTransform,
         clip_path: &[DecodedPathEl],
     ) {
+        let fill = self.take_fill();
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
         fill_bez_path(&mut self.path_buf, clip_path);
         // anyrender's filter graph needs the painted content's bounds to size its filter
@@ -1264,9 +1275,8 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         } else {
             None
         };
-        // The wire carries no clip fill rule (see RecordingScene::push_layer).
         self.scene.push_layer(
-            Fill::NonZero,
+            fill,
             blend,
             alpha,
             affine(transform),
@@ -1278,16 +1288,18 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     }
 
     fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
+        let fill = self.take_fill();
         self.next_clip += 1;
         // Axis-aligned rects arrive via `on_push_clip_rect`; a stray rect marker must not leak.
         self.rect_clip = false;
         fill_bez_path(&mut self.path_buf, clip_path);
         self.scene
-            .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
+            .push_clip_layer(fill, affine(transform), &self.path_buf);
         self.open_clip_paths.push(false);
     }
 
     fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
+        let fill = self.take_fill();
         let clip = self.next_clip;
         self.next_clip += 1;
         let needs_layer = self
@@ -1302,15 +1314,13 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             rect[3] as f64,
         );
         if std::mem::take(&mut self.rect_clip) && !self.has_filter {
-            self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &r);
+            self.scene.push_clip_layer(fill, affine(transform), &r);
             self.open_clip_paths.push(false);
             return;
         }
         let as_path = !needs_layer && is_whole_pixel_rect_coords(transform, rect);
         if as_path {
-            self.scene
-                .push_clip_path(Fill::NonZero, affine(transform), &r);
+            self.scene.push_clip_path(fill, affine(transform), &r);
         } else {
             // Pass a BezPath so anyrender_vello_cpu isolates a real layer for filtered or
             // non-SourceOver clips instead of collapsing to `push_clip_rect`.
@@ -1321,7 +1331,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             self.path_buf.line_to(Point::new(r.x0, r.y1));
             self.path_buf.close_path();
             self.scene
-                .push_clip_layer(Fill::NonZero, affine(transform), &self.path_buf);
+                .push_clip_layer(fill, affine(transform), &self.path_buf);
         }
         self.open_clip_paths.push(as_path);
     }
@@ -1332,6 +1342,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         transform: DecodedTransform,
         clip_path: &[DecodedPathEl],
     ) {
+        let fill = self.take_fill();
         let mode = match mode {
             DecodedMaskMode::Alpha => MaskMode::Alpha,
             DecodedMaskMode::Luminance => MaskMode::Luminance,
@@ -1340,10 +1351,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         if std::mem::take(&mut self.rect_clip) {
             let rect = self.path_buf.bounding_box();
             self.scene
-                .push_mask_layer(Fill::NonZero, mode, affine(transform), &rect);
+                .push_mask_layer(fill, mode, affine(transform), &rect);
         } else {
             self.scene
-                .push_mask_layer(Fill::NonZero, mode, affine(transform), &self.path_buf);
+                .push_mask_layer(fill, mode, affine(transform), &self.path_buf);
         }
         self.open_clip_paths.push(false);
     }
@@ -1354,6 +1365,10 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
 
     fn on_rect_clip(&mut self) {
         self.rect_clip = true;
+    }
+
+    fn on_even_odd_clip(&mut self) {
+        self.even_odd_clip = true;
     }
 
     fn on_pop_layer(&mut self) {
@@ -1673,6 +1688,7 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
         glyph_text_pending: false,
         aliased: false,
         rect_clip: false,
+        even_odd_clip: false,
         has_filter: composition.has_filter,
         pending_filter: Vec::new(),
         pending_filter_set: false,

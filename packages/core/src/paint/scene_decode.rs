@@ -18,10 +18,11 @@ use crate::paint::scene_record::{
     PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3,
     PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
     RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED,
-    TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT,
-    TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER,
-    TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL,
-    TXFORM_IDENTITY, TXFORM_SAME_AS_PREV, TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
+    TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_EVEN_ODD_CLIP, TAG_FILL, TAG_GLYPH_RUN,
+    TAG_GLYPH_RUN_COMPACT, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER,
+    TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER, TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META,
+    TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY, TXFORM_SAME_AS_PREV,
+    TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
 };
 
 /// Error returned when a KSC0 scene stream cannot be decoded.
@@ -742,6 +743,8 @@ pub trait SceneVisitor {
     fn on_aliased(&mut self) {}
     /// The clip of the next clip or mask layer is a rectangle.
     fn on_rect_clip(&mut self) {}
+    /// The next layer, clip or mask layer clips with the even-odd fill rule.
+    fn on_even_odd_clip(&mut self) {}
     #[allow(
         clippy::too_many_arguments,
         reason = "KSC0 TextRun fields stay separate and ordered in this visitor callback."
@@ -1202,6 +1205,7 @@ fn decode_op_stream(
             }
             TAG_ALIASED => visitor.on_aliased(),
             TAG_RECT_CLIP => visitor.on_rect_clip(),
+            TAG_EVEN_ODD_CLIP => visitor.on_even_odd_clip(),
             TAG_PART => {
                 let marker_offset = cur.pos;
                 match cur.read_u8()? {
@@ -1942,7 +1946,7 @@ where
                     let _ = cur.read_transform()?;
                     cur.skip(69)?;
                 }
-                TAG_ALIASED | TAG_RECT_CLIP => {}
+                TAG_ALIASED | TAG_RECT_CLIP | TAG_EVEN_ODD_CLIP => {}
                 TAG_PART => {
                     let marker_offset = cur.pos;
                     match cur.read_u8()? {

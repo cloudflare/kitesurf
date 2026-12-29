@@ -25,7 +25,6 @@ use crate::layout::scroll::{
 use crate::wave_doc::WaveDoc;
 use crate::{DomHandle, LayoutMode};
 
-const MAX_ANCESTOR_DEPTH: usize = 10_000;
 /// Bound on `clip-path: url()` reference nesting so cyclic references cannot run away.
 const MAX_CLIP_DEPTH: u32 = 8;
 
@@ -71,7 +70,7 @@ fn is_slot_element(doc: &Document, node: NodeId) -> bool {
 }
 
 fn resolve_element(doc: &Document, mut id: NodeId, flat_tree_text: bool) -> Option<NodeId> {
-    for _ in 0..MAX_ANCESTOR_DEPTH {
+    loop {
         let links = doc.links(id)?;
         match links.kind {
             NodeKind::Element => {
@@ -94,7 +93,6 @@ fn resolve_element(doc: &Document, mut id: NodeId, flat_tree_text: bool) -> Opti
             _ => return None,
         }
     }
-    None
 }
 
 fn is_hit_test_transparent(doc: &Document, node: NodeId) -> bool {
@@ -578,15 +576,7 @@ fn node_clip_excludes(doc: &WaveDoc, id: NodeId, x: f32, y: f32) -> bool {
 
 fn clip_excludes_hit(doc: &WaveDoc, node: NodeId, x: f32, y: f32) -> bool {
     let mut current = Some(node);
-    let mut previous = None;
-    for _ in 0..=MAX_ANCESTOR_DEPTH {
-        let Some(id) = current else {
-            return false;
-        };
-        if previous == Some(id) {
-            return false;
-        }
-        previous = Some(id);
+    while let Some(id) = current {
         if doc.dom.element(id).is_some() && node_clip_excludes(doc, id, x, y) {
             return true;
         }
@@ -604,7 +594,7 @@ pub(crate) fn form_control_caret(
     viewport: PhysicalPoint,
 ) -> Option<(NodeId, usize)> {
     let mut current = Some(top_hit_node(doc, x, y)?);
-    for _ in 0..MAX_ANCESTOR_DEPTH {
+    loop {
         let id = current?;
         let offset = doc.layout.with_view(&doc.dom, |view| {
             view.field_offset_at(&doc.dom, id, viewport)
@@ -614,7 +604,6 @@ pub(crate) fn form_control_caret(
         }
         current = flat_tree_parent(&doc.dom, id);
     }
-    None
 }
 
 /// Give the text under a point its lines if it has none. A click can come right after a scroll or

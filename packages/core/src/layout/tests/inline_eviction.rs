@@ -252,7 +252,6 @@ fn rebuilt_sideways_lr_margin_spacer_matches_live_layout() {
     let evict = setup_with(html, Some(2.0));
     assert!(is_evicted(&evict, "p"), "the far paragraph starts evicted");
     let keep_p = keep.query_selector("#p").expect("selector parses") as u32;
-    let evict_p = evict.query_selector("#p").expect("selector parses") as u32;
     let keep_span = keep.query_selector("#p span").expect("selector parses") as u32;
     let evict_span = evict.query_selector("#p span").expect("selector parses") as u32;
     let keep_rect = keep.test_get_inline_aware_rect(keep_span);
