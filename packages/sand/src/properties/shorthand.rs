@@ -2440,6 +2440,9 @@ fn layer_step<'a>(
 ) -> Option<usize> {
     let tok = toks[i];
     if tok == "/" {
+        if i == 0 || !is_pos_token(toks[i - 1], limits) {
+            return None;
+        }
         return layer_take_size(parts, kind, toks, i, limits);
     }
     if kind == LayerKind::Mask {
@@ -4072,6 +4075,9 @@ mod tests {
                 "initial"
             ]
         );
+        assert!(expanded(Background, "black 0 url(https://example.invalid/) / cover").is_empty());
+        assert!(!expanded(Background, "black 0 / cover url(a)").is_empty());
+        assert!(!expanded(Background, "black url(a) 0 / cover").is_empty());
         assert_eq!(
             values(Background, "url(a.png) calc(50% - 10px) / cover"),
             [
