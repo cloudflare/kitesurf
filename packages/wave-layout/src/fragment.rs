@@ -2295,9 +2295,15 @@ impl FragmentTree {
                 self.fragments.free(id.index());
             }
         }
-        self.rare.truncate(mark.rare);
-        self.rare_index
-            .retain(|_, entry| (entry.slot as usize) < mark.rare);
+        // Trials are undone often, so this looks only at the records that go. An entry that stays
+        // behind for one is harmless, as a match compares records.
+        for rare in self.rare.drain(mark.rare.min(self.rare.len())..) {
+            let hash = rare_hash(&rare);
+            let entry = self.rare_index.get(&hash);
+            if entry.is_some_and(|entry| entry.slot as usize >= mark.rare) {
+                self.rare_index.remove(&hash);
+            }
+        }
         self.rare_changed = self
             .rare_changed
             .filter(|&(slot, _)| (slot as usize) < mark.rare);
