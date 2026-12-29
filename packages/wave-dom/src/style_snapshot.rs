@@ -18,7 +18,9 @@ use style::values::AtomIdent;
 use stylo_dom::ElementState;
 
 use crate::stylo_bridge::with_doc;
-use crate::{Document, NamespaceId, NodeId, NodeKind, NODE_HANDLED_SNAPSHOT, NODE_HAS_SNAPSHOT};
+use crate::{
+    Document, NamespaceId, NodeId, NodeKind, EL_IS_LINK, NODE_HANDLED_SNAPSHOT, NODE_HAS_SNAPSHOT,
+};
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -238,7 +240,39 @@ impl Document {
         {
             return false;
         }
-        self.record_snapshot(node, changed)
+        self.record_snapshot(node, changed, changed.is_some())
+    }
+
+    fn attribute_snapshot_needs_attrs(&self, local: &LocalName, ns: NamespaceId) -> bool {
+        if ns != NamespaceId::None {
+            return true;
+        }
+        if matches!(&**local, "id" | "class" | "style" | "part" | "slot") {
+            return true;
+        }
+        self.has_attribute_selector(local)
+    }
+
+    /// Whether a changed attribute can change an element state bit that selectors read.
+    fn attribute_may_change_state(&self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        if ns != NamespaceId::None {
+            return false;
+        }
+        let Some(el) = self.element(node) else {
+            return false;
+        };
+        if local == &local_name!("contenteditable") {
+            return true;
+        }
+        if local == &local_name!("href") {
+            let is_link = (el.ns().is_html()
+                && matches!(&**self.tag_name(el), "a" | "area" | "link"))
+                || (el.ns().is_svg() && &**self.tag_name(el) == "a");
+            if is_link || el.flags & EL_IS_LINK != 0 {
+                return true;
+            }
+        }
+        crate::tag_has_state_work(&self.attr_pool, el)
     }
 
     /// Snapshot `node` before an attribute write. Unchanged writes record nothing.
@@ -265,10 +299,21 @@ impl Document {
         if fallback.is_some() {
             return false;
         }
-        self.record_snapshot(node, Some(local))
+        if self.attribute_snapshot_needs_attrs(local, ns) {
+            return self.record_snapshot(node, Some(local), true);
+        }
+        if self.attribute_may_change_state(node, local, ns) {
+            return self.record_snapshot(node, None, false);
+        }
+        true
     }
 
-    fn record_snapshot(&mut self, node: NodeId, changed: Option<&LocalName>) -> bool {
+    fn record_snapshot(
+        &mut self,
+        node: NodeId,
+        changed: Option<&LocalName>,
+        capture_attrs: bool,
+    ) -> bool {
         let Some(element) = self.element(node) else {
             return false;
         };
@@ -279,7 +324,7 @@ impl Document {
             .as_ref()
             .and_then(|map| (***map).get(&opaque))
             .map(|snap| snap.attrs.is_some());
-        let needs_attrs = changed.is_some() && existing_attrs != Some(true);
+        let needs_attrs = capture_attrs && changed.is_some() && existing_attrs != Some(true);
         let attrs = needs_attrs.then(|| self.capture_attrs(node));
         let changed_local = changed.map(|local| style::LocalName::cast(local).clone());
 

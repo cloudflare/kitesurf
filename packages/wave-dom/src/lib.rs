@@ -3261,10 +3261,26 @@ impl Document {
         Some(self.text_buf.get(span))
     }
 
-    fn store_text(&mut self, node: NodeId, text: &str, old_span: Option<TextSpan>) -> bool {
+    fn store_text(
+        &mut self,
+        node: NodeId,
+        text: &str,
+        old_span: Option<TextSpan>,
+        in_place: bool,
+    ) -> bool {
         let new_span = if text.len() > 7 {
             Some(match old_span {
-                Some(span) => self.text_buf.replace(span, text),
+                Some(span) => {
+                    let overwritten = if in_place {
+                        self.text_buf.overwrite_in_place(span, text)
+                    } else {
+                        None
+                    };
+                    match overwritten {
+                        Some(span) => span,
+                        None => self.text_buf.replace(span, text),
+                    }
+                }
                 None => self.text_buf.push(text),
             })
         } else {
@@ -3293,18 +3309,21 @@ impl Document {
         let parent = links.parent;
         let is_comment = links.kind == NodeKind::Comment;
         let old_span = links.text_span();
-        let (old_is_empty, keeps_boxes) = if let Some(inline) = links.inline_text() {
-            let keeps_boxes = is_comment || (always_makes_box(inline) && always_makes_box(text));
-            (inline.is_empty(), keeps_boxes)
+        let old_text = if let Some(inline) = links.inline_text() {
+            inline
         } else if let Some(span) = old_span {
-            let old_text = self.text_buf.get(span);
-            let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
-            (old_text.is_empty(), keeps_boxes)
+            self.text_buf.get(span)
         } else {
             return false;
         };
+        if old_text == text {
+            return true;
+        }
+        let old_is_empty = old_text.is_empty();
+        let keeps_boxes = is_comment || (always_makes_box(old_text) && always_makes_box(text));
         let new_is_empty = text.is_empty();
-        if !self.store_text(node, text, old_span) {
+        let in_place = parent.is_none_or(|parent| !is_style_element(self, parent));
+        if !self.store_text(node, text, old_span, in_place) {
             return false;
         }
         if old_is_empty == new_is_empty && self.changes_only_a_sheet(node) {
@@ -3705,9 +3724,8 @@ impl Document {
             AttrOp::Remove { exact_custom } => exact_custom,
         };
         let fragment_key = self.fragment_key(node, local, ns);
-        let old_name = fragment_key
-            .and_then(|_| self.attr(node, local))
-            .map(str::to_owned);
+        let old_name =
+            fragment_key.and_then(|_| self.attr_value_id(idx, local, ns, custom_ns, exact_custom));
         let had_attr = self
             .element(node)
             .is_some_and(|el| el.has_attr(&self.attr_pool, local));
@@ -3875,8 +3893,8 @@ impl Document {
             self.update_style_element(node);
         }
         if let Some(key) = fragment_key {
-            if let Some(old) = old_name.as_deref() {
-                self.index_remove_name(key, node, old);
+            if let Some(old) = old_name {
+                self.index_remove_interned_name(key, node, old);
             }
             if let Some(value) = new_value {
                 self.index_add_name(key, node, value);
@@ -4717,15 +4735,22 @@ impl Document {
         });
     }
 
-    fn index_remove_name(&mut self, key: FragmentKey, node: NodeId, name: &str) {
-        if name.is_empty() {
-            return;
-        }
+    fn index_remove_interned_name(&mut self, key: FragmentKey, node: NodeId, name: InternedStr) {
+        let affects_target = {
+            let text = self.strings.get(name);
+            if text.is_empty() {
+                return;
+            }
+            self.rare_doc
+                .as_deref()
+                .is_some_and(|rare| rare.url_fragment_names.iter().any(|own| own == text))
+        };
         let Some(rare) = self.rare_doc.as_mut() else {
             return;
         };
-        rare.note_fragment_name_change(name);
+        rare.url_target_dirty |= affects_target;
         self.edit_fragment_index(key, |index, doc| {
+            let name = doc.strings.get(name);
             index.remove(name, node, &|entry| doc.fragment_name(key, entry));
         });
     }
@@ -7967,9 +7992,16 @@ impl Document {
             let key = (u64::from(span.chunk) << 48)
                 | (u64::from(span.offset) << 32)
                 | u64::from(span.len);
-            let new_span = *remapped
-                .entry(key)
-                .or_insert_with(|| new_text.compact_from(&old_text, span));
+            let new_span = match remapped.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let shared = *entry.get();
+                    new_text.mark_shared(shared);
+                    shared
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(new_text.compact_from(&old_text, span))
+                }
+            };
             if has_written {
                 moved.insert(span, new_span);
             }
@@ -8667,7 +8699,9 @@ impl Document {
             copy.data = links.data;
             copy.flags.set(copy.flags.get() | NODE_INLINE_TEXT);
         } else {
-            copy.set_text_span(links.text_span()?);
+            let span = links.text_span()?;
+            self.text_buf.mark_shared(span);
+            copy.set_text_span(span);
         }
         Some(self.alloc_node(copy))
     }
@@ -9402,11 +9436,16 @@ impl Document {
                         self.strings.forget_deferred(attr.value);
                     }
                     let html = el.ns().is_html();
-                    let id_value = el.id_str(&self.attr_pool, &self.strings).map(str::to_owned);
+                    let id_value = el.id_value(&self.attr_pool);
                     let anchor_name = (html && &**self.tag_name(&el) == "a")
-                        .then(|| el.attr(&self.attr_pool, &self.strings, &local_name!("name")))
-                        .flatten()
-                        .map(str::to_owned);
+                        .then(|| {
+                            el.attr_interned(
+                                &self.attr_pool,
+                                &local_name!("name"),
+                                NamespaceId::None,
+                            )
+                        })
+                        .flatten();
                     let had_contenteditable =
                         html && el.has_attr(&self.attr_pool, &local_name!("contenteditable"));
                     let was_base = html && &**self.tag_name(&el) == "base";
@@ -9415,7 +9454,6 @@ impl Document {
                     let was_disabled_container = html
                         && matches!(&**self.tag_name(&el), "fieldset" | "optgroup")
                         && el.has_attr(&self.attr_pool, &local_name!("disabled"));
-                    &&el.has_attr(&self.attr_pool, &local_name!("disabled"));
                     if let Some(rare) = self.rare_doc.as_mut() {
                         rare.dynamic_state.remove(&node);
                         rare.dirty_controls.remove(&node);
@@ -9463,10 +9501,10 @@ impl Document {
                         }
                     }
                     if let Some(id) = id_value {
-                        self.index_remove_name(FragmentKey::Id, node, &id);
+                        self.index_remove_interned_name(FragmentKey::Id, node, id);
                     }
                     if let Some(name) = anchor_name {
-                        self.index_remove_name(FragmentKey::AnchorName, node, &name);
+                        self.index_remove_interned_name(FragmentKey::AnchorName, node, name);
                     }
                     if was_style {
                         self.bump_style_text_epoch();
@@ -13691,5 +13729,96 @@ a:link { color: rgb(2, 3, 4); }
                 .map_or(0, |rare| rare.contenteditable_attr_count),
             0
         );
+    }
+
+    #[test]
+    fn equal_attribute_write_leaves_no_damage() {
+        let mut doc = Document::from_html("<!doctype html><div id=d data-k=1></div>");
+        let div = doc.get_element_by_id("d").expect("div");
+        doc.resolve_styles();
+        doc.take_damage();
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local_name!("data-k"),
+                NamespaceId::None,
+                None,
+                None,
+                "1",
+            ),
+            SetAttrOutcome::Unchanged
+        );
+        assert!(doc.damage().is_empty());
+        assert_eq!(doc.links(div).expect("links").flags() & NODE_STYLE_DIRTY, 0);
+        assert!(doc.set_attr(
+            div,
+            local_name!("style"),
+            NamespaceId::None,
+            None,
+            "color: red"
+        ));
+        doc.take_damage();
+        assert_eq!(
+            doc.set_attr_outcome(
+                div,
+                local_name!("style"),
+                NamespaceId::None,
+                None,
+                None,
+                "color: red",
+            ),
+            SetAttrOutcome::Changed
+        );
+        assert!(doc.damage().contains(Damage::STYLE));
+    }
+
+    #[test]
+    fn changed_attribute_restyles_through_a_late_selector() {
+        let mut doc = Document::from_html("<!doctype html><div id=d></div>");
+        let div = doc.get_element_by_id("d").expect("div");
+        doc.resolve_styles();
+        assert!(doc.set_attr(div, local_name!("data-k"), NamespaceId::None, None, "1"));
+        doc.resolve_styles();
+        let default = computed_color(&doc, div);
+        doc.add_author_stylesheet("[data-k=\"1\"] { color: rgb(1, 2, 3) }");
+        doc.resolve_styles();
+        let matched = style::color::AbsoluteColor::srgb_legacy(1, 2, 3, 1.0);
+        assert_ne!(default, matched);
+        assert_eq!(computed_color(&doc, div), matched);
+        assert!(doc.set_attr(div, local_name!("data-k"), NamespaceId::None, None, "2"));
+        doc.resolve_styles();
+        assert_eq!(computed_color(&doc, div), default);
+        assert!(doc.set_attr(div, local_name!("data-k"), NamespaceId::None, None, "1"));
+        doc.resolve_styles();
+        assert_eq!(computed_color(&doc, div), matched);
+    }
+
+    #[test]
+    fn changed_id_leaves_the_old_id_unindexed() {
+        let mut doc = Document::from_html("<!doctype html><div id=old></div>");
+        let div = doc.get_element_by_id("old").expect("div");
+        assert!(doc.set_attr(div, local_name!("id"), NamespaceId::None, None, "new"));
+        assert_eq!(doc.get_element_by_id("old"), None);
+        assert_eq!(doc.get_element_by_id("new"), Some(div));
+        assert!(doc.remove_attr(div, &local_name!("id"), NamespaceId::None));
+        assert_eq!(doc.get_element_by_id("new"), None);
+    }
+
+    #[test]
+    fn set_text_equal_text_keeps_damage_and_shares_stay_intact() {
+        let mut doc = Document::from_html("<!doctype html><div id=d>héllo wörld</div>");
+        let div = doc.get_element_by_id("d").expect("div");
+        let text = doc.child_at(div, 0).expect("text");
+        doc.resolve_styles();
+        doc.take_damage();
+        assert!(doc.set_text(text, "héllo wörld"));
+        assert!(doc.damage().is_empty());
+        let clone = doc.deep_clone_node(text);
+        assert!(doc.set_text(text, "héllo wö"));
+        assert_eq!(doc.text(text), Some("héllo wö"));
+        assert_eq!(doc.text(clone), Some("héllo wörld"));
+        assert!(doc.set_text(clone, "a much longer replacement"));
+        assert_eq!(doc.text(clone), Some("a much longer replacement"));
+        assert_eq!(doc.text(text), Some("héllo wö"));
     }
 }

@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHasher, FxHashSet};
 
 use crate::inline_style::DeferredText;
 
@@ -60,6 +60,8 @@ pub struct TextBuffer {
     frozen: FxHashMap<u16, Arc<str>>,
     // Order by length first so unique sizes need no scan of the sheet text.
     sheets: std::collections::BTreeSet<(usize, Arc<str>)>,
+    // Spans copied into another node or shared by compaction, which in-place edits must not touch.
+    shared: FxHashSet<TextSpan>,
 }
 
 impl TextBuffer {
@@ -185,6 +187,39 @@ impl TextBuffer {
         self.push(new_text)
     }
 
+    /// Note that another node reads `span` too, so in-place edits must not change it.
+    pub(crate) fn mark_shared(&mut self, span: TextSpan) {
+        self.shared.insert(span);
+    }
+
+    /// Overwrite the start of `span` when `text` fits, is unshared and ends on a char boundary.
+    pub fn overwrite_in_place(&mut self, span: TextSpan, text: &str) -> Option<TextSpan> {
+        if text.len() > span.len as usize || self.shared.contains(&span) {
+            return None;
+        }
+        if span.is_empty() {
+            return text.is_empty().then_some(span);
+        }
+        let len = u32::try_from(text.len()).ok()?;
+        let chunk = self.chunks.get_mut(span.chunk as usize)?;
+        let start = span.offset as usize;
+        let end = start.checked_add(span.len as usize)?;
+        let new_end = start.checked_add(text.len())?;
+        if end > chunk.len() || !chunk.is_char_boundary(start) || !chunk.is_char_boundary(new_end) {
+            return None;
+        }
+        let at_tail = end == chunk.len();
+        chunk.replace_range(start..new_end, text);
+        if at_tail {
+            chunk.truncate(new_end);
+        }
+        Some(TextSpan {
+            chunk: span.chunk,
+            offset: span.offset,
+            len,
+        })
+    }
+
     /// Number of allocated chunks.
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -245,6 +280,7 @@ impl TextBuffer {
         self.chunks.clear();
         self.frozen.clear();
         self.sheets.clear();
+        self.shared.clear();
     }
 
     fn append_to_current_chunk(&mut self, text: &str) -> Option<TextSpan> {
@@ -328,11 +364,15 @@ impl TextBuffer {
         let extra_len = u32::try_from(extra.len()).ok()?;
         let len = span.len.checked_add(extra_len)?;
         chunk.push_str(extra);
-        Some(TextSpan {
+        let extended = TextSpan {
             chunk: span.chunk,
             offset: span.offset,
             len,
-        })
+        };
+        if self.shared.contains(&span) {
+            self.shared.insert(extended);
+        }
+        Some(extended)
     }
 
     /// Grow a span that owns its entire chunk past the `u16` offset limit.
@@ -344,11 +384,15 @@ impl TextBuffer {
         let extra_len = u32::try_from(extra.len()).ok()?;
         let len = span.len.checked_add(extra_len)?;
         chunk.push_str(extra);
-        Some(TextSpan {
+        let extended = TextSpan {
             chunk: span.chunk,
             offset: 0,
             len,
-        })
+        };
+        if self.shared.contains(&span) {
+            self.shared.insert(extended);
+        }
+        Some(extended)
     }
 
     fn copy_join(&mut self, span: TextSpan, extra: &str) -> TextSpan {
@@ -1203,5 +1247,47 @@ mod tests {
         assert_eq!(match_byte(&ctrl, 12, 0x05), (1 << 2) | (1 << 6));
         assert_eq!(match_byte(&ctrl, 0, 0x05), (1 << 2) | (1 << 14));
         assert_eq!(match_byte(&ctrl, 12, EMPTY), 0xFFBB);
+    }
+
+    #[test]
+    fn overwrite_in_place_reuses_a_fitting_prefix() {
+        let mut buffer = TextBuffer::new();
+        let first = buffer.push("hello world");
+        let second = buffer.push("tail");
+        let replaced = buffer.overwrite_in_place(first, "hi").expect("fits");
+        assert_eq!(replaced.chunk, first.chunk);
+        assert_eq!(replaced.offset, first.offset);
+        assert_eq!(buffer.get(replaced), "hi");
+        assert_eq!(buffer.get(second), "tail");
+        assert!(buffer.overwrite_in_place(replaced, "too long").is_none());
+        let tail = buffer.push("end");
+        let shortened = buffer.overwrite_in_place(tail, "x").expect("fits");
+        assert_eq!(buffer.get(shortened), "x");
+        assert_eq!(buffer.total_bytes(), 16);
+        let extended = buffer.append_in_place(shortened, "yz");
+        assert_eq!(buffer.get(extended), "xyz");
+        assert_eq!(buffer.get(second), "tail");
+        assert_eq!(buffer.total_bytes(), 18);
+    }
+
+    #[test]
+    fn overwrite_in_place_handles_equal_multibyte_and_shared_text() {
+        let mut buffer = TextBuffer::new();
+        let span = buffer.push("héllo wörld");
+        let same = buffer
+            .overwrite_in_place(span, "héllo wörld")
+            .expect("equal");
+        assert_eq!(same, span);
+        assert_eq!(buffer.get(same), "héllo wörld");
+        let shorter = buffer.overwrite_in_place(span, "héllo").expect("multibyte");
+        assert_eq!(buffer.get(shorter), "héllo");
+        let shared = buffer.push("shared text");
+        buffer.mark_shared(shared);
+        assert!(buffer.overwrite_in_place(shared, "short").is_none());
+        assert_eq!(buffer.get(shared), "shared text");
+        let grown = buffer.append_in_place(shared, "!");
+        assert!(buffer.overwrite_in_place(grown, "x").is_none());
+        assert_eq!(buffer.get(shared), "shared text");
+        assert_eq!(buffer.get(grown), "shared text!");
     }
 }

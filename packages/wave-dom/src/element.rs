@@ -1115,6 +1115,19 @@ impl ElementData {
             .map(|attr| interner.get(attr.value))
     }
 
+    /// Interned value of the attribute matching `local` and `ns`.
+    pub(crate) fn attr_interned(
+        &self,
+        pool: &AttrPool,
+        local: &LocalName,
+        ns: NamespaceId,
+    ) -> Option<InternedStr> {
+        pool.attrs(self)
+            .iter()
+            .find(|attr| pool.names.name(attr.name) == local && attr.name.ns() == ns)
+            .map(|attr| attr.value)
+    }
+
     /// Whether a no-namespace attribute named `local` exists.
     pub fn has_attr(&self, pool: &AttrPool, local: &LocalName) -> bool {
         pool.attrs(self)
