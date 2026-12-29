@@ -1312,6 +1312,12 @@ pub(crate) fn property_table() -> &'static [PropertyMeta] {
     &PROPERTY_TABLE
 }
 
+/// All shorthand ids, in table order.
+#[cfg(test)]
+pub(crate) fn shorthand_table() -> &'static [ShorthandId] {
+    &SHORTHAND_VALUES
+}
+
 /// Metadata for a longhand property id.
 pub fn property_meta(id: PropertyId) -> &'static PropertyMeta {
     if id == Custom {

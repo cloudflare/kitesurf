@@ -4868,6 +4868,9 @@ fn fnv_pair(name: &str, value: &str) -> u64 {
 mod restyle_tests;
 
 #[cfg(test)]
+mod attr_url_tests;
+
+#[cfg(test)]
 mod nesting_tests;
 
 #[cfg(test)]
