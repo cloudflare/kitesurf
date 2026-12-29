@@ -92,32 +92,42 @@ impl CascadeKey {
         let scope_proximity = (u16::MAX - scope_hops) as u128;
         let specificity = (specificity.0 & 0x3fff_ffff) as u128;
         Self(
-            (origin_band << 94)
-                | (layer_key << 78)
-                | (specificity << 48)
-                | (scope_proximity << 32)
+            (origin_band << 125)
+                | (layer_key << 109)
+                | (specificity << 79)
+                | (scope_proximity << 63)
                 | source_order as u128,
         )
     }
 
     #[inline]
+    pub const fn with_sheet_rank(self, sheet_rank: u32) -> Self {
+        Self(self.0 | ((sheet_rank & 0x7fff_ffff) as u128) << 32)
+    }
+
+    #[inline]
     pub const fn origin_band(self) -> u8 {
-        ((self.0 >> 94) & 0x7) as u8
+        ((self.0 >> 125) & 0x7) as u8
     }
 
     #[inline]
     pub const fn layer_key(self) -> u16 {
-        ((self.0 >> 78) & 0xffff) as u16
+        ((self.0 >> 109) & 0xffff) as u16
     }
 
     #[inline]
     pub const fn scope_proximity(self) -> u16 {
-        ((self.0 >> 32) & 0xffff) as u16
+        ((self.0 >> 63) & 0xffff) as u16
     }
 
     #[inline]
     pub const fn specificity(self) -> u32 {
-        ((self.0 >> 48) & 0x3fff_ffff) as u32
+        ((self.0 >> 79) & 0x3fff_ffff) as u32
+    }
+
+    #[inline]
+    pub const fn sheet_rank(self) -> u32 {
+        ((self.0 >> 32) & 0x7fff_ffff) as u32
     }
 
     #[inline]
@@ -289,7 +299,8 @@ const _: () = assert!(std::mem::size_of::<IndexedRule>() == 56);
 #[derive(Clone, Debug)]
 pub struct RuleMeta {
     pub origin: Origin,
-    pub layer_rank: u16,
+    /// Index of the rule's layer in `RuleIndex::layers`, or `NO_LAYER`.
+    pub layer: u16,
     pub source_order: u32,
     /// Copy of the selector's specificity, so ordering winners does not load the rule.
     pub specificity: Specificity,
@@ -314,7 +325,11 @@ impl RuleMeta {
     const USES_SCOPE: u8 = 1 << 3;
     const MAY_CALL: u8 = 1 << 4;
 
-    /// Lazily compiled declaration span as `(sheet, start, end)`.
+    pub fn sheet_slot(&self) -> u16 {
+        self.raw_decl_sheet
+    }
+
+    /// Lazily compiled declaration span as `(sheet_slot, start, end)`.
     pub(crate) fn raw_decl(&self) -> Option<(u16, u32, u32)> {
         if self.raw_decl_len == 0 {
             return None;
@@ -378,6 +393,7 @@ impl IndexedRule {
         has_content: bool,
         raw: Option<(u16, u32, u32)>,
         container_query_id: u32,
+        sheet_slot: u16,
     ) -> (Self, RuleMeta) {
         let mut flags = 0u8;
         if selector_is_trivial_single(&selector, ctx) {
@@ -389,22 +405,22 @@ impl IndexedRule {
         if ops_refer_to_scope(&selector.ops) {
             flags |= RuleMeta::USES_SCOPE;
         }
-        let (raw_decl_start, raw_decl_len, raw_decl_sheet) = match raw {
-            Some((sheet, start, end)) => (start, end.saturating_sub(start), sheet),
-            None => (0, 0, 0),
+        let (raw_decl_start, raw_decl_len) = match raw {
+            Some((_, start, end)) => (start, end.saturating_sub(start)),
+            None => (0, 0),
         };
         let specificity = selector.specificity;
         let rule = Self { selector };
         let meta = RuleMeta {
             origin: ctx.origin,
-            layer_rank: ctx.layer_rank,
+            layer: ctx.layer,
             source_order: order,
             specificity,
             decl_start: range.0,
             decl_len: range.1,
             raw_decl_start,
             raw_decl_len,
-            raw_decl_sheet,
+            raw_decl_sheet: sheet_slot,
             scope_id: ctx.scope_id.unwrap_or(RuleMeta::NONE),
             container_query_id,
             flags,
@@ -764,6 +780,16 @@ pub struct RuleIndex {
     pub scope_buckets: RuleBuckets,
     /// Side table of `@container` conditions referenced by `RuleMeta::container_query_id`.
     pub(crate) container_queries: Vec<CompiledContainerQuery>,
+    sheets: Vec<SheetState>,
+    sheet_order: Vec<u16>,
+    sheet_ranks: Vec<u32>,
+    scope_sheet: Vec<u16>,
+    container_sheet: Vec<u16>,
+    layers: Vec<LayerNode>,
+    layer_index: FxHashMap<(Origin, Option<u16>, AtomId), u32>,
+    layer_roots: Vec<u32>,
+    source_order: u32,
+    limits: StyleLimits,
     feature_set: OnceCell<RuleFeatureSet>,
     feature_set_enabled: bool,
     /// Token scratch reused while lazily compiling declaration blocks.
@@ -836,6 +862,283 @@ impl RuleIndex {
         for bucket in &mut self.pseudo_buckets {
             bucket.shrink_to_fit();
         }
+    }
+
+    pub fn append_sheet(
+        &mut self,
+        css: &str,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> Option<u16> {
+        self.append_sheet_with(css, origin, owner, media, limits, None)
+    }
+
+    pub fn insert_sheet(
+        &mut self,
+        position: usize,
+        css: &str,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> Option<u16> {
+        let slot = self.new_sheet(origin, owner)?;
+        let pos = position.min(self.sheet_order.len());
+        self.sheet_order.insert(pos, slot);
+        self.parse_into(slot, css, media, limits, None);
+        Some(slot)
+    }
+
+    pub fn remove_sheet(&mut self, slot: u16) -> bool {
+        let Some(sheet) = self.sheets.get_mut(slot as usize) else {
+            return false;
+        };
+        if !sheet.active {
+            return false;
+        }
+        sheet.active = false;
+        self.sheet_order.retain(|&entry| entry != slot);
+        true
+    }
+
+    pub fn append_rules(
+        &mut self,
+        slot: u16,
+        css: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+    ) -> bool {
+        if !self
+            .sheets
+            .get(slot as usize)
+            .is_some_and(|sheet| sheet.active)
+        {
+            return false;
+        }
+        self.parse_into(slot, css, media, limits, None);
+        true
+    }
+
+    pub fn publish(&mut self) {
+        self.publish_with(None);
+    }
+
+    fn new_sheet(&mut self, origin: Origin, owner: Option<NodeId>) -> Option<u16> {
+        let slot = u16::try_from(self.sheets.len()).ok()?;
+        if slot == u16::MAX {
+            return None;
+        }
+        self.sheets.push(SheetState {
+            origin,
+            owner,
+            namespace_decls: Vec::new(),
+            layer_events: Vec::new(),
+            pending_properties: Vec::new(),
+            decl_attr_names: Vec::new(),
+            has_sibling_func: false,
+            active: true,
+        });
+        Some(slot)
+    }
+
+    fn append_sheet_with(
+        &mut self,
+        css: &str,
+        origin: Origin,
+        owner: Option<NodeId>,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        presence: Option<&DocPresence>,
+    ) -> Option<u16> {
+        let slot = self.new_sheet(origin, owner)?;
+        self.sheet_order.push(slot);
+        self.parse_into(slot, css, media, limits, presence);
+        Some(slot)
+    }
+
+    fn parse_into(
+        &mut self,
+        slot: u16,
+        src: &str,
+        media: &dyn MediaEnv,
+        limits: &StyleLimits,
+        presence: Option<&DocPresence>,
+    ) {
+        if u32::try_from(src.len()).is_err() {
+            return;
+        }
+        self.limits = *limits;
+        let mut namespaces = NamespaceMap::default();
+        let (origin, owner) = {
+            let Some(sheet) = self.sheets.get_mut(slot as usize) else {
+                return;
+            };
+            for prelude in scan_leading_namespaces(src, limits) {
+                sheet.namespace_decls.push(prelude.slice(src).to_owned());
+            }
+            for decl in &sheet.namespace_decls {
+                namespaces.declare(decl);
+            }
+            (sheet.origin, sheet.owner)
+        };
+        let mut builder = Builder::new_for(self, media, limits, presence, namespaces, slot);
+        builder.add_sheet(src, owner, origin);
+        builder.end_parse();
+    }
+
+    fn publish_with(&mut self, presence: Option<&DocPresence>) {
+        self.assign_sheet_ranks();
+        self.compact_removed_rules();
+        self.rebuild_layers();
+        self.rebuild_properties();
+        self.reset_derived();
+        self.rebuild_decl_info();
+        let limits = self.limits;
+        let media = crate::dom::DefaultMediaEnv::default();
+        let mut builder =
+            Builder::new_for(self, &media, &limits, presence, NamespaceMap::default(), 0);
+        builder.rebuild_derived();
+        builder.finish();
+    }
+
+    fn assign_sheet_ranks(&mut self) {
+        self.sheet_ranks = vec![u32::MAX; self.sheets.len()];
+        for (rank, &slot) in self.sheet_order.iter().enumerate() {
+            self.sheet_ranks[slot as usize] = rank as u32;
+        }
+    }
+
+    fn is_active_sheet(&self, slot: u16) -> bool {
+        self.sheet_ranks
+            .get(slot as usize)
+            .is_some_and(|&r| r != u32::MAX)
+    }
+
+    fn compact_removed_rules(&mut self) {
+        if self.sheets.iter().all(|sheet| sheet.active) {
+            return;
+        }
+        let mut rules = Chunked::new();
+        let mut metas = Vec::with_capacity(self.rule_meta.len());
+        let mut filters = Vec::with_capacity(self.rule_filters.len());
+        for (idx, rule) in self.rules.iter().enumerate() {
+            let Some(meta) = self.rule_meta.get(idx) else {
+                continue;
+            };
+            if !self.is_active_sheet(meta.raw_decl_sheet) {
+                continue;
+            }
+            rules.push(rule.clone());
+            metas.push(meta.clone());
+            if let Some(filter) = self.rule_filters.get(idx) {
+                filters.push(*filter);
+            }
+        }
+        self.rules = rules;
+        self.rule_meta = metas;
+        self.rule_filters = filters;
+    }
+
+    fn rebuild_layers(&mut self) {
+        let mut placed = vec![false; self.layers.len()];
+        for node in &mut self.layers {
+            node.children.clear();
+            node.rank = 0;
+        }
+        self.layer_roots.clear();
+        for pos in 0..self.sheet_order.len() {
+            let slot = self.sheet_order[pos] as usize;
+            let count = self.sheets.get(slot).map_or(0, |s| s.layer_events.len());
+            for event_pos in 0..count {
+                let event = self.sheets[slot].layer_events[event_pos];
+                if placed.get(event.node as usize).copied().unwrap_or(true) {
+                    continue;
+                }
+                placed[event.node as usize] = true;
+                let node = event.node as u32;
+                if event.parent == NO_LAYER {
+                    self.layer_roots.push(node);
+                } else if let Some(parent) = self.layers.get_mut(event.parent as usize) {
+                    parent.children.push(node);
+                }
+            }
+        }
+        assign_layer_ranks(&mut self.layers, &self.layer_roots);
+    }
+
+    fn rebuild_properties(&mut self) {
+        let mut pending: Vec<(u16, PropertyRegistration)> = Vec::new();
+        for &slot in &self.sheet_order {
+            if let Some(sheet) = self.sheets.get(slot as usize) {
+                for (layer, reg) in &sheet.pending_properties {
+                    pending.push((*layer, reg.clone()));
+                }
+            }
+        }
+        for entry in &mut pending {
+            if entry.0 != NO_LAYER {
+                entry.0 = self
+                    .layers
+                    .get(entry.0 as usize)
+                    .map_or(NO_LAYER, |n| n.rank);
+            }
+        }
+        pending.sort_by_key(|entry| entry.0);
+        let regs = pending.into_iter().map(|(_, reg)| reg).collect();
+        self.properties = PropertyRegistry::default();
+        self.properties.register_batch(regs);
+    }
+
+    fn reset_derived(&mut self) {
+        macro_rules! reset {
+            ($($field:ident),* $(,)?) => { $(self.$field = Default::default();)* };
+        }
+        reset!(normal, pseudo_buckets, scope_buckets);
+        reset!(feature_set, referenced_attrs, atom_flags);
+        reset!(atom_flag_mask, attr_predicates, attr_tests);
+        reset!(attr_key_hashed, structural_tags, structural_classes);
+        reset!(structural_ancestor_masks, structural_sibling_masks);
+        reset!(has_sibling_cond, has_unscoped_nth_or_sib);
+        reset!(has_universal_pos_pseudo, has_scope_rules, has_has_rules);
+        reset!(has_lang_rules, has_dir_rules, has_namespace_rules);
+        reset!(has_container_rules, pseudo_has_content);
+        reset!(has_ancestor_attr_or_state, has_structural_parent_exact);
+        reset!(has_non_rightmost_structural, has_structural_ancestor_exact);
+        reset!(track_ancestor_filter);
+    }
+
+    fn rebuild_decl_info(&mut self) {
+        self.decl_attr_names.clear();
+        self.has_sibling_func = false;
+        for pos in 0..self.sheet_order.len() {
+            let slot = self.sheet_order[pos] as usize;
+            let Some(sheet) = self.sheets.get(slot) else {
+                continue;
+            };
+            self.decl_attr_names
+                .extend(sheet.decl_attr_names.iter().cloned());
+            self.has_sibling_func |= sheet.has_sibling_func;
+        }
+    }
+
+    pub fn layer_rank(&self, node: u16) -> u16 {
+        if node == NO_LAYER {
+            NO_LAYER
+        } else {
+            self.layers
+                .get(node as usize)
+                .map_or(NO_LAYER, |layer| layer.rank)
+        }
+    }
+
+    pub fn sheet_rank(&self, slot: u16) -> u32 {
+        self.sheet_ranks
+            .get(slot as usize)
+            .copied()
+            .filter(|&rank| rank != u32::MAX)
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -1086,10 +1389,7 @@ impl RuleIndex {
         out: &mut Vec<IndexedDecl>,
         custom: &mut CustomNameSink<'_>,
     ) {
-        let (sheet_idx, start, end) = raw;
-        if sheet_idx != 0 {
-            return;
-        }
+        let (_, start, end) = raw;
         let Some(slice) = self.lazy_decl_arena.get(start as usize..end as usize) else {
             return;
         };
@@ -1405,38 +1705,23 @@ fn build_rule_index_dyn<'a, S: Copy + Into<AuthorSheet<'a>>>(
     limits: &StyleLimits,
     presence: Option<&DocPresence>,
 ) -> RuleIndex {
-    let mut index = RuleIndex::default();
-    let mut builder = Builder {
-        media,
-        limits,
-        here: *limits,
-        depth: 0,
-        presence,
-        index: &mut index,
-        atoms: AtomTable::default(),
-        normal_buckets: BucketBuilder::default(),
-        pseudo_buckets: std::array::from_fn(|_| BucketBuilder::default()),
-        layers: Vec::new(),
-        layer_index: FxHashMap::default(),
-        layer_roots: Vec::new(),
-        source_order: 0,
-        scratch_shorthand: Vec::new(),
-        sel_scratch: String::new(),
-        sel_flat: String::new(),
-        selector_scratch: Vec::new(),
-        decl_tokens: Vec::new(),
-        namespaces: NamespaceMap::default(),
-        raw_decl_dedup: Vec::new(),
-        raw_reads_attr: false,
-        raw_may_call: false,
-        pending_properties: Vec::new(),
+    let mut index = RuleIndex {
+        limits: *limits,
+        ..RuleIndex::default()
     };
-    builder.add_sheet(ua_css, None, Origin::UserAgent);
+    index.append_sheet_with(ua_css, Origin::UserAgent, None, media, limits, presence);
     for sheet in author_sheets {
         let sheet: AuthorSheet<'_> = (*sheet).into();
-        builder.add_sheet(sheet.css, sheet.owner, Origin::Author);
+        index.append_sheet_with(
+            sheet.css,
+            Origin::Author,
+            sheet.owner,
+            media,
+            limits,
+            presence,
+        );
     }
-    builder.finish();
+    index.publish_with(presence);
     index
 }
 
@@ -1882,10 +2167,29 @@ fn parse_layer_names<'a>(prelude: &'a str, limits: &StyleLimits) -> Option<Vec<V
     })
 }
 
+#[derive(Clone, Debug)]
 struct LayerNode {
     children: Vec<u32>,
     rank: u16,
     depth: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LayerEvent {
+    parent: u16,
+    node: u16,
+}
+
+#[derive(Clone, Debug)]
+struct SheetState {
+    origin: Origin,
+    owner: Option<NodeId>,
+    namespace_decls: Vec<String>,
+    layer_events: Vec<LayerEvent>,
+    pending_properties: Vec<(u16, PropertyRegistration)>,
+    decl_attr_names: Vec<String>,
+    has_sibling_func: bool,
+    active: bool,
 }
 
 enum ParsedScopeList {
@@ -1901,7 +2205,7 @@ enum ParentSel {
 
 struct RuleCtx<'a> {
     origin: Origin,
-    layer_rank: u16,
+    layer: u16,
     parent: Option<&'a ParentSel>,
     scope_id: Option<u32>,
     container_query: Option<u32>,
@@ -1911,7 +2215,7 @@ struct RuleCtx<'a> {
 impl<'a> RuleCtx<'a> {
     fn new(
         origin: Origin,
-        layer_rank: u16,
+        layer: u16,
         parent: Option<&'a ParentSel>,
         scope_id: Option<u32>,
         container_query: Option<u32>,
@@ -1919,7 +2223,7 @@ impl<'a> RuleCtx<'a> {
     ) -> Self {
         Self {
             origin,
-            layer_rank,
+            layer,
             parent,
             scope_id,
             container_query,
@@ -1973,8 +2277,66 @@ struct Builder<'a> {
     raw_reads_attr: bool,
     /// Whether the block last passed to `push_raw_decl` calls var(), env() or attr().
     raw_may_call: bool,
-    /// Parsed `@property` rules with their layer node, registered once at the end.
-    pending_properties: Vec<(u16, PropertyRegistration)>,
+    sheet_slot: u16,
+}
+
+impl<'a> Builder<'a> {
+    fn new_for(
+        index: &'a mut RuleIndex,
+        media: &'a dyn MediaEnv,
+        limits: &'a StyleLimits,
+        presence: Option<&'a DocPresence>,
+        namespaces: NamespaceMap,
+        sheet_slot: u16,
+    ) -> Self {
+        let atoms = std::mem::take(&mut index.atoms);
+        let layers = std::mem::take(&mut index.layers);
+        let layer_index = std::mem::take(&mut index.layer_index);
+        let layer_roots = std::mem::take(&mut index.layer_roots);
+        let source_order = index.source_order;
+        Self {
+            media,
+            limits,
+            here: *limits,
+            depth: 0,
+            presence,
+            index,
+            atoms,
+            normal_buckets: BucketBuilder::default(),
+            pseudo_buckets: std::array::from_fn(|_| BucketBuilder::default()),
+            layers,
+            layer_index,
+            layer_roots,
+            source_order,
+            scratch_shorthand: Vec::new(),
+            sel_scratch: String::new(),
+            sel_flat: String::new(),
+            selector_scratch: Vec::new(),
+            decl_tokens: Vec::new(),
+            namespaces,
+            raw_decl_dedup: Vec::new(),
+            raw_reads_attr: false,
+            raw_may_call: false,
+            sheet_slot,
+        }
+    }
+
+    fn end_parse(self) {
+        let Self {
+            index,
+            atoms,
+            layers,
+            layer_index,
+            layer_roots,
+            source_order,
+            ..
+        } = self;
+        index.atoms = atoms;
+        index.layers = layers;
+        index.layer_index = layer_index;
+        index.layer_roots = layer_roots;
+        index.source_order = source_order;
+    }
 }
 
 /// Fixed slot count of `Builder::raw_decl_dedup`; 64 KB peak, allocated on first use.
@@ -2004,24 +2366,6 @@ struct BucketBuilder {
 }
 
 impl BucketBuilder {
-    /// Reserves link storage for a known rule-count hint from the scanner.
-    fn reserve_rules(&mut self, rules: usize) {
-        // Reserve only this batch: adding len() again reallocates on every call.
-        let hint = rules.min(64);
-        self.links.reserve(rules);
-        self.by_attr.reserve(hint / 8);
-        if hint >= 4 {
-            self.ids.reserve(hint);
-            self.classes.reserve(hint);
-            self.tags.reserve(hint);
-            self.attrs.reserve(hint);
-        }
-        self.universal.reserve(hint / 2);
-        self.universal_unconditional.reserve(hint / 4);
-        self.universal_anc.reserve(hint / 4);
-        self.root_rules.reserve(hint / 8);
-    }
-
     fn push(
         &mut self,
         atoms: &mut AtomTable,
@@ -2166,13 +2510,12 @@ impl Builder<'_> {
         let mut custom =
             CustomNameSink::new(&mut self.index.custom_names, 0, &mut self.index.decl_arena);
         let out = &mut self.index.decls;
+        let mut sibling_func = false;
         let len = match block {
             DeclBlock::Spans { src, decls } => {
-                let mut sibling_func = self.index.has_sibling_func;
                 for raw in decls {
                     let name = raw.name_span.slice(src);
                     let value = raw.value_span.slice(src);
-                    // A property name never calls sibling-index() or sibling-count().
                     let funcs = scan_decl_funcs(value);
                     sibling_func |= funcs.sibling || funcs.random;
                     custom.may_call = funcs.subst;
@@ -2186,11 +2529,11 @@ impl Builder<'_> {
                         &mut custom,
                     );
                 }
-                self.index.has_sibling_func = sibling_func;
                 (out.len() as u32).saturating_sub(start)
             }
             DeclBlock::Text(text) => {
                 let funcs = scan_decl_funcs(text);
+                sibling_func |= funcs.sibling || funcs.random;
                 custom.may_call = funcs.subst;
                 parse_decl_block(
                     text,
@@ -2200,11 +2543,12 @@ impl Builder<'_> {
                     out,
                     &mut custom,
                 );
-                let len = (out.len() as u32).saturating_sub(start);
-                self.index.has_sibling_func |= len > 0 && (funcs.sibling || funcs.random);
-                len
+                (out.len() as u32).saturating_sub(start)
             }
         };
+        if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+            sheet.has_sibling_func |= sibling_func;
+        }
         let has_content = has_content_hint
             && self
                 .index
@@ -2240,10 +2584,6 @@ impl Builder<'_> {
             media_cache.insert(key.to_owned(), (depth, verdict));
             verdict
         };
-        self.namespaces = NamespaceMap::default();
-        for prelude in scan_leading_namespaces(src, limits) {
-            self.namespaces.declare(prelude.slice(src));
-        }
         self.reserve_sheet(src.len());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None, owner);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
@@ -2277,10 +2617,6 @@ impl Builder<'_> {
         self.index
             .lazy_decl_arena
             .reserve((src_len / 2).min(64 * 1024));
-        self.normal_buckets.reserve_rules(hint);
-        for buckets in &mut self.pseudo_buckets {
-            buckets.reserve_rules(hint / 4);
-        }
     }
 
     fn add_fast_rule_checked(
@@ -2290,7 +2626,7 @@ impl Builder<'_> {
         ctx: &RuleCtx<'_>,
         depth: usize,
     ) {
-        if !self.try_add_property_rule(rule, src, ctx.layer_rank) {
+        if !self.try_add_property_rule(rule, src, ctx.layer) {
             self.add_fast_rule(rule, src, ctx, depth);
         }
     }
@@ -2346,7 +2682,9 @@ impl Builder<'_> {
         };
         let limits = self.limits;
         if let Some(reg) = parse_one_property(src, &sheet, at, limits) {
-            self.pending_properties.push((layer, reg));
+            if let Some(state) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+                state.pending_properties.push((layer, reg));
+            }
         }
     }
 
@@ -2600,7 +2938,7 @@ impl Builder<'_> {
         };
         let child = RuleCtx::new(
             ctx.origin,
-            ctx.layer_rank,
+            ctx.layer,
             Some(&parent_sel),
             ctx.scope_id,
             ctx.container_query,
@@ -2720,7 +3058,7 @@ impl Builder<'_> {
                 let lo = at.decl_start as usize;
                 let hi = lo.saturating_add(at.decl_len as usize);
                 if let Some(own) = decls.get(lo..hi) {
-                    let layer = ctx.layer_rank;
+                    let layer = ctx.layer;
                     self.register_property(at.name_span, at.prelude_span, own.to_vec(), src, layer);
                 }
                 return;
@@ -2752,9 +3090,10 @@ impl Builder<'_> {
             return None;
         }
         self.index.container_queries.push(compiled);
+        self.index.container_sheet.push(self.sheet_slot);
         Some(RuleCtx::new(
             ctx.origin,
-            ctx.layer_rank,
+            ctx.layer,
             ctx.parent,
             ctx.scope_id,
             Some(id),
@@ -2768,7 +3107,7 @@ impl Builder<'_> {
         let scope_id = self.resolve_scope(prelude, ctx.scope_id, ctx.owner)?;
         Some(RuleCtx::new(
             ctx.origin,
-            ctx.layer_rank,
+            ctx.layer,
             ctx.parent,
             Some(scope_id),
             ctx.container_query,
@@ -2811,11 +3150,13 @@ impl Builder<'_> {
             *entry = (hash, start, end);
         }
         let funcs = scan_decl_funcs(decl_text);
-        self.index.has_sibling_func |= funcs.sibling || funcs.random;
         self.raw_reads_attr = funcs.attr;
         self.raw_may_call = funcs.subst;
-        if funcs.attr {
-            crate::values::attr::append_names(decl_text, &mut self.index.decl_attr_names);
+        if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+            sheet.has_sibling_func |= funcs.sibling || funcs.random;
+            if funcs.attr {
+                crate::values::attr::append_names(decl_text, &mut sheet.decl_attr_names);
+            }
         }
         Some((0, start, end))
     }
@@ -2837,13 +3178,17 @@ impl Builder<'_> {
         origin: Origin,
     ) -> Option<u16> {
         let Some(name) = name else {
-            return self.push_layer_node(parent);
+            let node = self.push_layer_node(parent)?;
+            self.record_layer_event(parent, node);
+            return Some(node);
         };
         let existing = self.atoms.get(name);
         let known =
             existing.and_then(|atom| self.layer_index.get(&(origin, parent, atom)).copied());
         if let Some(index) = known {
-            return Some(index as u16);
+            let node = index as u16;
+            self.record_layer_event(parent, node);
+            return Some(node);
         }
         if self.layers.len() >= MAX_LAYER_NODES {
             return None;
@@ -2856,7 +3201,18 @@ impl Builder<'_> {
         let index = self.push_layer_node(parent)?;
         self.layer_index
             .insert((origin, parent, atom), u32::from(index));
+        self.record_layer_event(parent, index);
         Some(index)
+    }
+
+    fn record_layer_event(&mut self, parent: Option<u16>, node: u16) {
+        let event = LayerEvent {
+            parent: parent.unwrap_or(NO_LAYER),
+            node,
+        };
+        if let Some(state) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+            state.layer_events.push(event);
+        }
     }
 
     fn push_layer_node(&mut self, parent: Option<u16>) -> Option<u16> {
@@ -2888,7 +3244,7 @@ impl Builder<'_> {
         has_block: bool,
         ctx: &RuleCtx<'a>,
     ) -> Option<RuleCtx<'a>> {
-        let parent = (ctx.layer_rank != NO_LAYER).then_some(ctx.layer_rank);
+        let parent = (ctx.layer != NO_LAYER).then_some(ctx.layer);
         let names = parse_layer_names(prelude, &self.limits_here())?;
         // Every name is validated and depth-checked before any node or atom exists.
         let enclosing = parent
@@ -3004,20 +3360,8 @@ impl Builder<'_> {
             None => None,
         };
         let limit_bloom_mask = limit_matcher.as_ref().map_or([0; 2], |m| m.bloom_mask);
-        let root_selectors: &[CompiledSelector] = match &root {
-            ScopeRoot::Selectors(list) => &list.selectors,
-            ScopeRoot::Node(_) => &[],
-        };
-        let has_has = root_selectors.iter().any(|s| s.flags.uses_has)
-            || limit
-                .as_ref()
-                .is_some_and(|list| list.selectors.iter().any(|s| s.flags.uses_has));
-        self.index.has_has_rules |= has_has;
-        let limits = limit.iter().flat_map(|list| &list.selectors);
-        for selector in root_selectors.iter().chain(limits) {
-            self.classify_attr_sharing(&selector.ops);
-        }
         let id = self.index.scopes.len() as u32;
+        self.index.scope_sheet.push(self.sheet_slot);
         self.index.scopes.push(ScopeDef {
             root,
             limit,
@@ -3125,10 +3469,10 @@ impl Builder<'_> {
         }
         let container_query_id = ctx.container_query.unwrap_or(RuleMeta::NONE);
         let mut list = std::mem::take(&mut self.selector_scratch);
-        self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         let (reads_attr, may_call) = self.note_decl_attrs(range, raw);
+        let sheet_slot = self.sheet_slot;
         for selector in list.drain(..) {
             #[cfg(test)]
             crate::test_support::bump_work(1);
@@ -3142,6 +3486,7 @@ impl Builder<'_> {
                 content,
                 raw,
                 container_query_id,
+                sheet_slot,
             );
             if reads_attr {
                 meta.mark_reads_attr();
@@ -3149,15 +3494,11 @@ impl Builder<'_> {
             if may_call {
                 meta.mark_may_call();
             }
-            let idx = self.index.rules.len() as u32;
             self.index
                 .rule_filters
                 .push(RuleFilter::new(ancestor_mask, requires_state, &meta));
-            self.index.track_ancestor_filter |=
-                ancestor_mask != [0, 0] || rule.selector.flags.has_branch_masks;
             self.index.rules.push(rule);
             self.index.rule_meta.push(meta);
-            self.bucket_at(idx);
         }
         self.selector_scratch = list;
     }
@@ -3171,6 +3512,7 @@ impl Builder<'_> {
         let hi = lo.saturating_add(range.1 as usize);
         let mut calls = false;
         let mut may_call = false;
+        let mut names = Vec::new();
         for decl in self.index.decls.get(lo..hi).unwrap_or(&[]) {
             if !matches!(decl.compiled, CompiledValue::Raw) {
                 continue;
@@ -3179,20 +3521,14 @@ impl Builder<'_> {
             if let Some(value) = decl.value.get(&self.index.decl_arena) {
                 if crate::values::attr::contains_call(value) {
                     calls = true;
-                    crate::values::attr::append_names(value, &mut self.index.decl_attr_names);
+                    crate::values::attr::append_names(value, &mut names);
                 }
             }
         }
+        if let Some(sheet) = self.index.sheets.get_mut(self.sheet_slot as usize) {
+            sheet.decl_attr_names.extend(names);
+        }
         (calls, may_call)
-    }
-
-    #[inline(never)]
-    fn bucket_at(&mut self, idx: u32) {
-        let rules = std::mem::take(&mut self.index.rules);
-        let metas = std::mem::take(&mut self.index.rule_meta);
-        self.bucket_indexed(idx, &rules, &metas);
-        self.index.rules = rules;
-        self.index.rule_meta = metas;
     }
 
     fn bucket_indexed(&mut self, idx: u32, rules: &Chunked<IndexedRule>, metas: &[RuleMeta]) {
@@ -3205,6 +3541,8 @@ impl Builder<'_> {
         self.index.has_has_rules |= rule.selector.flags.uses_has;
         self.index.has_scope_rules |= meta.scope_id().is_some();
         self.index.has_container_rules |= meta.container_query_id().is_some();
+        self.index.track_ancestor_filter |=
+            filter.ancestor_mask != [0, 0] || rule.selector.flags.has_branch_masks;
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         let mut seen = FxHashSet::default();
@@ -3695,6 +4033,42 @@ impl Builder<'_> {
         });
     }
 
+    fn rebuild_derived(&mut self) {
+        let scopes = std::mem::take(&mut self.index.scopes);
+        for (sid, scope) in scopes.iter().enumerate() {
+            if !self
+                .index
+                .scope_sheet
+                .get(sid)
+                .is_some_and(|&slot| self.index.is_active_sheet(slot))
+            {
+                continue;
+            }
+            let root_selectors: &[CompiledSelector] = match &scope.root {
+                ScopeRoot::Selectors(list) => &list.selectors,
+                ScopeRoot::Node(_) => &[],
+            };
+            let has_has = root_selectors.iter().any(|s| s.flags.uses_has)
+                || scope
+                    .limit
+                    .as_ref()
+                    .is_some_and(|l| l.selectors.iter().any(|s| s.flags.uses_has));
+            self.index.has_has_rules |= has_has;
+            let limits = scope.limit.iter().flat_map(|l| &l.selectors);
+            for selector in root_selectors.iter().chain(limits) {
+                self.classify_attr_sharing(&selector.ops);
+            }
+        }
+        self.index.scopes = scopes;
+        let rules = std::mem::take(&mut self.index.rules);
+        let metas = std::mem::take(&mut self.index.rule_meta);
+        for idx in 0..rules.len() {
+            self.bucket_indexed(idx as u32, &rules, &metas);
+        }
+        self.index.rules = rules;
+        self.index.rule_meta = metas;
+    }
+
     fn finish(self) {
         let Self {
             index,
@@ -3702,18 +4076,26 @@ impl Builder<'_> {
             mut normal_buckets,
             mut pseudo_buckets,
             presence,
-            mut layers,
+            layers,
+            layer_index,
             layer_roots,
+            source_order,
             limits,
             mut decl_tokens,
             mut scratch_shorthand,
             raw_decl_dedup,
-            pending_properties,
             ..
         } = self;
         drop(raw_decl_dedup);
         let mut scope_buckets = BucketBuilder::default();
         for (sid, scope) in index.scopes.iter().enumerate() {
+            if !index
+                .scope_sheet
+                .get(sid)
+                .is_some_and(|&slot| index.is_active_sheet(slot))
+            {
+                continue;
+            }
             // An element can start a scope or limit one, so both lists name candidates.
             let root_selectors: &[CompiledSelector] = match &scope.root {
                 ScopeRoot::Selectors(root) => &root.selectors,
@@ -3735,27 +4117,10 @@ impl Builder<'_> {
         }
         index.id = next_rule_index_id();
         index.atoms = atoms;
-        assign_layer_ranks(&mut layers, &layer_roots);
-        for meta in &mut index.rule_meta {
-            if meta.layer_rank != NO_LAYER {
-                meta.layer_rank = layers
-                    .get(meta.layer_rank as usize)
-                    .map_or(NO_LAYER, |node| node.rank);
-            }
-        }
-        if !pending_properties.is_empty() {
-            let mut pending = pending_properties;
-            for entry in &mut pending {
-                if entry.0 != NO_LAYER {
-                    entry.0 = layers
-                        .get(entry.0 as usize)
-                        .map_or(NO_LAYER, |node| node.rank);
-                }
-            }
-            pending.sort_by_key(|entry| entry.0);
-            let regs = pending.into_iter().map(|(_, reg)| reg).collect();
-            index.properties.register_batch(regs);
-        }
+        index.layers = layers;
+        index.layer_index = layer_index;
+        index.layer_roots = layer_roots;
+        index.source_order = source_order;
         let atoms = &index.atoms;
         normal_buckets.finish_into(atoms, &mut index.normal);
         drop(normal_buckets);
@@ -4670,6 +5035,10 @@ mod tests {
             .collect()
     }
 
+    fn rule_rank(index: &RuleIndex, rule: usize) -> u16 {
+        index.layer_rank(index.rule_meta[rule].layer)
+    }
+
     fn index_for(css: &str) -> RuleIndex {
         build_rule_index(
             "",
@@ -5152,13 +5521,13 @@ mod tests {
                    @layer b { div { color: blue } }";
         let index = index_for(css);
         assert_eq!(index.rules.len(), 2);
-        assert!(index.rule_meta[0].layer_rank < index.rule_meta[1].layer_rank);
+        assert!(rule_rank(&index, 0) < rule_rank(&index, 1));
         let nested = index_for("@layer a { @layer s { div { color: red } } div { color: blue } }");
         assert_eq!(nested.rules.len(), 2);
-        assert!(nested.rule_meta[0].layer_rank < nested.rule_meta[1].layer_rank);
+        assert!(rule_rank(&nested, 0) < rule_rank(&nested, 1));
         let sibling = index_for("@layer a { div { color: blue } } @layer b { div { color: red } }");
         assert_eq!(sibling.rules.len(), 2);
-        assert!(sibling.rule_meta[0].layer_rank < sibling.rule_meta[1].layer_rank);
+        assert!(rule_rank(&sibling, 0) < rule_rank(&sibling, 1));
     }
 
     #[test]
@@ -5384,14 +5753,14 @@ mod tests {
         let index = index_for(&css);
         for class in ["x", "y"] {
             for &rule in index.rules_for_class(class) {
-                assert_eq!(index.rule_meta[rule as usize].layer_rank, NO_LAYER);
+                assert_eq!(index.rule_meta[rule as usize].layer, NO_LAYER);
             }
         }
         let ordered =
             index_for("@layer a, b; @layer a { .a { color: red } } @layer b { .b { color: red } }");
         let a = ordered.rules_for_class("a")[0] as usize;
         let b = ordered.rules_for_class("b")[0] as usize;
-        assert!(ordered.rule_meta[a].layer_rank < ordered.rule_meta[b].layer_rank);
+        assert!(rule_rank(&ordered, a) < rule_rank(&ordered, b));
     }
 
     #[test]
@@ -5644,18 +6013,19 @@ mod tests {
         let nested =
             index_for("@layer a { @layer b { p { color: red } } @layer c { p { color: blue } } }");
         assert_eq!(dotted.rule_meta.len(), 2);
-        for (left, right) in dotted.rule_meta.iter().zip(&nested.rule_meta) {
-            assert_eq!(left.layer_rank, right.layer_rank);
+        let rank = rule_rank;
+        for slot in 0..dotted.rule_meta.len() {
+            assert_eq!(rank(&dotted, slot), rank(&nested, slot));
         }
-        assert!(dotted.rule_meta[0].layer_rank < dotted.rule_meta[1].layer_rank);
+        assert!(rank(&dotted, 0) < rank(&dotted, 1));
         let parent_first = index_for(
             "@layer a.b { p { color: red } } @layer c { p { color: red } } \
              @layer a { p { color: red } }",
         );
-        assert!(parent_first.rule_meta[2].layer_rank < parent_first.rule_meta[1].layer_rank);
+        assert!(rank(&parent_first, 2) < rank(&parent_first, 1));
         let statement =
             index_for("@layer a, b; @layer b { p { color: red } } @layer a { p { color: red } }");
-        assert!(statement.rule_meta[1].layer_rank < statement.rule_meta[0].layer_rank);
+        assert!(rank(&statement, 1) < rank(&statement, 0));
     }
 
     #[test]
@@ -5768,14 +6138,14 @@ mod tests {
             "@layer a, bad name, b; @layer b { p { color: red } } @layer a { p { color: red } }",
         );
         assert!(
-            dropped.rule_meta[0].layer_rank < dropped.rule_meta[1].layer_rank,
+            rule_rank(&dropped, 0) < rule_rank(&dropped, 1),
             "invalid @layer statement declared layers"
         );
         let escaped = index_for(
             "@layer \\61, b; @layer b { p { color: red } } @layer a { p { color: red } }",
         );
         assert!(
-            escaped.rule_meta[0].layer_rank > escaped.rule_meta[1].layer_rank,
+            rule_rank(&escaped, 0) > rule_rank(&escaped, 1),
             "escaped layer name did not match the plain name"
         );
         let commented = index_for("@layer /*c*/ a { p { color: red } }");

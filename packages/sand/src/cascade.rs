@@ -1518,22 +1518,26 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         };
         let specificity = meta.specificity;
+        let layer_rank = index.layer_rank(meta.layer);
+        let sheet_rank = index.sheet_rank(meta.sheet_slot());
         let normal = CascadeKey::new(
             meta.origin,
             false,
-            meta.layer_rank,
+            layer_rank,
             hops,
             specificity,
             meta.source_order,
-        );
+        )
+        .with_sheet_rank(sheet_rank);
         let important = CascadeKey::new(
             meta.origin,
             true,
-            meta.layer_rank,
+            layer_rank,
             hops,
             specificity,
             meta.source_order,
-        );
+        )
+        .with_sheet_rank(sheet_rank);
         self.cache.winners.reserve(decls.len());
         let mut src = base;
         for decl in decls {
@@ -10441,5 +10445,177 @@ mod tests {
         let fresh = resolve_document(&view, &media, &fonts, &config, &[css]);
         assert_same_styles(&styles, &fresh, &view);
         assert_eq!(computed(&styles, deep).height, LengthPctAuto::Auto);
+    }
+
+    fn style_signature(styles: &DocumentStyles, nodes: &[NodeId]) -> Vec<String> {
+        nodes
+            .iter()
+            .map(|&node| {
+                let mut parts = vec![format!("{:?}", color_of(styles, node))];
+                for prop in ["color", "background-color", "margin-left", "padding-left"] {
+                    parts.push(format!("{prop}={:?}", ext_text(styles, node, prop)));
+                }
+                parts.join(",")
+            })
+            .collect()
+    }
+
+    fn permutations(items: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if items.len() <= 1 {
+            out.push(items.to_vec());
+            return;
+        }
+        for i in 0..items.len() {
+            items.swap(0, i);
+            let (head, tail) = items.split_at_mut(1);
+            let mut rest = tail.to_vec();
+            let mut tail_perms = Vec::new();
+            permutations(&mut rest, &mut tail_perms);
+            for mut perm in tail_perms {
+                let mut full = vec![head[0]];
+                full.append(&mut perm);
+                out.push(full);
+            }
+            items.swap(0, i);
+        }
+    }
+
+    #[test]
+    fn incremental_sheet_edits_match_fresh_builds() {
+        let sheets = [
+            "p { color: rgb(1, 0, 0); margin-left: 1px; }",
+            "@layer base { p { color: rgb(0, 1, 0); } }",
+            "@layer theme, base; @layer base { p { color: rgb(0, 0, 1); } } \
+             @layer theme { p { color: rgb(2, 2, 2); } }",
+            "@property --accent { syntax: \"<color>\"; inherits: false; \
+             initial-value: rgb(3, 0, 0); } p { background-color: var(--accent); }",
+            "@container (min-width: 1px) { p { padding-left: 4px; } } \
+             @scope (.box) { p { margin-left: 5px; } }",
+        ];
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let box_node = element(&mut dom, root, "div", &[("class", "box")]);
+        let inner = element(&mut dom, box_node, "p", &[]);
+        let outer = element(&mut dom, root, "p", &[]);
+        let nodes = [box_node, inner, outer];
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut perms = Vec::new();
+        permutations(&mut [0, 1, 2, 3, 4], &mut perms);
+        for perm in &perms {
+            let mut index = RuleIndex::default();
+            for (step, css) in sheets.iter().enumerate() {
+                let target = perm.iter().position(|&x| x == step).unwrap_or(0);
+                let pos = (0..step)
+                    .filter(|&prev| perm.iter().position(|&x| x == prev).unwrap_or(0) < target)
+                    .count();
+                assert!(index
+                    .insert_sheet(pos, css, Origin::Author, None, &media, &config.limits)
+                    .is_some());
+            }
+            index.publish();
+            let resolved = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+            let ordered: Vec<&str> = perm.iter().map(|&i| sheets[i]).collect();
+            let fresh_index = build_rule_index("", &ordered, &media, &config.limits);
+            let fresh = resolve_document_with_index(&dom, &fresh_index, &media, &fonts, &config);
+            assert_eq!(
+                style_signature(&resolved, &nodes),
+                style_signature(&fresh, &nodes),
+                "perm {perm:?}"
+            );
+        }
+        let mut index = RuleIndex::default();
+        let mut slots = Vec::new();
+        for css in sheets {
+            slots.push(
+                index
+                    .append_sheet(css, Origin::Author, None, &media, &config.limits)
+                    .unwrap(),
+            );
+        }
+        index.publish();
+        for (removed, &slot) in slots.iter().enumerate() {
+            let mut edited = index.clone();
+            assert!(edited.remove_sheet(slot));
+            edited.publish();
+            let resolved = resolve_document_with_index(&dom, &edited, &media, &fonts, &config);
+            let remaining: Vec<&str> = sheets
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != removed)
+                .map(|(_, css)| *css)
+                .collect();
+            let fresh_index = build_rule_index("", &remaining, &media, &config.limits);
+            let fresh = resolve_document_with_index(&dom, &fresh_index, &media, &fonts, &config);
+            assert_eq!(
+                style_signature(&resolved, &nodes),
+                style_signature(&fresh, &nodes),
+                "removed {removed}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_rules_keeps_namespaces_and_anonymous_layers() {
+        let pieces = [
+            "@namespace html url(http://www.w3.org/1999/xhtml); \
+             @layer { html|p { color: rgb(0, 0, 255); } }",
+            "html|p { color: rgb(255, 0, 0); }",
+            "@layer { html|p { margin-left: 3px; } }",
+        ];
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let p = element(&mut dom, root, "p", &[]);
+        let nodes = [p];
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut index = RuleIndex::default();
+        let slot = index
+            .append_sheet(pieces[0], Origin::Author, None, &media, &config.limits)
+            .unwrap();
+        assert!(index.append_rules(slot, pieces[1], &media, &config.limits));
+        assert!(index.append_rules(slot, pieces[2], &media, &config.limits));
+        index.publish();
+        let resolved = resolve_document_with_index(&dom, &index, &media, &fonts, &config);
+        let joined = pieces.join("\n");
+        let fresh_index = build_rule_index("", &[joined.as_str()], &media, &config.limits);
+        let fresh = resolve_document_with_index(&dom, &fresh_index, &media, &fonts, &config);
+        assert_eq!(
+            style_signature(&resolved, &nodes),
+            style_signature(&fresh, &nodes)
+        );
+        assert_eq!(color_of(&resolved, p), Rgba8::rgba(255, 0, 0, 255));
+        assert_eq!(
+            ext_text(&resolved, p, "margin-left").as_deref(),
+            Some("3px")
+        );
+    }
+
+    #[test]
+    fn appending_a_sheet_does_not_reparse_earlier_sheets() {
+        let media = DefaultMediaEnv::default();
+        let limits = StyleLimits::default();
+        let first = ".a { color: red; }".repeat(200);
+        let mut index = RuleIndex::default();
+        index
+            .append_sheet(&first, Origin::Author, None, &media, &limits)
+            .unwrap();
+        crate::test_support::reset_work();
+        index
+            .append_sheet(".b { color: blue; }", Origin::Author, None, &media, &limits)
+            .unwrap();
+        let appended = crate::test_support::work();
+        crate::test_support::reset_work();
+        let mut single = RuleIndex::default();
+        single
+            .append_sheet(".b { color: blue; }", Origin::Author, None, &media, &limits)
+            .unwrap();
+        let alone = crate::test_support::work();
+        assert!(
+            appended <= alone * 2 + 64,
+            "append work {appended} vs alone {alone}"
+        );
     }
 }
