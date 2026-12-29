@@ -293,7 +293,11 @@ pub static ROWS: &[ExtRow] = rows! {
     TextDecorationStyle => "solid", Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]);
     TextSpacingTrim => "normal", Syntax::Keywords(&["normal", "space-all", "trim-start", "space-first"]);
     ContentVisibility => "visible", Syntax::Keywords(&["visible", "auto", "hidden"]);
-    RubyOverhang => "auto", Syntax::Keywords(&["auto", "spaces", "none"]);
+    RubyOverhang => "auto", Syntax::MapTable(&[
+        ("auto", ExtValue::Keyword("auto")),
+        ("spaces", ExtValue::Keyword("spaces")),
+        ("none", ExtValue::Keyword("spaces")),
+    ]);
     OverscrollBehaviorBlock => "auto", OVERSCROLL_BEHAVIOR;
     OverscrollBehaviorInline => "auto", OVERSCROLL_BEHAVIOR;
     ListStylePosition => "outside", Syntax::Keywords(&["outside", "inside"]);
@@ -445,7 +449,10 @@ mod tests {
             ),
             (PropertyId::RubyPosition, "auto", None),
             (PropertyId::RubyPosition, "over under", None),
-            (PropertyId::TextAlignAll, "start", Some("start")),
+            (PropertyId::RubyOverhang, "auto", Some("auto")),
+            (PropertyId::RubyOverhang, "spaces", Some("spaces")),
+            (PropertyId::RubyOverhang, "none", Some("spaces")),
+            (PropertyId::RubyOverhang, "simple", None),
             (PropertyId::TextAlignAll, "center", Some("center")),
             (PropertyId::TextAlignAll, "justify", Some("justify")),
             (
