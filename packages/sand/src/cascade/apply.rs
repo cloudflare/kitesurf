@@ -7619,7 +7619,6 @@ mod tests {
 
     #[test]
     fn border_wide_substitution_skipped_by_seen_keeps_border_image() {
-        let x = "url(\"x.png\")";
         let mut dom = TestDom::new();
         let root = dom.root();
         let parent = dom.create_element("div");
