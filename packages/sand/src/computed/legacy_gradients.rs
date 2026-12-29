@@ -14,9 +14,8 @@ use super::types::{ColorRef, LengthPct};
 use super::StylePool;
 use crate::values::calc::strip_prefix_ci;
 
-/// How a prefixed gradient paints. Stops run from `start` to `end`; with
-/// `radii`, from the circle at `start` with radius r1 to the circle at `end`
-/// with radius r2. Points are px offsets or percentages of the box.
+/// Prefixed gradient geometry: stops run from `start` to `end`; with `radii`,
+/// radial stops run from circle `start`/r1 to `end`/r2. Points are px or box %.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Legacy {
     Prefixed {
@@ -95,10 +94,8 @@ fn with_legacy(mut image: BgImage, new: Legacy) -> Option<BgImage> {
 }
 
 fn prefixed_name(kind: &str, repeating: bool) -> String {
-    format!(
-        "-webkit-{}{kind}-gradient(",
-        if repeating { "repeating-" } else { "" }
-    )
+    let repeating = if repeating { "repeating-" } else { "" };
+    format!("-webkit-{repeating}{kind}-gradient(")
 }
 
 fn prefixed_linear(
@@ -176,10 +173,7 @@ fn prefixed_radial(
     });
     idx += usize::from(shape.is_some());
     let rest = parts.get(idx..).filter(|rest| !rest.is_empty())?;
-    let mut head = match pos {
-        Some(pos) => pair_text(pos, pool),
-        None => "center".to_owned(),
-    };
+    let mut head = pos.map_or_else(|| "center".to_owned(), |pos| pair_text(pos, pool));
     let mut standard = String::new();
     if let Some((shape_name, legacy_extent, standard_extent)) = shape {
         head.push_str(&format!(", {shape_name} {legacy_extent}"));
@@ -267,21 +261,17 @@ fn webkit_gradient(args: &str, env: &Env, pool: &mut StylePool) -> Option<BgImag
         let end = legacy_point(*parts.get(2)?, env)?;
         let stops = webkit_stops(parts.get(3..)?, env, pool)?;
         let interp = InterpMethod::default_for(&stops);
-        let image = BgImage::LinearGradient {
+        return Some(BgImage::LinearGradient {
             dir: LineDir::Angle(180.0),
             stops,
             repeating: false,
             interp,
-            legacy: None,
-        };
-        return with_legacy(
-            image,
-            Legacy::Points {
+            legacy: Some(Legacy::Points {
                 start,
                 end,
                 radii: None,
-            },
-        );
+            }),
+        });
     }
     if crate::ascii::eq_ci(kind, "radial") {
         let start = legacy_point(*parts.get(1)?, env)?;
@@ -360,9 +350,7 @@ pub(crate) fn write_legacy(
     let mut out = String::new();
     match legacy {
         Legacy::Prefixed { head } => {
-            out.push_str(head);
-            out.push_str(", ");
-            out.push_str(&fmt_stops(stops, current, pool));
+            out.push_str(&format!("{head}, {}", fmt_stops(stops, current, pool)));
         }
         Legacy::Points { start, end, radii } => {
             let kind = if radii.is_some() { "radial" } else { "linear" };
