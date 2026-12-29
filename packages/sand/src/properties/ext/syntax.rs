@@ -520,6 +520,7 @@ pub(super) enum FlagOutput {
 pub struct FlagSpec {
     names: &'static [&'static str],
     singles: &'static [&'static str],
+    aliases: &'static [(&'static str, &'static str)],
     groups: &'static [u32],
     required: u32,
     keep: u32,
@@ -531,6 +532,7 @@ impl FlagSpec {
         Self {
             names,
             singles: &[],
+            aliases: &[],
             groups: &[],
             required: u32::MAX,
             keep: u32::MAX,
@@ -539,6 +541,13 @@ impl FlagSpec {
     }
     pub(super) const fn singles(mut self, singles: &'static [&'static str]) -> Self {
         self.singles = singles;
+        self
+    }
+    pub(super) const fn aliases(
+        mut self,
+        aliases: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        self.aliases = aliases;
         self
     }
     pub(super) const fn groups(mut self, groups: &'static [u32]) -> Self {
@@ -553,6 +562,15 @@ impl FlagSpec {
         self.keep = keep;
         self
     }
+}
+
+/// Index of the flag a legacy alias names, if any.
+fn flag_alias_index(spec: &FlagSpec, ident: &str) -> Option<usize> {
+    let (_, target) = spec
+        .aliases
+        .iter()
+        .find(|(alias, _)| crate::ascii::eq_ci(alias, ident))?;
+    spec.names.iter().position(|&name| name == *target)
 }
 
 /// Parse a keyword flag set, rejecting duplicates and broken exclusion groups.
@@ -584,6 +602,7 @@ fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
             .names
             .iter()
             .position(|&name| crate::ascii::eq_ci(name, &ident))
+            .or_else(|| flag_alias_index(spec, &ident))
         else {
             break;
         };

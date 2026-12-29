@@ -143,11 +143,13 @@ fn validate_vec(
     }
 }
 fn longhands_accept(out: &[ExpandedDecl], limits: &StyleLimits) -> bool {
-    out.iter().all(|d| {
-        parse_css_wide(&d.value).is_some() || longhand_accepts(d.property, &d.value, limits)
-    })
+    out.iter()
+        .all(|d| !wide_part(&d.value) && longhand_accepts(d.property, &d.value, limits))
 }
-/// Receives each longhand of a borrowed shorthand expansion.
+/// A CSS-wide keyword is valid only as the whole shorthand value, never as one part.
+fn wide_part(value: &str) -> bool {
+    parse_css_wide(value).is_some_and(|keyword| keyword != CssWideKeyword::Initial)
+}
 pub(crate) trait BorrowedSink<'a> {
     fn emit(&mut self, property: PropertyId, value: Cow<'a, str>);
 }
@@ -374,7 +376,7 @@ impl<'a> ExpandSink<'a> for BorrowedOut<'a> {
         let accepted = matches!(spec, Spec::BorderSide | Spec::BorderSides(..))
             || is_hot_box(shorthand, raw_value)
             || borrowed_iter(self).all(|(property, value)| {
-                parse_css_wide(value).is_some() || longhand_accepts(property, value, limits)
+                !wide_part(value) && longhand_accepts(property, value, limits)
             });
         self.1 = if accepted { self.1 } else { 0 };
     }
@@ -1329,6 +1331,7 @@ const ANIMATION_RANGE_NAMES: &[&str] = &[
     "exit",
     "entry-crossing",
     "exit-crossing",
+    "scroll",
 ];
 
 fn animation_range_end_default(start: &str, allow_auto: bool) -> &str {
@@ -2295,6 +2298,19 @@ fn expand_font_variant(
 }
 
 #[inline(never)]
+/// Legacy mask box keywords, mapped to the `-box` form they compute to.
+fn mask_box(tok: &str) -> &str {
+    if crate::ascii::eq_ci(tok, "border") {
+        "border-box"
+    } else if crate::ascii::eq_ci(tok, "padding") {
+        "padding-box"
+    } else if crate::ascii::eq_ci(tok, "content") {
+        "content-box"
+    } else {
+        tok
+    }
+}
+
 fn is_mask_box(tok: &str) -> bool {
     keyword_in(
         tok,
@@ -2429,12 +2445,17 @@ fn layer_step<'a>(
         return layer_take_repeat(parts, toks, i);
     }
     if is_layer_box(kind, tok) {
+        let box_tok = if kind == LayerKind::Mask {
+            mask_box(tok)
+        } else {
+            tok
+        };
         if parts.origin.is_none() {
-            parts.origin = Some(tok);
+            parts.origin = Some(box_tok);
             return Some(1);
         }
         if parts.clip.is_none() {
-            parts.clip = Some(tok);
+            parts.clip = Some(box_tok);
             return Some(1);
         }
         return None;
@@ -4866,8 +4887,19 @@ mod tests {
             values(AnimationRange, "entry calc(10% + 10px) exit 20px"),
             ["entry calc(10% + 10px)", "exit 20px"]
         );
+        assert_eq!(values(AnimationRange, "scroll"), ["scroll", "scroll"]);
+        assert_eq!(
+            values(AnimationRange, "contain scroll"),
+            ["contain", "scroll"]
+        );
+        assert_eq!(
+            values(AnimationRange, "scroll 50%"),
+            ["scroll 50%", "scroll"]
+        );
         assert!(expanded(AnimationRange, "thing").is_empty());
         assert!(expanded(AnimationRange, "entry 10% extra").is_empty());
+        assert!(expanded(AnimationRange, "contain revert-rule").is_empty());
+        assert!(expanded(TimelineTrigger, "cover revert-rule").is_empty());
     }
 
     #[test]

@@ -744,11 +744,26 @@ fn timelines_match_chrome() {
         ("timeline-trigger-activation-range-start", "auto", None),
         ("timeline-trigger-active-range-start", "auto", Some("auto")),
         (
+            "timeline-trigger-active-range-start",
+            "scroll",
+            Some("scroll"),
+        ),
+        ("timeline-trigger-active-range-start", "scroll scroll", None),
+        (
+            "timeline-trigger-activation-range-start",
+            "scroll 10%",
+            Some("scroll 10%"),
+        ),
+        (
             "timeline-trigger-active-range-end",
             "normal",
             Some("normal"),
         ),
-        ("view-transition-group", "Normal", Some("normal")),
+        (
+            "timeline-trigger-active-range-end",
+            "scroll 100%",
+            Some("scroll"),
+        ),
         ("view-transition-group", "A", Some("A")),
         ("view-transition-group", "default", None),
         ("view-transition-scope", "ALL", Some("all")),

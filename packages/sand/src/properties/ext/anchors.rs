@@ -469,10 +469,11 @@ fn parse_try_fallbacks(
 /// `position-visibility` flags in Stylo's declared order (values/specified/position.rs),
 /// with `always` as the single keyword.
 static VISIBILITY_SPEC: FlagSpec = FlagSpec::new(
-    &["anchors-valid", "anchors-visible", "no-overflow"],
+    &["anchor-valid", "anchor-visible", "no-overflow"],
     FlagOutput::SpaceList,
 )
-.singles(&["always"]);
+.singles(&["always"])
+.aliases(&[("anchors-visible", "anchor-visible")]);
 
 /// This family's rows. The logical border-radius and corner-shape rows are left out.
 pub static ROWS: &[ExtRow] = rows! {
@@ -482,7 +483,7 @@ pub static ROWS: &[ExtRow] = rows! {
     PositionArea => "none", POSITION_AREA;
     PositionTryFallbacks => "none", POSITION_TRY_FALLBACKS;
     PositionTryOrder => "normal", POSITION_TRY_ORDER;
-    PositionVisibility => "anchors-visible", POSITION_VISIBILITY;
+    PositionVisibility => "anchor-visible", POSITION_VISIBILITY;
     CornerTopLeftShape => "superellipse(1)", CORNER_SHAPE;
     CornerTopRightShape => "superellipse(1)", CORNER_SHAPE;
     CornerBottomLeftShape => "superellipse(1)", CORNER_SHAPE;
@@ -570,16 +571,22 @@ mod tests {
             (
                 "position-visibility",
                 "anchors-visible",
-                Some("anchors-visible"),
+                Some("anchor-visible"),
             ),
             (
                 "position-visibility",
-                "no-overflow anchors-valid",
-                Some("anchors-valid no-overflow"),
+                "anchor-valid anchors-visible",
+                Some("anchor-valid anchor-visible"),
+            ),
+            (
+                "position-visibility",
+                "no-overflow anchor-valid",
+                Some("anchor-valid no-overflow"),
             ),
             ("position-visibility", "foobar", None),
-            ("position-visibility", "always anchors-valid", None),
-            ("position-visibility", "anchors-valid anchors-valid", None),
+            ("position-visibility", "always anchor-valid", None),
+            ("position-visibility", "anchor-valid anchor-valid", None),
+            ("position-visibility", "anchors-valid", None),
             ("corner-top-left-shape", "scoop", Some("superellipse(-1)")),
             (
                 "corner-top-left-shape",

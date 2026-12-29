@@ -9,7 +9,7 @@ use super::syntax::{
     FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::{
-    space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, LENGTH_ANY, LENGTH_PCT, NONE, NONE_ALL, NORMAL,
+    space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, LENGTH_PCT, NONE, NONE_ALL, NORMAL,
     NUMBER_NON_NEGATIVE, STR,
 };
 use crate::computed::{StylePool, WritingMode};
@@ -17,19 +17,6 @@ use crate::computed::{StylePool, WritingMode};
 static ALTERNATE: Syntax = Syntax::Keywords(&["alternate"]);
 static OVERSCROLL_BEHAVIOR: Syntax = Syntax::Keywords(&["auto", "contain", "none"]);
 static OVER_UNDER: Syntax = Syntax::Keywords(&["over", "under"]);
-// Stylo TextAutospace bitflags: mixed keywords in any order, serialized in
-// flag order, with insert and replace mutually exclusive.
-static TEXT_AUTOSPACE: FlagSpec = FlagSpec::new(
-    &[
-        "ideograph-alpha",
-        "ideograph-numeric",
-        "punctuation",
-        "insert",
-        "replace",
-    ],
-    FlagOutput::SpaceList,
-)
-.groups(&[0b11000]);
 // Stylo TextEmphasisPosition: exactly one of over or under, optional left;
 // right is removed because it is the default horizontal side.
 static TEXT_EMPHASIS_POSITION: FlagSpec =
@@ -108,7 +95,7 @@ static RUBY_POSITION: Syntax = Syntax::Map(
 
 // Stylo GenericTextDecorationInset ToCss: one endpoint when both are equal.
 // The percentage pref is off in the servo build, so endpoints are lengths only.
-static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[AUTO, Syntax::PairDedup(&LENGTH_ANY)]);
+static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[AUTO, Syntax::PairDedup(&LENGTH_PCT)]);
 
 // TextOverflow takes one side: clip, ellipsis or a string.
 static TEXT_OVERFLOW: Syntax = Syntax::OneOf(&[STR, Syntax::Keywords(&["clip", "ellipsis"])]);
@@ -307,10 +294,7 @@ pub static ROWS: &[ExtRow] = rows! {
     TextAlignAll => "start", Syntax::Keywords(&[
         "start", "end", "left", "right", "center", "justify", "match-parent",
     ]);
-    TextAutospace => "normal", Syntax::OneOf(&[
-        Syntax::Keywords(&["normal", "auto", "no-autospace"]),
-        Syntax::FlagSet(&TEXT_AUTOSPACE),
-    ]);
+    TextAutospace => "no-autospace", Syntax::Keywords(&["no-autospace", "normal"]);
     TextCombineUpright => "none", NONE_ALL;
     TextDecorationInset => "0px", TEXT_DECORATION_INSET;
     TextDecorationSkipInk => "auto", Syntax::Keywords(&["auto", "none", "all"]);
@@ -449,35 +433,14 @@ mod tests {
             (PropertyId::TextAlignAll, "auto", None),
             (PropertyId::TextAlignAll, "10px", None),
             (PropertyId::TextAutospace, "normal", Some("normal")),
-            (PropertyId::TextAutospace, "auto", Some("auto")),
             (
                 PropertyId::TextAutospace,
                 "no-autospace",
                 Some("no-autospace"),
             ),
-            (
-                PropertyId::TextAutospace,
-                "punctuation ideograph-alpha",
-                Some("ideograph-alpha punctuation"),
-            ),
-            (
-                PropertyId::TextAutospace,
-                "insert ideograph-alpha",
-                Some("ideograph-alpha insert"),
-            ),
-            (
-                PropertyId::TextAutospace,
-                "punctuation insert",
-                Some("punctuation insert"),
-            ),
-            (
-                PropertyId::TextAutospace,
-                "ideograph-alpha ideograph-numeric replace",
-                Some("ideograph-alpha ideograph-numeric replace"),
-            ),
-            (PropertyId::TextAutospace, "insert punctuation normal", None),
-            (PropertyId::TextAutospace, "punctuation punctuation", None),
-            (PropertyId::TextAutospace, "insert replace", None),
+            (PropertyId::TextAutospace, "auto", None),
+            (PropertyId::TextAutospace, "ideograph-alpha", None),
+            (PropertyId::TextAutospace, "punctuation insert", None),
             (PropertyId::TextBoxEdge, "auto", Some("auto")),
             (PropertyId::TextBoxEdge, "text", Some("text")),
             (PropertyId::TextBoxEdge, "TEXT", Some("text")),
@@ -511,7 +474,13 @@ mod tests {
             (PropertyId::TextDecorationInset, "1px 2px", Some("1px 2px")),
             (PropertyId::TextDecorationInset, "0.5em", Some("8px")),
             (PropertyId::TextDecorationInset, "1px 1px", Some("1px")),
-            (PropertyId::TextDecorationInset, "10%", None),
+            (PropertyId::TextDecorationInset, "10%", Some("10%")),
+            (
+                PropertyId::TextDecorationInset,
+                "calc(1px + 5%)",
+                Some("calc(5% + 1px)"),
+            ),
+            (PropertyId::TextDecorationInset, "10px 5%", Some("10px 5%")),
             (PropertyId::TextDecorationInset, "1px 2px 3px", None),
             (PropertyId::TextDecorationSkipInk, "auto", Some("auto")),
             (PropertyId::TextDecorationSkipInk, "none", Some("none")),

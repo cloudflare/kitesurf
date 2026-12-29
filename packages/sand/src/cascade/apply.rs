@@ -3572,10 +3572,12 @@ fn apply_early_resolved(
         }
         PropertyId::FontFamily => apply_font_family(state, resolved, pool),
         PropertyId::ColorScheme => match parse::parse_color_scheme(resolved) {
-            Some(bits) => {
+            Some(value) => {
                 let mask = FLAG_COLOR_SCHEME_MASK;
-                state.box_style.flags =
-                    (state.box_style.flags & !mask) | (u32::from(bits) << FLAG_COLOR_SCHEME_SHIFT);
+                state.box_style.flags = (state.box_style.flags & !mask)
+                    | (u32::from(value.bits) << FLAG_COLOR_SCHEME_SHIFT);
+                let id = pool.intern_font_families(value.names);
+                state.rare_mut(pool).color_scheme = id;
                 true
             }
             None => false,
@@ -3732,7 +3734,7 @@ fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePoo
 fn apply_compiled_none(s: &mut ApplyState, prop: PropertyId, pool: &mut StylePool) -> bool {
     use PropertyId::*;
     match prop {
-        Content => apply_compiled_content(s, "none", pool),
+        Content => apply_compiled_content(s, "normal", pool),
         TextDecorationLine => set_paint!(s, pool, text_decoration_line, 0),
         BoxShadow => clear_effects(
             s,
@@ -4303,6 +4305,7 @@ fn copy_property(
         ColorScheme => {
             let mask = FLAG_COLOR_SCHEME_MASK;
             s.box_style.flags = (s.box_style.flags & !mask) | (b.flags & mask);
+            s.rare_mut(pool).color_scheme = r.color_scheme;
         }
         TextWrapStyle => s.box_style.text_wrap = b.text_wrap,
         WordBreak => s.box_style.word_break = b.word_break,
@@ -4940,7 +4943,8 @@ fn apply_extras(
                 return false;
             }
             let normalized = parse::serialize_content(text);
-            apply_compiled_content(s, &normalized, pool)
+            let computed = parse::content_computed(&normalized, ctx, limits, pool);
+            apply_compiled_content(s, &computed, pool)
         }
         GridTemplateColumns | GridTemplateRows => match grid::parse_track_list(v, ctx, limits) {
             Some(tracks) => {
@@ -6353,6 +6357,8 @@ mod tests {
                 "Arial, sans-serif, \"Apple Color Emoji\"",
                 "Arial, sans-serif, Apple Color Emoji",
             ),
+            ("--foo", "\"--foo\""),
+            ("emoji monospace", "emoji monospace"),
             ("monospace, monospace", "monospace, monospace"),
             ("\"serif\", serif", "\"serif\", serif"),
             ("'A\"B'", "\"A\\\"B\""),
@@ -6381,7 +6387,15 @@ mod tests {
             ("\"a\\\\b\"", "\"a\\\\b\""),
             ("'\\201C'", "\"\u{201c}\""),
             ("'\\a'", "\"\\a \""),
-            ("'a' counter(x) url(a.png)", "\"a\" counter(x) url(a.png)"),
+            (
+                "'a' counter(x) url(a.png)",
+                "\"a\" counter(x) url(\"a.png\")",
+            ),
+            (
+                "linear-gradient(red, blue)",
+                "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))",
+            ),
+            ("url(a.png)", "url(\"a.png\")"),
             ("'a' / 'alt'", "\"a\" / \"alt\""),
             ("counters(x, '.')", "counters(x, '.')"),
             (
@@ -6390,7 +6404,7 @@ mod tests {
             ),
             ("'a\\'b'", "\"a'b\""),
             ("\"plain\"", "\"plain\""),
-            ("none", "none"),
+            ("none", "normal"),
         ];
         for (value, expected) in cases {
             let css = format!("div {{ content: {value} }}");

@@ -9,7 +9,7 @@ use super::{ExtRow, ExtValue, Sep, Syntax, AUTO, AUTO_NONE, LENGTH_ANY, LENGTH_P
 
 static SCROLL_PADDING_SIDE: Syntax = Syntax::OneOf(&[AUTO, LENGTH_PCT_NON_NEGATIVE]);
 
-static SNAP_TYPE_AXIS: Syntax = Syntax::Keywords(&["x", "y", "block", "inline"]);
+static SNAP_TYPE_AXIS: Syntax = Syntax::Keywords(&["x", "y", "block", "inline", "both", "pair"]);
 static SNAP_TYPE_STRICTNESS: Syntax = Syntax::Keywords(&["mandatory", "proximity"]);
 
 /// `x proximity` keeps only the axis; proximity is the default.
@@ -56,7 +56,7 @@ static SNAP_ALIGN_KEYWORD: Syntax = Syntax::Keywords(&["none", "start", "end", "
 static SCROLL_SNAP_ALIGN: Syntax = Syntax::PairDedup(&SNAP_ALIGN_KEYWORD);
 
 pub static ROWS: &[ExtRow] = rows! {
-    OverflowAnchor => "auto", AUTO_NONE;
+    OverflowAnchor => "auto", Syntax::Keywords(&["auto", "none", "visible"]);
     ScrollAxisLock => "auto", AUTO_NONE;
     ScrollInitialTarget => "none", Syntax::Keywords(&["none", "nearest"]);
     ScrollMarginBlockEnd => "0px", LENGTH_ANY;
@@ -93,8 +93,8 @@ mod tests {
         let cases: &[(PropertyId, &str, Option<&str>)] = &[
             (PropertyId::OverflowAnchor, "auto", Some("auto")),
             (PropertyId::OverflowAnchor, "none", Some("none")),
+            (PropertyId::OverflowAnchor, "visible", Some("visible")),
             (PropertyId::OverflowAnchor, "bogus", None),
-            (PropertyId::OverflowAnchor, "auto none", None),
             (PropertyId::ScrollAxisLock, "auto", Some("auto")),
             (PropertyId::ScrollAxisLock, "none", Some("none")),
             (PropertyId::ScrollAxisLock, "bogus", None),
@@ -138,7 +138,13 @@ mod tests {
             (PropertyId::ScrollSnapType, "block", Some("block")),
             (PropertyId::ScrollSnapType, "mandatory", None),
             (PropertyId::ScrollSnapType, "x y", None),
-            (PropertyId::ScrollSnapType, "none mandatory", None),
+            (PropertyId::ScrollSnapType, "both", Some("both")),
+            (
+                PropertyId::ScrollSnapType,
+                "pair mandatory",
+                Some("pair mandatory"),
+            ),
+            (PropertyId::ScrollSnapType, "both x", None),
             (PropertyId::ScrollSnapAlign, "start", Some("start")),
             (PropertyId::ScrollSnapAlign, "start end", Some("start end")),
             (PropertyId::ScrollSnapAlign, "center center", Some("center")),
