@@ -10,6 +10,7 @@ use super::backgrounds::{
 use super::syntax::{parse_part, rows, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
 use super::{
     ExtRow, ExtValue, Sep, AUTO, COLOR, IMAGE, LENGTH_NON_NEGATIVE, LENGTH_PCT, NUMBER_ANY, NONE,
+    STR,
 };
 use crate::computed::StylePool;
 use crate::properties::{expand_shorthand, ExpandedDecl, PropertyId, ShorthandId};
@@ -152,7 +153,7 @@ pub static ROWS: &[ExtRow] = rows! {
     WebkitBoxPack => "start", Syntax::Keywords(&["start", "center", "end", "justify"]);
     WebkitBoxReflect => "none", BOX_REFLECT, NONE;
     WebkitFontSmoothing => "auto", Syntax::Keywords(&["auto", "none", "antialiased", "subpixel-antialiased"]);
-    WebkitLocale => "auto", AUTO;
+    WebkitLocale => "auto", Syntax::OneOf(&[AUTO, STR]);
     WebkitMaskBoxImageOutset => "0", BORDER_IMAGE_OUTSET;
     WebkitMaskBoxImageRepeat => "stretch", BORDER_IMAGE_REPEAT;
     WebkitMaskBoxImageSlice => "0 fill", BORDER_IMAGE_SLICE;
