@@ -54,7 +54,7 @@ fn text_direction(text: &str) -> Option<bool> {
 #[cold]
 #[inline(never)]
 pub(crate) fn is_rtl<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) -> bool {
-    if let Some(own) = own_direction(dom, node, cache) {
+    if let Some(own) = cached_own_direction(dom, node, cache) {
         return own;
     }
     let parent = tree_parent(dom, node);
@@ -63,7 +63,7 @@ pub(crate) fn is_rtl<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) 
     while let Some(ancestor) = current {
         let known = cache
             .chain(ancestor, DIR_KEY, u32::MAX)
-            .or_else(|| own_direction(dom, ancestor, cache));
+            .or_else(|| cached_own_direction(dom, ancestor, cache));
         if let Some(known) = known {
             rtl = known;
             break;
@@ -99,30 +99,40 @@ fn reads_own_text<D: DomView>(dom: &D, node: NodeId) -> bool {
     }
 }
 
-/// The direction the element sets for itself, if any.
-fn own_direction<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) -> Option<bool> {
+/// How an element sets its own direction.
+enum OwnDirection {
+    /// The value is `true` for right-to-left.
+    Fixed(bool),
+    /// The element's text or value decides.
+    Auto,
+}
+
+fn declared_direction<D: DomView>(dom: &D, node: NodeId) -> Option<OwnDirection> {
     if dom.namespace(node) != NamespaceId::Html {
         return None;
     }
-    let tag = dom.tag_name(node)?;
-    let is_input = tag.len() == 5 && eq_ci(tag, "input");
-    let mut is_auto = tag.len() == 3 && eq_ci(tag, "bdi");
     if let Some(dir) = dom.attr_value(node, "dir") {
         if eq_ci(dir, "ltr") {
-            return Some(false);
+            return Some(OwnDirection::Fixed(false));
         }
         if eq_ci(dir, "rtl") {
-            return Some(true);
+            return Some(OwnDirection::Fixed(true));
         }
-        is_auto |= eq_ci(dir, "auto");
+        if eq_ci(dir, "auto") {
+            return Some(OwnDirection::Auto);
+        }
     }
-    if !is_auto {
-        let is_tel = is_input && input_type(dom, node).is_some_and(|ty| eq_ci(ty, "tel"));
-        return is_tel.then_some(false);
+    let tag = dom.tag_name(node)?;
+    if eq_ci(tag, "bdi") {
+        return Some(OwnDirection::Auto);
     }
-    if let Some(known) = cache.chain(node, AUTO_KEY, u32::MAX) {
-        return Some(known);
-    }
+    let is_tel = eq_ci(tag, "input") && input_type(dom, node).is_some_and(|ty| eq_ci(ty, "tel"));
+    is_tel.then_some(OwnDirection::Fixed(false))
+}
+
+/// Whether the text or value of an `auto` element is right-to-left.
+fn auto_is_rtl<D: DomView>(dom: &D, node: NodeId) -> bool {
+    let is_input = dom.tag_name(node).is_some_and(|tag| eq_ci(tag, "input"));
     let found = if !is_input {
         first_strong_in(dom, node)
     } else if input_type(dom, node).is_some_and(|ty| eq_ci_any(ty, INPUTS_WITHOUT_TEXT)) {
@@ -130,7 +140,26 @@ fn own_direction<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) -> O
     } else {
         dom.attr_value(node, "value").and_then(text_direction)
     };
-    let rtl = found.unwrap_or(false);
+    found.unwrap_or(false)
+}
+
+/// The direction the element sets for itself, if any. `Some(true)` is right-to-left.
+pub(crate) fn own_direction<D: DomView>(dom: &D, node: NodeId) -> Option<bool> {
+    match declared_direction(dom, node)? {
+        OwnDirection::Fixed(rtl) => Some(rtl),
+        OwnDirection::Auto => Some(auto_is_rtl(dom, node)),
+    }
+}
+
+/// `own_direction` that scans the text of an `auto` element once per cache.
+fn cached_own_direction<D: DomView>(dom: &D, node: NodeId, cache: &mut MatchCache) -> Option<bool> {
+    if let OwnDirection::Fixed(rtl) = declared_direction(dom, node)? {
+        return Some(rtl);
+    }
+    if let Some(known) = cache.chain(node, AUTO_KEY, u32::MAX) {
+        return Some(known);
+    }
+    let rtl = auto_is_rtl(dom, node);
     cache.store_chain(node, AUTO_KEY, u32::MAX, rtl);
     Some(rtl)
 }

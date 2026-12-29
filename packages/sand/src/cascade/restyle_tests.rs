@@ -5,7 +5,7 @@
 //! Incremental restyle tests against a fresh resolve of the changed DOM.
 
 use super::*;
-use crate::computed::CustomPropsId;
+use crate::computed::{CustomPropsId, Direction};
 use crate::dom::{DefaultFontMetrics, DefaultMediaEnv, TestDom};
 use crate::selectors::PseudoElement::{After, Before, Marker};
 use crate::test_support::CountingDom;
@@ -290,6 +290,55 @@ fn dir_auto_text_change_restyles_ancestors() {
     restyle_subtree(&dom, inserted, &mut styles, &media, &fonts, &index, &cfg);
     let fresh = resolve_document(&dom, &media, &fonts, &cfg, &[css]);
     compare_styles(&dom, &[], &styles, &fresh).unwrap();
+}
+
+#[test]
+fn auto_direction_sets_the_direction_property_and_follows_changes() {
+    let mut dom = TestDom::new();
+    let root = dom.root();
+    let mut nodes = Vec::new();
+    for (tag, text) in [
+        ("div", "123"),
+        ("div", "אבג"),
+        ("bdi", "abc"),
+        ("bdi", "אבג"),
+    ] {
+        let node = dom.create_element(tag);
+        if tag == "div" {
+            dom.set_attr(node, "dir", "auto");
+        }
+        dom.append_child(root, node);
+        let span = dom.create_element("span");
+        dom.append_child(node, span);
+        let text_node = dom.create_text(text);
+        dom.append_child(span, text_node);
+        nodes.push((node, span));
+    }
+    let media = DefaultMediaEnv::default();
+    let fonts = DefaultFontMetrics;
+    let cfg = SandConfig::default();
+    let mut styles = resolve_document(&dom, &media, &fonts, &cfg, &[""]);
+    let directions = |styles: &DocumentStyles| -> Vec<Direction> {
+        let of = |node: NodeId| styles.pool.get(styles.style_for(node.as_usize())).direction;
+        nodes.iter().map(|&(_, span)| of(span)).collect()
+    };
+    let (ltr, rtl) = (Direction::Ltr, Direction::Rtl);
+    assert_eq!(directions(&styles), [ltr, rtl, ltr, rtl]);
+
+    // The span stops counting for its parent, so the parent has no strong text left.
+    let (auto, span) = nodes[1];
+    dom.set_attr(span, "dir", "auto");
+    let index = build_rule_index(&cfg.ua_stylesheet, &[""], &media, &cfg.limits);
+    let env = resolve_env(&media, &fonts);
+    styles.restyle_for_attr_change(&dom, &index, span, "dir", env, &cfg.limits);
+    let auto_style = styles.pool.get(styles.style_for(auto.as_usize()));
+    assert_eq!(auto_style.direction, ltr);
+
+    let (_, first) = nodes[0];
+    let inserted = dom.create_text("אבג");
+    dom.append_child(first, inserted);
+    restyle_subtree(&dom, first, &mut styles, &media, &fonts, &index, &cfg);
+    assert_eq!(directions(&styles), [rtl, rtl, ltr, rtl]);
 }
 
 #[test]

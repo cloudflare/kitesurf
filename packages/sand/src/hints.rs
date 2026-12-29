@@ -10,6 +10,7 @@ use crate::computed::shadows_transforms::parse_transform_list;
 use crate::dom::{DomView, NamespaceId, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::{expand_shorthand, lookup_property, PropertyId, ShorthandId};
+use crate::selectors::directionality::own_direction;
 use crate::syntax::tokenizer::with_tokens;
 use crate::syntax::{Token, TokenKind};
 use std::cmp::Ordering;
@@ -409,8 +410,8 @@ pub fn collect_presentational_hints_into<D: DomView>(
         return;
     }
     let tag = dom.tag_name(node).unwrap_or("");
-    let cell = matches!(tag, "td" | "th");
-    if !cell && !dom.has_any_attr_matching(node, is_presentational_hint_attr) {
+    let implied = matches!(tag, "td" | "th" | "bdi");
+    if !implied && !dom.has_any_attr_matching(node, is_presentational_hint_attr) {
         return;
     }
     match dom.namespace(node) {
@@ -867,14 +868,13 @@ fn hidden_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
 }
 
 fn direction<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
-    let Some(raw) = dom.attr_value(node, "dir") else {
+    let own = own_direction(dom, node);
+    if let Some(rtl) = own {
+        push_hint(out, Direction, if rtl { "rtl" } else { "ltr" });
+    }
+    let Some(value) = dom.attr_value(node, "dir") else {
         return;
     };
-    let value = raw.trim_ascii();
-    if let Some(value) = ci_pick(value, &["ltr", "rtl"]) {
-        push_hint(out, Direction, value);
-        return;
-    }
     if crate::ascii::eq_ci(value, "auto") {
         if matches!(tag, "bdo" | "textarea" | "pre") {
             return;
@@ -887,7 +887,7 @@ fn direction<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         push_hint(out, UnicodeBidi, bidi);
         return;
     }
-    if tag == "body" {
+    if own.is_none() && tag == "body" {
         push_hint(out, Direction, "ltr");
     }
 }
@@ -1580,6 +1580,13 @@ mod tests {
         assert_eq!(hint(&dom, embed, Display), None);
         let auto = element(&mut dom, "div", &[("dir", "auto")]);
         assert_hint(&dom, auto, UnicodeBidi, "isolate");
+        assert_hint(&dom, auto, Direction, "ltr");
+        let bdi = element(&mut dom, "bdi", &[]);
+        for (parent, text) in [(auto, "12 \u{5d0}bc"), (bdi, "\u{5d0}")] {
+            let text = dom.create_text(text);
+            dom.append_child(parent, text);
+            assert_hint(&dom, parent, Direction, "rtl");
+        }
         let search = element(&mut dom, "input", &[("type", "SEARCH"), ("dir", "auto")]);
         assert_hint(&dom, search, UnicodeBidi, "plaintext");
         let bdo = element(&mut dom, "bdo", &[("dir", "auto")]);

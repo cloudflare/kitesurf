@@ -47,7 +47,7 @@ use crate::properties::{
 use crate::selectors::matcher::{
     matches_selector_presence_checked, ops_refer_to_scope, subject_can_match,
 };
-use crate::selectors::directionality::{auto_direction_root, is_rtl};
+use crate::selectors::directionality::{auto_direction_root, is_rtl, own_direction};
 use crate::selectors::{matches_selector_list_with_cache, MatchCache};
 use crate::selectors::{
     nested_selector_list, scan_doc_presence, AncestorFilter, Combinator, CompiledSelector,
@@ -324,7 +324,7 @@ impl DocumentStyles {
         limits: &StyleLimits,
     ) -> usize {
         let features = index.feature_set();
-        let scope =
+        let mut scope =
             if attr_name.eq_ignore_ascii_case("class") || attr_name.eq_ignore_ascii_case("id") {
                 InvalidationScope {
                     document: true,
@@ -372,6 +372,12 @@ impl DocumentStyles {
                 }
                 scope
             };
+        // These decide the direction that an element or an ancestor reads from its text.
+        if crate::ascii::eq_ci_any(attr_name, &["dir", "value", "type"])
+            && auto_direction_root(dom, changed) != changed
+        {
+            scope.document = true;
+        }
         self.restyle_by_scope(dom, index, changed, env, limits, scope)
     }
 
@@ -651,7 +657,7 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
     } else if index.has_dir_rules {
         widen_dir_root(dom, root)
     } else {
-        root
+        auto_direction_root(dom, root)
     };
     let cache = {
         let slot = &mut styles.restyle_cache.0;
@@ -5102,6 +5108,9 @@ fn hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
     if let Some(tag) = tag {
         mix_attr_hash(&mut hash, fnv_str_lower(tag));
     }
+    if own_direction(dom, node) == Some(true) {
+        mix_attr_hash(&mut hash, 0x6469_722d_7274_6c01);
+    }
     hash
 }
 
@@ -5122,13 +5131,19 @@ fn same_hint_attrs<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
                     || dom.attr_value(from, name) == dom.attr_value(of, name));
         }) && same
     };
-    if !subset(a, b) || !subset(b, a) {
+    // Equal `dir=auto` attributes still differ when the texts do.
+    if !subset(a, b) || !subset(b, a) || own_direction(dom, a) != own_direction(dom, b) {
         return false;
     }
     if namespace == crate::dom::NamespaceId::Html && tag.is_some_and(is_cell_tag) {
         return crate::hints::table_cellpadding(dom, a) == crate::hints::table_cellpadding(dom, b);
     }
     true
+}
+
+/// A `bdi` reads its direction from its text without any attribute.
+fn is_bdi_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("bdi")
 }
 
 fn is_cell_tag(tag: &str) -> bool {
@@ -5147,7 +5162,9 @@ fn scan_node_attrs<'a, D: DomView>(
     let fast = index.attr_tests.is_empty() && !index.has_any_atom_flag(ATOM_FLAG_STRUCTURAL_ATTR);
     if fast {
         let cell_hint = table_has_cellpadding && dom.tag_name(node).is_some_and(is_cell_tag);
-        let has_hints = cell_hint || dom.has_any_attr_matching(node, is_presentational_hint_attr);
+        let has_hints = cell_hint
+            || dom.has_any_attr_matching(node, is_presentational_hint_attr)
+            || dom.tag_name(node).is_some_and(is_bdi_tag);
         let has_cellpadding = is_table && dom.attr_value(node, "cellpadding").is_some();
         let (inline_hash, has_sibling, inline_attr) = inline_style_scan(dom, node);
         return NodeAttrScan {
@@ -5173,8 +5190,9 @@ fn scan_node_attrs_slow<'a, D: DomView>(
     table_has_cellpadding: bool,
     _is_table: bool,
 ) -> NodeAttrScan {
-    let is_cell = dom.tag_name(node).is_some_and(is_cell_tag);
-    let mut has_hints = is_cell && table_has_cellpadding;
+    let tag = dom.tag_name(node);
+    let is_cell = tag.is_some_and(is_cell_tag);
+    let mut has_hints = (is_cell && table_has_cellpadding) || tag.is_some_and(is_bdi_tag);
     let mut has_cellpadding = false;
     let mut key = 0u64;
     let mut rejected = false;
