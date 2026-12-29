@@ -613,6 +613,12 @@ fn webkit_legacy_properties_match_chrome() {
         ]
     );
     assert!(expand_shorthand(WebkitBorderImage, "url(a.png) /", &StyleLimits::default()).is_none());
+    for id in [WebkitBorderImage, BorderImage] {
+        let expands = |value| expand_shorthand(id, value, &StyleLimits::default()).is_some();
+        assert!(!expands("1% fill 2%"));
+        assert!(expands("fill 1% 2%"));
+        assert!(expands("1% 2% fill"));
+    }
     let image = expand_shorthand(
         WebkitMaskBoxImage,
         "url(x.png) 10 / 20 / 5 round",

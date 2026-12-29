@@ -1959,7 +1959,14 @@ fn expand_nine_piece(
             .filter(|token| !crate::ascii::eq_ci(token, "fill"))
             .collect::<Vec<_>>();
         shorten_slice_sides(&mut parts);
-        let has_fill = slice.iter().any(|token| crate::ascii::eq_ci(token, "fill"));
+        let fill = slice
+            .iter()
+            .position(|token| crate::ascii::eq_ci(token, "fill"));
+        // `fill` may stand before or after the sides, never between them.
+        if fill.is_some_and(|at| at != 0 && at + 1 != slice.len()) {
+            return None;
+        }
+        let has_fill = fill.is_some();
         if force_fill || has_fill {
             parts.push("fill");
         }
