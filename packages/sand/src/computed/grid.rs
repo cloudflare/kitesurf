@@ -1392,7 +1392,7 @@ mod tests {
         let limits = StyleLimits::default();
         let many_rows = vec!["\"a\""; 200].join(" ");
         assert_eq!(
-            super::parse_grid_template_areas(&many_rows, &limits).map(|areas| areas.len()),
+            super::parse_grid_template_areas(&many_rows, &limits).map(|(areas, _, _)| areas.len()),
             Some(1)
         );
         assert!(

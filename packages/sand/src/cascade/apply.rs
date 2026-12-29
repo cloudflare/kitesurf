@@ -5842,7 +5842,7 @@ mod tests {
         let css = "div { --lh: calc(1.25/.875); line-height: var(--lh); }";
         assert_eq!(style(css).2.line_height, b.line_height);
         let css = "div { font-size: 14px; line-height: calc(10px + 5%); }";
-        let px = LineHeightValue::Px(10.0 + 14.0 * 5.0 / 100.0);
+        let px = LineHeightValue::Px(10.6875);
         assert_eq!(style(css).2.line_height, px);
     }
 
