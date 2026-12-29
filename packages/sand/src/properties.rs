@@ -633,6 +633,7 @@ properties! {
     UnicodeBidi "unicode-bidi" false Ext;
     UserSelect "user-select" false Ext;
     VectorEffect "vector-effect" false Ext;
+    VerticalAlign "vertical-align" false Ext;
     ViewTimelineAxis "view-timeline-axis" false Ext;
     ViewTimelineInset "view-timeline-inset" false Ext;
     ViewTimelineName "view-timeline-name" false Ext;
@@ -1199,7 +1200,6 @@ shorthands! {
     TimelineTriggerActivationRange "timeline-trigger-activation-range" => [TimelineTriggerActivationRangeStart, TimelineTriggerActivationRangeEnd];
     TimelineTriggerActiveRange "timeline-trigger-active-range" => [TimelineTriggerActiveRangeStart, TimelineTriggerActiveRangeEnd];
     Transition "transition" => [TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior];
-    VerticalAlign "vertical-align" => [AlignmentBaseline, BaselineShift, BaselineSource];
     ViewTimeline "view-timeline" => [ViewTimelineName, ViewTimelineAxis, ViewTimelineInset];
     WhiteSpace "white-space" => [WhiteSpaceCollapse, TextWrapMode];
 }
@@ -1423,6 +1423,8 @@ mod tests {
             Some(ShorthandId::WhiteSpace)
         );
         assert_eq!(lookup_shorthand("text-wrap"), Some(ShorthandId::TextWrap));
+        assert_eq!(lookup_property("vertical-align"), Some(VerticalAlign));
+        assert_eq!(lookup_shorthand("vertical-align"), None);
         assert_eq!(lookup_property("line-clamp"), None);
         assert_eq!(lookup_property("-webkit-line-clamp"), Some(LineClamp));
         assert_eq!(lookup_property("-moz-box-orient"), None);

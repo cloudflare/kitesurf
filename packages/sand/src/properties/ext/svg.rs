@@ -140,7 +140,7 @@ static PAINT_ORDER_SPEC: FlagSpec = FlagSpec::new(
 .singles(&["normal"]);
 static PAINT_ORDER: Syntax = Syntax::FlagSet(&PAINT_ORDER_SPEC);
 
-/// `alignment-baseline` keywords, which `vertical-align` also accepts.
+/// `alignment-baseline` keywords.
 pub(crate) const ALIGNMENT_BASELINES: &[&str] = &[
     "baseline",
     "text-bottom",

@@ -646,20 +646,8 @@ fn push_margin_x(out: &mut Hints, left: &str, right: &str) {
     push_hints(out, &[(MarginLeft, left), (MarginRight, right)]);
 }
 
-/// Sets the longhands of `vertical-align`: `top` and `bottom` shift, other keywords align.
 fn push_vertical_align(out: &mut Hints, value: &str) {
-    let (alignment, shift) = match value {
-        "top" | "bottom" => ("baseline", value),
-        _ => (value, "0px"),
-    };
-    push_hints(
-        out,
-        &[
-            (AlignmentBaseline, alignment),
-            (BaselineShift, shift),
-            (BaselineSource, "auto"),
-        ],
-    );
+    push_hint(out, VerticalAlign, value);
 }
 
 fn push_replaced_align(raw: &str, out: &mut Hints) {
@@ -1081,12 +1069,8 @@ mod tests {
             &[("nowrap", "")],
             &[(WhiteSpaceCollapse, "collapse"), (TextWrapMode, "nowrap")],
         );
-        check("td", &[("valign", "bottom")], &[(BaselineShift, "bottom")]);
-        check(
-            "td",
-            &[("valign", "middle")],
-            &[(AlignmentBaseline, "middle"), (BaselineShift, "0px")],
-        );
+        check("td", &[("valign", "bottom")], &[(VerticalAlign, "bottom")]);
+        check("td", &[("valign", "middle")], &[(VerticalAlign, "middle")]);
         check("hr", &[("noshade", "")], &[(BackgroundColor, "gray")]);
         check("hr", &[("align", "left")], &[(MarginLeft, "0")]);
         check("br", &[("clear", "left")], &[(Clear, "left")]);
@@ -1097,12 +1081,8 @@ mod tests {
         check("img", &[("border", "3")], &[(BorderLeftWidth, "3px")]);
         let img = element(&mut dom, "img", &[("width", "20"), ("height", "10")]);
         assert_hint(&dom, img, AspectRatio, "auto 20/10");
-        check(
-            "img",
-            &[("align", "middle")],
-            &[(AlignmentBaseline, "middle")],
-        );
-        check("img", &[("align", "left")], &[(BaselineShift, "top")]);
+        check("img", &[("align", "middle")], &[(VerticalAlign, "middle")]);
+        check("img", &[("align", "left")], &[(VerticalAlign, "top")]);
         check("input", &[("vspace", "1")], &[(MarginTop, "1px")]);
         let input = element(&mut dom, "input", &[("type", "image"), ("border", "2")]);
         assert_hint(&dom, input, BorderTopWidth, "2px");

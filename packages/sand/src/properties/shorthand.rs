@@ -8,8 +8,6 @@ use std::borrow::Cow;
 
 use super::PropertyId::*;
 use super::ShorthandId::*;
-use super::ext::svg::ALIGNMENT_BASELINES;
-use super::ext::text::BASELINE_SHIFTS;
 use super::{
     all_reset_props, longhands_for, lookup_shorthand, parse_css_wide, shorthand_name,
     CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId,
@@ -214,7 +212,6 @@ enum Spec {
     PlaceAlign,
     TwoCorner,
     GridLine,
-    VerticalAlign,
     Slots(&'static [SlotRule], &'static [&'static str]),
     Fn(fn(&[&str], &StyleLimits, &mut Vec<ExpandedDecl>) -> Option<()>),
     Rule,
@@ -223,12 +220,7 @@ impl Spec {
     fn borrowed(self) -> bool {
         matches!(
             self,
-            Spec::Box4
-                | Spec::Pair
-                | Spec::PairKw(_)
-                | Spec::BorderSide
-                | Spec::BorderSides(..)
-                | Spec::VerticalAlign
+            Spec::Box4 | Spec::Pair | Spec::PairKw(_) | Spec::BorderSide | Spec::BorderSides(..)
         )
     }
 }
@@ -309,7 +301,6 @@ fn shorthand_spec(shorthand: ShorthandId) -> Option<Spec> {
         PageBreakBefore => Spec::Fn(expand_page_break_before),
         PageBreakInside => Spec::Fn(expand_page_break_inside),
         Marker => Spec::Fn(expand_marker),
-        VerticalAlign => Spec::VerticalAlign,
         FontSynthesis => Spec::Fn(expand_font_synthesis),
         FontVariant => Spec::Fn(expand_font_variant),
         Mask => Spec::Fn(expand_mask),
@@ -368,12 +359,10 @@ impl<'a> ExpandSink<'a> for BorrowedOut<'a> {
         raw_value: &str,
         limits: &StyleLimits,
     ) {
-        // Border shorthands and vertical-align validate every token before pushing,
-        // so their borrowed entries need no second longhand_accepts pass.
-        let accepted = matches!(
-            spec,
-            Spec::BorderSide | Spec::BorderSides(..) | Spec::VerticalAlign
-        ) || is_hot_box(shorthand, raw_value)
+        // Border shorthands validate every token before pushing, so their
+        // borrowed entries need no second longhand_accepts pass.
+        let accepted = matches!(spec, Spec::BorderSide | Spec::BorderSides(..))
+            || is_hot_box(shorthand, raw_value)
             || borrowed_iter(self).all(|(property, value)| {
                 parse_css_wide(value).is_some() || longhand_accepts(property, value, limits)
             });
@@ -569,7 +558,6 @@ fn expand_tokens_into<'a, S: ExpandSink<'a>>(
     out: &mut S,
 ) -> Option<()> {
     match spec {
-        Spec::VerticalAlign => vertical_align(tokens, limits, out),
         Spec::Box4 | Spec::Pair | Spec::PairKw(_) | Spec::BorderSide | Spec::BorderSides(..) => {
             expand_pattern(spec, shorthand, tokens, limits, out)
         }
@@ -2009,35 +1997,6 @@ fn expand_page_break_inside(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     page_break_decl(tokens, BreakInside, &PAGE_BREAK_INSIDE, out)
-}
-/// `[first | last] || <'alignment-baseline'> || <'baseline-shift'>`. Stylesheets use this
-/// shorthand often, so keywords are matched before the slower longhand parser runs.
-fn vertical_align<'a, S: ExpandSink<'a>>(
-    tokens: &[&'a str],
-    limits: &StyleLimits,
-    out: &mut S,
-) -> Option<()> {
-    let mut slots: [Option<&'a str>; 3] = [None; 3];
-    for &tok in tokens {
-        let slot = if keyword_in(tok, ALIGNMENT_BASELINES) {
-            0
-        } else if keyword_in(tok, BASELINE_SHIFTS) {
-            1
-        } else if keyword_in(tok, &["first", "last"]) {
-            2
-        } else if longhand_accepts(BaselineShift, tok, limits) {
-            1
-        } else {
-            return None;
-        };
-        if slots[slot].replace(tok).is_some() {
-            return None;
-        }
-    }
-    out.emit(AlignmentBaseline, slots[0].unwrap_or("baseline"));
-    out.emit(BaselineShift, slots[1].unwrap_or("0px"));
-    out.emit(BaselineSource, slots[2].unwrap_or("auto"));
-    Some(())
 }
 fn expand_slots(
     shorthand: ShorthandId,
@@ -4798,24 +4757,6 @@ mod tests {
         );
         assert!(expanded(TimelineTrigger, "--a scroll() entry /").is_empty());
         assert!(expanded(TimelineTrigger, "--a scroll() auto").is_empty());
-    }
-
-    #[test]
-    fn vertical_align_sets_the_baseline_longhands() {
-        // WPT css-inline/parsing/vertical-align-{valid,invalid}.html.
-        for (value, expected) in [
-            ("middle", ["middle", "0px", "auto"]),
-            ("baseline", ["baseline", "0px", "auto"]),
-            ("top", ["baseline", "top", "auto"]),
-            ("-10px", ["baseline", "-10px", "auto"]),
-            ("first baseline", ["baseline", "0px", "first"]),
-            ("middle 0", ["middle", "0", "auto"]),
-        ] {
-            assert_eq!(values(VerticalAlign, value), expected, "{value}");
-        }
-        for value in ["auto", "middle central", "top bottom", "none"] {
-            assert!(expanded(VerticalAlign, value).is_empty(), "{value}");
-        }
     }
 
     #[test]

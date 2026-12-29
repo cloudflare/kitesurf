@@ -205,8 +205,19 @@ fn emphasis_style(
 }
 static EMPHASIS_STYLE_SYNTAX: Syntax = Syntax::OneOf(&[NONE, STR, Syntax::Custom(emphasis_style)]);
 
-/// `baseline-shift` keywords, which `vertical-align` also accepts.
+/// `baseline-shift` keywords.
 pub(crate) const BASELINE_SHIFTS: &[&str] = &["sub", "super", "top", "bottom"];
+static VERTICAL_ALIGN_KEYWORDS: &[&str] = &[
+    "baseline",
+    "sub",
+    "super",
+    "text-top",
+    "text-bottom",
+    "middle",
+    "top",
+    "bottom",
+    "-webkit-baseline-middle",
+];
 
 static INITIAL_LETTER_SINK: Syntax = Syntax::Keywords(&["drop", "raise"]);
 static INITIAL_LETTER_INTEGER: Syntax = Syntax::Integer {
@@ -265,6 +276,10 @@ pub static ROWS: &[ExtRow] = rows! {
         LENGTH_PCT,
     ]);
     InitialLetter => "normal", INITIAL_LETTER;
+    VerticalAlign => "baseline", Syntax::OneOf(&[
+        Syntax::Keywords(VERTICAL_ALIGN_KEYWORDS),
+        LENGTH_PCT,
+    ]);
     TextEmphasisStyle => "none", EMPHASIS_STYLE_SYNTAX;
     TextBoxEdge => "auto", TEXT_BOX_EDGE;
     TextBoxTrim => "none", Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]);
@@ -638,6 +653,23 @@ mod tests {
             ),
             (PropertyId::TextUnderlinePosition, "from-font under", None),
             (PropertyId::TextUnderlinePosition, "left right", None),
+            (PropertyId::VerticalAlign, "baseline", Some("baseline")),
+            (PropertyId::VerticalAlign, "middle", Some("middle")),
+            (PropertyId::VerticalAlign, "5px", Some("5px")),
+            (PropertyId::VerticalAlign, "10%", Some("10%")),
+            (PropertyId::VerticalAlign, "0", Some("0px")),
+            (PropertyId::VerticalAlign, "calc(1px + 2px)", Some("3px")),
+            (PropertyId::VerticalAlign, "1em", Some("16px")),
+            (
+                PropertyId::VerticalAlign,
+                "-webkit-baseline-middle",
+                Some("-webkit-baseline-middle"),
+            ),
+            (PropertyId::VerticalAlign, "first baseline", None),
+            (PropertyId::VerticalAlign, "first", None),
+            (PropertyId::VerticalAlign, "central", None),
+            (PropertyId::VerticalAlign, "middle 0", None),
+            (PropertyId::VerticalAlign, "auto", None),
             (PropertyId::UnicodeBidi, "normal", Some("normal")),
             (PropertyId::UnicodeBidi, "embed", Some("embed")),
             (PropertyId::UnicodeBidi, "-webkit-isolate", Some("isolate")),
