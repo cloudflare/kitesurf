@@ -337,7 +337,7 @@ pub fn parse_text_shadows(
 enum OneArgOp {
     Angle(fn(f32) -> TransformOp),
     Scale(fn(f32) -> TransformOp),
-    LengthPct(fn(LengthPct) -> TransformOp),
+    LengthPct(fn(TransformLength) -> TransformOp),
     Px(fn(f32) -> TransformOp),
 }
 

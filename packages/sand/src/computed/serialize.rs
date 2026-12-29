@@ -13,7 +13,7 @@ use crate::computed::grid::{
 };
 use crate::computed::shapes::write_clip_path;
 use crate::computed::shadows_transforms::{
-    write_box_shadows, write_text_shadows, write_transform, TransformOp,
+    write_box_shadows, write_text_shadows, write_transform, TransformLength, TransformOp,
 };
 use crate::computed::types::*;
 use crate::computed::StylePool;
@@ -1068,9 +1068,15 @@ fn unzoom_lp(value: LengthPct, inv: f32) -> LengthPct {
     }
 }
 
-fn scale_pair(x: &mut LengthPct, y: &mut LengthPct, inv: f32) {
-    *x = unzoom_lp(*x, inv);
-    *y = unzoom_lp(*y, inv);
+fn unzoom_transform_length(value: &mut TransformLength, inv: f32) {
+    if let TransformLength::Lp(lp) = value {
+        *lp = unzoom_lp(*lp, inv);
+    }
+}
+
+fn scale_pair(x: &mut TransformLength, y: &mut TransformLength, inv: f32) {
+    unzoom_transform_length(x, inv);
+    unzoom_transform_length(y, inv);
 }
 pub(crate) fn unzoom_cold(
     effects: &mut EffectsStyle,
@@ -1090,7 +1096,9 @@ pub(crate) fn unzoom_cold(
     for op in &mut effects.transforms {
         match op {
             TransformOp::Translate(x, y) => scale_pair(x, y, inv),
-            TransformOp::TranslateX(v) | TransformOp::TranslateY(v) => *v = unzoom_lp(*v, inv),
+            TransformOp::TranslateX(v) | TransformOp::TranslateY(v) => {
+                unzoom_transform_length(v, inv);
+            }
             TransformOp::TranslateZ(v) | TransformOp::Perspective(v) => *v = unzoom_f32(*v, inv),
             TransformOp::Translate3D(x, y, z) => {
                 scale_pair(x, y, inv);
