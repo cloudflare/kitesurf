@@ -907,7 +907,7 @@ struct MatchKey<'a> {
 
 /// Entry flag: the parent is a flex or grid container.
 const MATCH_FLAG_FLEX_GRID: u8 = 1 << 0;
-/// Entry flag: a lookup also compares the two nodes' inline style text.
+/// Entry flag: a lookup also compares the two nodes' inline style text and SVG hints.
 const MATCH_FLAG_COMPARE_NODE: u8 = 1 << 1;
 /// Shift of the pseudo element slot in the entry flags.
 const MATCH_FLAG_PSEUDO_SHIFT: u8 = 2;
@@ -1002,7 +1002,8 @@ impl MatchTable {
             return None;
         }
         if key.flags & MATCH_FLAG_COMPARE_NODE != 0
-            && dom.inline_style(entry.node) != dom.inline_style(key.node)
+            && (dom.inline_style(entry.node) != dom.inline_style(key.node)
+                || !same_svg_hints(dom, entry.node, key.node))
         {
             return None;
         }
@@ -2494,7 +2495,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     None,
                 )
                 && self.same_hashed_attrs(key.ctx.attr_hash, entry.node, node)
-                && (!has_hints || same_hint_attrs(self.dom, entry.node, node));
+                && (!has_hints || same_svg_hints(self.dom, entry.node, node));
             if same {
                 let has_pseudos = entry.before != NO_STYLE
                     || entry.after != NO_STYLE
@@ -2890,23 +2891,36 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let reads_attr = self.matched_reads_attr();
         self.saw_attr |= reads_attr;
         let container_chain = self.container_chain_id;
+        let has_hints = !self.cache.hints.is_empty();
+        let hint_hash = if has_hints {
+            svg_hint_hash(dom, node)
+        } else {
+            0
+        };
+        // The inline style and the hints are not in the matched list.
+        let own_hash = inline_hash ^ hint_hash;
         let post_cacheable = !sibling_values
             && !inline_attr
-            && self.cache.hints.is_empty()
+            && (!has_hints || hint_hash != 0)
             && self.cache.matched.len() <= 64
             && !reads_attr;
         let post_hash = post_match_hash(
             parent_style,
             parent_flex_grid,
-            inline_hash,
+            own_hash,
             container_chain,
             &self.cache.matched,
         );
-        let flags = match_flags(parent_flex_grid, inline_hash != 0, 0, in_shadow_tree);
+        let flags = match_flags(
+            parent_flex_grid,
+            inline_hash != 0 || hint_hash != 0,
+            0,
+            in_shadow_tree,
+        );
         if post_cacheable {
             let key = MatchKey {
                 hash: post_hash,
-                extra: inline_hash,
+                extra: own_hash,
                 container_chain,
                 parent_style,
                 node,
@@ -2932,7 +2946,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             self.cache.post.store(
                 MatchKey {
                     hash: post_hash,
-                    extra: inline_hash,
+                    extra: own_hash,
                     container_chain,
                     parent_style,
                     node,
@@ -4727,10 +4741,17 @@ fn svg_hint_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
     }
 }
 
-/// Whether two SVG elements have the same hint attributes, in any order.
+/// Whether two elements get the same hints by `svg_hint_hash`, whatever the attribute order.
 #[cold]
 #[inline(never)]
-fn same_hint_attrs<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
+fn same_svg_hints<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
+    let namespace = dom.namespace(a);
+    if namespace != dom.namespace(b) {
+        return false;
+    }
+    if namespace != crate::dom::NamespaceId::Svg {
+        return true;
+    }
     let subset = |from: NodeId, of: NodeId| {
         let mut same = true;
         dom.for_each_attr_name(from, |name| {
@@ -4739,7 +4760,7 @@ fn same_hint_attrs<D: DomView>(dom: &D, a: NodeId, b: NodeId) -> bool {
                     || dom.attr_value(from, name) == dom.attr_value(of, name));
         }) && same
     };
-    dom.namespace(a) == dom.namespace(b) && subset(a, b) && subset(b, a)
+    dom.tag_name(a) == dom.tag_name(b) && subset(a, b) && subset(b, a)
 }
 
 fn is_cell_tag(tag: &str) -> bool {
@@ -4944,6 +4965,21 @@ mod tests {
             assert_ne!(ids[0], *id, "{index}");
         }
         assert_eq!(styles.style_for(plain.as_usize()), ids[5]);
+        // A structural rule turns the first level of sharing off.
+        let structural = "path:nth-child(even) { color: red } path:last-child { width: 1px }";
+        let styles = resolve(&dom, "", &[structural]);
+        for (index, path) in paths.iter().enumerate() {
+            let id = styles.style_for(path.as_usize());
+            let expected = attrs[index].iter().find(|attr| attr.0 == "d");
+            let expected =
+                expected.map_or("none".to_owned(), |(_, text)| format!("path(\"{text}\")"));
+            assert_eq!(ext_text(&styles, *path, "d"), Some(expected), "{index}");
+            assert_eq!(
+                id == styles.style_for(paths[0].as_usize()),
+                index == 0,
+                "{index}"
+            );
+        }
         let circles = [("5", "5px"), ("5", "5px"), ("6", "6px")].map(|(r, expected)| {
             let circle = element(&mut dom, root, "circle", &[("r", r)]);
             dom.set_namespace(circle, crate::dom::NamespaceId::Svg);
