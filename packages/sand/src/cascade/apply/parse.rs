@@ -419,35 +419,46 @@ fn has_content_control(text: &str) -> bool {
     text.bytes().any(|b| b.is_ascii_control())
 }
 
-fn write_counter_token(tok: &str, out: &mut String) -> bool {
+fn counter_token_parts(tok: &str) -> Option<(bool, Vec<String>)> {
     let (multi, prefix_len) =
         if tok.len() > 9 && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(") {
             (true, 9)
         } else if tok.len() > 8 && tok.as_bytes()[..8].eq_ignore_ascii_case(b"counter(") {
             (false, 8)
         } else {
-            return false;
+            return None;
         };
-    let Some(inner) = tok
+    let inner = tok
         .strip_suffix(')')
-        .and_then(|rest| rest.get(prefix_len..))
-    else {
-        return false;
-    };
+        .and_then(|rest| rest.get(prefix_len..))?;
     let cleaned = strip_comments(inner);
     let limits = StyleLimits::default();
-    let Some(parts) = split_tokens(&cleaned, Sep::Comma, &limits, true) else {
+    let parts = split_tokens(&cleaned, Sep::Comma, &limits, true)?;
+    if parts.iter().any(|part| part.trim_ascii().is_empty()) {
+        return None;
+    }
+    let parts = parts
+        .iter()
+        .map(|part| part.trim_ascii().to_owned())
+        .collect();
+    Some((multi, parts))
+}
+
+fn write_counter_token(tok: &str, out: &mut String) -> bool {
+    let Some((multi, parts)) = counter_token_parts(tok) else {
         return false;
     };
-    if parts.iter().any(|part| part.trim_ascii().is_empty()) {
-        return false;
-    }
+    let style_index = if multi { 2 } else { 1 };
     out.push_str(if multi { "counters(" } else { "counter(" });
+    let mut written = 0usize;
     for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
+        if index == style_index && crate::ascii::eq_ci(part, "decimal") {
+            continue;
+        }
+        if written > 0 {
             out.push_str(", ");
         }
-        let part = part.trim_ascii();
+        written += 1;
         if is_quoted_css_string(part) {
             let decoded = crate::syntax::unescape_css(&part[1..part.len() - 1]);
             serialize_string(&decoded, out);
@@ -460,6 +471,23 @@ fn write_counter_token(tok: &str, out: &mut String) -> bool {
     }
     out.push(')');
     true
+}
+
+fn write_computed_counter(multi: bool, parts: &[String], out: &mut String) {
+    let style_index = if multi { 2 } else { 1 };
+    out.push_str(if multi { "counters(" } else { "counter(" });
+    let mut written = 0usize;
+    for (index, part) in parts.iter().enumerate() {
+        if index == style_index && crate::ascii::eq_ci(part, "decimal") {
+            continue;
+        }
+        if written > 0 {
+            out.push_str(", ");
+        }
+        written += 1;
+        out.push_str(part);
+    }
+    out.push(')');
 }
 
 fn write_controlled_token(tok: &str, out: &mut String) {
@@ -560,6 +588,10 @@ pub(super) fn content_computed(
         }
         first = false;
         let tok = component.text();
+        if let Some((multi, parts)) = counter_token_parts(tok) {
+            write_computed_counter(multi, &parts, &mut out);
+            continue;
+        }
         let image = if crate::ascii::eq_ci(tok, "none") {
             None
         } else {

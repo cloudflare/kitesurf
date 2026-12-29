@@ -6463,6 +6463,9 @@ mod tests {
             ("url(a.png)", "url(\"a.png\")"),
             ("'a' / 'alt'", "\"a\" / \"alt\""),
             ("counters(x, '.')", "counters(x, '.')"),
+            ("counter(name, decimal)", "counter(name)"),
+            ("counters(name, \".\", DECIMAL)", "counters(name, \".\")"),
+            ("counter(name, lower-roman)", "counter(name, lower-roman)"),
             (
                 "open-quote close-quote no-open-quote no-close-quote",
                 "open-quote close-quote no-open-quote no-close-quote",
