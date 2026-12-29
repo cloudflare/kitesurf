@@ -1173,6 +1173,7 @@ enum FuncKind {
     Log,
     Abs,
     Sign,
+    Progress,
     CalcSize,
     Sin,
     Cos,
@@ -1305,6 +1306,7 @@ ci_lookup!(
         EXP = "exp" => FuncKind::Exp,
         ABS = "abs" => FuncKind::Abs,
         SIGN = "sign" => FuncKind::Sign,
+        PROGRESS = "progress" => FuncKind::Progress,
         ANCHOR = "anchor" => FuncKind::Anchor,
     ];
     |name| match ci_eq_any(
@@ -2345,6 +2347,31 @@ fn eval_sign(args: Vec<Quantity>) -> Option<Quantity> {
     }
 }
 
+fn progress_quantity(args: &[Quantity]) -> Option<Quantity> {
+    let [a, b, c] = args else {
+        return None;
+    };
+    let (value, from, to) = match (a, b, c) {
+        (Quantity::Scalar(d1, x), Quantity::Scalar(d2, y), Quantity::Scalar(d3, z))
+            if d1 == d2 && d2 == d3 =>
+        {
+            (*x, *y, *z)
+        }
+        (
+            Quantity::Len { px: x, pct: p1, .. },
+            Quantity::Len { px: y, pct: p2, .. },
+            Quantity::Len { px: z, pct: p3, .. },
+        ) if *p1 == 0.0 && *p2 == 0.0 && *p3 == 0.0 => (*x, *y, *z),
+        (
+            Quantity::Len { px: x, pct: p1, .. },
+            Quantity::Len { px: y, pct: p2, .. },
+            Quantity::Len { px: z, pct: p3, .. },
+        ) if *x == 0.0 && *y == 0.0 && *z == 0.0 => (*p1, *p2, *p3),
+        _ => return None,
+    };
+    finite_num(((value - from) / (to - from)).clamp(0.0, 1.0))
+}
+
 #[inline(never)]
 fn eval_call(kind: FuncKind, args: Vec<Quantity>) -> Option<Quantity> {
     match kind {
@@ -2352,6 +2379,7 @@ fn eval_call(kind: FuncKind, args: Vec<Quantity>) -> Option<Quantity> {
         FuncKind::Max => minmax(&args, false),
         FuncKind::Abs => eval_abs(args),
         FuncKind::Sign => eval_sign(args),
+        FuncKind::Progress => progress_quantity(&args),
         FuncKind::Atan2 => atan2_quantity(&args),
         _ => eval_rare_call(kind, args),
     }
@@ -3180,6 +3208,22 @@ mod tests {
         assert_eq!(sample("rem(50%, 10px)", 784.0), 2.0);
         assert_eq!(sample("calc(1px * sign(50% - 10px))", 784.0), 1.0);
         assert_eq!(parse_length_or_pct("sign(50% - 10px)", &c, &l), None);
+    }
+
+    #[test]
+    fn progress_ratio_matches_chrome() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        for (input, expected) in [
+            ("calc(100px * progress(10px, 0px, 100px))", px(10.0)),
+            ("calc(100px * progress(50%, 0%, 100%))", px(50.0)),
+            ("calc(100px * progress(1s, 0s, 10s))", px(10.0)),
+            ("calc(100px * progress(10px, 0px, 0px))", px(100.0)),
+            ("calc(100px * progress(10px, 10px, 10px))", px(0.0)),
+            ("calc(100px * progress(50px, 100px, 0px))", px(50.0)),
+            ("calc(100px * progress(50%, 0px, 100px))", None),
+        ] {
+            assert_eq!(eval_calc(input, &c, &l), expected, "{input}");
+        }
     }
 
     #[test]
