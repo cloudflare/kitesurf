@@ -43,7 +43,7 @@ use crate::fc::block::{align_content_shift, cell_block_sizing, clear_flags, logi
 use crate::fc::align::{inline_start_side, PhysSide};
 use crate::fc::inline_block_baseline::inline_block_baseline;
 use crate::fc::{union_rect, LayoutCtx};
-use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
+use crate::fragment::{needs_stand_in, FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::sort::sort_keyed;
 use crate::geometry::{ceil_to_layout_unit, Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
 use crate::style_extract::{extract_box_style, is_filtered_inline, is_relative_inline, BoxSizing, BoxStyle, ClearSide, DisplayMode, FloatSide, FontFamilyEntry, FontVariantCapsMode, LengthPct, LengthPctAuto, ListStyleType, OverflowMode, OverflowWrap, PositionKind, TextAlign, TextWrapStyle, VerticalAlign};
@@ -71,7 +71,7 @@ fn new_inline_scratch() -> Box<InlineScratch> {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, counts_up: bool, has_margin: bool, union_ok: bool, top: f32, bottom: f32 }
+struct ActiveSpan { node: Option<NodeId>, generated_by: Option<BoxId>, min_x: f32, max_x: f32, opacity: f32, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, base: BaselineShift, shift: f32, cut_start: bool, clone: bool, clone_start: f32, clone_end: f32, carried_start: f32, carried_end: f32, carried: bool, before: f32, plain: bool, stand_in: bool, counts_up: bool, has_margin: bool, union_ok: bool, top: f32, bottom: f32 }
 /// Containing block that a positioned inline element forms, grown as its lines are placed so a
 /// box anchored to it does not search the fragments of every other inline element.
 #[derive(Clone)]
@@ -461,6 +461,8 @@ pub(super) struct Edge {
     cut_end: bool,
     /// Nothing on this box paints or moves, so it may report its children's border boxes too.
     plain: bool,
+    /// Whether the element keeps a stand-in fragment when its line is not kept.
+    stand_in: bool,
     /// This element's border box joins its parent's rect on this line.
     counts_up: bool,
     /// A box with a margin keeps its parent from reporting more than its own box.
@@ -1948,6 +1950,23 @@ fn inline_is_plain(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &BoxStyl
     doc.with_computed_style(node_id, |cv| !crate::style_extract::paints_own_box(cv)).unwrap_or(false)
 }
 
+/// Whether an inline element keeps a stand-in fragment when its line is not kept. A plain element
+/// has no box of its own, so a reader gets its rect from the lines it is on. A ruby part's
+/// stand-in carries the space its annotation takes, which those lines alone do not.
+fn inline_needs_stand_in(ctx: &LayoutCtx<'_>, node_id: Option<NodeId>, style: &BoxStyle, plain: bool) -> bool {
+    let Some(node_id) = node_id else { return true };
+    if style.display.is_ruby_part() || style.display == DisplayMode::BlockRuby {
+        return true;
+    }
+    if !plain || style.anchor_rare().is_some() || ctx.boxes.is_split_inline(node_id) {
+        return true;
+    }
+    // Print reads the rect of evicted text for `break-*` intents, which only a stand-in holds.
+    let is_auto = |value: crate::style_extract::BreakValue| value == crate::style_extract::BreakValue::Auto;
+    let has_auto_breaks = is_auto(style.break_before()) && is_auto(style.break_after()) && is_auto(style.break_inside());
+    !has_auto_breaks
+}
+
 /// Whether a direct inline child element's border box joins its parent's rect on a line: it is an
 /// element on the baseline that, outside quirks mode, shares its parent's font ascent and descent.
 fn child_counts_up(fonts: &wave_text::fonts::FontRegistry, node_id: Option<NodeId>, style: &BoxStyle, parent: Option<&BoxStyle>, quirks: bool) -> bool {
@@ -2143,12 +2162,15 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                     (metrics.ascent, metrics.descent)
                 };
                 let edge_central = central && trimmed.is_none();
+                let plain = inline_is_plain(ctx, node.node_id, node_style);
+                let stand_in = inline_needs_stand_in(ctx, node.node_id, node_style, plain);
                 let edge = |start| Edge {
                     is_ruby: is_ruby(node.style_id),
                     generated_by,
                     extents,
                     base,
-                    plain: inline_is_plain(ctx, node.node_id, node_style),
+                    plain,
+                    stand_in,
                     counts_up: child_counts_up(&ctx.text.fonts, node.node_id, node_style, node.parent.and_then(|parent| boxes.get(parent)).map(|parent| boxes.style_by_id(parent.style_id)), quirks),
                     cut_start: start && piece_cut_start,
                     cut_end: !start && piece_cut_end,
@@ -2232,6 +2254,9 @@ fn keep_last_space(s: &mut InlineScratch) {
 /// Record the boxes of a line's inline elements when the line itself is not kept.
 fn keep_inline_pieces(ctx: &mut LayoutCtx<'_>, box_id: BoxId, line: &[LineItem], pieces: &mut Vec<FragmentId>) {
     for item in line {
+        if !needs_stand_in(item) {
+            continue;
+        }
         if let LineItem::InlineBoxDecoration { node_id: Some(node), rect, .. } = item {
             pieces.push(ctx.fragments.alloc_fragment(FragmentInit::new(box_id, Some(*node), *rect)));
         }
@@ -2528,7 +2553,9 @@ fn collect_direct_dom(
                         (metrics.ascent, metrics.descent)
                     };
                     let edge_central = central && trimmed.is_none();
-                    let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central) };
+                    let plain = inline_is_plain(ctx, Some(nid), st);
+                    let stand_in = inline_needs_stand_in(ctx, Some(nid), st, plain);
+                    let edge = |start| Edge { extents, base, plain, stand_in, counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
                 let _ = display;
@@ -5741,7 +5768,7 @@ fn apply_line_span_decorations(s: &mut InlineScratch, plan: Plan, block: f32, li
             Some(Item::Edge(index)) if s.edges_pool.get(index as usize).is_some_and(|edge| edge.start) => {
                 let Some(edge) = s.edges_pool.get(index as usize).copied() else { continue };
                 absorb_span_extents(&mut s.active_spans, x0, x1);
-                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, counts_up: edge.counts_up, has_margin: edge.has_margin, union_ok: true, top: 0.0, bottom: 0.0 };
+                let mut span = ActiveSpan { node: edge.node_id, generated_by: edge.generated_by, min_x: x0, max_x: x1, opacity: edge.opacity, offset_x: edge.offset_x, offset_y: edge.offset_y, ascent: edge.ascent, descent: edge.descent, base: edge.base, shift: s.alignment.resolve(edge.base), cut_start: edge.cut_start, clone: edge.clone, clone_start: edge.width, clone_end: edge.other_width, carried_start: 0.0, carried_end: 0.0, carried: false, before: 0.0, plain: edge.plain, stand_in: edge.stand_in, counts_up: edge.counts_up, has_margin: edge.has_margin, union_ok: true, top: 0.0, bottom: 0.0 };
                 (span.top, span.bottom) = span_own_range(&span, block, line_ascent, line_descent, mode);
                 s.active_spans.push(span);
             }
@@ -5808,7 +5835,7 @@ fn emit_span_decoration(
     let x = span.min_x + span.offset_x;
     let width = (span.max_x - span.min_x).max(0.0);
     let rect = physical_inline_rect(x, range.0, width, (range.1 - range.0).max(0.0), container, style.writing_mode, style.direction);
-    s.line_items.push(LineItem::InlineBoxDecoration { node_id: span.node, generated_by: span.generated_by, rect, margin_offset_x: 0.0, opacity: span.opacity, cut_start: span.cut_start, cut_end, before: span.before });
+    s.line_items.push(LineItem::InlineBoxDecoration { node_id: span.node, generated_by: span.generated_by, rect, margin_offset_x: 0.0, opacity: span.opacity, cut_start: span.cut_start, cut_end, before: span.before, stand_in: span.stand_in });
     if let Some(node_id) = span.node { mark_seen(s, node_id); }
 }
 
@@ -6793,7 +6820,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
     let pb_under = block_baseline(s.writing_mode, p.block_end + b.block_end, p.block_start + b.block_start);
     over += pb_over;
     under += pb_under;
-    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity(), level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: s.has_margin() }
+    Edge { node_id, is_ruby: false, generated_by: None, width, margin, opacity: s.opacity(), level: u8::from(s.direction == Direction::Rtl), break_after: false, start, rtl: s.direction == Direction::Rtl, offset_x, offset_y, border: if start { b.inline_start } else { b.inline_end }, clone: s.clones_decoration(), other_width, extents: BoxExtents::default(), base: BaselineShift::default(), ascent: over, descent: under, cut_start: false, cut_end: false, plain: false, stand_in: false, counts_up: false, has_margin: s.has_margin() }
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {
@@ -7856,7 +7883,7 @@ mod tests {
         }
     }
     #[test] fn reorder_inline_edges_matches_old_algorithm() {
-        fn edge(node: Option<NodeId>, start: bool, rtl: bool) -> Edge { Edge { node_id: node, is_ruby: false, generated_by: None, width: 0.0, margin: 0.0, opacity: 1.0, level: 0, break_after: false, start, rtl, offset_x: 0.0, offset_y: 0.0, border: 0.0, clone: false, other_width: 0.0, ascent: 0.0, descent: 0.0, extents: BoxExtents::default(), base: BaselineShift::default(), cut_start: false, cut_end: false, plain: false, counts_up: false, has_margin: false } }
+        fn edge(node: Option<NodeId>, start: bool, rtl: bool) -> Edge { Edge { node_id: node, is_ruby: false, generated_by: None, width: 0.0, margin: 0.0, opacity: 1.0, level: 0, break_after: false, start, rtl, offset_x: 0.0, offset_y: 0.0, border: 0.0, clone: false, other_width: 0.0, ascent: 0.0, descent: 0.0, extents: BoxExtents::default(), base: BaselineShift::default(), cut_start: false, cut_end: false, plain: false, stand_in: false, counts_up: false, has_margin: false } }
         fn visual(item: Visual) -> VisualItem { VisualItem { level: 0, width: 1.0, extra: 0.0, trim_trailing: false, item } }
         fn push_edge(pool: &mut Vec<Edge>, edge: Edge) -> u32 {
             let index = u32::try_from(pool.len()).unwrap_or(u32::MAX);
@@ -7954,7 +7981,16 @@ mod tests {
     fn qnode(doc: &wave_dom::Document, sel: &str) -> NodeId { doc.query_selector(doc.root(), sel).expect("selector").expect("node") }
     fn qtext(doc: &wave_dom::Document, node: NodeId) -> NodeId { doc.links(node).and_then(|l| l.first_child()).expect("text child") }
     fn qrect(doc: &wave_dom::Document, engine: &crate::LayoutEngine, sel: &str) -> PhysicalRect { engine.bounding_client_rect(qnode(doc, sel)).expect("rect") }
-    fn qfresh(doc: &wave_dom::Document) -> crate::LayoutEngine { let mut fresh = crate::LayoutEngine::new(); fresh.set_inline_eviction_enabled(true); let _ = fresh.layout_document(doc, &mut TextContext::new()); fresh }
+    /// Shape the evicted text around `node`, as a rect read does before it asks for a place.
+    fn qshape(doc: &wave_dom::Document, engine: &mut crate::LayoutEngine, text: &mut TextContext, node: NodeId) {
+        let mut current = Some(node);
+        while let Some(id) = current {
+            let evicted = engine.fragments().fragments_for_node(id).first().copied().filter(|&frag| matches!(engine.fragments().get(frag).map(|f| f.payload()), Some(FragmentPayload::EvictedInline { .. })));
+            if let Some(frag) = evicted { engine.ensure_inline_shaped(doc, text, frag); return; }
+            current = doc.links(id).and_then(|links| links.parent);
+        }
+    }
+    fn qfresh(doc: &wave_dom::Document) -> crate::LayoutEngine { let mut fresh = crate::LayoutEngine::new(); fresh.set_inline_eviction_enabled(false); let _ = fresh.layout_document(doc, &mut TextContext::new()); fresh }
     fn qevicted(engine: &crate::LayoutEngine, sel_node: NodeId) -> bool { engine.fragments().fragments_for_node(sel_node).first().and_then(|&id| engine.fragments().get(id)).is_some_and(|f| matches!(f.payload(), FragmentPayload::EvictedInline { .. })) }
     #[test] fn evicted_edit_while_ineligible_then_resize() {
         let (mut doc, mut text, mut engine) = evicted_page("<div style='height:200px'></div><p id='p' style='width:150px'>one two three four five six seven eight nine ten</p>", 800.0, 400.0);
@@ -7971,13 +8007,14 @@ mod tests {
         assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
     }
     #[test] fn evicted_offscreen_link_keeps_its_rects() {
-        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='p'>read <a id='a' href='#'>the link</a> now</p>", 800.0, 720.0);
+        let (doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p'>read <a id='a' href='#'>the link</a> now</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p"); let a = qnode(&doc, "#a");
         assert!(qevicted(&engine, p));
-        assert!(!engine.fragments().fragments_for_node(a).is_empty());
+        assert!(engine.fragments().fragments_for_node(a).is_empty(), "a plain link keeps no stand-in");
         let fresh = qfresh(&doc);
-        assert_eq!(qrect(&doc, &engine, "#a"), qrect(&doc, &fresh, "#a"));
         assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
+        qshape(&doc, &mut engine, &mut text, a);
+        assert_eq!(qrect(&doc, &engine, "#a"), qrect(&doc, &fresh, "#a"));
     }
     #[test] fn evicted_in_place_text_edit_after_evicted_layout() {
         let (mut doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:150px'>word word word word word word word word</p>", 800.0, 720.0);
@@ -7995,17 +8032,20 @@ mod tests {
         assert_eq!(qrect(&doc, &engine, "#p"), qrect(&doc, &fresh, "#p"));
     }
     #[test] fn evicted_plain_elements_match_full_layout() {
-        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:120px'>read <a id='a' href='#'>the link</a> and <code id='c'>code()</code> then <span id='s'>a span</span> end</p>", 800.0, 720.0);
+        let (doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:120px'>read <a id='a' href='#'>the link</a> and <code id='c'>code()</code> then <span id='s'>a span</span> end</p>", 800.0, 720.0);
         let p = qnode(&doc, "#p");
         assert!(qevicted(&engine, p));
         for sel in ["#a", "#c", "#s"] {
             let node = qnode(&doc, sel);
-            assert!(!engine.fragments().fragments_for_node(node).is_empty(), "{sel} has a decoration fragment");
+            assert!(engine.fragments().fragments_for_node(node).is_empty(), "{sel} keeps no stand-in");
             let frag = engine.fragments().fragments_for_node(p)[0];
             assert!(engine.fragments().inline_fragments_for_node(node).any(|id| id == frag), "{sel} is registered");
         }
         let fresh = qfresh(&doc);
-        for sel in ["#p", "#a", "#c", "#s"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
+        for sel in ["#p", "#a", "#c", "#s"] {
+            qshape(&doc, &mut engine, &mut text, qnode(&doc, sel));
+            assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}");
+        }
     }
     #[test] fn evicted_width_resize_keeps_evicted_rects() {
         let (mut doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='p'>short single line</p>", 800.0, 720.0);
@@ -8033,14 +8073,19 @@ mod tests {
         let frag = engine.fragments().fragments_for_node(p2)[0];
         assert!(engine.fragments().inline_fragments_for_node(a2).any(|id| id == frag), "edited link stays registered");
         let fresh = qfresh(&doc);
-        for sel in ["#p", "#a"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
+        for sel in ["#p", "#a"] {
+            qshape(&doc, &mut engine, &mut text, qnode(&doc, sel));
+            assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}");
+        }
     }
     #[test] fn evicted_paragraphs_match_full_layout() {
-        let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='center' style='text-align:center'>centered words in a paragraph</p><p id='wide'>ascii then 中文 then more words</p><p id='link'>a <b id='b'>bold</b> word</p>", 800.0, 720.0);
+        let (doc, mut text, mut engine) = evicted_page("<div style='height:3000px'></div><p id='center' style='text-align:center'>centered words in a paragraph</p><p id='wide'>ascii then 中文 then more words</p><p id='link'>a <b id='b'>bold</b> word</p>", 800.0, 720.0);
         let fresh = qfresh(&doc);
-        for sel in ["#center", "#wide", "#link", "#b"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
         let p = qnode(&doc, "#link");
         assert!(qevicted(&engine, p));
+        for sel in ["#center", "#wide", "#link"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
+        qshape(&doc, &mut engine, &mut text, qnode(&doc, "#b"));
+        assert_eq!(qrect(&doc, &engine, "#b"), qrect(&doc, &fresh, "#b"), "#b");
     }
     #[test] fn evicted_space_all_matches_layout_without_eviction() {
         let (doc, _text, engine) = evicted_page("<div style='height:3000px'></div><p id='p' style='width:120px;text-spacing-trim:space-all'>，，，，，，，，，，，，，，，，，，，，</p>", 800.0, 720.0);

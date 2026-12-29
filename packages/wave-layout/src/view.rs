@@ -217,6 +217,7 @@ fn view_item(item: &LineItem) -> ViewItem {
             cut_start,
             cut_end,
             before,
+            ..
         } => ViewItem::Decoration {
             node: *node_id,
             generated_by: *generated_by,

@@ -609,7 +609,9 @@ pub fn inline_line_rects(
 
 /// ResizeObserver boxes `[content_w, content_h, border_w, border_h]`, untransformed.
 pub fn resize_observer_boxes(tree: &FragmentTree, node: NodeId) -> Option<[f32; 4]> {
-    let frag_id = *tree.fragments_for_node(node).first()?;
+    // A stand-in stands for lines that are gone, not for a box: a non-replaced inline has none.
+    let mut own = tree.fragments_for_node(node).iter().copied();
+    let frag_id = own.find(|&id| tree.stand_in_owner(id).is_none())?;
     let fragment = tree.get(frag_id)?;
     let border = fragment.border(tree);
     let padding = fragment.padding(tree);

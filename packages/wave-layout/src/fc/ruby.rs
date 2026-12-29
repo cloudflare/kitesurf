@@ -1001,6 +1001,7 @@ fn synthesize_empty_base_line(
             cut_start: false,
             cut_end: false,
             before: 0.0,
+            stand_in: true,
         });
         ctx.fragments.register_inline_node(node_id, frag);
     }

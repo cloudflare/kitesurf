@@ -12,8 +12,8 @@ use smallvec::SmallVec;
 use wave_dom::NodeId;
 
 use super::{
-    follow, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentPayload, FragmentTree, LineBox,
-    LineItem, PartialLines, NO_RARE,
+    follow, needs_stand_in, u32_len, Fragment, FragmentGlyph, FragmentInit, FragmentPayload,
+    FragmentTree, LineBox, LineItem, PartialLines, NO_RARE,
 };
 use crate::geometry::PhysicalRect;
 use crate::round_grid::RoundBackup;
@@ -45,6 +45,9 @@ impl MovedLines {
 }
 
 fn inline_piece(item: &LineItem) -> Option<(NodeId, PhysicalRect)> {
+    if !needs_stand_in(item) {
+        return None;
+    }
     match item {
         LineItem::InlineBoxDecoration {
             node_id: Some(node),

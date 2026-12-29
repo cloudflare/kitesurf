@@ -1394,8 +1394,8 @@ impl DomHandle {
             for &target in targets.by_ref().take(count) {
                 let target = connected(doc, target);
                 let geometry = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                    if let Some(target) = target {
-                        ensure_node_inline_shaped(doc, target);
+                    for id in [root, target].into_iter().flatten() {
+                        ensure_node_inline_shaped(doc, id);
                     }
                     intersection_geometry_for(
                         doc,

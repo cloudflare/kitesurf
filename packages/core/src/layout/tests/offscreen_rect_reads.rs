@@ -206,3 +206,74 @@ fn text_that_scrolls_into_view_has_one_rect_for_each_line_of_an_element() {
     assert_eq!(count("#single"), 1);
     assert!(count("#wrapped") > 1 && count("#cut-link") > 1);
 }
+
+const LINK_PAGE: &str = "<!DOCTYPE html><style>\
+    body { margin: 0; font: 16px/18px serif } p { margin: 0 }\
+    .narrow { width: 120px } .rel { position: relative } .bordered { border: 1px solid }\
+    </style><div style='height: 5000px'></div>\
+    <p id=p-plain class=narrow><a id=plain-link>a plain link over two lines</a></p>\
+    <p id=p-border class=narrow><a id=border-link class=bordered>a bordered link on two lines</a></p>\
+    <p id=p-rel class=narrow><a id=rel-link class=rel>a relative link on two lines</a></p>\
+    <p id=p-img class=narrow><a id=img-link>text <img id=pic width=8 height=8></a></p>\
+    <p id=p-empty class=narrow><a id=empty-link></a> after the empty link</p>";
+
+const LINK_CASES: [(&str, &str); 5] = [
+    ("p-plain", "plain-link"),
+    ("p-border", "border-link"),
+    ("p-rel", "rel-link"),
+    ("p-img", "img-link"),
+    ("p-empty", "empty-link"),
+];
+
+/// Scroll `node` to the top as `scrollIntoView` does, then hit the middle of its rect.
+fn scroll_to_and_hit(dom: &DomHandle, node: u32) -> String {
+    let _ = intersection(dom, node, -1, [[0.0; 8]; 2]);
+    let (x, y, width, height) = dom.test_get_inline_aware_rect(node);
+    let scroll = y.max(0.0) as i32;
+    dom.set_page_scroll(0.0, f64::from(scroll));
+    dom.render_scene(0, scroll, 0, 0, false, true);
+    let hit = dom.element_from_point(x + width / 2.0, y + height / 2.0);
+    format!("scroll {scroll}, hit {hit}")
+}
+
+type LinkRead = fn(&DomHandle, u32) -> String;
+
+const LINK_READS: [(&str, LinkRead); 5] = [
+    ("client rects", |dom, node| {
+        let node = dom.resolve_node_id(node).expect("live element");
+        let mut doc = dom.doc_for_test().borrow_mut();
+        numbers(&element_rects(&mut doc, node))
+    }),
+    ("bounding rect", |dom, node| {
+        let _ = intersection(dom, node, -1, [[0.0; 8]; 2]);
+        format!("{:?}", dom.test_get_inline_aware_rect(node))
+    }),
+    ("offset", |dom, node| {
+        let offset = dom.offset_metrics_for(node).expect("offset metrics");
+        format!("{offset:?}")
+    }),
+    ("scroll into view", scroll_to_and_hit),
+    ("resize observer", |dom, node| {
+        format!("{:?}", dom.resize_observer_boxes(node, true))
+    }),
+];
+
+#[test]
+fn a_link_far_below_reads_like_one_without_eviction() {
+    for (paragraph_id, link_id) in LINK_CASES {
+        for (name, read) in LINK_READS {
+            let keep = setup_with(LINK_PAGE, None);
+            let evict = setup_with(LINK_PAGE, Some(2.0));
+            assert!(
+                is_evicted(&evict, paragraph_id),
+                "{paragraph_id} starts evicted"
+            );
+            let selector = format!("#{link_id}");
+            let node = query_selector_id(&evict, &selector);
+            let keep_node = query_selector_id(&keep, &selector);
+            let want = read(&keep, keep_node);
+            let got = read(&evict, node);
+            assert_eq!(want, got, "{name} of {selector}");
+        }
+    }
+}

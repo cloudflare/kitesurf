@@ -113,7 +113,21 @@ pub enum LineItem {
         cut_end: bool,
         /// Total inline length of the earlier pieces of this element in this fragment.
         before: f32,
+        /// Whether the element keeps a stand-in fragment when this line is not kept.
+        stand_in: bool,
     },
+}
+
+/// Whether an inline element on a line keeps a stand-in fragment when the line is not kept.
+pub(crate) fn needs_stand_in(item: &LineItem) -> bool {
+    matches!(
+        item,
+        LineItem::InlineBoxDecoration {
+            node_id: Some(_),
+            stand_in: true,
+            ..
+        }
+    )
 }
 
 impl LineItem {

@@ -329,12 +329,18 @@ fn text_out_of_sight_keeps_the_boxes_of_its_inline_elements() {
     let is_evicted = matches!(payload, Some(FragmentPayload::EvictedInline { .. }));
     assert!(is_evicted, "the last row is far below the viewport");
     let fresh = page.fresh_layout();
-    for node in page.select(".row, .row b, .row i") {
+    for node in page.select(".row") {
         let rects = page.engine.client_rects(node);
         assert!(!rects.is_empty(), "{node:?}");
         assert_eq!(rects, fresh.client_rects(node), "{node:?}");
         let offsets = page.engine.offset_metrics(node);
         assert_eq!(offsets, fresh.offset_metrics(node), "{node:?}");
+    }
+    for node in page.select(".row b, .row i") {
+        assert!(
+            page.engine.fragments().fragments_for_node(node).is_empty(),
+            "{node:?} keeps no stand-in"
+        );
     }
 }
 

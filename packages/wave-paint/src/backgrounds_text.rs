@@ -1169,6 +1169,7 @@ pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
                 cut_start,
                 cut_end,
                 before,
+                ..
             } = &items[index]
             {
                 let target = decoration_target(ctx, *local, *margin_offset_x);
@@ -3663,7 +3664,7 @@ mod tests {
                 LineItem::InlineBoxDecoration {
                     node_id: Some(node(2)), generated_by: None, rect: rect(2.0, 3.0, 10.0, 4.0),
                     margin_offset_x: 1.5, opacity: 0.5,
-                    cut_start: false, cut_end: false, before: 0.0,
+                    cut_start: false, cut_end: false, before: 0.0, stand_in: true,
                 },
                 text_run(3, glyph_start, glyph_len, 2, false),
             ]),
@@ -3751,7 +3752,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let lines = [line(&mut tree, 12.0, &[LineItem::InlineBoxDecoration {
             node_id: Some(span), generated_by: None, rect: rect(0.0, 0.0, 10.0, 10.0), margin_offset_x: 0.0, opacity: 1.0,
-            cut_start: false, cut_end: false, before: 0.0,
+            cut_start: false, cut_end: false, before: 0.0, stand_in: true,
         }])];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });
@@ -3991,7 +3992,7 @@ mod tests {
         let mut tree = FragmentTree::new();
         let lines = [line(&mut tree, 12.0, &[LineItem::InlineBoxDecoration {
             node_id: Some(span), generated_by: None, rect: rect(0.0, 0.0, 20.0, 20.0), margin_offset_x: 0.0, opacity: 1.0,
-            cut_start: false, cut_end: false, before: 0.0,
+            cut_start: false, cut_end: false, before: 0.0, stand_in: true,
         }])];
         let (start, len) = tree.push_lines(lines);
         let frag = fragment(&mut tree, FragmentPayload::LineRange { start, len });

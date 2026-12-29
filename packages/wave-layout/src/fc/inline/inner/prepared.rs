@@ -56,6 +56,7 @@ const EDGE_COUNTS_UP: u16 = 1 << 6;
 const EDGE_IS_RUBY: u16 = 1 << 7;
 const EDGE_CLONE: u16 = 1 << 8;
 const EDGE_HAS_MARGIN: u16 = 1 << 9;
+const EDGE_STAND_IN: u16 = 1 << 10;
 
 #[derive(Clone, Copy)]
 struct StoredEdge {
@@ -108,6 +109,9 @@ impl StoredEdge {
         if edge.has_margin {
             flags |= EDGE_HAS_MARGIN;
         }
+        if edge.stand_in {
+            flags |= EDGE_STAND_IN;
+        }
         Self {
             node_id: edge.node_id,
             generated_by: edge.generated_by,
@@ -152,6 +156,7 @@ impl StoredEdge {
             counts_up: self.flags & EDGE_COUNTS_UP != 0,
             is_ruby: self.flags & EDGE_IS_RUBY != 0,
             has_margin: self.flags & EDGE_HAS_MARGIN != 0,
+            stand_in: self.flags & EDGE_STAND_IN != 0,
         }
     }
 }
