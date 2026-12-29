@@ -233,6 +233,7 @@ impl StylePool {
             "text-orientation" => style.text_orientation.as_str().to_owned(),
             "text-shadow" => write_text_shadows(&effects.text_shadows, paint.color, self),
             "transform" => write_transform(&effects.transforms),
+            "vertical-align" => fmt_vertical_align(self, style.ext),
             "word-break" => style.word_break.as_str().to_owned(),
             "outline-color" => fmt_color_or_current(paint.outline_color, paint, self),
             "outline-offset" => {
@@ -317,6 +318,24 @@ fn push_u32(out: &mut String, mut value: u32) {
     for &b in &buf[i..] {
         out.push(b as char);
     }
+}
+
+fn fmt_vertical_align(pool: &StylePool, ext: ExtId) -> String {
+    use crate::properties::ext::ExtValue;
+    if let Some(value) = pool.ext_value(ext, PropertyId::BaselineShift) {
+        let zero = matches!(value, ExtValue::LengthPct(LengthPct::Px(px)) if *px == 0.0);
+        if !zero {
+            let mut out = String::new();
+            value.write_with_current(pool, ColorRef::BLACK, &mut out);
+            return out;
+        }
+    }
+    if let Some(value) = pool.ext_value(ext, PropertyId::AlignmentBaseline) {
+        let mut out = String::new();
+        value.write_with_current(pool, ColorRef::BLACK, &mut out);
+        return out;
+    }
+    "baseline".to_owned()
 }
 
 fn fmt_i32(value: i32) -> String {

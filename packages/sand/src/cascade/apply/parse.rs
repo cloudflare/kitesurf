@@ -31,11 +31,11 @@ use crate::properties::{
 };
 use crate::values::calc::{
     calc_length_to_length_pct, eval_angle, eval_number, parse_calc_size_keyword,
-    parse_length_no_pct, parse_length_or_pct_tree_with, strip_prefix_ci, AnchorFunctions,
-    CalcLength, CalcNode, CalcSizeBasis,
+    parse_length_no_pct, parse_length_or_pct_tree, parse_length_or_pct_tree_with, strip_prefix_ci,
+    AnchorFunctions, CalcLength, CalcNode, CalcSizeBasis,
 };
 use crate::values::color::{parse_specified_color, Color, SpecifiedColor};
-use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
+use crate::values::EvalContext;
 
 fn find_ci<T: Copy>(table: &[T], as_str: fn(T) -> &'static str, trimmed: &str) -> Option<T> {
     table
@@ -1139,10 +1139,11 @@ pub(super) fn parse_font_size(
             font_size: parent_px,
             ..*ctx
         };
-        match parse_length_or_pct(trimmed, &local, limits)? {
-            ResolvedLengthPct::Px(px) => px,
-            ResolvedLengthPct::Pct(pct) => parent_px * (pct / 100.0),
-            ResolvedLengthPct::Calc { px, pct } => px + parent_px * pct / 100.0,
+        match parse_length_or_pct_tree(trimmed, &local, limits)? {
+            CalcLength::Px(px) => px,
+            CalcLength::Pct(pct) => parent_px * (pct / 100.0),
+            CalcLength::Calc { px, pct } => px + parent_px * pct / 100.0,
+            CalcLength::Expr(node) => node.resolve(parent_px, 0.0),
         }
     };
     if !value.is_finite() || (value < 0.0 && !is_math) {
@@ -1367,13 +1368,14 @@ pub(super) fn parse_line_height(
         return Some(LineHeightValue::Number(num.max(0.0)));
     }
     let is_math = trimmed.contains('(');
-    let resolved = parse_length_or_pct(trimmed, &local, limits)?;
+    let resolved = parse_length_or_pct_tree(trimmed, &local, limits)?;
     let px = match resolved {
-        ResolvedLengthPct::Px(px) => px,
-        ResolvedLengthPct::Pct(pct) => (f64::from(font_size) * f64::from(pct) / 100.0) as f32,
-        ResolvedLengthPct::Calc { px, pct } => {
+        CalcLength::Px(px) => px,
+        CalcLength::Pct(pct) => (f64::from(font_size) * f64::from(pct) / 100.0) as f32,
+        CalcLength::Calc { px, pct } => {
             (f64::from(px) + f64::from(font_size) * f64::from(pct) / 100.0) as f32
         }
+        CalcLength::Expr(node) => node.resolve(font_size, 0.0),
     };
     let px = crate::computed::types::clamp_length_px(px);
     if px < 0.0 {
@@ -1976,6 +1978,12 @@ mod tests {
             parse_line_height("150%", 10.0, &c, &l),
             Some(LineHeightValue::Px(15.0))
         );
+        assert_eq!(
+            parse_line_height("min(200%, 40px)", 16.0, &c, &l),
+            Some(LineHeightValue::Px(32.0))
+        );
+        let size = parse_font_size("clamp(12px, 80%, 20px)", 16.0, &c, &l).unwrap();
+        assert!((size - 12.8).abs() < 1e-3, "{size}");
     }
 
     #[test]
