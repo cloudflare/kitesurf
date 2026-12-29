@@ -99,6 +99,7 @@ fn assign_host_children(doc: &mut Document, host: NodeId, slots: &FxHashMap<Stri
     while let Some(id) = child {
         child = doc.links(id).and_then(|links| links.next_sibling);
         let Some(slot) = matching_slot(doc, id, &slot_attr, slots) else {
+            drop_unslotted_styles(doc, id);
             continue;
         };
         doc.slot_assignments.entry(slot).or_default().push(id);
@@ -107,6 +108,22 @@ fn assign_host_children(doc: &mut Document, host: NodeId, slots: &FxHashMap<Stri
             .or_default()
             .push(WaveNode::new(id));
         doc.assigned_slot.insert(id, slot);
+    }
+}
+
+/// Without a slot, `root` is not in the flat tree. It has no style there, and no pass renews one.
+fn drop_unslotted_styles(doc: &Document, root: NodeId) {
+    let data = doc.stylo_data(root);
+    if !data.is_some_and(|data| data.borrow().has_styles()) {
+        return;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some(data) = doc.stylo_data(node) {
+            *data.borrow_mut() = style::data::ElementData::default();
+        }
+        stack.extend(doc.element(node).and_then(|element| element.shadow_root()));
+        doc.push_children(node, &mut stack);
     }
 }
 
