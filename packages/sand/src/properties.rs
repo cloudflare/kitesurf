@@ -213,6 +213,7 @@ properties! {
     PerspectiveOriginXAxis "-webkit-perspective-origin-x" false Ext;
     PerspectiveOriginYAxis "-webkit-perspective-origin-y" false Ext;
     WebkitRtlOrdering "-webkit-rtl-ordering" true Ext;
+    WebkitRubyPosition "-webkit-ruby-position" true Ext;
     WebkitTapHighlightColor "-webkit-tap-highlight-color" true Ext;
     WebkitTextCombine "-webkit-text-combine" true Ext;
     WebkitTextDecorationsInEffect "-webkit-text-decorations-in-effect" true Ext;
@@ -1003,6 +1004,7 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
         "-webkit-perspective-origin-x" => PerspectiveOriginXAxis,
         "-webkit-perspective-origin-y" => PerspectiveOriginYAxis,
         "-webkit-rtl-ordering" => WebkitRtlOrdering,
+        "-webkit-ruby-position" => WebkitRubyPosition,
         "-webkit-tap-highlight-color" => WebkitTapHighlightColor,
         "-webkit-text-combine" => WebkitTextCombine,
         "-webkit-text-decorations-in-effect" => WebkitTextDecorationsInEffect,
@@ -1490,6 +1492,7 @@ mod tests {
             ("-webkit-box-decoration-break", BoxDecorationBreak),
             ("-webkit-line-break", LineBreak),
             ("-webkit-text-combine", WebkitTextCombine),
+            ("-webkit-ruby-position", WebkitRubyPosition),
             ("-webkit-text-orientation", TextOrientation),
         ];
         for (name, id) in aliases {
