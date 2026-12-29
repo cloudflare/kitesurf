@@ -406,7 +406,7 @@ kani_proof_test(
     },
     harnesses = ["prove_rewrite_global_word_preserves_valid_opcodes"],
     kani_args = ["-Z", "stubbing"],
-    kani_timeout = 600,
+    kani_timeout = 120,
     size = "large",
     src = "verify_dispatch.rs",
     srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
@@ -425,7 +425,7 @@ kani_proof_test(
     },
     harnesses = ["prove_verify_chunk_rejects_invalid_opcode"],
     kani_args = ["-Z", "stubbing"],
-    kani_timeout = 600,
+    kani_timeout = 120,
     size = "large",
     src = "verify_dispatch.rs",
     srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
@@ -444,7 +444,7 @@ kani_proof_test(
     },
     harnesses = ["prove_verify_chunk_checks_handler_pc_and_body_start"],
     kani_args = ["-Z", "stubbing"],
-    kani_timeout = 600,
+    kani_timeout = 120,
     size = "large",
     src = "verify_dispatch.rs",
     srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
@@ -463,7 +463,7 @@ kani_proof_test(
     },
     harnesses = ["prove_verify_chunk_requires_terminal_return_or_throw"],
     kani_args = ["-Z", "stubbing"],
-    kani_timeout = 600,
+    kani_timeout = 120,
     size = "large",
     src = "verify_dispatch.rs",
     srcs = WIND_PROOF_SRCS + ["//packages/wind:src/compiler/bytecode/verified.rs"],
@@ -511,6 +511,106 @@ test_suite(
     ],
 )
 
+
+genrule(
+    name = "native_alloc_real_rs",
+    srcs = ["//packages/wind:src/native_alloc.rs"],
+    outs = ["native_alloc_real.inc.rs"],
+    cmd = "sed '/^\\/\\/!/d' $(location //packages/wind:src/native_alloc.rs) > $(location native_alloc_real.inc.rs)",
+    tags = ["manual"],
+)
+
+genrule(
+    name = "native_alloc_mutant_rs",
+    srcs = ["//packages/wind:src/native_alloc.rs"],
+    outs = ["native_alloc_mutant.inc.rs"],
+    cmd = """
+grep -Fq 'let bit = 1u8 << unsafe { (*page).page_idx };' $(location //packages/wind:src/native_alloc.rs)
+sed -e '/^\\/\\/!/d' \
+    -e 's/let bit = 1u8 << unsafe { (\\*page).page_idx };/let bit = 1u8 << (unsafe { (*page).page_idx } ^ 1);/' \
+    $(location //packages/wind:src/native_alloc.rs) > $(location native_alloc_mutant.inc.rs)
+grep -Fq 'let bit = 1u8 << (unsafe { (*page).page_idx } ^ 1);' $(location native_alloc_mutant.inc.rs)
+""",
+    tags = ["manual"],
+)
+
+_HARNESSES = {
+    "native_alloc_arithmetic": "prove_class_and_real_chunk_arithmetic",
+    "native_alloc_local": "prove_free_list_push_pop",
+    "native_alloc_bump": "prove_bump_to_page_end",
+    "native_alloc_alloc_class": "prove_alloc_class_dispatch",
+    "native_alloc_new_page": "prove_alloc_from_new_page",
+    "native_alloc_chunk": "prove_alloc_chunk_system",
+    "native_alloc_remote": "prove_remote_push_and_drain",
+    "native_alloc_release": "prove_release_empty_page",
+    "native_alloc_abandon_heap": "prove_abandon_heap_empty",
+    "native_alloc_abandon_chunk": "prove_abandon_chunk_and_abandoned_free",
+    "native_alloc_global_owner": "prove_global_owner_remote_free",
+    "native_alloc_alloc_global": "prove_global_heap_alloc",
+    "native_alloc_dealloc_remote": "prove_dealloc_remote_wrapper",
+    "native_alloc_alloc_slow": "prove_alloc_slow",
+    "native_alloc_global_alloc": "prove_small_alloc_method",
+    "native_alloc_global_dealloc": "prove_small_dealloc_method",
+    "native_alloc_zeroed": "prove_small_alloc_zeroed_method",
+    "native_alloc_realloc": "prove_small_realloc_method",
+    "native_alloc_heap_dtor": "prove_heap_dtor_drop",
+    "native_alloc_system": "prove_system_wrappers",
+}
+
+[
+    kani_proof_test(
+        name = name,
+        env_paths = {"WIND_NATIVE_ALLOC": ":native_alloc_real.inc.rs"},
+        expect_output = "Complete - 1 successfully verified harnesses, 0 failures, 1 total.",
+        harnesses = [harness],
+        kani_args = ["-Z", "stubbing"],
+        kani_timeout = 300,
+        size = "large",
+        src = "native_alloc_proof.rs",
+    )
+    for name, harness in _HARNESSES.items()
+]
+
+kani_proof_test(
+    name = "native_alloc_mutant_fails",
+    env_paths = {"WIND_NATIVE_ALLOC": ":native_alloc_mutant.inc.rs"},
+    expect_fail = True,
+    expect_output = "Verification failed for - prove_release_empty_page",
+    harnesses = ["prove_release_empty_page"],
+    kani_args = ["-Z", "stubbing"],
+    kani_timeout = 300,
+    size = "large",
+    src = "native_alloc_proof.rs",
+)
+
+test_suite(
+    name = "native_alloc",
+    tags = ["manual"],
+    tests = [
+        ":native_alloc_arithmetic",
+        ":native_alloc_local",
+        ":native_alloc_bump",
+        ":native_alloc_alloc_class",
+        ":native_alloc_new_page",
+        ":native_alloc_chunk",
+        ":native_alloc_remote",
+        ":native_alloc_release",
+        ":native_alloc_abandon_heap",
+        ":native_alloc_abandon_chunk",
+        ":native_alloc_global_owner",
+        ":native_alloc_alloc_global",
+        ":native_alloc_dealloc_remote",
+        ":native_alloc_alloc_slow",
+        ":native_alloc_global_alloc",
+        ":native_alloc_global_dealloc",
+        ":native_alloc_zeroed",
+        ":native_alloc_realloc",
+        ":native_alloc_heap_dtor",
+        ":native_alloc_system",
+        ":native_alloc_mutant_fails",
+    ],
+)
+
 test_suite(
     name = "suite",
     tags = ["manual"],
@@ -523,5 +623,6 @@ test_suite(
         "//packages/wind/proofs/simple_rest:suite",
         "//packages/wind/proofs/tail_scan:suite",
         "//packages/wind/proofs/windows:suite",
+        ":native_alloc",
     ],
 )

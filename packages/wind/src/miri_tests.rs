@@ -301,3 +301,266 @@ fn miri_ic_monomorphic_and_pic() {
         assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(
+    unsafe_code,
+    reason = "native allocator Miri test drives unsafe GlobalAlloc API"
+)]
+mod native_alloc_miri {
+    use crate::native_alloc::SmallAlloc;
+    use alloc::vec::Vec;
+    use core::alloc::{GlobalAlloc, Layout};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct SendPtr(pub *mut u8);
+
+    // SAFETY: every scenario joins the receiving thread before the allocation is
+    // freed, so moving the pointer across threads keeps it live and uniquely owned.
+    unsafe impl Send for SendPtr {}
+
+    pub(super) fn layout(size: usize, align: usize) -> Layout {
+        Layout::from_size_align(size, align).unwrap()
+    }
+
+    pub(super) fn alloc(layout: Layout) -> *mut u8 {
+        // SAFETY: `layout` is valid and the returned allocation is freed with the
+        // same layout; scenarios keep every pointer live until its deallocation.
+        unsafe { SmallAlloc.alloc(layout) }
+    }
+
+    pub(super) fn alloc_zeroed(layout: Layout) -> *mut u8 {
+        // SAFETY: `layout` is valid and the returned allocation is freed with the
+        // same layout; scenarios keep every pointer live until its deallocation.
+        unsafe { SmallAlloc.alloc_zeroed(layout) }
+    }
+
+    pub(super) fn dealloc(ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `SmallAlloc` with this exact `layout` and is no
+        // longer accessed after this call; scenarios uphold the deallocation contract.
+        unsafe { SmallAlloc.dealloc(ptr, layout) }
+    }
+
+    pub(super) fn realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr` is live with `layout`, `new_size` is valid for its alignment,
+        // and the returned pointer is checked and freed with the new layout.
+        unsafe { SmallAlloc.realloc(ptr, layout, new_size) }
+    }
+
+    pub(super) fn fill(ptr: *mut u8, len: usize, value: u8) {
+        // SAFETY: `ptr` points to `len` live bytes of a test allocation.
+        // The write stays inside that allocation for the test's lifetime.
+        unsafe { ptr.write_bytes(value, len) }
+    }
+
+    pub(super) fn all_equal(ptr: *mut u8, len: usize, value: u8) -> bool {
+        // SAFETY: `ptr` points to `len` live bytes of a test allocation.
+        // The shared slice only reads those initialized bytes during the call.
+        unsafe {
+            core::slice::from_raw_parts(ptr, len)
+                .iter()
+                .all(|&byte| byte == value)
+        }
+    }
+
+    pub(super) fn single_thread_lifecycle() {
+        for &size in &[1usize, 8, 24, 48, 64, 128, 256] {
+            for &align in &[1usize, 4, 8] {
+                let l = layout(size, align);
+                let count = match size {
+                    1 | 8 => 12,
+                    24 => 86,
+                    48 => 46,
+                    64 => 34,
+                    128 => 18,
+                    _ => 10,
+                };
+                let mut ptrs = Vec::with_capacity(count);
+                for i in 0..count {
+                    let ptr = alloc(l);
+                    assert!(!ptr.is_null());
+                    assert_eq!(ptr.addr() % align, 0);
+                    let tag = ((i * 13 + size) & 0xff) as u8;
+                    fill(ptr, size, tag);
+                    ptrs.push((ptr, tag));
+                }
+                for &(ptr, tag) in &ptrs {
+                    assert!(all_equal(ptr, size, tag));
+                }
+                for (ptr, _) in ptrs {
+                    dealloc(ptr, l);
+                }
+            }
+        }
+        let l256 = layout(256, 8);
+        let mut slots = Vec::new();
+        for i in 0..56 {
+            let ptr = alloc(l256);
+            assert!(!ptr.is_null());
+            let tag = (i as u8) | 1;
+            fill(ptr, 256, tag);
+            slots.push((ptr, tag));
+        }
+        for &(ptr, tag) in &slots {
+            assert!(all_equal(ptr, 256, tag));
+        }
+        for (ptr, _) in slots {
+            dealloc(ptr, l256);
+        }
+        let small = layout(64, 8);
+        let dirty = alloc(small);
+        fill(dirty, 64, 0xff);
+        dealloc(dirty, small);
+        let zero = alloc_zeroed(small);
+        assert!(!zero.is_null());
+        assert!(all_equal(zero, 64, 0));
+        dealloc(zero, small);
+        let large = layout(512, 8);
+        let big = alloc_zeroed(large);
+        assert!(!big.is_null());
+        assert!(all_equal(big, 512, 0));
+        dealloc(big, large);
+        let over = layout(64, 16);
+        let aligned = alloc_zeroed(over);
+        assert!(!aligned.is_null());
+        assert_eq!(aligned.addr() % 16, 0);
+        assert!(all_equal(aligned, 64, 0));
+        dealloc(aligned, over);
+
+        let l17 = layout(17, 8);
+        let first = alloc(l17);
+        fill(first, 17, 0x11);
+        let same = realloc(first, l17, 24);
+        assert_eq!(same, first);
+        let l24 = layout(24, 8);
+        fill(same, 24, 0x11);
+        let grown = realloc(same, l24, 64);
+        assert!(!grown.is_null());
+        assert!(all_equal(grown, 24, 0x11));
+        let l64 = layout(64, 8);
+        fill(grown, 64, 0x11);
+        let shrunk = realloc(grown, l64, 32);
+        assert!(!shrunk.is_null());
+        assert!(all_equal(shrunk, 32, 0x11));
+        let l32 = layout(32, 8);
+        fill(shrunk, 32, 0x22);
+        let large = realloc(shrunk, l32, 512);
+        assert!(!large.is_null());
+        assert!(all_equal(large, 32, 0x22));
+        let l512 = layout(512, 8);
+        fill(large, 512, 0x33);
+        let small_again = realloc(large, l512, 32);
+        assert!(!small_again.is_null());
+        assert!(all_equal(small_again, 32, 0x33));
+        let l32b = layout(32, 8);
+        fill(small_again, 32, 0x44);
+        let large_again = realloc(small_again, l32b, 512);
+        assert!(!large_again.is_null());
+        assert!(all_equal(large_again, 32, 0x44));
+        let l512b = layout(512, 8);
+        fill(large_again, 512, 0x55);
+        let huge = realloc(large_again, l512b, 1024);
+        assert!(!huge.is_null());
+        assert!(all_equal(huge, 512, 0x55));
+        dealloc(huge, layout(1024, 8));
+    }
+
+    pub(super) fn concurrent_stress() {
+        let l = layout(256, 8);
+        let mut slots = Vec::new();
+        for _ in 0..56 {
+            let ptr = alloc(l);
+            assert!(!ptr.is_null());
+            fill(ptr, 256, 0x6b);
+            slots.push(SendPtr(ptr));
+        }
+        let worker_b: Vec<SendPtr> = slots[8..32].to_vec();
+        let worker_c: Vec<SendPtr> = slots[32..56].to_vec();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_b = barrier.clone();
+        let b = thread::spawn(move || {
+            barrier_b.wait();
+            for ptr in worker_b {
+                dealloc(ptr.0, l);
+            }
+        });
+        let barrier_c = barrier.clone();
+        let c = thread::spawn(move || {
+            barrier_c.wait();
+            for ptr in worker_c {
+                dealloc(ptr.0, l);
+            }
+        });
+        let mut local = Vec::new();
+        for i in 0..64 {
+            let ptr = alloc(l);
+            assert!(!ptr.is_null());
+            fill(ptr, 256, 0x7c);
+            if i % 2 == 0 {
+                local.push(ptr);
+            } else {
+                dealloc(ptr, l);
+            }
+        }
+        b.join().unwrap();
+        c.join().unwrap();
+        for &ptr in &slots[0..8] {
+            assert!(all_equal(ptr.0, 256, 0x6b));
+            dealloc(ptr.0, l);
+        }
+        for ptr in local {
+            assert!(all_equal(ptr, 256, 0x7c));
+            dealloc(ptr, l);
+        }
+    }
+
+    pub(super) fn abandon_and_fresh_thread() {
+        let live = thread::spawn(|| {
+            let l = layout(256, 8);
+            let mut slots = Vec::new();
+            for i in 0..60 {
+                let ptr = alloc(l);
+                assert!(!ptr.is_null());
+                let tag = (i as u8) | 1;
+                fill(ptr, 256, tag);
+                slots.push((SendPtr(ptr), tag));
+            }
+            for &(ptr, _) in &slots[0..10] {
+                dealloc(ptr.0, l);
+            }
+            slots[10..].to_vec()
+        })
+        .join()
+        .unwrap();
+        let handle = thread::spawn(move || {
+            let l = layout(256, 8);
+            for (ptr, tag) in live {
+                assert!(all_equal(ptr.0, 256, tag));
+                dealloc(ptr.0, l);
+            }
+        });
+        handle.join().unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn miri_native_alloc() {
+    std::thread::spawn(native_alloc_miri::single_thread_lifecycle)
+        .join()
+        .unwrap();
+    std::thread::spawn(native_alloc_miri::concurrent_stress)
+        .join()
+        .unwrap();
+    std::thread::spawn(native_alloc_miri::abandon_and_fresh_thread)
+        .join()
+        .unwrap();
+    std::thread::spawn(|| {
+        crate::native_alloc::test_exercise_global_heap();
+        crate::native_alloc::test_exercise_post_dtor();
+    })
+    .join()
+    .unwrap();
+}

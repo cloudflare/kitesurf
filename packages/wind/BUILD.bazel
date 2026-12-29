@@ -347,4 +347,10 @@ rust_lint_tests(
         "wind_test262",
     ],
 )
-exports_files(glob(["src/**/*.rs"]), visibility = ["//packages/wind/proofs:__subpackages__"])
+exports_files(
+    glob(["src/**/*.rs"]),
+    visibility = [
+        "//packages/wind/miri:__subpackages__",
+        "//packages/wind/proofs:__subpackages__",
+    ],
+)

@@ -54,8 +54,11 @@ bazel test --config=bazelflare //packages/wind/bench/native:octane
 ```
 
 The native binary (`//packages/wind/bench:wind_bench_native`) is built with `opt-level=3`, fat LTO,
-one codegen unit, plain x86-64 and the system allocator instead of Wasm with bounds checks and
-`SwapAlloc`. Standalone native x86-64 LTO builds should pass
+one codegen unit, plain x86-64 and `wind::SmallAlloc` instead of Wasm with bounds checks and
+`SwapAlloc`. `wind::SmallAlloc` is a thread-local size-class slab allocator for allocations up to
+256 bytes over `std::alloc::System` for larger blocks and their `realloc`; the `wind` library crate
+does not install a global allocator, so a program that embeds Wind natively must set
+`wind::SmallAlloc` as its `#[global_allocator]` itself to get it. Standalone native x86-64 LTO builds should pass
 `-Cllvm-args=-tail-dup-pred-size=2000`, `-Cllvm-args=-tail-dup-succ-size=2000`,
 `-Cllvm-args=-tail-dup-indirect-size=40` and `-Cllvm-args=-tail-dup-size=20` so LLVM copies the
 dispatch block into the handlers instead of one shared jump for every opcode.
