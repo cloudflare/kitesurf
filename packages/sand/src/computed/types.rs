@@ -1397,6 +1397,7 @@ impl RareLayout {
     pub(crate) fn inherited_projection(self) -> Self {
         Self {
             letter_spacing: self.letter_spacing,
+            word_spacing: self.word_spacing,
             color_scheme: self.color_scheme,
             text_indent: self.text_indent,
             text_indent_flags: self.text_indent_flags,
