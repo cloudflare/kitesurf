@@ -76,6 +76,7 @@ static ACTIVE_RANGE_START: Syntax = list(&ACTIVE_RANGE_START_ITEM);
 static ACTIVE_RANGE_END: Syntax = list(&ACTIVE_RANGE_END_ITEM);
 
 pub static ROWS: &[ExtRow] = rows! {
+    AnimationTimeline => "auto", TRIGGER_SOURCE;
     AnimationTrigger => "none", ANIMATION_TRIGGER;
     InterestDelayEnd => "normal", INTEREST_DELAY;
     InterestDelayStart => "normal", INTEREST_DELAY;

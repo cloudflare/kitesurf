@@ -491,6 +491,19 @@ fn timelines_match_chrome() {
     use super::check_cases;
     use super::timelines::ROWS;
     let cases: &[(&str, &str, Option<&str>)] = &[
+        ("animation-timeline", "auto", Some("auto")),
+        ("animation-timeline", "--a, none", Some("--a, none")),
+        (
+            "animation-timeline",
+            "scroll(nearest block)",
+            Some("scroll()"),
+        ),
+        (
+            "animation-timeline",
+            "view(10px inline)",
+            Some("view(inline 10px)"),
+        ),
+        ("animation-timeline", "1px", None),
         ("scroll-timeline-name", "none", Some("none")),
         ("scroll-timeline-name", "--a, none", Some("--a, none")),
         ("scroll-timeline-name", "a", None),

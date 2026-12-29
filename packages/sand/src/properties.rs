@@ -213,7 +213,7 @@ properties! {
     AnimationPlayState "animation-play-state" false Ext;
     AnimationRangeEnd "animation-range-end" false Ext;
     AnimationRangeStart "animation-range-start" false Ext;
-    AnimationTimeline "animation-timeline" false Pending;
+    AnimationTimeline "animation-timeline" false Ext;
     AnimationTimingFunction "animation-timing-function" false Ext;
     AnimationTrigger "animation-trigger" false Ext;
     Appearance "appearance" false Ext;
@@ -1038,7 +1038,7 @@ shorthands! {
     WebkitPerspective "-webkit-perspective" => [Perspective];
     WebkitTransform "-webkit-transform" => [Transform];
     All "all" => [];
-    Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationRangeStart, AnimationRangeEnd];
+    Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction, AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState, AnimationTimeline, AnimationRangeStart, AnimationRangeEnd];
     AnimationRange "animation-range" => [AnimationRangeStart, AnimationRangeEnd];
     Background "background" => [BackgroundImage, BackgroundPositionX, BackgroundPositionY, BackgroundSize, BackgroundRepeat, BackgroundAttachment, BackgroundOrigin, BackgroundClip, BackgroundColor];
     BackgroundPosition "background-position" => [BackgroundPositionX, BackgroundPositionY];

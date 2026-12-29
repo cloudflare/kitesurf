@@ -1301,6 +1301,7 @@ fn expand_animation(
     push_decls(
         out,
         &[
+            (AnimationTimeline, "auto"),
             (AnimationRangeStart, "normal"),
             (AnimationRangeEnd, "normal"),
         ],
@@ -3778,7 +3779,7 @@ mod tests {
         assert!(expanded(Transition, "initial 1s").is_empty());
         assert!(expanded(Animation, "initial 1s").is_empty());
         assert_eq!(values(Transition, "initial"), ["initial"; 5]);
-        assert_eq!(values(Animation, "initial"), ["initial"; 10]);
+        assert_eq!(values(Animation, "initial"), ["initial"; 11]);
     }
 
     #[test]
@@ -4442,9 +4443,11 @@ mod tests {
     #[test]
     fn animation_shorthand_resets_range_longhands() {
         let decls = expanded(Animation, "fade 1s");
+        assert!(decls.contains(&(AnimationTimeline, "auto".to_owned())));
         assert!(decls.contains(&(AnimationRangeStart, "normal".to_owned())));
         assert!(decls.contains(&(AnimationRangeEnd, "normal".to_owned())));
         let wide = expanded(Animation, "inherit");
+        assert!(wide.contains(&(AnimationTimeline, "inherit".to_owned())));
         assert!(wide.contains(&(AnimationRangeStart, "inherit".to_owned())));
         assert!(wide.contains(&(AnimationRangeEnd, "inherit".to_owned())));
     }
@@ -4706,7 +4709,7 @@ mod tests {
     fn comma_list_shorthands_keep_many_layers() {
         let cases: &[(ShorthandId, &str, usize)] = &[
             (Transition, "a", 5),
-            (Animation, "a", 10),
+            (Animation, "a", 11),
             (AnimationRange, "normal", 2),
             (BackgroundPosition, "1px", 2),
             (MaskPosition, "1px", 2),
