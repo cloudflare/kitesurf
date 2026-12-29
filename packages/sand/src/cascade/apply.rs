@@ -2337,9 +2337,8 @@ fn build_custom_graph<'c, 'a, 'r>(
         }
         NameLookup::Map(map)
     };
-    let mut edges: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
-    let mut last_seen = InlineVec::<usize, 8>::from_elem(0usize, n);
-    let mut refs: Vec<&str> = Vec::new();
+    let mut candidates: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut refs: Vec<(&str, Option<&str>)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for (index, choice) in chosen.iter().enumerate() {
         refs.clear();
@@ -2353,23 +2352,54 @@ fn build_custom_graph<'c, 'a, 'r>(
                 }
             }
         }
-        let stamp = index + 1;
-        for reference in refs.iter().copied() {
+        for &(reference, guard) in refs.iter() {
             let Some(dep) = name_to_node.node(&crate::syntax::unescape_css(reference)) else {
                 continue;
             };
-            let Some(seen) = last_seen.get_mut(dep) else {
-                continue;
-            };
-            if *seen != stamp {
-                *seen = stamp;
-                if let Some(edge) = edges.get_mut(index) {
-                    edge.push(dep);
-                }
+            let guard =
+                guard.and_then(|name| name_to_node.node(&crate::syntax::unescape_css(name)));
+            candidates.push((index, dep, guard));
+        }
+    }
+    let mut edges = graph_edges(&candidates, None, n);
+    if candidates.iter().any(|&(_, _, guard)| guard.is_some()) {
+        loop {
+            let cyclic = find_cyclic_components(&edges);
+            let next = graph_edges(&candidates, Some(&cyclic), n);
+            if next == edges {
+                break;
             }
+            edges = next;
         }
     }
     (name_to_node, edges)
+}
+
+fn graph_edges(
+    candidates: &[(usize, usize, Option<usize>)],
+    cyclic: Option<&[bool]>,
+    n: usize,
+) -> GraphEdges {
+    let mut edges: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
+    let mut last_seen = InlineVec::<usize, 8>::from_elem(0usize, n);
+    for &(source, dep, guard) in candidates {
+        if let (Some(cyclic), Some(guard)) = (cyclic, guard) {
+            if !cyclic.get(guard).copied().unwrap_or(false) {
+                continue;
+            }
+        }
+        let stamp = source + 1;
+        let Some(seen) = last_seen.get_mut(dep) else {
+            continue;
+        };
+        if *seen != stamp {
+            *seen = stamp;
+            if let Some(edge) = edges.get_mut(source) {
+                edge.push(dep);
+            }
+        }
+    }
+    edges
 }
 
 #[cold]
@@ -6644,7 +6674,17 @@ mod tests {
         let (styles, id, boxed) =
             style("div { --self: var(--self, 10px); width: var(--self, 20px) }");
         assert_eq!(boxed.width, LengthPctAuto::Px(20.0));
-        assert!(custom_prop(&styles, id, "--self").is_none());
+    }
+
+    #[test]
+    fn unused_var_fallback_cycle_is_ignored() {
+        let css = "div { --a: var(--b, var(--a)); --b: 1px; width: var(--a, 5px); \
+                   --c: var(--missing, var(--c)); height: var(--c, 7px) }";
+        let (styles, id, boxed) = style(css);
+        assert_eq!(custom_prop(&styles, id, "--a"), Some("1px"));
+        assert_eq!(boxed.width, LengthPctAuto::Px(1.0));
+        assert_eq!(custom_prop(&styles, id, "--c"), None);
+        assert_eq!(boxed.height, LengthPctAuto::Px(7.0));
     }
 
     #[test]

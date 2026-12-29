@@ -115,35 +115,47 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Collect the custom property names referenced by var() calls, including
-/// calls nested inside fallbacks. One linear pass: a paren stack matches each
-/// `var(` to its closing `)` instead of rescanning the rest of the input.
-pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
+/// Collect each var() reference and the variable whose fallback holds it, if any.
+/// One linear pass: a paren stack matches each `var(` to its closing `)` instead
+/// of rescanning the rest of the input.
+pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<(&'a str, Option<&'a str>)>) {
     if !contains_call(input) {
         return;
     }
     let bytes = input.as_bytes();
     let mut cursor = Cursor::new(bytes, 0);
-    let mut stack: InlineVec<(usize, Option<usize>), 8> = InlineVec::new();
-    let mut found: InlineVec<Option<&'a str>, 8> = InlineVec::new();
+    let mut stack: InlineVec<(usize, Option<usize>, Option<usize>), 8> = InlineVec::new();
+    let mut found: InlineVec<(Option<&'a str>, Option<usize>), 8> = InlineVec::new();
     while let Some((index, c)) = cursor.step() {
         if c == b'(' {
+            let guard = stack.last().and_then(|frame| frame.2);
             let slot = if index >= 3 && is_func_at(bytes, index - 3, b"var(") {
-                found.push(None);
+                found.push((None, guard));
                 Some(found.len() - 1)
             } else {
                 None
             };
-            stack.push((index, slot));
+            stack.push((index, slot, guard));
         } else if c == b')' {
             if let Some((open, Some(slot))) = stack.pop() {
                 if let Some(entry) = found.get_mut(slot) {
-                    *entry = input.get(open + 1..index).and_then(var_name_of);
+                    entry.0 = input.get(open + 1..index).and_then(var_name_of);
+                }
+            }
+        } else if c == b',' {
+            if let Some(frame) = stack.last_mut() {
+                if let Some(slot) = frame.1 {
+                    frame.2 = Some(slot);
                 }
             }
         }
     }
-    out.extend(found.into_iter().flatten());
+    for &(name, guard) in found.iter() {
+        if let Some(name) = name {
+            let guard = guard.and_then(|slot| found.get(slot).and_then(|entry| entry.0));
+            out.push((name, guard));
+        }
+    }
 }
 
 /// Zero-alloc ASCII byte scan for a `var(`, `env(` or `attr(` call window. Inputs
@@ -1343,14 +1355,14 @@ mod tests {
         collect_var_references(&text, &mut refs);
         let expected: Vec<String> = (0..200).map(|n| format!("--a{n}")).collect();
         assert_eq!(
-            refs,
+            refs.iter().map(|&(name, _)| name).collect::<Vec<_>>(),
             expected.iter().map(String::as_str).collect::<Vec<_>>()
         );
         refs.clear();
         collect_var_references("var(--bad", &mut refs);
         assert!(refs.is_empty());
         collect_var_references("var(--a, var(--b)", &mut refs);
-        assert_eq!(refs, vec!["--b"]);
+        assert_eq!(refs, vec![("--b", None)]);
     }
 
     #[test]
@@ -1452,7 +1464,7 @@ mod tests {
         collect_var_references("env(--x)", &mut refs);
         assert!(refs.is_empty());
         collect_var_references("var(--a, \"var(--b)\")", &mut refs);
-        assert_eq!(refs, vec!["--a"]);
+        assert_eq!(refs, vec![("--a", None)]);
     }
 
     #[test]
