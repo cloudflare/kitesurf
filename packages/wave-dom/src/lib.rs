@@ -44,6 +44,7 @@ pub mod sand_dom;
 #[cfg(test)]
 mod sand_hint_tests;
 pub mod sand_inline;
+pub mod sand_media;
 pub mod sand_query;
 pub mod sand_sheets;
 mod selector_features;

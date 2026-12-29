@@ -1135,6 +1135,10 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
 
 #[inline(never)]
 fn unit_px_relative(unit: LengthUnit, ctx: &EvalContext) -> f64 {
+    let viewport = unit as u8 >= Vw as u8 && unit as u8 <= Dvmax as u8;
+    if viewport {
+        crate::cascade::apply::note_viewport_unit_used();
+    }
     let vw = zoom_value(f64::from(ctx.viewport_width) / 100.0, ctx);
     let vh = zoom_value(f64::from(ctx.viewport_height) / 100.0, ctx);
     let cqw = zoom_value(f64::from(ctx.container_width) / 100.0, ctx);

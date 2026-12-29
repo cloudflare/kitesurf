@@ -1130,6 +1130,8 @@ pub const FLAG_LONE_GENERIC: u32 = 1 << 7;
 pub const FLAG_ORIGINAL_INLINE_LEVEL: u32 = 1 << 31;
 /// Set on an in-flow box that is inline-level because it is in a ruby.
 pub const FLAG_IN_RUBY: u32 = 1 << 28;
+/// Set when a value resolved for this style used a viewport unit.
+pub const FLAG_USES_VIEWPORT_UNITS: u32 = 1 << 29;
 
 /// Remembered font-size keyword index, or None for an explicit size.
 pub fn font_size_keyword(flags: u32) -> Option<u8> {
@@ -1341,6 +1343,11 @@ style_struct! {
 }
 
 impl ComputedBox {
+    /// Whether a value resolved for this style used a viewport unit.
+    pub fn uses_viewport_units(&self) -> bool {
+        self.flags & FLAG_USES_VIEWPORT_UNITS != 0
+    }
+
     /// Used font size, capped after zoom. Keyword-relative sizes are at least 9px times zoom,
     /// unless zero.
     pub fn used_font_size(&self, zoom: f32) -> f32 {

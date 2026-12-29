@@ -45,7 +45,7 @@ use crate::computed::{
     FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_KEYWORD_MASK, FLAG_FONT_SIZE_FLOOR, FLAG_LONE_GENERIC,
     FLAG_IN_RUBY, FLAG_ORIGINAL_INLINE_LEVEL, FLAG_RESOLVED, FLAG_WEBKIT_BOX,
     FLAG_WS_COLLAPSE_MASK, FLAG_WS_COLLAPSE_SHIFT, FLAG_WS_NOWRAP, FLAG_ZOOMED, font_size_keyword,
-    set_font_size_keyword,
+    set_font_size_keyword, FLAG_USES_VIEWPORT_UNITS,
 };
 use crate::cssom::property_reg::{list_items, matching_component, ComponentRef, Multiplier, SyntaxType};
 use crate::cssom::{PropertyRegistration, PropertyRegistry, PropertySyntax};
@@ -61,6 +61,15 @@ use crate::values::var::{
     try_borrow_simple_var, Sources,
 };
 use crate::values::EvalContext;
+
+thread_local! {
+    static VIEWPORT_UNIT_USED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record that the value being resolved used a viewport unit.
+pub(crate) fn note_viewport_unit_used() {
+    VIEWPORT_UNIT_USED.with(|used| used.set(true));
+}
 
 macro_rules! assign_some {
     ($slot:expr, $value:expr) => {
@@ -847,6 +856,9 @@ impl<'s> ApplyState<'s> {
     #[inline(never)]
     fn finish(&mut self, pool: &mut StylePool) -> StyleId {
         self.box_style.flags |= FLAG_RESOLVED;
+        if VIEWPORT_UNIT_USED.with(Cell::get) {
+            self.box_style.flags |= FLAG_USES_VIEWPORT_UNITS;
+        }
         self.box_style.white_space = white_space_mode(
             WhiteSpaceCollapseValue::from_flags(self.box_style.flags),
             TextWrapModeValue::from_flags(self.box_style.flags),
@@ -1028,6 +1040,7 @@ pub(crate) fn apply_declarations_with_scratch<'a, 'e: 'a>(
         cache: None,
         buf: std::mem::take(&mut cold_scratch.var_buf),
     };
+    VIEWPORT_UNIT_USED.with(|used| used.set(false));
     let mut state = ApplyState::new(parent, parent_facts, pool, cold_scratch);
     if env.font_relative {
         state = state.with_metrics(MetricsCtx {
@@ -3792,10 +3805,12 @@ fn apply_early_font_size(
             ((f64::from(v) * f64::from(env.root_font_size) * f64::from(zoom)) as f32).max(0.0)
         }
         CompiledValue::Vw(v) if v >= 0.0 && v.is_finite() => {
+            note_viewport_unit_used();
             ((f64::from(v) * f64::from(env.viewport_width) / 100.0 * f64::from(zoom)) as f32)
                 .max(0.0)
         }
         CompiledValue::Vh(v) if v >= 0.0 && v.is_finite() => {
+            note_viewport_unit_used();
             ((f64::from(v) * f64::from(env.viewport_height) / 100.0 * f64::from(zoom)) as f32)
                 .max(0.0)
         }
@@ -4008,6 +4023,9 @@ fn apply_compiled<const ZOOMED: bool>(
         Color(rgba) => apply_compiled_color(s, prop, ColorRef::from_rgba8(rgba), pool),
         CurrentColor => apply_compiled_color(s, prop, ColorRef::CURRENT, pool),
         Px(_) | Pct(_) | Em(_) | Rem(_) | Vw(_) | Vh(_) => {
+            if matches!(value, Vw(_) | Vh(_)) {
+                note_viewport_unit_used();
+            }
             let zoom = s.effective_zoom;
             let length = match value {
                 Px(v) if ZOOMED => LengthPct::Px(zoomed(v, zoom)),

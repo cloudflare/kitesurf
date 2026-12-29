@@ -671,6 +671,11 @@ impl StylePool {
         self.boxes.get(id)
     }
 
+    /// Whether a value resolved for `id` used a viewport unit.
+    pub fn uses_viewport_units(&self, id: StyleId) -> bool {
+        self.get(id).uses_viewport_units()
+    }
+
     pub fn rare_layout(&self, id: RareLayoutId) -> &RareLayout {
         self.rares.get(id)
     }
