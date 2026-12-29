@@ -3304,10 +3304,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .scope_stacks
                 .get(sid as usize)
                 .map_or(&[][..], |stack| stack.as_slice());
-            let live = stack
-                .iter()
-                .position(|&entry| self.scope_parents_active(sid, entry))
-                .unwrap_or(stack.len());
+            let nested = self
+                .index
+                .scopes
+                .get(sid as usize)
+                .is_some_and(|scope| scope.parent.is_some());
+            let live = if nested {
+                stack
+                    .iter()
+                    .position(|&entry| self.scope_parents_active(sid, entry))
+                    .unwrap_or(stack.len())
+            } else {
+                0
+            };
             let stack = stack.get(live..).unwrap_or(&[]);
             let mut scoped = ctx.clone();
             if !meta.uses_scope() {
