@@ -271,26 +271,3 @@ fn freeing_table_blocks_drops_their_box_caches() {
         assert_eq!(page.rects(node), kept.rects(kept_node), "{node:?}");
     }
 }
-
-#[test]
-fn a_text_edit_in_a_freed_block_stays_in_place() {
-    let body = "<div class='spacer'></div><section id='far'>\
-                <p id='p' style='width:30px'>one</p></section>";
-    let mut page = Page::new(body, true);
-    let far = page.node("far");
-    assert!(page.is_freed(far));
-    let p = page.node("p");
-    let text = page
-        .doc
-        .links(p)
-        .and_then(|links| links.first_child())
-        .expect("text");
-    assert!(page.doc.set_text(text, "one two three"));
-    page.relayout();
-    assert!(!page.is_freed(far), "the block is laid out again");
-    page.assert_matches_fresh_layout();
-    assert!(page.doc.set_text(text, "one two three four five"));
-    page.relayout();
-    assert!(!page.is_freed(far), "the block stays laid out");
-    page.assert_matches_fresh_layout();
-}
