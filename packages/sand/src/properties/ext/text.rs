@@ -9,8 +9,8 @@ use super::syntax::{
     FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::{
-    space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, INTEGER_ANY, LENGTH_ANY, LENGTH_PCT, NONE,
-    NONE_ALL, NORMAL, NUMBER_NON_NEGATIVE, STR,
+    space_list, ExtRow, ExtValue, Sep, AUTO, COLOR, LENGTH_ANY, LENGTH_PCT, NONE, NONE_ALL, NORMAL,
+    NUMBER_NON_NEGATIVE, STR,
 };
 use crate::computed::{StylePool, WritingMode};
 
@@ -44,8 +44,12 @@ static TEXT_UNDERLINE_POSITION: FlagSpec = FlagSpec::new(
     FlagOutput::SpaceList,
 )
 .groups(&[0b0011, 0b1100]);
-// Stylo NumberOrAuto<Integer>: integer first, then the auto keyword.
-static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[AUTO, INTEGER_ANY]);
+// Stylo NumberOrAuto<Integer>: positive integer first, then auto.
+static HYPHENATE_LIMIT_INTEGER: Syntax = Syntax::Integer {
+    min: 1,
+    max: i32::MAX,
+};
+static HYPHENATE_LIMIT: Syntax = Syntax::OneOf(&[AUTO, HYPHENATE_LIMIT_INTEGER]);
 // Stylo ToCss for GenericHyphenateLimitChars: drop pre and post when they
 // are auto, and drop post when it equals pre.
 fn hyphenate_limit_chars(value: ExtValue) -> Option<ExtValue> {
@@ -398,6 +402,9 @@ mod tests {
                 "5 2 calc(3.1)",
                 Some("5 2 3"),
             ),
+            (PropertyId::HyphenateLimitChars, "-1", None),
+            (PropertyId::HyphenateLimitChars, "0", None),
+            (PropertyId::HyphenateLimitChars, "5 0", None),
             (PropertyId::HyphenateLimitChars, "1.2", None),
             (PropertyId::HyphenateLimitChars, "normal", None),
             (PropertyId::HyphenateLimitChars, "1 2 3 4", None),
