@@ -1,16 +1,18 @@
 use super::{
     apply_bidi_l1_to_line_levels, ascii_line_breaks, char_is_trivial_rtl, char_may_trigger_bidi,
     collapse_whitespace, collapse_whitespace_into, collapse_whitespace_into_ascii_flag,
-    find_next_collapse_point, grapheme_boundaries, is_ascii_bytes, is_trivially_ltr,
-    is_trivially_rtl, line_break_opportunities, line_break_opportunities_configured,
-    line_break_opportunities_known_ascii, next_tab_stop, reset_trailing_line_ws_levels,
-    resolve_bidi_runs, resolve_bidi_runs_into, resolve_bidi_runs_known_ascii,
-    runs_from_levels_into, scan_collapse_point, utf16_to_utf8_offset, utf8_to_utf16_offset,
+    cyrillic_as_ascii, find_next_collapse_point, grapheme_boundaries, is_ascii_bytes,
+    is_trivially_ltr, is_trivially_rtl, line_break_opportunities,
+    line_break_opportunities_configured, line_break_opportunities_known_ascii, next_tab_stop,
+    reset_trailing_line_ws_levels, resolve_bidi_runs, resolve_bidi_runs_into,
+    resolve_bidi_runs_known_ascii, runs_from_levels_into, scan_collapse_point,
+    segmented_line_breaks, splits_ltr_isolates, utf16_to_utf8_offset, utf8_to_utf16_offset,
     visual_reorder_levels, BidiRun, BreakOpportunity, LineBreakConfig, LineBreakStrictnessMode,
     OverflowWrap, WhiteSpaceMode, WordBreak,
 };
 use std::mem::size_of;
 use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
+use unicode_segmentation::UnicodeSegmentation;
 
 fn run(start: u32, end: u32, level: u8) -> BidiRun {
     BidiRun { start, end, level }
@@ -1307,5 +1309,146 @@ fn utf8_and_utf16_offsets_round_trip() {
     for (byte, _) in text.char_indices() {
         let utf16 = utf8_to_utf16_offset(text, byte);
         assert_eq!(utf16_to_utf8_offset(text, utf16), byte);
+    }
+}
+
+#[test]
+fn ltr_isolate_fast_path_matches_slow_path() {
+    let slow = |text: &str| {
+        let mut runs = Vec::new();
+        super::resolve_bidi_slow(text, false, &mut runs);
+        runs
+    };
+    let samples = [
+        "a\u{2066}b\u{2069}c",
+        "\u{2066}abc\u{2069}",
+        "abc\u{2066}def\u{2069}",
+        "\u{2066}\u{2069}",
+        "a\u{2066}\u{2069}b",
+        "\u{2066}\u{2069}\u{2066}\u{2069}",
+        "x\u{2066}1 (2) [3]\u{2069}y",
+        "\u{2066} (1) \u{2069}",
+        "\u{2066}12 34\u{2069} 56",
+        "привет\u{2066}мир 123\u{2069}конец",
+        "a\u{2066}b\u{2066}c\u{2069}d\u{2069}e",
+        "\u{2066}\u{2066}вложенный\u{2069}\u{2069}",
+    ];
+    for text in samples {
+        let expected = slow(text);
+        assert_eq!(resolve_bidi_runs(text, false), expected, "{text:?}");
+        let mut known = Vec::new();
+        resolve_bidi_runs_known_ascii(text, false, text.is_ascii(), &mut known);
+        assert_eq!(known, expected, "{text:?}");
+    }
+}
+
+#[test]
+fn ltr_isolate_fast_path_falls_back_for_unsafe_text() {
+    let slow = |text: &str| {
+        let mut runs = Vec::new();
+        super::resolve_bidi_slow(text, false, &mut runs);
+        runs
+    };
+    let samples = [
+        "a\u{2066}b",
+        "a\u{2069}b",
+        "\u{2066}a\u{2067}b\u{2069}",
+        "\u{2066}a\u{2068}b\u{2069}",
+        "a\u{2066}b\u{2069}\u{202d}c",
+        "a\u{2066}אבג\u{2069}b",
+        "a\u{2066}b\nc\u{2069}",
+        "a\nb\u{2066}c\u{2069}",
+        "\u{2066}a\u{2069}\u{202e}b",
+    ];
+    for text in samples {
+        let expected = slow(text);
+        let mut known = Vec::new();
+        resolve_bidi_runs_known_ascii(text, false, text.is_ascii(), &mut known);
+        assert_eq!(known, expected, "{text:?}");
+    }
+    let deep = format!("{}a{}", "\u{2066}".repeat(61), "\u{2069}".repeat(61));
+    let expected = slow(&deep);
+    let mut known = Vec::new();
+    resolve_bidi_runs_known_ascii(&deep, false, false, &mut known);
+    assert_eq!(known, expected);
+}
+
+#[test]
+fn simple_grapheme_fast_path_matches_unicode_segmentation() {
+    let samples = [
+        "",
+        "привет мир",
+        "Привет, мир! 123",
+        "Ёлка ёжик 42",
+        "abc Привет 123",
+        "e\u{0301}",
+        "a\u{200d}b",
+        "a\r\nb",
+        "«привет»",
+        "🇺🇸 флаг",
+        "ПРИВЕТ\nМИР",
+        "привет\t123",
+    ];
+    for text in samples {
+        let mut expected: Vec<u32> = text
+            .grapheme_indices(true)
+            .map(|(offset, _)| offset as u32)
+            .collect();
+        expected.push(text.len() as u32);
+        assert_eq!(grapheme_boundaries(text), expected, "{text:?}");
+        let mut into = Vec::new();
+        super::grapheme_boundaries_into(text, &mut into);
+        assert_eq!(into, expected, "{text:?}");
+    }
+}
+
+#[test]
+fn every_char_that_can_change_an_isolate_level_takes_the_slow_path() {
+    use BidiClass::{AL, AN, B, BN, FSI, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+    for ch in '\0'..=char::MAX {
+        let class = bidi_class(ch);
+        let matters = matches!(
+            class,
+            AL | AN | B | BN | FSI | LRE | LRI | LRO | PDF | PDI | R | RLE | RLI | RLO
+        );
+        let is_seen = char_may_trigger_bidi(ch) || splits_ltr_isolates(ch);
+        assert!(is_seen || !matters, "{ch:?} is {class:?}");
+    }
+}
+
+/// Compare the breaks with those of the segmenter, and return whether the short way was taken.
+fn has_cyrillic_shortcut(text: &str) -> bool {
+    let (mut found, mut expected) = (Vec::new(), Vec::new());
+    let cfg = LineBreakConfig::default();
+    line_break_opportunities_configured(text, false, cfg, &mut found);
+    segmented_line_breaks(text, false, cfg, &mut expected);
+    assert_eq!(found, expected, "{text:?}");
+    cyrillic_as_ascii(text).is_some()
+}
+
+#[test]
+fn cyrillic_text_breaks_as_the_segmenter_breaks_it() {
+    let mut chars: Vec<char> = (' '..='~').collect();
+    chars.extend(['\t', '\n', '\r', 'я']);
+    for &x in &chars {
+        for &y in &chars {
+            for text in [
+                format!("я{x}{y}я"),
+                format!("{x}я{y}"),
+                format!("я {x}{y}5"),
+            ] {
+                has_cyrillic_shortcut(&text);
+            }
+        }
+    }
+    for text in [
+        "Привет, мир. Это 2024 год (по-русски); ещё 1990-е: да.",
+        "Новая строка\r\nещё\tодна\n\n  пробелы  в конце  ",
+        "я",
+    ] {
+        assert!(has_cyrillic_shortcut(text), "{text:?}");
+    }
+    for ch in ['«', '—', '\u{A0}', '\u{AD}', '\u{301}', '中', '!', '/', '"'] {
+        assert!(!has_cyrillic_shortcut(&format!("я{ch}я")), "{ch:?}");
     }
 }

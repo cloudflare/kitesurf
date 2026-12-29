@@ -552,6 +552,12 @@ pub fn resolve_bidi_runs_known_ascii(
         });
         return;
     }
+    if !base_rtl {
+        if resolve_ltr_isolates(text, out) {
+            return;
+        }
+        out.clear();
+    }
     if base_rtl && !is_ascii && is_trivially_rtl(text) {
         out.push(BidiRun {
             start: 0,
@@ -569,6 +575,57 @@ fn resolve_bidi_slow(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
     let base_level = if base_rtl { Level::rtl() } else { Level::ltr() };
     let bidi = BidiInfo::new(text, Some(base_level));
     runs_from_levels_into(&bidi.levels, text.len(), out);
+}
+
+/// The runs of left-to-right text whose only marks are closed LRI and PDI pairs. Each pair raises
+/// what is in it to the next even level, where letters, numbers and neutrals all stay. Returns
+/// false for all other text, which can have some runs in `out` by then.
+fn resolve_ltr_isolates(text: &str, out: &mut Vec<BidiRun>) -> bool {
+    // UAX #9 ignores isolates from level 125 on, so this stays far below that.
+    const MAX_DEPTH: u8 = 60;
+    let (mut depth, mut start, mut level) = (0u8, 0, 0u8);
+    for (offset, ch) in text.char_indices() {
+        let outer = match ch {
+            '\u{2066}' if depth < MAX_DEPTH => {
+                depth += 1;
+                depth - 1
+            }
+            '\u{2069}' if depth > 0 => {
+                depth -= 1;
+                depth
+            }
+            _ if char_may_trigger_bidi(ch) || splits_ltr_isolates(ch) => return false,
+            _ => depth,
+        };
+        if outer * 2 != level {
+            let end = saturating_u32(offset);
+            out.push(BidiRun { start, end, level });
+            (start, level) = (end, outer * 2);
+        }
+    }
+    let end = saturating_u32(text.len());
+    out.push(BidiRun { start, end, level });
+    depth == 0
+}
+
+/// Conservative superset of the scalars of class B, which end all isolates, and of class BN, which
+/// take the level in front of them.
+fn splits_ltr_isolates(c: char) -> bool {
+    matches!(
+        c,
+        '\0'..='\u{08}'
+            | '\n'..='\u{1F}'
+            | '\u{7F}'..='\u{9F}'
+            | '\u{AD}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FFF0}'..='\u{FFFF}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// True when every scalar has an LTR-neutral or LTR bidi class under level 0.
@@ -882,6 +939,76 @@ pub fn line_break_opportunities_known_ascii(
 
 /// Find line break opportunities using the supplied CSS line-breaking configuration.
 pub fn line_break_opportunities_configured(
+    text: &str,
+    is_ascii: bool,
+    cfg: LineBreakConfig,
+    out: &mut Vec<BreakOpportunity>,
+) {
+    let has_usual_rules = cfg.word_break == WordBreak::Normal
+        && matches!(
+            cfg.line_break,
+            LineBreakStrictnessMode::Auto | LineBreakStrictnessMode::Normal
+        )
+        && !cfg.ja_zh_locale
+        && cfg.white_space != WhiteSpaceMode::BreakSpaces;
+    if !is_ascii && has_usual_rules {
+        if let Some(bytes) = cyrillic_as_ascii(text) {
+            out.clear();
+            ascii_line_breaks_configured(&bytes, out);
+            use_char_offsets(text, out);
+            return;
+        }
+    }
+    segmented_line_breaks(text, is_ascii, cfg, out);
+}
+
+/// Plain Cyrillic text with an `a` for each letter, which breaks like one. `None` for text with
+/// other characters, or with a pair that the ASCII table and UAX #14 may not agree on.
+fn cyrillic_as_ascii(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut prev = b' ';
+    for ch in text.chars() {
+        let byte = match ch {
+            _ if is_plain_cyrillic(ch) => b'a',
+            _ if ch.is_ascii() => ch as u8,
+            _ => return None,
+        };
+        let agrees = match byte {
+            b'a'..=b'z' | b'A'..=b'Z' => true,
+            b'0'..=b'9' => prev != b'-',
+            b' ' | b'\t' | b'\r' | b'\n' => prev != b'(',
+            b',' | b'.' | b':' | b';' | b')' => !prev.is_ascii_whitespace(),
+            b'(' => prev.is_ascii_whitespace() || prev.is_ascii_alphanumeric(),
+            b'-' => prev.is_ascii_alphanumeric(),
+            _ => false,
+        };
+        if !agrees {
+            return None;
+        }
+        bytes.push(byte);
+        prev = byte;
+    }
+    Some(bytes)
+}
+
+/// Turn breaks that count characters into breaks that count the bytes of `text`.
+fn use_char_offsets(text: &str, breaks: &mut [BreakOpportunity]) {
+    let mut offsets = text.char_indices().map(|(offset, _)| offset);
+    let mut passed = 0;
+    for item in breaks {
+        let at = item.byte_offset as usize;
+        if let Some(offset) = offsets.nth(at - passed) {
+            item.byte_offset = saturating_u32(offset);
+        }
+        passed = at + 1;
+    }
+}
+
+fn is_plain_cyrillic(c: char) -> bool {
+    matches!(c, '\u{0401}' | '\u{0410}'..='\u{044F}' | '\u{0451}')
+}
+
+fn segmented_line_breaks(
     text: &str,
     is_ascii: bool,
     cfg: LineBreakConfig,
@@ -1392,10 +1519,23 @@ pub fn grapheme_boundaries_into(text: &str, out: &mut Vec<u32>) {
         out.push(saturating_u32(bytes.len()));
         return;
     }
+    if text.chars().all(is_single_grapheme_char) {
+        out.extend(
+            text.char_indices()
+                .map(|(offset, _)| saturating_u32(offset)),
+        );
+        out.push(saturating_u32(text.len()));
+        return;
+    }
     out.extend(
         UnicodeSegmentation::grapheme_indices(text, true).map(|(offset, _)| saturating_u32(offset)),
     );
     out.push(saturating_u32(text.len()));
+}
+
+/// ASCII other than CR/LF and plain Cyrillic letters always form single-char clusters.
+fn is_single_grapheme_char(c: char) -> bool {
+    (c.is_ascii() && c != '\r' && c != '\n') || is_plain_cyrillic(c)
 }
 
 /// The UAX #29 word segments of `text` with their byte offsets. White space and punctuation
