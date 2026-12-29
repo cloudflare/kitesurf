@@ -27,7 +27,7 @@ export function readPeakRssBytes(pid) {
 // Main thread needs synchronous vm.run calls for steps.mjs without busy-spinning
 // on non-blocking pipes, so a worker thread owns the child pipes and wakes futex.
 function runWorker() {
-  const { binary, cwd, signal, port } = workerData;
+  const { binary, args, cwd, signal, port } = workerData;
   let child = null;
   let pending = null;
   let buf = Buffer.alloc(0);
@@ -98,7 +98,7 @@ function runWorker() {
 
   const startChild = () =>
     new Promise((resolve) => {
-      child = spawn(binary, [], { cwd, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(binary, args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk) => {
         stderr = (stderr + chunk).slice(-8192);
@@ -109,11 +109,11 @@ function runWorker() {
         parseFrames();
       });
       child.on("close", (code, exitSignal) => {
-        exited = { code, signal: exitSignal };
-        fail(`native process exited (${code ?? exitSignal}): ${stderr.trim()}`);
+        exited = { code, signal: exitSignal, stderr: stderr.trim() };
+        fail(`native process exited (${code ?? exitSignal}): ${exited.stderr}`);
       });
       child.once("error", (err) => {
-        exited = { code: -1, signal: null };
+        exited = { code: -1, signal: null, stderr: err.message };
         resolve({ fatal: `spawn ${binary}: ${err.message}` });
       });
       child.once("spawn", () => resolve({ pid: child.pid }));
@@ -122,7 +122,9 @@ function runWorker() {
   const evalRequest = (source, url) =>
     new Promise((resolve) => {
       if (exited) {
-        resolve({ fatal: `native process already exited (${exited.code ?? exited.signal})` });
+        resolve({
+          fatal: `native process already exited (${exited.code ?? exited.signal}): ${exited.stderr}`,
+        });
         return;
       }
       pending = { prints: [], resolve };
@@ -134,10 +136,12 @@ function runWorker() {
   const closeChild = () =>
     new Promise((resolve) => {
       if (!child || exited) {
-        resolve(exited ?? { code: 0, signal: null });
+        resolve(exited ?? { code: 0, signal: null, stderr: "" });
         return;
       }
-      child.once("close", (code, exitSignal) => resolve({ code, signal: exitSignal }));
+      child.once("close", (code, exitSignal) =>
+        resolve({ code, signal: exitSignal, stderr: stderr.trim() }),
+      );
       child.stdin.end();
     });
 
@@ -162,11 +166,11 @@ if (!isMainThread) runWorker();
 
 /** Starts the synchronous native VM client used by the benchmark runners.
  * @returns {object} */
-export function startNativeVm(binary, cwd) {
+export function startNativeVm(binary, cwd, args = []) {
   const signal = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { binary, cwd, signal, port: port2 },
+    workerData: { binary, args, cwd, signal, port: port2 },
     transferList: [port2],
   });
   let closed = false;
@@ -226,7 +230,14 @@ export function startNativeVm(binary, cwd) {
     if (closed) return;
     closed = true;
     try {
-      if (!failed) call({ type: "close" });
+      if (!failed) {
+        const status = call({ type: "close" });
+        if (status.code !== 0 || status.signal) {
+          throw new Error(
+            `native process exited (${status.code ?? status.signal}): ${status.stderr}`,
+          );
+        }
+      }
     } finally {
       port1.close();
       worker.unref();

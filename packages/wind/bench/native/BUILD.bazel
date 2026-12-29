@@ -26,7 +26,10 @@ _TESTS = {
 
 js_library(
     name = "scripts",
-    srcs = ["vm.mjs"],
+    srcs = [
+        "v8.mjs",
+        "vm.mjs",
+    ],
 )
 
 [

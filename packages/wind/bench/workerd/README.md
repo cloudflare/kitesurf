@@ -49,6 +49,7 @@ when the collector runs, so a difference below 5% says little; the live bytes ar
 node packages/wind/bench/workerd/bench.mjs --native --save-baseline
 node packages/wind/bench/workerd/bench.mjs --native
 node packages/wind/bench/workerd/bench.mjs --native octane-richards operations-json
+node packages/wind/bench/workerd/bench.mjs --native --v8 octane
 bazel test --config=bazelflare //packages/wind/bench/native:octane
 ```
 
@@ -62,3 +63,6 @@ one codegen unit, plain x86-64 and the system allocator instead of Wasm with bou
   excluding pipe I/O.
 - The memory table reports peak resident memory (`VmHWM` from `/proc/<pid>/status`) instead of Wasm
   memory size and live bytes.
+- `--native --v8` compares native Wind against V8 without its JIT (`--jitless`, from Bazel's
+  Node toolchain) on the same machine, prints V8's version and omits V8 from the memory table
+  because Node's own footprint dominates its RSS.
