@@ -2064,7 +2064,8 @@ fn replay_dom_nodes(ctx: &mut LayoutCtx<'_>, doc: &wave_dom::Document, root: Nod
             NodeKind::Text => { let Some(text) = doc.text(nid) else { continue }; if !has_text_content(text, white_space) { return None; } seen.push(nid); }
             NodeKind::Element => {
                 let el = doc.element(nid)?; let tag = &**doc.tag_name(el);
-                if tag == "wbr" { continue; } if tag == "br" { seen.push(nid); continue; }
+                if tag == "wbr" { continue; }
+                if tag == "br" { seen.push(nid); continue; }
                 let style = doc.with_computed_style(nid, extract_box_style)?;
                 if style.display == DisplayMode::None || crate::box_builder::is_unused_embed(doc, nid, el) { continue; }
                 if style.display != DisplayMode::Inline || style.position != PositionKind::Static || style.float != FloatSide::None { return None; }

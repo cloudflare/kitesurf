@@ -90,7 +90,7 @@ impl HashIndex {
     #[inline]
     fn fits_one_more(&self) -> bool {
         let capacity = self.buckets.len();
-        capacity > 0 && self.len + 1 <= capacity - capacity / 8
+        capacity > 0 && self.len < capacity - capacity / 8
     }
 }
 
