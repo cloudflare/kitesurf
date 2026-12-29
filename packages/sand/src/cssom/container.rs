@@ -113,7 +113,8 @@ pub fn compile_container_query(prelude: &str, limits: &StyleLimits) -> CompiledC
         };
     }
     let (name, condition) = split_name(trimmed);
-    let compiled = compile_condition(condition.trim(), limits, 0).unwrap_or_else(false_condition);
+    let compiled = compile_condition(condition.trim(), limits, 0, ConditionMode::Container)
+        .unwrap_or_else(false_condition);
     CompiledContainerQuery {
         name: name.map(|name| Box::<str>::from(name.as_ref())),
         condition: Box::new(compiled),
@@ -159,8 +160,19 @@ pub fn eval_container_query<'a>(
 
 type ConditionJoinFn = fn(Box<[ContainerCondition]>) -> ContainerCondition;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ConditionMode {
+    Container,
+    Style,
+}
+
 /// `None` when any part is unknown: Chrome then selects no container at all.
-fn compile_condition(s: &str, limits: &StyleLimits, depth: u16) -> Option<ContainerCondition> {
+fn compile_condition(
+    s: &str,
+    limits: &StyleLimits,
+    depth: u16,
+    mode: ConditionMode,
+) -> Option<ContainerCondition> {
     let trimmed = s.trim();
     if trimmed.is_empty() || depth >= limits.max_nesting_depth {
         return None;
@@ -172,22 +184,32 @@ fn compile_condition(s: &str, limits: &StyleLimits, depth: u16) -> Option<Contai
         } else {
             ContainerCondition::And
         };
-        return compile_join(parts, limits, depth, join);
+        return compile_join(parts, limits, depth, join, mode);
     }
     if let Some(rest) = take_word(trimmed, "not").map(str::trim_start) {
-        let inner = compile_condition(rest, limits, depth + 1)?;
+        let inner = compile_condition(rest, limits, depth + 1, mode)?;
         return Some(ContainerCondition::Not(Box::new(inner)));
     }
     let here = limits.reduced_by(depth);
     let inner = strip_outer_parens(trimmed, here.max_nesting_depth);
+    if mode == ConditionMode::Style {
+        let feature = inner.map(str::trim).unwrap_or(trimmed);
+        if feature.starts_with("--") {
+            return compile_style_feature(feature);
+        }
+        if is_grouped_condition(feature) {
+            return compile_condition(feature, limits, depth + 1, mode);
+        }
+        return None;
+    }
     let style = style_args(trimmed, here.max_nesting_depth)
         .or_else(|| inner.and_then(|text| style_args(text.trim(), here.max_nesting_depth)));
     if let Some(args) = style {
-        return compile_style_query(args);
+        return compile_condition(args, limits, depth + 1, ConditionMode::Style);
     }
     let inner = inner?.trim();
     if is_grouped_condition(inner) {
-        return compile_condition(inner, limits, depth + 1);
+        return compile_condition(inner, limits, depth + 1, mode);
     }
     compile_size_feature(inner, &here)
 }
@@ -198,12 +220,15 @@ fn compile_join(
     limits: &StyleLimits,
     depth: u16,
     join: fn(Box<[ContainerCondition]>) -> ContainerCondition,
+    mode: ConditionMode,
 ) -> Option<ContainerCondition> {
     #[cfg(test)]
     crate::test_support::bump_work(parts.len());
     let compiled = parts
         .iter()
-        .map(|part| chain_part(part).and_then(|part| compile_condition(part, limits, depth + 1)))
+        .map(|part| {
+            chain_part(part).and_then(|part| compile_condition(part, limits, depth + 1, mode))
+        })
         .collect::<Vec<_>>();
     let items = compiled
         .into_iter()
@@ -213,7 +238,7 @@ fn compile_join(
 }
 
 #[inline(never)]
-fn compile_style_query(args: &str) -> Option<ContainerCondition> {
+fn compile_style_feature(args: &str) -> Option<ContainerCondition> {
     // Chrome queries custom properties only; any other feature is unknown.
     if !args.trim_start().starts_with("--") {
         return None;
@@ -264,11 +289,67 @@ fn eval_compiled_condition<'a>(
         }
         ContainerCondition::StyleQuery { name, value } => Some(match value {
             Some(expected) => {
-                lookup(name).is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected))
+                if crate::cascade::rule_index::contains_substitution(expected) {
+                    let query_lookup = |lookup_name: &str| lookup(lookup_name.trim());
+                    let Ok(substituted) = crate::values::var::substitute_vars(
+                        expected,
+                        &query_lookup,
+                        &StyleLimits::default(),
+                    ) else {
+                        return Some(false);
+                    };
+                    lookup(name).is_some_and(|actual| style_values_equal(actual, &substituted))
+                } else {
+                    lookup(name).is_some_and(|actual| style_values_equal(actual, expected))
+                }
             }
             None => lookup(name).is_some(),
         }),
     }
+}
+
+fn css_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn trim_css_space(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && css_space(bytes[start]) {
+        start += 1;
+    }
+    while end > start && css_space(bytes[end - 1]) {
+        end -= 1;
+    }
+    text.get(start..end).unwrap_or("")
+}
+
+/// Compare style query values case-sensitively, folding CSS whitespace runs.
+fn style_values_equal(actual: &str, expected: &str) -> bool {
+    let actual = trim_css_space(actual).as_bytes();
+    let expected = trim_css_space(expected).as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < actual.len() && j < expected.len() {
+        if css_space(actual[i]) || css_space(expected[j]) {
+            if !(css_space(actual[i]) && css_space(expected[j])) {
+                return false;
+            }
+            while i < actual.len() && css_space(actual[i]) {
+                i += 1;
+            }
+            while j < expected.len() && css_space(expected[j]) {
+                j += 1;
+            }
+            continue;
+        }
+        if actual[i] != expected[j] {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+    i == actual.len() && j == expected.len()
 }
 
 // Kleene and/or: an unknown combines with a deciding value, else stays unknown.
@@ -459,6 +540,48 @@ mod tests {
         ));
         assert!(eval("style(--theme: dark)", &containers, &theme_lookup));
         assert!(!eval("style(--theme: light)", &containers, &theme_lookup));
+        assert!(eval(
+            "style(not (--theme: light))",
+            &containers,
+            &theme_lookup
+        ));
+        assert!(!eval(
+            "style(not (--theme: dark))",
+            &containers,
+            &theme_lookup
+        ));
+        assert!(eval("style((--theme: dark))", &containers, &theme_lookup));
+        assert!(!eval(
+            "style((--theme: dark) and (--theme: light))",
+            &containers,
+            &theme_lookup
+        ));
+        assert!(eval(
+            "style((--theme: dark) and (--theme: dark))",
+            &containers,
+            &theme_lookup
+        ));
+        assert!(eval(
+            "style((--theme: light) or (--theme: dark))",
+            &containers,
+            &theme_lookup
+        ));
+        let lookup = |name: &str| match name {
+            "--a" => Some("1"),
+            "--b" => Some("2"),
+            "--m" => Some("Dark"),
+            "--sp" => Some("a  b"),
+            "--q" => Some("var(--m)"),
+            _ => None,
+        };
+        assert!(eval("style((--a: 1) and (--b: 2))", &containers, &lookup));
+        assert!(eval("style((--a: 9) or (--b: 2))", &containers, &lookup));
+        assert!(!eval("style(--m: dark)", &containers, &lookup));
+        assert!(eval("style(--m: Dark)", &containers, &lookup));
+        assert!(eval("style(--sp: a b)", &containers, &lookup));
+        assert!(!eval("style(--sp: ab)", &containers, &lookup));
+        assert!(eval("style(--m: var(--q))", &containers, &lookup));
+        assert!(!eval("style(--m: var(--missing))", &containers, &lookup));
         assert!(!eval("(min-width: 1px)", &[], &theme_lookup));
         assert!(eval("(width)", &containers, &none));
         assert!(eval("((width))", &containers, &none));
