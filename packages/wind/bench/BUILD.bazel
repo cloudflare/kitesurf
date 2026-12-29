@@ -1,8 +1,9 @@
 load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
 load("@rules_cc//cc:defs.bzl", "cc_binary")
-load("@rules_rust//rust:defs.bzl", "rust_shared_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_shared_library")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
+load(":native_opt.bzl", "opt_rust_binary")
 load(":workloads.bzl", "PAGES", "WORKLOADS")
 
 _ALLOCATOR = [
@@ -33,6 +34,38 @@ _ALLOCATOR = [
         ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}, False),
     ]
 ]
+
+# Matches only under opt_rust_binary so clippy on the raw binary never mixes
+# -Clto=fat with rules_rust's default -Cembed-bitcode=no.
+config_setting(
+    name = "lto_manual",
+    flag_values = {"@rules_rust//rust/settings:lto": "manual"},
+)
+
+rust_binary(
+    name = "wind_bench_native_bin",
+    srcs = ["native.rs"],
+    crate_name = "wind_bench_native",
+    crate_root = "native.rs",
+    edition = "2024",
+    exec_properties = RUST_LTO,
+    rustc_flags = select({
+        ":lto_manual": [
+            "-Clto=fat",
+            "-Ccodegen-units=1",
+        ],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = ["//packages/wind:wind_standalone"],
+)
+
+opt_rust_binary(
+    name = "wind_bench_native",
+    binary = ":wind_bench_native_bin",
+    tags = ["manual"],
+    visibility = ["//packages/wind/bench:__subpackages__"],
+)
 
 _BINDGEN = "$(execpath //bazel:wasm_bindgen) $< --out-name wind_bench --target web --out-dir "
 
@@ -248,16 +281,35 @@ js_test(
     entry_point = "stats.test.mjs",
 )
 
+js_test(
+    name = "native_test",
+    size = "small",
+    args = ["$(rootpath :wind_bench_native)"],
+    data = [":wind_bench_native"],
+    entry_point = "native.test.mjs",
+    exec_properties = RUST,
+    tags = ["manual"],
+)
+
 rust_nesting_test(
     name = "nesting_test",
-    srcs = ["lib.rs"],
+    srcs = [
+        "lib.rs",
+        "native.rs",
+    ],
 )
 
 rust_comments_test(
     name = "comments_test",
-    srcs = ["lib.rs"],
+    srcs = [
+        "lib.rs",
+        "native.rs",
+    ],
 )
 
 rust_lint_tests(
-    targets = ["wind_bench"],
+    targets = [
+        "wind_bench",
+        "wind_bench_native_bin",
+    ],
 )
