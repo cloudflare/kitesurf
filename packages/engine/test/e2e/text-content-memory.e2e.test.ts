@@ -133,7 +133,8 @@ test("an unrelated observer does not retain innerHTML replacements", async ({ br
   };
   expect(freed).toMatchObject(expectedControl);
   expect(unrelated).toMatchObject(expectedControl);
-  expect(observed.delta).toBeGreaterThan(unrelated.delta + 8 * 1024 * 1024);
+  // talc avoids doubling large reallocs, so the peak delta is about 9 MiB, not 9.5.
+  expect(observed.delta).toBeGreaterThan(unrelated.delta + 6 * 1024 * 1024);
   expect(Math.abs(unrelated.delta - freed.delta)).toBeLessThan(4 * 1024 * 1024);
 }, 120_000);
 

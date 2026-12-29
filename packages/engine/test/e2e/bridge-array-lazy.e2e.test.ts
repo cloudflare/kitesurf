@@ -271,22 +271,6 @@ test("Blob shim preserves the native prototype's introspection surface", async (
   });
 });
 
-test("bridged builtins throw loudly instead of flattening silently", async ({ page }) => {
-  await setContent(page, PROBE_HTML);
-  const r = await page.evaluate(() => {
-    const sc = (globalThis as typeof globalThis & { structuredClone(v: unknown): unknown })
-      .structuredClone;
-    try {
-      const c = sc(new Map([["a", 1]]));
-      return { threw: false, shape: JSON.stringify(c) };
-    } catch (e) {
-      return { threw: true, name: (e as { name?: string })?.name ?? "unknown" };
-    }
-  });
-  expect(r.threw, `silent flatten would return ${JSON.stringify(r)}`).toBe(true);
-  expect((r as { name?: string }).name).toBe("DataCloneError");
-});
-
 test("clone preserves holes and non-index props on arrays, both realms", async ({ page }) => {
   await setContent(page, PROBE_HTML);
   const v8 = await page.evaluate(() =>

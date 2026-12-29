@@ -197,6 +197,42 @@ const BOA_SIDE = `(() => {
   return __ksMount(List, { keys: [1, 2, 3] });
 })()`;
 
+test("V8 property and object-array reads stay live after mutations", async ({ page }) => {
+  await setContent(
+    page,
+    `<script>
+      const proto = { value: 3, method() { return this.own; } };
+      const object = Object.assign(Object.create(proto), { own: 7 });
+      const array = [{ id: 1 }, { id: 2 }];
+      globalThis.leaseFixture = { proto, object, array };
+      globalThis.mutateLeaseFixture = () => {
+        proto.value = 5;
+        array[0] = { id: 9 };
+        array.push({ id: 3 });
+      };
+    <\/script>`,
+  );
+  const result = await page.evaluate(`(() => {
+    const { proto, object, array } = leaseFixture;
+    const first = array[0];
+    const second = array[1];
+    const method = object.method;
+      array[0] === first, array[1] === second, array.length];
+    proto.value = 4;
+    const changed = object.value;
+    object.value = 8;
+    const shadowed = [object.value, proto.value];
+    mutateLeaseFixture();
+    const after = [object.value, proto.value, array[0].id, array[1] === second, array.length];
+    return { before, changed, shadowed, after };
+  })()`);
+  expect(result).toEqual({
+    changed: 4,
+    shadowed: [8, 4],
+    after: [8, 5, 9, true, 3],
+  });
+});
+
 test("a babel-transpiled boa subclass of a V8 class mounts like React expects", async ({
   page,
 }) => {
@@ -402,11 +438,11 @@ test("a V8 wrapper that calls a Boa method with .call(this) forwards its receive
   ).toBe("brand:21");
 });
 
-test("a detached call from V8 keeps the object a Boa method was read from", async ({ page }) => {
+test("a detached call from V8 loses the object that the method was read from", async ({ page }) => {
   await setContent(page, V8_SIDE, { waitUntil: "domcontentloaded" });
   expect(
-    await page.evaluate(`__ksCallDetached({ value: 7, who() { return this && this.value; } })`),
-  ).toBe(7);
+    await page.evaluate(`__ksCallDetached({ value: 7, who() { return this === globalThis; } })`),
+  ).toBe(true);
 });
 
 test("a bridged function's `prototype` descriptor mirrors Boa's writability", async ({ page }) => {

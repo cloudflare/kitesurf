@@ -60,7 +60,7 @@ async function docHeadersAfterHopTo(
   await page.goto(`${HOP}?to=${encodeURIComponent(to)}`, {
     waitUntil: "domcontentloaded",
   });
-  const raw = (await page.evaluate("JSON.stringify(globalThis.__ks_doc_headers)")) as string;
+  const raw = (await page.evaluate("JSON.stringify(globalThis.__test_doc_headers)")) as string;
   return JSON.parse(raw) as Record<string, string>;
 }
 
@@ -84,7 +84,7 @@ test("a client-set Cookie is dropped when a navigate hop changes origin", async 
   await page.goto(`${HOP}?to=${encodeURIComponent(to)}`, {
     waitUntil: "domcontentloaded",
   });
-  const raw = (await page.evaluate("JSON.stringify(globalThis.__ks_doc_headers)")) as string;
+  const raw = (await page.evaluate("JSON.stringify(globalThis.__test_doc_headers)")) as string;
   const echoed = JSON.parse(raw) as Record<string, string>;
   expect(echoed.cookie, "a client-set Cookie survived a cross-origin redirect hop").toBeUndefined();
 });
@@ -101,7 +101,7 @@ async function docHeadersAfterPageNavigatesTo(
     page.evaluate(`location.href = ${JSON.stringify(to)}`).catch(() => {}),
   ]);
   expect(page.url()).toBe(to);
-  const raw = (await page.evaluate("JSON.stringify(globalThis.__ks_doc_headers)")) as string;
+  const raw = (await page.evaluate("JSON.stringify(globalThis.__test_doc_headers)")) as string;
   return JSON.parse(raw) as Record<string, string>;
 }
 
@@ -138,7 +138,7 @@ test("a cross-site navigate hop withholds Strict cookies but keeps Lax", async (
   await page.goto(`${HOP}?to=${encodeURIComponent(to)}`, {
     waitUntil: "domcontentloaded",
   });
-  const raw = (await page.evaluate("JSON.stringify(globalThis.__ks_doc_headers)")) as string;
+  const raw = (await page.evaluate("JSON.stringify(globalThis.__test_doc_headers)")) as string;
   const echoed = JSON.parse(raw) as Record<string, string>;
   expect(echoed.cookie ?? "").toContain("lax=1");
   expect(
@@ -161,7 +161,7 @@ test("a same-site navigate hop keeps Strict cookies", async ({ page }) => {
   await page.goto(`${HOP}?to=${encodeURIComponent(to)}`, {
     waitUntil: "domcontentloaded",
   });
-  const raw = (await page.evaluate("JSON.stringify(globalThis.__ks_doc_headers)")) as string;
+  const raw = (await page.evaluate("JSON.stringify(globalThis.__test_doc_headers)")) as string;
   const echoed = JSON.parse(raw) as Record<string, string>;
   expect(echoed.cookie ?? "").toContain("strict=1");
 });

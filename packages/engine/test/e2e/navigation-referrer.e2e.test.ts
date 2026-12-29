@@ -20,9 +20,9 @@ interface Landed {
 
 async function landed(page: Page, url: string): Promise<Landed> {
   await expect.poll(() => page.url(), { timeout: 15_000 }).toBe(url);
-  await page.waitForFunction("globalThis.__ks_doc_headers !== undefined", { timeout: 15_000 });
+  await page.waitForFunction("globalThis.__test_doc_headers !== undefined", { timeout: 15_000 });
   return (await page.evaluate(
-    "({ header: globalThis.__ks_doc_headers.referer ?? null, referrer: document.referrer })",
+    "({ header: globalThis.__test_doc_headers.referer ?? null, referrer: document.referrer })",
   )) as Landed;
 }
 

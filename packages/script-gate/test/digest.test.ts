@@ -19,3 +19,20 @@ test("equal sources share a digest, any edit changes it", async () => {
 test("lone surrogates stay distinct, where UTF-8 would fold them to U+FFFD", async () => {
   assert.notEqual(await scriptSourceDigest("x\ud800"), await scriptSourceDigest("x\udc00"));
 });
+
+test("script source digest ignores a replaced SubtleCrypto.prototype.digest", async () => {
+  const source = "var a = 1;";
+  const expected = await scriptSourceDigest(source);
+  const proto = Object.getPrototypeOf(crypto.subtle);
+  const descriptor = Object.getOwnPropertyDescriptor(proto, "digest");
+  if (!descriptor) throw new Error("SubtleCrypto.prototype.digest missing");
+  Object.defineProperty(proto, "digest", {
+    configurable: true,
+    value: async () => new Uint8Array(32).buffer,
+  });
+  try {
+    assert.equal(await scriptSourceDigest(source), expected);
+  } finally {
+    Object.defineProperty(proto, "digest", descriptor);
+  }
+});

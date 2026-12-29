@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 
@@ -15,6 +16,9 @@ import {
 import { cspAllowsInlineHandler, cspAllowsScript, parseCspPolicies } from "../src/csp.ts";
 import { blockedByNosniff, hasNosniff, isJavaScriptMime, isModuleMime } from "../src/mime.ts";
 import { digestBase64, integrityMatches, parseIntegrity } from "../src/sri.ts";
+import { embeddingPolicyVerdict } from "../src/frame-policy.ts";
+import { parseReferrerPolicy } from "../src/referrer-policy.ts";
+import { stringSplit } from "../src/intrinsics.ts";
 
 const DOC = "https://example.com/app/index.html";
 
@@ -128,7 +132,7 @@ test("SRI hashes only the supplied byte view", async () => {
       { url: "https://cdn.example.com/a.js", integrity },
       { contentType: "text/javascript", bytes: view, opaque: false },
     ),
-    { allowed: true },
+    Object.assign(Object.create(null), { allowed: true }),
   );
 });
 
@@ -143,24 +147,40 @@ test("SRI fails closed without WebCrypto; empty metadata still matches", async (
   });
 
   try {
+    const cacheKey = "no-crypto";
+    const fresh = (await import(`../src/sri.ts?${cacheKey}`)) as typeof import("../src/sri.ts");
     const source = bytes("script bytes");
-    assert.equal(await integrityMatches(source, []), true);
-    assert.equal(await integrityMatches(source, parseIntegrity(sriFor("script bytes"))), false);
-    assert.equal(await digestBase64(source, "sha384"), null);
+    assert.equal(await fresh.integrityMatches(source, []), true);
+    assert.equal(
+      await fresh.integrityMatches(source, fresh.parseIntegrity(sriFor("script bytes"))),
+      false,
+    );
+    assert.equal(await fresh.digestBase64(source, "sha384"), null);
   } finally {
     Object.defineProperty(globalThis, "crypto", descriptor);
   }
 });
 
-test("SRI helpers fail closed when WebCrypto rejects a digest", async (testContext) => {
-  testContext.mock.method(crypto.subtle, "digest", async () => {
-    throw new Error("digest unavailable");
+test("SRI helpers fail closed when WebCrypto rejects a digest", async () => {
+  const proto = Object.getPrototypeOf(crypto.subtle);
+  const descriptor = Object.getOwnPropertyDescriptor(proto, "digest");
+  if (!descriptor) throw new Error("SubtleCrypto.prototype.digest missing");
+  Object.defineProperty(proto, "digest", {
+    configurable: true,
+    value: async () => {
+      throw new Error("digest unavailable");
+    },
   });
-  const source = bytes("script bytes");
-  const metadata = parseIntegrity(sriFor("script bytes"));
-
-  assert.equal(await integrityMatches(source, metadata), false);
-  assert.equal(await digestBase64(source, "sha384"), null);
+  try {
+    const cacheKey = "reject-digest";
+    const fresh = (await import(`../src/sri.ts?${cacheKey}`)) as typeof import("../src/sri.ts");
+    const source = bytes("script bytes");
+    const metadata = fresh.parseIntegrity(sriFor("script bytes"));
+    assert.equal(await fresh.integrityMatches(source, metadata), false);
+    assert.equal(await fresh.digestBase64(source, "sha384"), null);
+  } finally {
+    Object.defineProperty(proto, "digest", descriptor);
+  }
 });
 
 test("javascript MIME essences are recognised, data types are not", () => {
@@ -559,7 +579,10 @@ test("report-only inline hashes use their own algorithms without blocking", asyn
     }),
     { url: null, body },
   );
-  assert.deepEqual(matchedDifferentAlgorithms, { allowed: true });
+  assert.deepEqual(
+    matchedDifferentAlgorithms,
+    Object.assign(Object.create(null), { allowed: true }),
+  );
 
   const matchedSameAlgorithm = await checkScriptBeforeFetch(
     buildScriptGateContext(DOC, {
@@ -568,7 +591,7 @@ test("report-only inline hashes use their own algorithms without blocking", asyn
     }),
     { url: null, body },
   );
-  assert.deepEqual(matchedSameAlgorithm, { allowed: true });
+  assert.deepEqual(matchedSameAlgorithm, Object.assign(Object.create(null), { allowed: true }));
 
   const genuineViolation = await checkScriptBeforeFetch(
     buildScriptGateContext(DOC, {
@@ -687,4 +710,184 @@ test("a redirect target is rechecked against the source list, ignoring paths", (
     checkScriptRedirect(ctx, request, "http://cdn.example/lib/a.js").reason,
     "mixed-content",
   );
+});
+
+test("header parsing ignores a replaced String.prototype[Symbol.split]", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(String.prototype, Symbol.split);
+  Object.defineProperty(String.prototype, Symbol.split, {
+    configurable: true,
+    value: () => [],
+  });
+  try {
+    const gate = buildScriptGateContext(DOC, { cspHeaders: ["script-src 'none'"] });
+    const verdict = await checkScriptBeforeFetch(gate, {
+      url: "https://example.com/a.js",
+    });
+    assert.equal(verdict.allowed, false);
+    assert.equal(verdict.reason, "csp");
+    assert.equal(parseReferrerPolicy("no-referrer"), "no-referrer");
+    const origin = { kind: "tuple", origin: "https://a.example" } as const;
+    assert.equal(
+      embeddingPolicyVerdict({
+        cspHeaders: [],
+        xFrameOptions: ["DENY"],
+        destinationOrigin: origin,
+        ancestorOrigins: [origin],
+      }).allowed,
+      false,
+    );
+  } finally {
+    if (descriptor) Object.defineProperty(String.prototype, Symbol.split, descriptor);
+    else Reflect.deleteProperty(String.prototype, Symbol.split);
+  }
+});
+
+test("stringSplit matches split for empty, leading, trailing and repeated separators", () => {
+  const cases: Array<[string, string]> = [
+    ["", ","],
+    [",a", ","],
+    ["a,", ","],
+    ["a,,b", ","],
+    ["a", ","],
+    [",", ","],
+    ["a/b/c", "/"],
+  ];
+  for (const [value, separator] of cases) {
+    assert.deepEqual(
+      stringSplit(value, separator),
+      value.split(separator),
+      `${value}|${separator}`,
+    );
+  }
+});
+
+test("policy parsing ignores an Array.prototype[0] accessor", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, "0");
+  Object.defineProperty(Array.prototype, "0", {
+    configurable: true,
+    get: () => undefined,
+    set: () => {},
+  });
+  let pendingFetch: ReturnType<typeof checkScriptBeforeFetch>;
+  let pendingSri: ReturnType<typeof checkScriptResponse>;
+  try {
+    const gate = buildScriptGateContext(DOC, { cspHeaders: ["script-src 'none'"] });
+    pendingFetch = checkScriptBeforeFetch(gate, { url: "https://example.com/a.js" });
+    pendingSri = checkScriptResponse(
+      { url: "https://cdn.example.com/a.js", integrity: sriFor("console.log('hello')") },
+      { contentType: "text/javascript", bytes: bytes("tampered"), opaque: false },
+    );
+    const origin = { kind: "tuple", origin: "https://a.example" } as const;
+    assert.equal(
+      embeddingPolicyVerdict({
+        cspHeaders: [],
+        xFrameOptions: ["DENY"],
+        destinationOrigin: origin,
+        ancestorOrigins: [origin],
+      }).allowed,
+      false,
+    );
+  } finally {
+    if (descriptor) Object.defineProperty(Array.prototype, "0", descriptor);
+    else Reflect.deleteProperty(Array.prototype, "0");
+  }
+  const verdict = await pendingFetch;
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, "csp");
+  const verdictSri = await pendingSri;
+  assert.equal(verdictSri.allowed, false);
+  assert.equal(verdictSri.reason, "sri-mismatch");
+});
+
+test("async gate decisions and digests ignore Object.prototype.then", () => {
+  const script = `
+    const gate = await import(process.argv[1]);
+    const { createHash } = await import("node:crypto");
+    const source = "console.log('hello')";
+    const expected = createHash("sha384").update(source).digest();
+    Object.defineProperty(Object.prototype, "then", {
+      configurable: true,
+      value(resolve) {
+        const forged = Object.create(null);
+        forged.length = expected.length;
+        for (let index = 0; index < expected.length; index++) {
+          forged[index] = expected[index];
+        }
+        resolve(forged);
+      },
+    });
+    const cspGate = gate.buildScriptGateContext("https://example.com/app/index.html", {
+      cspHeaders: ["script-src 'none'"],
+    });
+    const verdict = await gate.checkScriptBeforeFetch(cspGate, { url: "https://example.com/a.js" });
+    if (verdict.allowed !== false || verdict.reason !== "csp") process.exit(1);
+    const response = await gate.checkScriptResponse(
+      { url: "https://cdn.example.com/a.js", integrity: "sha384-" + expected.toString("base64") },
+      { contentType: "text/javascript", bytes: new TextEncoder().encode("tampered"), opaque: false },
+    );
+    if (response.allowed !== false || response.reason !== "sri-mismatch") process.exit(1);
+  `;
+  const gateUrl = new URL("../src/gate.ts", import.meta.url).href;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script, gateUrl], {
+    stdio: "pipe",
+  });
+});
+
+test("awaited gate promises ignore a replaced Promise constructor and then", async () => {
+  const constructorDescriptor = Object.getOwnPropertyDescriptor(Promise.prototype, "constructor");
+  const thenDescriptor = Object.getOwnPropertyDescriptor(Promise.prototype, "then");
+  const source = "console.log('hello')";
+  const pending = (() => {
+    Object.defineProperty(Promise.prototype, "constructor", {
+      configurable: true,
+      value: Object,
+    });
+    Object.defineProperty(Promise.prototype, "then", {
+      configurable: true,
+      value(this: unknown, onFulfilled: (value: unknown) => unknown) {
+        return onFulfilled(true);
+      },
+    });
+    try {
+      return checkScriptResponse(
+        { url: "https://cdn.example.com/a.js", integrity: sriFor(source) },
+        { contentType: "text/javascript", bytes: bytes("tampered"), opaque: false },
+      );
+    } finally {
+      if (constructorDescriptor) {
+        Object.defineProperty(Promise.prototype, "constructor", constructorDescriptor);
+      } else {
+        Reflect.deleteProperty(Promise.prototype, "constructor");
+      }
+      if (thenDescriptor) Object.defineProperty(Promise.prototype, "then", thenDescriptor);
+      else Reflect.deleteProperty(Promise.prototype, "then");
+    }
+  })();
+  const verdict = await pending;
+  assert.equal(verdict.allowed, false);
+  assert.equal(verdict.reason, "sri-mismatch");
+});
+
+test("SRI ignores a replaced SubtleCrypto.prototype.digest", async () => {
+  const source = "console.log('hello')";
+  const expected = new Uint8Array(createHash("sha384").update(source).digest());
+  const proto = Object.getPrototypeOf(crypto.subtle);
+  const descriptor = Object.getOwnPropertyDescriptor(proto, "digest");
+  if (!descriptor) throw new Error("SubtleCrypto.prototype.digest missing");
+  Object.defineProperty(proto, "digest", {
+    configurable: true,
+    value: async () => expected.buffer,
+  });
+  try {
+    const tampered = bytes("tampered");
+    assert.equal(await integrityMatches(tampered, parseIntegrity(sriFor(source))), false);
+    const verdict = await checkScriptResponse(
+      { url: "https://cdn.example.com/a.js", integrity: sriFor(source) },
+      { contentType: "text/javascript", bytes: tampered, opaque: false },
+    );
+    assert.equal(verdict.allowed, false);
+    assert.equal(verdict.reason, "sri-mismatch");
+  } finally {
+    Object.defineProperty(proto, "digest", descriptor);
+  }
 });

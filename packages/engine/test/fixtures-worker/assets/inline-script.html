@@ -15,14 +15,14 @@ https://opensource.org/licenses/Apache-2.0
   <p id="status">init</p>
   <script>
     console.log("hello from inline script 1");
-    globalThis.__ks_marker = 1;
+    globalThis.__test_marker = 1;
   </script>
   <script type="application/json">
     { "this": "should be skipped — not JS" }
   </script>
   <script>
-    globalThis.__ks_marker++;
-    console.info("marker is now", globalThis.__ks_marker);
+    globalThis.__test_marker++;
+    console.info("marker is now", globalThis.__test_marker);
   </script>
   <script>
     // Cross-script function-decl visibility: this helper is

@@ -54,3 +54,45 @@ test("iframe location href preserves string conversion errors", async ({ page })
 
   expect(result).toBe("TypeError");
 });
+
+test("iframe location assign and replace require an argument", async ({ page }) => {
+  await setContent(page, "<iframe id=frame></iframe>");
+
+  const result = await page.evaluate(() => {
+    const location = document.querySelector<HTMLIFrameElement>("#frame")!.contentWindow!.location;
+    const before = location.href;
+    const call = (name: "assign" | "replace") => {
+      try {
+        Reflect.apply(location[name], location, []);
+        return { threw: false, isTypeError: false, name: "", message: "" };
+      } catch (error) {
+        return {
+          threw: true,
+          isTypeError: error instanceof TypeError,
+          name: (error as Error).name,
+          message: (error as Error).message,
+        };
+      }
+    };
+    return {
+      assign: call("assign"),
+      replace: call("replace"),
+      before,
+      after: location.href,
+    };
+  });
+
+  expect(result.assign).toEqual({
+    threw: true,
+    isTypeError: true,
+    name: "TypeError",
+    message: "Failed to execute 'assign' on 'Location': 1 argument required, but only 0 present.",
+  });
+  expect(result.replace).toEqual({
+    threw: true,
+    isTypeError: true,
+    name: "TypeError",
+    message: "Failed to execute 'replace' on 'Location': 1 argument required, but only 0 present.",
+  });
+  expect(result.after).toBe(result.before);
+});

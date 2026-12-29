@@ -14,7 +14,7 @@ const html = `<script>
       globalThis.__insertedScript = state;
       globalThis.__insertedReport = JSON.stringify({
         state: state,
-        ran: globalThis.__ks_corp_ran || 0,
+        ran: globalThis.__test_corp_ran || 0,
       });
     };
     globalThis.__insertedScript = "pending";

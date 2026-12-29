@@ -8,12 +8,10 @@ import type { CDPSession, Page } from "@cloudflare/puppeteer";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
-// Overflows boa's recursive-descent parser on V8's native stack, or on the 1 MiB wasm stack if
-// parser frames grow. If the parser ever stops recursing per level, trap the module another way.
-function overflowingChain(depth = 3000): string {
-  let chain = "1";
-  for (let i = 0; i < depth; i++) chain = `o.p${i}=(${chain})`;
-  return `var o = {}; ${chain};`;
+// Overflows the layout/DOM wasm stack via deeply nested elements, since Wind's JS parser caps
+// nesting depth instead of recursing unboundedly.
+function overflowingChain(depth = 5000): string {
+  return `document.body.innerHTML = ${JSON.stringify("<div>".repeat(depth))}; document.body.getBoundingClientRect();`;
 }
 
 const STACK_TRAP =

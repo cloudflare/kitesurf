@@ -14,7 +14,11 @@ const internals = vi.hoisted(() => ({
 }));
 const pixels = vi.hoisted(() => new Uint8Array([255, 0, 0, 255]));
 
-vi.mock("../src/internals.js", () => ({ ksInternals: internals }));
+vi.mock("../src/internals.js", () => ({
+  ksInternals: internals,
+  nativeDateNow: () => Date.now(),
+  nativeDate: Date,
+}));
 vi.mock("../src/state.js", async (original) => ({
   ...(await original<typeof import("../src/state.js")>()),
   dom: {

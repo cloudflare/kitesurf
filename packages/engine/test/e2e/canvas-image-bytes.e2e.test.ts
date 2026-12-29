@@ -15,8 +15,8 @@ interface CanvasProbeResult {
 
 declare global {
   interface Window {
-    __ks_canvas_ready: Promise<void>;
-    __ks_canvas: CanvasProbeResult | null;
+    __test_canvas_ready: Promise<void>;
+    __test_canvas: CanvasProbeResult | null;
   }
 }
 
@@ -25,8 +25,8 @@ const FIXTURE = "https://ks.invalid/__fixtures/canvas-drawimage.html";
 test("same-origin drawImage composites and stays readable", async ({ page }) => {
   await page.goto(FIXTURE, { waitUntil: "load" });
   const out = await page.evaluate(async () => {
-    await window.__ks_canvas_ready;
-    const result = window.__ks_canvas;
+    await window.__test_canvas_ready;
+    const result = window.__test_canvas;
     if (result === null) throw new Error("canvas fixture did not report results");
     return result;
   });
@@ -40,7 +40,7 @@ test.for(["src", "base", "invalid"] as const)(
   { timeout: 120_000 },
   async (changed, { page }) => {
     await page.goto(FIXTURE, { waitUntil: "load" });
-    await page.evaluate(async () => window.__ks_canvas_ready);
+    await page.evaluate(async () => window.__test_canvas_ready);
     const results = await page.evaluate((changed) => {
       const image = document.getElementById("same");
       if (!(image instanceof HTMLImageElement)) {
@@ -155,8 +155,8 @@ test.for(["srcset", "picture"] as const)(
 test("cross-origin drawImage taints the canvas and paints nothing", async ({ page }) => {
   await page.goto(FIXTURE, { waitUntil: "load" });
   const out = await page.evaluate(async () => {
-    await window.__ks_canvas_ready;
-    const result = window.__ks_canvas;
+    await window.__test_canvas_ready;
+    const result = window.__test_canvas;
     if (result === null) throw new Error("canvas fixture did not report results");
     return result;
   });

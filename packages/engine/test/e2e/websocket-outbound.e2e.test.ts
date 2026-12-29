@@ -43,8 +43,8 @@ test("a websocket handshake always carries the document's origin and a user agen
   // Untrusted page script calling fetch with a forged Upgrade header cannot open a
   // WebSocket or spoof x-kitesurf-page-origin: Fetch strips forbidden request headers.
   const forged = await page.evaluate(`(async () => {
-    const platformFetch = Object.getPrototypeOf(globalThis).fetch;
-    if (typeof platformFetch !== "function") return "no platform fetch";
+    // As in Chrome, the prototype of the global has no fetch that skips the page's own.
+    const platformFetch = Object.getPrototypeOf(globalThis).fetch ?? globalThis.fetch;
     const resp = await platformFetch.call(globalThis, "https://ks.invalid/__fixtures/ws-handshake", {
       headers: { Upgrade: "websocket", "x-kitesurf-page-origin": "null" },
     });

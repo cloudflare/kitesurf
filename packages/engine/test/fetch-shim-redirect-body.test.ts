@@ -10,6 +10,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 const { installFetchShim } = (await vi.importActual("../../page-script/src/fetch-shim.ts")) as {
   installFetchShim: () => void;
 };
+const nativeHttp = (await vi.importActual("../../page-script/src/native-http.ts")) as {
+  responseStatus: (response: Response) => number;
+  responseOk: (response: Response) => boolean;
+  responseHeaders: (response: Response) => Headers | null;
+};
 const { cancelSessionResponseBodies, clearSessionOutbound, setSessionOutbound } =
   (await vi.importActual("../../page-script/src/session-outbound.ts")) as {
     cancelSessionResponseBodies: () => void;
@@ -115,5 +120,63 @@ describe("fetch shim redirect bodies", () => {
 
     expect(response.type).toBe("opaque");
     expect(cancelled).toBe(true);
+  });
+});
+
+describe("carried response status", () => {
+  const carrier = (status: number, carried?: number) => {
+    const headers: Record<string, string> = { "content-type": "text/plain" };
+    if (carried !== undefined) headers["x-kitesurf-status"] = String(carried);
+    return new Response("body", { status, headers });
+  };
+
+  it("exposes a carried 699 status and ok false to fetch and the readers", async () => {
+    installed = async () => carrier(599, 699);
+    setSessionOutbound(installed);
+
+    const response = await fetch(REDIRECT_URL);
+
+    expect(response.status).toBe(699);
+    expect(response.ok).toBe(false);
+    expect(response.headers.get("x-kitesurf-status")).toBeNull();
+    expect(nativeHttp.responseStatus(response)).toBe(699);
+    expect(nativeHttp.responseOk(response)).toBe(false);
+    expect(nativeHttp.responseHeaders(response)?.get("x-kitesurf-status")).toBeNull();
+  });
+
+  it("keeps 200 and 404 unchanged", async () => {
+    installed = async (request) => (request.url.endsWith("/404") ? carrier(404) : carrier(200));
+    setSessionOutbound(installed);
+
+    const ok = await fetch(REDIRECT_URL);
+    const missing = await fetch(`${REDIRECT_URL}/404`);
+
+    expect([ok.status, ok.ok]).toEqual([200, true]);
+    expect([missing.status, missing.ok]).toEqual([404, false]);
+  });
+});
+
+describe("own data response reads", () => {
+  it("ignores an inherited Object.prototype.value on an accessor descriptor", () => {
+    const response = new Response("body", { status: 200 });
+    Object.defineProperty(response, "status", {
+      configurable: true,
+      get() {
+        return 201;
+      },
+    });
+    Object.defineProperty(Object.prototype, "value", {
+      configurable: true,
+      get() {
+        return 418;
+      },
+    });
+    let status = 0;
+    try {
+      status = nativeHttp.responseStatus(response);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "value");
+    }
+    expect(status).toBe(200);
   });
 });

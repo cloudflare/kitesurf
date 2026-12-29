@@ -16,15 +16,15 @@ test("external-scripts-demo", async ({ page }) => {
 
   await page.goto(FIXTURE_URL, { timeout: 15000 });
   await page
-    .waitForFunction(() => (globalThis as any).__ks_order?.length === 5, {
+    .waitForFunction(() => (globalThis as any).__test_order?.length === 5, {
       timeout: 15_000,
     })
     .catch(() => {});
 
-  const order = await page.evaluate(() => globalThis.__ks_order);
+  const order = await page.evaluate(() => globalThis.__test_order);
 
   const expected = ["inline-1", "regular", "inline-2", "defer", "async"];
-  expect(order, "__ks_order").toStrictEqual(expected);
+  expect(order, "__test_order").toStrictEqual(expected);
 
   const isExternalLog = (m) =>
     m.text.startsWith("[regular.js]") ||

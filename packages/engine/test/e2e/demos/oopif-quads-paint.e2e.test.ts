@@ -35,14 +35,15 @@ test("oopif-quads-paint", async ({ page }) => {
 
 test("foreign frame pixels bypass a shadowed DOM method", async ({ page }) => {
   await page.evaluateOnNewDocument(`(() => {
-    const dom = globalThis[Symbol.for("kitesurf.internals")].domDebug;
-    const real = dom.setIframeImage;
     globalThis.__bitmapCaptured = false;
-    dom.setIframeImage = function (...args) {
-      globalThis.__bitmapCaptured = true;
-      return Reflect.apply(real, dom, args);
+    const realApply = Reflect.apply;
+    Reflect.apply = function (target, thisArg, args) {
+      if (typeof target === "function" && target.name === "setIframeImage") {
+        globalThis.__bitmapCaptured = true;
+      }
+      return realApply(target, thisArg, args);
     };
-    globalThis.__restoreBitmap = () => { delete dom.setIframeImage; };
+    globalThis.__restoreBitmap = () => { Reflect.apply = realApply; };
   })()`);
   try {
     await page.goto("http://localhost:8787/__fixtures/oopif-host-quads.html", {

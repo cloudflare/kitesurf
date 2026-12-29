@@ -15,12 +15,12 @@ async function insert(page: Page, query: string, crossOrigin: boolean): Promise<
     var s = document.createElement("script");
     ${crossOrigin ? 's.crossOrigin = "anonymous";' : ""}
     s.src = ${JSON.stringify(SCRIPT + query)};
-    s.onload = function () { window.__outcome = "load:" + (window.__ks_corp_ran || 0); };
-    s.onerror = function () { window.__outcome = "error:" + (window.__ks_corp_ran || 0); };
+    s.onload = function () { window.__outcome = "load:" + (window.__test_corp_ran || 0); };
+    s.onerror = function () { window.__outcome = "error:" + (window.__test_corp_ran || 0); };
     document.head.appendChild(s);
     window.addEventListener("load", function () {
       setTimeout(function () {
-        if (!window.__outcome) window.__outcome = "none:" + (window.__ks_corp_ran || 0);
+        if (!window.__outcome) window.__outcome = "none:" + (window.__test_corp_ran || 0);
       }, 1000);
     });
   </script>`;

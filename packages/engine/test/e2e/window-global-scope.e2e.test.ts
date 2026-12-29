@@ -5,6 +5,37 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
+test("replacing a host method on the global replaces it on the window", async ({ page }) => {
+      const readers = () => [queueMicrotask, globalThis.queueMicrotask, window.queueMicrotask];
+      const replaced = readers().map((value) => value === replacement);
+      globalThis.queueMicrotask = original;
+      return { replaced, restored: readers().map((value) => value === original) };
+  ).toEqual({ replaced: [true, true, true], restored: [true, true, true] });
+test("assigning window.globalThis keeps the realm global and window working", async ({ page }) => {
+  await setContent(
+    page,
+    `<script>
+      window.__r = {};
+      window.globalThis = window;
+      __r.windowGlobalThis = window.globalThis === window;
+      __r.storeIsWindow = globalThis.window === window;
+      __r.missingInWindow = "missingGlobalThisProbe" in window;
+      __r.missingInGlobal = "missingGlobalThisProbe" in globalThis;
+      window.normalMirrorProbe = 7;
+      __r.mirrored = normalMirrorProbe === 7;
+    </script>`,
+    { waitUntil: "domcontentloaded" },
+  );
+
+  expect(await page.evaluate(() => (globalThis as any).__r)).toEqual({
+    windowGlobalThis: true,
+    storeIsWindow: true,
+    missingInWindow: false,
+    missingInGlobal: false,
+    mirrored: true,
+  });
+});
+
 test("assigning an unforgeable window property no-ops instead of throwing", async ({ page }) => {
   await setContent(
     page,
@@ -175,6 +206,56 @@ test("CDP input and history survive a page overwriting the event globals", async
   expect(out.seen).toContain("click");
   expect(out.seen).toContain("input");
   expect(value).toBe("hi");
+});
+
+test("an inserted script reads the page's global screen and navigator", async ({ page }) => {
+  await setContent(page, "<!doctype html><body></body>");
+  const result = await page.evaluate(() => {
+    const script = document.createElement("script");
+    script.textContent = `window.__windGlobals = JSON.stringify({
+      orientation: typeof screen.orientation,
+      listener: typeof screen.orientation.addEventListener,
+      same: screen === globalThis.screen,
+      windowSame: window === globalThis.window,
+      navigatorSame: navigator === globalThis.navigator,
+    });`;
+    document.body.appendChild(script);
+    return {
+      ...JSON.parse(String(Reflect.get(globalThis, "__windGlobals"))),
+      onePageScreen: window.screen === screen && window.screen === window.screen,
+    };
+  });
+  expect(result).toEqual({
+    onePageScreen: true,
+    orientation: "object",
+    listener: "function",
+    same: true,
+    windowSame: true,
+    navigatorSame: true,
+  });
+});
+
+test("inherited object methods and touch detection work through the window", async ({ page }) => {
+  const source = `(function () {
+    var nodes = document.querySelectorAll("p");
+    window.ownPageValue = 1;
+    return [
+      hasOwnProperty.call(nodes, "0"), hasOwnProperty.call({ a: 1 }, "a"),
+      hasOwnProperty.call({}, "document"), window.hasOwnProperty("ownPageValue"),
+      window.hasOwnProperty("missingPageValue"), propertyIsEnumerable.call({ a: 1 }, "a"),
+      "ontouchstart" in window, "ontouchstart" in globalThis, "ontouchstart" in document,
+      "ontouchstart" in document.body, "onclick" in window, "onclick" in document.body
+    ].join();
+  })()`;
+  await setContent(page, "<p>one</p>");
+  const result = await page.evaluate((text) => {
+    const script = document.createElement("script");
+    script.textContent = `window.__inserted = ${text};`;
+    document.body.appendChild(script);
+    return [(0, eval)(text), Reflect.get(window, "__inserted")];
+  }, source);
+  const expected = "true,true,false,true,false,true,false,false,false,false,true,true";
+  expect(result).toEqual([expected, expected]);
 });
 
 test("a write to a shim-owned window getter still lands", async ({ page }) => {

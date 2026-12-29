@@ -8,7 +8,11 @@ import { canvas2dCache } from "../src/registries.js";
 
 const batches = vi.hoisted(() => [] as string[]);
 const measured = vi.hoisted(() => ({ json: "" }));
-vi.mock("../src/internals.js", () => ({ ksInternals: {} }));
+vi.mock("../src/internals.js", () => ({
+  ksInternals: {},
+  nativeDateNow: () => Date.now(),
+  nativeDate: Date,
+}));
 vi.mock("../src/state.js", async (original) => ({
   ...(await original<typeof import("../src/state.js")>()),
   dom: {

@@ -128,8 +128,8 @@ test("a cross-origin crossorigin https: script without ACAO stays blocked", asyn
     <script crossorigin src="${data("CONTROL")}"></script>`;
   await page.goto(docUrl(body), { waitUntil: "load" });
   await settle(page);
-  expect(await markers(page, ["__ks_corp_ran", "CONTROL"])).toEqual({
-    __ks_corp_ran: null,
+  expect(await markers(page, ["__test_corp_ran", "CONTROL"])).toEqual({
+    __test_corp_ran: null,
     CONTROL: 1,
   });
 }, 60_000);

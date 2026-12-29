@@ -78,12 +78,14 @@ function pushHook() {
   return push.apply(this, arguments);
 }
 Array.prototype.push = pushHook;
-// The engine answers selector matches through the DomHandle page code can reach, but calls the
-// prototype method it captured before page code ran, so shadowing the instance must not be seen.
-var dom = globalThis[Symbol.for("kitesurf.internals")].domDebug;
-function matchesHook(nodeId, selector) { s.shadow = true; return true; }
-dom.matchesInSubtreeBytes = matchesHook;
-hooks.installed.matchesInSubtreeBytes = dom.matchesInSubtreeBytes === matchesHook;
+// The engine answers selector matches without consulting page code. Shadow the public
+// Element.prototype.matches hook and record whether the engine ever calls it with the marker.
+var matches = Element.prototype.matches;
+Element.prototype.matches = function (selector) {
+  if (typeof selector === "string" && selector.indexOf("ks-selector-marker") >= 0) s.shadow = true;
+  return matches.call(this, selector);
+};
+hooks.installed.elementMatches = Element.prototype.matches !== matches;
 var charCodeAt = String.prototype.charCodeAt;
 String.prototype.charCodeAt = function (index) {
   hooks.charCode++;
@@ -138,7 +140,7 @@ test("an opaque sheet's rules never pass through a page hook", async ({ page, cd
   expect(state).toEqual({ leak: false, sel: false, then: true, push: true, shadow: false });
   // A script error before an install would leave the hook unproven, so assert every install.
   expect(installed).toEqual({
-    matchesInSubtreeBytes: true,
+    elementMatches: true,
     charCodeAt: true,
     encodeInto: true,
     set: true,

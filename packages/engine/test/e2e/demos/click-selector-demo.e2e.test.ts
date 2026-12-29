@@ -14,7 +14,7 @@ test("click-selector-demo", async ({ page }) => {
   expect(handle, "page.$ returned null").toBeTruthy();
   await handle.click();
 
-  const log = await page.evaluate(() => globalThis.__ks_path ?? []);
+  const log = await page.evaluate(() => globalThis.__test_path ?? []);
   expect(Array.isArray(log) && log.length > 0, "no events captured").toBeTruthy();
   expect(log.includes("btn:target"), "btn:target listener didn't fire").toBeTruthy();
   expect(
