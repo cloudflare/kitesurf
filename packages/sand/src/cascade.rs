@@ -307,6 +307,14 @@ impl DocumentStyles {
                         ..InvalidationScope::default()
                     });
                 }
+                if attr_name.eq_ignore_ascii_case("exportparts")
+                    && features.scope_for_attr("part") != InvalidationScope::default()
+                {
+                    scope.merge(InvalidationScope {
+                        descendants: true,
+                        ..InvalidationScope::default()
+                    });
+                }
                 let inline_reads = dom.inline_style(changed).is_some_and(|text| {
                     crate::values::attr::contains_call(text) && {
                         let mut names = Vec::new();
@@ -9869,5 +9877,62 @@ mod tests {
             resolve_document_with_index(&view, &index, &media, &DefaultFontMetrics, &config);
         styles.restyle_for_class_change(&view, &index, styled, "on", env, &config.limits);
         assert_eq!(computed(&styles, styled).width, LengthPctAuto::Px(30.0));
+    }
+
+    #[test]
+    fn part_restyle_follows_host_class_exportparts_and_part_changes() {
+        let mut inner = TestDom::new();
+        let root = inner.root();
+        let host = element(&mut inner, root, "x-card", &[("class", "card")]);
+        let shadow_root = inner.create_element("shadow-root");
+        inner.append_child(host, shadow_root);
+        let inner_host = inner.create_element("x-inner");
+        inner.set_attr(inner_host, "exportparts", "deep: inner");
+        inner.append_child(shadow_root, inner_host);
+        let inner_root = inner.create_element("shadow-root");
+        inner.append_child(inner_host, inner_root);
+        let deep = inner.create_element("span");
+        inner.set_attr(deep, "part", "deep");
+        inner.append_child(inner_root, deep);
+        let mut view = ShadowDom {
+            inner,
+            host,
+            shadow_root,
+            shadow_child: deep,
+            light_child: NodeId(0),
+        };
+        let css = "x-card::part(inner) { color: rgb(255, 0, 0) } \
+                   x-card.on::part(inner) { color: rgb(0, 0, 255) } \
+                   x-card::part(outer) { height: 7px }";
+        let config = SandConfig::default();
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let index = build_rule_index(&config.ua_stylesheet, &[css], &media, &config.limits);
+        let env = resolve_env(&media, &fonts);
+        let mut styles = resolve_document(&view, &media, &fonts, &config, &[css]);
+        assert_eq!(color_of(&styles, deep), Rgba8::rgba(255, 0, 0, 255));
+        view.inner.set_attr(view.host, "class", "card on");
+        styles.restyle_for_class_change(&view, &index, view.host, "on", env, &config.limits);
+        let fresh = resolve_document(&view, &media, &fonts, &config, &[css]);
+        assert_same_styles(&styles, &fresh, &view);
+        assert_eq!(color_of(&styles, deep), Rgba8::rgba(0, 0, 255, 255));
+        view.inner
+            .set_attr(inner_host, "exportparts", "deep: outer");
+        styles.restyle_for_attr_change(
+            &view,
+            &index,
+            inner_host,
+            "exportparts",
+            env,
+            &config.limits,
+        );
+        let fresh = resolve_document(&view, &media, &fonts, &config, &[css]);
+        assert_same_styles(&styles, &fresh, &view);
+        assert_eq!(computed(&styles, deep).height, LengthPctAuto::Px(7.0));
+        view.inner.set_attr(deep, "part", "other");
+        styles.restyle_for_attr_change(&view, &index, deep, "part", env, &config.limits);
+        let fresh = resolve_document(&view, &media, &fonts, &config, &[css]);
+        assert_same_styles(&styles, &fresh, &view);
+        assert_eq!(computed(&styles, deep).height, LengthPctAuto::Auto);
     }
 }

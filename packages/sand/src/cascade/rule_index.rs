@@ -1019,6 +1019,7 @@ impl RuleIndex {
             return set;
         }
         set.collect_selectors(self.rules.iter().map(|rule| &rule.selector));
+        collect_part_host_features(&mut set, &self.rules);
         for rule in &self.rules {
             collect_nested_broad_features(&mut set, &rule.selector.ops);
         }
@@ -1113,6 +1114,41 @@ fn collect_broad_selector(
 fn collect_broad_list(set: &mut RuleFeatureSet, list: &SelectorList, scope: InvalidationScope) {
     for selector in &list.selectors {
         collect_broad_selector(set, selector, scope);
+    }
+}
+
+/// A change to the host side of a `::part()` rule reaches the host's shadow tree.
+fn collect_part_host_features(set: &mut RuleFeatureSet, rules: &Chunked<IndexedRule>) {
+    let scope = InvalidationScope {
+        descendants: true,
+        ..InvalidationScope::default()
+    };
+    for rule in rules {
+        let ops = &rule.selector.ops;
+        let subject_end = ops
+            .iter()
+            .position(|op| matches!(op, SelectorOp::Combinator(_)))
+            .unwrap_or(ops.len());
+        let Some(part_at) = ops[..subject_end]
+            .iter()
+            .position(|op| matches!(op, SelectorOp::Part(_)))
+        else {
+            continue;
+        };
+        for op in &ops[..part_at] {
+            visit_op_dependencies(op, &mut |dependency| match dependency {
+                Dependency::Class(name) => set.add_class_scope(name, scope),
+                Dependency::Id(name) => set.add_id_scope(name, scope),
+                Dependency::Attr(attr) => set.add_attr_scope(&attr.name, scope),
+                Dependency::Lang => set.add_attr_scope("lang", scope),
+                Dependency::Dir => {
+                    for name in ["dir", "value", "type"] {
+                        set.add_attr_scope(name, scope);
+                    }
+                }
+                _ => {}
+            });
+        }
     }
 }
 
