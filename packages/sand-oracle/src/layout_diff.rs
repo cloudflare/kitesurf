@@ -5,15 +5,16 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use sand::cascade::DocumentIndex;
+use sand::cascade::{AuthorSheet, DocumentIndex};
+use sand::dom::NodeId;
 use sand::limits::SandConfig;
+use wave_dom::sand_dom::{collect_author_sheets, SandDom};
 use wave_dom::ua_css::HTML_UA_CSS;
 use wave_dom::Document;
 use wave_layout::sand_style::box_style as sand_box_style;
 use wave_layout::style_extract as ws;
 use wave_layout::style_extract::{extract_box_style, BoxStyle, ColdRare, RareBoxStyle};
 
-use crate::dom_adapter::{WaveDomAdapter, WaveMediaEnv};
 use crate::OracleFontMetrics;
 
 const MAX_EXAMPLES: usize = 3;
@@ -150,24 +151,27 @@ pub fn compare_box_styles(
 pub fn compare_layout_styles(html: &str) -> LayoutReport {
     let mut doc = Document::from_html(html);
     doc.resolve_styles();
-    let adapter = WaveDomAdapter::new(&doc);
-    let media = WaveMediaEnv::from_viewport(doc.viewport());
+    let dom = SandDom::new(&doc);
     let config = SandConfig {
         ua_stylesheet: HTML_UA_CSS.to_owned(),
         ..SandConfig::default()
     };
-    let sheets = adapter.author_stylesheets();
-    let author_refs: Vec<&str> = sheets.iter().map(String::as_str).collect();
-    let index = DocumentIndex::build(&adapter, &media, &config, &author_refs);
+    let owned_sheets = collect_author_sheets(&doc);
+    let sheets: Vec<AuthorSheet<'_>> = owned_sheets.iter().map(|sheet| sheet.as_sheet()).collect();
+    let index = DocumentIndex::build_with_owners(&dom, &dom, &config, &sheets);
     let styles = index.resolve(&OracleFontMetrics);
     let mut report = LayoutReport::default();
-    for &node in adapter.nodes() {
+    let root = doc.root();
+    let nodes = std::iter::once(root).chain(
+        doc.iter_nodes()
+            .map(|(node, _)| node)
+            .filter(|node| *node != root),
+    );
+    for node in nodes {
         let Some(cv) = doc.primary_styles(node) else {
             continue;
         };
-        let Some(id) = adapter.sand_id(node) else {
-            continue;
-        };
+        let id = NodeId(node.index());
         let label = element_label(&doc, node);
         let stylo = extract_box_style(&cv);
         let sand = sand_box_style(&styles.pool, styles.style_for(id.as_usize()));
@@ -228,6 +232,20 @@ pub fn format_layout_report(report: &LayoutReport) -> String {
 mod tests {
     use super::*;
     use wave_layout::style_extract::LengthPctAuto;
+
+    #[test]
+    fn declarative_shadow_root_sheets_match_stylo() {
+        let html = "<div><template shadowrootmode=open><style>p{width:40px} \
+                    ::slotted(b){width:9px} :host{height:7px}</style><p></p><slot></slot>\
+                    </template><b></b></div>";
+        let report = compare_layout_styles(html);
+        assert_eq!(
+            report.total_differences(),
+            0,
+            "{}",
+            format_layout_report(&report)
+        );
+    }
 
     #[test]
     fn layout_report_counts_only_changed_fields() {

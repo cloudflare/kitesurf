@@ -4,7 +4,10 @@
 
 //! Sand `DomView` and `MediaEnv` over a Wave document, with no per-node copies.
 
+use sand::cascade::AuthorSheet;
+use sand::conditional::eval_media_query_list;
 use sand::dom::{DomView, ElementState, MediaEnv, NamespaceId, NodeId};
+use sand::limits::StyleLimits;
 use stylo_dom::ElementState as StyloState;
 use crate::element::{ElementData, EL_HAS_ID, EL_HAS_PART, EL_HAS_STYLE_ATTR};
 use crate::{Document, NodeId as WaveNodeId, NodeKind};
@@ -33,6 +36,17 @@ impl<'a> SandDom<'a> {
 
     fn element(&self, node: NodeId) -> Option<&'a ElementData> {
         self.doc.element(self.wave(node)?)
+    }
+
+    fn attached_shadow(&self, node: NodeId) -> Option<NodeId> {
+        let wave = self.wave(node)?;
+        self.id(self.doc.element(wave)?.shadow_root())
+    }
+
+    fn is_shadow_root(&self, node: NodeId) -> bool {
+        self.wave(node)
+            .and_then(|wave| self.doc.links(wave))
+            .is_some_and(|links| links.kind == NodeKind::ShadowRoot)
     }
 
     /// No-namespace attribute lookup, ASCII case-insensitive like the Sand contract.
@@ -96,16 +110,38 @@ impl DomView for SandDom<'_> {
         self.id(self.doc.links(self.wave(node)?)?.parent)
     }
     fn first_child(&self, node: NodeId) -> Option<NodeId> {
+        if let Some(shadow) = self.attached_shadow(node) {
+            return Some(shadow);
+        }
         self.id(self.doc.links(self.wave(node)?)?.first_child())
     }
     fn last_child(&self, node: NodeId) -> Option<NodeId> {
-        self.id(self.doc.last_child(self.wave(node)?))
+        let wave = self.wave(node)?;
+        if let Some(last) = self.doc.last_child(wave) {
+            return self.id(Some(last));
+        }
+        self.attached_shadow(node)
     }
     fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
-        self.id(self.doc.prev_sibling(self.wave(node)?))
+        let wave = self.wave(node)?;
+        if let Some(prev) = self.doc.prev_sibling(wave) {
+            return self.id(Some(prev));
+        }
+        if self.is_shadow_root(node) {
+            return None;
+        }
+        self.attached_shadow(self.parent(node)?)
     }
     fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
-        self.id(self.doc.links(self.wave(node)?)?.next_sibling)
+        let wave = self.wave(node)?;
+        if let Some(next) = self.doc.links(wave)?.next_sibling {
+            return self.id(Some(next));
+        }
+        if !self.is_shadow_root(node) {
+            return None;
+        }
+        let host = self.doc.links(wave)?.parent?;
+        self.id(self.doc.links(host)?.first_child())
     }
     fn has_shadow_roots(&self) -> bool {
         self.doc.has_shadow_roots()
@@ -252,6 +288,81 @@ impl DomView for SandDom<'_> {
         let has_id = u64::from(el.flags & EL_HAS_ID != 0);
         let has_inline = u64::from(el.flags & EL_HAS_STYLE_ATTR != 0);
         (hash << 34) | (has_id << 33) | (has_inline << 32) | state
+    }
+}
+
+/// One author stylesheet and the shadow root that owns it, or `None` for the document.
+pub struct OwnedAuthorSheet {
+    pub css: String,
+    pub owner: Option<NodeId>,
+}
+
+impl OwnedAuthorSheet {
+    pub fn as_sheet(&self) -> AuthorSheet<'_> {
+        AuthorSheet {
+            css: &self.css,
+            owner: self.owner,
+        }
+    }
+}
+
+/// Author sheets in cascade order: document sheets, then each shadow root's.
+pub fn collect_author_sheets(doc: &Document) -> Vec<OwnedAuthorSheet> {
+    let media = SandDom::new(doc);
+    let limits = StyleLimits::default();
+    let mut out = Vec::new();
+    collect_tree_sheets(doc, doc.root(), None, &media, &limits, &mut out);
+    for (node, links) in doc.iter_nodes() {
+        if links.kind == NodeKind::ShadowRoot {
+            let owner = Some(NodeId(node.index()));
+            collect_tree_sheets(doc, node, owner, &media, &limits, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_tree_sheets(
+    doc: &Document,
+    root: WaveNodeId,
+    owner: Option<NodeId>,
+    media: &SandDom<'_>,
+    limits: &StyleLimits,
+    out: &mut Vec<OwnedAuthorSheet>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if is_style_element(doc, node) && style_media_matches(doc, node, media, limits) {
+            out.push(OwnedAuthorSheet {
+                css: crate::flat_tree::text_content(doc, node),
+                owner,
+            });
+        }
+        let mut children = doc.children(node);
+        children.reverse();
+        stack.extend(children);
+    }
+}
+
+fn is_style_element(doc: &Document, node: WaveNodeId) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    let name: &str = doc.attr_pool().tag_name(el);
+    el.ns().is_html() && name == "style"
+}
+
+fn style_media_matches(
+    doc: &Document,
+    node: WaveNodeId,
+    media: &SandDom<'_>,
+    limits: &StyleLimits,
+) -> bool {
+    let Some(el) = doc.element(node) else {
+        return false;
+    };
+    match media.element_attr(el, "media") {
+        Some(query) if !query.trim().is_empty() => eval_media_query_list(query, media, limits),
+        _ => true,
     }
 }
 
