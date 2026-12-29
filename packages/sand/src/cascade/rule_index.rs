@@ -22,8 +22,9 @@ use crate::cssom::property_reg::parse_one_property;
 use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
-use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink, BORDER_IMAGE_RESETS};
+use crate::cascade::apply::parse;
 use crate::properties::shorthand::ALL_BORDER_SIDES;
+use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink, BORDER_IMAGE_RESETS};
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, parse_css_wide, property_meta,
     shorthand_longhands, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId,
@@ -1445,6 +1446,33 @@ fn push_decl(
     });
 }
 
+fn push_alias_decl(
+    out: &mut Vec<IndexedDecl>,
+    property: PropertyId,
+    alias: u32,
+    value: &str,
+    important: bool,
+    sink: &mut CustomNameSink<'_>,
+) {
+    #[cfg(test)]
+    crate::test_support::bump_work(1);
+    if !sink.has_valid_attr_calls(value) {
+        return;
+    }
+    let Some(span) = sink.store(value) else {
+        return;
+    };
+    out.push(IndexedDecl {
+        property,
+        custom_id: alias,
+        value: span,
+        important,
+        pending_shorthand: None,
+        compiled: CompiledValue::Raw,
+        border_image_reset: false,
+    });
+}
+
 /// Stores a pending shorthand's text once and pushes one decl per longhand.
 fn push_pending_decls(
     out: &mut Vec<IndexedDecl>,
@@ -1606,7 +1634,12 @@ fn expand_decoded_decl(
         }
     }
     if let Some(property) = property {
-        push_decl(out, property, 0, value, important, limits, custom);
+        let alias = parse::alias_kind(name);
+        if alias != parse::ALIAS_NONE {
+            push_alias_decl(out, property, alias, value, important, custom);
+        } else {
+            push_decl(out, property, 0, value, important, limits, custom);
+        }
     }
 }
 

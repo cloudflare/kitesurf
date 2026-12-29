@@ -83,7 +83,6 @@ enum_parsers!(
     (parse_float_physical, FloatSide, [None, Left, Right]);
     (parse_clear_physical, ClearSide, [None, Left, Right, Both]);
     (parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
-    (parse_writing_mode, WritingMode, [HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr]);
     (parse_text_orientation, TextOrientation, [Mixed, Upright, Sideways]);
     (parse_direction, Direction, [Ltr, Rtl]);
     (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces, PreserveSpaces]);
@@ -597,6 +596,37 @@ pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
     let trimmed = v.trim_ascii();
     find_str(TEXT_ALIGN_ALIASES, trimmed).or_else(|| parse_text_align_keyword(trimmed))
 }
+pub(crate) fn parse_writing_mode(v: &str) -> Option<WritingMode> {
+    let trimmed = v.trim_ascii();
+    const KEYWORDS: &[WritingMode] = &[
+        WritingMode::HorizontalTb,
+        WritingMode::VerticalRl,
+        WritingMode::VerticalLr,
+        WritingMode::SidewaysRl,
+        WritingMode::SidewaysLr,
+    ];
+    find_ci(KEYWORDS, WritingMode::as_str, trimmed).or_else(|| {
+        const LEGACY: &[(&str, WritingMode)] = &[
+            ("lr-tb", WritingMode::HorizontalTb),
+            ("rl-tb", WritingMode::HorizontalTb),
+            ("lr", WritingMode::HorizontalTb),
+            ("rl", WritingMode::HorizontalTb),
+            ("tb-rl", WritingMode::VerticalRl),
+            ("tb", WritingMode::VerticalRl),
+        ];
+        find_str(LEGACY, trimmed)
+    })
+}
+
+pub(crate) fn parse_webkit_writing_mode(v: &str) -> Option<WritingMode> {
+    const KEYWORDS: &[WritingMode] = &[
+        WritingMode::HorizontalTb,
+        WritingMode::VerticalRl,
+        WritingMode::VerticalLr,
+    ];
+    find_ci(KEYWORDS, WritingMode::as_str, v.trim_ascii())
+}
+
 const FONT_STYLE_KEYWORDS: &[FontStyle] =
     &[FontStyle::Normal, FontStyle::Italic, FontStyle::Oblique];
 
@@ -757,6 +787,17 @@ pub(super) fn parse_color_scheme(v: &str) -> Option<u8> {
         return None;
     }
     Some(bits)
+}
+
+pub(crate) const ALIAS_NONE: u32 = 0;
+pub(crate) const ALIAS_WEBKIT_WRITING_MODE: u32 = 1;
+
+pub(crate) fn alias_kind(name: &str) -> u32 {
+    if crate::ascii::eq_ci(name, "-webkit-writing-mode") {
+        ALIAS_WEBKIT_WRITING_MODE
+    } else {
+        ALIAS_NONE
+    }
 }
 
 pub(crate) const CONTAINER_TYPE_SCROLL_STATE: u8 = 4;
@@ -1954,6 +1995,30 @@ mod tests {
             let style = styles.pool.get(styles.style_for(b.as_usize()));
             assert_eq!(style.display, DisplayMode::Flex, "{name} / {query}");
         }
+    }
+
+    #[test]
+    fn writing_mode_accepts_legacy_and_webkit_rejects_sideways() {
+        assert_eq!(parse_writing_mode("lr-tb"), Some(WritingMode::HorizontalTb));
+        assert_eq!(parse_writing_mode("rl-tb"), Some(WritingMode::HorizontalTb));
+        assert_eq!(parse_writing_mode("lr"), Some(WritingMode::HorizontalTb));
+        assert_eq!(parse_writing_mode("tb-rl"), Some(WritingMode::VerticalRl));
+        assert_eq!(parse_writing_mode("tb"), Some(WritingMode::VerticalRl));
+        assert_eq!(parse_writing_mode("tb-lr"), None);
+        assert_eq!(
+            parse_writing_mode("sideways-rl"),
+            Some(WritingMode::SidewaysRl)
+        );
+        assert_eq!(
+            parse_webkit_writing_mode("vertical-rl"),
+            Some(WritingMode::VerticalRl)
+        );
+        assert_eq!(parse_webkit_writing_mode("sideways-rl"), None);
+        assert_eq!(parse_webkit_writing_mode("lr-tb"), None);
+        assert_eq!(
+            alias_kind("-webkit-writing-mode"),
+            ALIAS_WEBKIT_WRITING_MODE
+        );
     }
 
     #[test]

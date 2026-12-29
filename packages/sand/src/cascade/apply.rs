@@ -1719,6 +1719,7 @@ fn decide_main_raw<'a>(
     let Some(decl) = set.sources.decl(*entry) else {
         return false;
     };
+    let alias = decl_alias(physical, decl.custom_id);
     let substituted = decl.has_substitution || decl.pending_shorthand.is_some();
     let sources = set.sources;
     let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch, sources) else {
@@ -1745,7 +1746,7 @@ fn decide_main_raw<'a>(
         return note_wide(state, physical, entry.key, wide, ceilings, pool);
     }
     let ctx = state.value_ctx(state.box_style.font_size, env, limits);
-    if apply_one(state, physical, trimmed, &ctx, pool) {
+    if apply_one(state, physical, trimmed, alias, &ctx, pool) {
         return true;
     }
     if substituted {
@@ -1777,6 +1778,7 @@ fn decide_early_entry<'a>(
     let Some(decl) = set.sources.decl(*entry) else {
         return false;
     };
+    let alias = decl_alias(physical, decl.custom_id);
     let substituted = decl.has_substitution || decl.pending_shorthand.is_some();
     let sources = set.sources;
     let Some(resolved) = resolve_winner_value(&decl, state, limits, pool, scratch, sources) else {
@@ -1803,7 +1805,7 @@ fn decide_early_entry<'a>(
         state.eval_ctx(state.parent_font_size(pool), env)
     };
     let ctx = ValueCtx { eval, env, limits };
-    if apply_early_resolved(state, physical, trimmed, &ctx, pool) {
+    if apply_early_resolved(state, physical, trimmed, alias, &ctx, pool) {
         return true;
     }
     if substituted {
@@ -3320,23 +3322,39 @@ fn set_font_family(state: &mut ApplyState, id: FontFamilyId, generic: GenericFam
     state.box_style.flags = (state.box_style.flags & !FLAG_LONE_GENERIC) | bit;
 }
 
+fn decl_alias(prop: PropertyId, custom_id: u32) -> u32 {
+    if prop == PropertyId::Custom {
+        parse::ALIAS_NONE
+    } else {
+        custom_id
+    }
+}
+
 #[inline(never)]
 fn apply_early_resolved(
     state: &mut ApplyState,
     prop: PropertyId,
     resolved: &str,
+    alias: u32,
     vc: &ValueCtx,
     pool: &mut StylePool,
 ) -> bool {
     let (ctx, limits) = (&vc.eval, vc.limits);
     match prop {
-        PropertyId::WritingMode => match parse::parse_writing_mode(resolved) {
-            Some(wm) => {
-                state.box_style.writing_mode = wm;
-                true
+        PropertyId::WritingMode => {
+            let parsed = if alias == parse::ALIAS_WEBKIT_WRITING_MODE {
+                parse::parse_webkit_writing_mode(resolved)
+            } else {
+                parse::parse_writing_mode(resolved)
+            };
+            match parsed {
+                Some(wm) => {
+                    state.box_style.writing_mode = wm;
+                    true
+                }
+                None => false,
             }
-            None => false,
-        },
+        }
         PropertyId::Direction => match parse::parse_direction(resolved) {
             Some(dir) => {
                 state.box_style.direction = dir;
@@ -4370,6 +4388,7 @@ fn apply_one(
     s: &mut ApplyState,
     prop: PropertyId,
     v: &str,
+    alias: u32,
     vc: &ValueCtx,
     pool: &mut StylePool,
 ) -> bool {
@@ -5063,7 +5082,27 @@ fn accept_on_scratch(
         return parse_ext(physical, trimmed, pool, &ext_ctx).is_some();
     }
     let mut state = ApplyState::new(StyleId::INITIAL, false, pool, cold);
-    apply_one(&mut state, physical, trimmed, ctx, pool)
+    apply_one(&mut state, physical, trimmed, parse::ALIAS_NONE, ctx, pool)
+}
+
+/// Answer whether a prefixed alias accepts a value through its own grammar.
+pub(crate) fn longhand_accepts_alias(
+    alias: u32,
+    prop: PropertyId,
+    value: &str,
+    limits: &StyleLimits,
+) -> bool {
+    if alias == parse::ALIAS_NONE {
+        return longhand_accepts(prop, value, limits);
+    }
+    let trimmed = value.trim_ascii();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if parse_css_wide(trimmed).is_some() || contains_substitution(trimmed) {
+        return true;
+    }
+    alias == parse::ALIAS_WEBKIT_WRITING_MODE && parse::parse_webkit_writing_mode(trimmed).is_some()
 }
 
 /// Answer whether a longhand accepts a value through its real parser.
@@ -8458,7 +8497,14 @@ mod tests {
             (PropertyId::Content, big.as_str()),
             (PropertyId::ClipPath, shape),
         ] {
-            assert!(apply_one(&mut state, prop, value, &ctx, &mut pool));
+            assert!(apply_one(
+                &mut state,
+                prop,
+                value,
+                parse::ALIAS_NONE,
+                &ctx,
+                &mut pool
+            ));
         }
     }
 

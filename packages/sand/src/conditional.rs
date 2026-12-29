@@ -1096,7 +1096,8 @@ fn eval_supports_decl(inner: &str, limits: &StyleLimits) -> bool {
         });
     }
     if let Some(id) = lookup_property(name) {
-        return crate::cascade::apply::longhand_accepts(id, value, limits);
+        let alias = crate::cascade::apply::parse::alias_kind(name);
+        return crate::cascade::apply::longhand_accepts_alias(alias, id, value, limits);
     }
     is_uncomputed_supported_property(name)
 }
