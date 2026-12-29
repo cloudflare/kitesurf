@@ -217,7 +217,7 @@ test("V8 property and object-array reads stay live after mutations", async ({ pa
     const first = array[0];
     const second = array[1];
     const method = object.method;
-    const before = [object.value, object.value, method(), object.method(),
+    const before = [object.value, object.value, typeof method(), object.method(),
       array[0] === first, array[1] === second, array.length];
     proto.value = 4;
     const changed = object.value;
@@ -228,7 +228,7 @@ test("V8 property and object-array reads stay live after mutations", async ({ pa
     return { before, changed, shadowed, after };
   })()`);
   expect(result).toEqual({
-    before: [3, 3, 7, 7, true, true, 2],
+    before: [3, 3, "undefined", 7, true, true, 2],
     changed: 4,
     shadowed: [8, 4],
     after: [8, 5, 9, true, 3],

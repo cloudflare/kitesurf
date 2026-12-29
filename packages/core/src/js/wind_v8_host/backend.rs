@@ -752,11 +752,11 @@ impl V8HostCallbacks for V8Host {
             .clone()
             .dyn_into()
             .map_err(|_| type_error("host value is not callable"))?;
+        // A bare call stays without a receiver: browsers reject it for methods of an object,
+        // and guessing the object would let `location.assign` navigate after it was taken off.
         let default_receiver = if this.is_object() && this.as_object() == vm.global_object {
             let state = self.shared.borrow();
             state.lookup(state.global_handle)
-        } else if this.is_undefined() {
-            self.shared.borrow().method_receiver(fn_slot)
         } else {
             None
         };

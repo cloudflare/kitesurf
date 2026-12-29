@@ -255,14 +255,6 @@ impl Shared {
         self.touch_entry(entry)
     }
 
-    pub(super) fn method_receiver(&self, raw: u32) -> Option<JsValue> {
-        let entry = self.method_receivers.get(&raw)?;
-        if !self.touch_entry(entry) {
-            return None;
-        }
-        entry.strong_value()
-    }
-
     pub(super) fn touch_proxy(&self, id: u32) {
         if let Some(comp) = self.gray.proxy_comp(id) {
             self.strengthen(comp);

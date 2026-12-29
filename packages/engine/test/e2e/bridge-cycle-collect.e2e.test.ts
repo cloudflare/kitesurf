@@ -385,7 +385,7 @@ for (const method of ["getAttribute", "getAttributeNS"] as const) {
           host.removeChild(el);
           const get: unknown = Reflect.get(el, m);
           if (typeof get !== "function") throw new Error(`${m} is not a function`);
-          getters.push(m === "getAttribute" ? get.bind(el) : get);
+          getters.push(get.bind(el));
         }
         Reflect.set(globalThis, "getters", getters);
       },
