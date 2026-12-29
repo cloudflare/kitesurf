@@ -5439,6 +5439,33 @@ mod tests {
     }
 
     #[test]
+    fn webkit_text_orientation_keeps_its_own_initial_value() {
+        let (styles, id, _) = style("div { }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-text-orientation")
+                .as_deref(),
+            Some("vertical-right")
+        );
+        let (styles, id, _) = style("div { -webkit-text-orientation: vertical-right }");
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "-webkit-text-orientation")
+                .as_deref(),
+            Some("vertical-right")
+        );
+        assert_eq!(
+            styles
+                .pool
+                .serialize_property(id, "text-orientation")
+                .as_deref(),
+            Some("mixed")
+        );
+    }
+
+    #[test]
     fn revert_rule_rolls_back_same_rule_declarations() {
         let (styles, id, _) = style(
             "div { color: rgb(0, 128, 0) } div { color: rgb(255, 0, 0); color: revert-rule }",
