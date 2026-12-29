@@ -2297,7 +2297,8 @@ fn set_slot<T>(slice: &mut [T], index: usize, value: T) {
     }
 }
 
-type GraphEdges = InlineVec<InlineVec<usize, 2>, 8>;
+type GraphEdges = InlineVec<InlineVec<(usize, Option<usize>), 2>, 8>;
+type DepEdges = InlineVec<InlineVec<usize, 2>, 8>;
 
 const LINEAR_LOOKUP_MAX: usize = 16;
 
@@ -2337,7 +2338,7 @@ fn build_custom_graph<'c, 'a, 'r>(
         }
         NameLookup::Map(map)
     };
-    let mut candidates: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut edges: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
     let mut refs: Vec<(&str, Option<&str>)> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     for (index, choice) in chosen.iter().enumerate() {
@@ -2358,48 +2359,12 @@ fn build_custom_graph<'c, 'a, 'r>(
             };
             let guard =
                 guard.and_then(|name| name_to_node.node(&crate::syntax::unescape_css(name)));
-            candidates.push((index, dep, guard));
-        }
-    }
-    let mut edges = graph_edges(&candidates, None, n);
-    if candidates.iter().any(|&(_, _, guard)| guard.is_some()) {
-        loop {
-            let cyclic = find_cyclic_components(&edges);
-            let next = graph_edges(&candidates, Some(&cyclic), n);
-            if next == edges {
-                break;
+            if let Some(edge) = edges.get_mut(index) {
+                edge.push((dep, guard));
             }
-            edges = next;
         }
     }
     (name_to_node, edges)
-}
-
-fn graph_edges(
-    candidates: &[(usize, usize, Option<usize>)],
-    cyclic: Option<&[bool]>,
-    n: usize,
-) -> GraphEdges {
-    let mut edges: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
-    let mut last_seen = InlineVec::<usize, 8>::from_elem(0usize, n);
-    for &(source, dep, guard) in candidates {
-        if let (Some(cyclic), Some(guard)) = (cyclic, guard) {
-            if !cyclic.get(guard).copied().unwrap_or(false) {
-                continue;
-            }
-        }
-        let stamp = source + 1;
-        let Some(seen) = last_seen.get_mut(dep) else {
-            continue;
-        };
-        if *seen != stamp {
-            *seen = stamp;
-            if let Some(edge) = edges.get_mut(source) {
-                edge.push(dep);
-            }
-        }
-    }
-    edges
 }
 
 #[cold]
@@ -2409,7 +2374,7 @@ fn mark_component(
     stack: &mut InlineVec<usize, 8>,
     on_stack: &mut [bool],
     cyclic: &mut [bool],
-    edges: &[InlineVec<usize, 2>],
+    self_edge: &[bool],
 ) {
     let mut members: InlineVec<usize, 4> = InlineVec::new();
     while let Some(w) = stack.pop() {
@@ -2423,13 +2388,13 @@ fn mark_component(
         for node in members {
             set_slot(cyclic, node, true);
         }
-    } else if members.first() == Some(&v) && edges.get(v).is_some_and(|edge| edge.contains(&v)) {
+    } else if members.first() == Some(&v) && self_edge.get(v).copied().unwrap_or(false) {
         set_slot(cyclic, v, true);
     }
 }
 
 #[inline(never)]
-fn find_cyclic_components(edges: &[InlineVec<usize, 2>]) -> InlineVec<bool, 8> {
+fn find_cyclic_components(edges: &[InlineVec<(usize, Option<usize>), 2>]) -> InlineVec<bool, 8> {
     let n = edges.len();
     let mut index = InlineVec::<usize, 8>::from_elem(usize::MAX, n);
     let mut low = InlineVec::<usize, 8>::from_elem(0usize, n);
@@ -2437,6 +2402,7 @@ fn find_cyclic_components(edges: &[InlineVec<usize, 2>]) -> InlineVec<bool, 8> {
     let mut stack: InlineVec<usize, 8> = InlineVec::new();
     let mut call: InlineVec<(usize, usize), 8> = InlineVec::new();
     let mut cyclic = InlineVec::<bool, 8>::from_elem(false, n);
+    let mut self_edge = InlineVec::<bool, 8>::from_elem(false, n);
     let mut next = 0usize;
     for start in 0..n {
         if index.get(start).copied() != Some(usize::MAX) {
@@ -2454,9 +2420,19 @@ fn find_cyclic_components(edges: &[InlineVec<usize, 2>]) -> InlineVec<bool, 8> {
                 if let Some(top) = call.last_mut() {
                     top.1 = pos + 1;
                 }
-                let Some(&w) = edges.get(v).and_then(|edge| edge.get(pos)) else {
+                let Some(&(w, guard)) = edges.get(v).and_then(|edge| edge.get(pos)) else {
                     continue;
                 };
+                if let Some(guard) = guard {
+                    let visited = index.get(guard).copied().unwrap_or(usize::MAX) != usize::MAX;
+                    let open = on_stack.get(guard).copied().unwrap_or(false);
+                    if visited && !open && !cyclic.get(guard).copied().unwrap_or(false) {
+                        continue;
+                    }
+                }
+                if w == v {
+                    set_slot(&mut self_edge, v, true);
+                }
                 let index_w = index.get(w).copied().unwrap_or(usize::MAX);
                 if index_w == usize::MAX {
                     set_slot(&mut index, w, next);
@@ -2474,7 +2450,7 @@ fn find_cyclic_components(edges: &[InlineVec<usize, 2>]) -> InlineVec<bool, 8> {
             call.pop();
             let low_v = low.get(v).copied().unwrap_or(0);
             if low_v == index.get(v).copied().unwrap_or(usize::MAX) {
-                mark_component(v, &mut stack, &mut on_stack, &mut cyclic, edges);
+                mark_component(v, &mut stack, &mut on_stack, &mut cyclic, &self_edge);
             }
             if let Some(&(parent, _)) = call.last() {
                 let low_parent = low.get(parent).copied().unwrap_or(0);
@@ -2923,13 +2899,16 @@ fn apply_custom_graph<'a>(
     seed_cyclic(chosen, &cyclic, &mut resolved);
     let mut resolved_tainted = InlineVec::<bool, 8>::from_elem(false, n);
     let mut remaining = InlineVec::<usize, 8>::from_elem(0usize, n);
-    let mut dependents: GraphEdges = InlineVec::from_elem(InlineVec::new(), n);
+    let mut dependents: DepEdges = InlineVec::from_elem(InlineVec::new(), n);
     for (index, (&is_cyclic, edge)) in cyclic.iter().zip(edges.iter()).enumerate() {
         if is_cyclic {
             continue;
         }
         let mut count = 0usize;
-        for &dep in edge {
+        for &(dep, guard) in edge {
+            if guard.is_some_and(|guard| !cyclic.get(guard).copied().unwrap_or(false)) {
+                continue;
+            }
             if cyclic.get(dep).copied().unwrap_or(true) {
                 continue;
             }
@@ -6685,6 +6664,28 @@ mod tests {
         assert_eq!(boxed.width, LengthPctAuto::Px(1.0));
         assert_eq!(custom_prop(&styles, id, "--c"), None);
         assert_eq!(boxed.height, LengthPctAuto::Px(7.0));
+    }
+
+    #[test]
+    fn long_unused_fallback_chain_resolves_in_one_pass() {
+        let mut css = String::from("div {");
+        for index in 0..2000 {
+            css.push_str(&format!(
+                "--g{index}: var(--g{}, var(--g{index})); ",
+                index + 1
+            ));
+        }
+        css.push_str("--g2000: 1px; }");
+        let (styles, id, _) = style(&css);
+        assert_eq!(custom_prop(&styles, id, "--g0"), Some("1px"));
+    }
+
+    #[test]
+    fn fallback_cycle_with_cyclic_guard_stays_cyclic() {
+        let css = "div { --a: var(--b, var(--a)); --b: var(--b); width: var(--a, 5px) }";
+        let (styles, id, boxed) = style(css);
+        assert!(custom_prop(&styles, id, "--a").is_none());
+        assert_eq!(boxed.width, LengthPctAuto::Px(5.0));
     }
 
     #[test]
