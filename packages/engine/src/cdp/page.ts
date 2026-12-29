@@ -3404,10 +3404,8 @@ async function pushNavigateToPageScriptInner(
         },
       );
       ps.armAwaitLoad?.();
-      // The call copied its arguments, so the page owns the source now. Detach this copy instead
-      // of leaving it to the garbage collector while the page is laid out.
+      // The page owns the source now; compact the fallback before layout.
       html = "";
-      if (htmlUtf8) releaseNavigateBytes(htmlUtf8);
       htmlUtf8 = undefined;
       compactFallbackHtml(target);
       docScan = null;
