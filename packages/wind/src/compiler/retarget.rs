@@ -1,0 +1,169 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Retargeting the final instruction of an assignment into its destination register.
+
+use crate::atom::Atom;
+use crate::compiler::bytecode::*;
+use crate::compiler::emit::{Compiler, FuncCtx};
+use crate::compiler::scope::Resolved;
+use crate::error::Span;
+use crate::parser::PError as JsError;
+
+impl FuncCtx {
+    /// Makes the last instruction write `to` instead of the temp `from`.
+    /// Returns false when the caller must emit a `Mov`.
+    #[optimize(size)]
+    pub(crate) fn retarget_last(&mut self, start: usize, from: u8, to: u8) -> bool {
+        let end = self.code.len();
+        if self.last_label == Some(end) {
+            return false;
+        }
+        let Some(pc) = self.last_op else {
+            return false;
+        };
+        if pc < start {
+            return false;
+        }
+        let Some(&word) = self.code.get(pc) else {
+            return false;
+        };
+        let op = decode_op(word);
+        let width = crate::compiler::bytecode::decode::instruction_words(word);
+        if pc + width != end {
+            return false;
+        }
+        if op == Opcode::Ext {
+            let ext = decode_a(word);
+            let low = (ExtOp::Pow as u8..=ExtOp::Pos as u8).contains(&ext);
+            let high = (ExtOp::Eq as u8..=ExtOp::InstanceOf as u8).contains(&ext);
+                return false;
+            }
+            self.code[pc] = encode_abx(Opcode::Ext, ext, u16::from(to));
+            return true;
+        }
+        let numeric = op as u8;
+        let allowed = numeric <= Opcode::Le as u8
+            || matches!(
+                op,
+                Opcode::GetPropIc
+                    | Opcode::GetElem
+                    | Opcode::GetGlobalIc
+                    | Opcode::GetUpval
+                    | Opcode::NewObject
+                    | Opcode::GetElemAt
+                    | Opcode::AddWrap
+            )
+        if !allowed || decode_a(word) != from {
+            return false;
+        }
+        self.code[pc] = (word & !0xFF00) | (u32::from(to) << 8);
+        true
+    }
+}
+
+impl Compiler<'_> {
+    /// Assigns `value` to the live local `reg`, which keeps its old value until the end.
+    #[optimize(size)]
+    pub(crate) fn compile_local_store(
+        &mut self,
+        value: ExprId,
+        reg: u8,
+        name: Option<Atom>,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let _guard = crate::nesting::guard()?;
+        let arena = self.arena;
+        match arena.expr(unwrap_paren(arena, value)).kind {
+            // Each arm writes `reg` last, so neither needs a Mov after the join.
+            ExprKind::Conditional { .. } => {
+                return self.compile_local_store_conditional_chain(value, reg, span);
+            }
+            // The right side cannot read `reg` or throw, so the early write is unobservable.
+            ExprKind::Logical { op, left, right } if self.is_inert_leaf(right, reg)? => {
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        let start = self.ctx().code.len();
+        self.compile_named_initializer(value, tmp, name, span)?;
+        if !self.ctx_mut().retarget_last(start, tmp, reg) {
+            self.emit_mov(reg, tmp, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn compile_local_store_conditional_chain(
+        &mut self,
+        mut value: ExprId,
+        reg: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let arena = self.arena;
+        loop {
+            let ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } = arena.expr(unwrap_paren(arena, value)).kind
+            else {
+                self.compile_local_store(value, reg, None, span)?;
+                break;
+            };
+            let else_label = self.new_label();
+            let end_label = self.new_label();
+            self.emit_branch_false(test, else_label, span)?;
+            self.compile_local_store(consequent, reg, None, span)?;
+            self.emit_jmp_label(end_label, span);
+            self.bind_label(else_label);
+            ends.push(end_label);
+            value = alternate;
+        }
+        for end in ends.into_iter().rev() {
+            self.bind_label(end);
+        }
+        Ok(())
+    }
+
+    /// Compiles `target op= value` for the local in `reg`, reading it before `value` changes it.
+    pub(crate) fn compile_local_compound(
+        &mut self,
+        (target, reg): (ExprId, u8),
+        op: BinaryOp,
+        value: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let mut left = reg;
+        if self.may_change_local(target, value)? {
+            left = self.alloc_temp(span)?;
+            self.emit_mov(left, reg, span);
+        }
+        self.free_temps(mark);
+        Ok(())
+    }
+
+    fn is_inert_leaf(&mut self, value: ExprId, reg: u8) -> Result<bool, JsError> {
+        let node = self.arena.expr(unwrap_paren(self.arena, value));
+        Ok(match node.kind {
+            ExprKind::Number(_) | ExprKind::String(_) | ExprKind::Boolean(_) | ExprKind::Null => {
+                true
+            }
+            ExprKind::Identifier(atom) => match self.resolve_name(atom)? {
+                Resolved::Local {
+                    reg: source,
+                    init_pos,
+                    needs_tdz,
+                    ..
+                } => source != reg && !(needs_tdz && node.span.start < init_pos),
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+}

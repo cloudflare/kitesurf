@@ -1,0 +1,10 @@
+use crate::compiler::analyze::value_facts::Kind;
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
+    #[optimize(size)]
